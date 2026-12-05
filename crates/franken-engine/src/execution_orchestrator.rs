@@ -5003,6 +5003,11 @@ impl ExecutionOrchestrator {
         };
         let lowering_ctx = if self.module_resolver.is_some() {
             lowering_ctx.with_preserved_runtime_module_loads()
+        } else if !commonjs_entry
+            && self.config.parse_goal == ParseGoal::Module
+            && package.module_root.is_some()
+        {
+            lowering_ctx.with_preserved_runtime_esm_core_imports()
         } else {
             lowering_ctx
         };

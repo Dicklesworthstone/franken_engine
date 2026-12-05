@@ -42,7 +42,12 @@ impl InterpreterCore {
         // in O(1), rather than walking hostile input just to discover a budget
         // refusal. Snapshots and output publication pay their own copy costs.
         self.json_charge_work()?;
-        self.charge_crypto_work(Self::crypto_byte_work(data.len()).saturating_mul(6))?;
+        self.charge_crypto_work(
+            u64::try_from(data.len())
+                .unwrap_or(u64::MAX)
+                .div_ceil(64)
+                .saturating_mul(6),
+        )?;
         self.web_crypto_charge_bytes(material.len())?;
         let output = crypto_key_wrap::aes_kw_transform(&material, data, unwrap);
         self.json_charge_work()?;

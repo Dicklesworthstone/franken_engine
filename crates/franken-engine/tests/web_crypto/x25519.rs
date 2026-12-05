@@ -221,9 +221,10 @@ const X25519_POLICY: &str = r#"
 
 #[test]
 fn x25519_low_order_peers_key_validation_and_immutable_permissions() {
-    x25519_public_case(
-        X25519_POLICY,
-        "X25519 rejects low-order peers malformed keys and forged native permissions",
+    public_case_with_authority(
+        &format!("{X25519_HELPERS}\n{X25519_POLICY}"),
+        &["X25519 rejects low-order peers malformed keys and forged native permissions"],
+        true,
     );
 }
 

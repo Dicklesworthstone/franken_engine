@@ -615,7 +615,36 @@ order.push('sync');
 
 #[test]
 fn successful_digest_completion_runs_after_current_microtasks() {
-    public_case(DIGEST_TURNS, &["sync,reject,promise,microtask"]);
+    let module = lower(DIGEST_TURNS);
+    for v8_profile in [false, true] {
+        for stress in [None, Some(7)] {
+            let provider = Arc::new(ScriptedRandomHostIo::never());
+            let recorder = recording();
+            let mut settings = config(v8_profile, false);
+            settings
+                .granted_capabilities
+                .insert(RuntimeCapability::Timer);
+            let mut core = InterpreterCore::new(settings, "web-crypto-digest-turns");
+            core.set_gc_stress_interval(stress);
+            core.set_host_io(provider.clone(), Some(recorder.clone()));
+            let result = core.execute(&module).unwrap_or_else(|error| {
+                panic!("WebCrypto failed (v8={v8_profile}, GC={stress:?}): {error}")
+            });
+            assert_accounting(&core);
+            let actual: Vec<_> = result
+                .console_output
+                .iter()
+                .map(|line| line.message.as_str())
+                .collect();
+            assert_eq!(
+                actual,
+                &["sync,reject,promise,microtask"],
+                "v8={v8_profile}, GC={stress:?}"
+            );
+            assert_eq!(provider.calls.load(Ordering::Acquire), 0);
+            assert!(recorder.finish_execution().unwrap().is_empty());
+        }
+    }
 }
 
 const KEY_IDENTITY: &str = r#"
@@ -2594,9 +2623,10 @@ const AES_KW_POLICY: &str = r#"
 
 #[test]
 fn aes_kw_authenticates_raw_payloads_and_rejects_invalid_policy() {
-    public_case(
+    public_case_with_authority(
         AES_KW_POLICY,
         &["AES-KW rejects tampering invalid lengths and unauthorized key usage"],
+        true,
     );
     // RFC 3394 requires an integrity register and at least two data blocks.
     // Empty ciphertext must fail the unwrap operation before target-key import.
@@ -4207,9 +4237,10 @@ const ED25519_POLICY: &str = r#"
 
 #[test]
 fn ed25519_key_policy_rejects_invalid_material_and_forged_authority() {
-    ed25519_public_case(
-        ED25519_POLICY,
+    public_case_with_authority(
+        &format!("{ED25519_HELPERS}\n{ED25519_POLICY}"),
         &["Ed25519 validates key material formats and independent public private authority"],
+        true,
     );
 }
 
@@ -4364,7 +4395,9 @@ fn ed25519_generated_key_pairs_consume_exact_entropy_and_replay_privately() {
     ));
     let seed: Vec<u8> = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
         .as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
         .collect();
     let material = vec![seed, vec![0x55; 32], vec![0x66; 32]];
@@ -4806,9 +4839,10 @@ const ECDSA_POLICY: &str = r#"
 
 #[test]
 fn ecdsa_policy_rejects_bad_parameters_and_metadata_authority_forgery() {
-    ecdsa_public_case(
-        ECDSA_POLICY,
+    public_case_with_authority(
+        &format!("{ECDSA_HELPERS}\n{ECDSA_POLICY}"),
         &["ECDSA validates curves material usages and immutable CryptoKey authority"],
+        true,
     );
 }
 
@@ -4816,8 +4850,10 @@ fn ecdsa_policy_rejects_bad_parameters_and_metadata_authority_forgery() {
 fn ecdsa_explicitly_limits_curve_support_and_private_export_formats() {
     // Other engines may support these curves. This implementation advertises
     // only the curve for which native material validation is implemented.
-    ecdsa_public_case(
-        r#"(async function () {
+    public_case_with_authority(
+        &format!(
+            "{ECDSA_HELPERS}\n{}",
+            r#"(async function () {
           for (const namedCurve of ['P-384','P-521','secp256k1']) {
             await rejectsCrypto(() => crypto.subtle.generateKey({name:'ECDSA',namedCurve},true,['sign']),
               'NotSupportedError','unimplemented curve must reject before entropy');
@@ -4834,8 +4870,10 @@ fn ecdsa_explicitly_limits_curve_support_and_private_export_formats() {
             salt:new Uint8Array(),info:new Uint8Array()},base,ecAlgorithm,true,['verify']),
             'NotSupportedError','ECDSA has no derived key length operation');
           console.log('ECDSA supported curve and private formats are explicit');
-        })();"#,
+        })();"#
+        ),
         &["ECDSA supported curve and private formats are explicit"],
+        true,
     );
 }
 
@@ -5408,11 +5446,12 @@ const ECDH_POLICY: &str = r#"
 
 #[test]
 fn ecdh_policy_separates_signing_and_derivation_and_rejects_metadata_forgery() {
-    ecdh_public_case(
-        ECDH_POLICY,
+    public_case_with_authority(
+        &format!("{ECDH_HELPERS}\n{ECDH_POLICY}"),
         &[
             "ECDH authenticates independent key roles usages algorithms and immutable native authority",
         ],
+        true,
     );
 }
 
@@ -5736,8 +5775,10 @@ fn ecdh_base_peer_empty_output_derived_keys_and_rejections_keep_secret_provenanc
 
 #[test]
 fn ecdh_supported_curve_and_private_export_boundaries_are_explicit() {
-    ecdh_public_case(
-        r#"(async function () {
+    public_case_with_authority(
+        &format!(
+            "{ECDH_HELPERS}\n{}",
+            r#"(async function () {
           for (const namedCurve of ['P-384','P-521','secp256k1']) {
             await rejectsCrypto(() => crypto.subtle.generateKey({name:'ECDH',namedCurve},true,['deriveBits']),
               'NotSupportedError','unimplemented ECDH curve rejects before entropy');
@@ -5750,8 +5791,10 @@ fn ecdh_supported_curve_and_private_export_boundaries_are_explicit() {
           await rejectsCrypto(() => crypto.subtle.exportKey('pkcs8',keys.publicKey),
             'InvalidAccessError','public ECDH point has no private encoding');
           console.log('ECDH supported curve and native export formats are explicit');
-        })();"#,
+        })();"#
+        ),
         &["ECDH supported curve and native export formats are explicit"],
+        true,
     );
 }
 

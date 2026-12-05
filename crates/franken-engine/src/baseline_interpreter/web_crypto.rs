@@ -724,9 +724,9 @@ impl InterpreterCore {
         self.json_observe_reachable_value(source)?;
         let (buffer, offset, length) = self.web_crypto_digest_range(source)?;
         self.json_observe_label(self.binary_storage_label(buffer))?;
-        self.web_crypto_charge_bytes(length)?;
         self.json_reserve_temporary(length as u64)?;
         *scratch = scratch.saturating_add(length as u64);
+        self.web_crypto_charge_bytes(length)?;
         let mut bytes = Zeroizing::new(Vec::new());
         bytes
             .try_reserve_exact(length)

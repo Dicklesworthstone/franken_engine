@@ -15423,7 +15423,7 @@ impl InterpreterCore {
                     object
                         .property_labels()
                         .into_iter()
-                        .flat_map(OrderedStringMap::values_unordered),
+                        .flat_map(OrderedStringMap::all_data_values),
                 )
             {
                 self.check_temporary_memory_budget(
@@ -15435,7 +15435,13 @@ impl InterpreterCore {
             }
             if let Some(labels) = object.property_labels() {
                 for (_, property) in labels.baseline_symbol_properties() {
-                    if let BaselineSymbolProperty::Data(candidate) = property {
+                    let candidates: [Option<&Label>; 2] = match property {
+                        BaselineSymbolProperty::Data(candidate) => [Some(candidate), None],
+                        BaselineSymbolProperty::Accessor { get, set } => {
+                            [get.as_ref(), set.as_ref()]
+                        }
+                    };
+                    for candidate in candidates.into_iter().flatten() {
                         self.check_temporary_memory_budget(
                             temporary_bytes
                                 .saturating_add(Self::estimate_label_bytes(&label))
@@ -15474,7 +15480,7 @@ impl InterpreterCore {
                     &mut pending,
                 )?;
             }
-            for value in object.properties.values_unordered() {
+            for value in object.properties.all_data_values() {
                 opaque |=
                     self.queue_native_builtin_value(module, value, !snapshot_lookup, &mut pending)?;
             }

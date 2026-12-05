@@ -240,6 +240,89 @@ mod dynamic_value_label_tests {
             .expect("ordinary guest graph construction and Object.assign must execute");
         assert_eq!(result.value, "true");
     }
+
+    #[test]
+    fn lone_surrogate_child_property_preserves_dynamic_value_label() {
+        let mut core = test_core();
+        let leaf = core.alloc_object_with_prototype(None).unwrap();
+        core.join_direct_object_mutation_label(leaf, &Label::Secret)
+            .unwrap();
+        let root = core.alloc_object_with_prototype(None).unwrap();
+        let lone_key = RuntimePropertyKey::String(JsString::from_code_units(&[0xd800]));
+        core.set_object_runtime_property(root, lone_key, Value::Object(leaf))
+            .unwrap();
+
+        let mut borrowed_visited = BTreeSet::new();
+        assert_eq!(
+            core.process_dynamic_value_label_ref(&Value::Object(root), &mut borrowed_visited),
+            Some(&Label::Secret),
+            "process_dynamic_value_label_ref must follow lone-surrogate child properties"
+        );
+        assert_eq!(borrowed_visited, BTreeSet::from([root, leaf]));
+        assert_eq!(
+            core.process_dynamic_value_label(&Value::Object(root), &mut BTreeSet::new()),
+            Label::Secret,
+        );
+    }
+
+    #[test]
+    fn native_builtin_state_label_observes_lone_surrogate_labels_and_children() {
+        let module = Ir3Module::new(
+            ContentHash::compute(b"native-builtin-lone-surrogate-ifc"),
+            "native_builtin_lone_surrogate_ifc.js",
+        );
+        let lone_key = RuntimePropertyKey::String(JsString::from_code_units(&[0xd800]));
+
+        // 1. Direct lone-surrogate property_label on root object.
+        let mut core = test_core();
+        let root = core.alloc_object_with_prototype(None).unwrap();
+        core.set_object_runtime_property(root, lone_key.clone(), Value::Int(1))
+            .unwrap();
+        core.set_own_runtime_property_label(root, &lone_key, &Label::Secret)
+            .unwrap();
+        assert_eq!(
+            core.native_builtin_state_label_with_floor(&module, root, Label::Public)
+                .expect("native builtin state label for lone-surrogate property"),
+            Label::Secret
+        );
+
+        // 2. Secret child object stored under a lone-surrogate property key.
+        let mut core = test_core();
+        let root = core.alloc_object_with_prototype(None).unwrap();
+        let child = core.alloc_object_with_prototype(None).unwrap();
+        core.set_object_property(child, "token".into(), Value::str("classified"))
+            .unwrap();
+        core.set_own_property_label(child, "token", &Label::Secret)
+            .unwrap();
+        core.set_object_runtime_property(root, lone_key, Value::Object(child))
+            .unwrap();
+        assert_eq!(
+            core.native_builtin_state_label_with_floor(&module, root, Label::Public)
+                .expect("native builtin state label for lone-surrogate child"),
+            Label::Secret
+        );
+
+        // 3. Symbol accessor property_label on root object.
+        let mut core = test_core();
+        let root = core.alloc_object_with_prototype(None).unwrap();
+        let species_sym = WellKnownSymbol::Species.id();
+        core.mutate_heap(|heap| {
+            heap[root.0 as usize]
+                .property_labels_mut()
+                .insert_baseline_symbol_property(
+                    core_symbol_id(species_sym),
+                    BaselineSymbolProperty::Accessor {
+                        get: Some(Label::Secret),
+                        set: None,
+                    },
+                );
+        });
+        assert_eq!(
+            core.native_builtin_state_label_with_floor(&module, root, Label::Public)
+                .expect("native builtin state label for symbol accessor label"),
+            Label::Secret
+        );
+    }
 }
 
 #[cfg(test)]

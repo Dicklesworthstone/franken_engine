@@ -14633,7 +14633,9 @@ impl InterpreterCore {
                     }
                 }
                 // The largest label wins whatever the order (bd-9vouw.333).
-                for property in object.properties.values_unordered() {
+                // Visit exact-only (lone-surrogate) string keys too so a child
+                // stored under an unpaired surrogate cannot hide taint.
+                for property in object.properties.all_data_values() {
                     if let Value::Object(child_id) = property
                         && visited.insert(*child_id)
                     {

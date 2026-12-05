@@ -10600,13 +10600,18 @@ struct HeapObjectRare {
 }
 
 impl HeapObjectRare {
-    fn is_empty(&self) -> bool {
+    #[inline(always)]
+    fn has_no_property_labels(&self) -> bool {
         self.property_labels.exact_is_empty()
             && self
                 .property_labels
                 .baseline_symbol_properties()
                 .next()
                 .is_none()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.has_no_property_labels()
             && self.property_attributes.is_empty()
             && self.derived_constructor_parent.is_none()
             && self.derived_constructor_parent_label.is_none()
@@ -11199,6 +11204,35 @@ impl Serialize for HeapSymbolPropertyRef<'_> {
     }
 }
 
+struct HeapSymbolPropertyLabelRef<'a> {
+    symbol_id: SymbolId,
+    property: &'a BaselineSymbolProperty<Label>,
+}
+
+impl Serialize for HeapSymbolPropertyLabelRef<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct as _;
+
+        match self.property {
+            BaselineSymbolProperty::Data(label) => {
+                let mut record = serializer.serialize_struct("SymbolPropertyLabel", 3)?;
+                record.serialize_field("symbol_id", &self.symbol_id.0)?;
+                record.serialize_field("kind", "data")?;
+                record.serialize_field("value", label)?;
+                record.end()
+            }
+            BaselineSymbolProperty::Accessor { get, set } => {
+                let mut record = serializer.serialize_struct("SymbolPropertyLabel", 4)?;
+                record.serialize_field("symbol_id", &self.symbol_id.0)?;
+                record.serialize_field("kind", "accessor")?;
+                record.serialize_field("get", get)?;
+                record.serialize_field("set", set)?;
+                record.end()
+            }
+        }
+    }
+}
+
 impl Serialize for HeapObject {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct as _;
@@ -11212,6 +11246,14 @@ impl Serialize for HeapObject {
             })
             .collect::<Vec<_>>();
         let rare = self.rare.as_deref();
+        let symbol_property_labels = rare
+            .into_iter()
+            .flat_map(|r| r.property_labels.baseline_symbol_properties())
+            .map(|(symbol_id, property)| HeapSymbolPropertyLabelRef {
+                symbol_id: engine_symbol_id(symbol_id),
+                property,
+            })
+            .collect::<Vec<_>>();
         let has_constructor_metadata = self.is_derived_constructor
             || self.is_default_derived_constructor
             || rare.is_some_and(|r| {
@@ -11219,7 +11261,7 @@ impl Serialize for HeapObject {
                     || r.derived_constructor_parent_label.is_some()
             });
         let rare_field_count = rare.map_or(0, |r| {
-            usize::from(!r.property_labels.is_empty())
+            usize::from(!r.property_labels.exact_is_empty())
                 + usize::from(!r.property_attributes.is_empty())
                 + usize::from(r.class_fields.is_some())
                 + usize::from(r.primitive_value.is_some())
@@ -11238,6 +11280,7 @@ impl Serialize for HeapObject {
             10 + usize::from(self.is_non_extensible)
                 + usize::from(self.is_null_prototype)
                 + usize::from(!symbol_properties.is_empty())
+                + usize::from(!symbol_property_labels.is_empty())
                 + rare_field_count
                 + if has_constructor_metadata { 4 } else { 0 },
         )?;
@@ -11311,7 +11354,7 @@ impl Serialize for HeapObject {
                     .collect::<Vec<_>>();
                 object.serialize_field("private_elements", &elements)?;
             }
-            if !r.property_labels.is_empty() {
+            if !r.property_labels.exact_is_empty() {
                 object.serialize_field("property_labels", &r.property_labels)?;
             }
             if !r.property_attributes.is_empty() {
@@ -11337,6 +11380,9 @@ impl Serialize for HeapObject {
         }
         if !symbol_properties.is_empty() {
             object.serialize_field("symbol_properties", &symbol_properties)?;
+        }
+        if !symbol_property_labels.is_empty() {
+            object.serialize_field("symbol_property_labels", &symbol_property_labels)?;
         }
         if let Some(r) = rare
             && !r.deleted_virtual_keys.is_empty()
@@ -11405,6 +11451,8 @@ impl<'de> Deserialize<'de> for HeapObject {
             #[serde(default)]
             symbol_properties: Vec<HeapSymbolPropertyWire>,
             #[serde(default)]
+            symbol_property_labels: Vec<HeapSymbolPropertyLabelWire>,
+            #[serde(default)]
             deleted_virtual_keys: Vec<PropertyKeyWire>,
             #[serde(default)]
             blob: Option<Box<blob::BlobData>>,
@@ -11431,6 +11479,19 @@ impl<'de> Deserialize<'de> for HeapObject {
             get: Option<PresentNullable<Value>>,
             #[serde(default, deserialize_with = "deserialize_present_nullable")]
             set: Option<PresentNullable<Value>>,
+        }
+
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct HeapSymbolPropertyLabelWire {
+            symbol_id: u32,
+            kind: String,
+            #[serde(default, deserialize_with = "deserialize_present_value")]
+            value: Option<PresentValue<Label>>,
+            #[serde(default, deserialize_with = "deserialize_present_nullable")]
+            get: Option<PresentNullable<Label>>,
+            #[serde(default, deserialize_with = "deserialize_present_nullable")]
+            set: Option<PresentNullable<Label>>,
         }
 
         let wire = HeapObjectWire::deserialize(deserializer)?;
@@ -11535,8 +11596,60 @@ impl<'de> Deserialize<'de> for HeapObject {
                 ));
             }
         }
+        let mut property_labels = wire.property_labels;
+        for record in wire.symbol_property_labels {
+            let symbol = SymbolId(record.symbol_id);
+            if symbol.0 == 0 {
+                return Err(D::Error::custom("Symbol property label id must be nonzero"));
+            }
+            let property_label = match record.kind.as_str() {
+                "data" => {
+                    if record.get.is_some() || record.set.is_some() {
+                        return Err(D::Error::custom(
+                            "data Symbol property label forbids accessor endpoints",
+                        ));
+                    }
+                    BaselineSymbolProperty::Data(
+                        record
+                            .value
+                            .ok_or_else(|| {
+                                D::Error::custom("data Symbol property label requires value")
+                            })?
+                            .0,
+                    )
+                }
+                "accessor" => {
+                    if record.value.is_some() {
+                        return Err(D::Error::custom(
+                            "accessor Symbol property label forbids data value",
+                        ));
+                    }
+                    BaselineSymbolProperty::Accessor {
+                        get: record
+                            .get
+                            .ok_or_else(|| {
+                                D::Error::custom("accessor Symbol property label requires get")
+                            })?
+                            .0,
+                        set: record
+                            .set
+                            .ok_or_else(|| {
+                                D::Error::custom("accessor Symbol property label requires set")
+                            })?
+                            .0,
+                    }
+                }
+                _ => return Err(D::Error::custom("unknown Symbol property label kind")),
+            };
+            if property_labels
+                .insert_baseline_symbol_property(core_symbol_id(symbol), property_label)
+                .is_some()
+            {
+                return Err(D::Error::custom("duplicate Symbol property label id"));
+            }
+        }
         let rare_data = HeapObjectRare {
-            property_labels: wire.property_labels,
+            property_labels,
             property_attributes,
             derived_constructor_parent: wire.derived_constructor_parent,
             derived_constructor_parent_label: wire.derived_constructor_parent_label,
@@ -11636,7 +11749,8 @@ impl<'de> Deserialize<'de> for HeapObject {
 pub(crate) fn heap_object_contains_symbols(object: &HeapObject) -> bool {
     !object.properties.baseline_symbol_key_order().is_empty()
         || object.rare.as_deref().is_some_and(|rare| {
-            !rare.private_elements.is_empty()
+            !rare.property_labels.baseline_symbol_key_order().is_empty()
+                || !rare.private_elements.is_empty()
                 || rare
                     .deleted_virtual_keys
                     .iter()
@@ -11806,6 +11920,12 @@ fn validate_heap_symbol_references(
         }
     }
     if let Some(rare) = object.rare.as_deref() {
+        for (id, _) in rare.property_labels.baseline_symbol_properties() {
+            let id = engine_symbol_id(id);
+            if !state.contains(id) {
+                return Err(format!("unresolved Symbol property label id {}", id.0));
+            }
+        }
         for (name, element) in &rare.private_elements {
             if !state.is_class_private_name(*name) {
                 return Err(format!(
@@ -11888,14 +12008,14 @@ impl HeapObject {
     fn property_labels_exact_empty(&self) -> bool {
         self.rare
             .as_deref()
-            .is_none_or(|r| r.property_labels.exact_is_empty())
+            .is_none_or(HeapObjectRare::has_no_property_labels)
     }
 
     #[inline(always)]
     fn property_labels_is_empty(&self) -> bool {
         self.rare
             .as_deref()
-            .is_none_or(|r| r.property_labels.is_empty())
+            .is_none_or(HeapObjectRare::has_no_property_labels)
     }
 
     #[inline(always)]

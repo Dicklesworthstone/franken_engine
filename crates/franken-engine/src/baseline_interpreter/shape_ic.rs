@@ -941,4 +941,144 @@ mod tests {
         assert_eq!(decoded_rich.date_time(), Some(1234.5));
         assert_eq!(decoded_rich.collection_storage(), Some(ObjectId(7)));
     }
+
+    #[test]
+    fn heap_object_preserves_lone_surrogate_and_symbol_property_labels_across_serde_and_guards() {
+        use crate::baseline_interpreter::{
+            BaselineSymbolProperty, JsString, RuntimeSymbolKind, RuntimeSymbolState, SymbolId,
+            WellKnownSymbol, core_symbol_id, heap_object_contains_symbols,
+            validate_heap_symbol_references,
+        };
+        use crate::ifc_artifacts::Label;
+
+        let plain = HeapObject::new();
+        assert!(plain.property_labels_exact_empty());
+        assert!(plain.property_labels_is_empty());
+
+        // 1. Lone-surrogate-only property_labels must not be skipped by
+        //    property_labels_is_empty() or omitted during HeapObject::serialize.
+        let lone = JsString::from_code_units(&[0xD800]);
+        let mut lone_obj = HeapObject::new();
+        lone_obj
+            .properties
+            .insert_exact(lone.clone(), Value::Int(7));
+        lone_obj
+            .property_labels_mut()
+            .insert_exact(lone.clone(), Label::Secret);
+        assert!(!lone_obj.property_labels_exact_empty());
+        assert!(!lone_obj.property_labels_is_empty());
+        assert_ne!(lone_obj, plain);
+
+        let lone_wire = serde_json::to_string(&lone_obj).expect("serialize lone-surrogate label");
+        let lone_decoded: HeapObject =
+            serde_json::from_str(&lone_wire).expect("deserialize lone-surrogate label");
+        assert_eq!(lone_decoded, lone_obj);
+        assert!(!lone_decoded.property_labels_exact_empty());
+        assert!(!lone_decoded.property_labels_is_empty());
+        assert_eq!(
+            lone_decoded
+                .property_labels()
+                .and_then(|labels| labels.get_exact(&lone)),
+            Some(&Label::Secret)
+        );
+
+        // 2. Symbol-only property_labels (both data and accessor) must not be
+        //    masked by property_labels_is_empty()/property_labels_exact_empty(),
+        //    must round-trip losslessly across serde, and must participate in
+        //    symbol presence/resolution validation.
+        let mut symbols = RuntimeSymbolState::default();
+        let dyn_sym = symbols
+            .allocate(
+                RuntimeSymbolKind::Private,
+                Some(JsString::from("tag")),
+                None,
+            )
+            .expect("allocate dynamic symbol");
+        let species_sym = WellKnownSymbol::Species.id();
+
+        let mut sym_obj = HeapObject::new();
+        sym_obj
+            .property_labels_mut()
+            .insert_baseline_symbol_property(
+                core_symbol_id(species_sym),
+                BaselineSymbolProperty::Accessor {
+                    get: Some(Label::Secret),
+                    set: None,
+                },
+            );
+        sym_obj
+            .property_labels_mut()
+            .insert_baseline_symbol_property(
+                core_symbol_id(dyn_sym),
+                BaselineSymbolProperty::Data(Label::Confidential),
+            );
+        assert!(!sym_obj.property_labels_exact_empty());
+        assert!(!sym_obj.property_labels_is_empty());
+        assert!(heap_object_contains_symbols(&sym_obj));
+        assert!(
+            validate_heap_symbol_references(&RuntimeSymbolState::default(), &sym_obj).is_err(),
+            "unresolved dynamic symbol in property_labels must fail validation"
+        );
+        validate_heap_symbol_references(&symbols, &sym_obj)
+            .expect("registered symbol in property_labels must validate");
+
+        let sym_wire = serde_json::to_string(&sym_obj).expect("serialize symbol property labels");
+        let sym_decoded: HeapObject =
+            serde_json::from_str(&sym_wire).expect("deserialize symbol property labels");
+        assert_eq!(sym_decoded, sym_obj);
+        assert!(!sym_decoded.property_labels_exact_empty());
+        assert!(!sym_decoded.property_labels_is_empty());
+        assert_eq!(
+            sym_decoded
+                .property_labels()
+                .and_then(|labels| labels.baseline_symbol_property(core_symbol_id(species_sym))),
+            Some(&BaselineSymbolProperty::Accessor {
+                get: Some(Label::Secret),
+                set: None,
+            })
+        );
+        assert_eq!(
+            sym_decoded
+                .property_labels()
+                .and_then(|labels| labels.baseline_symbol_property(core_symbol_id(dyn_sym))),
+            Some(&BaselineSymbolProperty::Data(Label::Confidential))
+        );
+
+        // 3. Malformed symbol_property_labels wire payloads must fail closed.
+        let mut base_json: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&plain).expect("plain json"))
+                .expect("parse plain json");
+        for malformed in [
+            serde_json::json!([{"symbol_id": 0, "kind": "data", "value": "Secret"}]),
+            serde_json::json!([
+                {"symbol_id": species_sym.0, "kind": "data", "value": "Secret"},
+                {"symbol_id": species_sym.0, "kind": "data", "value": "Confidential"}
+            ]),
+            serde_json::json!([{"symbol_id": species_sym.0, "kind": "data", "value": "Secret", "get": null}]),
+            serde_json::json!([{"symbol_id": species_sym.0, "kind": "accessor", "value": "Secret", "get": null, "set": null}]),
+            serde_json::json!([{"symbol_id": species_sym.0, "kind": "unknown", "value": "Secret"}]),
+        ] {
+            let mut mutated = base_json.clone();
+            mutated["symbol_property_labels"] = malformed;
+            assert!(
+                serde_json::from_value::<HeapObject>(mutated).is_err(),
+                "malformed symbol_property_labels wire entry must be rejected"
+            );
+        }
+        base_json["symbol_property_labels"] = serde_json::json!([]);
+        assert_eq!(
+            serde_json::from_value::<HeapObject>(base_json).expect("empty symbol_property_labels"),
+            plain
+        );
+
+        // Verify unregistered well-known vs dynamic symbol id boundaries.
+        let mut bad_sym = HeapObject::new();
+        bad_sym
+            .property_labels_mut()
+            .insert_baseline_symbol_property(
+                core_symbol_id(SymbolId(999_999)),
+                BaselineSymbolProperty::Data(Label::Secret),
+            );
+        assert!(validate_heap_symbol_references(&symbols, &bad_sym).is_err());
+    }
 }

@@ -22,7 +22,7 @@ impl InterpreterCore {
                 .chain(
                     heap_object
                         .properties
-                        .values_unordered()
+                        .all_data_values()
                         .filter_map(object_id),
                 )
                 .collect(),
@@ -1093,6 +1093,30 @@ fn reachable_walk_observes_property_labels_and_keeps_symbol_precision() {
             core.active_inline_callback_context_label,
             Some(Label::Secret),
             "edges={edges:?}: lone-surrogate property_labels must be observed"
+        );
+        assert_accounted(&core, 0);
+    }
+
+    // 2b. Child objects stored under lone-surrogate keys must also be traversed
+    // by both Data and Inspect walks so nested taint cannot hide behind an
+    // unpaired surrogate property name.
+    for edges in [ReachableEdges::Data, ReachableEdges::Inspect] {
+        let mut core = core();
+        let outer = core.alloc_object_with_prototype(None).unwrap();
+        let inner = core.alloc_object_with_prototype(None).unwrap();
+        core.set_object_property(inner, "secret".into(), Value::str("classified"))
+            .unwrap();
+        core.set_own_property_label(inner, "secret", &Label::Secret)
+            .unwrap();
+        let exact_key = RuntimePropertyKey::String(JsString::from_code_units(&[0xd800]));
+        core.set_object_runtime_property(outer, exact_key, Value::Object(inner))
+            .unwrap();
+        core.observe_reachable_value(&Value::Object(outer), edges)
+            .unwrap();
+        assert_eq!(
+            core.active_inline_callback_context_label,
+            Some(Label::Secret),
+            "edges={edges:?}: lone-surrogate child object taint must be observed"
         );
         assert_accounted(&core, 0);
     }

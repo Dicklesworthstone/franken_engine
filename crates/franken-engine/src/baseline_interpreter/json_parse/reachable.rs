@@ -350,7 +350,7 @@ impl InterpreterCore {
         }
         match edges {
             ReachableEdges::Data => {
-                for value in heap_object.properties.values_unordered() {
+                for value in heap_object.properties.all_data_values() {
                     if let Value::Object(child) = value {
                         visit(ReachableNode::Object(*child))?;
                     }

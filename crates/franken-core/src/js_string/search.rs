@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use super::{JsString, Text, access, search_utf16_units};
+use super::{ComplexText, JsString, access, search_utf16_units};
 
 mod chunks;
 
@@ -160,13 +160,16 @@ impl Iterator for ReverseUnits {
                 n -= length;
             };
             let length = part.utf16_len();
-            match part.utf8 {
-                Text::Flat(text) => {
+            match part.utf8.into_flat_or_concat() {
+                Ok(text) => {
                     self.byte_end = text.len();
                     self.leaf = Some(text);
                     self.units_left = length;
                 }
-                Text::Concat(node) => {
+                Err(complex) => {
+                    let ComplexText::Concat { node, .. } = complex.as_ref() else {
+                        unreachable!("into_flat_or_concat only yields Err for Concat");
+                    };
                     #[cfg(test)]
                     {
                         self.visited_nodes += 1;

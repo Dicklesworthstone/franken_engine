@@ -57,7 +57,7 @@ fn successful_unicode_searches_keep_utf16_offsets_and_unjoined_backing() {
     assert_eq!(value.utf16_last_index_of(&needle, usize::MAX), Some(12_289));
     assert_eq!(value.utf16_last_index_of(&needle, 12_288), Some(8192));
     assert_eq!(value.utf16_last_index_of(&needle, 8191), None);
-    let Text::Concat(node) = &value.utf8 else {
+    let Some(node) = value.utf8.concat_node() else {
         panic!("expected rope")
     };
     assert!(node.joined.get().is_none());

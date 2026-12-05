@@ -11,7 +11,7 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use super::{JsString, Text, access};
+use super::{ComplexText, JsString, access};
 
 const INLINE_PATTERN_BYTES: usize = 64;
 
@@ -22,9 +22,9 @@ pub(super) fn pattern(needle: &JsString) -> Option<Cow<'_, str>> {
     if !needle.is_well_formed() || needle.is_empty() {
         return None;
     }
-    match &needle.utf8 {
-        Text::Flat(text) => Some(Cow::Borrowed(text)),
-        Text::Concat(node) => {
+    match needle.utf8.concat_node() {
+        None => Some(Cow::Borrowed(needle.utf8.as_str())),
+        Some(node) => {
             if let Some(text) = node.joined.get() {
                 return Some(Cow::Borrowed(text));
             }
@@ -318,9 +318,12 @@ impl Iterator for Leaves {
             {
                 self.visited += 1;
             }
-            let text = match part.utf8 {
-                Text::Flat(text) => text,
-                Text::Concat(node) => {
+            let text = match part.utf8.into_flat_or_concat() {
+                Ok(text) => text,
+                Err(complex) => {
+                    let ComplexText::Concat { node, .. } = complex.as_ref() else {
+                        unreachable!("into_flat_or_concat only yields Err for Concat");
+                    };
                     if let Some(text) = node.joined.get() {
                         Arc::clone(text)
                     } else if let Some([left, right]) = node.parts() {

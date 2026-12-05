@@ -9,7 +9,7 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::sync::Arc;
 
-use super::Text;
+use super::{ComplexText, Text};
 
 /// Compare the common byte extent of two well-formed strings in UTF-16 order.
 /// Equal UTF-8 prefixes need no decoding. At the first different byte, both
@@ -67,16 +67,19 @@ fn cmp_utf16_common_prefix(left: &str, right: &str) -> Ordering {
 impl Text {
     pub(super) fn shares_storage(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Flat(left), Self::Flat(right)) => Arc::ptr_eq(left, right),
-            (Self::Concat(left), Self::Concat(right)) => Arc::ptr_eq(left, right),
+            (Self::Ascii(left), Self::Ascii(right)) => Arc::ptr_eq(left, right),
+            (Self::Complex(left), Self::Complex(right)) => Arc::ptr_eq(left, right),
             _ => false,
         }
     }
 
     pub(super) fn available_flat(&self) -> Option<&Arc<str>> {
         match self {
-            Self::Flat(text) => Some(text),
-            Self::Concat(node) => node.joined.get(),
+            Self::Ascii(text) => Some(text),
+            Self::Complex(complex) => match complex.as_ref() {
+                ComplexText::NonAscii { utf8, .. } | ComplexText::Exact { utf8, .. } => Some(utf8),
+                ComplexText::Concat { node, .. } => node.joined.get(),
+            },
         }
     }
 
@@ -258,25 +261,25 @@ impl ByteCursor {
 
     fn expand_front(&mut self) {
         debug_assert_eq!(self.offset, 0);
-        let Some(Text::Concat(node)) = self.pending.pop() else {
+        let Some(Text::Complex(complex)) = self.pending.pop() else {
+            unreachable!("only an unmaterialized concatenation needs expansion");
+        };
+        let ComplexText::Concat { node, .. } = complex.as_ref() else {
             unreachable!("only an unmaterialized concatenation needs expansion");
         };
         #[cfg(test)]
         {
             self.expanded_nodes += 1;
         }
-        if let Some(joined) = node.joined.get() {
-            self.pending.push(Text::Flat(Arc::clone(joined)));
+        if node.joined.get().is_some() {
+            self.pending.push(Text::Complex(complex));
         } else if let Some([left, right]) = node.parts() {
             self.pending.push(right.utf8);
             self.pending.push(left.utf8);
         } else {
             // Publication can win after the cache check but before parts().
-            self.pending.push(Text::Flat(Arc::clone(
-                node.joined
-                    .get()
-                    .expect("concatenation parts are released only after publication"),
-            )));
+            debug_assert!(node.joined.get().is_some());
+            self.pending.push(Text::Complex(complex));
         }
     }
 
@@ -373,12 +376,12 @@ mod tests {
     fn rope(left: &str, right: &str) -> JsString {
         let left = JsString::from(left);
         let right = JsString::from(right);
-        let shape = left.joined_shape(&right);
-        JsString::joined(left, right, shape)
+        let utf16_len = left.utf16_len() + right.utf16_len();
+        JsString::joined(left, right, utf16_len)
     }
 
     fn assert_unjoined(value: &JsString) {
-        let Text::Concat(node) = &value.utf8 else {
+        let Some(node) = value.utf8.concat_node() else {
             panic!("test requires a rope");
         };
         assert!(node.joined.get().is_none(), "comparison joined a rope");
@@ -387,7 +390,7 @@ mod tests {
     fn assert_tree_unjoined(value: &JsString) {
         let mut pending = vec![value.clone()];
         while let Some(value) = pending.pop() {
-            if let Text::Concat(node) = value.utf8 {
+            if let Some(node) = value.utf8.concat_node() {
                 if node.tree.nodes == 0 {
                     assert!(
                         node.joined.get().is_some(),
@@ -1054,13 +1057,13 @@ mod tests {
 
     #[test]
     fn frontier_preserves_lifo_across_spill_drain_and_refill() {
-        let root = Text::Flat(Arc::from("root"));
+        let root = Text::Ascii(Arc::from("root"));
         let mut frontier = TextFrontier::new(&root);
         let mut expected = vec![root];
         assert_eq!(frontier.overflow.capacity(), 0);
         for round in 0..8 {
             for index in 0..33 {
-                let value = Text::Flat(Arc::from(format!("{round}:{index}")));
+                let value = Text::Ascii(Arc::from(format!("{round}:{index}")));
                 expected.push(value.clone());
                 frontier.push(value);
                 assert_eq!(frontier.last(), expected.last());

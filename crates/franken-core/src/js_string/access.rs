@@ -5,7 +5,7 @@
 
 use std::sync::{Arc, OnceLock};
 
-use super::{JsString, Shape, Text, is_high_surrogate, is_low_surrogate};
+use super::{JsString, Text, is_high_surrogate, is_low_surrogate};
 
 mod fixed_width;
 
@@ -174,9 +174,9 @@ impl SparseIndex {
 
 impl Text {
     fn indexed_boundary(&self, text: &str, position: usize) -> Option<(usize, bool)> {
-        match self {
-            Self::Flat(_) => None,
-            Self::Concat(node) => node.index.boundary(text, position, || node.release_parts()),
+        match self.concat_node() {
+            None => None,
+            Some(node) => node.index.boundary(text, position, || node.release_parts()),
         }
     }
 
@@ -199,7 +199,7 @@ impl Text {
         // A published rope can retain an index reserved from lengths even
         // when its joined contents admit a bounded fringe proof. Keep those
         // cold searches allocation-free; populated indices remain the hot path.
-        if let Self::Concat(node) = self
+        if let Some(node) = self.concat_node()
             && node.index.enabled()
             && node.index.checkpoints.get().is_none()
             && let Some(byte) = ascii_middle_boundary(text, length, position)
@@ -302,7 +302,7 @@ impl JsString {
         unit_index: usize,
         read: impl FnOnce(&JsString, usize) -> R,
     ) -> R {
-        let Text::Concat(root) = &self.utf8 else {
+        let Some(root) = self.utf8.concat_node() else {
             return read(self, unit_index);
         };
         if root.joined.get().is_some() {
@@ -311,7 +311,7 @@ impl JsString {
         let mut piece = self.clone();
         let mut index = unit_index;
         for _ in 0..MAX_INDEX_DESCENT {
-            let Text::Concat(node) = &piece.utf8 else {
+            let Some(node) = piece.utf8.concat_node() else {
                 return read(&piece, index);
             };
             if node.joined.get().is_some() {
@@ -347,14 +347,15 @@ impl JsString {
         if unit_index >= self.utf16_len() {
             return None;
         }
-        self.with_indexed_piece(unit_index, |piece, index| match &piece.shape {
-            Shape::Exact(units) => units.get(index).copied(),
-            Shape::WellFormed { utf16_len } => {
+        self.with_indexed_piece(unit_index, |piece, index| match piece.utf8.exact_units() {
+            Some(units) => units.get(index).copied(),
+            None => {
                 let text = piece.utf8.as_str();
                 if piece.is_ascii_text() {
                     return text.as_bytes().get(index).map(|byte| u16::from(*byte));
                 }
-                let (byte, second) = piece.utf8.utf16_boundary(text, *utf16_len, index);
+                let utf16_len = piece.utf16_len();
+                let (byte, second) = piece.utf8.utf16_boundary(text, utf16_len, index);
                 let scalar = text[byte..].chars().next()?;
                 let mut units = [0; 2];
                 scalar
@@ -372,8 +373,8 @@ impl JsString {
         if unit_index >= self.utf16_len() {
             return None;
         }
-        self.with_indexed_piece(unit_index, |piece, index| match &piece.shape {
-            Shape::Exact(units) => {
+        self.with_indexed_piece(unit_index, |piece, index| match piece.utf8.exact_units() {
+            Some(units) => {
                 // Exact storage already has random access; do not walk its
                 // iterator from zero merely to read one or two units.
                 let first = *units.get(index)?;
@@ -387,12 +388,13 @@ impl JsString {
                 }
                 Some(u32::from(first))
             }
-            Shape::WellFormed { utf16_len } => {
+            None => {
                 let text = piece.utf8.as_str();
                 if piece.is_ascii_text() {
                     return text.as_bytes().get(index).map(|byte| u32::from(*byte));
                 }
-                let (byte, second) = piece.utf8.utf16_boundary(text, *utf16_len, index);
+                let utf16_len = piece.utf16_len();
+                let (byte, second) = piece.utf8.utf16_boundary(text, utf16_len, index);
                 let scalar = u32::from(text[byte..].chars().next()?);
                 Some(if second {
                     0xDC00 + ((scalar - 0x10000) & 0x3FF)
@@ -427,7 +429,7 @@ impl JsString {
     /// Exhaustion falls back on the original root, settling it once instead
     /// of repeatedly walking a deep chain for sequential interior slices.
     fn slice_rope(&self, start: usize, end: usize) -> Option<Self> {
-        let Text::Concat(root) = &self.utf8 else {
+        let Some(root) = self.utf8.concat_node() else {
             return None;
         };
         if root.joined.get().is_some() {
@@ -443,7 +445,7 @@ impl JsString {
             let chunk = if start == 0 && end == piece.utf16_len() {
                 piece.settled()
             } else {
-                if let Text::Concat(node) = &piece.utf8
+                if let Some(node) = piece.utf8.concat_node()
                     && node.joined.get().is_none()
                     && let Some([left, right]) = node.parts()
                 {
@@ -486,16 +488,14 @@ impl JsString {
     /// Keeping this separate prevents the fallback from re-entering the
     /// rope traversal at the same root.
     fn slice_flat(&self, start: usize, end: usize) -> Self {
-        match &self.shape {
-            Shape::WellFormed { .. } if self.is_ascii_text() => Self {
-                utf8: Text::Flat(Arc::from(&self.utf8[start..end])),
-                shape: Shape::WellFormed {
-                    utf16_len: end - start,
-                },
+        match self.utf8.exact_units() {
+            None if self.is_ascii_text() => Self {
+                utf8: Text::Ascii(Arc::from(&self.utf8[start..end])),
             },
-            Shape::WellFormed { utf16_len } => {
+            None => {
+                let utf16_len = self.utf16_len();
                 let text = self.utf8.as_str();
-                let (byte, second) = self.utf8.utf16_boundary(text, *utf16_len, start);
+                let (byte, second) = self.utf8.utf16_boundary(text, utf16_len, start);
                 let rest = &text[byte..];
                 let count = end - start;
                 // `rest` begins at the scalar, including its high half when
@@ -507,12 +507,11 @@ impl JsString {
                     .indexed_boundary(text, end)
                     .map(|(stop, split)| (stop - byte, split))
                     .unwrap_or_else(|| {
-                        utf16_boundary(rest, *utf16_len - start + skipped, count + skipped)
+                        utf16_boundary(rest, utf16_len - start + skipped, count + skipped)
                     });
                 if !second && !split_end {
                     return Self {
                         utf8: Text::well_formed(Arc::from(&rest[..stop]), count),
-                        shape: Shape::WellFormed { utf16_len: count },
                     };
                 }
                 // A split first/last pair proves that the result has a lone
@@ -540,11 +539,10 @@ impl JsString {
                 }
                 let units: Arc<[u16]> = rest.encode_utf16().skip(skipped).take(count).collect();
                 Self {
-                    utf8: Text::Flat(Arc::from(projection)),
-                    shape: Shape::Exact(units),
+                    utf8: Text::exact(Arc::from(projection), units),
                 }
             }
-            Shape::Exact(units) => Self::from_code_units(&units[start..end]),
+            Some(units) => Self::from_code_units(&units[start..end]),
         }
     }
 }
@@ -559,7 +557,7 @@ mod tests {
         let text = "aé中😀".repeat(4096);
         let units: Vec<u16> = text.encode_utf16().collect();
         let value = JsString::from(text);
-        let Text::Concat(node) = &value.utf8 else {
+        let Some(node) = value.utf8.concat_node() else {
             panic!("mixed fixture requires an indexed flat leaf");
         };
         assert_eq!(node.tree.nodes, 0);
@@ -587,7 +585,7 @@ mod tests {
     #[test]
     fn repeated_searches_share_reserved_checkpoints_and_keep_cold_edges_lazy() {
         let value = JsString::from("aé中😀,".repeat(4096));
-        let Text::Concat(node) = &value.utf8 else {
+        let Some(node) = value.utf8.concat_node() else {
             panic!("mixed fixture requires an indexed flat leaf");
         };
         let retained = value.retained_bytes(16);
@@ -657,7 +655,7 @@ mod tests {
             let pattern: Vec<_> = needle.encode_utf16().collect();
             let value = JsString::from(left).concat(&JsString::from(right));
             let _ = value.as_utf8_projection();
-            let Text::Concat(node) = &value.utf8 else {
+            let Some(node) = value.utf8.concat_node() else {
                 panic!("fixture requires a published concatenation");
             };
             assert!(node.joined.get().is_some());
@@ -701,10 +699,10 @@ mod tests {
         let repeats = CONCAT_COPY_MAX_BYTES / 3;
         let small = JsString::from("aé".repeat(repeats));
         assert!(small.utf16_len() >= INDEX_MIN_UNITS);
-        assert!(matches!(&small.utf8, Text::Flat(_)));
+        assert!(small.utf8.concat_node().is_none());
         assert_eq!(small.retained_bytes(16), small.len() as u64 + 16);
         let large = JsString::from("aé".repeat(repeats + 1));
-        let Text::Concat(node) = &large.utf8 else {
+        let Some(node) = large.utf8.concat_node() else {
             panic!("larger mixed leaf should reserve an index");
         };
         assert_eq!(node.tree.nodes, 0);
@@ -712,7 +710,7 @@ mod tests {
     }
 
     fn assert_unjoined(string: &JsString) {
-        let Text::Concat(node) = &string.utf8 else {
+        let Some(node) = string.utf8.concat_node() else {
             panic!("fixture must be a concatenation");
         };
         assert!(
@@ -835,7 +833,7 @@ mod tests {
                 } else {
                     assert_eq!(rope.code_unit_at(index), Some(u16::from(b'x')));
                 }
-                let Text::Concat(node) = &rope.utf8 else {
+                let Some(node) = rope.utf8.concat_node() else {
                     unreachable!()
                 };
                 assert!(node.joined.get().is_some());
@@ -870,7 +868,7 @@ mod tests {
         let left = "a".repeat(1100);
         let right = "\u{1f600}".repeat(300);
         let child = JsString::from(left.as_str()).concat(&JsString::from(right.as_str()));
-        let Text::Concat(node) = &child.utf8 else {
+        let Some(node) = child.utf8.concat_node() else {
             unreachable!()
         };
         // Deterministically schedule the race in Concat::join: its first
@@ -897,7 +895,8 @@ mod tests {
             assert_unjoined(&rope);
         }
         let whole = rope.utf16_slice(0, usize::MAX);
-        let (Text::Concat(original), Text::Concat(sliced)) = (&rope.utf8, &whole.utf8) else {
+        let (Some(original), Some(sliced)) = (rope.utf8.concat_arc(), whole.utf8.concat_arc())
+        else {
             panic!("a whole slice should share its concatenation");
         };
         assert!(Arc::ptr_eq(original, sliced));
@@ -988,7 +987,8 @@ mod tests {
         let covered = a.concat(&b);
         let rope = covered.concat(&c);
         let slice = rope.utf16_slice(0, covered.utf16_len());
-        let (Text::Concat(original), Text::Concat(sliced)) = (&covered.utf8, &slice.utf8) else {
+        let (Some(original), Some(sliced)) = (covered.utf8.concat_arc(), slice.utf8.concat_arc())
+        else {
             panic!("a covered subtree should be shared, not copied");
         };
         assert!(Arc::ptr_eq(original, sliced));
@@ -1013,7 +1013,7 @@ mod tests {
             let start = if prepend { rope.utf16_len() - 2 } else { 1 };
             assert_unjoined(&rope);
             assert_eq!(rope.utf16_slice(start, start + 1).as_str(), Some("x"));
-            let Text::Concat(node) = &rope.utf8 else {
+            let Some(node) = rope.utf8.concat_node() else {
                 unreachable!()
             };
             let joined = node

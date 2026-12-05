@@ -2,8 +2,8 @@ use super::*;
 
 fn rope(left: JsString, right: JsString) -> JsString {
     assert!(left.is_well_formed() && right.is_well_formed());
-    let shape = left.joined_shape(&right);
-    JsString::joined(left, right, shape)
+    let utf16_len = left.utf16_len() + right.utf16_len();
+    JsString::joined(left, right, utf16_len)
 }
 
 fn pair(left: &str, right: &str) -> JsString {
@@ -11,7 +11,7 @@ fn pair(left: &str, right: &str) -> JsString {
 }
 
 fn assert_unjoined(value: &JsString) {
-    let Text::Concat(node) = &value.utf8 else {
+    let Some(node) = value.utf8.concat_node() else {
         panic!("test requires a rope");
     };
     assert!(node.joined.get().is_none(), "search materialized the rope");

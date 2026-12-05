@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use super::{JsString, Text};
+use super::{ComplexText, JsString};
 
 impl JsString {
     /// Borrow the structure of an unresolved concatenation without joining it.
@@ -20,8 +20,8 @@ impl JsString {
     /// causing a join. Children returned before publication remain valid.
     /// Callers walking a tree must bound/charge their own traversal storage.
     pub fn unjoined_concat_children(&self) -> Option<[Self; 2]> {
-        match &self.utf8 {
-            Text::Concat(node) if node.joined.get().is_none() => node.parts(),
+        match self.utf8.concat_node() {
+            Some(node) if node.joined.get().is_none() => node.parts(),
             _ => None,
         }
     }
@@ -189,11 +189,14 @@ impl UnitCursor {
             result = leaf[self.byte..].encode_utf16().fold(result, &mut f);
         }
         while let Some(part) = self.pending.pop() {
-            match part.utf8 {
-                Text::Flat(text) => {
+            match part.utf8.into_flat_or_concat() {
+                Ok(text) => {
                     result = text.encode_utf16().fold(result, &mut f);
                 }
-                Text::Concat(node) => {
+                Err(complex) => {
+                    let ComplexText::Concat { node, .. } = complex.as_ref() else {
+                        unreachable!("into_flat_or_concat only yields Err for Concat");
+                    };
                     if let Some(joined) = node.joined.get() {
                         result = joined.encode_utf16().fold(result, &mut f);
                     } else if let Some([left, right]) = node.parts() {
@@ -235,12 +238,15 @@ impl UnitCursor {
                 n -= length;
             };
             let length = part.utf16_len();
-            match part.utf8 {
-                Text::Flat(text) => {
+            match part.utf8.into_flat_or_concat() {
+                Ok(text) => {
                     self.leaf = Some(text);
                     self.units_left = length;
                 }
-                Text::Concat(node) => {
+                Err(complex) => {
+                    let ComplexText::Concat { node, .. } = complex.as_ref() else {
+                        unreachable!("into_flat_or_concat only yields Err for Concat");
+                    };
                     if let Some(joined) = node.joined.get() {
                         self.leaf = Some(Arc::clone(joined));
                         self.units_left = length;
@@ -271,12 +277,12 @@ mod tests {
         // exercise traversal rather than the concatenation-copy threshold.
         let left = JsString::from(left);
         let right = JsString::from(right);
-        let shape = left.joined_shape(&right);
-        JsString::joined(left, right, shape)
+        let utf16_len = left.utf16_len() + right.utf16_len();
+        JsString::joined(left, right, utf16_len)
     }
 
     fn assert_unjoined(value: &JsString) {
-        if let Text::Concat(node) = &value.utf8 {
+        if let Some(node) = value.utf8.concat_node() {
             assert!(node.joined.get().is_none(), "iteration joined a rope");
         } else {
             panic!("test requires a rope");
@@ -310,14 +316,15 @@ mod tests {
     fn unjoined_children_share_a_large_logical_dag_without_copying_it() {
         let mut value = rope(&"x".repeat(1024), &"y".repeat(1024));
         for _ in 0..16 {
-            let shape = value.joined_shape(&value);
-            value = JsString::joined(value.clone(), value, shape);
+            let utf16_len = value.utf16_len() + value.utf16_len();
+            value = JsString::joined(value.clone(), value, utf16_len);
         }
         let [left, right] = value.unjoined_concat_children().unwrap();
         assert_eq!(value.len(), 128 * 1024 * 1024);
         assert_eq!(left.len(), 64 * 1024 * 1024);
         assert_eq!(left.utf16_len(), right.utf16_len());
-        let (Text::Concat(left_node), Text::Concat(right_node)) = (&left.utf8, &right.utf8) else {
+        let (Some(left_node), Some(right_node)) = (left.utf8.concat_arc(), right.utf8.concat_arc())
+        else {
             panic!("children must retain their shared concatenation backing");
         };
         assert!(Arc::ptr_eq(left_node, right_node));

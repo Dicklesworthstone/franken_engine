@@ -130,7 +130,7 @@ fn deferred_matching_remains_connected_to_exact_rope_search() {
             value.utf16_last_index_of(&needle, usize::MAX),
             Some(word.encode_utf16().count() + 2)
         );
-        let Text::Concat(node) = &value.utf8 else {
+        let Some(node) = value.utf8.concat_node() else {
             panic!("expected rope")
         };
         assert!(node.joined.get().is_none());

@@ -1,12 +1,12 @@
 use super::*;
 
 fn rope(left: JsString, right: JsString) -> JsString {
-    let shape = left.joined_shape(&right);
-    JsString::joined(left, right, shape)
+    let utf16_len = left.utf16_len() + right.utf16_len();
+    JsString::joined(left, right, utf16_len)
 }
 
 fn unjoined(text: &JsString) {
-    let Text::Concat(node) = &text.utf8 else {
+    let Some(node) = text.utf8.concat_node() else {
         panic!("expected rope")
     };
     assert!(

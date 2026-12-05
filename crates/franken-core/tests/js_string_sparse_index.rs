@@ -17,7 +17,7 @@ fn expected_point(units: &[u16], index: usize) -> Option<u32> {
 
 #[test]
 fn mixed_width_reads_match_every_utf16_offset_and_checkpoint_alignment() {
-    assert_eq!(std::mem::size_of::<JsString>(), 32);
+    assert_eq!(std::mem::size_of::<JsString>(), 16);
     for shift in 0..65 {
         let text = format!("{}{}", "a".repeat(shift), "aé中😀𐀀\u{ffff}".repeat(160));
         let units: Vec<u16> = text.encode_utf16().collect();

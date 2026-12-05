@@ -104,18 +104,23 @@ const WTF16_MAP_KEY: &str = "$wtf16";
 /// Interpreter string payload: UTF-8 fast path plus exact UTF-16 code units
 /// when (and only when) the content contains a lone surrogate.
 ///
+/// Stored in 16 bytes: flat ASCII strings live directly in `Text::Ascii(Arc<str>)`
+/// (`utf16_len == len()` with zero extra indirection or allocation), while
+/// non-ASCII flat strings, lazy concatenation ropes / sparsely-indexed leaves,
+/// and lone-surrogate exact-code-unit strings share a single thin
+/// `Arc<ComplexText>` packed into `Arc<str>`'s null niche.
+///
 /// See the module docs for the canonical invariant and the equality /
 /// ordering / serialization contracts.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone)]
 pub struct JsString {
-    /// UTF-8 projection. Exact when `shape` is `WellFormed`; the
-    /// `String::from_utf16_lossy` projection otherwise.
+    /// 16-byte compact UTF-8 / shape representation.
     utf8: Text,
-    shape: Shape,
 }
 
-// Value stays 40 bytes only while JsString stays 32.
-const _: () = assert!(std::mem::size_of::<JsString>() == 32);
+// Keep JsString compact at 16 bytes (down from 32B) so Value and string-bearing
+// tables stay dense in L1/L2 cache.
+const _: () = assert!(std::mem::size_of::<JsString>() == 16);
 
 /// Concatenations shorter than this many UTF-8 bytes are copied into one
 /// buffer; so is an append whose result's last piece stays within it, and a
@@ -127,19 +132,31 @@ const CONCAT_COPY_MAX_BYTES: usize = 1024;
 /// Bytes one concatenation node occupies, with its `Arc` counters: the cost
 /// per node that [`JsString::retained_bytes`] charges.
 pub const CONCAT_NODE_BYTES: usize =
-    std::mem::size_of::<Concat>() + 2 * std::mem::size_of::<usize>();
+    std::mem::size_of::<ComplexText>() + 2 * std::mem::size_of::<usize>();
 
-/// A [`JsString`]'s UTF-8 bytes: one shared buffer, or two well-formed
-/// strings joined by [`JsString::concat`] whose bytes are copied together the
-/// first time something reads them as one `str` (bd-9vouw.468). `s += piece`
-/// in a loop then copies each piece about once, where one buffer per result
-/// copied the whole accumulated string on every append. 16 bytes, as
-/// `Arc<str>` was: the `Concat` pointer sits beside the `Flat` pointer's
-/// niche.
+/// Compact 16-byte backing for [`JsString`]:
+/// - `Ascii(Arc<str>)` for flat well-formed ASCII (`utf16_len == bytes.len()`),
+///   keeping the exact `Arc<str>` single-allocation representation.
+/// - `Complex(Arc<ComplexText>)` for non-ASCII flat strings, lazy concatenation
+///   ropes / indexed flat leaves, and lone-surrogate exact-unit strings.
+///
+/// 16 bytes total: the thin `Complex` `Arc` sits beside `Ascii`'s null niche.
 #[derive(Clone)]
 enum Text {
-    Flat(Arc<str>),
-    Concat(Arc<Concat>),
+    Ascii(Arc<str>),
+    Complex(Arc<ComplexText>),
+}
+
+/// Out-of-line representation for non-ASCII flat strings, concatenation ropes /
+/// sparsely-indexed flat leaves, and lone-surrogate strings.
+enum ComplexText {
+    /// Well-formed flat non-ASCII string (`utf16_len != utf8.len()`).
+    NonAscii { utf8: Arc<str>, utf16_len: usize },
+    /// Well-formed concatenation rope node or sparsely-indexed flat leaf.
+    Concat { node: Concat, utf16_len: usize },
+    /// String containing >= 1 unpaired UTF-16 surrogate: `utf8` is the U+FFFD
+    /// lossy projection and `units` are the exact UTF-16 code units.
+    Exact { utf8: Arc<str>, units: Arc<[u16]> },
 }
 
 /// Two well-formed strings joined, with what readers and memory accounting
@@ -175,13 +192,13 @@ pub struct ConcatParts {
 impl ConcatParts {
     /// The counts for a node over `left` and `right`.
     fn joining(left: &JsString, right: &JsString) -> Self {
-        let [left, right] = [left, right].map(|part| match &part.utf8 {
-            Text::Flat(text) => Self {
+        let [left, right] = [left, right].map(|part| match part.utf8.concat_node() {
+            None => Self {
                 nodes: 0,
                 pieces: 1,
-                piece_bytes: text.len(),
+                piece_bytes: part.utf8.len(),
             },
-            Text::Concat(node) => node.tree,
+            Some(node) => node.tree,
         });
         Self {
             nodes: left.nodes.saturating_add(right.nodes).saturating_add(1),
@@ -192,19 +209,70 @@ impl ConcatParts {
 }
 
 impl Text {
-    /// Reuse the thin Arc carrier for indexed flat leaves without widening
-    /// JsString or Value. Ordinary short, ASCII and three-byte BMP text keeps
-    /// its original flat representation.
+    #[inline]
+    pub(super) fn concat_node(&self) -> Option<&Concat> {
+        match self {
+            Self::Complex(complex) => match complex.as_ref() {
+                ComplexText::Concat { node, .. } => Some(node),
+                ComplexText::NonAscii { .. } | ComplexText::Exact { .. } => None,
+            },
+            Self::Ascii(_) => None,
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn concat_arc(&self) -> Option<&Arc<ComplexText>> {
+        match self {
+            Self::Complex(complex) if matches!(complex.as_ref(), ComplexText::Concat { .. }) => {
+                Some(complex)
+            }
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(super) fn exact_units(&self) -> Option<&Arc<[u16]>> {
+        match self {
+            Self::Complex(complex) => match complex.as_ref() {
+                ComplexText::Exact { units, .. } => Some(units),
+                ComplexText::NonAscii { .. } | ComplexText::Concat { .. } => None,
+            },
+            Self::Ascii(_) => None,
+        }
+    }
+
+    #[inline]
+    pub(super) fn into_flat_or_concat(self) -> Result<Arc<str>, Arc<ComplexText>> {
+        match self {
+            Self::Ascii(text) => Ok(text),
+            Self::Complex(complex) => match complex.as_ref() {
+                ComplexText::NonAscii { utf8, .. } | ComplexText::Exact { utf8, .. } => {
+                    Ok(Arc::clone(utf8))
+                }
+                ComplexText::Concat { .. } => Err(complex),
+            },
+        }
+    }
+
+    /// Reuse the thin Arc carrier for non-ASCII leaves and indexed flat leaves
+    /// without widening JsString or Value. Ordinary ASCII strings keep the
+    /// inline `Arc<str>` representation with zero extra indirection.
     #[inline]
     fn well_formed(text: Arc<str>, utf16_len: usize) -> Self {
-        // Mirror `access::SparseIndex::for_text`: short/copy-sized, ASCII, and
+        if text.len() == utf16_len {
+            return Self::Ascii(text);
+        }
+        // Mirror `access::SparseIndex::for_text`: short/copy-sized and
         // pure 3-byte BMP strings never allocate a sparse UTF-16 index.
         if text.len() <= CONCAT_COPY_MAX_BYTES
             || utf16_len < 512
-            || text.len() == utf16_len
             || utf16_len.checked_mul(3) == Some(text.len())
         {
-            return Self::Flat(text);
+            return Self::Complex(Arc::new(ComplexText::NonAscii {
+                utf8: text,
+                utf16_len,
+            }));
         }
         Self::well_formed_slow(text, utf16_len)
     }
@@ -213,36 +281,47 @@ impl Text {
     fn well_formed_slow(text: Arc<str>, utf16_len: usize) -> Self {
         let index = access::SparseIndex::for_text(&text, utf16_len);
         if !index.enabled() {
-            return Self::Flat(text);
+            return Self::Complex(Arc::new(ComplexText::NonAscii {
+                utf8: text,
+                utf16_len,
+            }));
         }
         let byte_len = text.len();
         let index_bytes = CONCAT_NODE_BYTES.saturating_add(index.reserved_bytes());
-        Self::Concat(Arc::new(Concat {
-            parts: Mutex::new(None),
-            byte_len,
-            tree: ConcatParts {
-                nodes: 0,
-                pieces: 1,
-                piece_bytes: byte_len,
+        Self::Complex(Arc::new(ComplexText::Concat {
+            node: Concat {
+                parts: Mutex::new(None),
+                byte_len,
+                tree: ConcatParts {
+                    nodes: 0,
+                    pieces: 1,
+                    piece_bytes: byte_len,
+                },
+                joined: OnceLock::from(text),
+                index,
+                index_bytes,
             },
-            joined: OnceLock::from(text),
-            index,
-            index_bytes,
+            utf16_len,
         }))
     }
 
+    #[inline]
+    fn exact(utf8: Arc<str>, units: Arc<[u16]>) -> Self {
+        Self::Complex(Arc::new(ComplexText::Exact { utf8, units }))
+    }
+
     fn index_bytes(&self) -> usize {
-        match self {
-            Self::Flat(_) => 0,
-            Self::Concat(node) => node.index_bytes,
+        match self.concat_node() {
+            None => 0,
+            Some(node) => node.index_bytes,
         }
     }
 
     /// A single buffer, including one carrying a sparse UTF-16 index.
     fn is_leaf(&self) -> bool {
-        match self {
-            Self::Flat(_) => true,
-            Self::Concat(node) => node.tree.nodes == 0,
+        match self.concat_node() {
+            None => true,
+            Some(node) => node.tree.nodes == 0,
         }
     }
 
@@ -250,8 +329,11 @@ impl Text {
     #[inline]
     fn len(&self) -> usize {
         match self {
-            Self::Flat(text) => text.len(),
-            Self::Concat(node) => node.byte_len,
+            Self::Ascii(text) => text.len(),
+            Self::Complex(complex) => match complex.as_ref() {
+                ComplexText::NonAscii { utf8, .. } | ComplexText::Exact { utf8, .. } => utf8.len(),
+                ComplexText::Concat { node, .. } => node.byte_len,
+            },
         }
     }
 
@@ -263,21 +345,24 @@ impl Text {
     #[inline]
     fn as_str(&self) -> &str {
         match self {
-            Self::Flat(text) => text,
-            Self::Concat(node) => node.joined_text(),
+            Self::Ascii(text) => text,
+            Self::Complex(complex) => match complex.as_ref() {
+                ComplexText::NonAscii { utf8, .. } | ComplexText::Exact { utf8, .. } => utf8,
+                ComplexText::Concat { node, .. } => node.joined_text(),
+            },
         }
     }
 
     /// The same bytes, as one buffer when this concatenation was already
     /// joined, so a new node does not keep the old one alive.
     fn settled(&self, utf16_len: usize) -> Self {
-        match self {
-            Self::Concat(node) if node.tree.nodes == 0 => self.clone(),
-            Self::Concat(node) => match node.joined.get() {
+        match self.concat_node() {
+            Some(node) if node.tree.nodes == 0 => self.clone(),
+            Some(node) => match node.joined.get() {
                 Some(joined) => Self::well_formed(Arc::clone(joined), utf16_len),
                 None => self.clone(),
             },
-            Self::Flat(_) => self.clone(),
+            None => self.clone(),
         }
     }
 }
@@ -295,7 +380,7 @@ impl PartialEq for Text {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Flat(left), Self::Flat(right)) => {
+            (Self::Ascii(left), Self::Ascii(right)) => {
                 Arc::ptr_eq(left, right) || left.as_bytes() == right.as_bytes()
             }
             _ => self.len() == other.len() && self.cmp_streaming(other).is_eq(),
@@ -316,7 +401,7 @@ impl Ord for Text {
     #[inline]
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         match (self, other) {
-            (Self::Flat(left), Self::Flat(right)) => {
+            (Self::Ascii(left), Self::Ascii(right)) => {
                 if Arc::ptr_eq(left, right) {
                     std::cmp::Ordering::Equal
                 } else {
@@ -331,6 +416,88 @@ impl Ord for Text {
 impl fmt::Debug for Text {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+impl PartialEq for JsString {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.utf8, &other.utf8) {
+            (Text::Ascii(left), Text::Ascii(right)) => {
+                Arc::ptr_eq(left, right) || left.as_bytes() == right.as_bytes()
+            }
+            (Text::Complex(left), Text::Complex(right)) if Arc::ptr_eq(left, right) => true,
+            (Text::Ascii(left), Text::Complex(right)) => match right.as_ref() {
+                ComplexText::Concat { node, utf16_len }
+                    if *utf16_len == node.byte_len && node.byte_len == left.len() =>
+                {
+                    other.utf8.eq_str_streaming(left)
+                }
+                _ => false,
+            },
+            (Text::Complex(left), Text::Ascii(right)) => match left.as_ref() {
+                ComplexText::Concat { node, utf16_len }
+                    if *utf16_len == node.byte_len && node.byte_len == right.len() =>
+                {
+                    self.utf8.eq_str_streaming(right)
+                }
+                _ => false,
+            },
+            (Text::Complex(left), Text::Complex(right)) => match (left.as_ref(), right.as_ref()) {
+                (
+                    ComplexText::Exact {
+                        units: left_units, ..
+                    },
+                    ComplexText::Exact {
+                        units: right_units, ..
+                    },
+                ) => {
+                    Arc::ptr_eq(left_units, right_units)
+                        || left_units.as_ref() == right_units.as_ref()
+                }
+                (ComplexText::Exact { .. }, _) | (_, ComplexText::Exact { .. }) => false,
+                _ => {
+                    self.utf16_len() == other.utf16_len()
+                        && self.utf8.len() == other.utf8.len()
+                        && self.utf8.cmp_streaming(&other.utf8).is_eq()
+                }
+            },
+        }
+    }
+}
+
+impl Eq for JsString {}
+
+impl PartialOrd for JsString {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for JsString {
+    #[inline]
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        match (&self.utf8, &other.utf8) {
+            (Text::Ascii(left), Text::Ascii(right)) => {
+                if Arc::ptr_eq(left, right) {
+                    std::cmp::Ordering::Equal
+                } else {
+                    left.as_bytes().cmp(right.as_bytes())
+                }
+            }
+            (Text::Complex(left), Text::Complex(right)) if Arc::ptr_eq(left, right) => {
+                std::cmp::Ordering::Equal
+            }
+            _ => self.utf8.cmp(&other.utf8).then_with(|| {
+                match (self.utf8.exact_units(), other.utf8.exact_units()) {
+                    (None, None) => std::cmp::Ordering::Equal,
+                    (None, Some(_)) => std::cmp::Ordering::Less,
+                    (Some(_), None) => std::cmp::Ordering::Greater,
+                    (Some(left_units), Some(right_units)) => left_units.cmp(right_units),
+                }
+            }),
+        }
     }
 }
 
@@ -415,10 +582,15 @@ impl Concat {
         }
         while let Some(part) = pending.pop() {
             match &part.utf8 {
-                Text::Flat(flat) => text.push_str(flat),
-                Text::Concat(node) => match node.joined.get() {
-                    Some(joined) => text.push_str(joined),
-                    None => node.queue_parts_or_joined(&mut text, &mut pending),
+                Text::Ascii(flat) => text.push_str(flat),
+                Text::Complex(complex) => match complex.as_ref() {
+                    ComplexText::NonAscii { utf8, .. } | ComplexText::Exact { utf8, .. } => {
+                        text.push_str(utf8);
+                    }
+                    ComplexText::Concat { node, .. } => match node.joined.get() {
+                        Some(joined) => text.push_str(joined),
+                        None => node.queue_parts_or_joined(&mut text, &mut pending),
+                    },
                 },
             }
         }
@@ -426,20 +598,24 @@ impl Concat {
     }
 }
 
-impl Drop for Concat {
+impl Drop for ComplexText {
     /// Releases a chain of uniquely owned nodes one at a time; the recursive
     /// drop glue would overflow the stack on a long append chain.
     fn drop(&mut self) {
+        let Self::Concat { node, .. } = self else {
+            return;
+        };
         let mut pending: Vec<[JsString; 2]> = Vec::new();
-        let mut next = self
+        let mut next = node
             .parts
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
         while let Some(parts) = next {
             for part in parts {
-                if let Text::Concat(node) = part.utf8
-                    && let Some(mut node) = Arc::into_inner(node)
+                if let Text::Complex(complex) = part.utf8
+                    && let Some(mut complex) = Arc::into_inner(complex)
+                    && let ComplexText::Concat { node, .. } = &mut complex
                     && let Some(inner) = node
                         .parts
                         .get_mut()
@@ -454,30 +630,13 @@ impl Drop for Concat {
     }
 }
 
-/// What a [`JsString`]'s UTF-8 bytes cannot tell in constant time. It is
-/// 16 bytes, as `Option<Arc<[u16]>>` was: the length sits beside the `Arc`
-/// pointer's niche. `WellFormed` is declared first so the derived order
-/// still puts well-formed content before exact units, as `None` did.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-enum Shape {
-    /// No lone surrogate: `utf8` is exact, and has this many UTF-16 code
-    /// units. It equals `utf8.len()` exactly when the text is ASCII.
-    WellFormed { utf16_len: usize },
-    /// The exact code units, at least one of them an unpaired surrogate.
-    Exact(Arc<[u16]>),
-}
-
 // Preserve the historical Debug shape (`utf8`, `units`): the cached length
 // is derived metadata, not an observable.
 impl fmt::Debug for JsString {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let units = match &self.shape {
-            Shape::WellFormed { .. } => None,
-            Shape::Exact(units) => Some(units),
-        };
         f.debug_struct("JsString")
             .field("utf8", &self.utf8)
-            .field("units", &units)
+            .field("units", &self.utf8.exact_units())
             .finish()
     }
 }
@@ -493,8 +652,7 @@ impl JsString {
     #[inline]
     pub fn empty() -> Self {
         Self {
-            utf8: Text::Flat(Self::empty_utf8()),
-            shape: Shape::WellFormed { utf16_len: 0 },
+            utf8: Text::Ascii(Self::empty_utf8()),
         }
     }
 
@@ -503,16 +661,16 @@ impl JsString {
     /// that starts a character is one unit and a four-byte lead (a
     /// supplementary character) one more.
     fn well_formed(utf8: Arc<str>) -> Self {
-        let utf16_len = if utf8.is_ascii() {
-            utf8.len()
-        } else {
-            utf8.bytes().fold(0, |count, byte| {
-                count + usize::from(byte & 0xC0 != 0x80) + usize::from(byte >= 0xF0)
-            })
-        };
+        if utf8.is_ascii() {
+            return Self {
+                utf8: Text::Ascii(utf8),
+            };
+        }
+        let utf16_len = utf8.bytes().fold(0, |count, byte| {
+            count + usize::from(byte & 0xC0 != 0x80) + usize::from(byte >= 0xF0)
+        });
         Self {
             utf8: Text::well_formed(utf8, utf16_len),
-            shape: Shape::WellFormed { utf16_len },
         }
     }
 
@@ -524,26 +682,30 @@ impl JsString {
         match String::from_utf16(units) {
             Ok(text) => Self {
                 utf8: Text::well_formed(Arc::from(text), units.len()),
-                shape: Shape::WellFormed {
-                    utf16_len: units.len(),
-                },
             },
             Err(_) => Self {
-                utf8: Text::Flat(Arc::from(String::from_utf16_lossy(units))),
-                shape: Shape::Exact(Arc::from(units)),
+                utf8: Text::exact(Arc::from(String::from_utf16_lossy(units)), Arc::from(units)),
             },
         }
     }
 
     /// True when the content is well-formed UTF-16 (no lone surrogates), in
     /// which case the UTF-8 projection is exact.
+    #[inline]
     pub fn is_well_formed(&self) -> bool {
-        matches!(self.shape, Shape::WellFormed { .. })
+        self.utf8.exact_units().is_none()
     }
 
     /// True when the content is ASCII: one UTF-16 unit per UTF-8 byte.
+    #[inline]
     fn is_ascii_text(&self) -> bool {
-        matches!(self.shape, Shape::WellFormed { utf16_len } if utf16_len == self.utf8.len())
+        match &self.utf8 {
+            Text::Ascii(_) => true,
+            Text::Complex(complex) => match complex.as_ref() {
+                ComplexText::Concat { node, utf16_len } => *utf16_len == node.byte_len,
+                ComplexText::NonAscii { .. } | ComplexText::Exact { .. } => false,
+            },
+        }
     }
 
     /// Exact `&str` view, available only for well-formed content. Callers
@@ -551,14 +713,19 @@ impl JsString {
     /// [`JsString::as_utf8_projection`] instead.
     #[inline]
     pub fn as_str(&self) -> Option<&str> {
-        match self.shape {
-            Shape::WellFormed { .. } => Some(self.utf8.as_str()),
-            Shape::Exact(_) => None,
+        match &self.utf8 {
+            Text::Ascii(text) => Some(text),
+            Text::Complex(complex) => match complex.as_ref() {
+                ComplexText::NonAscii { utf8, .. } => Some(utf8),
+                ComplexText::Concat { node, .. } => Some(node.joined_text()),
+                ComplexText::Exact { .. } => None,
+            },
         }
     }
 
     /// The UTF-8 projection: exact for well-formed content, lossy
     /// (lone surrogates → U+FFFD) otherwise.
+    #[inline]
     pub fn as_utf8_projection(&self) -> &str {
         &self.utf8
     }
@@ -571,19 +738,30 @@ impl JsString {
     /// projection's units.
     #[inline]
     pub fn encode_utf16(&self) -> CodeUnits<'_> {
-        CodeUnits {
-            inner: match &self.shape {
-                Shape::WellFormed { .. } if matches!(&self.utf8, Text::Concat(node) if node.joined.get().is_none()) => {
-                    CodeUnitsInner::Rope(rope_units::RopeUnits::new(self))
+        let (inner, remaining) = match &self.utf8 {
+            Text::Ascii(text) => (CodeUnitsInner::Ascii(text.as_bytes().iter()), text.len()),
+            Text::Complex(complex) => match complex.as_ref() {
+                ComplexText::NonAscii { utf8, utf16_len } => {
+                    (CodeUnitsInner::WellFormed(utf8.encode_utf16()), *utf16_len)
                 }
-                Shape::WellFormed { .. } if self.is_ascii_text() => {
-                    CodeUnitsInner::Ascii(self.utf8.as_bytes().iter())
+                ComplexText::Concat { node, utf16_len } => {
+                    let inner = if let Some(joined) = node.joined.get() {
+                        if *utf16_len == node.byte_len {
+                            CodeUnitsInner::Ascii(joined.as_bytes().iter())
+                        } else {
+                            CodeUnitsInner::WellFormed(joined.encode_utf16())
+                        }
+                    } else {
+                        CodeUnitsInner::Rope(rope_units::RopeUnits::new(self))
+                    };
+                    (inner, *utf16_len)
                 }
-                Shape::WellFormed { .. } => CodeUnitsInner::WellFormed(self.utf8.encode_utf16()),
-                Shape::Exact(units) => CodeUnitsInner::Exact(units.iter().copied()),
+                ComplexText::Exact { units, .. } => {
+                    (CodeUnitsInner::Exact(units.iter().copied()), units.len())
+                }
             },
-            remaining: self.utf16_len(),
-        }
+        };
+        CodeUnits { inner, remaining }
     }
 
     /// Exact UTF-16 code units, collected.
@@ -631,9 +809,9 @@ impl JsString {
     /// Content with lone surrogates uses the same `$wtf16` tag as serde and
     /// records every exact UTF-16 code unit as an unsigned integer.
     pub fn canonical_value(&self) -> CanonicalValue {
-        match &self.shape {
-            Shape::WellFormed { .. } => CanonicalValue::String(self.utf8.to_string()),
-            Shape::Exact(units) => {
+        match self.utf8.exact_units() {
+            None => CanonicalValue::String(self.utf8.to_string()),
+            Some(units) => {
                 let mut map = BTreeMap::new();
                 map.insert(
                     WTF16_MAP_KEY.to_string(),
@@ -655,9 +833,14 @@ impl JsString {
     /// its length (bd-9vouw.403, bd-9vouw.467).
     #[inline]
     pub fn utf16_len(&self) -> usize {
-        match &self.shape {
-            Shape::WellFormed { utf16_len } => *utf16_len,
-            Shape::Exact(units) => units.len(),
+        match &self.utf8 {
+            Text::Ascii(text) => text.len(),
+            Text::Complex(complex) => match complex.as_ref() {
+                ComplexText::NonAscii { utf16_len, .. } | ComplexText::Concat { utf16_len, .. } => {
+                    *utf16_len
+                }
+                ComplexText::Exact { units, .. } => units.len(),
+            },
         }
     }
 
@@ -679,10 +862,10 @@ impl JsString {
     /// The concatenation nodes and pieces this string was built from; all
     /// zero for a flat string.
     pub fn concat_parts(&self) -> ConcatParts {
-        match &self.utf8 {
-            Text::Flat(_) => ConcatParts::default(),
-            Text::Concat(node) if node.tree.nodes == 0 => ConcatParts::default(),
-            Text::Concat(node) => node.tree,
+        match self.utf8.concat_node() {
+            None => ConcatParts::default(),
+            Some(node) if node.tree.nodes == 0 => ConcatParts::default(),
+            Some(node) => node.tree,
         }
     }
 
@@ -698,9 +881,9 @@ impl JsString {
     /// first indexed access therefore cannot increase retained memory.
     pub fn retained_bytes(&self, buffer_base_bytes: u64) -> u64 {
         let to_u64 = |count: usize| u64::try_from(count).unwrap_or(u64::MAX);
-        match &self.utf8 {
-            Text::Flat(text) => buffer_base_bytes.saturating_add(to_u64(text.len())),
-            Text::Concat(node) => to_u64(node.tree.nodes)
+        match self.utf8.concat_node() {
+            None => buffer_base_bytes.saturating_add(to_u64(self.utf8.len())),
+            Some(node) => to_u64(node.tree.nodes)
                 .saturating_mul(to_u64(CONCAT_NODE_BYTES))
                 .saturating_add(to_u64(node.tree.pieces).saturating_mul(buffer_base_bytes))
                 .saturating_add(to_u64(node.tree.piece_bytes))
@@ -730,38 +913,36 @@ impl JsString {
         if other.utf16_len() == 0 {
             return self.clone();
         }
-        if let (Shape::WellFormed { utf16_len: left }, Shape::WellFormed { utf16_len: right }) =
-            (&self.shape, &other.shape)
-        {
-            let shape = Shape::WellFormed {
-                utf16_len: left + right,
-            };
+        if self.is_well_formed() && other.is_well_formed() {
+            let total_utf16 = self.utf16_len() + other.utf16_len();
             if self.utf8.len() + other.utf8.len() < CONCAT_COPY_MAX_BYTES {
-                return Self::copied(self, other, shape);
+                return Self::copied(self, other, total_utf16);
             }
             let (head, tail) = (self.settled(), other.settled());
             // Appending a short piece to a node whose last piece is short:
             // copy the two into a new last piece instead of adding a node.
-            if let Text::Concat(node) = &head.utf8
+            if let Some(node) = head.utf8.concat_node()
                 && tail.utf8.is_leaf()
                 && let Some([first, last]) = node.parts()
                 && last.utf8.is_leaf()
                 && last.utf8.len() + tail.utf8.len() <= CONCAT_COPY_MAX_BYTES
             {
-                let last = Self::copied(&last, &tail, last.joined_shape(&tail));
-                return Self::joined(first, last, shape);
+                let last_utf16 = last.utf16_len() + tail.utf16_len();
+                let last = Self::copied(&last, &tail, last_utf16);
+                return Self::joined(first, last, total_utf16);
             }
             // The mirror case for prepending.
-            if let Text::Concat(node) = &tail.utf8
+            if let Some(node) = tail.utf8.concat_node()
                 && head.utf8.is_leaf()
                 && let Some([first, last]) = node.parts()
                 && first.utf8.is_leaf()
                 && head.utf8.len() + first.utf8.len() <= CONCAT_COPY_MAX_BYTES
             {
-                let first = Self::copied(&head, &first, head.joined_shape(&first));
-                return Self::joined(first, last, shape);
+                let first_utf16 = head.utf16_len() + first.utf16_len();
+                let first = Self::copied(&head, &first, first_utf16);
+                return Self::joined(first, last, total_utf16);
             }
-            return Self::joined(head, tail, shape);
+            return Self::joined(head, tail, total_utf16);
         }
         // Boundary healing can occur only when the left operand ends with an
         // unpaired high surrogate and the right begins with an unpaired low
@@ -770,19 +951,19 @@ impl JsString {
         // the exact backing directly is O(1) and avoids scanning and re-decoding
         // the entire accumulated string on every non-healing append (bd-ufeaw).
         let boundary_heals = matches!(
-            (&self.shape, &other.shape),
-            (Shape::Exact(left), Shape::Exact(right))
+            (self.utf8.exact_units(), other.utf8.exact_units()),
+            (Some(left), Some(right))
                 if left.last().copied().is_some_and(is_high_surrogate)
                     && right.first().copied().is_some_and(is_low_surrogate)
         );
         let mut units: Vec<u16> = Vec::with_capacity(self.utf16_len() + other.utf16_len());
-        match &self.shape {
-            Shape::Exact(left) => units.extend_from_slice(left),
-            Shape::WellFormed { .. } => units.extend(self.encode_utf16()),
+        match self.utf8.exact_units() {
+            Some(left) => units.extend_from_slice(left),
+            None => units.extend(self.encode_utf16()),
         }
-        match &other.shape {
-            Shape::Exact(right) => units.extend_from_slice(right),
-            Shape::WellFormed { .. } => units.extend(other.encode_utf16()),
+        match other.utf8.exact_units() {
+            Some(right) => units.extend_from_slice(right),
+            None => units.extend(other.encode_utf16()),
         }
         if boundary_heals {
             return Self::from_code_units(&units);
@@ -793,8 +974,7 @@ impl JsString {
         utf8.push_str(left_utf8);
         utf8.push_str(right_utf8);
         Self {
-            utf8: Text::Flat(Arc::from(utf8)),
-            shape: Shape::Exact(Arc::from(units)),
+            utf8: Text::exact(Arc::from(utf8), Arc::from(units)),
         }
     }
 
@@ -803,14 +983,6 @@ impl JsString {
     fn settled(&self) -> JsString {
         Self {
             utf8: self.utf8.settled(self.utf16_len()),
-            shape: self.shape.clone(),
-        }
-    }
-
-    /// The shape of two well-formed strings concatenated.
-    fn joined_shape(&self, other: &JsString) -> Shape {
-        Shape::WellFormed {
-            utf16_len: self.utf16_len() + other.utf16_len(),
         }
     }
 
@@ -819,7 +991,7 @@ impl JsString {
     /// Short results (`<= CONCAT_COPY_MAX_BYTES`) assemble in a stack buffer and
     /// materialize directly into one `Arc<str>`, avoiding the intermediate
     /// `String` heap allocation and second copy on every hot `+` concatenation.
-    fn copied(left: &JsString, right: &JsString, shape: Shape) -> JsString {
+    fn copied(left: &JsString, right: &JsString, utf16_len: usize) -> JsString {
         const SMALL_STACK_BYTES: usize = 128;
         let left_str = left.utf8.as_str();
         let right_str = right.utf8.as_str();
@@ -845,22 +1017,24 @@ impl JsString {
             text.push_str(right_str);
             Arc::from(text)
         };
-        let utf16_len = match shape {
-            Shape::WellFormed { utf16_len } => utf16_len,
-            Shape::Exact(_) => left.utf16_len() + right.utf16_len(),
-        };
         Self {
             utf8: Text::well_formed(arc, utf16_len),
-            shape,
         }
     }
 
     /// Two well-formed strings under a concatenation node.
-    fn joined(left: JsString, right: JsString, shape: Shape) -> JsString {
+    fn joined(left: JsString, right: JsString, utf16_len: usize) -> JsString {
         Self {
-            utf8: Text::Concat(Arc::new(Concat::new(left, right))),
-            shape,
+            utf8: Text::Complex(Arc::new(ComplexText::Concat {
+                node: Concat::new(left, right),
+                utf16_len,
+            })),
         }
+    }
+
+    #[cfg(test)]
+    fn joined_shape(&self, other: &JsString) -> usize {
+        self.utf16_len() + other.utf16_len()
     }
 
     /// ES string-iteration elements (the `String.prototype[@@iterator]`
@@ -871,7 +1045,7 @@ impl JsString {
     pub fn code_point_elements(&self) -> Vec<JsString> {
         // Stream UTF-8 scalars directly, or borrow the existing exact backing.
         // Neither case needs a temporary UTF-16 copy of the entire string.
-        let Shape::Exact(units) = &self.shape else {
+        let Some(units) = self.utf8.exact_units() else {
             return self.utf8.chars().map(Self::from).collect();
         };
         let mut elements = Vec::new();
@@ -899,14 +1073,12 @@ impl JsString {
     /// U+1F600 sorts *below* U+FF5A here (0xD83D < 0xFF5A) but above it under
     /// code-point order. (bd-rdnhc)
     pub fn utf16_cmp(&self, other: &JsString) -> std::cmp::Ordering {
-        let shared = match (&self.shape, &other.shape) {
-            (Shape::Exact(left), Shape::Exact(right)) => Arc::ptr_eq(left, right),
-            (Shape::WellFormed { .. }, Shape::WellFormed { .. }) => {
-                self.utf8.shares_storage(&other.utf8)
-            }
-            _ => false,
-        };
-        if shared {
+        if self.utf8.shares_storage(&other.utf8) {
+            return std::cmp::Ordering::Equal;
+        }
+        if let (Some(left), Some(right)) = (self.utf8.exact_units(), other.utf8.exact_units())
+            && Arc::ptr_eq(left, right)
+        {
             return std::cmp::Ordering::Equal;
         }
         if self.is_ascii() && other.is_ascii() {
@@ -939,7 +1111,11 @@ impl JsString {
         if needle_len > haystack_len - from {
             return None;
         }
-        if matches!(&self.utf8, Text::Concat(node) if node.joined.get().is_none()) {
+        if self
+            .utf8
+            .concat_node()
+            .is_some_and(|node| node.joined.get().is_none())
+        {
             if self.is_ascii() && !needle.is_ascii() {
                 return None;
             }
@@ -988,7 +1164,11 @@ impl JsString {
         let start = from.min(haystack_len - needle_len);
         // start <= haystack_len - needle_len, so this cannot overflow.
         let end = start + needle_len;
-        if matches!(&self.utf8, Text::Concat(node) if node.joined.get().is_none()) {
+        if self
+            .utf8
+            .concat_node()
+            .is_some_and(|node| node.joined.get().is_none())
+        {
             if self.is_ascii() && !needle.is_ascii() {
                 return None;
             }
@@ -1137,10 +1317,7 @@ impl From<char> for JsString {
         let mut buffer = [0_u8; 4];
         let text: &str = value.encode_utf8(&mut buffer);
         Self {
-            utf8: Text::Flat(Arc::from(text)),
-            shape: Shape::WellFormed {
-                utf16_len: value.len_utf16(),
-            },
+            utf8: Text::well_formed(Arc::from(text), value.len_utf16()),
         }
     }
 }
@@ -1276,8 +1453,8 @@ impl Serialize for JsString {
     where
         S: Serializer,
     {
-        match &self.shape {
-            Shape::WellFormed { .. } => match self.utf8.available_flat() {
+        match self.utf8.exact_units() {
+            None => match self.utf8.available_flat() {
                 Some(text) => serializer.serialize_str(text),
                 // collect_str lets JSON escape complete UTF-8 leaf chunks
                 // without publishing a joined buffer just for telemetry or
@@ -1285,7 +1462,7 @@ impl Serialize for JsString {
                 // map below; flat strings keep serialize_str's fast path.
                 None => serializer.collect_str(&StreamingText(&self.utf8)),
             },
-            Shape::Exact(units) => {
+            Some(units) => {
                 use serde::ser::SerializeMap;
                 let mut map = serializer.serialize_map(Some(1))?;
                 map.serialize_entry(WTF16_MAP_KEY, units.as_ref())?;
@@ -2056,7 +2233,7 @@ mod tests {
                 JsString::empty()
             );
         }
-        assert_eq!(std::mem::size_of::<JsString>(), 32);
+        assert_eq!(std::mem::size_of::<JsString>(), 16);
     }
 
     #[test]
@@ -2436,8 +2613,8 @@ mod tests {
         let first = JsString::from("y".repeat(2_000));
         let second = JsString::from("z".repeat(2_000));
         let first_count = |text: &JsString| match &text.utf8 {
-            Text::Flat(bytes) => Arc::strong_count(bytes),
-            Text::Concat(_) => 0,
+            Text::Ascii(bytes) => Arc::strong_count(bytes),
+            Text::Complex(_) => 0,
         };
         let built = first.concat(&second);
         assert_eq!(built.concat_parts().nodes, 1);
@@ -2687,5 +2864,69 @@ mod tests {
         assert_eq!(a.cmp(&a_clone), std::cmp::Ordering::Equal);
         assert!(a < b);
         assert!(b > a);
+    }
+
+    #[test]
+    fn compact_16_byte_js_string_preserves_equality_ordering_wire_and_deep_drop() {
+        assert_eq!(std::mem::size_of::<JsString>(), 16);
+
+        // Flat ASCII vs unjoined ASCII rope symmetry.
+        let flat_ascii = JsString::from("a".repeat(2048));
+        let rope_ascii = JsString::from("a".repeat(1024)).concat(&JsString::from("a".repeat(1024)));
+        assert!(matches!(flat_ascii.utf8, Text::Ascii(_)));
+        assert!(rope_ascii.utf8.concat_node().is_some());
+        assert_eq!(flat_ascii, rope_ascii);
+        assert_eq!(rope_ascii, flat_ascii);
+        assert_eq!(flat_ascii.cmp(&rope_ascii), std::cmp::Ordering::Equal);
+        assert_eq!(rope_ascii.cmp(&flat_ascii), std::cmp::Ordering::Equal);
+        assert!(flat_ascii.is_ascii());
+        assert!(rope_ascii.is_ascii());
+
+        // Non-ASCII flat vs unjoined non-ASCII rope symmetry and ASCII inequality.
+        let flat_uni = JsString::from("é😀".repeat(400));
+        let rope_uni = JsString::from("é😀".repeat(200)).concat(&JsString::from("é😀".repeat(200)));
+        assert_eq!(flat_uni, rope_uni);
+        assert_eq!(rope_uni, flat_uni);
+        assert_ne!(flat_ascii, flat_uni);
+        assert_ne!(flat_uni, flat_ascii);
+
+        // Total-order parity across Ascii, NonAscii, Concat, and Exact variants:
+        // projection compares first, then WellFormed < Exact, then exact units.
+        let ascii_z = JsString::from("z");
+        let replacement = JsString::from("\u{FFFD}");
+        let lone_d800 = JsString::from_code_units(&[0xD800]);
+        let lone_d801 = JsString::from_code_units(&[0xD801]);
+        let high_bmp = JsString::from("\u{FFFF}");
+        let ordered = [&ascii_z, &replacement, &lone_d800, &lone_d801, &high_bmp];
+        for (i, left) in ordered.iter().enumerate() {
+            for (j, right) in ordered.iter().enumerate() {
+                assert_eq!(
+                    left.cmp(right),
+                    i.cmp(&j),
+                    "ord mismatch for index {i} vs {j}: {left:?} vs {right:?}"
+                );
+                assert_eq!(left == right, i == j);
+            }
+        }
+
+        // Wire parity for both well-formed and lone-surrogate representations.
+        assert_eq!(serde_json::to_string(&ascii_z).unwrap(), "\"z\"");
+        assert_eq!(
+            serde_json::to_string(&lone_d800).unwrap(),
+            r#"{"$wtf16":[55296]}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<JsString>(r#"{"$wtf16":[55296]}"#).unwrap(),
+            lone_d800
+        );
+
+        // Deep concatenation chain drops iteratively without stack overflow.
+        let chunk = JsString::from("x".repeat(CONCAT_COPY_MAX_BYTES + 1));
+        let mut chain = chunk.clone();
+        for _ in 0..4_000 {
+            chain = chain.concat(&chunk);
+        }
+        assert_eq!(chain.utf16_len(), 4_001 * (CONCAT_COPY_MAX_BYTES + 1));
+        drop(chain);
     }
 }

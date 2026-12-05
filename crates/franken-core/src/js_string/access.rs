@@ -429,9 +429,7 @@ impl JsString {
     /// Exhaustion falls back on the original root, settling it once instead
     /// of repeatedly walking a deep chain for sequential interior slices.
     fn slice_rope(&self, start: usize, end: usize) -> Option<Self> {
-        let Some(root) = self.utf8.concat_node() else {
-            return None;
-        };
+        let root = self.utf8.concat_node()?;
         if root.joined.get().is_some() {
             return None;
         }

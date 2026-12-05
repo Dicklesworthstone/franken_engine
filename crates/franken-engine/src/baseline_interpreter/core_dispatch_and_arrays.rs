@@ -47,7 +47,9 @@ impl InterpreterCore {
         let Some(text) = subject.as_str() else {
             return Ok(None);
         };
-        if self.object_mutation_labels.contains_key(&regexp_id) {
+        if !self.object_mutation_labels.is_empty()
+            && self.object_mutation_labels.contains_key(&regexp_id)
+        {
             return Ok(None);
         }
         let Some(obj) = self.heap.get(regexp_id.0 as usize) else {
@@ -93,7 +95,9 @@ impl InterpreterCore {
             return Ok(None);
         }
         if let Some(proto_id) = regexp_proto {
-            if self.object_mutation_labels.contains_key(&proto_id) {
+            if !self.object_mutation_labels.is_empty()
+                && self.object_mutation_labels.contains_key(&proto_id)
+            {
                 return Ok(None);
             }
             let Some(proto) = self.heap.get(proto_id.0 as usize) else {
@@ -107,9 +111,11 @@ impl InterpreterCore {
             }
             match proto.properties.get("exec") {
                 None => {
-                    if proto.has_deleted_virtual_key(&RuntimePropertyKey::String(JsString::from(
-                        "exec",
-                    ))) {
+                    if !proto.deleted_virtual_keys_is_empty()
+                        && proto.has_deleted_virtual_key(&RuntimePropertyKey::String(
+                            JsString::from("exec"),
+                        ))
+                    {
                         return Ok(None);
                     }
                 }

@@ -481,21 +481,23 @@ fn parser_arena_audit_kinds_cover_nodes_expressions_and_spans() {
             case.id
         );
 
-        if case.tree.body.iter().any(|statement| {
-            !matches!(
-                statement,
-                Statement::Import(_)
-                    | Statement::Export(ExportDeclaration {
-                        kind: ExportKind::NamedClause(_),
-                        ..
-                    })
-            )
-        }) {
-            assert!(
-                kinds.contains(&HandleAuditKind::Expression),
-                "{} should audit expression slots when the source has expressions",
-                case.id
-            );
-        }
+        let has_expressions = case.tree.body.iter().any(|statement| match statement {
+            Statement::Import(_)
+            | Statement::Export(ExportDeclaration {
+                kind: ExportKind::NamedClause(_),
+                ..
+            }) => false,
+            Statement::VariableDeclaration(decl) => decl
+                .declarations
+                .iter()
+                .any(|declarator| declarator.initializer.is_some()),
+            _ => true,
+        });
+        assert_eq!(
+            kinds.contains(&HandleAuditKind::Expression),
+            has_expressions,
+            "{} should audit expression slots iff the source has expressions",
+            case.id
+        );
     }
 }

@@ -835,7 +835,8 @@ fn weakmap_get_has_reject_plain_object_receivers_current() {
         assert!(matches!(
             err,
             InterpreterError::TypeError { expected, got }
-                if expected == "WeakMap" && got == "object"
+                if expected == "WeakMap"
+                    && got == "object without matching weak collection storage"
         ));
     }
 }
@@ -1431,11 +1432,19 @@ fn async_function_throw_rejects_promise_instead_of_aborting_execution() {
         r[3] = Value::AsyncFunction(0);
     });
 
-    let result = core
+    // Under --unhandled-rejections=throw (bd-xzemw), the async call still
+    // rejects its returned Promise instead of aborting synchronously, and
+    // end-of-execution raises the unhandled rejection.
+    let err = core
         .execute(&module)
-        .expect("async throw should reject promise instead of aborting");
-    let Value::Promise(promise_id) = result.value else {
-        panic!("expected promise result, got {:?}", result.value);
+        .expect_err("unhandled rejected async promise raises at end of execution");
+    assert!(matches!(
+        err,
+        InterpreterError::UncaughtException { value } if value == "boom"
+    ));
+    let Value::Promise(promise_id) = core.read_reg(0).expect("async call wrote result register")
+    else {
+        panic!("expected promise result in r0, got {:?}", core.read_reg(0));
     };
     let promise = core
         .promise_store
@@ -1978,8 +1987,13 @@ fn async_direct_throw_preserves_argument_label_bd_ur3tk_18() {
     core.write_reg_with_label(10, Value::str("secret-rejection"), Label::Secret)
         .expect("async rejection argument should be writable");
 
-    core.execute(&module)
-        .expect("direct async throw should reject its Promise");
+    let err = core
+        .execute(&module)
+        .expect_err("unhandled rejected async promise raises at end of execution");
+    assert!(matches!(
+        err,
+        InterpreterError::UncaughtException { value } if value == "secret-rejection"
+    ));
 
     let record = core
         .promise_store
@@ -2150,8 +2164,13 @@ fn async_immediate_rejection_joins_handle_label_bd_ur3tk_18() {
     core.write_reg_with_label(10, Value::Promise(awaited.0), Label::Secret)
         .expect("awaited handle should be writable");
 
-    core.execute(&module)
-        .expect("immediate rejected await should reject its result Promise");
+    let err = core
+        .execute(&module)
+        .expect_err("unhandled rejected async promise raises at end of execution");
+    assert!(matches!(
+        err,
+        InterpreterError::UncaughtException { value } if value == "public-reason"
+    ));
 
     let record = core
         .promise_store
@@ -12842,7 +12861,17 @@ fn weakmap_and_module_export_duplicates_are_atomic_and_exact_bd_zpn45() {
 
     let (mut export_one_short, specifier, namespace) = export_fixture();
     let export_one_short_baseline = export_one_short.estimated_memory_bytes();
-    export_one_short.config.max_total_memory_bytes = export_one_short_baseline + export_delta - 1;
+    // publish_module_export holds temporary ModuleExportCascade scratch
+    // (states + pending key) during the write and releases it before return.
+    let export_cascade_temp_peak = 2u64
+        .saturating_mul(InterpreterCore::module_export_key_bytes(
+            &specifier,
+            &JsString::from("answer"),
+        ))
+        .saturating_add(std::mem::size_of::<(Label, ExportPublication)>() as u64);
+    let export_peak_delta = export_delta.saturating_add(export_cascade_temp_peak);
+    export_one_short.config.max_total_memory_bytes =
+        export_one_short_baseline + export_peak_delta - 1;
     assert!(matches!(
         export_one_short.register_module_export("answer", export_value.clone()),
         Err(InterpreterError::MemoryBudgetExceeded { .. })
@@ -12857,6 +12886,7 @@ fn weakmap_and_module_export_duplicates_are_atomic_and_exact_bd_zpn45() {
             .properties
             .contains_key("answer")
     );
+    assert_eq!(export_one_short.json_parse_temporary_bytes, 0);
     assert_eq!(
         export_one_short.estimated_memory_bytes(),
         export_one_short_baseline
@@ -12864,10 +12894,15 @@ fn weakmap_and_module_export_duplicates_are_atomic_and_exact_bd_zpn45() {
 
     let (mut export_exact, specifier, namespace) = export_fixture();
     let export_exact_baseline = export_exact.estimated_memory_bytes();
-    export_exact.config.max_total_memory_bytes = export_exact_baseline + export_delta;
+    export_exact.config.max_total_memory_bytes = export_exact_baseline + export_peak_delta;
     export_exact
         .register_module_export("answer", export_value)
-        .expect("module export fits exact ceiling");
+        .expect("module export fits exact peak ceiling");
+    assert_eq!(export_exact.json_parse_temporary_bytes, 0);
+    assert_eq!(
+        export_exact.estimated_memory_bytes(),
+        export_exact_baseline + export_delta
+    );
     assert!(
         export_exact.module_state.modules[&specifier]
             .exports

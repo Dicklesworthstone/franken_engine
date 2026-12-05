@@ -348,12 +348,39 @@ mod rewrite_tests {
                     super::super::is_module_declaration(statement),
                     "classify {name}"
                 );
-                let Expression::Call { arguments, .. } = initializer(statement) else {
-                    panic!("loader construction for {specifier}");
-                };
-                // The template's one argument is the deferred initializer.
-                // Eager module IIFEs have no such initializer argument.
-                assert_eq!(arguments.len(), 1, "defer {name}");
+                match initializer(statement) {
+                    Expression::Call { arguments, .. } => {
+                        // The template's one argument is the deferred initializer.
+                        // Eager module IIFEs have no such initializer argument.
+                        assert_eq!(arguments.len(), 1, "defer {name}");
+                    }
+                    Expression::ArrowFunction { params, body, .. }
+                        if matches!(name.as_str(), "%buffer_module" | "%web_streams") =>
+                    {
+                        assert!(params.is_empty(), "provider arrow takes no args for {name}");
+                        assert!(
+                            matches!(
+                                body,
+                                ArrowBody::Expression(inner)
+                                    if matches!(
+                                        inner.as_ref(),
+                                        Expression::Call { callee, arguments, .. }
+                                            if matches!(
+                                                callee.as_ref(),
+                                                Expression::Identifier(id)
+                                                    if matches!(
+                                                        id.as_str(),
+                                                        "%NativeBufferModule"
+                                                            | "%NativeWebStreamsModule"
+                                                    )
+                                            ) && arguments.is_empty()
+                                    )
+                            ),
+                            "provider arrow delegates to native provider for {name}"
+                        );
+                    }
+                    _ => panic!("loader construction for {specifier}"),
+                }
             }
             assert!(declarations > 0, "{specifier}");
             assert!(

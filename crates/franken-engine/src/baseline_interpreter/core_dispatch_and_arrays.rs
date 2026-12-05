@@ -6602,7 +6602,7 @@ impl InterpreterCore {
         outcome
     }
 
-    fn module_export_key_bytes(specifier: &str, name: &JsString) -> u64 {
+    pub(super) fn module_export_key_bytes(specifier: &str, name: &JsString) -> u64 {
         MEMORY_ESTIMATE_MAP_ENTRY_BYTES
             .saturating_add(std::mem::size_of::<(String, JsString)>() as u64)
             .saturating_add(Self::estimate_string_bytes(specifier))
@@ -19361,10 +19361,11 @@ mod required_module_export_tests {
     const PROVIDER: &str = "required-export-provider.mjs";
 
     fn provider() -> (InterpreterCore, ObjectId) {
-        let mut core = InterpreterCore::new(
-            InterpreterConfig::quickjs_defaults(),
-            "required-module-export",
-        );
+        let mut config = InterpreterConfig::quickjs_defaults();
+        config
+            .granted_capabilities
+            .insert(RuntimeCapability::HeapAllocate);
+        let mut core = InterpreterCore::new(config, "required-module-export");
         let module = Ir3Module::new(ContentHash::compute(b"required-export-provider"), PROVIDER);
         let namespace = core.ensure_module_record(&module, PROVIDER).unwrap();
         core.module_state.modules.get_mut(PROVIDER).unwrap().status =

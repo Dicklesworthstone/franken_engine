@@ -2789,7 +2789,11 @@ fn parked_activation_preserves_unequal_files_and_dirty_bound_bd_9vouw_500() {
         core.write_reg(20, Value::Int(1)).expect("high write");
         core.write_reg(20, Value::Undefined)
             .expect("clear high value");
+        let dirty_end = core.register_dirty_end;
         core.mutate_registers(|registers| registers.truncate(value_len));
+        // `mutate_registers` conservatively raises `register_dirty_end` to the
+        // full slice length; restore the tested dirty bound for this fixture.
+        core.register_dirty_end = dirty_end;
         core.register_labels.truncate(label_len);
         let value_bytes = core.registers_memory_bytes();
         let label_bytes = core.register_labels_memory_bytes();
@@ -6199,7 +6203,8 @@ fn weakmap_get_has_reject_plain_object_receivers() {
         assert!(matches!(
             err,
             InterpreterError::TypeError { expected, got }
-                if expected == "WeakMap" && got == "object"
+                if expected == "WeakMap"
+                    && got == "object without matching weak collection storage"
         ));
     }
 }
@@ -8018,6 +8023,7 @@ fn array_reverse_preserves_sparse_holes_and_noncanonical_numeric_properties() {
 
 #[test]
 fn array_entries_returns_runtime_iterator_pairs_for_sparse_arrays() {
+    let module = test_module(Vec::new());
     let mut core = quickjs_test_core();
     let array_id = seed_array(
         &mut core,
@@ -8034,14 +8040,13 @@ fn array_entries_returns_runtime_iterator_pairs_for_sparse_arrays() {
         )
         .expect("operation should succeed for valid inputs");
     assert!(matches!(iterator, Value::Iterator(_)));
-    assert_eq!(
-        core.init_for_of_iterator(None, iterator.clone())
-            .expect("operation should succeed for valid inputs"),
-        iterator
-    );
+    let for_of_iterator = core
+        .init_for_of_iterator(Some(&module), iterator.clone())
+        .expect("operation should succeed for valid inputs");
+    assert!(matches!(for_of_iterator, Value::Iterator(_)));
 
     let first = core
-        .advance_for_of_iterator(None, iterator.clone())
+        .advance_for_of_iterator(Some(&module), for_of_iterator.clone())
         .expect("operation should succeed for valid inputs");
     assert_entry_pair(
         &core,
@@ -8050,7 +8055,7 @@ fn array_entries_returns_runtime_iterator_pairs_for_sparse_arrays() {
         Value::str("first"),
     );
     let second = core
-        .advance_for_of_iterator(None, iterator.clone())
+        .advance_for_of_iterator(Some(&module), for_of_iterator.clone())
         .expect("operation should succeed for valid inputs");
     assert_entry_pair(
         &core,
@@ -8059,7 +8064,7 @@ fn array_entries_returns_runtime_iterator_pairs_for_sparse_arrays() {
         Value::Undefined,
     );
     let third = core
-        .advance_for_of_iterator(None, iterator.clone())
+        .advance_for_of_iterator(Some(&module), for_of_iterator.clone())
         .expect("operation should succeed for valid inputs");
     assert_entry_pair(
         &core,
@@ -8068,7 +8073,7 @@ fn array_entries_returns_runtime_iterator_pairs_for_sparse_arrays() {
         Value::str("third"),
     );
     assert_eq!(
-        core.advance_for_of_iterator(None, iterator)
+        core.advance_for_of_iterator(Some(&module), for_of_iterator)
             .expect("operation should succeed for valid inputs"),
         None
     );
@@ -9467,7 +9472,9 @@ fn symbol_accessor_copy_invokes_getter_and_assign_setter_bd_n8eta_4_2() {
 fn native_array_for_of_uses_typed_symbol_iterator_bd_n8eta_4_2() {
     let module = test_module(Vec::new());
     let mut core = quickjs_test_core();
-    let array = seed_array(&mut core, 2, &[(0, Value::Int(7)), (1, Value::Int(9))]);
+    let array = core
+        .alloc_array_from_values(&[Value::Int(7), Value::Int(9)])
+        .expect("native array allocation should succeed");
 
     let iterator = core
         .init_for_of_iterator(Some(&module), Value::Object(array))

@@ -2596,6 +2596,16 @@ mod tests {
         let mut expected: BTreeSet<String> =
             STREAM_GLOBALS.iter().map(|name| name.to_string()).collect();
         expected.extend(STREAM_PLACEHOLDERS.iter().map(|(name, _)| name.to_string()));
+        expected.extend(
+            [
+                "%ForAwaitAsyncIterator",
+                "%ForAwaitCall",
+                "%ForAwaitIterator",
+                "%ForAwaitTypeError",
+            ]
+            .into_iter()
+            .map(str::to_string),
+        );
         expected.insert("arguments".to_string());
         let free = free_names(&mut parse_module_source(PureModule::Stream).expect("parses"));
         assert_eq!(free, expected);

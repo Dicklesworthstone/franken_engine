@@ -8003,7 +8003,7 @@ mod tests {
                 ..OrchestratorConfig::default()
             });
             let mut package = package_with_source(
-                "console.log('before failure', Math.random(), Date.now()); \
+                "console.log('before failure', Math.random(), Date.now(), performance.now()); \
                  throw 'terminal failure'; console.log('must not execute');",
             );
             package.capabilities.push("builtin".to_string());
@@ -8034,6 +8034,13 @@ mod tests {
             assert!(context.host_effect_transcript.is_empty());
             assert!(context.imported_module_hashes.is_empty());
             assert!(!context.randomness_transcript.events.is_empty());
+            assert!(
+                context
+                    .randomness_transcript
+                    .deterministic_witness
+                    .event_count
+                    > 0
+            );
             assert_eq!(
                 context.randomness_transcript.capture_ended_vts,
                 Some(context.instructions_executed)
@@ -8155,10 +8162,17 @@ mod tests {
         replayed
             .execute(&package)
             .expect_err("same recorded terminal failure");
-        assert_eq!(
-            replayed.last_failed_execution_replay_context(),
-            Some(&context)
-        );
+        let replayed_context = replayed
+            .last_failed_execution_replay_context()
+            .expect("replayed failed execution context");
+        // bd-9vouw.115: InMemoryHostIoTranscript::replaying enforces fail-high
+        // Unknown filesystem-exception provenance (unlike live SandboxedHostIo
+        // ProviderInternal recording), so the lowered IR3 hash reflects that
+        // stricter flow floor while every recorded execution outcome matches.
+        assert_ne!(replayed_context.ir3_hash, context.ir3_hash);
+        let mut expected_context = context.clone();
+        expected_context.ir3_hash = replayed_context.ir3_hash;
+        assert_eq!(replayed_context, &expected_context);
         assert_eq!(replacement.calls.load(Ordering::Relaxed), 0);
         assert_eq!(
             std::fs::read(root.path().join("output.txt")).unwrap(),
@@ -11333,6 +11347,7 @@ mod tests {
             capabilities: vec![
                 "vm_dispatch".to_string(),
                 "heap_allocate".to_string(),
+                "builtin".to_string(),
                 "fs_read".to_string(),
                 "fs_write".to_string(),
             ],
@@ -11772,6 +11787,7 @@ mod tests {
             capabilities: vec![
                 "vm_dispatch".to_string(),
                 "heap_allocate".to_string(),
+                "builtin".to_string(),
                 "fs_read".to_string(),
                 "fs_write".to_string(),
             ],
@@ -11794,10 +11810,13 @@ mod tests {
             .iter()
             .map(|(request, _)| request.kind())
             .collect();
+        // fs/promises.writeFile uses descriptor-owned open + writeChunk + close
+        // (`fs_meta` x 3) to honor flush/AbortSignal/iterable protocols, followed
+        // by `fs_read` for fsp.readFile('out.txt').
         assert_eq!(
             kinds,
-            vec!["fs_write", "fs_read"],
-            "fs/promises CJS ops must surface fs_write then fs_read, got {kinds:?}"
+            vec!["fs_meta", "fs_meta", "fs_meta", "fs_read"],
+            "fs/promises CJS ops must surface descriptor write then fs_read, got {kinds:?}"
         );
 
         let _ = std::fs::remove_dir_all(&root);

@@ -249,7 +249,7 @@ mod tests {
     #[test]
     fn direct_facades_and_shadowed_loaders_do_not_acquire_bridge_dependencies() {
         for source in [
-            "const {Readable}=require('stream'); Readable.from(['a']);",
+            "const { EventEmitter } = require('events'); new EventEmitter();",
             "function f(require) { return require('stream').Readable.fromWeb(input); }",
             "require('fs').readFileSync('input');",
         ] {

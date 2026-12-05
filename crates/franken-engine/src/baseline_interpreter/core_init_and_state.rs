@@ -2952,8 +2952,30 @@ impl InterpreterCore {
                 let Some(view) = self.typed_array_view_for_object(*object_id)? else {
                     return Ok(self.value_to_string(value).into_bytes());
                 };
-                let values = self.typed_array_values_in_range(&view, 0, view.length)?;
-                Ok(values.iter().map(Self::typed_array_u8_value).collect())
+                // Admit and materialize the output bytes directly instead of
+                // staging a ~32x larger intermediate Vec<Value> before masking
+                // each element back down to u8.
+                self.check_temporary_memory_budget(view.length as u64)?;
+                self.with_array_buffer_bytes(view.buffer, |bytes| {
+                    let mut out = Vec::new();
+                    out.try_reserve_exact(view.length).map_err(|_| {
+                        self.memory_budget_error(u64::MAX, self.heap_object_count_u32())
+                    })?;
+                    if matches!(
+                        view.kind,
+                        TypedArrayKind::Uint8 | TypedArrayKind::Uint8Clamped | TypedArrayKind::Int8
+                    ) && let Some(end) = view.byte_offset.checked_add(view.length)
+                        && let Some(slice) = bytes.get(view.byte_offset..end)
+                    {
+                        out.extend_from_slice(slice);
+                        return Ok(out);
+                    }
+                    for index in 0..view.length {
+                        let elem = Self::read_typed_array_element_bytes(&view, bytes, index)?;
+                        out.push(Self::typed_array_u8_value(&elem));
+                    }
+                    Ok(out)
+                })?
             }
             other => Ok(self.value_to_string(other).into_bytes()),
         }

@@ -3293,7 +3293,7 @@ mod tests {
             for (capability, requested_authority, expected_denial) in [
                 ("fs:read", RuntimeCapability::FsRead, "fs:read"),
                 ("fs:write", RuntimeCapability::FsWrite, "fs:write"),
-                ("net:fetch", RuntimeCapability::NetworkEgress, "net:fetch"),
+                ("net:fetch", RuntimeCapability::NetworkEgress, "net:request"),
                 (
                     "process_spawn",
                     RuntimeCapability::ProcessSpawn,

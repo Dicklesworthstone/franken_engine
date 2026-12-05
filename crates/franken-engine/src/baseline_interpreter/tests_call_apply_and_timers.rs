@@ -1681,9 +1681,38 @@ mod function_prototype_call_apply_tests_current {
             }
             core.fulfill_promise(awaited, crate::object_model::JsValue::Int(2), Label::Secret)
                 .expect("awaited Promise should be fulfillable");
-            let error = core
-                .drain_microtasks(Some(&caller))
-                .expect_err("resumption resource failure must escape the microtask drain");
+            let error = if cancellation {
+                // Pre-dequeue event-loop cancellation must leave the queued
+                // resumption untouched; then exercising mid-resumption
+                // cancellation directly confirms bd-fw7zd.6's terminal cleanup.
+                assert_eq!(
+                    core.drain_microtasks(Some(&caller)),
+                    Err(InterpreterError::Cancelled)
+                );
+                assert_eq!(
+                    core.async_functions[0].phase,
+                    AsyncFunctionPhase::SuspendedAwait
+                );
+                let carrier = *core
+                    .async_resumption_contexts
+                    .keys()
+                    .next()
+                    .expect("pending async resumption context");
+                let resumption_context = core
+                    .async_resumption_contexts
+                    .remove(&carrier)
+                    .expect("pending async resumption context");
+                core.resume_async_function_task(
+                    resumption_context,
+                    Ok(crate::object_model::JsValue::Int(2)),
+                    Label::Secret,
+                    Some(&caller),
+                )
+                .expect_err("mid-resumption cancellation must escape")
+            } else {
+                core.drain_microtasks(Some(&caller))
+                    .expect_err("resumption resource failure must escape the microtask drain")
+            };
             if cancellation {
                 assert_eq!(error, InterpreterError::Cancelled);
                 token.reset();
@@ -2983,6 +3012,14 @@ mod function_prototype_call_apply_tests_current {
             "Atomics",
             "Blob",
             "SharedArrayBuffer",
+            "crypto",
+            "Crypto",
+            "SubtleCrypto",
+            "CryptoKey",
+            "Headers",
+            "Response",
+            "Request",
+            "fetch",
         ] {
             assert!(
                 globals.contains_key(safe_name),
@@ -2995,12 +3032,11 @@ mod function_prototype_call_apply_tests_current {
                 "ambient or recursive authority leaked through {forbidden_name}"
             );
         }
-        // 8 realm objects (Atomics since bd-9vouw.245), Date and Promise, 7
-        // timers, 50 standard constructors (EventTarget, Event, CustomEvent,
-        // AbortController, AbortSignal and DOMException since bd-9vouw.170,
-        // Iterator since bd-9vouw.179, Blob since bd-9vouw.226,
-        // SharedArrayBuffer since bd-9vouw.244), 13 global functions.
-        assert_eq!(globals.len(), 80);
+        // 9 realm objects (Atomics since bd-9vouw.245, crypto for WebCrypto),
+        // Date and Promise, 7 timers, 56 standard constructors (including
+        // Crypto/SubtleCrypto/CryptoKey and Headers/Response/Request), and
+        // 14 global functions (including capability-gated fetch).
+        assert_eq!(globals.len(), 88);
         assert_eq!(
             InterpreterCore::projected_generated_function_realm_registry_bytes(),
             InterpreterCore::estimate_generated_function_realm_globals_bytes(globals),
@@ -4738,11 +4774,10 @@ mod function_prototype_call_apply_tests_current {
                     "admitting immutable getter code must retain its descriptor label"
                 );
 
-                // The same compiled factory also contains the lazy Web module.
-                // Its class getter has identical diagnostic name and arity,
-                // but reads a captured WeakMap and returns a Promise. It must
-                // stay opaque. This test-only closure is never invoked.
-                let web_function_index = {
+                // Another 0-arity helper compiled in the same Stream factory
+                // is not an allowlisted receiver-state accessor and must stay
+                // opaque. This test-only closure is never invoked.
+                let unaudited_function_index = {
                     let program = core.module_state.modules[STREAM_FACTORY]
                         .compiled_module
                         .as_ref()
@@ -4753,18 +4788,14 @@ mod function_prototype_call_apply_tests_current {
                         .enumerate()
                         .find_map(|(index, code)| {
                             let index = u32::try_from(index).expect("factory function index");
-                            (code.name.as_deref() == Some("closed")
-                                && code.arity == 0
-                                && program.function_sources.get(&index).is_some_and(|source| {
-                                    source.as_str().starts_with("get closed(")
-                                }))
-                            .then_some(index)
+                            (code.name.as_deref() == Some("makeAbortError") && code.arity == 0)
+                                .then_some(index)
                         })
-                        .expect("same-program Web writer closed getter")
+                        .expect("same-program unaudited Stream helper")
                 };
                 let web_id = u32::try_from(core.closures.len()).unwrap();
                 core.closures.push(ClosureValue {
-                    function_index: web_function_index,
+                    function_index: unaudited_function_index,
                     captured_env: Vec::new(),
                 });
                 core.closure_module_origins
@@ -4773,7 +4804,7 @@ mod function_prototype_call_apply_tests_current {
                 let web_getter = Value::Closure(web_id);
                 assert!(
                     !core.is_deferred_native_factory_accessor(&web_getter, false),
-                    "factory identity, name and arity alone do not authenticate Web accessors"
+                    "factory identity and arity alone do not authenticate unaudited Stream functions"
                 );
                 core.set_object_runtime_property(
                     prototype,
@@ -5800,10 +5831,10 @@ mod function_prototype_call_apply_tests_current {
                     "admission of native getter code retains the descriptor label"
                 );
 
-                // Buffer retains a lazy Web Streams dependency in this same
-                // program. Its arbitrary accessors must not inherit File's
-                // narrowly authenticated deferred metadata admission.
-                let web_function_index = {
+                // Arbitrary functions compiled in the same Buffer factory must
+                // not inherit File's narrowly authenticated deferred metadata
+                // admission.
+                let unaudited_function_index = {
                     let program = core.module_state.modules[BUFFER_FACTORY]
                         .compiled_module
                         .as_ref()
@@ -5814,18 +5845,13 @@ mod function_prototype_call_apply_tests_current {
                         .enumerate()
                         .find_map(|(index, code)| {
                             let index = u32::try_from(index).expect("factory function index");
-                            (code.name.as_deref() == Some("closed")
-                                && code.arity == 0
-                                && program.function_sources.get(&index).is_some_and(|source| {
-                                    source.as_str().starts_with("get closed(")
-                                }))
-                            .then_some(index)
+                            (code.name.as_deref() == Some("isAscii")).then_some(index)
                         })
-                        .expect("same-program Web writer closed getter")
+                        .expect("same-program unaudited Buffer helper")
                 };
                 let web_id = u32::try_from(core.closures.len()).unwrap();
                 core.closures.push(ClosureValue {
-                    function_index: web_function_index,
+                    function_index: unaudited_function_index,
                     captured_env: Vec::new(),
                 });
                 core.closure_module_origins

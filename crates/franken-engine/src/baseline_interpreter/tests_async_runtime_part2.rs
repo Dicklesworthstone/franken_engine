@@ -14330,8 +14330,13 @@ fn promise_then_throwing_handler_rejects_result_promise() {
         r[2] = Value::Closure(0);
     });
 
-    core.execute(&module)
-        .expect("throwing promise handler should reject result promise");
+    let err = core
+        .execute(&module)
+        .expect_err("unhandled rejected promise raises at end of execution");
+    assert!(matches!(
+        err,
+        InterpreterError::UncaughtException { value } if value == "boom"
+    ));
 
     assert_eq!(
         promise_state_for_register(&core, 4),
@@ -14391,9 +14396,13 @@ fn promise_then_absent_handlers_preserve_identity_and_rejection() {
     rejected_core.mutate_registers(|r| {
         r[0] = Value::str("bad");
     });
-    rejected_core
+    let err = rejected_core
         .execute(&rejected_module)
-        .expect("absent rejection handler should propagate rejection");
+        .expect_err("unhandled propagated rejection raises at end of execution");
+    assert!(matches!(
+        err,
+        InterpreterError::UncaughtException { value } if value == "bad"
+    ));
     assert_eq!(
         promise_state_for_register(&rejected_core, 4),
         crate::promise_model::PromiseState::Rejected(crate::object_model::JsValue::Str(

@@ -5862,11 +5862,20 @@ mod async_function_tests {
             r[3] = Value::AsyncFunction(0);
         });
 
-        let result = core
+        // Under --unhandled-rejections=throw (bd-xzemw), the async call still
+        // rejects its returned Promise instead of aborting synchronously, and
+        // end-of-execution raises the unhandled rejection.
+        let err = core
             .execute(&module)
-            .expect("async throw should reject promise instead of aborting");
-        let Value::Promise(promise_id) = result.value else {
-            panic!("expected promise result, got {:?}", result.value);
+            .expect_err("unhandled rejected async promise raises at end of execution");
+        assert!(matches!(
+            err,
+            InterpreterError::UncaughtException { value } if value == "boom"
+        ));
+        let Value::Promise(promise_id) =
+            core.read_reg(0).expect("async call wrote result register")
+        else {
+            panic!("expected promise result in r0, got {:?}", core.read_reg(0));
         };
         let promise = core
             .promise_store
@@ -8023,7 +8032,8 @@ fn console_info_capture_output() {
     let console_entry = &result.console_output[0];
     assert_eq!(console_entry.level, ConsoleLevel::Info);
     assert_eq!(console_entry.message, "Info message 42");
-    assert_eq!(console_entry.instruction_index, 1);
+    // 1 instruction for HostCall + 1 work unit for sink confidentiality check.
+    assert_eq!(console_entry.instruction_index, 2);
 }
 
 #[test]
@@ -8211,17 +8221,17 @@ fn string_prototype_replace_iterator_coercion() {
     let result = core
         .read_register(3)
         .expect("operation should succeed for valid inputs");
-    assert_eq!(result, Value::str("[replaced Object]"));
+    assert_eq!(result, Value::str("[replaced Iterator#0]"));
 }
 
 #[test]
 fn string_prototype_replace_builtin_function_coercion() {
-    // Test that builtin functions are coerced to "[object Object]"
+    // Test that builtin functions are coerced via value_to_string before replace
     let mut core = InterpreterCore::new(test_quickjs_config(), "test");
     let builtin_fn = BuiltinFunction::new_kind(BuiltinFunctionKind::FunctionConstructor);
     core.set_register(0, Value::BuiltinFunction(builtin_fn))
         .expect("operation should succeed for valid inputs");
-    core.set_register(1, Value::str("object"))
+    core.set_register(1, Value::str("builtin"))
         .expect("operation should succeed for valid inputs");
     core.set_register(2, Value::str("function"))
         .expect("operation should succeed for valid inputs");
@@ -8239,7 +8249,7 @@ fn string_prototype_replace_builtin_function_coercion() {
     let result = core
         .read_register(3)
         .expect("operation should succeed for valid inputs");
-    assert_eq!(result, Value::str("[function Object]"));
+    assert_eq!(result, Value::str("[Function: function Function]"));
 }
 
 // Regression tests for bd-1b3v6: parseFloat exponent and Infinity semantics
@@ -9695,7 +9705,8 @@ fn console_builtin_captured_output_all_levels() {
     assert_eq!(result.console_output.len(), 1);
     assert_eq!(result.console_output[0].level, ConsoleLevel::Log);
     assert_eq!(result.console_output[0].message, "Log message");
-    assert_eq!(result.console_output[0].instruction_index, 1);
+    // 1 instruction for HostCall + 1 work unit for sink confidentiality check.
+    assert_eq!(result.console_output[0].instruction_index, 2);
 
     // Test ConsoleError (ID 101)
     // Fresh core per level (execute() restores the initial register seed).

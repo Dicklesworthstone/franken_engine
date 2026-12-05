@@ -311,16 +311,26 @@ mod tests {
             .iter()
             .map(|name| name.to_string())
             .collect();
+        let for_await_intrinsics = [
+            "%ForAwaitAsyncIterator",
+            "%ForAwaitCall",
+            "%ForAwaitIterator",
+            "%ForAwaitTypeError",
+        ];
+        let mut expected_free = expected.clone();
+        expected_free.extend(for_await_intrinsics.into_iter().map(str::to_string));
         assert_eq!(
             free_names(&mut parse_module_source(PureModule::StreamConsumers).expect("parses")),
-            expected
+            expected_free
         );
+        let mut expected_protected = BTreeSet::from(["globalThis".to_string()]);
+        expected_protected.extend(for_await_intrinsics.into_iter().map(str::to_string));
         assert_eq!(
             free_names(
                 &mut module_source(&expected, PureModule::StreamConsumers)
                     .expect("protected source")
             ),
-            BTreeSet::from(["globalThis".to_string()])
+            expected_protected
         );
     }
 

@@ -4411,7 +4411,7 @@ impl InterpreterCore {
                             else {
                                 break;
                             };
-                            if self.iterators.len() != 0 {
+                            if !self.iterators.is_empty() {
                                 break;
                             }
                             let pop_meta = self.heap.value.get(arr_id.0 as usize).and_then(|obj| {
@@ -4468,7 +4468,7 @@ impl InterpreterCore {
                             else {
                                 break;
                             };
-                            if self.iterators.len() != 0 {
+                            if !self.iterators.is_empty() {
                                 break;
                             }
                             let shift_meta =
@@ -4853,9 +4853,7 @@ impl InterpreterCore {
                         Value::Int(n) if (MIN_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(&n) => {
                             FastScalar::Int(-n)
                         }
-                        Value::Float(f) if !f.is_nan() => {
-                            FastScalar::Float(Float64::new(-f.inner()))
-                        }
+                        Value::Float(f) if !f.is_nan() => fast_js_number_to_scalar(-f.inner()),
                         _ => break,
                     };
                     write_fast_scalar!(dst, result);
@@ -7255,13 +7253,13 @@ mod tests {
             let mut cfg_r = InterpreterConfig::quickjs_defaults();
             cfg_r.instruction_budget = 500_000;
             cfg_r.granted_capabilities = test_capabilities();
-            let mut core_r = InterpreterCore::new(cfg_r, &format!("w11-{label}-r"));
+            let mut core_r = InterpreterCore::new(cfg_r, format!("w11-{label}-r"));
             let res_r = core_r.execute(&module).expect("Tier-R");
 
             let mut cfg_i = InterpreterConfig::quickjs_defaults();
             cfg_i.instruction_budget = 500_000;
             cfg_i.granted_capabilities = test_capabilities();
-            let mut core_i = InterpreterCore::new(cfg_i, &format!("w11-{label}-i"));
+            let mut core_i = InterpreterCore::new(cfg_i, format!("w11-{label}-i"));
             let res_i = core_i
                 .execute_with_trace_handoff(&module, Some(&prog), TraceHandoff::RetainInCore)
                 .expect("Tier-I");
@@ -7431,6 +7429,16 @@ mod tests {
                 Value::Int(-3_160),
                 600,
             ),
+            (
+                "postfix_zero_increment_returns_canonical_int_zero",
+                r#"
+                    var z = 0;
+                    var first = z++;
+                    first;
+                "#,
+                Value::Int(0),
+                0,
+            ),
         ];
 
         for &(label, src, ref expected, min_specialized) in cases {
@@ -7439,13 +7447,13 @@ mod tests {
             let mut cfg_r = InterpreterConfig::quickjs_defaults();
             cfg_r.instruction_budget = 500_000;
             cfg_r.granted_capabilities = test_capabilities();
-            let mut core_r = InterpreterCore::new(cfg_r, &format!("w12a-{label}"));
+            let mut core_r = InterpreterCore::new(cfg_r, format!("w12a-{label}"));
             let res_r = core_r.execute(&module).expect("Tier-R");
 
             let mut cfg_i = InterpreterConfig::quickjs_defaults();
             cfg_i.instruction_budget = 500_000;
             cfg_i.granted_capabilities = test_capabilities();
-            let mut core_i = InterpreterCore::new(cfg_i, &format!("w12a-{label}"));
+            let mut core_i = InterpreterCore::new(cfg_i, format!("w12a-{label}"));
             let res_i = core_i
                 .execute_with_trace_handoff(&module, Some(&prog), TraceHandoff::RetainInCore)
                 .expect("Tier-I");
@@ -7620,8 +7628,8 @@ mod tests {
             -f64::from_bits(1),
             0.5,
             -0.5,
-            3.14159,
-            -3.14159,
+            std::f64::consts::PI,
+            -std::f64::consts::PI,
             1.0,
             -1.0,
             42.0,

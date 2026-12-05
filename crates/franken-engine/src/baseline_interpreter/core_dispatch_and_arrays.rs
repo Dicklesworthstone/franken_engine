@@ -1537,7 +1537,7 @@ impl InterpreterCore {
                     && self.active_execution_context_label().is_none()
                     && self.mapped_argument_bindings.is_empty()
                     && self.object_mutation_labels.is_empty()
-                    && self.iterators.len() == 0
+                    && self.iterators.is_empty()
                     && self.heap.get(arr_id.0 as usize).is_some_and(|obj| {
                         obj.brand() != Some(PROXY_TYPE_TAG) && obj.typed_array.is_none()
                     })
@@ -1611,7 +1611,7 @@ impl InterpreterCore {
                     && self.active_execution_context_label().is_none()
                     && self.mapped_argument_bindings.is_empty()
                     && self.object_mutation_labels.is_empty()
-                    && self.iterators.len() == 0
+                    && self.iterators.is_empty()
                     && self.heap.get(arr_id.0 as usize).is_some_and(|obj| {
                         obj.brand() != Some(PROXY_TYPE_TAG) && obj.typed_array.is_none()
                     })

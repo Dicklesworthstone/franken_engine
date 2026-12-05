@@ -1283,7 +1283,7 @@ impl InterpreterCore {
             }
             Value::Float(f) => {
                 let inner = f.inner();
-                Ok(Value::Float(Float64::new(-inner)))
+                Ok(js_number_to_value(-inner))
             }
             Value::BigInt(digits) => Ok(Value::BigInt(Arc::from(bigint_ops::negate(digits)))),
             _ => {

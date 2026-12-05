@@ -10444,7 +10444,7 @@ impl<T> ReclaimableTable<T> {
         self.len
     }
 
-    #[cfg(test)]
+    /// Whether no ids have ever been allocated.
     fn is_empty(&self) -> bool {
         self.len == 0
     }

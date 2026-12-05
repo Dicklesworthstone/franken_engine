@@ -89,266 +89,6 @@ fn helper_kind_from_name(name: &str) -> Option<IteratorHelperKind> {
     }
 }
 
-#[cfg(test)]
-mod to_array_resource_tests {
-    use super::*;
-    use crate::ir_contract::Ir0Module;
-    use crate::lowering_pipeline::{LoweringContext, lower_ir0_to_ir3};
-    use crate::parser_api_stability::parse_script;
-
-    fn fixture() -> (InterpreterCore, Ir3Module, ObjectId, ObjectId) {
-        let source = r#"({
-            count: 0, limit: 4096, throwAt: 0, closed: 0, marker: {},
-            step: { done: false, value: 7 },
-            next() {
-                this.count++;
-                if (this.count === this.throwAt) throw this.marker;
-                this.step.done = this.count > this.limit;
-                return this.step;
-            },
-            return() { this.closed++; return {}; }
-        })"#;
-        let tree = parse_script(source).expect("iterator fixture parses");
-        let module = lower_ir0_to_ir3(
-            &Ir0Module::from_syntax_tree(tree, "iterator-to-array-resources.js"),
-            &LoweringContext::new("iterator-resources", "bounded-collection", "native"),
-        )
-        .expect("iterator fixture lowers")
-        .ir3;
-        let mut config = InterpreterConfig::quickjs_defaults();
-        config.granted_capabilities.extend([
-            RuntimeCapability::VmDispatch,
-            RuntimeCapability::HeapAllocate,
-            RuntimeCapability::Builtin,
-        ]);
-        let mut core = InterpreterCore::new(config, "iterator-to-array-resources");
-        let Value::Object(iterator) = core.execute(&module).expect("iterator fixture runs").value
-        else {
-            panic!("fixture must return an iterator object");
-        };
-        let Value::Object(step) = property(&core, iterator, "step") else {
-            panic!("fixture must retain its reused result object");
-        };
-        (core, module, iterator, step)
-    }
-
-    fn property(core: &InterpreterCore, object: ObjectId, name: &str) -> Value {
-        core.heap[object.0 as usize]
-            .properties
-            .get(name)
-            .unwrap_or_else(|| panic!("missing fixture property {name}"))
-            .clone()
-    }
-
-    fn count(core: &InterpreterCore, iterator: ObjectId) -> i64 {
-        let Value::Int(count) = property(core, iterator, "count") else {
-            panic!("iterator count must be an integer");
-        };
-        count
-    }
-
-    fn collect(
-        core: &mut InterpreterCore,
-        module: &Ir3Module,
-        iterator: ObjectId,
-    ) -> Result<Value, InterpreterError> {
-        core.iterator_eager_method(
-            module,
-            "toArray",
-            Value::Object(iterator),
-            RegRange { start: 0, count: 0 },
-        )
-    }
-
-    #[test]
-    fn iterator_to_array_bounds_reused_results_payloads_and_labels_before_exhaustion() {
-        let mut advances = Vec::new();
-        for mode in 0..3 {
-            let (mut core, module, iterator, step) = fixture();
-            if mode == 1 {
-                core.set_object_property(step, "value".into(), Value::str("x".repeat(8192)))
-                    .unwrap();
-            } else if mode == 2 {
-                core.set_own_runtime_property_label(
-                    step,
-                    &string_key("value"),
-                    &Label::Custom {
-                        name: "s".repeat(8192),
-                        level: 5,
-                    },
-                )
-                .unwrap();
-            }
-            // Warm the callable before imposing the incremental ceiling, so
-            // compilation/call setup cannot masquerade as collection refusal.
-            let receiver = Value::Object(iterator);
-            let next = core.iterator_direct_next(&module, &receiver).unwrap();
-            core.iterator_helper_step_value(&module, &receiver, &next, &Label::Public)
-                .unwrap();
-            core.set_object_property(iterator, "count".into(), Value::Int(0))
-                .unwrap();
-            core.clear_pending_hostcall_result_label();
-            core.json_reserve_temporary(17).unwrap();
-            let memory_budget = core.config.max_total_memory_bytes;
-            core.config.max_total_memory_bytes = core.estimated_memory_bytes() + 128 * 1024;
-
-            let outcome = collect(&mut core, &module, iterator);
-            assert!(
-                matches!(outcome, Err(InterpreterError::MemoryBudgetExceeded { .. })),
-                "mode {mode}: {outcome:?}"
-            );
-            let advanced = count(&core, iterator);
-            assert!((1..4096).contains(&advanced), "mode {mode}: {advanced}");
-            advances.push(advanced);
-            assert_eq!(property(&core, iterator, "closed"), Value::Int(0));
-            assert_eq!(core.json_parse_temporary_bytes, 17);
-
-            core.config.max_total_memory_bytes = memory_budget;
-            core.set_object_property(iterator, "limit".into(), Value::Int(advanced + 2))
-                .unwrap();
-            let Value::Object(array) = collect(&mut core, &module, iterator).unwrap() else {
-                panic!("toArray must recover after a host memory refusal");
-            };
-            assert_eq!(property(&core, array, "length"), Value::Int(2));
-            assert_eq!(core.json_parse_temporary_bytes, 17);
-            core.json_release_temporary(17);
-        }
-        // Capacity alone is insufficient: each retained string or custom
-        // label must consume its payload allowance across later next calls.
-        assert!(advances[1] < advances[0] / 4, "{advances:?}");
-        assert!(advances[2] < advances[0] / 4, "{advances:?}");
-    }
-
-    #[test]
-    fn iterator_to_array_releases_scratch_on_work_cancel_and_guest_throw() {
-        for mode in 0..3 {
-            let (mut core, module, iterator, _) = fixture();
-            core.json_reserve_temporary(17).unwrap();
-            let instruction_budget = core.config.instruction_budget;
-            match mode {
-                0 => core.config.instruction_budget = core.instructions_executed + 500,
-                1 => {
-                    let cancellation = CancellationToken::new();
-                    cancellation.cancel();
-                    core.config.cancellation_token = Some(cancellation);
-                }
-                _ => core
-                    .set_object_property(iterator, "throwAt".into(), Value::Int(3))
-                    .unwrap(),
-            }
-            let outcome = collect(&mut core, &module, iterator);
-            match mode {
-                0 => assert!(matches!(
-                    outcome,
-                    Err(InterpreterError::BudgetExhausted { .. })
-                )),
-                1 => {
-                    assert!(matches!(outcome, Err(InterpreterError::Cancelled)));
-                    assert_eq!(count(&core, iterator), 0);
-                }
-                _ => {
-                    assert!(matches!(
-                        outcome,
-                        Err(InterpreterError::UncaughtException { .. })
-                    ));
-                    let (thrown, _) = core.take_pending_exception_slot().unwrap();
-                    assert_eq!(thrown, property(&core, iterator, "marker"));
-                    assert_eq!(count(&core, iterator), 3);
-                }
-            }
-            assert_eq!(core.json_parse_temporary_bytes, 17);
-            assert_eq!(property(&core, iterator, "closed"), Value::Int(0));
-
-            core.config.instruction_budget = instruction_budget;
-            core.config.cancellation_token = None;
-            core.set_object_property(iterator, "throwAt".into(), Value::Int(0))
-                .unwrap();
-            let limit = count(&core, iterator) + 2;
-            core.set_object_property(iterator, "limit".into(), Value::Int(limit))
-                .unwrap();
-            let Value::Object(array) = collect(&mut core, &module, iterator).unwrap() else {
-                panic!("toArray must recover after a stopped collection");
-            };
-            assert_eq!(property(&core, array, "length"), Value::Int(2));
-            assert_eq!(core.json_parse_temporary_bytes, 17);
-            core.json_release_temporary(17);
-        }
-    }
-
-    #[test]
-    fn iterator_to_array_preserves_exact_values_and_element_and_length_labels() {
-        let (mut core, module, iterator, step) = fixture();
-        core.set_object_property(iterator, "limit".into(), Value::Int(2))
-            .unwrap();
-        let value = Value::Str(JsString::from_code_units(&[0xd800, b'x' as u16]));
-        core.set_object_property(step, "value".into(), value.clone())
-            .unwrap();
-        let value_label = Label::Custom {
-            name: "iterator-value".repeat(32),
-            level: 5,
-        };
-        core.set_own_runtime_property_label(step, &string_key("value"), &value_label)
-            .unwrap();
-        let receiver = Value::Object(iterator);
-        let next = core.iterator_direct_next(&module, &receiver).unwrap();
-        core.json_reserve_temporary(17).unwrap();
-        let Value::Object(array) = core
-            .iterator_to_array(&module, &receiver, &next, Label::Confidential)
-            .unwrap()
-        else {
-            panic!("toArray must return an array");
-        };
-        assert_eq!(property(&core, array, "length"), Value::Int(2));
-        for index in ["0", "1"] {
-            assert_eq!(property(&core, array, index), value);
-            assert!(core.runtime_property_label(array, &string_key(index)) >= value_label);
-        }
-        assert!(core.runtime_property_label(array, &string_key("length")) >= Label::Confidential);
-        assert!(core.pending_hostcall_result_label.as_ref().unwrap() >= &Label::Confidential);
-        assert_eq!(core.json_parse_temporary_bytes, 17);
-        core.json_release_temporary(17);
-    }
-
-    #[test]
-    fn iterator_to_array_keeps_yielded_objects_alive_under_gc_stress() {
-        let (mut core, _, _, _) = fixture();
-        let source = r#"
-            let cursor = 0;
-            const iterator = {
-                next() {
-                    const value = { index: cursor++ };
-                    const discarded = { nested: {}, values: [] };
-                    return { value, done: cursor > 16 };
-                }
-            };
-            Iterator.prototype.toArray.call(iterator);
-        "#;
-        let tree = parse_script(source).expect("GC iterator source parses");
-        let module = lower_ir0_to_ir3(
-            &Ir0Module::from_syntax_tree(tree, "iterator-to-array-gc.js"),
-            &LoweringContext::new("iterator-gc", "retained-values", "native"),
-        )
-        .expect("GC iterator source lowers")
-        .ir3;
-        core.set_gc_stress_interval(Some(1));
-        let Value::Object(array) = core
-            .execute(&module)
-            .expect("GC-stressed toArray runs")
-            .value
-        else {
-            panic!("toArray must return an array");
-        };
-        assert_eq!(property(&core, array, "length"), Value::Int(16));
-        for index in 0..16 {
-            let Value::Object(value) = property(&core, array, &index.to_string()) else {
-                panic!("yielded object was lost");
-            };
-            assert_eq!(property(&core, value, "index"), Value::Int(index));
-        }
-        assert_eq!(core.json_parse_temporary_bytes, 0);
-    }
-}
-
 pub(super) fn helper_method(specifier: &'static str) -> Value {
     Value::BuiltinFunction(BuiltinFunction {
         kind: BuiltinFunctionKind::IteratorHelperMethod,
@@ -1668,5 +1408,265 @@ impl InterpreterCore {
                 Ok(Value::Undefined)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod to_array_resource_tests {
+    use super::*;
+    use crate::ir_contract::Ir0Module;
+    use crate::lowering_pipeline::{LoweringContext, lower_ir0_to_ir3};
+    use crate::parser_api_stability::parse_script;
+
+    fn fixture() -> (InterpreterCore, Ir3Module, ObjectId, ObjectId) {
+        let source = r#"({
+            count: 0, limit: 4096, throwAt: 0, closed: 0, marker: {},
+            step: { done: false, value: 7 },
+            next() {
+                this.count++;
+                if (this.count === this.throwAt) throw this.marker;
+                this.step.done = this.count > this.limit;
+                return this.step;
+            },
+            return() { this.closed++; return {}; }
+        })"#;
+        let tree = parse_script(source).expect("iterator fixture parses");
+        let module = lower_ir0_to_ir3(
+            &Ir0Module::from_syntax_tree(tree, "iterator-to-array-resources.js"),
+            &LoweringContext::new("iterator-resources", "bounded-collection", "native"),
+        )
+        .expect("iterator fixture lowers")
+        .ir3;
+        let mut config = InterpreterConfig::quickjs_defaults();
+        config.granted_capabilities.extend([
+            RuntimeCapability::VmDispatch,
+            RuntimeCapability::HeapAllocate,
+            RuntimeCapability::Builtin,
+        ]);
+        let mut core = InterpreterCore::new(config, "iterator-to-array-resources");
+        let Value::Object(iterator) = core.execute(&module).expect("iterator fixture runs").value
+        else {
+            panic!("fixture must return an iterator object");
+        };
+        let Value::Object(step) = property(&core, iterator, "step") else {
+            panic!("fixture must retain its reused result object");
+        };
+        (core, module, iterator, step)
+    }
+
+    fn property(core: &InterpreterCore, object: ObjectId, name: &str) -> Value {
+        core.heap[object.0 as usize]
+            .properties
+            .get(name)
+            .unwrap_or_else(|| panic!("missing fixture property {name}"))
+            .clone()
+    }
+
+    fn count(core: &InterpreterCore, iterator: ObjectId) -> i64 {
+        let Value::Int(count) = property(core, iterator, "count") else {
+            panic!("iterator count must be an integer");
+        };
+        count
+    }
+
+    fn collect(
+        core: &mut InterpreterCore,
+        module: &Ir3Module,
+        iterator: ObjectId,
+    ) -> Result<Value, InterpreterError> {
+        core.iterator_eager_method(
+            module,
+            "toArray",
+            Value::Object(iterator),
+            RegRange { start: 0, count: 0 },
+        )
+    }
+
+    #[test]
+    fn iterator_to_array_bounds_reused_results_payloads_and_labels_before_exhaustion() {
+        let mut advances = Vec::new();
+        for mode in 0..3 {
+            let (mut core, module, iterator, step) = fixture();
+            if mode == 1 {
+                core.set_object_property(step, "value".into(), Value::str("x".repeat(8192)))
+                    .unwrap();
+            } else if mode == 2 {
+                core.set_own_runtime_property_label(
+                    step,
+                    &string_key("value"),
+                    &Label::Custom {
+                        name: "s".repeat(8192),
+                        level: 5,
+                    },
+                )
+                .unwrap();
+            }
+            // Warm the callable before imposing the incremental ceiling, so
+            // compilation/call setup cannot masquerade as collection refusal.
+            let receiver = Value::Object(iterator);
+            let next = core.iterator_direct_next(&module, &receiver).unwrap();
+            core.iterator_helper_step_value(&module, &receiver, &next, &Label::Public)
+                .unwrap();
+            core.set_object_property(iterator, "count".into(), Value::Int(0))
+                .unwrap();
+            core.clear_pending_hostcall_result_label();
+            core.json_reserve_temporary(17).unwrap();
+            let memory_budget = core.config.max_total_memory_bytes;
+            core.config.max_total_memory_bytes = core.estimated_memory_bytes() + 128 * 1024;
+
+            let outcome = collect(&mut core, &module, iterator);
+            assert!(
+                matches!(outcome, Err(InterpreterError::MemoryBudgetExceeded { .. })),
+                "mode {mode}: {outcome:?}"
+            );
+            let advanced = count(&core, iterator);
+            assert!((1..4096).contains(&advanced), "mode {mode}: {advanced}");
+            advances.push(advanced);
+            assert_eq!(property(&core, iterator, "closed"), Value::Int(0));
+            assert_eq!(core.json_parse_temporary_bytes, 17);
+
+            core.config.max_total_memory_bytes = memory_budget;
+            core.set_object_property(iterator, "limit".into(), Value::Int(advanced + 2))
+                .unwrap();
+            let Value::Object(array) = collect(&mut core, &module, iterator).unwrap() else {
+                panic!("toArray must recover after a host memory refusal");
+            };
+            assert_eq!(property(&core, array, "length"), Value::Int(2));
+            assert_eq!(core.json_parse_temporary_bytes, 17);
+            core.json_release_temporary(17);
+        }
+        // Capacity alone is insufficient: each retained string or custom
+        // label must consume its payload allowance across later next calls.
+        assert!(advances[1] < advances[0] / 4, "{advances:?}");
+        assert!(advances[2] < advances[0] / 4, "{advances:?}");
+    }
+
+    #[test]
+    fn iterator_to_array_releases_scratch_on_work_cancel_and_guest_throw() {
+        for mode in 0..3 {
+            let (mut core, module, iterator, _) = fixture();
+            core.json_reserve_temporary(17).unwrap();
+            let instruction_budget = core.config.instruction_budget;
+            match mode {
+                0 => core.config.instruction_budget = core.instructions_executed + 500,
+                1 => {
+                    let cancellation = CancellationToken::new();
+                    cancellation.cancel();
+                    core.config.cancellation_token = Some(cancellation);
+                }
+                _ => core
+                    .set_object_property(iterator, "throwAt".into(), Value::Int(3))
+                    .unwrap(),
+            }
+            let outcome = collect(&mut core, &module, iterator);
+            match mode {
+                0 => assert!(matches!(
+                    outcome,
+                    Err(InterpreterError::BudgetExhausted { .. })
+                )),
+                1 => {
+                    assert!(matches!(outcome, Err(InterpreterError::Cancelled)));
+                    assert_eq!(count(&core, iterator), 0);
+                }
+                _ => {
+                    assert!(matches!(
+                        outcome,
+                        Err(InterpreterError::UncaughtException { .. })
+                    ));
+                    let (thrown, _) = core.take_pending_exception_slot().unwrap();
+                    assert_eq!(thrown, property(&core, iterator, "marker"));
+                    assert_eq!(count(&core, iterator), 3);
+                }
+            }
+            assert_eq!(core.json_parse_temporary_bytes, 17);
+            assert_eq!(property(&core, iterator, "closed"), Value::Int(0));
+
+            core.config.instruction_budget = instruction_budget;
+            core.config.cancellation_token = None;
+            core.set_object_property(iterator, "throwAt".into(), Value::Int(0))
+                .unwrap();
+            let limit = count(&core, iterator) + 2;
+            core.set_object_property(iterator, "limit".into(), Value::Int(limit))
+                .unwrap();
+            let Value::Object(array) = collect(&mut core, &module, iterator).unwrap() else {
+                panic!("toArray must recover after a stopped collection");
+            };
+            assert_eq!(property(&core, array, "length"), Value::Int(2));
+            assert_eq!(core.json_parse_temporary_bytes, 17);
+            core.json_release_temporary(17);
+        }
+    }
+
+    #[test]
+    fn iterator_to_array_preserves_exact_values_and_element_and_length_labels() {
+        let (mut core, module, iterator, step) = fixture();
+        core.set_object_property(iterator, "limit".into(), Value::Int(2))
+            .unwrap();
+        let value = Value::Str(JsString::from_code_units(&[0xd800, b'x' as u16]));
+        core.set_object_property(step, "value".into(), value.clone())
+            .unwrap();
+        let value_label = Label::Custom {
+            name: "iterator-value".repeat(32),
+            level: 5,
+        };
+        core.set_own_runtime_property_label(step, &string_key("value"), &value_label)
+            .unwrap();
+        let receiver = Value::Object(iterator);
+        let next = core.iterator_direct_next(&module, &receiver).unwrap();
+        core.json_reserve_temporary(17).unwrap();
+        let Value::Object(array) = core
+            .iterator_to_array(&module, &receiver, &next, Label::Confidential)
+            .unwrap()
+        else {
+            panic!("toArray must return an array");
+        };
+        assert_eq!(property(&core, array, "length"), Value::Int(2));
+        for index in ["0", "1"] {
+            assert_eq!(property(&core, array, index), value);
+            assert!(core.runtime_property_label(array, &string_key(index)) >= value_label);
+        }
+        assert!(core.runtime_property_label(array, &string_key("length")) >= Label::Confidential);
+        assert!(core.pending_hostcall_result_label.as_ref().unwrap() >= &Label::Confidential);
+        assert_eq!(core.json_parse_temporary_bytes, 17);
+        core.json_release_temporary(17);
+    }
+
+    #[test]
+    fn iterator_to_array_keeps_yielded_objects_alive_under_gc_stress() {
+        let (mut core, _, _, _) = fixture();
+        let source = r#"
+            let cursor = 0;
+            const iterator = {
+                next() {
+                    const value = { index: cursor++ };
+                    const discarded = { nested: {}, values: [] };
+                    return { value, done: cursor > 16 };
+                }
+            };
+            Iterator.prototype.toArray.call(iterator);
+        "#;
+        let tree = parse_script(source).expect("GC iterator source parses");
+        let module = lower_ir0_to_ir3(
+            &Ir0Module::from_syntax_tree(tree, "iterator-to-array-gc.js"),
+            &LoweringContext::new("iterator-gc", "retained-values", "native"),
+        )
+        .expect("GC iterator source lowers")
+        .ir3;
+        core.set_gc_stress_interval(Some(1));
+        let Value::Object(array) = core
+            .execute(&module)
+            .expect("GC-stressed toArray runs")
+            .value
+        else {
+            panic!("toArray must return an array");
+        };
+        assert_eq!(property(&core, array, "length"), Value::Int(16));
+        for index in 0..16 {
+            let Value::Object(value) = property(&core, array, &index.to_string()) else {
+                panic!("yielded object was lost");
+            };
+            assert_eq!(property(&core, value, "index"), Value::Int(index));
+        }
+        assert_eq!(core.json_parse_temporary_bytes, 0);
     }
 }

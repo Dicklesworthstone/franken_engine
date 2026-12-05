@@ -17184,7 +17184,7 @@ fn buffer_static_summary_fails_high_on_indirect_global_mutations_and_accessors()
         let tree = parser
             .parse(source.as_str(), crate::ast::ParseGoal::Script)
             .unwrap_or_else(|err| panic!("parse {name}: {err:?}"));
-        let ir0 = Ir0Module::from_syntax_tree(tree, &format!("{name}.js"));
+        let ir0 = Ir0Module::from_syntax_tree(tree, format!("{name}.js"));
         let ctx = LoweringContext::new("trace-audit", "decision-audit", "policy-audit");
         let err = match lower_ir0_to_ir3(&ir0, &ctx) {
             Ok(_) => panic!("{name}: mutated/accessor Buffer.from must not pass static IFC"),

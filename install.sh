@@ -193,7 +193,7 @@ bin_version() {
 # Map OS/arch → Rust target triple (matches the dsr release matrix / DCG installer).
 detect_platform() {
   local os arch
-  os="$(uname -s | tr 'A-Z' 'a-z')"
+  os="$(uname -s | tr '[:upper:]' '[:lower:]')"
   arch="$(uname -m)"
   case "$arch" in
     x86_64|amd64) arch="x86_64" ;;

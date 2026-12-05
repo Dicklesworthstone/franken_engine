@@ -1075,6 +1075,7 @@ struct CapturedOutput {
     bytes: Vec<u8>,
     overflowed: bool,
     maximum: u64,
+    reached_eof: bool,
 }
 
 impl fmt::Debug for CapturedOutput {
@@ -1083,6 +1084,7 @@ impl fmt::Debug for CapturedOutput {
             .field("byte_count", &self.bytes.len())
             .field("overflowed", &self.overflowed)
             .field("maximum", &self.maximum)
+            .field("reached_eof", &self.reached_eof)
             .finish()
     }
 }
@@ -3081,23 +3083,32 @@ fn read_bounded(
     maximum: u64,
     cancel: &AtomicBool,
 ) -> std::io::Result<CapturedOutput> {
+    const POST_CANCEL_DRAIN_LIMIT: u64 = 256 * 1024;
     let capacity = usize::try_from(maximum.min(64 * 1024)).unwrap_or(64 * 1024);
     let mut bytes = Vec::with_capacity(capacity);
     let mut overflowed = false;
+    let mut reached_eof = false;
+    let mut post_cancel_bytes: u64 = 0;
     let mut chunk = [0_u8; 8192];
     loop {
-        if cancel.load(Ordering::Acquire) {
-            break;
-        }
+        let cancelled = cancel.load(Ordering::Acquire);
         let read = match reader.read(&mut chunk) {
             Ok(read) => read,
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                if cancelled {
+                    // Non-blocking read hit WouldBlock after process-group
+                    // teardown and drain timeout: an external writer still
+                    // holds the pipe open (containment escape).
+                    break;
+                }
                 thread::sleep(Duration::from_millis(2));
                 continue;
             }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(error),
         };
         if read == 0 {
+            reached_eof = true;
             break;
         }
         let remaining = maximum.saturating_sub(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
@@ -3106,11 +3117,22 @@ fn read_bounded(
         if retain < read {
             overflowed = true;
         }
+        if cancelled {
+            // Once the process group is dead, a closed pipe only has already-
+            // buffered bytes left before immediate EOF. Bound post-cancel
+            // draining so an escaped writer flooding the pipe cannot stall join.
+            post_cancel_bytes =
+                post_cancel_bytes.saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
+            if post_cancel_bytes > maximum.max(POST_CANCEL_DRAIN_LIMIT) {
+                break;
+            }
+        }
     }
     Ok(CapturedOutput {
         bytes,
         overflowed,
         maximum,
+        reached_eof,
     })
 }
 
@@ -3248,10 +3270,10 @@ fn join_reader(
             bytes: Vec::new(),
             overflowed: false,
             maximum: 0,
+            reached_eof: true,
         });
     };
-    let forced_cancel = !reader.thread.is_finished();
-    if forced_cancel {
+    if !reader.thread.is_finished() {
         reader.cancel.store(true, Ordering::Release);
     }
     let captured = reader
@@ -3265,7 +3287,7 @@ fn join_reader(
             operation: format!("drain {stream}"),
             detail: error.to_string(),
         })?;
-    if forced_cancel {
+    if !captured.reached_eof {
         return Err(ProcessSpawnError::PolicyViolation {
             code: "process_tree_escape".to_string(),
             detail: format!(
@@ -4371,6 +4393,7 @@ mod tests {
             bytes: stdout_secret.as_bytes().to_vec(),
             overflowed: false,
             maximum: 4096,
+            reached_eof: true,
         };
         let validated = ValidatedLaunch {
             executable: PathBuf::from(executable_secret),
@@ -6536,5 +6559,67 @@ mod tests {
         )]);
         unused.begin_execution().expect("begin replay");
         assert!(unused.finish_execution().is_err());
+    }
+
+    #[test]
+    fn join_reader_pre_cancelled_closed_stream_reaches_eof_without_false_escape() {
+        let cancel = Arc::new(AtomicBool::new(true));
+        let reader_cancel = Arc::clone(&cancel);
+        let thread = thread::spawn(move || {
+            read_bounded(
+                std::io::Cursor::new(b"through-stdin".to_vec()),
+                1024,
+                &reader_cancel,
+            )
+        });
+        let captured = join_reader(Some(OutputDrain { cancel, thread }), "stdout")
+            .expect("buffered stream at EOF must not report process_tree_escape");
+        assert_eq!(captured.bytes, b"through-stdin");
+        assert!(!captured.overflowed);
+        assert!(captured.reached_eof);
+    }
+
+    #[test]
+    fn join_reader_pre_cancelled_open_pipe_reports_process_tree_escape() {
+        struct WouldBlockReader;
+        impl Read for WouldBlockReader {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "pipe still open",
+                ))
+            }
+        }
+
+        let cancel = Arc::new(AtomicBool::new(true));
+        let reader_cancel = Arc::clone(&cancel);
+        let thread = thread::spawn(move || read_bounded(WouldBlockReader, 1024, &reader_cancel));
+        let err = join_reader(Some(OutputDrain { cancel, thread }), "stdout")
+            .expect_err("open pipe returning WouldBlock after cancel must report escape");
+        assert!(matches!(
+            err,
+            ProcessSpawnError::PolicyViolation { ref code, .. } if code == "process_tree_escape"
+        ));
+    }
+
+    #[test]
+    fn join_reader_pre_cancelled_flooding_writer_bounds_drain_and_reports_escape() {
+        struct InfiniteFloodReader;
+        impl Read for InfiniteFloodReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                buf.fill(b'x');
+                Ok(buf.len())
+            }
+        }
+
+        let cancel = Arc::new(AtomicBool::new(true));
+        let reader_cancel = Arc::clone(&cancel);
+        let thread = thread::spawn(move || read_bounded(InfiniteFloodReader, 1024, &reader_cancel));
+        let err = join_reader(Some(OutputDrain { cancel, thread }), "stdout")
+            .expect_err("flooding writer after cancel must terminate and report escape");
+        assert!(matches!(
+            err,
+            ProcessSpawnError::PolicyViolation { ref code, .. } if code == "process_tree_escape"
+        ));
     }
 }

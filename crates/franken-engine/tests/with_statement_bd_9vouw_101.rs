@@ -466,12 +466,14 @@ fn secrets_read_in_a_with_body_cannot_reach_the_console() {
 }
 
 /// Names in a `with` body keep the ambient-authority check of the bare
-/// identifier: the object cannot make `require` or `fetch` a benign name.
+/// identifier: the object cannot make `require` or `XMLHttpRequest` a benign
+/// name, and `fetch` still enforces `NetworkEgress` at runtime when resolved
+/// through a `with` body.
 #[test]
 fn with_body_names_keep_their_ambient_authority_checks() {
     for program in [
         "var o = {}; with (o) { require('fs'); }",
-        "var o = { fetch: 1 }; with (o) { fetch('http://example.invalid/'); }",
+        "var o = { XMLHttpRequest: 1 }; with (o) { XMLHttpRequest(); }",
     ] {
         let error = lowering_error(program)
             .unwrap_or_else(|| panic!("`{program}` lowered without an authority check"));
@@ -480,4 +482,13 @@ fn with_body_names_keep_their_ambient_authority_checks() {
             "{program}: {error}"
         );
     }
+    // `fetch` is a pure live realm binding whose invocation checks
+    // `net:request` (`NetworkEgress`) authority at runtime; resolving it
+    // through `with` without network authority must still fail closed.
+    let fetch_error = console_output("var o = {}; with (o) { fetch('http://example.invalid/'); }")
+        .expect_err("fetch inside `with` without net:request authority must fail closed");
+    assert!(
+        fetch_error.contains("CapabilityDenied") && fetch_error.contains("\"net:request\""),
+        "expected net:request CapabilityDenied, got: {fetch_error}"
+    );
 }

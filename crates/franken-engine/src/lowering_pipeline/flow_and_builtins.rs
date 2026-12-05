@@ -9164,6 +9164,11 @@ pub(super) struct FlowValue {
     /// `Object.getPrototypeOf`, so writing a sensitive value onto it flags
     /// global/prototype pollution in the whole-program fixpoint.
     pub(super) is_global_root: bool,
+    /// True when this value is a synchronous, non-generator function whose
+    /// every normal return path yields a freshly constructed `CreateFunction`
+    /// closure, so invoking it produces `FlowValueShape::Callable` while
+    /// preserving the full summarized IFC label.
+    pub(super) returns_callable: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -9296,6 +9301,7 @@ pub(super) fn invalidate_nonprimitive_flow_shapes(values: &mut [FlowValue]) {
                 | FlowValueShape::ConstantsObject
         ) {
             value.shape = FlowValueShape::Unknown;
+            value.returns_callable = false;
         }
     }
 }
@@ -9353,6 +9359,12 @@ pub(super) struct BindingFlowShapes {
     pub(super) nonprimitive: BTreeSet<BindingId>,
     /// Bindings whose shape is heap-backed.
     pub(super) heap_backed: BTreeSet<BindingId>,
+    /// Bindings currently known to hold a synchronous non-generator function
+    /// whose every normal return path yields a freshly constructed
+    /// `CreateFunction` closure. Cleared on every nonprimitive sweep so calls,
+    /// accessors, or branches that may reassign the binding cannot retain a
+    /// stale proof.
+    pub(super) returns_callable: BTreeSet<BindingId>,
 }
 
 impl BindingFlowShapes {
@@ -9362,6 +9374,9 @@ impl BindingFlowShapes {
 
     pub(super) fn insert(&mut self, binding_id: BindingId, shape: FlowValueShape) {
         self.shapes.insert(binding_id, shape);
+        if shape != FlowValueShape::Callable {
+            self.returns_callable.remove(&binding_id);
+        }
         if nonprimitive_binding_sweep_resets(shape) {
             self.nonprimitive.insert(binding_id);
         } else {
@@ -9374,6 +9389,18 @@ impl BindingFlowShapes {
         }
     }
 
+    pub(super) fn set_returns_callable(&mut self, binding_id: BindingId, returns_callable: bool) {
+        if returns_callable {
+            self.returns_callable.insert(binding_id);
+        } else {
+            self.returns_callable.remove(&binding_id);
+        }
+    }
+
+    pub(super) fn returns_callable(&self, binding_id: &BindingId) -> bool {
+        self.returns_callable.contains(binding_id)
+    }
+
     pub(super) fn reset_to_unknown(&mut self, bindings: BTreeSet<BindingId>) {
         for binding_id in bindings {
             self.insert(binding_id, FlowValueShape::Unknown);
@@ -9384,6 +9411,7 @@ impl BindingFlowShapes {
 pub(super) fn invalidate_nonprimitive_binding_flow_shapes(binding_shapes: &mut BindingFlowShapes) {
     let reset = std::mem::take(&mut binding_shapes.nonprimitive);
     binding_shapes.reset_to_unknown(reset);
+    binding_shapes.returns_callable.clear();
 }
 
 /// Heap-backed retained proofs (`BufferObject`, `ClosedResult`,
@@ -9406,6 +9434,7 @@ pub(super) fn invalidate_heap_backed_flow_shapes(values: &mut [FlowValue]) {
                 | FlowValueShape::ConstantsObject
         ) {
             value.shape = FlowValueShape::Unknown;
+            value.returns_callable = false;
         }
     }
 }
@@ -10183,7 +10212,36 @@ pub(super) fn fresh_flow_value(label: Label, next_identity: &mut usize) -> FlowV
         contained_cells: BTreeSet::new(),
         opaque_external: false,
         is_global_root: false,
+        returns_callable: false,
     }
+}
+
+/// Conservative proof that a synchronous, non-generator function body always
+/// returns a freshly constructed JS closure (`Ir1Op::CreateFunction`) on every
+/// normal return path. Because every `Ir1Op::Return` is required to be
+/// immediately preceded by `Ir1Op::CreateFunction` (never a `Label`) and
+/// `try`/`finally` blocks are excluded, no control-flow edge can bypass the
+/// closure construction or substitute a non-callable return value.
+pub(super) fn function_body_always_returns_callable(body_ops: &[Ir1Op]) -> bool {
+    if body_ops.is_empty() {
+        return false;
+    }
+    let mut saw_return = false;
+    for (index, op) in body_ops.iter().enumerate() {
+        match op {
+            Ir1Op::BeginTry { .. } | Ir1Op::EndTry | Ir1Op::EnterFinally | Ir1Op::EndFinally => {
+                return false;
+            }
+            Ir1Op::Return => {
+                saw_return = true;
+                if index == 0 || !matches!(body_ops[index - 1], Ir1Op::CreateFunction { .. }) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    saw_return && matches!(body_ops.last(), Some(Ir1Op::Return))
 }
 
 pub(super) fn fresh_shaped_flow_value(
@@ -11605,6 +11663,9 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                 }
                 value.opaque_external = env.opaque_external_cells.contains(&cell);
                 value.is_global_root = env.global_root_cells.contains(&cell);
+                value.returns_callable = value.shape == FlowValueShape::Callable
+                    && !value.opaque_external
+                    && binding_flow_shapes.returns_callable(binding_id);
                 // bd-pafik: restore stream provenance across the binding
                 // round-trip, but only while its origin state still exists.
                 value.stream = binding_stream_infos
@@ -11697,6 +11758,12 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                 }
                 binding_crypto_origins.insert(*binding_id, value.crypto_origin);
                 binding_flow_shapes.insert(*binding_id, value.shape);
+                binding_flow_shapes.set_returns_callable(
+                    *binding_id,
+                    value.shape == FlowValueShape::Callable
+                        && value.returns_callable
+                        && !value.opaque_external,
+                );
                 // bd-pafik: stream and pipeline-promise provenance survives
                 // binding storage; callback carriers deliberately do not
                 // (options objects must flow literally into the stream
@@ -11755,6 +11822,9 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                 let mut inputs = pop_flow_values(&mut value_stack, *arg_count as usize)?;
                 let callee = pop_flow_value(&mut value_stack)?;
                 let callee_shape = callee.shape;
+                let callee_returns_callable = callee_shape == FlowValueShape::Callable
+                    && callee.returns_callable
+                    && !callee.opaque_external;
                 let callee_is_summarized = matches!(
                     callee_shape,
                     FlowValueShape::Callable | FlowValueShape::ArrayIsArrayFunction
@@ -11823,6 +11893,8 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                 invalidate_nonprimitive_binding_flow_shapes(&mut binding_flow_shapes);
                 let result_shape = if callee_shape == FlowValueShape::ArrayIsArrayFunction {
                     FlowValueShape::Primitive
+                } else if callee_returns_callable {
+                    FlowValueShape::Callable
                 } else {
                     FlowValueShape::Unknown
                 };
@@ -12793,6 +12865,7 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                     contained_cells: next_contained,
                     opaque_external: object.opaque_external,
                     is_global_root: object.is_global_root,
+                    returns_callable: false,
                 });
                 label
             }
@@ -12937,6 +13010,7 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                         contained_cells: next_contained,
                         opaque_external: lhs.opaque_external || rhs.opaque_external,
                         is_global_root: lhs.is_global_root,
+                        returns_callable: false,
                     });
                 } else {
                     let mut result = fresh_flow_value(label.clone(), &mut next_identity);
@@ -12962,6 +13036,8 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                 free_var_ids,
                 child_captured_locals,
                 body_ops,
+                is_generator,
+                is_async,
                 ..
             } => {
                 let (enclosing_view, captured_cells) =
@@ -12979,18 +13055,22 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                     env.allow_legacy_string_hostcall_markers,
                     summary_depth.saturating_add(1),
                 );
+                let returns_callable =
+                    !*is_async && !*is_generator && function_body_always_returns_callable(body_ops);
                 let dst_cell = env.resolve(*binding_id);
                 bindings_changed |= env.join_label(*binding_id, &label);
                 for &cell in &captured_cells {
                     bindings_changed |= env.alias_graph.add_contains(dst_cell, cell);
                 }
                 binding_flow_shapes.insert(*binding_id, FlowValueShape::Callable);
+                binding_flow_shapes.set_returns_callable(*binding_id, returns_callable);
                 let mut value = fresh_shaped_flow_value(
                     label.clone(),
                     FlowValueShape::Callable,
                     &mut next_identity,
                 );
                 value.contained_cells = captured_cells;
+                value.returns_callable = returns_callable;
                 if has_stream_constructor {
                     value.stream = Some(stream_callback_carrier_for_function(
                         param_names,
@@ -13012,6 +13092,8 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                 free_var_ids,
                 child_captured_locals,
                 body_ops,
+                is_generator,
+                is_async,
                 ..
             } => {
                 let (enclosing_view, captured_cells) =
@@ -13029,12 +13111,15 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                     env.allow_legacy_string_hostcall_markers,
                     summary_depth.saturating_add(1),
                 );
+                let returns_callable =
+                    !*is_async && !*is_generator && function_body_always_returns_callable(body_ops);
                 let mut value = fresh_shaped_flow_value(
                     label.clone(),
                     FlowValueShape::Callable,
                     &mut next_identity,
                 );
                 value.contained_cells = captured_cells;
+                value.returns_callable = returns_callable;
                 if has_stream_constructor {
                     value.stream = Some(stream_callback_carrier_for_function(
                         param_names,

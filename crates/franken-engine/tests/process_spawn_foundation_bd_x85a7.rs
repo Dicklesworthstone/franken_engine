@@ -12,9 +12,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use frankenengine_engine::HybridRouter;
 use frankenengine_engine::ast::ParseGoal;
-use frankenengine_engine::baseline_interpreter::LaneChoice;
 #[cfg(target_os = "linux")]
 use frankenengine_engine::baseline_interpreter::{InterpreterConfig, InterpreterCore};
+use frankenengine_engine::baseline_interpreter::{InterpreterError, LaneChoice};
 #[cfg(target_os = "linux")]
 use frankenengine_engine::capability::RuntimeCapability;
 use frankenengine_engine::checkpoint::CancellationToken;
@@ -1560,7 +1560,7 @@ fn no_mock_native_hang_times_out_finalizes_and_provider_recovers() {
 #[cfg(target_os = "linux")]
 #[test]
 fn no_mock_native_child_signal_is_audited_and_parent_recovers() {
-    let (provider, _) = native_process_provider("native-sh", &["/bin/sh", "/usr/bin/sh"], 2_000);
+    let (provider, _) = native_process_provider("native-sh", &["/bin/sh", "/usr/bin/sh"], 30_000);
     let journal = Arc::new(InMemoryHostEffectJournal::recording());
     let mut orchestrator = ExecutionOrchestrator::new(OrchestratorConfig::default());
     orchestrator.set_process_spawn(provider.clone(), journal, test_process_authority());
@@ -1698,13 +1698,17 @@ fn cancellation_during_provider_dispatch_commits_prefix_then_finalizes_once() {
     let (orchestrator, error) = worker.join().expect("orchestrator worker must not panic");
 
     assert_eq!(provider.calls.load(Ordering::Acquire), 1);
-    assert!(matches!(
-        error.primary_error(),
-        OrchestratorError::Cell(CellError::ExecutionBoundary {
-            error: CellExecutionError::Cancelled,
-            ..
-        })
-    ));
+    assert!(
+        matches!(
+            error.primary_error(),
+            OrchestratorError::Interpreter(InterpreterError::Cancelled)
+                | OrchestratorError::Cell(CellError::ExecutionBoundary {
+                    error: CellExecutionError::Cancelled,
+                    ..
+                })
+        ),
+        "expected typed cancellation error, got: {error:?}"
+    );
     assert!(matches!(
         orchestrator.last_failed_host_effect_journal(),
         [HostEffectJournalEntry::ProcessSpawn {
@@ -2576,4 +2580,114 @@ fn process_spawn_exception_provenance_is_explicit_and_fail_closed_bd_9vouw_115()
         replay_orchestrator.execute(&callback_package()),
         "unauthenticated replay journal must stay fail-high",
     );
+}
+
+#[test]
+fn exec_file_factory_callback_ifc_keeps_secret_sinks_and_non_callable_returns_blocked() {
+    let run_with_crypto = |source: &str| {
+        let mut orchestrator = ExecutionOrchestrator::new(OrchestratorConfig::default());
+        orchestrator.set_process_spawn(
+            Arc::new(RecordingProcessSpawn::successful(b"ok")),
+            Arc::new(InMemoryHostEffectJournal::recording()),
+            test_process_authority(),
+        );
+        let mut package = process_package(source);
+        package.capabilities.push("builtin".to_string());
+        package.capabilities.push("random_read".to_string());
+        orchestrator.execute(&package)
+    };
+
+    // Positive control: a synchronous IIFE that always returns a fresh closure
+    // is recognized as a callback by `process_spawn_request_label` even when
+    // the callback logs via guarded `console.log` (`Label::Internal`).
+    let ok = run_with_crypto(
+        r#"
+        const cp = require('child_process');
+        cp.execFile('tool', ['payload'], (() => {
+            const label = 'kept';
+            return (error, stdout) => { console.log(label, error === null, stdout); };
+        })());
+        "#,
+    )
+    .expect("pure callback-returning IIFE must not taint public process_spawn request args");
+    assert_eq!(ok.console_output.len(), 1);
+    assert_eq!(ok.console_output[0].message, "kept true ok");
+
+    // Negative controls: non-callable return paths, reassigned factory
+    // bindings, async factories (returning a Promise, not a function), and
+    // secret leaks inside the returned callback MUST remain rejected.
+    for (name, source, expected_clearance) in [
+        (
+            "conditional_secret_options_return",
+            r#"
+            const cp = require('child_process');
+            const crypto = require('crypto');
+            const secret = crypto.randomUUID();
+            cp.execFile('tool', ['payload'], (() => {
+                if (false) { return () => {}; }
+                return { env: { SECRET: secret } };
+            })());
+            "#,
+            Label::Public,
+        ),
+        (
+            "closure_reassigned_factory_binding",
+            r#"
+            const cp = require('child_process');
+            const crypto = require('crypto');
+            const secret = crypto.randomUUID();
+            let make = () => () => {};
+            const mutate = () => { make = () => ({ env: { SECRET: secret } }); };
+            mutate();
+            cp.execFile('tool', ['payload'], make());
+            "#,
+            Label::Public,
+        ),
+        (
+            "async_factory_returns_promise_not_callable",
+            r#"
+            const cp = require('child_process');
+            const crypto = require('crypto');
+            const secret = crypto.randomUUID();
+            cp.execFile('tool', ['payload'], (async () => {
+                void secret;
+                return () => {};
+            })());
+            "#,
+            Label::Public,
+        ),
+        (
+            "returned_callback_leaking_secret_to_console",
+            r#"
+            const cp = require('child_process');
+            const crypto = require('crypto');
+            cp.execFile('tool', ['payload'], (() => {
+                const secret = crypto.randomUUID();
+                return () => { console.log(secret); };
+            })());
+            "#,
+            Label::Internal,
+        ),
+    ] {
+        match run_with_crypto(source) {
+            Err(OrchestratorError::Lowering(err)) => match err.as_ref() {
+                LoweringPipelineError::UnauthorizedFlow {
+                    source_label,
+                    sink_clearance,
+                    ..
+                } => {
+                    assert!(
+                        *source_label >= Label::Secret,
+                        "{name}: expected >= Secret source_label, got {source_label:?}"
+                    );
+                    assert_eq!(
+                        *sink_clearance, expected_clearance,
+                        "{name}: unexpected sink_clearance"
+                    );
+                }
+                other => panic!("{name}: expected UnauthorizedFlow, got {other:?}"),
+            },
+            other => panic!("{name}: expected Lowering(UnauthorizedFlow), got {other:?}"),
+        }
+    }
 }

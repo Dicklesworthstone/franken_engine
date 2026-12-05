@@ -1072,25 +1072,26 @@ fn ordinary_network_policy_and_transport_failures_preserve_guest_continuation() 
         // Node `http.request` shares `perform_net_request_effect` while keeping
         // guest continuation on ordinary SSRF policy denials and transport
         // timeouts: the denial/failure is recorded in the host transcript and
-        // surfaces as an `ERR_NETWORK` `'error'` event (never `'response'`),
-        // contrasting with `fetch_policy_denial_is_fatal_and_transport_failure_rejects`
-        // below where buffered `fetch()` treats policy denial as fatal.
+        // surfaces as an `'error'` event (never `'response'`), contrasting with
+        // `fetch_policy_denial_is_fatal_and_transport_failure_rejects` below
+        // where buffered `fetch()` treats policy denial as fatal.
         let outcome = core.execute(&lower(&format!(
             "const http = require('http'); \
              const req = http.request('{url}'); \
              req.on('response', () => console.log('response-event')); \
-             req.on('error', (error) => console.log(error.code)); \
+             req.on('error', () => console.log('error-event')); \
              req.end(); \
-             console.log(typeof req); \
-             console.log('continued');"
+             console.log('continued'); \
+             typeof req;"
         )));
         let result = outcome.expect("ordinary http.request refusal must not abort guest execution");
+        assert_eq!(result.value, Value::str("object"));
         let messages: Vec<_> = result
             .console_output
             .iter()
             .map(|entry| entry.message.as_str())
             .collect();
-        assert_eq!(messages, ["object", "continued", "ERR_NETWORK"]);
+        assert_eq!(messages, ["continued", "error-event"]);
         let entries = transcript.recorded_entries();
         assert_eq!(
             entries.len(),

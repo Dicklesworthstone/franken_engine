@@ -3438,12 +3438,11 @@ impl InterpreterCore {
                 .property_labels()
                 .map_or(0, Self::estimate_execution_seed_ordered_label_map_bytes),
         )
-        .saturating_add(
-            object
-                .has_date_value()
-                .then_some(std::mem::size_of::<Float64>() as u64)
-                .unwrap_or(0),
-        )
+        .saturating_add(if object.has_date_value() {
+            std::mem::size_of::<Float64>() as u64
+        } else {
+            0
+        })
         .saturating_add(
             object
                 .collection_storage()
@@ -5322,12 +5321,11 @@ impl InterpreterCore {
         inline_bytes
             .saturating_add(property_labels)
             .saturating_add(property_attributes)
-            .saturating_add(
-                object
-                    .has_date_value()
-                    .then_some(std::mem::size_of::<Float64>() as u64)
-                    .unwrap_or(0),
-            )
+            .saturating_add(if object.has_date_value() {
+                std::mem::size_of::<Float64>() as u64
+            } else {
+                0
+            })
             .saturating_add(
                 object
                     .collection_storage()

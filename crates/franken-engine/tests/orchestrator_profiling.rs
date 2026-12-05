@@ -106,7 +106,11 @@ fn completed_programs_accumulate_once_across_fresh_lane_cores() {
         let first_report = report(&engine);
         assert_eq!(count(&first_report, "Add"), 4);
         assert_eq!(count(&first_report, "Lt"), 5);
-        assert_eq!(count(&first_report, "Halt"), 1);
+        // `lower_ir0_to_ir3` terminates lowered top-level scripts with a
+        // synthetic `Return { value: 0 }` ahead of the module-end `Halt`
+        // sentinel, so completed scripts record `Return == 1` and `Halt == 0`.
+        assert_eq!(count(&first_report, "Return"), 1);
+        assert_eq!(count(&first_report, "Halt"), 0);
         assert!(
             first_report
                 .instruction_stats
@@ -178,6 +182,7 @@ fn failed_execution_keeps_the_faulting_opcode_and_excludes_unexecuted_tail() {
             assert_eq!(count(&failed, "LoadNull"), 1);
             assert_eq!(count(&failed, "GetProperty"), 1);
             assert_eq!(count(&failed, "Mul"), 0);
+            assert_eq!(count(&failed, "Return"), 0);
             assert_eq!(count(&failed, "Halt"), 0);
 
             let rejected = engine

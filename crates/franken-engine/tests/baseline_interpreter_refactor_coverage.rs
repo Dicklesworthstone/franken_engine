@@ -23,10 +23,12 @@
 )]
 
 use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
 
 use frankenengine_engine::baseline_interpreter::{
-    ConsoleLevel, ExecutionResult, InterpreterConfig, InterpreterCore, InterpreterError,
-    QuickJsLane, V8Lane, Value,
+    AllocKind, ConsoleLevel, EvidenceLog, ExecutionResult, FunctionRef, HookAction, HookContext,
+    InterpreterConfig, InterpreterCore, InterpreterError, InterpreterHook, ObjectId, QuickJsLane,
+    V8Lane, Value,
 };
 use frankenengine_engine::capability::RuntimeCapability;
 use frankenengine_engine::ir_contract::{
@@ -600,10 +602,117 @@ fn instruction_profiling_disabled_by_default() {
 
 #[test]
 fn extension_id_propagated_to_decision_receipts() {
+    struct RecordingExtensionHook {
+        seen_extension_ids: Mutex<Vec<String>>,
+    }
+
+    impl InterpreterHook for RecordingExtensionHook {
+        fn instruction_hooks_enabled(&self) -> bool {
+            false
+        }
+
+        fn pre_property_access(
+            &self,
+            _ctx: &HookContext,
+            _target: &ObjectId,
+            _key: &String,
+        ) -> HookAction {
+            HookAction::Allow
+        }
+
+        fn pre_call(
+            &self,
+            _ctx: &HookContext,
+            _callee: &FunctionRef,
+            _args: &[Value],
+        ) -> HookAction {
+            HookAction::Allow
+        }
+
+        fn pre_allocation(
+            &self,
+            _ctx: &HookContext,
+            _kind: AllocKind,
+            _size_hint: usize,
+        ) -> HookAction {
+            HookAction::Allow
+        }
+
+        fn pre_import(&self, _ctx: &HookContext, _specifier: &str) -> HookAction {
+            HookAction::Allow
+        }
+
+        fn pre_hostcall(&self, ctx: &HookContext, _capability: &str, _allowed: bool) -> HookAction {
+            self.seen_extension_ids
+                .lock()
+                .expect("hook mutex")
+                .push(ctx.extension_id.clone());
+            HookAction::Allow
+        }
+    }
+
     let source = baseline_interpreter_source();
-    assert!(source.contains("self.decision_receipts.add_receipt("));
+    assert!(source.contains("pub fn add_receipt("));
     assert!(source.contains("self.config"));
     assert!(source.contains(".extension_id"));
+
+    let module = test_module_with_pool(
+        vec![
+            Ir3Instruction::LoadStr {
+                dst: 0,
+                pool_index: 0,
+            },
+            Ir3Instruction::HostCall {
+                capability: CapabilityTag("console:log".to_string()),
+                args: RegRange { start: 0, count: 1 },
+                dst: 1,
+            },
+            Ir3Instruction::Return { value: 1 },
+        ],
+        vec!["receipt-check".to_string()],
+    );
+
+    // 1. Live InterpreterHook observes configured extension_id (and falls back
+    //    to "extension:current" when unset), replacing the removed fabricated-
+    //    risk stub inside enforce_hook_action (b5c75f6e1).
+    for (configured, expected) in [
+        (Some("extension:custom-alpha"), "extension:custom-alpha"),
+        (None, "extension:current"),
+    ] {
+        let mut config = refactor_coverage_config();
+        config.extension_id = configured.map(str::to_string);
+        let hook = Arc::new(RecordingExtensionHook {
+            seen_extension_ids: Mutex::new(Vec::new()),
+        });
+        let mut core = InterpreterCore::new(config, "extension-id-propagation");
+        core.set_hook(hook.clone());
+        core.execute(&module).expect("console:log executes");
+        let observed = hook.seen_extension_ids.lock().expect("hook mutex").clone();
+        assert_eq!(observed, vec![expected.to_string()]);
+    }
+
+    // 2. EvidenceLog cryptographically binds extension_id into the HMAC chain.
+    let mut log = EvidenceLog::with_key([0x5A; 32]);
+    let receipt = log.add_receipt(
+        "extension:custom-alpha".to_string(),
+        "console:log".to_string(),
+        125_000,
+        "allow".to_string(),
+        1,
+        &[Value::Int(1)],
+        1,
+    );
+    assert_eq!(receipt.extension_id, "extension:custom-alpha");
+    assert!(log.verify_chain(), "fresh signed receipt chain must verify");
+
+    let serialized = serde_json::to_string(&log).expect("serialize EvidenceLog");
+    let tampered_json = serialized.replacen("extension:custom-alpha", "extension:tampered", 1);
+    let tampered: EvidenceLog =
+        serde_json::from_str(&tampered_json).expect("deserialize tampered EvidenceLog");
+    assert!(
+        !tampered.verify_chain(),
+        "tampering with receipt.extension_id must invalidate HMAC chain verification"
+    );
 }
 
 #[test]

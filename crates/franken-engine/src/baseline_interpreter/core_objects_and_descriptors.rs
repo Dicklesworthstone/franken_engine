@@ -14299,10 +14299,6 @@ impl InterpreterCore {
                     }
                     let mut property_label = structural_label.join(&desc_value_label);
                     error_observed = error_observed.join(&property_label);
-                    let dynamic_mutation = self.join_arg_range_with_object_mutation_label(args)?;
-                    structural_label = structural_label.join(&dynamic_mutation);
-                    property_label = property_label.join(&dynamic_mutation);
-                    error_observed = error_observed.join(&dynamic_mutation);
                     // A mapped arguments index writes a parameter cell as well
                     // as this property. Admit descriptor provenance before that
                     // write, including when writable:false disconnects the map.

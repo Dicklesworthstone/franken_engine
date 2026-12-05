@@ -3450,7 +3450,10 @@ impl InterpreterCore {
             return Ok(());
         }
         let key = RuntimePropertyKey::String(JsString::from("cause"));
+        let caller_exec_ctx = self.clone_active_execution_context_label()?;
         let observation = self.begin_property_observation([options_register])?;
+        let mut published_presence_label = Label::Public;
+        let mut presence_roots: [Option<ObjectId>; 2] = [None, None];
         // The new error is still a native local. Request collection through
         // the callback boundary so it pins both these values and the caller's
         // isolated execution snapshot. A direct GC arm here would miss that
@@ -3461,6 +3464,7 @@ impl InterpreterCore {
             self.json_charge_work()?;
             let has_cause = self.with_gc_nested_request(held.clone(), |core| {
                 let backing = core.own_property_holder(module, &options, false)?;
+                presence_roots[0] = backing;
                 if let Some(backing) = backing {
                     if let Some(module) = module {
                         core.run_pre_runtime_property_access_hook(module, backing, &key)?;
@@ -3486,6 +3490,7 @@ impl InterpreterCore {
                 if let Some(inherited) = inherited
                     && Some(inherited) != backing
                 {
+                    presence_roots[1] = Some(inherited);
                     core.reflect_observe_selected_property(inherited, &key)?;
                 }
                 let has_cause = match (&options, module) {
@@ -3507,7 +3512,36 @@ impl InterpreterCore {
                 };
                 Ok(has_cause)
             })?;
+            let has_callback_label = self.pending_hostcall_result_label.clone();
             self.observe_scoped_callback_result()?;
+            let mut presence_label =
+                caller_exec_ctx.join(self.get_register_label(options_register)?);
+            if let Some(callback_label) = has_callback_label {
+                presence_label = presence_label.join(&callback_label);
+            }
+            for root in presence_roots.into_iter().flatten() {
+                let mut current = root;
+                for _ in 0..MAX_PROTOTYPE_CHAIN_DEPTH {
+                    if let Some(mut_label) = self.object_mutation_labels.get(&current) {
+                        presence_label = presence_label.join(mut_label);
+                    }
+                    if let Some(storage) = self.binary_storage_label_ref(current) {
+                        presence_label = presence_label.join(storage);
+                    }
+                    if let Some((target, _, false)) = self.proxy_record(current)? {
+                        current = target;
+                        continue;
+                    }
+                    let Some(obj) = self.heap.get(current.0 as usize) else {
+                        break;
+                    };
+                    match self.observable_prototype_link(obj, current) {
+                        Some(proto) => current = proto,
+                        None => break,
+                    }
+                }
+            }
+            published_presence_label = presence_label.clone();
             if !has_cause {
                 return Ok(());
             }
@@ -3518,25 +3552,23 @@ impl InterpreterCore {
             })?;
             self.observe_scoped_callback_result()?;
             let mut label = self.json_parse_context_label()?;
-            let mut presence_label = self.get_register_label(options_register)?.clone();
             if let Value::Object(options_id) = &options {
-                if let Some(mut_label) = self.object_mutation_labels.get(options_id) {
-                    presence_label = presence_label.join(mut_label);
-                }
                 label = label.join(&self.runtime_property_label(*options_id, &key));
-            }
-            if let Some(exec_ctx) = self.active_execution_context_label() {
-                presence_label = presence_label.join(exec_ctx);
             }
             label = label.join(&presence_label);
             self.set_own_runtime_property_label(object_id, &key, &label)?;
             self.set_object_property(object_id, "cause".to_string(), cause)?;
-            if presence_label != Label::Public {
-                self.join_into_pending_hostcall_result_label(Some(presence_label))?;
-            }
             self.set_own_property_attributes(object_id, &key, NON_ENUMERABLE_DATA_ATTRIBUTES)
         })();
-        self.finish_property_read_observation(observation, outcome)
+        // Use write-observation teardown so errors retain the full observed
+        // provenance (including `cause`'s value label), while success only
+        // publishes the structural `presence_label` onto the Error handle
+        // instead of over-tainting independent siblings like `error.message`.
+        self.finish_property_write_observation(observation, outcome)?;
+        if published_presence_label != Label::Public {
+            self.join_into_pending_hostcall_result_label(Some(published_presence_label))?;
+        }
+        Ok(())
     }
 
     pub(super) fn initialize_error_object_with_label(

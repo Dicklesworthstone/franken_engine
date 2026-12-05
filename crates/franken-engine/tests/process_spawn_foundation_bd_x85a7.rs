@@ -2630,6 +2630,32 @@ fn exec_file_factory_callback_ifc_keeps_secret_sinks_and_non_callable_returns_bl
         "reassigned true ok"
     );
 
+    // Positive control proving that installing an Internal global accessor and
+    // reassigning `make` to a pure closure factory still lowers and runs when
+    // no global read/write runs before `make()()`. The matching negative cases
+    // below add only `trigger = 1;` or `void trap;`, isolating PutName/LoadName
+    // invalidation as the exact reason lowering rejects them.
+    let accessor_installed_untriggered = run_with_crypto(
+        r#"
+        const crypto = require('crypto');
+        const secret = crypto.randomUUID();
+        void secret;
+        let make = () => () => 1;
+        Object.defineProperty(globalThis, 'trigger', {
+            set() { make = () => globalThis.hostFn; }
+        });
+        make = () => () => 1;
+        const fnVal = make();
+        console.log(fnVal());
+        "#,
+    )
+    .expect("untriggered global accessor before pure factory reassignment must stay callable");
+    assert_eq!(accessor_installed_untriggered.console_output.len(), 1);
+    assert_eq!(
+        accessor_installed_untriggered.console_output[0].message,
+        "1"
+    );
+
     // Negative controls: non-callable return paths, reassigned factory
     // bindings, async factories (returning a Promise, not a function), and
     // secret leaks inside the returned callback MUST remain rejected.
@@ -2688,34 +2714,36 @@ fn exec_file_factory_callback_ifc_keeps_secret_sinks_and_non_callable_returns_bl
         (
             "global_setter_reassigned_factory_binding",
             r#"
-            const cp = require('child_process');
             const crypto = require('crypto');
             const secret = crypto.randomUUID();
-            let make = () => () => {};
+            void secret;
+            let make = () => () => 1;
             Object.defineProperty(globalThis, 'trigger', {
-                set() { make = () => ({ env: { SECRET: secret } }); }
+                set() { make = () => globalThis.hostFn; }
             });
-            make = () => () => {};
+            make = () => () => 1;
             trigger = 1;
-            cp.execFile('tool', ['payload'], make());
+            const fnVal = make();
+            console.log(fnVal());
             "#,
-            Label::Public,
+            Label::Internal,
         ),
         (
             "global_getter_reassigned_factory_binding",
             r#"
-            const cp = require('child_process');
             const crypto = require('crypto');
             const secret = crypto.randomUUID();
-            let make = () => () => {};
+            void secret;
+            let make = () => () => 1;
             Object.defineProperty(globalThis, 'trap', {
-                get() { make = () => ({ env: { SECRET: secret } }); return 0; }
+                get() { make = () => globalThis.hostFn; return 0; }
             });
-            make = () => () => {};
+            make = () => () => 1;
             void trap;
-            cp.execFile('tool', ['payload'], make());
+            const fnVal = make();
+            console.log(fnVal());
             "#,
-            Label::Public,
+            Label::Internal,
         ),
         (
             "async_factory_returns_promise_not_callable",

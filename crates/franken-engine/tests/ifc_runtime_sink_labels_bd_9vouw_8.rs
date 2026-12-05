@@ -1061,6 +1061,7 @@ fn ordinary_network_policy_and_transport_failures_preserve_guest_continuation() 
         config.granted_capabilities = [
             RuntimeCapability::VmDispatch,
             RuntimeCapability::HeapAllocate,
+            RuntimeCapability::Builtin,
             RuntimeCapability::Console,
             RuntimeCapability::NetworkEgress,
         ]
@@ -1068,35 +1069,28 @@ fn ordinary_network_policy_and_transport_failures_preserve_guest_continuation() 
         .collect();
         let mut core = InterpreterCore::new(config, "ordinary-network-failure");
         core.set_host_io(Arc::new(provider), Some(transcript.clone()));
-        // `fetch(url)` lowers to `net:request` wrapped in `promise:resolve`; on
-        // ordinary policy denial or transport timeout, `net:request` yields
-        // `undefined` (no fabricated response), so `fetch` returns a Promise
-        // object fulfilled with `undefined` while guest execution continues.
+        // Node `http.request` shares `perform_net_request_effect` while keeping
+        // guest continuation on ordinary SSRF policy denials and transport
+        // timeouts: the denial/failure is recorded in the host transcript and
+        // surfaces as an `ERR_NETWORK` `'error'` event (never `'response'`),
+        // contrasting with `fetch_policy_denial_is_fatal_and_transport_failure_rejects`
+        // below where buffered `fetch()` treats policy denial as fatal.
         let outcome = core.execute(&lower(&format!(
-            "const response = fetch('{url}'); \
-             console.log(typeof response); \
-             console.log('continued'); \
-             response;"
+            "const http = require('http'); \
+             const req = http.request('{url}'); \
+             req.on('response', () => console.log('response-event')); \
+             req.on('error', (error) => console.log(error.code)); \
+             req.end(); \
+             console.log(typeof req); \
+             console.log('continued');"
         )));
-        let result = outcome.expect("ordinary network refusal must not abort guest execution");
+        let result = outcome.expect("ordinary http.request refusal must not abort guest execution");
         let messages: Vec<_> = result
             .console_output
             .iter()
             .map(|entry| entry.message.as_str())
             .collect();
-        assert_eq!(messages, ["object", "continued"]);
-        let Value::Promise(promise_handle) = result.value else {
-            panic!("fetch must return a Promise handle, got {:?}", result.value);
-        };
-        assert_eq!(
-            core.promise_state(promise_handle),
-            Some(
-                frankenengine_engine::promise_model::PromiseState::Fulfilled(
-                    frankenengine_engine::object_model::JsValue::Undefined,
-                )
-            ),
-            "ordinary network refusal must resolve to undefined (no fabricated response)"
-        );
+        assert_eq!(messages, ["object", "continued", "ERR_NETWORK"]);
         let entries = transcript.recorded_entries();
         assert_eq!(
             entries.len(),
@@ -1109,12 +1103,8 @@ fn ordinary_network_policy_and_transport_failures_preserve_guest_continuation() 
         ));
         if policy_denial {
             assert!(
-                matches!(
-                    &entries[0].1,
-                    Err(HostIoError::Io { detail })
-                        if detail.contains("SSRF egress policy blocked non-public destination")
-                ),
-                "expected SSRF egress policy denial, got {:?}",
+                matches!(&entries[0].1, Err(HostIoError::Denied { .. })),
+                "expected HostIoError::Denied for SSRF egress policy denial, got {:?}",
                 entries[0].1
             );
             assert_eq!(
@@ -1126,10 +1116,7 @@ fn ordinary_network_policy_and_transport_failures_preserve_guest_continuation() 
             );
         } else {
             assert!(
-                matches!(
-                    &entries[0].1,
-                    Err(HostIoError::Io { detail }) if !detail.contains("SSRF egress policy")
-                ),
+                matches!(&entries[0].1, Err(HostIoError::Io { .. })),
                 "expected ordinary transport failure, got {:?}",
                 entries[0].1
             );

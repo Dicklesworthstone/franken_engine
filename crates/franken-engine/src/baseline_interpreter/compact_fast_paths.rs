@@ -29,12 +29,12 @@ use super::shape_ic::{
     fold_string_property_found_at_depth,
 };
 use super::{
-    BuiltinFunctionKind, CallFrame, CatchFrame, CompactLoopQuantum, CompactTier1Program, Float64,
-    HeapObject, InterpreterCore, InterpreterError, Ir3Module, Label, MAX_SAFE_INTEGER,
-    MEMORY_ESTIMATE_CALL_FRAME_BASE_BYTES, MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES,
-    MEMORY_ESTIMATE_SCOPE_FRAME_BASE_BYTES, MIN_SAFE_INTEGER, ObjectId, RuntimePropertyKey, Value,
-    estimate_index_property_entry_bytes, js_int_add, js_int_mod, js_int_mul, js_int_sub,
-    js_number_to_value, register_file_slot_limit,
+    BuiltinFunctionKind, CallFrame, CatchFrame, ClosureMethodMetadata, ClosureSideTable,
+    CompactLoopQuantum, CompactTier1Program, Float64, HeapObject, InterpreterCore,
+    InterpreterError, Ir3Module, Label, MAX_SAFE_INTEGER, MEMORY_ESTIMATE_CALL_FRAME_BASE_BYTES,
+    MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES, MEMORY_ESTIMATE_SCOPE_FRAME_BASE_BYTES,
+    MIN_SAFE_INTEGER, ObjectId, RuntimePropertyKey, Value, estimate_index_property_entry_bytes,
+    js_int_add, js_int_mod, js_int_mul, js_int_sub, register_file_slot_limit,
 };
 
 /// Verified metadata for a function eligible to run on the flat register-window
@@ -862,6 +862,40 @@ fn copy_fast_value(value: &Value) -> Option<Value> {
     copy_static_value(value)
 }
 
+#[cold]
+#[inline(never)]
+fn is_public_closure_prop(
+    closure_meta: &ClosureSideTable<ClosureMethodMetadata>,
+    cid: u32,
+) -> bool {
+    !closure_meta
+        .get(&cid)
+        .is_some_and(|meta| meta.definition_label != Label::Public)
+}
+
+/// Fast-path public property value copy for `Op::GetProperty` hits.
+/// Kept `#[inline(always)]` with the cold closure-label lookup outlined so
+/// monomorphic scalar property reads execute zero function calls.
+#[inline(always)]
+fn copy_public_prop_value(
+    value: &Value,
+    closure_meta: &ClosureSideTable<ClosureMethodMetadata>,
+) -> Option<Value> {
+    match value {
+        Value::Int(i) => Some(Value::Int(*i)),
+        Value::Float(f) => Some(Value::Float(*f)),
+        Value::Bool(b) => Some(Value::Bool(*b)),
+        Value::Object(o) => Some(Value::Object(*o)),
+        Value::Undefined => Some(Value::Undefined),
+        Value::Null => Some(Value::Null),
+        Value::Str(s) => Some(Value::Str(s.clone())),
+        Value::Closure(cid) => {
+            is_public_closure_prop(closure_meta, *cid).then_some(Value::Closure(*cid))
+        }
+        other => copy_static_value(other),
+    }
+}
+
 /// Copy a fast value safe for plain property writes (excludes `Value::Symbol`
 /// and `Value::Accessor`).
 #[inline(always)]
@@ -921,14 +955,54 @@ fn numeric_array_index(value: &Value) -> Option<u32> {
         Value::Int(i) => u32::try_from(*i).ok()?,
         Value::Float(f) => {
             let n = f.inner();
-            if !n.is_finite() || n < 0.0 || n >= f64::from(u32::MAX) || n.fract() != 0.0 {
+            if !(0.0..f64::from(u32::MAX)).contains(&n) {
                 return None;
             }
-            n as u32
+            let idx = n as u32;
+            if f64::from(idx) != n {
+                return None;
+            }
+            idx
         }
         _ => return None,
     };
     (idx != u32::MAX).then_some(idx)
+}
+
+/// Fast-path IEEE-754 number normalization matching `js_number_to_value` bit-for-bit
+/// without calling `libm::trunc` (`f64::fract`) on x86-64 targets lacking SSE4.1.
+#[inline(always)]
+fn fast_js_number_to_value(value: f64) -> Value {
+    if value == 0.0 {
+        return if value.to_bits() == 0 {
+            Value::Int(0)
+        } else {
+            Value::Float(Float64::new(-0.0))
+        };
+    }
+    if value.abs() <= MAX_SAFE_INTEGER as f64 {
+        let int = value as i64;
+        if (int as f64) == value {
+            return Value::Int(int);
+        }
+    }
+    Value::Float(Float64::new(value))
+}
+
+#[cold]
+#[inline(never)]
+fn replace_static_register_cold(
+    slot: &mut Value,
+    val: Value,
+    est_mem: &mut u64,
+    reg_bytes_released: &mut u64,
+) {
+    if !InterpreterCore::static_register_value(slot) {
+        let old_bytes = InterpreterCore::estimate_value_bytes(slot);
+        *est_mem = est_mem.saturating_sub(old_bytes);
+        *reg_bytes_released = reg_bytes_released.saturating_add(old_bytes);
+    }
+    *slot = val;
 }
 
 #[inline(always)]
@@ -941,6 +1015,40 @@ fn number_as_f64(value: &Value) -> Option<f64> {
 }
 
 impl InterpreterCore {
+    #[cold]
+    #[inline(never)]
+    fn replace_any_register_cold(
+        &mut self,
+        phys: usize,
+        val: Value,
+        est_mem: &mut u64,
+        max_mem: u64,
+        reg_bytes_delta: &mut (u64, u64),
+    ) -> bool {
+        if Self::static_register_value(&val) {
+            replace_static_register_cold(
+                &mut self.registers.value[phys],
+                val,
+                est_mem,
+                &mut reg_bytes_delta.0,
+            );
+            true
+        } else {
+            let old_bytes = Self::estimate_value_bytes(&self.registers.value[phys]);
+            let new_bytes = Self::estimate_value_bytes(&val);
+            let next_mem = est_mem.saturating_sub(old_bytes).saturating_add(new_bytes);
+            if self.memory_request_exceeds_budget(next_mem, max_mem) {
+                false
+            } else {
+                self.registers.value[phys] = val;
+                *est_mem = next_mem;
+                reg_bytes_delta.0 = reg_bytes_delta.0.saturating_add(old_bytes);
+                reg_bytes_delta.1 = reg_bytes_delta.1.saturating_add(new_bytes);
+                true
+            }
+        }
+    }
+
     fn populate_global_name_ic(
         &mut self,
         module: &Ir3Module,
@@ -1869,15 +1977,23 @@ impl InterpreterCore {
 
         macro_rules! write_static_reg {
             ($dst_idx:expr, $val:expr) => {{
-                let d = $dst_idx;
-                let phys = base + d;
+                let phys = base + $dst_idx;
                 let slot = &mut self.registers.value[phys];
-                if !Self::static_register_value(slot) {
-                    let old_bytes = Self::estimate_value_bytes(slot);
-                    est_mem = est_mem.saturating_sub(old_bytes);
-                    reg_bytes_released = reg_bytes_released.saturating_add(old_bytes);
+                match (slot, $val) {
+                    (Value::Int(dst_i), Value::Int(v)) => *dst_i = v,
+                    (Value::Float(dst_f), Value::Float(v)) => *dst_f = v,
+                    (Value::Bool(dst_b), Value::Bool(v)) => *dst_b = v,
+                    (Value::Object(dst_o), Value::Object(v)) => *dst_o = v,
+                    (Value::Undefined, Value::Undefined) | (Value::Null, Value::Null) => {}
+                    (slot, val) => {
+                        replace_static_register_cold(
+                            slot,
+                            val,
+                            &mut est_mem,
+                            &mut reg_bytes_released,
+                        );
+                    }
                 }
-                *slot = $val;
                 total_writes += 1;
                 if phys + 1 > max_reg_written_end {
                     max_reg_written_end = phys + 1;
@@ -1887,30 +2003,47 @@ impl InterpreterCore {
 
         macro_rules! write_any_reg {
             ($dst_idx:expr, $val:expr) => {{
-                let d = $dst_idx;
+                let phys = base + $dst_idx;
                 let val = $val;
-                let phys = base + d;
-                if Self::static_register_value(&val) {
-                    write_static_reg!(d, val);
-                    true
-                } else {
-                    let old_bytes = Self::estimate_value_bytes(&self.registers.value[phys]);
-                    let new_bytes = Self::estimate_value_bytes(&val);
-                    let next_mem = est_mem.saturating_sub(old_bytes).saturating_add(new_bytes);
-                    if self.memory_request_exceeds_budget(next_mem, max_mem) {
-                        false
-                    } else {
-                        self.registers.value[phys] = val;
-                        est_mem = next_mem;
-                        reg_bytes_released = reg_bytes_released.saturating_add(old_bytes);
-                        reg_bytes_added = reg_bytes_added.saturating_add(new_bytes);
-                        total_writes += 1;
-                        if phys + 1 > max_reg_written_end {
-                            max_reg_written_end = phys + 1;
-                        }
+                let ok = match (&mut self.registers.value[phys], val) {
+                    (Value::Int(dst_i), Value::Int(v)) => {
+                        *dst_i = v;
                         true
                     }
+                    (Value::Float(dst_f), Value::Float(v)) => {
+                        *dst_f = v;
+                        true
+                    }
+                    (Value::Bool(dst_b), Value::Bool(v)) => {
+                        *dst_b = v;
+                        true
+                    }
+                    (Value::Object(dst_o), Value::Object(v)) => {
+                        *dst_o = v;
+                        true
+                    }
+                    (Value::Undefined, Value::Undefined) | (Value::Null, Value::Null) => true,
+                    (_, val) => {
+                        let mut delta = (reg_bytes_released, reg_bytes_added);
+                        let wrote = self.replace_any_register_cold(
+                            phys,
+                            val,
+                            &mut est_mem,
+                            max_mem,
+                            &mut delta,
+                        );
+                        reg_bytes_released = delta.0;
+                        reg_bytes_added = delta.1;
+                        wrote
+                    }
+                };
+                if ok {
+                    total_writes += 1;
+                    if phys + 1 > max_reg_written_end {
+                        max_reg_written_end = phys + 1;
+                    }
                 }
+                ok
             }};
         }
 
@@ -2032,16 +2165,18 @@ impl InterpreterCore {
                             max_reg_written_end = phys + 1;
                         }
                     } else {
-                        let old_bytes = Self::estimate_value_bytes(&self.registers.value[phys]);
-                        let new_bytes = Self::estimate_js_string_bytes(pool_str);
-                        let next_mem = est_mem.saturating_sub(old_bytes).saturating_add(new_bytes);
-                        if self.memory_request_exceeds_budget(next_mem, max_mem) {
+                        let mut delta = (reg_bytes_released, reg_bytes_added);
+                        if !self.replace_any_register_cold(
+                            phys,
+                            Value::Str(pool_str.clone()),
+                            &mut est_mem,
+                            max_mem,
+                            &mut delta,
+                        ) {
                             break;
                         }
-                        self.registers.value[phys] = Value::Str(pool_str.clone());
-                        est_mem = next_mem;
-                        reg_bytes_released = reg_bytes_released.saturating_add(old_bytes);
-                        reg_bytes_added = reg_bytes_added.saturating_add(new_bytes);
+                        reg_bytes_released = delta.0;
+                        reg_bytes_added = delta.1;
                         total_writes += 1;
                         if phys + 1 > max_reg_written_end {
                             max_reg_written_end = phys + 1;
@@ -2934,17 +3069,6 @@ impl InterpreterCore {
                             let ic_slot = &mut ic_table.slots[ip];
                             let obj_shape = self.heap.value.slot_shape_id(oid.0 as usize);
                             let closure_meta = &self.closure_method_metadata;
-                            let filter_read = |val: &Value| -> Option<Value> {
-                                let v = copy_fast_value(val)?;
-                                if let Value::Closure(cid) = &v
-                                    && closure_meta
-                                        .get(cid)
-                                        .is_some_and(|meta| meta.definition_label != Label::Public)
-                                {
-                                    return None;
-                                }
-                                Some(v)
-                            };
                             let fast_val = match ic_slot {
                                 IpIcSlot::PropRead {
                                     shape_id,
@@ -2958,7 +3082,7 @@ impl InterpreterCore {
                                         .value
                                         .get(oid.0 as usize)
                                         .and_then(|o| o.properties.get_ordinary_slot(*slot))
-                                        .and_then(filter_read);
+                                        .and_then(|v| copy_public_prop_value(v, closure_meta));
                                     if v.is_some() {
                                         if *last_obj_id == oid {
                                             witness.fold_into(&mut read_witness);
@@ -2985,7 +3109,7 @@ impl InterpreterCore {
                                             .and_then(|o| {
                                                 o.properties.get_ordinary_slot(entry.slot)
                                             })
-                                            .and_then(filter_read);
+                                            .and_then(|v| copy_public_prop_value(v, closure_meta));
                                         if v.is_some()
                                             && let Some(k) = entry.key.as_str()
                                         {
@@ -3092,18 +3216,7 @@ impl InterpreterCore {
                                         .get(oid.0 as usize)
                                         .and_then(|o| o.properties.get_ordinary_slot(prop_slot))
                                         .and_then(|v| {
-                                            let copied = copy_fast_value(v)?;
-                                            if let Value::Closure(cid) = &copied
-                                                && self
-                                                    .closure_method_metadata
-                                                    .get(cid)
-                                                    .is_some_and(|meta| {
-                                                        meta.definition_label != Label::Public
-                                                    })
-                                            {
-                                                return None;
-                                            }
-                                            Some(copied)
+                                            copy_public_prop_value(v, &self.closure_method_metadata)
                                         })
                                     else {
                                         break;
@@ -3155,15 +3268,7 @@ impl InterpreterCore {
                                 .get(oid.0 as usize)
                                 .and_then(|o| o.properties.get_index(idx))
                                 .and_then(|v| {
-                                    let copied = copy_fast_value(v)?;
-                                    if let Value::Closure(cid) = &copied
-                                        && self.closure_method_metadata.get(cid).is_some_and(
-                                            |meta| meta.definition_label != Label::Public,
-                                        )
-                                    {
-                                        return None;
-                                    }
-                                    Some(copied)
+                                    copy_public_prop_value(v, &self.closure_method_metadata)
                                 })
                             else {
                                 break;
@@ -4245,12 +4350,12 @@ impl InterpreterCore {
                             Op::Add => js_int_add(*a, *b),
                             Op::Sub => js_int_sub(*a, *b),
                             Op::Mul => js_int_mul(*a, *b),
-                            Op::Div => js_number_to_value(*a as f64 / *b as f64),
+                            Op::Div => fast_js_number_to_value(*a as f64 / *b as f64),
                             Op::Mod => js_int_mod(*a, *b),
                             _ => unreachable!(),
                         }
                     } else if let (Some(a), Some(b)) = (number_as_f64(lval), number_as_f64(rval)) {
-                        js_number_to_value(match op.opcode {
+                        fast_js_number_to_value(match op.opcode {
                             Op::Add => a + b,
                             Op::Sub => a - b,
                             Op::Mul => a * b,
@@ -5287,14 +5392,16 @@ impl InterpreterCore {
                                                 Op::Add => js_int_add(a, b),
                                                 Op::Sub => js_int_sub(a, b),
                                                 Op::Mul => js_int_mul(a, b),
-                                                Op::Div => js_number_to_value(a as f64 / b as f64),
+                                                Op::Div => {
+                                                    fast_js_number_to_value(a as f64 / b as f64)
+                                                }
                                                 Op::Mod => js_int_mod(a, b),
                                                 _ => unreachable!(),
                                             }
                                         } else if let (Some(a), Some(b)) =
                                             (lv.as_f64(), rv.as_f64())
                                         {
-                                            js_number_to_value(match op.opcode {
+                                            fast_js_number_to_value(match op.opcode {
                                                 Op::Add => a + b,
                                                 Op::Sub => a - b,
                                                 Op::Mul => a * b,
@@ -5324,7 +5431,7 @@ impl InterpreterCore {
                                                 if !f.is_nan() && f.inner() != 0.0 =>
                                             {
                                                 let Some(v) = LeafScalar::from_numeric_value(
-                                                    js_number_to_value(-f.inner()),
+                                                    fast_js_number_to_value(-f.inner()),
                                                 ) else {
                                                     break;
                                                 };
@@ -5559,9 +5666,11 @@ impl InterpreterCore {
 
 #[cfg(test)]
 mod tests {
+    use super::{fast_js_number_to_value, numeric_array_index};
     use crate::ast::ParseGoal;
     use crate::baseline_interpreter::{
-        CompactTier1Program, InterpreterConfig, InterpreterCore, LaneRouter, TraceHandoff, Value,
+        CompactTier1Program, Float64, InterpreterConfig, InterpreterCore, LaneRouter,
+        MAX_SAFE_INTEGER, MIN_SAFE_INTEGER, TraceHandoff, Value,
     };
     use crate::lowering_pipeline::{LoweringContext, lower_ir0_to_ir3};
     use crate::parser::{CanonicalEs2020Parser, Es2020Parser};
@@ -7111,6 +7220,132 @@ mod tests {
                 tier_i.tier_i_specialized_instructions_executed > 0,
                 "expected Tier-I fast path to execute"
             );
+            assert_eq!(i_res.value, r_res.value);
+            assert_eq!(i_res.instructions_executed, r_res.instructions_executed);
+            assert_eq!(
+                tier_i.estimated_memory_bytes(),
+                tier_r.estimated_memory_bytes()
+            );
+            assert_eq!(
+                tier_i.estimated_memory_bytes(),
+                tier_i.recompute_estimated_memory_bytes()
+            );
+            assert_eq!(tier_i.seed_epoch, tier_r.seed_epoch);
+            assert_eq!(tier_i.register_dirty_end, tier_r.register_dirty_end);
+            assert_eq!(tier_i.nondeterminism_trace, tier_r.nondeterminism_trace);
+        }
+    }
+
+    #[test]
+    fn fast_wave12f_number_normalization_and_inplace_register_writes_match_tier_r() {
+        let samples = [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            0.0,
+            -0.0,
+            f64::MIN_POSITIVE,
+            -f64::MIN_POSITIVE,
+            f64::from_bits(1),
+            -f64::from_bits(1),
+            0.5,
+            -0.5,
+            3.14159,
+            -3.14159,
+            1.0,
+            -1.0,
+            42.0,
+            -42.0,
+            MAX_SAFE_INTEGER as f64,
+            MIN_SAFE_INTEGER as f64,
+            (MAX_SAFE_INTEGER + 1) as f64,
+            (MIN_SAFE_INTEGER - 1) as f64,
+            1e20,
+            -1e20,
+            f64::MAX,
+            f64::MIN,
+        ];
+        for sample in samples {
+            assert_eq!(
+                fast_js_number_to_value(sample),
+                super::super::js_number_to_value(sample),
+                "fast_js_number_to_value diverged for {sample:?} (bits={:#x})",
+                sample.to_bits()
+            );
+        }
+
+        assert_eq!(
+            numeric_array_index(&Value::Float(Float64::new(-0.0))),
+            Some(0)
+        );
+        assert_eq!(
+            numeric_array_index(&Value::Float(Float64::new(0.0))),
+            Some(0)
+        );
+        assert_eq!(
+            numeric_array_index(&Value::Float(Float64::new(7.0))),
+            Some(7)
+        );
+        assert_eq!(numeric_array_index(&Value::Float(Float64::new(3.5))), None);
+        assert_eq!(numeric_array_index(&Value::Float(Float64::new(-1.0))), None);
+        assert_eq!(
+            numeric_array_index(&Value::Float(Float64::new(f64::NAN))),
+            None
+        );
+        assert_eq!(
+            numeric_array_index(&Value::Float(Float64::new(f64::INFINITY))),
+            None
+        );
+        assert_eq!(
+            numeric_array_index(&Value::Float(Float64::new(f64::from(u32::MAX - 1)))),
+            Some(u32::MAX - 1)
+        );
+        assert_eq!(
+            numeric_array_index(&Value::Float(Float64::new(f64::from(u32::MAX)))),
+            None
+        );
+
+        let src = r#"
+            var acc = 0.0;
+            var i = 0;
+            var flag = false;
+            var tag = "seed";
+            var box = { v: 0 };
+            while (i < 60) {
+                acc = acc + (i * 0.5) / 3.14159;
+                acc = acc * 1.000001 - 0.000001;
+                flag = (i % 2) === 0;
+                if (i % 7 === 0) {
+                    tag = "s" + i;
+                } else {
+                    tag = i;
+                }
+                box = { v: i, t: tag, f: flag };
+                i = i + 1;
+            }
+            "" + Math.round(acc * 1000) + "|" + box.v + "|" + box.t + "|" + box.f;
+        "#;
+        let module = lower_script(src);
+        let prog = CompactTier1Program::compile(&module).expect("compact program");
+        for profile in [
+            InterpreterConfig::quickjs_defaults(),
+            InterpreterConfig::v8_defaults(),
+        ] {
+            let mut cfg = profile.clone();
+            cfg.instruction_budget = 2_000_000;
+            cfg.granted_capabilities = test_capabilities();
+
+            let mut tier_r = InterpreterCore::new(cfg.clone(), "wave12f-parity");
+            let r_res = tier_r
+                .execute_with_trace_handoff(&module, None, TraceHandoff::RetainInCore)
+                .expect("Tier-R execution succeeds");
+
+            let mut tier_i = InterpreterCore::new(cfg, "wave12f-parity");
+            let i_res = tier_i
+                .execute_with_trace_handoff(&module, Some(&prog), TraceHandoff::RetainInCore)
+                .expect("Tier-I execution succeeds");
+
+            assert!(tier_i.tier_i_specialized_instructions_executed > 0);
             assert_eq!(i_res.value, r_res.value);
             assert_eq!(i_res.instructions_executed, r_res.instructions_executed);
             assert_eq!(

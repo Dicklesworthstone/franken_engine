@@ -432,3 +432,257 @@ fn a_fresh_for_of_head_runs_no_try_region() {
         );
     }
 }
+
+#[test]
+fn short_circuit_control_flow_avoids_temp_moves_and_preserves_order() {
+    let and_body = function_bodies(
+        "function f(a, b, c) { if (a === 1 && !b && c !== 2) return 1; return 0; }",
+    );
+    assert!(
+        !and_body
+            .iter()
+            .any(|instruction| matches!(instruction, Ir3Instruction::LogicalNot { .. })),
+        "short-circuit `!b` must branch without LogicalNot: {and_body:?}"
+    );
+    assert!(
+        !and_body
+            .iter()
+            .any(|instruction| matches!(instruction, Ir3Instruction::Move { .. })),
+        "short-circuit `if (&&)` must not emit temp Moves: {and_body:?}"
+    );
+    assert!(
+        !and_body
+            .iter()
+            .any(|instruction| matches!(instruction, Ir3Instruction::Jump { .. })),
+        "short-circuit `if (a === 1 && !b && c !== 2)` must use single JumpIfs: {and_body:?}"
+    );
+
+    let while_or = function_bodies(
+        "function g(a, b) { let n = 0; while (a !== 0 || b !== 0) { n++; break; } return n; }",
+    );
+    let loop_entry_jump = while_or
+        .iter()
+        .position(|instruction| matches!(instruction, Ir3Instruction::Jump { .. }))
+        .expect("while loop entry jump");
+    let loop_region = &while_or[loop_entry_jump..];
+    assert!(
+        !loop_region
+            .iter()
+            .any(|instruction| matches!(instruction, Ir3Instruction::Move { .. })),
+        "short-circuit `while (||)` loop must not emit temp Moves: {while_or:?}"
+    );
+    assert_eq!(
+        loop_region
+            .iter()
+            .filter(|instruction| matches!(instruction, Ir3Instruction::JumpIf { .. }))
+            .count(),
+        2,
+        "short-circuit `while (a !== 0 || b !== 0)` must emit two direct JumpIf back-edges: {while_or:?}"
+    );
+    assert!(
+        !loop_region
+            .iter()
+            .any(|instruction| matches!(instruction, Ir3Instruction::LoadInt { .. })),
+        "multi-backedge `while (a !== 0 || b !== 0)` must hoist constant 0 out of the loop: {while_or:?}"
+    );
+
+    let source = r#"
+const log = [];
+const hit = (name, val) => { log.push(name); return val; };
+const out = [];
+if (hit('a1', 1) === 1 && !hit('a2', false) && hit('a3', 3) !== 2) out.push('and-t');
+if (hit('b1', 0) === 1 && hit('b2', true)) out.push('bad'); else out.push('and-sc');
+if (hit('c1', true) || hit('c2', true)) out.push('or-sc');
+if (hit('d1', false) || hit('d2', true)) out.push('or-2');
+if (hit('e1', false) || hit('e2', false)) out.push('bad'); else out.push('or-f');
+if (!(hit('f1', true) && hit('f2', false))) out.push('nand');
+if (!(hit('g1', false) || hit('g2', false))) out.push('nor');
+let w = 0, a = 2, b = 1;
+while (a !== 0 || b !== 0) { w++; if (a > 0) a--; else b--; }
+out.push('w' + w);
+let fc = 0;
+for (let i = 0; i < 4 && i !== 2; i++) fc++;
+out.push('f' + fc);
+let d = 0;
+do { d++; } while (d < 2 || d === 2);
+out.push('d' + d);
+out.push((hit('t1', 1) === 1 && hit('t2', 2) !== 3) ? 'qt' : 'qf');
+out.push((hit('t3', false) || hit('t4', false)) ? 'bad' : 'qf2');
+out.push((!(hit('t5', 1) === 2)) ? 'neq' : 'bad');
+console.log(out.join(',') + '|' + log.join(','));
+"#;
+    let outcome = HybridRouter::default()
+        .eval(source)
+        .unwrap_or_else(|error| panic!("short-circuit evaluation failed: {error}"));
+    let lines: Vec<&str> = outcome
+        .console_output
+        .iter()
+        .map(|entry| entry.message.as_str())
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "and-t,and-sc,or-sc,or-2,or-f,nand,nor,w3,f2,d3,qt,qf2,neq|a1,a2,a3,b1,c1,d1,d2,e1,e2,f1,f2,g1,g2,t1,t2,t3,t4,t5"
+        ]
+    );
+
+    // 200-clause `&&` chain must stay within O(1) registers via JumpIfTruthy
+    // register rewinding and produce the exact result.
+    let clauses = vec!["x === 0"; 200].join(" && ");
+    let long_chain = format!(
+        "function check(x) {{ if ({clauses}) return 42; return 0; }} console.log(check(0), check(1));"
+    );
+    let tree = CanonicalEs2020Parser
+        .parse(long_chain.as_str(), ParseGoal::Script)
+        .expect("long chain parses");
+    let ir1 = lower_ir0_to_ir1(&Ir0Module::from_syntax_tree(tree, "long-chain.js"))
+        .expect("ir1")
+        .module;
+    let ir2 = lower_ir1_to_ir2(&ir1).expect("ir2").module;
+    let ir3 = lower_ir2_to_ir3(&ir2).expect("ir3").module;
+    let check_fn = ir3
+        .function_table
+        .iter()
+        .find(|desc| desc.name.as_deref() == Some("check"))
+        .expect("check function descriptor");
+    assert!(
+        check_fn.frame_size < 32,
+        "200-clause && chain must reuse registers, got {}",
+        check_fn.frame_size
+    );
+    let long_outcome = HybridRouter::default()
+        .eval(&long_chain)
+        .unwrap_or_else(|error| panic!("long chain eval failed: {error}"));
+    let long_lines: Vec<&str> = long_outcome
+        .console_output
+        .iter()
+        .map(|entry| entry.message.as_str())
+        .collect();
+    assert_eq!(long_lines, ["42 0"]);
+}
+
+#[test]
+fn short_circuit_control_flow_and_bound_builtin_unwrap_preserve_ifc_labels() {
+    use frankenengine_engine::baseline_interpreter::{InterpreterConfig, InterpreterCore, Value};
+    use frankenengine_engine::capability::RuntimeCapability;
+    use frankenengine_engine::ifc_artifacts::Label;
+
+    let cases: &[(&str, &str, Value, Value)] = &[
+        (
+            "if_short_circuit_and_taints_branch_assignment",
+            "var s = 'label-marker'; var out = 0; if (s === 1 && true) { out = 7; } out;",
+            Value::Int(1),
+            Value::Int(7),
+        ),
+        (
+            "if_short_circuit_or_taints_branch_assignment",
+            "var s = 'label-marker'; var out = 0; if (s === 1 || false) { out = 9; } out;",
+            Value::Int(1),
+            Value::Int(9),
+        ),
+        (
+            "conditional_short_circuit_taints_result",
+            "var s = 'label-marker'; (s === 1 && true) ? 11 : 12;",
+            Value::Int(1),
+            Value::Int(11),
+        ),
+        (
+            "call_bind_builtin_preserves_secret_receiver_label",
+            "var sl = Function.prototype.call.bind(String.prototype.slice); \
+             var s = 'label-marker'; sl(s, 1, 4);",
+            Value::str("abcdef"),
+            Value::str("bcd"),
+        ),
+        (
+            "call_bind_call_builtin_preserves_secret_receiver_label",
+            "var callFn = Function.prototype.call.bind(Function.prototype.call); \
+             var s = 'label-marker'; callFn(String.prototype.slice, s, 1, 4);",
+            Value::str("abcdef"),
+            Value::str("bcd"),
+        ),
+        (
+            "builtin_call_preserves_secret_receiver_label",
+            "var s = 'label-marker'; Object.prototype.hasOwnProperty.call({ k: s }, 'k') ? \
+             String.prototype.slice.call(s, 1, 4) : '';",
+            Value::str("abcdef"),
+            Value::str("bcd"),
+        ),
+        (
+            "secret_selected_bound_builtin_preserves_callee_label",
+            "var sl = Function.prototype.call.bind(String.prototype.slice); \
+             var sub = Function.prototype.call.bind(String.prototype.substring); \
+             var fn = ('label-marker' === 1) ? sl : sub; fn('abcdef', 1, 4);",
+            Value::Int(1),
+            Value::str("bcd"),
+        ),
+    ];
+
+    for (name, source, marker_value, expected_value) in cases {
+        let tree = CanonicalEs2020Parser
+            .parse(*source, ParseGoal::Script)
+            .unwrap_or_else(|error| panic!("{name} parse: {error}"));
+        let ir1 = lower_ir0_to_ir1(&Ir0Module::from_syntax_tree(tree, *name))
+            .unwrap_or_else(|error| panic!("{name} ir1: {error}"))
+            .module;
+        let ir2 = lower_ir1_to_ir2(&ir1)
+            .unwrap_or_else(|error| panic!("{name} ir2: {error}"))
+            .module;
+        let template = lower_ir2_to_ir3(&ir2)
+            .unwrap_or_else(|error| panic!("{name} ir3: {error}"))
+            .module;
+        let marker_pool = template
+            .constant_pool
+            .iter()
+            .position(|entry| entry == "label-marker")
+            .unwrap_or_else(|| panic!("{name} missing label-marker pool entry"))
+            as u32;
+
+        for label in [Label::Public, Label::Secret] {
+            for mut config in [
+                InterpreterConfig::quickjs_defaults(),
+                InterpreterConfig::v8_defaults(),
+            ] {
+                config.granted_capabilities = [
+                    RuntimeCapability::VmDispatch,
+                    RuntimeCapability::HeapAllocate,
+                    RuntimeCapability::Builtin,
+                ]
+                .into_iter()
+                .collect();
+                let input_register = config.max_registers - 1;
+                let mut module = template.clone();
+                let mut replacements = 0usize;
+                for instruction in &mut module.instructions {
+                    if let Ir3Instruction::LoadStr { dst, pool_index } = instruction
+                        && *pool_index == marker_pool
+                    {
+                        *instruction = Ir3Instruction::Move {
+                            dst: *dst,
+                            src: input_register,
+                        };
+                        replacements += 1;
+                    }
+                }
+                assert_eq!(replacements, 1, "{name}: expected 1 marker literal");
+                let mut core = InterpreterCore::new(config, *name);
+                core.seed_register(input_register, marker_value.clone())
+                    .unwrap();
+                core.set_register_label(input_register, label.clone())
+                    .unwrap();
+                let result = core
+                    .execute(&module)
+                    .unwrap_or_else(|error| panic!("{name} label={label:?} failed: {error}"));
+                assert_eq!(result.value, *expected_value, "{name}");
+                assert_eq!(
+                    result.completion_label, label,
+                    "{name}: label must survive short-circuit / bound unwrap"
+                );
+                assert_eq!(
+                    core.estimated_memory_bytes(),
+                    core.recompute_estimated_memory_bytes(),
+                    "{name}: exact memory accounting"
+                );
+            }
+        }
+    }
+}

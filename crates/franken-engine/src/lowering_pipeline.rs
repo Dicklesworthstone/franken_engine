@@ -6534,31 +6534,14 @@ fn lower_statement_to_ir1_with_flow(
             restore_source_lexical_markers(binding_lookup, &lexical_marker_snapshot);
         }
         Statement::If(if_stmt) => {
-            // bd-9vouw.486: `if (!x)`, `if (a === b)` and the other
-            // (in)equalities branch on the exact negation (`x`, `a !== b`)
-            // with JumpIfTruthy to the else branch: one JumpIf, where
-            // JumpIfFalsy lowers to a JumpIf over a Jump (and `!x` to a
-            // LogicalNot first). A relational test has no exact negation (NaN).
-            let negated_condition = match &if_stmt.condition {
-                Expression::Unary {
-                    operator: UnaryOperator::LogicalNot,
-                    argument,
-                } => Some(std::borrow::Cow::Borrowed(argument.as_ref())),
-                Expression::Binary {
-                    operator,
-                    left,
-                    right,
-                } => negated_equality(*operator).map(|operator| {
-                    std::borrow::Cow::Owned(Expression::Binary {
-                        operator,
-                        left: left.clone(),
-                        right: right.clone(),
-                    })
-                }),
-                _ => None,
-            };
-            lower_expression_to_ir1(
-                negated_condition.as_deref().unwrap_or(&if_stmt.condition),
+            // bd-9vouw.486: short-circuit boolean conditions (`&&`, `||`, `!`,
+            // and exact (in)equalities) jump directly to `else_label` without
+            // materializing intermediate boolean registers or synthetic
+            // `short_circuit` bindings. Relational and arbitrary leaf tests
+            // keep `JumpIfFalsy` + `Pop`.
+            let else_label = alloc_label(label_counter);
+            let end_label = alloc_label(label_counter);
+            let mut branch_ctx = BranchLowerCtx {
                 ops,
                 bindings,
                 binding_lookup,
@@ -6566,19 +6549,8 @@ fn lower_statement_to_ir1_with_flow(
                 scope_id,
                 label_counter,
                 span_table,
-            )?;
-            let else_label = alloc_label(label_counter);
-            let end_label = alloc_label(label_counter);
-            if negated_condition.is_some() {
-                ops.push(Ir1Op::JumpIfTruthy {
-                    label_id: else_label,
-                });
-            } else {
-                ops.push(Ir1Op::JumpIfFalsy {
-                    label_id: else_label,
-                });
-                ops.push(Ir1Op::Pop);
-            }
+            };
+            lower_branch_if_false(&mut branch_ctx, &if_stmt.condition, else_label)?;
             let branch_scope = nested_statement_scope(scope_id);
             lower_statement_to_ir1_with_flow(
                 &if_stmt.consequent,
@@ -6735,8 +6707,7 @@ fn lower_statement_to_ir1_with_flow(
             }
             if let (Some(test_label), Some(test)) = (test_label, &for_stmt.condition) {
                 ops.push(Ir1Op::Label { id: test_label });
-                lower_expression_to_ir1(
-                    test,
+                let mut branch_ctx = BranchLowerCtx {
                     ops,
                     bindings,
                     binding_lookup,
@@ -6744,10 +6715,8 @@ fn lower_statement_to_ir1_with_flow(
                     scope_id,
                     label_counter,
                     span_table,
-                )?;
-                ops.push(Ir1Op::JumpIfTruthy {
-                    label_id: loop_label,
-                });
+                };
+                lower_branch_if_true(&mut branch_ctx, test, loop_label)?;
             } else {
                 ops.push(Ir1Op::Jump {
                     label_id: loop_label,
@@ -7391,8 +7360,7 @@ fn lower_statement_to_ir1_with_flow(
                 &label_ctx.enter_loop(end_label, test_label),
             )?;
             ops.push(Ir1Op::Label { id: test_label });
-            lower_expression_to_ir1(
-                &while_stmt.condition,
+            let mut branch_ctx = BranchLowerCtx {
                 ops,
                 bindings,
                 binding_lookup,
@@ -7400,10 +7368,8 @@ fn lower_statement_to_ir1_with_flow(
                 scope_id,
                 label_counter,
                 span_table,
-            )?;
-            ops.push(Ir1Op::JumpIfTruthy {
-                label_id: body_label,
-            });
+            };
+            lower_branch_if_true(&mut branch_ctx, &while_stmt.condition, body_label)?;
             ops.push(Ir1Op::Label { id: end_label });
         }
         Statement::DoWhile(do_while) => {
@@ -7427,8 +7393,8 @@ fn lower_statement_to_ir1_with_flow(
                 &label_ctx.enter_loop(end_label, continue_label),
             )?;
             ops.push(Ir1Op::Label { id: continue_label });
-            lower_expression_to_ir1(
-                &do_while.condition,
+            // A truthy test returns to the body in one JumpIf (bd-9vouw.486).
+            let mut branch_ctx = BranchLowerCtx {
                 ops,
                 bindings,
                 binding_lookup,
@@ -7436,11 +7402,8 @@ fn lower_statement_to_ir1_with_flow(
                 scope_id,
                 label_counter,
                 span_table,
-            )?;
-            // A truthy test returns to the body in one JumpIf (bd-9vouw.486).
-            ops.push(Ir1Op::JumpIfTruthy {
-                label_id: loop_label,
-            });
+            };
+            lower_branch_if_true(&mut branch_ctx, &do_while.condition, loop_label)?;
             ops.push(Ir1Op::Label { id: end_label });
         }
         Statement::Return(ret) => {
@@ -11351,6 +11314,26 @@ fn lower_ir2_to_ir3_with_input_hash(
                     falsy_jump_index,
                     label_id: *label_id,
                 });
+                if let Some(target) = statement_rewind_target(
+                    &value_stack,
+                    &iterator_anchors,
+                    statement_register_floor,
+                    pinned_register_high,
+                    &live_status_registers,
+                )
+                .or_else(|| {
+                    expression_rewind_target(
+                        &value_stack,
+                        &iterator_anchors,
+                        statement_register_floor,
+                        pinned_register_high,
+                        &live_status_registers,
+                    )
+                }) && target < register_cursor
+                {
+                    register_high_water = register_high_water.max(register_cursor);
+                    register_cursor = target;
+                }
             }
             Ir1Op::JumpIfTruthy { label_id } => {
                 let cond = pop_lowering_value(&mut value_stack)?;
@@ -11361,6 +11344,26 @@ fn lower_ir2_to_ir3_with_input_hash(
                     instruction_index,
                     label_id: *label_id,
                 });
+                if let Some(target) = statement_rewind_target(
+                    &value_stack,
+                    &iterator_anchors,
+                    statement_register_floor,
+                    pinned_register_high,
+                    &live_status_registers,
+                )
+                .or_else(|| {
+                    expression_rewind_target(
+                        &value_stack,
+                        &iterator_anchors,
+                        statement_register_floor,
+                        pinned_register_high,
+                        &live_status_registers,
+                    )
+                }) && target < register_cursor
+                {
+                    register_high_water = register_high_water.max(register_cursor);
+                    register_cursor = target;
+                }
             }
             Ir1Op::JumpIfNullish { label_id } => {
                 let cond = pop_lowering_value(&mut value_stack)?;
@@ -13649,6 +13652,25 @@ fn lower_ir2_to_ir3_with_input_hash(
                     });
                     if matches!(ir2_op.inner, Ir1Op::JumpIfFalsy { .. }) {
                         fn_value_stack.push(cond);
+                    } else if let Some(target) = statement_rewind_target(
+                        &fn_value_stack,
+                        &fn_iterator_anchors,
+                        fn_statement_register_floor,
+                        fn_pinned_register_high,
+                        &fn_live_status_registers,
+                    )
+                    .or_else(|| {
+                        expression_rewind_target(
+                            &fn_value_stack,
+                            &fn_iterator_anchors,
+                            fn_statement_register_floor,
+                            fn_pinned_register_high,
+                            &fn_live_status_registers,
+                        )
+                    }) && target < fn_reg
+                    {
+                        fn_register_high_water = fn_register_high_water.max(fn_reg);
+                        fn_reg = target;
                     }
                 }
                 Ir1Op::JumpIfTruthy { label_id } => {
@@ -13660,6 +13682,26 @@ fn lower_ir2_to_ir3_with_input_hash(
                         instruction_index: idx,
                         label_id: *label_id,
                     });
+                    if let Some(target) = statement_rewind_target(
+                        &fn_value_stack,
+                        &fn_iterator_anchors,
+                        fn_statement_register_floor,
+                        fn_pinned_register_high,
+                        &fn_live_status_registers,
+                    )
+                    .or_else(|| {
+                        expression_rewind_target(
+                            &fn_value_stack,
+                            &fn_iterator_anchors,
+                            fn_statement_register_floor,
+                            fn_pinned_register_high,
+                            &fn_live_status_registers,
+                        )
+                    }) && target < fn_reg
+                    {
+                        fn_register_high_water = fn_register_high_water.max(fn_reg);
+                        fn_reg = target;
+                    }
                 }
                 Ir1Op::Pop | Ir1Op::Discard => {
                     // Function-local Pop is stack cleanup, not script
@@ -20007,22 +20049,18 @@ fn lower_expression_to_ir1_inner(
                 "cond_result",
             )?;
 
-            lower_expression_to_ir1(
-                test,
+            let else_label = alloc_label(label_counter);
+            let end_label = alloc_label(label_counter);
+            let mut branch_ctx = BranchLowerCtx {
                 ops,
                 bindings,
                 binding_lookup,
                 binding_index,
-                root_scope_id,
+                scope_id: root_scope_id,
                 label_counter,
                 span_table,
-            )?;
-            let else_label = alloc_label(label_counter);
-            let end_label = alloc_label(label_counter);
-            ops.push(Ir1Op::JumpIfFalsy {
-                label_id: else_label,
-            });
-            ops.push(Ir1Op::Pop);
+            };
+            lower_branch_if_false(&mut branch_ctx, test, else_label)?;
             lower_expression_to_ir1(
                 consequent,
                 ops,

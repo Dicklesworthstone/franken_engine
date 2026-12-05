@@ -12246,6 +12246,135 @@ impl InterpreterCore {
         self.run_loop_labeled_with_compact_tier1(module, compact_tier1.as_deref())
     }
 
+    fn is_direct_unwrap_builtin(builtin: &BuiltinFunction) -> bool {
+        builtin.bound_object.is_none()
+            && builtin.iterator_handle.is_none()
+            && !matches!(
+                builtin.kind,
+                BuiltinFunctionKind::PromiseConstructor
+                    | BuiltinFunctionKind::BoundFunction
+                    | BuiltinFunctionKind::FunctionPrototypeCall
+                    | BuiltinFunctionKind::FunctionPrototypeApply
+                    | BuiltinFunctionKind::FunctionPrototypeBind
+                    | BuiltinFunctionKind::CallableProxy
+                    | BuiltinFunctionKind::GeneratedFunction
+                    | BuiltinFunctionKind::StandardConstructor
+                    | BuiltinFunctionKind::StaticHostcall
+                    | BuiltinFunctionKind::Require
+                    | BuiltinFunctionKind::FunctionConstructor
+            )
+    }
+
+    /// Unwrap zero-bound-arg `BoundFunction` and `Function.prototype.call`
+    /// wrappers around directly dispatchable builtins (`fn.bind(thisArg)`,
+    /// `Function.prototype.call.bind(fn)`, `call.bind(call)(fn, ...)`,
+    /// `fn.call(thisArg, ...)`) when every peeled wrapper layer carries
+    /// `Label::Public`. Preserves exact IFC labels, capability checks, and
+    /// error routing while eliminating nested synthetic `CallMethod`+`Halt`
+    /// frames.
+    fn try_unwrap_direct_builtin_call(
+        &self,
+        builtin: &mut BuiltinFunction,
+        callee: &mut u32,
+        args: &mut RegRange,
+        receiver: &mut Option<(Value, u32)>,
+    ) -> Result<(), InterpreterError> {
+        if self.get_register_label(*callee)? != &Label::Public {
+            return Ok(());
+        }
+        // `fn.call(thisArg, ...rest)` where `fn` is a directly dispatchable builtin.
+        if builtin.kind == BuiltinFunctionKind::FunctionPrototypeCall
+            && builtin.bound_object.is_none()
+            && args.count >= 1
+            && let Some((Value::BuiltinFunction(inner), receiver_reg)) = receiver.as_ref()
+            && Self::is_direct_unwrap_builtin(inner)
+            && self.get_register_label(*receiver_reg)? == &Label::Public
+            && let Some(next_start) = args.start.checked_add(1)
+        {
+            let this_val = self.read_reg(args.start)?;
+            let next_builtin = inner.clone();
+            let next_callee = *receiver_reg;
+            *builtin = next_builtin;
+            *callee = next_callee;
+            *receiver = Some((this_val, args.start));
+            *args = RegRange {
+                start: next_start,
+                count: args.count - 1,
+            };
+            return Ok(());
+        }
+        // Direct call to a zero-bound-arg `BoundFunction` (not a method call
+        // whose discarded receiver object could contribute a non-public label).
+        if builtin.kind != BuiltinFunctionKind::BoundFunction || receiver.is_some() {
+            return Ok(());
+        }
+        let Ok((target, bound_this, bound_arguments, state)) = self.bound_function_parts(builtin)
+        else {
+            return Ok(());
+        };
+        if !bound_arguments.is_empty()
+            || self
+                .object_mutation_labels
+                .get(&state)
+                .is_some_and(|label| *label != Label::Public)
+        {
+            return Ok(());
+        }
+        match target {
+            // `Function.prototype.call.bind(inner)(thisArg, ...rest)` and
+            // `Function.prototype.call.bind(Function.prototype.call)(inner, thisArg, ...rest)`
+            Value::BuiltinFunction(call_builtin)
+                if call_builtin.kind == BuiltinFunctionKind::FunctionPrototypeCall
+                    && call_builtin.bound_object.is_none() =>
+            {
+                match bound_this {
+                    Value::BuiltinFunction(inner)
+                        if Self::is_direct_unwrap_builtin(&inner) && args.count >= 1 =>
+                    {
+                        if let Some(next_start) = args.start.checked_add(1) {
+                            let this_val = self.read_reg(args.start)?;
+                            *builtin = inner;
+                            *receiver = Some((this_val, args.start));
+                            *args = RegRange {
+                                start: next_start,
+                                count: args.count - 1,
+                            };
+                        }
+                    }
+                    Value::BuiltinFunction(call2)
+                        if call2.kind == BuiltinFunctionKind::FunctionPrototypeCall
+                            && call2.bound_object.is_none()
+                            && args.count >= 2 =>
+                    {
+                        if self.get_register_label(args.start)? == &Label::Public
+                            && let Some(this_reg) = args.start.checked_add(1)
+                            && let Some(next_start) = args.start.checked_add(2)
+                            && let Value::BuiltinFunction(inner) = self.read_reg(args.start)?
+                            && Self::is_direct_unwrap_builtin(&inner)
+                        {
+                            let this_val = self.read_reg(this_reg)?;
+                            *builtin = inner;
+                            *receiver = Some((this_val, this_reg));
+                            *args = RegRange {
+                                start: next_start,
+                                count: args.count - 2,
+                            };
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            // `inner.bind(bound_this)(...args)` where `inner` is a directly
+            // dispatchable builtin (`WeakMap.prototype.get.bind(map)`, etc.).
+            Value::BuiltinFunction(inner) if Self::is_direct_unwrap_builtin(&inner) => {
+                *builtin = inner;
+                *receiver = Some((bound_this, *callee));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     /// Finish a builtin call after the dispatch frame has returned. Generator
     /// methods and user callbacks can re-enter execution, so retaining that
     /// frame here would exhaust a small embedding-thread stack before the
@@ -12254,12 +12383,13 @@ impl InterpreterCore {
     pub(super) fn finish_builtin_dispatch(
         &mut self,
         module: &Ir3Module,
-        builtin: BuiltinFunction,
-        callee: u32,
-        args: RegRange,
+        mut builtin: BuiltinFunction,
+        mut callee: u32,
+        mut args: RegRange,
         dst: u32,
-        receiver: Option<(Value, u32)>,
+        mut receiver: Option<(Value, u32)>,
     ) -> Result<(), InterpreterError> {
+        self.try_unwrap_direct_builtin_call(&mut builtin, &mut callee, &mut args, &mut receiver)?;
         if let Some((receiver_val, receiver)) = receiver {
             // Mirror the plain-`Call` arm: an explicit `throw` that
             // escapes a generated function or an inline callback the

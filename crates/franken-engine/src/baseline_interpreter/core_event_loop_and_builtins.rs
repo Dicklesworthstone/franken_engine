@@ -13996,7 +13996,8 @@ impl InterpreterCore {
         builtin: &BuiltinFunction,
         args: RegRange,
     ) -> Result<Value, InterpreterError> {
-        let (target, bound_this, bound_arguments, state) = self.bound_function_parts(builtin)?;
+        let (mut target, mut bound_this, bound_arguments, state) =
+            self.bound_function_parts(builtin)?;
         let mut arguments =
             Vec::with_capacity(bound_arguments.len().saturating_add(args.count as usize));
         arguments.extend(bound_arguments);
@@ -14006,6 +14007,28 @@ impl InterpreterCore {
         let mut label = self.join_arg_range_label(args)?;
         if let Some(state_label) = self.object_mutation_labels.get(&state) {
             label = label.join(state_label);
+        }
+        // Collapse chained `Function.prototype.call.bind(f)` / `call.bind(call)`
+        // wrappers directly into invoking `f` with `arguments[0]` as `this` and
+        // `arguments[1..]` as arguments, preserving exact `label` and
+        // `PromiseConstructor` rejection while avoiding redundant nested frames.
+        for _ in 0..MAX_PROTOTYPE_CHAIN_DEPTH {
+            if let Value::BuiltinFunction(call_builtin) = &target
+                && call_builtin.kind == BuiltinFunctionKind::FunctionPrototypeCall
+                && call_builtin.bound_object.is_none()
+                && bound_this.is_callable()
+                && arguments.len().saturating_sub(1)
+                    <= self.config.max_registers.saturating_sub(2) as usize
+            {
+                Self::reject_promise_constructor_call(&bound_this)?;
+                let mut iter = arguments.into_iter();
+                let next_this = iter.next().unwrap_or(Value::Undefined);
+                target = bound_this;
+                bound_this = next_this;
+                arguments = iter.collect();
+            } else {
+                break;
+            }
         }
         self.preflight_inline_method_call_with_argument_label(
             Some(module),

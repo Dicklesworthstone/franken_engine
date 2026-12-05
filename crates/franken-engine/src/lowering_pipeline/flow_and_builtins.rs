@@ -15746,18 +15746,19 @@ pub(super) fn plan_loop_constant_hoists(ops: &[Ir2Op]) -> Vec<LoopConstantHoist>
             _ => Vec::new(),
         }
     };
-    let mut loops = ops
-        .iter()
-        .enumerate()
-        .filter_map(|(index, op)| match &op.inner {
-            Ir1Op::JumpIfTruthy { label_id } => label_at
-                .get(label_id)
-                .filter(|&&body| body < index)
-                .map(|&body| (body, index)),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    loops.sort_unstable();
+    let mut loop_ends = BTreeMap::<usize, usize>::new();
+    for (index, op) in ops.iter().enumerate() {
+        if let Ir1Op::JumpIfTruthy { label_id } = &op.inner
+            && let Some(&body) = label_at.get(label_id)
+            && body < index
+        {
+            loop_ends
+                .entry(body)
+                .and_modify(|end| *end = (*end).max(index))
+                .or_insert(index);
+        }
+    }
+    let loops: Vec<(usize, usize)> = loop_ends.into_iter().collect();
     let mut outermost: Vec<(usize, usize)> = Vec::new();
     for (body, end) in loops {
         if outermost
@@ -16842,10 +16843,17 @@ pub(super) fn pinned_read_consumed_in_place(ops: &[Ir2Op], index: usize) -> bool
     operator(op_at(1))
         || matches!(
             op_at(1),
-            Some(Ir1Op::GetProperty {
-                key: Ir1PropertyKey::Static(_)
-            })
+            Some(
+                Ir1Op::GetProperty {
+                    key: Ir1PropertyKey::Static(_)
+                } | Ir1Op::UnaryOp { .. }
+                    | Ir1Op::JumpIfTruthy { .. }
+                    | Ir1Op::JumpIfFalsyConsume { .. }
+                    | Ir1Op::JumpIfNullish { .. }
+            )
         )
+        || (matches!(op_at(1), Some(Ir1Op::JumpIfFalsy { .. }))
+            && matches!(op_at(2), Some(Ir1Op::Pop | Ir1Op::Discard)))
         || compound_assignment_consumes_operand(op_at(1))
         || (matches!(
             op_at(1),
@@ -17886,6 +17894,265 @@ pub(super) fn try_lower_logical_expression_to_ir1(
         binding_id: temp_binding,
     });
     Ok(true)
+}
+
+const MAX_SHORT_CIRCUIT_BRANCH_DEPTH: usize = 64;
+
+/// Context for lowering boolean control-flow conditions (`if`, `while`, `for`,
+/// `do-while`, `?:`) directly into short-circuit branch jumps.
+pub(super) struct BranchLowerCtx<'a> {
+    pub(super) ops: &'a mut Vec<Ir1Op>,
+    pub(super) bindings: &'a mut Vec<ResolvedBinding>,
+    pub(super) binding_lookup: &'a mut BTreeMap<String, BindingId>,
+    pub(super) binding_index: &'a mut BindingId,
+    pub(super) scope_id: ScopeId,
+    pub(super) label_counter: &'a mut u32,
+    pub(super) span_table: &'a mut Ir1SpanCollector,
+}
+
+fn flatten_logical_chain(expression: &Expression, chain_op: BinaryOperator) -> Vec<&Expression> {
+    let mut operands = Vec::new();
+    let mut current = expression;
+    while let Expression::Binary {
+        operator,
+        left,
+        right,
+    } = current
+    {
+        if *operator != chain_op {
+            break;
+        }
+        operands.push(right.as_ref());
+        current = left.as_ref();
+    }
+    operands.push(current);
+    operands.reverse();
+    operands
+}
+
+/// Lower `expression` so control jumps to `false_label` when falsy and falls
+/// through when truthy, without materializing intermediate `&&`/`||` values or
+/// synthetic `short_circuit` bindings.
+pub(super) fn lower_branch_if_false(
+    ctx: &mut BranchLowerCtx<'_>,
+    expression: &Expression,
+    false_label: u32,
+) -> Result<(), LoweringPipelineError> {
+    lower_branch_condition(ctx, expression, false_label, false, 0)
+}
+
+/// Lower `expression` so control jumps to `true_label` when truthy and falls
+/// through when falsy. Every branch targeting `true_label` uses `JumpIfTruthy`,
+/// preserving loop back-edge detection and constant hoisting.
+pub(super) fn lower_branch_if_true(
+    ctx: &mut BranchLowerCtx<'_>,
+    expression: &Expression,
+    true_label: u32,
+) -> Result<(), LoweringPipelineError> {
+    lower_branch_condition(ctx, expression, true_label, true, 0)
+}
+
+fn lower_branch_condition(
+    ctx: &mut BranchLowerCtx<'_>,
+    mut expression: &Expression,
+    target_label: u32,
+    mut jump_on_true: bool,
+    depth: usize,
+) -> Result<(), LoweringPipelineError> {
+    // Strip leading `!` iteratively (O(1) Rust stack depth on `!!!!...x`),
+    // while keeping a single `!leaf` in a `jump_on_true` position intact so
+    // `true_label` is always reached via `JumpIfTruthy`.
+    let mut negated = false;
+    while let Expression::Unary {
+        operator: UnaryOperator::LogicalNot,
+        argument,
+    } = expression
+    {
+        expression = argument.as_ref();
+        negated = !negated;
+    }
+    if negated {
+        if !jump_on_true {
+            // `!(expr)` falsy  <=>  `expr` truthy (saves LogicalNot + Jump).
+            jump_on_true = true;
+            negated = false;
+        } else {
+            // `!(expr)` truthy: rewrite exact (in)equalities so they lower
+            // directly with `JumpIfTruthy` (zero `LogicalNot`).
+            let can_invert_inner = matches!(
+                expression,
+                Expression::Binary {
+                    operator: BinaryOperator::Equal
+                        | BinaryOperator::NotEqual
+                        | BinaryOperator::StrictEqual
+                        | BinaryOperator::StrictNotEqual,
+                    ..
+                }
+            );
+            if can_invert_inner {
+                jump_on_true = false;
+                negated = false;
+            }
+        }
+    }
+
+    if !negated
+        && depth < MAX_SHORT_CIRCUIT_BRANCH_DEPTH
+        && let Expression::Binary { operator, .. } = expression
+        && matches!(
+            operator,
+            BinaryOperator::LogicalAnd | BinaryOperator::LogicalOr
+        )
+    {
+        let chain_op = *operator;
+        let operands = flatten_logical_chain(expression, chain_op);
+        match (chain_op, jump_on_true) {
+            // `a && b && ...` jumps to `false_label` as soon as any operand is falsy.
+            (BinaryOperator::LogicalAnd, false) => {
+                for operand in operands {
+                    lower_branch_condition(ctx, operand, target_label, false, depth + 1)?;
+                }
+                return Ok(());
+            }
+            // `a || b || ...` jumps to `true_label` as soon as any operand is truthy.
+            (BinaryOperator::LogicalOr, true) => {
+                for operand in operands {
+                    lower_branch_condition(ctx, operand, target_label, true, depth + 1)?;
+                }
+                return Ok(());
+            }
+            // `a || b || ...` falls through when any earlier operand is truthy;
+            // only the final operand branches to `false_label`.
+            (BinaryOperator::LogicalOr, false) => {
+                let fallthrough_true_label = alloc_label(ctx.label_counter);
+                let (last, earlier) = operands
+                    .split_last()
+                    .expect("flattened logical chain is non-empty");
+                for &operand in earlier {
+                    lower_branch_condition(ctx, operand, fallthrough_true_label, true, depth + 1)?;
+                }
+                lower_branch_condition(ctx, last, target_label, false, depth + 1)?;
+                ctx.ops.push(Ir1Op::Label {
+                    id: fallthrough_true_label,
+                });
+                return Ok(());
+            }
+            // `a && b && ...` falls through when any earlier operand is falsy;
+            // only the final operand branches to `true_label` via `JumpIfTruthy`.
+            (BinaryOperator::LogicalAnd, true) => {
+                let fallthrough_false_label = alloc_label(ctx.label_counter);
+                let (last, earlier) = operands
+                    .split_last()
+                    .expect("flattened logical chain is non-empty");
+                for &operand in earlier {
+                    lower_branch_condition(
+                        ctx,
+                        operand,
+                        fallthrough_false_label,
+                        false,
+                        depth + 1,
+                    )?;
+                }
+                lower_branch_condition(ctx, last, target_label, true, depth + 1)?;
+                ctx.ops.push(Ir1Op::Label {
+                    id: fallthrough_false_label,
+                });
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
+
+    if negated {
+        // Single `!leaf` in a `jump_on_true` position: evaluate `leaf`, apply
+        // `LogicalNot`, and branch with a single `JumpIfTruthy`.
+        lower_expression_to_ir1(
+            expression,
+            ctx.ops,
+            ctx.bindings,
+            ctx.binding_lookup,
+            ctx.binding_index,
+            ctx.scope_id,
+            ctx.label_counter,
+            ctx.span_table,
+        )?;
+        ctx.ops.push(Ir1Op::UnaryOp {
+            operator: UnaryOperator::LogicalNot,
+        });
+        ctx.ops.push(Ir1Op::JumpIfTruthy {
+            label_id: target_label,
+        });
+        return Ok(());
+    }
+
+    if jump_on_true {
+        lower_expression_to_ir1(
+            expression,
+            ctx.ops,
+            ctx.bindings,
+            ctx.binding_lookup,
+            ctx.binding_index,
+            ctx.scope_id,
+            ctx.label_counter,
+            ctx.span_table,
+        )?;
+        ctx.ops.push(Ir1Op::JumpIfTruthy {
+            label_id: target_label,
+        });
+        return Ok(());
+    }
+
+    // `jump_on_true == false`: invert exact (in)equalities so we jump with one
+    // `JumpIfTruthy` instead of `JumpIfFalsy`'s `JumpIf` over a `Jump`.
+    if let Expression::Binary {
+        operator,
+        left,
+        right,
+    } = expression
+        && let Some(neg_op) = negated_equality(*operator)
+    {
+        let inverted = Expression::Binary {
+            operator: neg_op,
+            left: left.clone(),
+            right: right.clone(),
+        };
+        lower_expression_to_ir1(
+            &inverted,
+            ctx.ops,
+            ctx.bindings,
+            ctx.binding_lookup,
+            ctx.binding_index,
+            ctx.scope_id,
+            ctx.label_counter,
+            ctx.span_table,
+        )?;
+        ctx.ops.push(Ir1Op::JumpIfTruthy {
+            label_id: target_label,
+        });
+        return Ok(());
+    }
+
+    lower_expression_to_ir1(
+        expression,
+        ctx.ops,
+        ctx.bindings,
+        ctx.binding_lookup,
+        ctx.binding_index,
+        ctx.scope_id,
+        ctx.label_counter,
+        ctx.span_table,
+    )?;
+    if depth == 0 {
+        ctx.ops.push(Ir1Op::JumpIfFalsy {
+            label_id: target_label,
+        });
+        ctx.ops.push(Ir1Op::Pop);
+    } else {
+        ctx.ops.push(Ir1Op::JumpIfFalsyConsume {
+            label_id: target_label,
+        });
+    }
+    Ok(())
 }
 
 /// Whether a function body reads `arguments`, directly or through nested

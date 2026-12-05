@@ -134,3 +134,30 @@ fn scope_inert_callbacks_keep_coercion_and_caught_errors() {
         "coerce,stop|4",
     );
 }
+
+#[test]
+fn bound_and_call_builtin_unwrap_preserves_results_errors_and_promise_refusal() {
+    check(
+        "const call = Function.prototype.call; \
+         const callFn = call.bind(call); \
+         const idx = call.bind(String.prototype.indexOf); \
+         const sl = call.bind(String.prototype.slice); \
+         const jn = call.bind([].join); \
+         const wm = new WeakMap(); const k = {}; \
+         const wset = WeakMap.prototype.set.bind(wm); \
+         const wget = WeakMap.prototype.get.bind(wm); \
+         wset(k, 99); \
+         const obj = { v: 7, add(x) { return this.v + x; } }; \
+         const errs = []; \
+         try { idx(); } catch (e) { errs.push(e instanceof TypeError); } \
+         try { call.bind(42)(); } catch (e) { errs.push(e instanceof TypeError); } \
+         try { call.bind(Promise)(() => {}); } catch (e) { errs.push(e instanceof TypeError); } \
+         try { call.bind(Array.prototype.forEach)([1, 2], x => { if (x === 2) throw 'stop'; }); } \
+         catch (e) { errs.push(e); } \
+         [idx('abc\\ndef', '\\n', 0), sl('abcdef', 1, 4), jn(['x', 'y'], '-'), wget(k), \
+          String.prototype.indexOf.call('hello', 'll'), \
+          callFn(String.prototype.slice, 'world', 1, 3), \
+          callFn(obj.add, obj, 5), errs.join(',')].join('|')",
+        "3|bcd|x-y|99|2|or|12|true,true,true,stop",
+    );
+}

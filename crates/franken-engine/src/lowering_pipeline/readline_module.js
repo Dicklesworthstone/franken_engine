@@ -129,12 +129,6 @@
     // The captured join is generic and only needs own length/index properties.
     return setPrototype([], null);
   }
-  function fragments() {
-    const q = create(null);
-    q.head = undefined; q.tail = undefined;
-    q.pending = setPrototype([], null); q.units = 0;
-    return q;
-  }
   function flushFragments(q) {
     const pending = q.pending;
     if (pending.length === 0) return;
@@ -151,9 +145,12 @@
       append(q, text);
       return;
     }
-    q.pending[q.pending.length] = text;
-    q.units += text.length;
-    if (q.pending.length >= 64 || q.units >= 16384) flushFragments(q);
+    const pending = q.pending;
+    const n = pending.length;
+    pending[n] = text;
+    const u = q.units + text.length;
+    q.units = u;
+    if (n >= 63 || u >= 16384) flushFragments(q);
   }
   function joinFragments(q) {
     flushFragments(q);
@@ -183,9 +180,11 @@
   }
   function consume(rl, s, text) {
     let start = 0;
-    if (s.afterCR && codeAt(text, 0) === 10 &&
-        (s.delay === Infinity || now() - s.crTime <= s.delay)) start = 1;
-    s.afterCR = false;
+    if (s.mode === 1) {
+      s.mode = 0;
+      if (codeAt(text, 0) === 10 &&
+          (s.delay === Infinity || now() - s.crTime <= s.delay)) start = 1;
+    }
     if (start === text.length) return;
     // Scan ONLY newly decoded text, using native search rather than one
     // interpreted charCodeAt call per code unit. Keep independent cursors:
@@ -198,24 +197,23 @@
     let cr = indexOf(text, '\r', start);
     if (lf === -1 && cr === -1) {
       const piece = start === 0 ? text : slice(text, start);
-      const q = s.fragments;
       if (piece.length >= 16384) {
-        flushFragments(q);
-        append(q, piece);
+        flushFragments(s);
+        append(s, piece);
       } else {
-        const pending = q.pending;
+        const pending = s.pending;
         const n = pending.length;
         pending[n] = piece;
-        q.units += piece.length;
-        if (n >= 63 || q.units >= 16384) flushFragments(q);
+        const u = s.units + piece.length;
+        s.units = u;
+        if (n >= 63 || u >= 16384) flushFragments(s);
       }
       return;
     }
     // Keep the first completed line inline. Only multi-line chunks need a
     // publication list, and that private list has no inherited indexed hooks.
     let firstLine, lines, lineCount = 0;
-    const q = s.fragments;
-    let hasFragments = q.head !== undefined || q.pending.length !== 0;
+    let hasFragments = s.head !== undefined || s.pending.length !== 0;
     if (cr === -1 && !hasFragments) {
       firstLine = lf === start ? '' : slice(text, start, lf);
       start = lf + 1;
@@ -238,8 +236,8 @@
           // or replacement scratch array. Slicing still preserves exact UTF-16.
           line = at === start ? '' : slice(text, start, at);
         } else {
-          if (at > start) appendFragment(q, slice(text, start, at));
-          line = joinFragments(q);
+          if (at > start) appendFragment(s, slice(text, start, at));
+          line = joinFragments(s);
           hasFragments = false;
         }
         if (firstLine === undefined) firstLine = line;
@@ -250,7 +248,7 @@
         if (carriage) {
           if (lf === at + 1) at++;
           else if (at + 1 === text.length) {
-            s.afterCR = true;
+            s.mode = 1;
             if (s.delay !== Infinity) s.crTime = now();
           }
         }
@@ -259,7 +257,7 @@
         if (cr !== -1 && cr < start) cr = indexOf(text, '\r', start);
       }
     }
-    if (start < text.length) appendFragment(q, start === 0 ? text : slice(text, start));
+    if (start < text.length) appendFragment(s, start === 0 ? text : slice(text, start));
     // close()/pause() in a line listener do not discard other complete lines
     // already received in this chunk, matching the documented Node contract.
     if (firstLine !== undefined) {
@@ -301,39 +299,48 @@
     const sig = signal(opts !== undefined ? opts.signal : undefined);
     initEmitter(this);
     const rl = this, s = create(null);
-    const q = fragments();
-    s.fragments = q; s.decoder = undefined; s.afterCR = false; s.crTime = 0;
+    // mode: 0 = open, 1 = open after trailing CR, 2 = closed.
+    s.fragments = s;
+    s.head = undefined; s.tail = undefined; s.pending = fragmentParts(); s.units = 0;
+    s.decoder = undefined; s.mode = 0; s.crTime = 0;
     s.delay = delay >= 100 ? delay : 100; s.prompt = promptText; s.question = undefined;
     s.iterator = undefined; s.dispose = noop;
-    s.signal = sig; s.closed = false;
+    s.signal = sig;
     weakSet(rl, s);
     rl.input = input; rl.output = output; rl.terminal = false;
     rl.closed = false; rl.paused = false; rl.line = '';
     let reg = 0;
     function onError(reason) { emit(rl, 'error', reason); }
-    function onData(chunk) {
-      if (s.closed) return;
-      if (sig !== undefined && signalAborted(sig)) { closeInterfaceState(rl, s); return; }
+    function onDataNoSig(chunk) {
       if (typeof chunk === 'string') {
-        if (chunk.length === 1 && !s.afterCR && chunk !== '\n' && chunk !== '\r') {
-          const pending = q.pending;
+        if (s.mode === 0 && chunk.length === 1 && chunk !== '\n' && chunk !== '\r') {
+          const pending = s.pending;
           const n = pending.length;
           pending[n] = chunk;
-          if ((q.units += 1) >= 16384 || n >= 63) flushFragments(q);
+          const u = s.units + 1;
+          s.units = u;
+          if (u >= 16384 || n >= 63) flushFragments(s);
           return;
         }
+        if (s.mode === 2) return;
         consume(rl, s, chunk);
       } else {
+        if (s.mode === 2) return;
         if (s.decoder === undefined) s.decoder = new Decoder('utf8');
         consume(rl, s, decode(s.decoder, chunk));
       }
     }
+    const onData = sig === undefined ? onDataNoSig : function (chunk) {
+      if (s.mode === 2) return;
+      if (signalAborted(sig)) { closeInterfaceState(rl, s); return; }
+      onDataNoSig(chunk);
+    };
     function onEnd() {
-      if (s.closed) return;
+      if (s.mode === 2) return;
       // Node readline emits its already decoded suffix at EOF; unlike a
       // direct StringDecoder.end(), it does not flush incomplete UTF-8 bytes.
-      if (q.head !== undefined || q.pending.length !== 0) {
-        publish(rl, s, joinFragments(q));
+      if (s.head !== undefined || s.pending.length !== 0) {
+        publish(rl, s, joinFragments(s));
       }
       closeInterfaceState(rl, s);
     }
@@ -361,26 +368,26 @@
     try {
       reg = 1;
       callFn(input.on, input, 'error', onError);
-      if (s.closed) callFn(input.removeListener, input, 'error', onError);
+      if (s.mode === 2) callFn(input.removeListener, input, 'error', onError);
       else {
         reg = 2;
         callFn(input.on, input, 'data', onData);
-        if (s.closed) callFn(input.removeListener, input, 'data', onData);
+        if (s.mode === 2) callFn(input.removeListener, input, 'data', onData);
         else {
           reg = 3;
           callFn(input.on, input, 'end', onEnd);
-          if (s.closed) callFn(input.removeListener, input, 'end', onEnd);
+          if (s.mode === 2) callFn(input.removeListener, input, 'end', onEnd);
           else {
             if (sig !== undefined) {
               s.dispose = watch(sig, function () { closeInterfaceState(rl, s); });
-              if (s.closed) s.dispose();
+              if (s.mode === 2) s.dispose();
             }
-            if (!s.closed) callFn(input.resume, input);
+            if (s.mode !== 2) callFn(input.resume, input);
           }
         }
       }
     } catch (e) {
-      s.closed = true; rl.closed = true;
+      s.mode = 2; rl.closed = true;
       try { removeAll(); }
       finally { try { input.pause(); } finally { throw e; } }
     }
@@ -394,20 +401,19 @@
   }
   function resumeInterface(rl) {
     const s = state(rl);
-    if (!s.closed && rl.paused) { rl.paused = false; rl.input.resume(); emit(rl, 'resume'); }
+    if (s.mode !== 2 && rl.paused) { rl.paused = false; rl.input.resume(); emit(rl, 'resume'); }
     return rl;
   }
   function closeInterfaceState(rl, s) {
-    if (s.closed) return;
-    s.closed = true; rl.closed = true;
+    if (s.mode === 2) return;
+    s.mode = 2; rl.closed = true;
     let failed = false, reason;
     try { clearQuestion(s); } catch (e) { failed = true; reason = e; }
     try { s.detach(); } catch (e) { if (!failed) { failed = true; reason = e; } }
-    const q = s.fragments;
-    q.head = undefined;
-    q.tail = undefined;
-    if (q.pending.length !== 0) q.pending = fragmentParts();
-    q.units = 0;
+    s.head = undefined;
+    s.tail = undefined;
+    if (s.pending.length !== 0) s.pending = fragmentParts();
+    s.units = 0;
     s.decoder = undefined;
     try {
       if (!rl.paused) { rl.paused = true; rl.input.pause(); emit(rl, 'pause'); }
@@ -431,17 +437,19 @@
   }
   property(Interface.prototype, 'prompt', function () { prompt(this); });
   property(Interface.prototype, 'write', function (data, key) {
-    const s = state(this);
-    if (s.closed) return;
+    const s = weakGet(this);
+    if (s === undefined) throw invalid('Interface receiver');
+    if (s.mode === 2) return;
     if (key !== undefined && key !== null) throw unsupported();
     if (this.paused) { this.paused = false; this.input.resume(); emit(this, 'resume'); }
     if (typeof data === 'string') {
-      if (data.length === 1 && !s.afterCR && data !== '\n' && data !== '\r') {
-        const q = s.fragments;
-        const pending = q.pending;
+      if (s.mode === 0 && data.length === 1 && data !== '\n' && data !== '\r') {
+        const pending = s.pending;
         const n = pending.length;
         pending[n] = data;
-        if ((q.units += 1) >= 16384 || n >= 63) flushFragments(q);
+        const u = s.units + 1;
+        s.units = u;
+        if (u >= 16384 || n >= 63) flushFragments(s);
         return;
       }
       consume(this, s, data);
@@ -452,7 +460,7 @@
   });
   function ask(rl, query, opts, answer, reject) {
     const s = state(rl);
-    if (s.closed) throw closedError();
+    if (s.mode === 2) throw closedError();
     if (typeof query !== 'string') throw invalid('query');
     if (opts === null || typeof opts !== 'object') opts = create(null);
     const requestedSignal = opts.signal;
@@ -515,7 +523,7 @@
     if (s.iterator !== undefined) return s.iterator;
     const opts = create(null);
     opts.close = ['close']; opts.highWaterMark = 1024; opts.lowWaterMark = 1;
-    let events = s.closed ? undefined : eventsOn(rl, 'line', opts);
+    let events = s.mode === 2 ? undefined : eventsOn(rl, 'line', opts);
     let next = events === undefined ? undefined : events.next;
     let finish = events === undefined ? undefined : events.return;
     let throwInto = events === undefined ? undefined : events.throw;

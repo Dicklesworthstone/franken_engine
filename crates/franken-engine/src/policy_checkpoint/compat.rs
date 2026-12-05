@@ -580,6 +580,13 @@ pub fn verify_checkpoint_quorum(
             required,
             provided: valid,
         }),
+        Err(crate::sorted_multisig::MultiSigError::ThresholdExceedsSignerCount {
+            threshold,
+            signer_count,
+        }) => Err(CheckpointError::QuorumNotMet {
+            required: threshold,
+            provided: signer_count,
+        }),
         Err(e) => Err(CheckpointError::SignatureInvalid {
             detail: format!("quorum verification error: {e}"),
         }),

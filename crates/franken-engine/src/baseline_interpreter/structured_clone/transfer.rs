@@ -225,19 +225,36 @@ impl InterpreterCore {
         };
         self.clone_transfer_observe(state);
         let iterator = if let Some(method) = method {
-            let module = module.ok_or_else(|| {
-                self.clone_transfer_type_error("Transfer iterator requires a module context")
-            })?;
-            let (iterator, label) = self.invoke_inline_method_call_with_argument_label(
-                Some(module),
-                method,
-                source.clone(),
-                Vec::new(),
-                Some(state.label.clone()),
-            )?;
-            state.label = state.label.join(&label);
-            let init = self.prepare_custom_iterator_result(module, iterator)?;
-            self.init_iterator_from_state(source.clone(), init, IterationKind::ForOf)?
+            // Fast path mirroring `prepare_custom_for_of_state` (bd-9vouw.70):
+            // the intrinsic `Array.prototype[Symbol.iterator]` (`ArrayValues`)
+            // steps the array directly without requiring a module context or an
+            // isolated callback activation.
+            if let (Value::BuiltinFunction(builtin), Value::Object(object_id)) = (&method, &source)
+                && builtin.kind == BuiltinFunctionKind::ArrayValues
+            {
+                let callback_label =
+                    self.intrinsic_array_values_label(*object_id, Some(state.label.clone()));
+                state.label = state.label.join(&callback_label);
+                self.init_iterator_from_state(
+                    source.clone(),
+                    RuntimeForOfInit::from_array(*object_id),
+                    IterationKind::ForOf,
+                )?
+            } else {
+                let module = module.ok_or_else(|| {
+                    self.clone_transfer_type_error("Transfer iterator requires a module context")
+                })?;
+                let (iterator, label) = self.invoke_inline_method_call_with_argument_label(
+                    Some(module),
+                    method,
+                    source.clone(),
+                    Vec::new(),
+                    Some(state.label.clone()),
+                )?;
+                state.label = state.label.join(&label);
+                let init = self.prepare_custom_iterator_result(module, iterator)?;
+                self.init_iterator_from_state(source.clone(), init, IterationKind::ForOf)?
+            }
         } else {
             // Native iterators/collections may use the interpreter's for-of
             // fallback. An explicitly nullish @@iterator is NOT that fallback.

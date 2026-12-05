@@ -2668,6 +2668,10 @@ fn previous_line_ends_expression(text: &str) -> bool {
     }
     // A keyword after a dot is a property name. Iterator methods such as
     // `it.return` can take their arguments on the following line.
+    // `await` is intentionally absent: unlike `yield`/`return`/`throw`,
+    // `AwaitExpression` has no `[no LineTerminator here]` restriction, and in
+    // sloppy non-async code `await` is an identifier that still continues
+    // before `(`, `[`, template literals, and `/`.
     let property_name = code[..word_start].trim_end().ends_with('.');
     if !property_name
         && matches!(
@@ -2677,7 +2681,6 @@ fn previous_line_ends_expression(text: &str) -> bool {
                 | "break"
                 | "continue"
                 | "yield"
-                | "await"
                 | "typeof"
                 | "void"
                 | "delete"

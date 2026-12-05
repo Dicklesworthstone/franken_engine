@@ -348,6 +348,114 @@ impl InterpreterCore {
                 visit(ReachableNode::Object(child))?;
             }
         }
+        if let Some(slots) = heap_object.host_slots() {
+            let visit_value =
+                |value: &Value,
+                 visit: &mut dyn FnMut(ReachableNode) -> Result<(), InterpreterError>|
+                 -> Result<(), InterpreterError> {
+                    match edges {
+                        ReachableEdges::Data => {
+                            if let Value::Object(child) = value {
+                                visit(ReachableNode::Object(*child))?;
+                            }
+                        }
+                        ReachableEdges::Inspect => {
+                            if let Some(child) = self.inspected_reachable_node(module, value) {
+                                visit(child)?;
+                            }
+                        }
+                    }
+                    Ok(())
+                };
+            match slots {
+                HostObjectSlots::LegacyClientRequest(req) => {
+                    visit(ReachableNode::Object(req.headers))?;
+                    visit_value(&req.response_cb, &mut visit)?;
+                }
+                HostObjectSlots::IntlResolved(resolved_id) => {
+                    visit(ReachableNode::Object(*resolved_id))?;
+                }
+                HostObjectSlots::FetchResponse(response) => {
+                    visit(ReachableNode::Object(response.headers))?;
+                    for child in [response.body_stream, response.signal]
+                        .into_iter()
+                        .flatten()
+                    {
+                        visit(ReachableNode::Object(child))?;
+                    }
+                }
+                HostObjectSlots::FetchRequest(request) => {
+                    for child in [
+                        Some(request.headers),
+                        Some(request.signal),
+                        request.body_stream,
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        visit(ReachableNode::Object(child))?;
+                    }
+                }
+                HostObjectSlots::FetchHeadersIterator(iterator) => {
+                    visit(ReachableNode::Object(iterator.headers))?;
+                }
+                HostObjectSlots::TimersPromisesInterval(interval) => {
+                    visit_value(&interval.value, &mut visit)?;
+                }
+                HostObjectSlots::IteratorHelper(helper) => {
+                    for value in [
+                        &helper.iterated,
+                        &helper.next,
+                        &helper.callback,
+                        &helper.inner,
+                        &helper.inner_next,
+                    ] {
+                        visit_value(value, &mut visit)?;
+                    }
+                }
+                HostObjectSlots::RegExpStringIterator(rsi) => {
+                    visit_value(&rsi.regexp, &mut visit)?;
+                }
+                HostObjectSlots::EventTarget(target) => {
+                    if let Some(listeners) = target.listeners {
+                        visit(ReachableNode::Object(listeners))?;
+                    }
+                }
+                HostObjectSlots::Event(event) => {
+                    visit_value(&event.target, &mut visit)?;
+                    visit_value(&event.current_target, &mut visit)?;
+                    if let Some(detail) = &event.detail {
+                        visit_value(detail, &mut visit)?;
+                    }
+                }
+                HostObjectSlots::AbortController(signal) => {
+                    visit(ReachableNode::Object(*signal))?;
+                }
+                HostObjectSlots::AbortSignal(signal) => {
+                    for child in [
+                        signal.listeners,
+                        signal.algorithms,
+                        signal.dependents,
+                        signal.sources,
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        visit(ReachableNode::Object(child))?;
+                    }
+                    visit_value(&signal.reason, &mut visit)?;
+                }
+                HostObjectSlots::TextDecoder(_)
+                | HostObjectSlots::FetchHeaders(_)
+                | HostObjectSlots::FsEntryKind(_)
+                | HostObjectSlots::TimerHandle(_)
+                | HostObjectSlots::CallableIdentity(_)
+                | HostObjectSlots::ExoticIdentity(_) => {}
+            }
+        }
+        if let Some(url) = self.url_objects.get(&object) {
+            visit(ReachableNode::Object(url.search_params))?;
+        }
         match edges {
             ReachableEdges::Data => {
                 for value in heap_object.properties.all_data_values() {
@@ -592,6 +700,16 @@ impl InterpreterCore {
                             heap_object
                                 .and_then(HeapObject::weak_ref_target)
                                 .map(|target| &target.label),
+                        )
+                        .chain(
+                            heap_object
+                                .and_then(HeapObject::host_slots)
+                                .and_then(|slots| match slots {
+                                    HostObjectSlots::RegExpStringIterator(rsi) => {
+                                        Some(&rsi.subject_label)
+                                    }
+                                    _ => None,
+                                }),
                         )
                         .chain(
                             heap_object

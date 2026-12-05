@@ -1398,11 +1398,19 @@ impl InterpreterCore {
         resolution_committed: &mut bool,
     ) -> Result<Value, InterpreterError> {
         // A fetched body must follow aborts after response delivery, including
-        // callers that use text()/json() without first observing .body.
-        if self.fetch_response_signal(id).is_some() {
-            let materialized = self.fetch_stream_body_getter(module, id, "body");
-            if let Err(error) = materialized {
-                return self.complete_fetch_promise(Some(module), promise, Err(error), label);
+        // callers that use text()/json() without first observing .body. Skip
+        // materializing the canonical Web Stream when the retained dependent
+        // signal is provably inert (unaborted composite with zero sources), so
+        // non-abortable buffered reads stay on the native fast path without
+        // loading web_stream_module.js.
+        if let Some(signal) = self.fetch_response_signal(id) {
+            if self.abort_signal_can_abort(signal)? {
+                let materialized = self.fetch_stream_body_getter(module, id, "body");
+                if let Err(error) = materialized {
+                    return self.complete_fetch_promise(Some(module), promise, Err(error), label);
+                }
+            } else {
+                self.json_observe_reachable_value(&Value::Object(signal))?;
             }
         }
         if self.fetch_body_stream_id(id)?.is_some() {

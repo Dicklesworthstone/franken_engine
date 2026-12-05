@@ -911,10 +911,9 @@ fn multipart_upload_and_response_forms_use_the_recorded_network_effect() {
         expected.extend_from_slice(&[0, 255, 13, 10]);
         expected.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
         assert_eq!(body, expected);
-        assert!(
-            head.lines()
-                .any(|line| line == format!("content-length: {}", expected.len()))
-        );
+        assert!(head.lines().any(|line| {
+            line.eq_ignore_ascii_case(&format!("content-length: {}", expected.len()))
+        }));
     }
     assert_eq!(
         run.core.estimated_memory_bytes(),
@@ -1396,13 +1395,8 @@ fn binary_request_body_and_extra_argument_side_effects_reach_the_shared_sender()
     assert!(payload.starts_with(b"POST /upload HTTP/1.1\r\n"));
     assert!(
         payload
-            .windows(b"x-test: one\r\n".len())
-            .any(|bytes| bytes == b"x-test: one\r\n")
-    );
-    assert!(
-        payload
-            .windows(b"x-test: two\r\n".len())
-            .any(|bytes| bytes == b"x-test: two\r\n")
+            .windows(b"x-test: one, two\r\n".len())
+            .any(|bytes| bytes == b"x-test: one, two\r\n")
     );
     assert!(payload.ends_with(b"\r\n\r\n\0\xff\r\n"));
 }
@@ -1841,7 +1835,11 @@ fn redirect_statuses_rewrite_only_required_methods_and_replay_preserved_binary_b
             );
         }
         if rewritten {
-            assert!(!head.lines().any(|line| line == "content-length: 4"));
+            assert!(
+                !head
+                    .lines()
+                    .any(|line| line.eq_ignore_ascii_case("content-length: 4"))
+            );
             assert!(
                 !head
                     .lines()

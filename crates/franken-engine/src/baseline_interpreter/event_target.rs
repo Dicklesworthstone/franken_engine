@@ -1710,6 +1710,30 @@ impl InterpreterCore {
             .is_some_and(|slots| slots.is_composite)
     }
 
+    /// True if `id` is already aborted or can still be aborted later.
+    /// An unaborted composite signal with zero source signals (such as the
+    /// default dependent signal allocated for `fetch(url)` when no `signal`
+    /// option was provided) can never transition to aborted.
+    pub(in crate::baseline_interpreter) fn abort_signal_can_abort(
+        &self,
+        id: ObjectId,
+    ) -> Result<bool, InterpreterError> {
+        let Some(slots) = self
+            .heap
+            .get(id.0 as usize)
+            .and_then(HeapObject::abort_signal_slots)
+        else {
+            return Ok(false);
+        };
+        if slots.aborted || !slots.is_composite {
+            return Ok(true);
+        }
+        match slots.sources {
+            Some(list) => Ok(self.array_like_length(list)? > 0),
+            None => Ok(false),
+        }
+    }
+
     fn abort_signal_reason(&self, id: ObjectId) -> Value {
         self.heap
             .get(id.0 as usize)

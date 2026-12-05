@@ -520,11 +520,15 @@ fn active_live_witness(source: &str) -> (CapabilityWitness, CapabilityWitnessTru
         ContentHash::compute(source.as_bytes()).to_hex(),
     )
     .meta("parse_goal", "script");
+    // `require('fs').writeFileSync(...)` lowers to the exact IR3 capability
+    // tag `fs:write`; grant both package-level (`fs_write`) and exact lowered
+    // IR3 (`fs:write`) tags explicitly without loosening witness enforcement.
     for tag in [
         "vm_dispatch",
         "heap_allocate",
         "fs_read",
         "fs_write",
+        "fs:write",
         "builtin",
     ] {
         let capability = Capability::new(tag);
@@ -814,6 +818,9 @@ fn assert_witness_admission_refusal(
     expected: &str,
 ) {
     use frankenengine_engine::storage_adapter::{EventContext, StoreKind, StoreQuery};
+    use frankenengine_engine::typed_persistence_models::{
+        PlasWitnessEntry, TypedStorageAdapterExt,
+    };
 
     let error = runtime.execute(work).unwrap_err();
     assert!(
@@ -828,10 +835,15 @@ fn assert_witness_admission_refusal(
     assert!(runtime.last_failed_host_effect_journal().is_empty());
     let context =
         EventContext::new("revocation-read", "revocation-read", "revocation-read").unwrap();
+    let query = StoreQuery {
+        key_prefix: Some(format!("typed/{}/", StoreKind::PlasWitness.as_str())),
+        metadata_filters: BTreeMap::new(),
+        limit: None,
+    };
     assert!(
         runtime
             .storage_adapter_mut()
-            .query(StoreKind::PlasWitness, &StoreQuery::default(), &context)
+            .query_typed::<PlasWitnessEntry>(&query, &context)
             .unwrap()
             .is_empty(),
         "revoked or mismatched authority must be refused before witness persistence"
@@ -1005,6 +1017,138 @@ fn live_revocation_binding_does_not_replace_witness_authentication() {
                 "externally pinned trust root"
             },
         );
+        assert_eq!(pool.committed(), 0);
+    }
+}
+
+#[test]
+fn canonical_witness_denial_blocks_wire_alias_capabilities() {
+    let source = "require('fs').writeFileSync('blocked.txt', 'must not land');";
+    let key = SigningKey::from_bytes([0x74; 32]).unwrap();
+    let schema = SchemaId::from_definition(b"live-witness-denial-alias-test-v1");
+    let extension_id = derive_id(
+        ObjectDomain::Attestation,
+        LIVE_WITNESS_ZONE,
+        &schema,
+        b"denial-alias-ext",
+    )
+    .unwrap();
+    let policy_id = derive_id(
+        ObjectDomain::Attestation,
+        LIVE_WITNESS_ZONE,
+        &schema,
+        b"denial-alias-policy",
+    )
+    .unwrap();
+    let mut builder = WitnessBuilder::new(
+        extension_id,
+        policy_id,
+        SecurityEpoch::from_raw(1),
+        1_700_000_000_000_000,
+        key.clone(),
+    )
+    .confidence(ConfidenceInterval::from_trials(200, 195))
+    .transcript_hash(ContentHash::compute(
+        b"synthetic-denial-alias-test-evidence",
+    ))
+    .meta("fixture_evidence_kind", "synthetic-test-inputs")
+    .meta(
+        "trusted_synthesizer_verification_key",
+        key.verification_key().to_hex(),
+    )
+    .meta(
+        "source_sha256",
+        ContentHash::compute(source.as_bytes()).to_hex(),
+    )
+    .meta("parse_goal", "script")
+    // Explicitly deny canonical `fs_write` even though wire-format aliases
+    // `fs:write` / `fs.write` appear in required_capabilities.
+    .deny(Capability::new("fs_write"), "filesystem writes forbidden");
+    for tag in [
+        "vm_dispatch",
+        "heap_allocate",
+        "fs:write",
+        "fs.write",
+        "builtin",
+    ] {
+        let capability = Capability::new(tag);
+        let proof_artifact_id = derive_id(
+            ObjectDomain::EvidenceRecord,
+            LIVE_WITNESS_ZONE,
+            &schema,
+            tag.as_bytes(),
+        )
+        .unwrap();
+        builder = builder.require(capability.clone()).proof(ProofObligation {
+            capability,
+            kind: ProofKind::StaticAnalysis,
+            proof_artifact_id,
+            justification: "synthetic alias-denial test fixture".to_string(),
+            artifact_hash: ContentHash::compute(tag.as_bytes()),
+        });
+    }
+    let mut witness = builder.build().unwrap();
+    let input = PromotionTheoremInput {
+        source_capability_sets: vec![SourceCapabilitySet {
+            source_id: "denial-alias-fixture".to_string(),
+            capabilities: witness.required_capabilities.clone(),
+        }],
+        manifest_capabilities: witness.required_capabilities.clone(),
+        capability_lattice: BTreeMap::new(),
+        non_interference_dependencies: BTreeMap::new(),
+        custom_extensions: Vec::new(),
+    };
+    let report = witness
+        .evaluate_promotion_theorems_signed_by(&input, &key)
+        .unwrap();
+    assert!(report.all_passed);
+    witness.apply_promotion_theorem_report(&report).unwrap();
+    witness.transition_to(LifecycleState::Validated).unwrap();
+    witness.add_promotion_signature(&key).unwrap();
+    let root = CapabilityWitnessTrustRoot::single_authority(key.verification_key());
+    witness
+        .transition_to_with_trust_root(LifecycleState::Promoted, &root)
+        .unwrap();
+    witness
+        .transition_to_with_trust_root(LifecycleState::Active, &root)
+        .unwrap();
+
+    for (pkg_caps, expected) in [
+        (
+            vec![
+                "vm_dispatch".to_string(),
+                "heap_allocate".to_string(),
+                "fs.write".to_string(),
+                "builtin".to_string(),
+            ],
+            "package capability `fs.write` is explicitly denied by capability witness",
+        ),
+        (
+            vec![
+                "vm_dispatch".to_string(),
+                "heap_allocate".to_string(),
+                "builtin".to_string(),
+            ],
+            "lowered IR3 capability `fs:write` is explicitly denied by capability witness",
+        ),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let pool = ExecutionWorkPool::new(8192);
+        let (chain, _, _) = live_revocation_authority();
+        let mut runtime = orchestrator(&pool, Some(LaneChoice::QuickJs));
+        runtime.set_capability_witness_trust_root(root.clone());
+        runtime.set_capability_witness(witness.clone());
+        runtime
+            .bind_capability_witness_revocation(&mut chain.lock().unwrap())
+            .unwrap();
+        runtime.set_host_io(
+            Arc::new(SandboxedHostIo::with_root(directory.path()).unwrap()),
+            None,
+        );
+        let mut work = package(source);
+        work.capabilities = pkg_caps;
+        assert_witness_admission_refusal(&mut runtime, &work, expected);
+        assert!(!directory.path().join("blocked.txt").exists());
         assert_eq!(pool.committed(), 0);
     }
 }

@@ -5593,9 +5593,27 @@ impl ExecutionOrchestrator {
             .iter()
             .map(|cap| cap.as_str())
             .collect();
+        // A canonical whole-capability denial (for example `fs_write` or
+        // `env_read`) must also reject wire-format aliases (`fs:write`,
+        // `fs.write`, `env:read`) so alias mismatch cannot bypass explicit
+        // witness exclusions. Fine-grained denials (for example `console:log`)
+        // remain exact-tag, and `allowed` remains strictly exact-tag.
+        let denied_whole_caps: BTreeSet<RuntimeCapability> = witness
+            .denied_capabilities
+            .iter()
+            .filter_map(|cap| {
+                let parsed = RuntimeCapability::from_tag_str(cap.as_str())?;
+                (cap.as_str() == parsed.to_string()).then_some(parsed)
+            })
+            .collect();
+        let is_denied_by_witness = |tag: &str| {
+            denied.contains(tag)
+                || RuntimeCapability::from_tag_str(tag)
+                    .is_some_and(|cap| denied_whole_caps.contains(&cap))
+        };
 
         for cap in &package.capabilities {
-            if denied.contains(cap.as_str()) {
+            if is_denied_by_witness(cap.as_str()) {
                 return Err(OrchestratorError::CapabilityWitnessRejected {
                     detail: format!(
                         "package capability `{cap}` is explicitly denied by capability witness"
@@ -5612,7 +5630,7 @@ impl ExecutionOrchestrator {
         }
         for cap in &ir3.required_capabilities {
             let tag = cap.0.as_str();
-            if denied.contains(tag) {
+            if is_denied_by_witness(tag) {
                 return Err(OrchestratorError::CapabilityWitnessRejected {
                     detail: format!(
                         "lowered IR3 capability `{tag}` is explicitly denied by capability witness"

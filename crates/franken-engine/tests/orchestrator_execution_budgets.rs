@@ -183,16 +183,32 @@ fn configured_call_depth_reaches_both_native_profiles() {
 
 #[test]
 fn operator_can_grant_more_than_the_default_instruction_allowance() {
+    let default_runtime = RuntimeConfig::default();
+    let default_budget = default_runtime.execution.deterministic_budget;
+    let work = package("let count = 0; while (count < 50000) { count = count + 1; } count;");
+    let default_error = orchestrator(LaneChoice::QuickJs, default_runtime)
+        .execute(&work)
+        .expect_err("workload must exceed the default QuickJS instruction allowance");
+    assert!(
+        matches!(
+            default_error.primary_error(),
+            OrchestratorError::Interpreter(InterpreterError::BudgetExhausted {
+                executed,
+                budget,
+            }) if *executed == default_budget && *budget == default_budget
+        ),
+        "expected default budget exhaustion, got {default_error:?}"
+    );
+    assert_closed(&default_error);
+
     let mut runtime = RuntimeConfig::default();
-    let default_budget = runtime.execution.deterministic_budget;
     runtime.execution.deterministic_budget = 2_000_000;
     let result = orchestrator(LaneChoice::QuickJs, runtime)
-        .execute(&package(
-            "let count = 0; while (count < 20000) { count = count + 1; } count;",
-        ))
+        .execute(&work)
         .expect("configured allowance must not silently revert to profile defaults");
     assert!(result.instructions_executed > default_budget);
     assert!(result.instructions_executed <= 2_000_000);
+    assert_eq!(result.execution_value, "50000");
     assert_eq!(result.lane, LaneChoice::QuickJs);
 }
 
@@ -993,8 +1009,11 @@ mod live_scope_revocation {
                 let mut orchestrator = configured(&tenant, lane);
                 orchestrator.set_cancellation_token(supervisor.clone());
                 orchestrator.set_host_io(provider.clone(), Some(recorder.clone()));
+                // Use a call-only `const` fs binding so direct fs lowering
+                // invokes `fs:write` within the test's 4096-instruction budget
+                // and minimal filesystem-only capability grant.
                 let work = filesystem_package(
-                    "let fs = require('fs'); \
+                    "const fs = require('fs'); \
                      fs.writeFileSync('completed.txt', 'committed before revocation'); \
                      try { fs.writeFileSync('forbidden.txt', 'must not happen'); } catch (e) {} \
                      while (true) {}",

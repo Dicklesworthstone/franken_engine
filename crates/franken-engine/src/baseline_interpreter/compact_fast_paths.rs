@@ -817,234 +817,30 @@ fn compute_fast_tarjan_loop_quanta(
 }
 
 /// Copy any zero-dynamic-byte `Value` without touching heap allocations.
-/// Copyable mirror of every zero-dynamic-memory (`static_register_value`)
-/// `Value` variant. Used for stack-local argument staging (`[StaticValue; 8]`)
-/// with zero `Drop` glue and 16-byte slots (versus 40-byte `Value`).
-#[derive(Clone, Copy)]
-enum StaticValue {
-    Undefined,
-    Null,
-    Bool(bool),
-    Int(i64),
-    Float(Float64),
-    Object(ObjectId),
-    Function(u32),
-    Closure(u32),
-    Iterator(u32),
-    GeneratorFunction(u32),
-    Generator(u32),
-    AsyncFunction(u32),
-    AsyncFunctionObject(u32),
-    AsyncGeneratorFunction(u32),
-    AsyncGeneratorObject(u32),
-    Promise(u32),
-    Symbol(super::SymbolId),
-}
-
-impl StaticValue {
-    #[inline(always)]
-    fn from_value(value: &Value) -> Option<Self> {
-        match value {
-            Value::Undefined => Some(Self::Undefined),
-            Value::Null => Some(Self::Null),
-            Value::Bool(b) => Some(Self::Bool(*b)),
-            Value::Int(i) => Some(Self::Int(*i)),
-            Value::Float(f) => Some(Self::Float(*f)),
-            Value::Object(o) => Some(Self::Object(*o)),
-            Value::Function(f) => Some(Self::Function(*f)),
-            Value::Closure(c) => Some(Self::Closure(*c)),
-            Value::Iterator(i) => Some(Self::Iterator(*i)),
-            Value::GeneratorFunction(g) => Some(Self::GeneratorFunction(*g)),
-            Value::Generator(g) => Some(Self::Generator(*g)),
-            Value::AsyncFunction(a) => Some(Self::AsyncFunction(*a)),
-            Value::AsyncFunctionObject(a) => Some(Self::AsyncFunctionObject(*a)),
-            Value::AsyncGeneratorFunction(a) => Some(Self::AsyncGeneratorFunction(*a)),
-            Value::AsyncGeneratorObject(a) => Some(Self::AsyncGeneratorObject(*a)),
-            Value::Promise(p) => Some(Self::Promise(*p)),
-            Value::Symbol(s) => Some(Self::Symbol(*s)),
-            Value::BigInt(_)
-            | Value::Str(_)
-            | Value::BuiltinFunction(_)
-            | Value::Accessor { .. } => None,
-        }
-    }
-
-    #[inline(always)]
-    fn into_value(self) -> Value {
-        match self {
-            Self::Undefined => Value::Undefined,
-            Self::Null => Value::Null,
-            Self::Bool(b) => Value::Bool(b),
-            Self::Int(i) => Value::Int(i),
-            Self::Float(f) => Value::Float(f),
-            Self::Object(o) => Value::Object(o),
-            Self::Function(f) => Value::Function(f),
-            Self::Closure(c) => Value::Closure(c),
-            Self::Iterator(i) => Value::Iterator(i),
-            Self::GeneratorFunction(g) => Value::GeneratorFunction(g),
-            Self::Generator(g) => Value::Generator(g),
-            Self::AsyncFunction(a) => Value::AsyncFunction(a),
-            Self::AsyncFunctionObject(a) => Value::AsyncFunctionObject(a),
-            Self::AsyncGeneratorFunction(a) => Value::AsyncGeneratorFunction(a),
-            Self::AsyncGeneratorObject(a) => Value::AsyncGeneratorObject(a),
-            Self::Promise(p) => Value::Promise(p),
-            Self::Symbol(s) => Value::Symbol(s),
-        }
-    }
-}
-
-/// Move out of every `Copy` (`static_register_value`) payload so MIR emits zero
-/// `core::ptr::drop_glue::<Value>` on primitive/handle drops; forward only the
-/// four heap-owning variants to `drop_value_cold`.
-#[inline(always)]
-fn drop_value_if_dynamic(old: Value) {
-    match old {
-        Value::Undefined | Value::Null => {}
-        Value::Bool(v) => {
-            let _ = v;
-        }
-        Value::Int(v) => {
-            let _ = v;
-        }
-        Value::Float(v) => {
-            let _ = v;
-        }
-        Value::Object(v) => {
-            let _ = v;
-        }
-        Value::Function(v) => {
-            let _ = v;
-        }
-        Value::Closure(v) => {
-            let _ = v;
-        }
-        Value::Iterator(v) => {
-            let _ = v;
-        }
-        Value::GeneratorFunction(v) => {
-            let _ = v;
-        }
-        Value::Generator(v) => {
-            let _ = v;
-        }
-        Value::AsyncFunction(v) => {
-            let _ = v;
-        }
-        Value::AsyncFunctionObject(v) => {
-            let _ = v;
-        }
-        Value::AsyncGeneratorFunction(v) => {
-            let _ = v;
-        }
-        Value::AsyncGeneratorObject(v) => {
-            let _ = v;
-        }
-        Value::Promise(v) => {
-            let _ = v;
-        }
-        Value::Symbol(v) => {
-            let _ = v;
-        }
-        other @ (Value::BigInt(_)
-        | Value::Str(_)
-        | Value::BuiltinFunction(_)
-        | Value::Accessor { .. }) => {
-            super::drop_value_cold(other);
-        }
-    }
-}
-
-/// Cold tag-mismatch register overwrite for `write_static_reg!`, keeping hot
-/// same-variant stores inline (~3 instructions, zero 40-byte copy, zero
-/// `drop_glue::<Value>`) while keeping I-cache footprint compact.
-#[cold]
-#[inline(never)]
-fn overwrite_static_reg_mismatch(
-    slot: &mut Value,
-    val: Value,
-    est_mem: &mut u64,
-    reg_bytes_released: &mut u64,
-) {
-    let old = std::mem::replace(slot, val);
-    match old {
-        Value::Undefined | Value::Null => {}
-        Value::Bool(v) => {
-            let _ = v;
-        }
-        Value::Int(v) => {
-            let _ = v;
-        }
-        Value::Float(v) => {
-            let _ = v;
-        }
-        Value::Object(v) => {
-            let _ = v;
-        }
-        Value::Function(v) => {
-            let _ = v;
-        }
-        Value::Closure(v) => {
-            let _ = v;
-        }
-        Value::Iterator(v) => {
-            let _ = v;
-        }
-        Value::GeneratorFunction(v) => {
-            let _ = v;
-        }
-        Value::Generator(v) => {
-            let _ = v;
-        }
-        Value::AsyncFunction(v) => {
-            let _ = v;
-        }
-        Value::AsyncFunctionObject(v) => {
-            let _ = v;
-        }
-        Value::AsyncGeneratorFunction(v) => {
-            let _ = v;
-        }
-        Value::AsyncGeneratorObject(v) => {
-            let _ = v;
-        }
-        Value::Promise(v) => {
-            let _ = v;
-        }
-        Value::Symbol(v) => {
-            let _ = v;
-        }
-        other @ (Value::BigInt(_)
-        | Value::Str(_)
-        | Value::BuiltinFunction(_)
-        | Value::Accessor { .. }) => {
-            let old_bytes = InterpreterCore::estimate_value_bytes(&other);
-            *est_mem = est_mem.saturating_sub(old_bytes);
-            *reg_bytes_released = reg_bytes_released.saturating_add(old_bytes);
-            super::drop_value_cold(other);
-        }
-    }
-}
-
-#[inline(always)]
-fn overwrite_static_slot_in_place(
-    slot: &mut Value,
-    val: Value,
-    est_mem: &mut u64,
-    reg_bytes_released: &mut u64,
-) {
-    match (slot, val) {
-        (Value::Int(dst), Value::Int(v)) => *dst = v,
-        (Value::Float(dst), Value::Float(v)) => *dst = v,
-        (Value::Bool(dst), Value::Bool(v)) => *dst = v,
-        (Value::Object(dst), Value::Object(v)) => *dst = v,
-        (Value::Undefined, Value::Undefined) | (Value::Null, Value::Null) => {}
-        (slot, val) => overwrite_static_reg_mismatch(slot, val, est_mem, reg_bytes_released),
-    }
-}
-
 #[inline(always)]
 fn copy_static_value(value: &Value) -> Option<Value> {
-    StaticValue::from_value(value).map(StaticValue::into_value)
+    match value {
+        Value::Undefined => Some(Value::Undefined),
+        Value::Null => Some(Value::Null),
+        Value::Bool(b) => Some(Value::Bool(*b)),
+        Value::Int(i) => Some(Value::Int(*i)),
+        Value::Float(f) => Some(Value::Float(*f)),
+        Value::Object(o) => Some(Value::Object(*o)),
+        Value::Function(f) => Some(Value::Function(*f)),
+        Value::Closure(c) => Some(Value::Closure(*c)),
+        Value::Iterator(i) => Some(Value::Iterator(*i)),
+        Value::GeneratorFunction(g) => Some(Value::GeneratorFunction(*g)),
+        Value::Generator(g) => Some(Value::Generator(*g)),
+        Value::AsyncFunction(a) => Some(Value::AsyncFunction(*a)),
+        Value::AsyncFunctionObject(a) => Some(Value::AsyncFunctionObject(*a)),
+        Value::AsyncGeneratorFunction(a) => Some(Value::AsyncGeneratorFunction(*a)),
+        Value::AsyncGeneratorObject(a) => Some(Value::AsyncGeneratorObject(*a)),
+        Value::Promise(p) => Some(Value::Promise(*p)),
+        Value::Symbol(s) => Some(Value::Symbol(*s)),
+        Value::BigInt(_) | Value::Str(_) | Value::BuiltinFunction(_) | Value::Accessor { .. } => {
+            None
+        }
+    }
 }
 
 /// Copy a zero-dynamic-byte non-Symbol value safe for zero-overhead heap slot
@@ -2067,7 +1863,12 @@ impl InterpreterCore {
                 let d = $dst_idx;
                 let phys = base + d;
                 let slot = &mut self.registers.value[phys];
-                overwrite_static_slot_in_place(slot, $val, &mut est_mem, &mut reg_bytes_released);
+                if !Self::static_register_value(slot) {
+                    let old_bytes = Self::estimate_value_bytes(slot);
+                    est_mem = est_mem.saturating_sub(old_bytes);
+                    reg_bytes_released = reg_bytes_released.saturating_add(old_bytes);
+                }
+                *slot = $val;
                 total_writes += 1;
                 if phys + 1 > max_reg_written_end {
                     max_reg_written_end = phys + 1;
@@ -2090,8 +1891,7 @@ impl InterpreterCore {
                     if self.memory_request_exceeds_budget(next_mem, max_mem) {
                         false
                     } else {
-                        let old = std::mem::replace(&mut self.registers.value[phys], val);
-                        drop_value_if_dynamic(old);
+                        self.registers.value[phys] = val;
                         est_mem = next_mem;
                         reg_bytes_released = reg_bytes_released.saturating_add(old_bytes);
                         reg_bytes_added = reg_bytes_added.saturating_add(new_bytes);
@@ -2229,11 +2029,7 @@ impl InterpreterCore {
                         if self.memory_request_exceeds_budget(next_mem, max_mem) {
                             break;
                         }
-                        let old = std::mem::replace(
-                            &mut self.registers.value[phys],
-                            Value::Str(pool_str.clone()),
-                        );
-                        drop_value_if_dynamic(old);
+                        self.registers.value[phys] = Value::Str(pool_str.clone());
                         est_mem = next_mem;
                         reg_bytes_released = reg_bytes_released.saturating_add(old_bytes);
                         reg_bytes_added = reg_bytes_added.saturating_add(new_bytes);
@@ -2655,14 +2451,14 @@ impl InterpreterCore {
                     if args_start.saturating_add(copy_count) > frame_limit {
                         break;
                     }
-                    let mut arg_buf = [StaticValue::Undefined; 8];
+                    let mut arg_buf = [const { Value::Undefined }; 8];
                     if copy_count > arg_buf.len() {
                         break;
                     }
                     let mut all_args_static = true;
                     for (i, slot) in arg_buf.iter_mut().enumerate().take(copy_count) {
                         if let Some(v) =
-                            StaticValue::from_value(&self.registers.value[base + args_start + i])
+                            copy_static_value(&self.registers.value[base + args_start + i])
                         {
                             *slot = v;
                         } else {
@@ -2717,37 +2513,33 @@ impl InterpreterCore {
                             .resize(physical_frame_end, Label::Public);
                     }
 
-                    // Write arguments directly into callee parameter slots 0..copy_count,
-                    // then clear only the remaining callee window and dirty tail.
+                    // Clear callee window and any previously dirty tail above it.
                     let window_end = next_base.saturating_add(callee_width);
                     let clear_end = window_end
                         .max(max_reg_written_end)
                         .min(self.registers.value.len());
-                    for (i, val) in arg_buf.into_iter().take(copy_count).enumerate() {
-                        overwrite_static_slot_in_place(
-                            &mut self.registers.value[next_base + i],
-                            val.into_value(),
-                            &mut est_mem,
-                            &mut reg_bytes_released,
-                        );
-                    }
-                    let clear_start = next_base.saturating_add(copy_count).min(clear_end);
-                    for slot in &mut self.registers.value[clear_start..clear_end] {
+                    for slot in &mut self.registers.value[next_base..clear_end] {
                         if !matches!(slot, Value::Undefined) {
-                            overwrite_static_reg_mismatch(
-                                slot,
-                                Value::Undefined,
-                                &mut est_mem,
-                                &mut reg_bytes_released,
-                            );
+                            if !Self::static_register_value(slot) {
+                                let old_bytes = Self::estimate_value_bytes(slot);
+                                est_mem = est_mem.saturating_sub(old_bytes);
+                                reg_bytes_released = reg_bytes_released.saturating_add(old_bytes);
+                            }
+                            *slot = Value::Undefined;
                         }
                     }
                     if window_end < max_reg_written_end {
                         reg_dirty_lowered = true;
                     }
                     max_reg_written_end = window_end;
-                    // +1 seed_epoch for clear_current_register_frame_width + copy_count args.
-                    total_writes += 1 + copy_count as u64;
+                    // +1 seed_epoch for clear_current_register_frame_width.
+                    total_writes += 1;
+
+                    // Copy arguments into callee parameter registers 0..copy_count.
+                    for (i, val) in arg_buf.into_iter().take(copy_count).enumerate() {
+                        self.registers.value[next_base + i] = val;
+                    }
+                    total_writes += copy_count as u64;
 
                     fast_frames.push(FastFrame {
                         return_ip: ip + 1,
@@ -2847,14 +2639,14 @@ impl InterpreterCore {
                     if args_start.saturating_add(copy_count) > frame_limit {
                         break;
                     }
-                    let mut arg_buf = [StaticValue::Undefined; 8];
+                    let mut arg_buf = [const { Value::Undefined }; 8];
                     if copy_count > arg_buf.len() {
                         break;
                     }
                     let mut all_args_static = true;
                     for (i, slot) in arg_buf.iter_mut().enumerate().take(copy_count) {
                         if let Some(v) =
-                            StaticValue::from_value(&self.registers.value[base + args_start + i])
+                            copy_static_value(&self.registers.value[base + args_start + i])
                         {
                             *slot = v;
                         } else {
@@ -2985,30 +2777,26 @@ impl InterpreterCore {
                     let clear_end = window_end
                         .max(max_reg_written_end)
                         .min(self.registers.value.len());
-                    for (i, val) in arg_buf.into_iter().take(copy_count).enumerate() {
-                        overwrite_static_slot_in_place(
-                            &mut self.registers.value[next_base + i],
-                            val.into_value(),
-                            &mut est_mem,
-                            &mut reg_bytes_released,
-                        );
-                    }
-                    let clear_start = next_base.saturating_add(copy_count).min(clear_end);
-                    for slot in &mut self.registers.value[clear_start..clear_end] {
+                    for slot in &mut self.registers.value[next_base..clear_end] {
                         if !matches!(slot, Value::Undefined) {
-                            overwrite_static_reg_mismatch(
-                                slot,
-                                Value::Undefined,
-                                &mut est_mem,
-                                &mut reg_bytes_released,
-                            );
+                            if !Self::static_register_value(slot) {
+                                let old_bytes = Self::estimate_value_bytes(slot);
+                                est_mem = est_mem.saturating_sub(old_bytes);
+                                reg_bytes_released = reg_bytes_released.saturating_add(old_bytes);
+                            }
+                            *slot = Value::Undefined;
                         }
                     }
                     if window_end < max_reg_written_end {
                         reg_dirty_lowered = true;
                     }
                     max_reg_written_end = window_end;
-                    total_writes += 1 + copy_count as u64;
+                    total_writes += 1;
+
+                    for (i, val) in arg_buf.into_iter().take(copy_count).enumerate() {
+                        self.registers.value[next_base + i] = val;
+                    }
+                    total_writes += copy_count as u64;
 
                     fast_frames.push(FastFrame {
                         return_ip: ip + 1,
@@ -3091,10 +2879,7 @@ impl InterpreterCore {
                     };
                     let frame = *fast_frames.last().expect("fast_frames checked non-empty");
                     let ret_val = match frame.construct_this {
-                        Some(this_id) if !raw_ret_val.is_object_like() => {
-                            drop_value_if_dynamic(raw_ret_val);
-                            Value::Object(this_id)
-                        }
+                        Some(this_id) if !raw_ret_val.is_object_like() => Value::Object(this_id),
                         _ => raw_ret_val,
                     };
                     let caller_phys = frame.caller_base + usize::from(frame.return_reg);
@@ -3992,15 +3777,15 @@ impl InterpreterCore {
                                 break;
                             }
                             let copy_count = args_count.min(usize::from(meta.arity));
-                            let mut arg_buf = [StaticValue::Undefined; 8];
+                            let mut arg_buf = [const { Value::Undefined }; 8];
                             if copy_count > arg_buf.len() {
                                 break;
                             }
                             let mut all_args_static = true;
                             for (i, slot) in arg_buf.iter_mut().enumerate().take(copy_count) {
-                                if let Some(v) = StaticValue::from_value(
-                                    &self.registers.value[base + args_start + i],
-                                ) {
+                                if let Some(v) =
+                                    copy_static_value(&self.registers.value[base + args_start + i])
+                                {
                                     *slot = v;
                                 } else {
                                     all_args_static = false;
@@ -4029,30 +3814,26 @@ impl InterpreterCore {
                             let clear_end = window_end
                                 .max(max_reg_written_end)
                                 .min(self.registers.value.len());
-                            for (i, val) in arg_buf.into_iter().take(copy_count).enumerate() {
-                                overwrite_static_slot_in_place(
-                                    &mut self.registers.value[next_base + i],
-                                    val.into_value(),
-                                    &mut est_mem,
-                                    &mut reg_bytes_released,
-                                );
-                            }
-                            let clear_start = next_base.saturating_add(copy_count).min(clear_end);
-                            for slot in &mut self.registers.value[clear_start..clear_end] {
+                            for slot in &mut self.registers.value[next_base..clear_end] {
                                 if !matches!(slot, Value::Undefined) {
-                                    overwrite_static_reg_mismatch(
-                                        slot,
-                                        Value::Undefined,
-                                        &mut est_mem,
-                                        &mut reg_bytes_released,
-                                    );
+                                    if !Self::static_register_value(slot) {
+                                        let old_bytes = Self::estimate_value_bytes(slot);
+                                        est_mem = est_mem.saturating_sub(old_bytes);
+                                        reg_bytes_released =
+                                            reg_bytes_released.saturating_add(old_bytes);
+                                    }
+                                    *slot = Value::Undefined;
                                 }
                             }
                             if window_end < max_reg_written_end {
                                 reg_dirty_lowered = true;
                             }
                             max_reg_written_end = window_end;
-                            total_writes += 1 + copy_count as u64;
+                            total_writes += 1;
+                            for (i, val) in arg_buf.into_iter().take(copy_count).enumerate() {
+                                self.registers.value[next_base + i] = val;
+                            }
+                            total_writes += copy_count as u64;
                             fast_frames.push(FastFrame {
                                 return_ip: ip + 1,
                                 return_reg: dst as u16,

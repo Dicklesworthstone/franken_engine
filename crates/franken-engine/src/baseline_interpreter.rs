@@ -9291,73 +9291,6 @@ impl Clone for HeapSlot {
     }
 }
 
-#[cold]
-#[inline(never)]
-pub(super) fn drop_value_cold(value: Value) {
-    drop(value);
-}
-
-/// Cold tag-mismatch overwrite path for plain heap slot writes, destructuring
-/// every `Copy` (`static_register_value`) payload by value so MIR emits zero
-/// `core::ptr::drop_glue::<Value>` on primitives/handles.
-#[cold]
-#[inline(never)]
-fn overwrite_value_mismatch(slot: &mut Value, value: Value) {
-    let old = std::mem::replace(slot, value);
-    match old {
-        Value::Undefined | Value::Null => {}
-        Value::Bool(v) => {
-            let _ = v;
-        }
-        Value::Int(v) => {
-            let _ = v;
-        }
-        Value::Float(v) => {
-            let _ = v;
-        }
-        Value::Object(v) => {
-            let _ = v;
-        }
-        Value::Function(v) => {
-            let _ = v;
-        }
-        Value::Closure(v) => {
-            let _ = v;
-        }
-        Value::Iterator(v) => {
-            let _ = v;
-        }
-        Value::GeneratorFunction(v) => {
-            let _ = v;
-        }
-        Value::Generator(v) => {
-            let _ = v;
-        }
-        Value::AsyncFunction(v) => {
-            let _ = v;
-        }
-        Value::AsyncFunctionObject(v) => {
-            let _ = v;
-        }
-        Value::AsyncGeneratorFunction(v) => {
-            let _ = v;
-        }
-        Value::AsyncGeneratorObject(v) => {
-            let _ = v;
-        }
-        Value::Promise(v) => {
-            let _ = v;
-        }
-        Value::Symbol(v) => {
-            let _ = v;
-        }
-        other @ (Value::BigInt(_)
-        | Value::Str(_)
-        | Value::BuiltinFunction(_)
-        | Value::Accessor { .. }) => drop_value_cold(other),
-    }
-}
-
 impl HeapSlot {
     fn new(object: HeapObject) -> Box<Self> {
         let measured_bytes = Cell::new(InterpreterCore::estimate_heap_object_bytes(&object));
@@ -9465,7 +9398,7 @@ impl Heap {
     /// Overwrite an existing ordinary own-property slot in place when both old
     /// and new values carry zero dynamic memory bytes (`static_register_value`).
     /// Preserves `measured_bytes`, `dirty`, and `shape_id`.
-    #[inline(always)]
+    #[inline]
     pub(super) fn overwrite_plain_ordinary_slot(
         &mut self,
         index: usize,
@@ -9484,35 +9417,14 @@ impl Heap {
         let Some(existing) = slot.object.properties.get_ordinary_slot_mut(prop_slot) else {
             return false;
         };
-        match (existing, value) {
-            (Value::Int(dst), Value::Int(v)) => {
-                *dst = v;
-                true
-            }
-            (Value::Float(dst), Value::Float(v)) => {
-                *dst = v;
-                true
-            }
-            (Value::Bool(dst), Value::Bool(v)) => {
-                *dst = v;
-                true
-            }
-            (Value::Object(dst), Value::Object(v)) => {
-                *dst = v;
-                true
-            }
-            (Value::Undefined, Value::Undefined) | (Value::Null, Value::Null) => true,
-            (existing, value) => {
-                if !InterpreterCore::static_register_value(existing)
-                    || !InterpreterCore::static_register_value(&value)
-                    || matches!(value, Value::Symbol(_))
-                {
-                    return false;
-                }
-                overwrite_value_mismatch(existing, value);
-                true
-            }
+        if !InterpreterCore::static_register_value(existing)
+            || !InterpreterCore::static_register_value(&value)
+            || matches!(value, Value::Symbol(_))
+        {
+            return false;
         }
+        *existing = value;
+        true
     }
 
     /// Overwrite an existing ordinary own-property slot in place (supporting
@@ -9546,7 +9458,7 @@ impl Heap {
         }
         let old_bytes = InterpreterCore::estimate_value_bytes(existing);
         let new_bytes = InterpreterCore::estimate_value_bytes(&value);
-        overwrite_value_mismatch(existing, value);
+        *existing = value;
         if old_bytes != new_bytes && !slot.dirty.get() {
             let slot_bytes = slot
                 .measured_bytes
@@ -9567,7 +9479,7 @@ impl Heap {
     /// Overwrite an existing dense array element in place when both old and
     /// new values carry zero dynamic memory bytes. Preserves `measured_bytes`,
     /// `dirty`, and `shape_id`.
-    #[inline(always)]
+    #[inline]
     pub(super) fn overwrite_plain_dense_index(
         &mut self,
         index: usize,
@@ -9597,35 +9509,14 @@ impl Heap {
         let Some(existing) = slot.object.properties.get_index_mut(elem_index) else {
             return false;
         };
-        match (existing, value) {
-            (Value::Int(dst), Value::Int(v)) => {
-                *dst = v;
-                true
-            }
-            (Value::Float(dst), Value::Float(v)) => {
-                *dst = v;
-                true
-            }
-            (Value::Bool(dst), Value::Bool(v)) => {
-                *dst = v;
-                true
-            }
-            (Value::Object(dst), Value::Object(v)) => {
-                *dst = v;
-                true
-            }
-            (Value::Undefined, Value::Undefined) | (Value::Null, Value::Null) => true,
-            (existing, value) => {
-                if !InterpreterCore::static_register_value(existing)
-                    || !InterpreterCore::static_register_value(&value)
-                    || matches!(value, Value::Symbol(_))
-                {
-                    return false;
-                }
-                overwrite_value_mismatch(existing, value);
-                true
-            }
+        if !InterpreterCore::static_register_value(existing)
+            || !InterpreterCore::static_register_value(&value)
+            || matches!(value, Value::Symbol(_))
+        {
+            return false;
         }
+        *existing = value;
+        true
     }
 
     /// Insert a brand-new well-formed own data property onto an existing plain

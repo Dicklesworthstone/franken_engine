@@ -171,17 +171,48 @@ def load_covered_paths(claim_id: str) -> list[str]:
     return (manifest.get("inputs") or {}).get("source_files") or []
 
 
-def substitute(command: str) -> str:
-    """Rewrite a matrix verification_command to reuse the warm local target."""
+def pinned_toolchain() -> str:
+    """Read the pinned Rust toolchain from rust-toolchain.toml."""
+    tc_path = REPO / "rust-toolchain.toml"
+    if tc_path.is_file():
+        m = re.search(
+            r'^\s*channel\s*=\s*"([^"]+)"', tc_path.read_text(), flags=re.MULTILINE
+        )
+        if m:
+            return m.group(1)
+    return "nightly-2026-09-21"
+
+
+def substitute(command: str, use_rch: bool = False) -> str:
+    """Rewrite a matrix verification_command for local hosted-CI or remote RCH runs."""
     cmd = command.replace("<agent>", AGENT)
-    # Neutralize rch: run the cargo locally with the wrapper bypassed.
-    cmd = cmd.replace("rch exec -- env ", "")
-    cmd = cmd.replace("rch exec -- ", "")
-    cmd = cmd.replace(f"/tmp/rch_target_{AGENT}", WARM_TARGET)
-    # FE-CLAIM-001 embeds `/data/projects/franken_engine/target_<agent>`; rewrite
-    # it to WARM_TARGET so GitHub-hosted runners and alternate checkouts never
-    # fail trying to create `/data/projects/franken_engine` (bd-pa12f).
-    cmd = cmd.replace(f"/data/projects/franken_engine/target_{AGENT}", WARM_TARGET)
+    if use_rch:
+        toolchain = os.environ.get("RUSTUP_TOOLCHAIN") or pinned_toolchain()
+        rch_prefix = (
+            f"rch exec --require-remote -- env RUSTUP_TOOLCHAIN={toolchain} "
+            "CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0"
+        )
+        if "rch exec -- env " in cmd:
+            cmd = cmd.replace("rch exec -- env ", f"{rch_prefix} ")
+            cmd = re.sub(
+                rf"\bCARGO_TARGET_DIR=(?:/tmp/rch_target_{re.escape(AGENT)}|/data/projects/franken_engine/target_{re.escape(AGENT)})\s+",
+                "",
+                cmd,
+            )
+            cmd = cmd.replace("CARGO_INCREMENTAL=0 CARGO_INCREMENTAL=0 ", "CARGO_INCREMENTAL=0 ")
+        elif "rch exec -- " in cmd:
+            cmd = cmd.replace("rch exec -- ", f"{rch_prefix} ")
+        elif cmd.lstrip().startswith("cargo "):
+            cmd = f"{rch_prefix} {cmd.lstrip()}"
+    else:
+        # Neutralize rch: run the cargo locally with the wrapper bypassed.
+        cmd = cmd.replace("rch exec -- env ", "")
+        cmd = cmd.replace("rch exec -- ", "")
+        cmd = cmd.replace(f"/tmp/rch_target_{AGENT}", WARM_TARGET)
+        # FE-CLAIM-001 embeds `/data/projects/franken_engine/target_<agent>`; rewrite
+        # it to WARM_TARGET so GitHub-hosted runners and alternate checkouts never
+        # fail trying to create `/data/projects/franken_engine` (bd-pa12f).
+        cmd = cmd.replace(f"/data/projects/franken_engine/target_{AGENT}", WARM_TARGET)
     # Only redirect a binary path if the redirected binary actually exists.
     # Rewriting it unconditionally is how a present-and-working frankenctl gets
     # replaced by a path that was never built, turning a passing claim into a
@@ -253,7 +284,7 @@ def free_gb(path: str) -> float:
 
 
 def run_command(
-    command: str, timeout: int, target_dir: str | None = None
+    command: str, timeout: int, target_dir: str | None = None, use_rch: bool = False
 ) -> tuple[int, str, float, str]:
     """Run one verification command. Returns ``(code, tail, seconds, full_output)``.
 
@@ -266,7 +297,12 @@ def run_command(
     started = time.monotonic()
     env = dict(os.environ)
     env.pop("CARGO_ENCODED_RUSTFLAGS", None)
-    env["RCH_CARGO_WRAPPER_BYPASS"] = "1"
+    if use_rch:
+        env.pop("RCH_CARGO_WRAPPER_BYPASS", None)
+        env.setdefault("RUSTUP_TOOLCHAIN", pinned_toolchain())
+        env.setdefault("RCH_REQUIRE_REMOTE", "1")
+    else:
+        env["RCH_CARGO_WRAPPER_BYPASS"] = "1"
     if sys.platform == "linux":
         rustflags = env.get("RUSTFLAGS") or "-C linker=cc -Clinker-features=-lld"
         if not linker_policy_is_effective(rustflags):
@@ -285,7 +321,7 @@ def run_command(
     # bare gate script) into the shared /data/tmp/cargo-target, where a concurrent
     # agent deleted the tree mid-build and both were reported as regressions. The
     # test is now on the command's own text only.
-    if "CARGO_TARGET_DIR" not in command:
+    if not use_rch and "CARGO_TARGET_DIR" not in command:
         # An explicitly exported CARGO_TARGET_DIR is honoured. It used to be
         # overwritten unconditionally, which is a trap: CARGO_TARGET_DIR is the
         # obvious variable to reach for, the override is silent, and the build
@@ -404,6 +440,12 @@ def main() -> int:
         "target dir (bd-566x4); still classifies and reports it as infrastructure",
     )
     ap.add_argument(
+        "--use-rch",
+        action="store_true",
+        help="preserve and enforce remote `rch exec --require-remote` offloading "
+        "with pinned rust-toolchain.toml instead of bypassing rch for local Cargo",
+    )
+    ap.add_argument(
         "--seal-only",
         action="store_true",
         help="bd-q0cwt bootstrap: for the selected claims, recompute and write "
@@ -465,7 +507,7 @@ def main() -> int:
             print(f"[{cid}] SKIP (no verification_command)")
             results.append({"claim_id": cid, "freshness_tier": tier, "status": "skipped"})
             continue
-        command = substitute(raw)
+        command = substitute(raw, use_rch=args.use_rch)
         # Captured HERE, not once for the whole run. A claim can take 90 minutes,
         # and this script exists to run several of them back to back; stamping every
         # receipt with HEAD-as-of-process-start attributes each pass to whatever the
@@ -481,7 +523,9 @@ def main() -> int:
                 f"committed; a pass here is not attributable to {claim_commit[:8]}"
             )
         print(f"[{cid}] running: {command[:110]}")
-        code, tail, duration, output = run_command(command, args.timeout)
+        code, tail, duration, output = run_command(
+            command, args.timeout, use_rch=args.use_rch
+        )
         kind, reason = classify_failure(code, output, signatures)
 
         # bd-566x4: one retry, in a build tree no other agent shares. The dominant
@@ -504,7 +548,7 @@ def main() -> int:
             else:
                 print(f"[{cid}] INFRA ({reason}); retrying once in {RETRY_TARGET}")
                 r_code, r_tail, r_duration, r_output = run_command(
-                    command, args.timeout, target_dir=RETRY_TARGET
+                    command, args.timeout, target_dir=RETRY_TARGET, use_rch=args.use_rch
                 )
                 duration += r_duration
                 retry = {

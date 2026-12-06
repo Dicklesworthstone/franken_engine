@@ -9490,6 +9490,7 @@ impl Heap {
         self.chunks.iter().filter(|chunk| chunk.is_some()).count()
     }
 
+    #[inline(always)]
     fn slot(&self, index: usize) -> Option<&HeapSlot> {
         self.chunks
             .get(index / HEAP_CHUNK_SLOTS)?
@@ -9499,8 +9500,15 @@ impl Heap {
             .as_deref()
     }
 
+    #[inline(always)]
     pub fn get(&self, index: usize) -> Option<&HeapObject> {
         self.slot(index).map(|slot| &slot.object)
+    }
+
+    #[inline(always)]
+    pub(super) fn get_with_shape(&self, index: usize) -> Option<(u32, &HeapObject)> {
+        self.slot(index)
+            .map(|slot| (slot.shape_id.get(), &slot.object))
     }
 
     pub fn get_mut(&mut self, index: usize) -> Option<&mut HeapObject> {
@@ -9536,7 +9544,7 @@ impl Heap {
     /// carry zero dynamic memory bytes (`static_register_value`). Preserves
     /// `measured_bytes`, `dirty`, and `shape_id`, and avoids both `Option<Value>`
     /// temporaries and `drop_glue::<Value>`.
-    #[inline]
+    #[inline(always)]
     pub(super) fn overwrite_plain_ordinary_slot(
         &mut self,
         index: usize,
@@ -9556,6 +9564,35 @@ impl Heap {
             return false;
         };
         overwrite_static_slot_from_ref(existing, value)
+    }
+
+    /// Single-lookup shape check + in-place static overwrite of an existing
+    /// ordinary own-property slot. Returns:
+    /// - `None` if the slot is absent or its `shape_id != expected_shape_id` (IC miss);
+    /// - `Some(true)` if the shape matched and the static overwrite succeeded;
+    /// - `Some(false)` if the shape matched but old/new value is dynamic (caller
+    ///   falls through to `overwrite_plain_ordinary_slot_with_delta`).
+    #[inline(always)]
+    pub(super) fn overwrite_plain_ordinary_slot_with_shape(
+        &mut self,
+        index: usize,
+        expected_shape_id: u32,
+        prop_slot: usize,
+        value: &Value,
+    ) -> Option<bool> {
+        let slot = self
+            .chunks
+            .get_mut(index / HEAP_CHUNK_SLOTS)
+            .and_then(Option::as_mut)
+            .and_then(|chunk| chunk.slots.get_mut(index % HEAP_CHUNK_SLOTS))
+            .and_then(Option::as_deref_mut)?;
+        if slot.shape_id.get() != expected_shape_id {
+            return None;
+        }
+        let Some(existing) = slot.object.properties.get_ordinary_slot_mut(prop_slot) else {
+            return Some(false);
+        };
+        Some(overwrite_static_slot_from_ref(existing, value))
     }
 
     /// Overwrite an existing ordinary own-property slot in place (supporting
@@ -9637,7 +9674,7 @@ impl Heap {
                 .object
                 .cached_dense_length
                 .is_some_and(|len| elem_index < len)
-            || slot.object.properties.exact_len() != slot.object.properties.len()
+            || slot.object.properties.has_exact_only_keys()
             || !slot.object.property_labels_exact_empty()
         {
             return false;

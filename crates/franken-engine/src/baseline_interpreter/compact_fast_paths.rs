@@ -24,8 +24,8 @@ use crate::ir_contract::Ir3Instruction;
 use crate::js_string::JsString;
 
 use super::shape_ic::{
-    IpIcSlot, PolyPropEntry, PropertyWitnessWords, SHAPE_ID_UNVERIFIED,
-    fold_own_index_property_found, fold_own_string_property_found,
+    IpIcSlot, PolyPropEntry, PropertyWitnessWords, ProtoMethodIc, SHAPE_ID_UNVERIFIED,
+    StringProtoMethodIc, fold_own_index_property_found, fold_own_string_property_found,
     fold_string_property_found_at_depth,
 };
 use super::{
@@ -1559,7 +1559,7 @@ impl InterpreterCore {
                 return None;
             }
             let witness = PropertyWitnessWords::for_string_at_depth(key_str, proto_id, 1);
-            *current_slot = IpIcSlot::ProtoMethod {
+            *current_slot = IpIcSlot::ProtoMethod(Box::new(ProtoMethodIc {
                 receiver_shape_id,
                 receiver_proto,
                 proto_id: Some(proto_id),
@@ -1569,7 +1569,7 @@ impl InterpreterCore {
                 key: key.clone(),
                 value: val.clone(),
                 witness: Some(witness),
-            };
+            }));
             return Some(val);
         }
 
@@ -1582,7 +1582,7 @@ impl InterpreterCore {
                 Self::array_prototype_method(key_str).map(Value::BuiltinFunction)?
             };
             let witness = PropertyWitnessWords::for_string_at_depth(key_str, object_id, 1);
-            *current_slot = IpIcSlot::ProtoMethod {
+            *current_slot = IpIcSlot::ProtoMethod(Box::new(ProtoMethodIc {
                 receiver_shape_id,
                 receiver_proto: None,
                 proto_id: None,
@@ -1592,7 +1592,7 @@ impl InterpreterCore {
                 key: key.clone(),
                 value: val.clone(),
                 witness: Some(witness),
-            };
+            }));
             return Some(val);
         }
         None
@@ -1651,26 +1651,26 @@ impl InterpreterCore {
                 return None;
             }
             let witness = PropertyWitnessWords::for_string_at_depth(key_str, proto_id, 0);
-            *current_slot = IpIcSlot::StringProtoMethod {
+            *current_slot = IpIcSlot::StringProtoMethod(Box::new(StringProtoMethodIc {
                 key: key.clone(),
                 proto_id: Some(proto_id),
                 proto_shape_id,
                 proto_slot,
                 value: val.clone(),
                 witness: Some(witness),
-            };
+            }));
             return Some(val);
         }
 
         let val = Self::canonical_prototype_method("String", key_str)?;
-        *current_slot = IpIcSlot::StringProtoMethod {
+        *current_slot = IpIcSlot::StringProtoMethod(Box::new(StringProtoMethodIc {
             key: key.clone(),
             proto_id: None,
             proto_shape_id: 0,
             proto_slot: None,
             value: val.clone(),
             witness: None,
-        };
+        }));
         Some(val)
     }
 
@@ -2632,8 +2632,49 @@ impl InterpreterCore {
         }
 
         loop {
-            if !fast_frames.is_empty() && exec_ticks.saturating_add(8) > budget_limit {
-                break;
+            if tier_i_ops != 0 {
+                if !fast_frames.is_empty() {
+                    if exec_ticks >= budget_limit {
+                        break;
+                    }
+                    if let Some(guard) = checkpoint_guard.as_ref()
+                        && exec_ticks >= next_checkpoint_tick
+                    {
+                        if guard.is_cancel_pending() {
+                            break;
+                        }
+                        next_checkpoint_tick = ((exec_ticks / checkpoint_density) + 1)
+                            .saturating_mul(checkpoint_density);
+                    }
+                    if exec_ticks.saturating_add(8) > budget_limit {
+                        break;
+                    }
+                } else {
+                    if fast_sccs.get(ip).copied() != Some(header_scc_id) {
+                        break;
+                    }
+                    if ip == header_ip {
+                        completed_iters += 1;
+                        iters_left -= 1;
+                        if let Some(guard) = checkpoint_guard.as_ref()
+                            && exec_ticks >= next_checkpoint_tick
+                        {
+                            if guard.is_cancel_pending() {
+                                break;
+                            }
+                            next_checkpoint_tick = ((exec_ticks / checkpoint_density) + 1)
+                                .saturating_mul(checkpoint_density);
+                        }
+                        if iters_left == 0
+                            || exec_ticks.saturating_add(max_iter_cost) > budget_limit
+                            || (gc_safe_at_depth
+                                && (self.heap.value.live_len() >= gc_trigger_objects
+                                    || est_mem >= gc_trigger_bytes))
+                        {
+                            break;
+                        }
+                    }
+                }
             }
             let Some(&op) = fast_ops.get(ip) else {
                 break;
@@ -2760,45 +2801,6 @@ impl InterpreterCore {
                         break;
                     };
                     let ic_slot = &mut ic_table.slots[ip];
-                    let fast_sc = match ic_slot {
-                        IpIcSlot::GlobalName {
-                            global_id: cached_gid,
-                            global_shape_id,
-                            scope_stamp: cached_stamp,
-                            closure_id: cached_cid,
-                            slot,
-                            witness,
-                            ..
-                        } if *cached_gid == gid
-                            && *cached_stamp == scope_stamp
-                            && *cached_cid == active_closure_id
-                            && self.heap.value.slot_shape_id(gid.0 as usize)
-                                == Some(*global_shape_id) =>
-                        {
-                            let sc = match self.heap.value.get(gid.0 as usize) {
-                                Some(obj) => match obj.properties.get_ordinary_slot(*slot) {
-                                    Some(v) => FastScalar::from_value(v),
-                                    None => None,
-                                },
-                                None => None,
-                            };
-                            if sc.is_some() {
-                                witness.fold_into(&mut read_witness);
-                            }
-                            sc
-                        }
-                        _ => None,
-                    };
-                    if let Some(sc) = fast_sc {
-                        write_fast_scalar!(dst, sc);
-                        self.nondeterminism_trace.deterministic_witness = read_witness;
-                        // Global LoadName = 1 dispatch + 2 reflect_observe_selected_property ticks.
-                        exec_ticks += 3;
-                        tier_i_ops += 1;
-                        specialized_ops += 1;
-                        ip += 1;
-                        continue;
-                    }
                     let hit = match ic_slot {
                         IpIcSlot::GlobalName {
                             global_id: cached_gid,
@@ -2810,19 +2812,30 @@ impl InterpreterCore {
                             ..
                         } if *cached_gid == gid
                             && *cached_stamp == scope_stamp
-                            && *cached_cid == active_closure_id
-                            && self.heap.value.slot_shape_id(gid.0 as usize)
-                                == Some(*global_shape_id) =>
+                            && *cached_cid == active_closure_id =>
                         {
-                            let val_opt = self
-                                .heap
-                                .value
-                                .get(gid.0 as usize)
-                                .and_then(|obj| obj.properties.get_ordinary_slot(*slot))
-                                .and_then(copy_fast_value);
-                            if let Some(val) = val_opt {
-                                witness.fold_into(&mut read_witness);
-                                Some(val)
+                            if let Some((cur_shape, obj)) =
+                                self.heap.value.get_with_shape(gid.0 as usize)
+                                && cur_shape == *global_shape_id
+                                && let Some(v) = obj.properties.get_ordinary_slot(*slot)
+                            {
+                                if let Some(sc) = FastScalar::from_value(v) {
+                                    witness.fold_into(&mut read_witness);
+                                    write_fast_scalar!(dst, sc);
+                                    self.nondeterminism_trace.deterministic_witness = read_witness;
+                                    // Global LoadName = 1 dispatch + 2 reflect_observe_selected_property ticks.
+                                    exec_ticks += 3;
+                                    tier_i_ops += 1;
+                                    specialized_ops += 1;
+                                    ip += 1;
+                                    continue;
+                                }
+                                if let Some(val) = copy_fast_value(v) {
+                                    witness.fold_into(&mut read_witness);
+                                    Some(val)
+                                } else {
+                                    None
+                                }
                             } else {
                                 None
                             }
@@ -2889,66 +2902,89 @@ impl InterpreterCore {
                             ..
                         } if *cached_gid == gid
                             && *cached_stamp == scope_stamp
-                            && *cached_cid == active_closure_id
-                            && self.heap.value.slot_shape_id(gid.0 as usize)
-                                == Some(*global_shape_id) =>
+                            && *cached_cid == active_closure_id =>
                         {
-                            *slot
-                        }
-                        _ => {
-                            let Some(populated) = self.populate_global_name_ic(
-                                module,
-                                op.payload as u32,
-                                scope_stamp,
-                                active_closure_id,
-                            ) else {
-                                break;
-                            };
-                            let IpIcSlot::GlobalName {
-                                slot,
-                                writable: true,
-                                ..
-                            } = populated
-                            else {
-                                break;
-                            };
-                            *ic_slot = populated;
-                            slot
-                        }
-                    };
-                    if !self.heap.value.overwrite_plain_ordinary_slot(
-                        gid.0 as usize,
-                        prop_slot,
-                        &self.registers.value[base + src],
-                    ) {
-                        let Some(val) = copy_fast_property_value(&self.registers.value[base + src])
-                        else {
-                            break;
-                        };
-                        let new_val_bytes = Self::estimate_value_bytes(&val);
-                        let old_val_bytes = self
-                            .heap
-                            .value
-                            .get(gid.0 as usize)
-                            .and_then(|obj| obj.properties.get_ordinary_slot(prop_slot))
-                            .map_or(0, Self::estimate_value_bytes);
-                        let next_mem = est_mem
-                            .saturating_sub(old_val_bytes)
-                            .saturating_add(new_val_bytes);
-                        if self.memory_request_exceeds_budget(next_mem, max_mem) {
-                            break;
-                        }
-                        let Ok((old_bytes, new_bytes)) =
-                            self.heap.value.overwrite_plain_ordinary_slot_with_delta(
+                            match self.heap.value.overwrite_plain_ordinary_slot_with_shape(
                                 gid.0 as usize,
-                                prop_slot,
-                                val,
-                            )
+                                *global_shape_id,
+                                *slot,
+                                &self.registers.value[base + src],
+                            ) {
+                                Some(true) => {
+                                    note_remembered!(gid);
+                                    total_writes += 1;
+                                    exec_ticks += 1;
+                                    tier_i_ops += 1;
+                                    specialized_ops += 1;
+                                    ip += 1;
+                                    continue;
+                                }
+                                Some(false) => Some(*slot),
+                                None => None,
+                            }
+                        }
+                        _ => None,
+                    };
+                    let prop_slot = if let Some(slot) = prop_slot {
+                        slot
+                    } else {
+                        let Some(populated) = self.populate_global_name_ic(
+                            module,
+                            op.payload as u32,
+                            scope_stamp,
+                            active_closure_id,
+                        ) else {
+                            break;
+                        };
+                        let IpIcSlot::GlobalName {
+                            slot,
+                            writable: true,
+                            ..
+                        } = populated
                         else {
                             break;
                         };
-                        est_mem = est_mem.saturating_sub(old_bytes).saturating_add(new_bytes);
+                        *ic_slot = populated;
+                        if self.heap.value.overwrite_plain_ordinary_slot(
+                            gid.0 as usize,
+                            slot,
+                            &self.registers.value[base + src],
+                        ) {
+                            note_remembered!(gid);
+                            total_writes += 1;
+                            exec_ticks += 1;
+                            tier_i_ops += 1;
+                            specialized_ops += 1;
+                            ip += 1;
+                            continue;
+                        }
+                        slot
+                    };
+                    let Some(val) = copy_fast_property_value(&self.registers.value[base + src])
+                    else {
+                        break;
+                    };
+                    let new_val_bytes = Self::estimate_value_bytes(&val);
+                    let old_val_bytes = self
+                        .heap
+                        .value
+                        .get(gid.0 as usize)
+                        .and_then(|obj| obj.properties.get_ordinary_slot(prop_slot))
+                        .map_or(0, Self::estimate_value_bytes);
+                    let next_mem = est_mem
+                        .saturating_sub(old_val_bytes)
+                        .saturating_add(new_val_bytes);
+                    if self.memory_request_exceeds_budget(next_mem, max_mem) {
+                        break;
                     }
+                    let Ok((old_bytes, new_bytes)) = self
+                        .heap
+                        .value
+                        .overwrite_plain_ordinary_slot_with_delta(gid.0 as usize, prop_slot, val)
+                    else {
+                        break;
+                    };
+                    est_mem = est_mem.saturating_sub(old_bytes).saturating_add(new_bytes);
                     note_remembered!(gid);
                     total_writes += 1;
                     exec_ticks += 1;
@@ -3564,7 +3600,9 @@ impl InterpreterCore {
                     };
                     match frame.this_object {
                         Some(oid) => write_object_reg!(dst, oid),
-                        None => write_static_variant!(dst, Value::Undefined, FastScalar::Undefined),
+                        None => {
+                            write_static_variant!(dst, Value::Undefined, FastScalar::Undefined)
+                        }
                     }
                     exec_ticks += 1;
                     tier_i_ops += 1;
@@ -3675,81 +3713,8 @@ impl InterpreterCore {
                         let key_val = &self.registers.value[base + key_reg];
                         if let Value::Str(key_str) = key_val {
                             let ic_slot = &mut ic_table.slots[ip];
-                            let obj_shape = self.heap.value.slot_shape_id(oid.0 as usize);
+                            let obj_and_shape = self.heap.value.get_with_shape(oid.0 as usize);
                             let closure_meta = &self.closure_method_metadata;
-                            let fast_scalar = match ic_slot {
-                                IpIcSlot::PropRead {
-                                    shape_id,
-                                    key,
-                                    slot,
-                                    last_obj_id,
-                                    witness,
-                                } if obj_shape == Some(*shape_id) && key == key_str => {
-                                    let sc = match self.heap.value.get(oid.0 as usize) {
-                                        Some(o) => match o.properties.get_ordinary_slot(*slot) {
-                                            Some(v) => {
-                                                FastScalar::from_public_prop(v, closure_meta)
-                                            }
-                                            None => None,
-                                        },
-                                        None => None,
-                                    };
-                                    if sc.is_some() {
-                                        if *last_obj_id == oid {
-                                            witness.fold_into(&mut read_witness);
-                                        } else if let Some(k) = key.as_str() {
-                                            fold_own_string_property_found(
-                                                &mut read_witness,
-                                                k,
-                                                oid,
-                                            );
-                                        }
-                                    }
-                                    sc
-                                }
-                                IpIcSlot::PolyPropRead(entries) => {
-                                    if let Some(s) = obj_shape
-                                        && let Some(entry) = entries
-                                            .iter()
-                                            .find(|e| e.shape_id == s && &e.key == key_str)
-                                    {
-                                        let sc = match self.heap.value.get(oid.0 as usize) {
-                                            Some(o) => {
-                                                match o.properties.get_ordinary_slot(entry.slot) {
-                                                    Some(v) => FastScalar::from_public_prop(
-                                                        v,
-                                                        closure_meta,
-                                                    ),
-                                                    None => None,
-                                                }
-                                            }
-                                            None => None,
-                                        };
-                                        if sc.is_some()
-                                            && let Some(k) = entry.key.as_str()
-                                        {
-                                            fold_own_string_property_found(
-                                                &mut read_witness,
-                                                k,
-                                                oid,
-                                            );
-                                        }
-                                        sc
-                                    } else {
-                                        None
-                                    }
-                                }
-                                _ => None,
-                            };
-                            if let Some(sc) = fast_scalar {
-                                write_fast_scalar!(dst, sc);
-                                self.nondeterminism_trace.deterministic_witness = read_witness;
-                                exec_ticks += 1;
-                                tier_i_ops += 1;
-                                specialized_ops += 1;
-                                ip += 1;
-                                continue;
-                            }
                             let fast_val = match ic_slot {
                                 IpIcSlot::PropRead {
                                     shape_id,
@@ -3757,124 +3722,165 @@ impl InterpreterCore {
                                     slot,
                                     last_obj_id,
                                     witness,
-                                } if obj_shape == Some(*shape_id) && key == key_str => {
-                                    let v = self
-                                        .heap
-                                        .value
-                                        .get(oid.0 as usize)
-                                        .and_then(|o| o.properties.get_ordinary_slot(*slot))
-                                        .and_then(|v| copy_public_prop_value(v, closure_meta));
-                                    if v.is_some() {
-                                        if *last_obj_id == oid {
-                                            witness.fold_into(&mut read_witness);
-                                        } else if let Some(k) = key.as_str() {
-                                            fold_own_string_property_found(
-                                                &mut read_witness,
-                                                k,
-                                                oid,
-                                            );
-                                        }
-                                    }
-                                    v
-                                }
-                                IpIcSlot::PolyPropRead(entries) => {
-                                    if let Some(s) = obj_shape
-                                        && let Some(entry) = entries
-                                            .iter()
-                                            .find(|e| e.shape_id == s && &e.key == key_str)
+                                } if key == key_str => {
+                                    if let Some((cur_shape, o)) = obj_and_shape
+                                        && cur_shape == *shape_id
+                                        && let Some(v) = o.properties.get_ordinary_slot(*slot)
                                     {
-                                        let v = self
-                                            .heap
-                                            .value
-                                            .get(oid.0 as usize)
-                                            .and_then(|o| {
-                                                o.properties.get_ordinary_slot(entry.slot)
-                                            })
-                                            .and_then(|v| copy_public_prop_value(v, closure_meta));
-                                        if v.is_some()
-                                            && let Some(k) = entry.key.as_str()
+                                        if let Some(sc) =
+                                            FastScalar::from_public_prop(v, closure_meta)
                                         {
-                                            fold_own_string_property_found(
-                                                &mut read_witness,
-                                                k,
-                                                oid,
-                                            );
+                                            if *last_obj_id == oid {
+                                                witness.fold_into(&mut read_witness);
+                                            } else if let Some(k) = key.as_str() {
+                                                fold_own_string_property_found(
+                                                    &mut read_witness,
+                                                    k,
+                                                    oid,
+                                                );
+                                            }
+                                            write_fast_scalar!(dst, sc);
+                                            self.nondeterminism_trace.deterministic_witness =
+                                                read_witness;
+                                            exec_ticks += 1;
+                                            tier_i_ops += 1;
+                                            specialized_ops += 1;
+                                            ip += 1;
+                                            continue;
                                         }
-                                        v
+                                        if let Some(val) = copy_public_prop_value(v, closure_meta) {
+                                            if *last_obj_id == oid {
+                                                witness.fold_into(&mut read_witness);
+                                            } else if let Some(k) = key.as_str() {
+                                                fold_own_string_property_found(
+                                                    &mut read_witness,
+                                                    k,
+                                                    oid,
+                                                );
+                                            }
+                                            Some(val)
+                                        } else {
+                                            None
+                                        }
                                     } else {
                                         None
                                     }
                                 }
-                                IpIcSlot::ProtoMethod {
-                                    receiver_shape_id,
-                                    receiver_proto,
-                                    proto_id,
-                                    proto_shape_id,
-                                    proto_slot,
-                                    last_obj_id,
-                                    key,
-                                    value,
-                                    witness,
-                                } if obj_shape == Some(*receiver_shape_id) && key == key_str => {
-                                    let proto_ok = match self.heap.value.get(oid.0 as usize) {
-                                        Some(obj) => {
-                                            !obj.is_null_prototype
+                                IpIcSlot::PolyPropRead(entries) => {
+                                    if let Some((s, o)) = obj_and_shape
+                                        && let Some(entry) = entries
+                                            .iter()
+                                            .find(|e| e.shape_id == s && &e.key == key_str)
+                                        && let Some(v) = o.properties.get_ordinary_slot(entry.slot)
+                                    {
+                                        if let Some(sc) =
+                                            FastScalar::from_public_prop(v, closure_meta)
+                                        {
+                                            if let Some(k) = entry.key.as_str() {
+                                                fold_own_string_property_found(
+                                                    &mut read_witness,
+                                                    k,
+                                                    oid,
+                                                );
+                                            }
+                                            write_fast_scalar!(dst, sc);
+                                            self.nondeterminism_trace.deterministic_witness =
+                                                read_witness;
+                                            exec_ticks += 1;
+                                            tier_i_ops += 1;
+                                            specialized_ops += 1;
+                                            ip += 1;
+                                            continue;
+                                        }
+                                        if let Some(val) = copy_public_prop_value(v, closure_meta) {
+                                            if let Some(k) = entry.key.as_str() {
+                                                fold_own_string_property_found(
+                                                    &mut read_witness,
+                                                    k,
+                                                    oid,
+                                                );
+                                            }
+                                            Some(val)
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                }
+                                IpIcSlot::ProtoMethod(pm) if pm.key == *key_str => {
+                                    let ProtoMethodIc {
+                                        receiver_shape_id,
+                                        receiver_proto,
+                                        proto_id,
+                                        proto_shape_id,
+                                        proto_slot,
+                                        last_obj_id,
+                                        key,
+                                        value,
+                                        witness,
+                                    } = pm.as_ref();
+                                    let proto_obj = match obj_and_shape {
+                                        Some((cur_shape, obj))
+                                            if cur_shape == *receiver_shape_id
+                                                && !obj.is_null_prototype
                                                 && obj.prototype == *receiver_proto
                                                 && (receiver_proto.is_some()
-                                                    || obj.brand().is_none())
-                                                && match proto_id {
-                                                    Some(pid) => {
-                                                        self.heap
+                                                    || obj.brand().is_none()) =>
+                                        {
+                                            match proto_id {
+                                                Some(pid) => {
+                                                    if (receiver_proto.is_some()
+                                                        || (if obj.is_array {
+                                                            array_proto_id
+                                                        } else {
+                                                            object_proto_id
+                                                        }) == Some(*pid))
+                                                        && let Some((p_shape, p_obj)) = self
+                                                            .heap
                                                             .value
-                                                            .slot_shape_id(pid.0 as usize)
-                                                            == Some(*proto_shape_id)
-                                                            && (receiver_proto.is_some()
-                                                                || (if obj.is_array {
-                                                                    array_proto_id
-                                                                } else {
-                                                                    object_proto_id
-                                                                }) == Some(*pid))
-                                                    }
-                                                    None => {
-                                                        obj.is_array && array_proto_id.is_none()
+                                                            .get_with_shape(pid.0 as usize)
+                                                        && p_shape == *proto_shape_id
+                                                    {
+                                                        Some(Some(p_obj))
+                                                    } else {
+                                                        None
                                                     }
                                                 }
+                                                None => (obj.is_array && array_proto_id.is_none())
+                                                    .then_some(None),
+                                            }
                                         }
-                                        None => false,
+                                        _ => None,
                                     };
-                                    if proto_ok {
+                                    if let Some(proto_obj_opt) = proto_obj {
                                         // Zero-clone fast path for BuiltinFunction methods
                                         // (`arr.push`, `arr.pop`, `arr.shift`, `re.test`, ...).
-                                        let builtin_hit = if let (Some(pid), Some(slot)) =
-                                            (*proto_id, *proto_slot)
+                                        let builtin_hit = if let (Some(p_obj), Some(slot)) =
+                                            (proto_obj_opt, *proto_slot)
                                         {
-                                            match self.heap.value.get(pid.0 as usize) {
-                                                Some(o) => {
-                                                    match o.properties.get_ordinary_slot(slot) {
-                                                        Some(Value::BuiltinFunction(b))
-                                                            if b.bound_object.is_none() =>
-                                                        {
-                                                            let same_builtin = matches!(
-                                                                &self.registers.value[base + dst],
-                                                                Value::BuiltinFunction(cur)
-                                                                    if cur.kind == b.kind
-                                                                        && cur.bound_object == b.bound_object
-                                                                        && cur.iterator_handle == b.iterator_handle
-                                                                        && ((cur.module_specifier.is_empty()
-                                                                            && b.module_specifier.is_empty())
-                                                                            || cur.module_specifier
-                                                                                == b.module_specifier)
-                                                            );
-                                                            Some(if same_builtin {
-                                                                None
-                                                            } else {
-                                                                Some(b.clone())
-                                                            })
-                                                        }
-                                                        _ => None,
-                                                    }
+                                            match p_obj.properties.get_ordinary_slot(slot) {
+                                                Some(Value::BuiltinFunction(b))
+                                                    if b.bound_object.is_none() =>
+                                                {
+                                                    let same_builtin = matches!(
+                                                        &self.registers.value[base + dst],
+                                                        Value::BuiltinFunction(cur)
+                                                            if cur.kind == b.kind
+                                                                && cur.bound_object == b.bound_object
+                                                                && cur.iterator_handle == b.iterator_handle
+                                                                && ((cur.module_specifier.is_empty()
+                                                                    && b.module_specifier.is_empty())
+                                                                    || cur.module_specifier
+                                                                        == b.module_specifier)
+                                                    );
+                                                    Some(if same_builtin {
+                                                        None
+                                                    } else {
+                                                        Some(b.clone())
+                                                    })
                                                 }
-                                                None => None,
+                                                _ => None,
                                             }
                                         } else if let Value::BuiltinFunction(b) = value {
                                             let same_builtin = matches!(
@@ -3935,44 +3941,43 @@ impl InterpreterCore {
                                             ip += 1;
                                             continue;
                                         }
-                                    }
-                                    let resolved = if !proto_ok {
-                                        None
-                                    } else if let (Some(pid), Some(slot)) = (*proto_id, *proto_slot)
-                                    {
-                                        self.heap
-                                            .value
-                                            .get(pid.0 as usize)
-                                            .and_then(|o| o.properties.get_ordinary_slot(slot))
-                                            .and_then(|v| match v {
-                                                Value::BuiltinFunction(b) => {
-                                                    b.bound_object.is_none().then(|| v.clone())
-                                                }
-                                                Value::Closure(cid) => closure_meta
-                                                    .get(cid)
-                                                    .is_none_or(|meta| {
-                                                        meta.definition_label == Label::Public
-                                                    })
-                                                    .then(|| v.clone()),
-                                                other => copy_fast_value(other),
-                                            })
-                                    } else {
-                                        Some(value.clone())
-                                    };
-                                    if let Some(resolved_val) = resolved {
-                                        if let Some(w) = witness
-                                            && (proto_id.is_some() || *last_obj_id == oid)
+                                        let resolved = if let (Some(p_obj), Some(slot)) =
+                                            (proto_obj_opt, *proto_slot)
                                         {
-                                            w.fold_into(&mut read_witness);
-                                        } else if let Some(k) = key.as_str() {
-                                            fold_string_property_found_at_depth(
-                                                &mut read_witness,
-                                                k,
-                                                oid,
-                                                1,
-                                            );
+                                            p_obj.properties.get_ordinary_slot(slot).and_then(|v| {
+                                                match v {
+                                                    Value::BuiltinFunction(b) => {
+                                                        b.bound_object.is_none().then(|| v.clone())
+                                                    }
+                                                    Value::Closure(cid) => closure_meta
+                                                        .get(cid)
+                                                        .is_none_or(|meta| {
+                                                            meta.definition_label == Label::Public
+                                                        })
+                                                        .then(|| v.clone()),
+                                                    other => copy_fast_value(other),
+                                                }
+                                            })
+                                        } else {
+                                            Some(value.clone())
+                                        };
+                                        if let Some(resolved_val) = resolved {
+                                            if let Some(w) = witness
+                                                && (proto_id.is_some() || *last_obj_id == oid)
+                                            {
+                                                w.fold_into(&mut read_witness);
+                                            } else if let Some(k) = key.as_str() {
+                                                fold_string_property_found_at_depth(
+                                                    &mut read_witness,
+                                                    k,
+                                                    oid,
+                                                    1,
+                                                );
+                                            }
+                                            Some(resolved_val)
+                                        } else {
+                                            None
                                         }
-                                        Some(resolved_val)
                                     } else {
                                         None
                                     }
@@ -4004,10 +4009,8 @@ impl InterpreterCore {
                                 } else if let Some(val) =
                                     self.populate_proto_method_ic(ic_slot, oid, &key_owned)
                                 {
-                                    if let IpIcSlot::ProtoMethod {
-                                        witness: Some(ref w),
-                                        ..
-                                    } = *ic_slot
+                                    if let IpIcSlot::ProtoMethod(ref pm) = *ic_slot
+                                        && let Some(ref w) = pm.witness
                                     {
                                         w.fold_into(&mut read_witness);
                                     } else if let Some(k) = key_owned.as_str() {
@@ -4175,68 +4178,76 @@ impl InterpreterCore {
                         } else {
                             let ic_slot = &mut ic_table.slots[ip];
                             let hit_val = match ic_slot {
-                                IpIcSlot::StringProtoMethod {
-                                    key,
-                                    proto_id,
-                                    proto_shape_id,
-                                    proto_slot,
-                                    value,
-                                    witness,
-                                } if key == key_js => {
-                                    let valid = match proto_id {
+                                IpIcSlot::StringProtoMethod(spm) if spm.key == *key_js => {
+                                    let StringProtoMethodIc {
+                                        proto_id,
+                                        proto_shape_id,
+                                        proto_slot,
+                                        value,
+                                        witness,
+                                        ..
+                                    } = spm.as_ref();
+                                    let proto_obj = match proto_id {
                                         Some(pid) => {
-                                            string_proto_id == Some(*pid)
-                                                && self.heap.value.slot_shape_id(pid.0 as usize)
-                                                    == Some(*proto_shape_id)
+                                            if string_proto_id == Some(*pid)
+                                                && let Some((p_shape, p_obj)) =
+                                                    self.heap.value.get_with_shape(pid.0 as usize)
+                                                && p_shape == *proto_shape_id
+                                            {
+                                                Some(Some(p_obj))
+                                            } else {
+                                                None
+                                            }
                                         }
-                                        None => string_proto_id.is_none(),
+                                        None => string_proto_id.is_none().then_some(None),
                                     };
-                                    if valid
-                                        && proto_slot.is_none()
-                                        && let Value::BuiltinFunction(ref b) = *value
-                                    {
-                                        if let Some(w) = witness {
-                                            w.fold_into(&mut read_witness);
+                                    if let Some(proto_obj_opt) = proto_obj {
+                                        if proto_slot.is_none()
+                                            && let Value::BuiltinFunction(ref b) = *value
+                                        {
+                                            if let Some(w) = witness {
+                                                w.fold_into(&mut read_witness);
+                                            }
+                                            if !write_builtin_reg_ref!(dst, b) {
+                                                break;
+                                            }
+                                            self.nondeterminism_trace.deterministic_witness =
+                                                read_witness;
+                                            exec_ticks += 1;
+                                            tier_i_ops += 1;
+                                            specialized_ops += 1;
+                                            ip += 1;
+                                            continue;
                                         }
-                                        if !write_builtin_reg_ref!(dst, b) {
-                                            break;
-                                        }
-                                        self.nondeterminism_trace.deterministic_witness =
-                                            read_witness;
-                                        exec_ticks += 1;
-                                        tier_i_ops += 1;
-                                        specialized_ops += 1;
-                                        ip += 1;
-                                        continue;
-                                    }
-                                    let resolved = if !valid {
-                                        None
-                                    } else if let (Some(pid), Some(slot)) = (proto_id, proto_slot) {
-                                        self.heap
-                                            .value
-                                            .get(pid.0 as usize)
-                                            .and_then(|o| o.properties.get_ordinary_slot(*slot))
-                                            .and_then(|v| match v {
-                                                Value::BuiltinFunction(b) => {
-                                                    b.bound_object.is_none().then(|| v.clone())
+                                        let resolved = if let (Some(p_obj), Some(slot)) =
+                                            (proto_obj_opt, *proto_slot)
+                                        {
+                                            p_obj.properties.get_ordinary_slot(slot).and_then(|v| {
+                                                match v {
+                                                    Value::BuiltinFunction(b) => {
+                                                        b.bound_object.is_none().then(|| v.clone())
+                                                    }
+                                                    Value::Closure(cid) => self
+                                                        .closure_method_metadata
+                                                        .get(cid)
+                                                        .is_none_or(|meta| {
+                                                            meta.definition_label == Label::Public
+                                                        })
+                                                        .then(|| v.clone()),
+                                                    other => copy_fast_value(other),
                                                 }
-                                                Value::Closure(cid) => self
-                                                    .closure_method_metadata
-                                                    .get(cid)
-                                                    .is_none_or(|meta| {
-                                                        meta.definition_label == Label::Public
-                                                    })
-                                                    .then(|| v.clone()),
-                                                other => copy_fast_value(other),
                                             })
-                                    } else {
-                                        Some(value.clone())
-                                    };
-                                    if let Some(resolved_val) = resolved {
-                                        if let Some(w) = witness {
-                                            w.fold_into(&mut read_witness);
+                                        } else {
+                                            Some(value.clone())
+                                        };
+                                        if let Some(resolved_val) = resolved {
+                                            if let Some(w) = witness {
+                                                w.fold_into(&mut read_witness);
+                                            }
+                                            Some(resolved_val)
+                                        } else {
+                                            None
                                         }
-                                        Some(resolved_val)
                                     } else {
                                         None
                                     }
@@ -4252,10 +4263,8 @@ impl InterpreterCore {
                                 else {
                                     break;
                                 };
-                                if let IpIcSlot::StringProtoMethod {
-                                    witness: Some(ref w),
-                                    ..
-                                } = *ic_slot
+                                if let IpIcSlot::StringProtoMethod(ref spm) = *ic_slot
+                                    && let Some(ref w) = spm.witness
                                 {
                                     w.fold_into(&mut read_witness);
                                 }
@@ -4285,7 +4294,6 @@ impl InterpreterCore {
                     let key_val = &self.registers.value[base + key_reg];
                     if let Value::Str(key_str) = key_val {
                         let ic_slot = &mut ic_table.slots[ip];
-                        let obj_shape = self.heap.value.slot_shape_id(oid.0 as usize);
                         enum PropStoreFastHit {
                             Write(usize),
                             Add {
@@ -4300,8 +4308,28 @@ impl InterpreterCore {
                                 shape_id,
                                 key,
                                 slot,
-                            } if obj_shape == Some(*shape_id) && key == key_str => {
-                                PropStoreFastHit::Write(*slot)
+                            } if key == key_str => {
+                                match self.heap.value.overwrite_plain_ordinary_slot_with_shape(
+                                    oid.0 as usize,
+                                    *shape_id,
+                                    *slot,
+                                    &self.registers.value[base + val_reg],
+                                ) {
+                                    Some(true) => {
+                                        note_remembered!(oid);
+                                        // Tier-R calls `join_object_mutation_label` (+1) and
+                                        // `set_object_runtime_property_ref` -> `mutate_heap` (+1).
+                                        total_writes += 2;
+                                        // Plain own-property SetProperty = 1 dispatch + 4 observation ticks.
+                                        exec_ticks += 5;
+                                        tier_i_ops += 1;
+                                        specialized_ops += 1;
+                                        ip += 1;
+                                        continue;
+                                    }
+                                    Some(false) => PropStoreFastHit::Write(*slot),
+                                    None => PropStoreFastHit::Miss,
+                                }
                             }
                             IpIcSlot::PropAdd {
                                 from_shape_id,
@@ -4313,15 +4341,18 @@ impl InterpreterCore {
                                 steps,
                                 to_shape_id,
                                 to_slot,
-                            } if obj_shape == Some(*from_shape_id) && key == key_str => {
+                            } if key == key_str => {
                                 let chain_ok =
-                                    self.heap.value.get(oid.0 as usize).is_some_and(|obj| {
-                                        obj.extensible()
-                                            && !obj.is_null_prototype
-                                            && obj.prototype == *receiver_proto
-                                            && obj.brand().is_none()
-                                            && obj.properties.exact_len() == obj.properties.len()
-                                    }) && receiver_proto.is_none_or(|pid| {
+                                    self.heap.value.get_with_shape(oid.0 as usize).is_some_and(
+                                        |(cur_shape, obj)| {
+                                            cur_shape == *from_shape_id
+                                                && obj.extensible()
+                                                && !obj.is_null_prototype
+                                                && obj.prototype == *receiver_proto
+                                                && obj.brand().is_none()
+                                                && !obj.properties.has_exact_only_keys()
+                                        },
+                                    ) && receiver_proto.is_none_or(|pid| {
                                         self.heap.value.slot_shape_id(pid.0 as usize)
                                             == Some(*proto_shape_id)
                                     }) && object_proto_id == *cached_obj_proto_id
@@ -4398,41 +4429,35 @@ impl InterpreterCore {
                                 ip += 1;
                             }
                             PropStoreFastHit::Write(prop_slot) => {
-                                if !self.heap.value.overwrite_plain_ordinary_slot(
-                                    oid.0 as usize,
-                                    prop_slot,
-                                    &self.registers.value[base + val_reg],
-                                ) {
-                                    let Some(val) = copy_fast_property_value(
-                                        &self.registers.value[base + val_reg],
-                                    ) else {
-                                        break;
-                                    };
-                                    let new_val_bytes = Self::estimate_value_bytes(&val);
-                                    let old_val_bytes = self
-                                        .heap
-                                        .value
-                                        .get(oid.0 as usize)
-                                        .and_then(|obj| obj.properties.get_ordinary_slot(prop_slot))
-                                        .map_or(0, Self::estimate_value_bytes);
-                                    let next_mem = est_mem
-                                        .saturating_sub(old_val_bytes)
-                                        .saturating_add(new_val_bytes);
-                                    if self.memory_request_exceeds_budget(next_mem, max_mem) {
-                                        break;
-                                    }
-                                    let Ok((old_bytes, new_bytes)) =
-                                        self.heap.value.overwrite_plain_ordinary_slot_with_delta(
-                                            oid.0 as usize,
-                                            prop_slot,
-                                            val,
-                                        )
-                                    else {
-                                        break;
-                                    };
-                                    est_mem =
-                                        est_mem.saturating_sub(old_bytes).saturating_add(new_bytes);
+                                let Some(val) =
+                                    copy_fast_property_value(&self.registers.value[base + val_reg])
+                                else {
+                                    break;
+                                };
+                                let new_val_bytes = Self::estimate_value_bytes(&val);
+                                let old_val_bytes = self
+                                    .heap
+                                    .value
+                                    .get(oid.0 as usize)
+                                    .and_then(|obj| obj.properties.get_ordinary_slot(prop_slot))
+                                    .map_or(0, Self::estimate_value_bytes);
+                                let next_mem = est_mem
+                                    .saturating_sub(old_val_bytes)
+                                    .saturating_add(new_val_bytes);
+                                if self.memory_request_exceeds_budget(next_mem, max_mem) {
+                                    break;
                                 }
+                                let Ok((old_bytes, new_bytes)) =
+                                    self.heap.value.overwrite_plain_ordinary_slot_with_delta(
+                                        oid.0 as usize,
+                                        prop_slot,
+                                        val,
+                                    )
+                                else {
+                                    break;
+                                };
+                                est_mem =
+                                    est_mem.saturating_sub(old_bytes).saturating_add(new_bytes);
                                 note_remembered!(oid);
                                 // Tier-R calls `join_object_mutation_label` (+1) and
                                 // `set_object_runtime_property_ref` -> `mutate_heap` (+1).
@@ -5210,11 +5235,11 @@ impl InterpreterCore {
                     let Some(key_str) = key_js.as_str() else {
                         break;
                     };
-                    let from_shape_id = self
-                        .heap
-                        .value
-                        .slot_shape_id(oid.0 as usize)
-                        .unwrap_or(SHAPE_ID_UNVERIFIED);
+                    let Some((from_shape_id, obj)) = self.heap.value.get_with_shape(oid.0 as usize)
+                    else {
+                        break;
+                    };
+                    let obj_extensible = obj.extensible();
                     let ic_slot = &mut ic_table.slots[ip];
                     let hit = match ic_slot {
                         IpIcSlot::CreateProp {
@@ -5235,10 +5260,7 @@ impl InterpreterCore {
                         // non-array, non-frozen, non-exotic object with `exact_len == len`
                         // and `!contains_key(key_str)` (learned only for non-index keys != "__proto__").
                         // Only `extensible()` is outside `ShapeSignature`.
-                        let Some(obj) = self.heap.value.get(oid.0 as usize) else {
-                            break;
-                        };
-                        if !obj.extensible() {
+                        if !obj_extensible {
                             break;
                         }
                         let (val, val_bytes) = if let Some(sc) =
@@ -5717,47 +5739,6 @@ impl InterpreterCore {
                     } else {
                         ip += 1;
                     }
-                }
-            }
-
-            if !fast_frames.is_empty() {
-                if exec_ticks >= budget_limit {
-                    break;
-                }
-                if let Some(guard) = checkpoint_guard.as_ref()
-                    && exec_ticks >= next_checkpoint_tick
-                {
-                    if guard.is_cancel_pending() {
-                        break;
-                    }
-                    next_checkpoint_tick =
-                        ((exec_ticks / checkpoint_density) + 1).saturating_mul(checkpoint_density);
-                }
-                continue;
-            }
-
-            if fast_sccs.get(ip).copied() != Some(header_scc_id) {
-                break;
-            }
-            if ip == header_ip {
-                completed_iters += 1;
-                iters_left -= 1;
-                if let Some(guard) = checkpoint_guard.as_ref()
-                    && exec_ticks >= next_checkpoint_tick
-                {
-                    if guard.is_cancel_pending() {
-                        break;
-                    }
-                    next_checkpoint_tick =
-                        ((exec_ticks / checkpoint_density) + 1).saturating_mul(checkpoint_density);
-                }
-                if iters_left == 0
-                    || exec_ticks.saturating_add(max_iter_cost) > budget_limit
-                    || (gc_safe_at_depth
-                        && (self.heap.value.live_len() >= gc_trigger_objects
-                            || est_mem >= gc_trigger_bytes))
-                {
-                    break;
                 }
             }
         }

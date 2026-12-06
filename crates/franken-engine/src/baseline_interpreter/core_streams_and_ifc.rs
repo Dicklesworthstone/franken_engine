@@ -6845,7 +6845,22 @@ impl InterpreterCore {
         f: impl FnOnce(&mut BTreeMap<String, ObjectId>) -> R,
     ) -> R {
         self.before_seed_surface_write();
-        f(&mut self.builtin_prototypes.value)
+        // Adding, replacing, or removing a builtin prototype changes its
+        // `is_builtin_prototype` shape-table classification; invalidate before
+        // and after `f` so neither added nor removed prototypes retain a stale
+        // cached `shape_id`.
+        for &id in self.builtin_prototypes.value.values() {
+            self.heap
+                .value
+                .set_slot_shape_id(id.0 as usize, shape_ic::SHAPE_ID_UNVERIFIED);
+        }
+        let result = f(&mut self.builtin_prototypes.value);
+        for &id in self.builtin_prototypes.value.values() {
+            self.heap
+                .value
+                .set_slot_shape_id(id.0 as usize, shape_ic::SHAPE_ID_UNVERIFIED);
+        }
+        result
     }
 
     pub(super) fn mutate_symbol_state<R>(

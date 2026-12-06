@@ -8031,17 +8031,14 @@ impl InterpreterCore {
                     got: format!("exceeded u32::MAX ({})", self.heap.len()),
                 })?,
             );
-        let mut object = HeapObject::new();
-        object.prototype = prototype;
-        object.is_array = is_array;
-        // Initialize cached dense length for arrays
-        object.cached_dense_length = if is_array { Some(0) } else { None };
-        let object_size = Self::estimate_heap_object_bytes(&object);
+        let object_size = MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES;
         let requested_bytes = self.estimated_memory_bytes.saturating_add(object_size);
         if self.memory_request_exceeds_budget(requested_bytes, self.config.max_total_memory_bytes) {
             return Err(self.memory_budget_error(requested_bytes, requested_heap_objects));
         }
-        self.mutate_heap(|h| h.push(object));
+        self.mutate_heap(|h| {
+            h.push_plain_empty(prototype, None, is_array, shape_ic::SHAPE_ID_UNVERIFIED);
+        });
         self.estimated_memory_bytes = requested_bytes;
 
         // Classify each admitted allocation once, including its bytes.

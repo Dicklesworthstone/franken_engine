@@ -196,14 +196,21 @@ fn write_u32_decimal(buf: &mut [u8], pos: usize, mut value: u32) -> usize {
     pos + len
 }
 
-/// Pre-encoded fixed `u64` words for a constant `(key, object_id, depth=0)`
+/// Pre-encoded fixed `u64` words for a constant `(key, object_id, depth)`
 /// property-resolution witness event (used by global `LoadName` and monomorphic
 /// `GetProperty` ICs).
+///
+/// Minimum payload `"property_found:key=,object_id=0,depth=0"` is 39 bytes
+/// (5 payload words + 1 length word = 6 words). Specializing 6/7/8-word inline
+/// variants keeps `PropertyWitnessWords` at 72 bytes and lets `fold_into`
+/// execute as straight-line multiply-xorshift without a loop counter or bounds
+/// check for all keys up to 18 bytes.
 #[derive(Debug, Clone)]
-pub(super) struct PropertyWitnessWords {
-    inline: [u64; 10],
-    inline_len: u8,
-    overflow: Option<Box<[u64]>>,
+pub(super) enum PropertyWitnessWords {
+    Inline6([u64; 6]),
+    Inline7([u64; 7]),
+    Inline8([u64; 8]),
+    Overflow(Box<[u64]>),
 }
 
 impl PropertyWitnessWords {
@@ -211,8 +218,50 @@ impl PropertyWitnessWords {
         Self::for_string_at_depth(key, object_id, 0)
     }
 
-    /// Zero-allocation pre-encoded witness words for a constant own canonical
-    /// array index `(index, object_id, depth=0)` (max 58 bytes <= 80B inline).
+    #[inline]
+    fn from_payload_bytes(bytes: &[u8]) -> Self {
+        let (chunks, tail) = bytes.as_chunks::<8>();
+        let total_words = 1 + chunks.len() + usize::from(!tail.is_empty());
+        let len_word = u64::from_le_bytes((bytes.len() as u64).to_be_bytes());
+        if total_words <= 8 {
+            let mut words = [0u64; 8];
+            words[0] = len_word;
+            let mut idx = 1usize;
+            for chunk in chunks {
+                words[idx] = u64::from_le_bytes(*chunk);
+                idx += 1;
+            }
+            if !tail.is_empty() {
+                let mut tail_buf = [0u8; 8];
+                tail_buf[..tail.len()].copy_from_slice(tail);
+                words[idx] = u64::from_le_bytes(tail_buf);
+                idx += 1;
+            }
+            match idx {
+                6 => Self::Inline6([words[0], words[1], words[2], words[3], words[4], words[5]]),
+                7 => Self::Inline7([
+                    words[0], words[1], words[2], words[3], words[4], words[5], words[6],
+                ]),
+                8 => Self::Inline8(words),
+                _ => Self::Overflow(words[..idx].to_vec().into_boxed_slice()),
+            }
+        } else {
+            let mut words = Vec::with_capacity(total_words);
+            words.push(len_word);
+            for chunk in chunks {
+                words.push(u64::from_le_bytes(*chunk));
+            }
+            if !tail.is_empty() {
+                let mut buf = [0u8; 8];
+                buf[..tail.len()].copy_from_slice(tail);
+                words.push(u64::from_le_bytes(buf));
+            }
+            Self::Overflow(words.into_boxed_slice())
+        }
+    }
+
+    /// Zero-allocation (for normal ids/indices) pre-encoded witness words for a
+    /// constant own canonical array index `(index, object_id, depth=0)`.
     pub(super) fn for_own_index(index: u32, object_id: ObjectId) -> Self {
         let mut payload = [0u8; 64];
         let mut pos = 0usize;
@@ -227,80 +276,40 @@ impl PropertyWitnessWords {
         let suffix = b",depth=0";
         payload[pos..pos + suffix.len()].copy_from_slice(suffix);
         pos += suffix.len();
-
-        let bytes = &payload[..pos];
-        let (chunks, tail) = bytes.as_chunks::<8>();
-        let mut inline = [0u64; 10];
-        inline[0] = u64::from_le_bytes((bytes.len() as u64).to_be_bytes());
-        let mut idx = 1usize;
-        for chunk in chunks {
-            inline[idx] = u64::from_le_bytes(*chunk);
-            idx += 1;
-        }
-        if !tail.is_empty() {
-            let mut tail_buf = [0u8; 8];
-            tail_buf[..tail.len()].copy_from_slice(tail);
-            inline[idx] = u64::from_le_bytes(tail_buf);
-            idx += 1;
-        }
-        Self {
-            inline,
-            inline_len: idx as u8,
-            overflow: None,
-        }
+        Self::from_payload_bytes(&payload[..pos])
     }
 
     pub(super) fn for_string_at_depth(key: &str, object_id: ObjectId, depth: u32) -> Self {
-        let mut payload = Vec::with_capacity(57 + key.len());
-        payload.extend_from_slice(b"property_found:key=");
-        payload.extend_from_slice(key.as_bytes());
-        payload.extend_from_slice(b",object_id=");
-        let mut digits = [0u8; 10];
-        let dlen = write_u32_decimal(&mut digits, 0, object_id.0);
-        payload.extend_from_slice(&digits[..dlen]);
-        payload.extend_from_slice(b",depth=");
-        let ddlen = write_u32_decimal(&mut digits, 0, depth);
-        payload.extend_from_slice(&digits[..ddlen]);
-
-        let (chunks, tail) = payload.as_chunks::<8>();
-        let total_words = 1 + chunks.len() + usize::from(!tail.is_empty());
-        let len_word = u64::from_le_bytes((payload.len() as u64).to_be_bytes());
-
-        if total_words <= 10 {
-            let mut inline = [0u64; 10];
-            inline[0] = len_word;
-            let mut idx = 1usize;
-            for chunk in chunks {
-                inline[idx] = u64::from_le_bytes(*chunk);
-                idx += 1;
-            }
-            if !tail.is_empty() {
-                let mut buf = [0u8; 8];
-                buf[..tail.len()].copy_from_slice(tail);
-                inline[idx] = u64::from_le_bytes(buf);
-                idx += 1;
-            }
-            Self {
-                inline,
-                inline_len: idx as u8,
-                overflow: None,
-            }
+        let needed = 57 + key.len();
+        if needed <= 128 {
+            let mut payload = [0u8; 128];
+            let mut pos = 0usize;
+            let prefix = b"property_found:key=";
+            payload[pos..pos + prefix.len()].copy_from_slice(prefix);
+            pos += prefix.len();
+            payload[pos..pos + key.len()].copy_from_slice(key.as_bytes());
+            pos += key.len();
+            let mid = b",object_id=";
+            payload[pos..pos + mid.len()].copy_from_slice(mid);
+            pos += mid.len();
+            pos = write_u32_decimal(&mut payload, pos, object_id.0);
+            let depth_prefix = b",depth=";
+            payload[pos..pos + depth_prefix.len()].copy_from_slice(depth_prefix);
+            pos += depth_prefix.len();
+            pos = write_u32_decimal(&mut payload, pos, depth);
+            Self::from_payload_bytes(&payload[..pos])
         } else {
-            let mut words = Vec::with_capacity(total_words);
-            words.push(len_word);
-            for chunk in chunks {
-                words.push(u64::from_le_bytes(*chunk));
-            }
-            if !tail.is_empty() {
-                let mut buf = [0u8; 8];
-                buf[..tail.len()].copy_from_slice(tail);
-                words.push(u64::from_le_bytes(buf));
-            }
-            Self {
-                inline: [0u64; 10],
-                inline_len: 0,
-                overflow: Some(words.into_boxed_slice()),
-            }
+            let mut payload = Vec::with_capacity(needed);
+            payload.extend_from_slice(b"property_found:key=");
+            payload.extend_from_slice(key.as_bytes());
+            payload.extend_from_slice(b",object_id=");
+            let mut digits = [0u8; 10];
+            let dlen = write_u32_decimal(&mut digits, 0, object_id.0);
+            payload.extend_from_slice(&digits[..dlen]);
+            payload.extend_from_slice(b",depth=");
+            let ddlen = write_u32_decimal(&mut digits, 0, depth);
+            payload.extend_from_slice(&digits[..ddlen]);
+            Self::from_payload_bytes(&payload)
         }
     }
 
@@ -311,14 +320,38 @@ impl PropertyWitnessWords {
         digest = witness_mix(digest, PROP_RES_SOURCE_WORDS[1]);
         digest = witness_mix(digest, PROP_RES_SOURCE_WORDS[2]);
         digest = witness_mix(digest, PROP_RES_SOURCE_WORDS[3]);
-        if let Some(words) = &self.overflow {
-            for &word in words.iter() {
-                digest = witness_mix(digest, word);
+        match self {
+            Self::Inline6(w) => {
+                digest = witness_mix(digest, w[0]);
+                digest = witness_mix(digest, w[1]);
+                digest = witness_mix(digest, w[2]);
+                digest = witness_mix(digest, w[3]);
+                digest = witness_mix(digest, w[4]);
+                digest = witness_mix(digest, w[5]);
             }
-        } else {
-            let len = usize::from(self.inline_len);
-            for &word in &self.inline[..len] {
-                digest = witness_mix(digest, word);
+            Self::Inline7(w) => {
+                digest = witness_mix(digest, w[0]);
+                digest = witness_mix(digest, w[1]);
+                digest = witness_mix(digest, w[2]);
+                digest = witness_mix(digest, w[3]);
+                digest = witness_mix(digest, w[4]);
+                digest = witness_mix(digest, w[5]);
+                digest = witness_mix(digest, w[6]);
+            }
+            Self::Inline8(w) => {
+                digest = witness_mix(digest, w[0]);
+                digest = witness_mix(digest, w[1]);
+                digest = witness_mix(digest, w[2]);
+                digest = witness_mix(digest, w[3]);
+                digest = witness_mix(digest, w[4]);
+                digest = witness_mix(digest, w[5]);
+                digest = witness_mix(digest, w[6]);
+                digest = witness_mix(digest, w[7]);
+            }
+            Self::Overflow(words) => {
+                for &word in words.iter() {
+                    digest = witness_mix(digest, word);
+                }
             }
         }
         witness.digest = digest;
@@ -520,6 +553,32 @@ pub(super) struct PolyPropEntry {
     pub(super) slot: usize,
 }
 
+/// Out-of-line payload for [`IpIcSlot::ProtoMethod`] so prototype method
+/// entries do not bloat the hot `IpIcSlot` enum stride.
+#[derive(Debug, Clone)]
+pub(super) struct ProtoMethodIc {
+    pub(super) receiver_shape_id: u32,
+    pub(super) receiver_proto: Option<ObjectId>,
+    pub(super) proto_id: Option<ObjectId>,
+    pub(super) proto_shape_id: u32,
+    pub(super) proto_slot: Option<usize>,
+    pub(super) last_obj_id: ObjectId,
+    pub(super) key: JsString,
+    pub(super) value: Value,
+    pub(super) witness: Option<PropertyWitnessWords>,
+}
+
+/// Out-of-line payload for [`IpIcSlot::StringProtoMethod`].
+#[derive(Debug, Clone)]
+pub(super) struct StringProtoMethodIc {
+    pub(super) key: JsString,
+    pub(super) proto_id: Option<ObjectId>,
+    pub(super) proto_shape_id: u32,
+    pub(super) proto_slot: Option<usize>,
+    pub(super) value: Value,
+    pub(super) witness: Option<PropertyWitnessWords>,
+}
+
 /// Per-IP inline cache slot.
 #[derive(Debug, Clone, Default)]
 pub(super) enum IpIcSlot {
@@ -561,33 +620,11 @@ pub(super) enum IpIcSlot {
         immutable: bool,
     },
     /// Monomorphic depth-1 prototype method read (`GetProperty`) for plain
-    /// objects/arrays/RegExps. When `proto_id` is `None`, represents the
-    /// unmaterialized implicit `Array.prototype` fallback (witness folds
-    /// `(key, receiver_id, depth=1)`). When `proto_slot` is `Some(slot)`, the
-    /// property is an own ordinary slot on `proto_id` and hits read the live
-    /// slot value so shape-preserving in-place writes stay coherent.
-    ProtoMethod {
-        receiver_shape_id: u32,
-        receiver_proto: Option<ObjectId>,
-        proto_id: Option<ObjectId>,
-        proto_shape_id: u32,
-        proto_slot: Option<usize>,
-        last_obj_id: ObjectId,
-        key: JsString,
-        value: Value,
-        witness: Option<PropertyWitnessWords>,
-    },
+    /// objects/arrays/RegExps. Boxed so hot `GlobalName`/`PropRead`/`IndexRead`
+    /// slots stay compact in L1 cache.
+    ProtoMethod(Box<ProtoMethodIc>),
     /// Monomorphic `String.prototype` method read (`GetProperty` on `Value::Str`).
-    /// When `proto_slot` is `Some(slot)`, hits read the live ordinary slot on
-    /// `proto_id` so shape-preserving in-place writes stay coherent.
-    StringProtoMethod {
-        key: JsString,
-        proto_id: Option<ObjectId>,
-        proto_shape_id: u32,
-        proto_slot: Option<usize>,
-        value: Value,
-        witness: Option<PropertyWitnessWords>,
-    },
+    StringProtoMethod(Box<StringProtoMethodIc>),
     /// Monomorphic new own-property addition (`SetProperty`/`SetPropertySloppy`)
     /// on a plain extensible object (e.g. `this.x = v` in constructors).
     PropAdd {
@@ -1265,6 +1302,230 @@ mod tests {
         assert_ne!(
             table.dense_array_with_length_shape_id(),
             SHAPE_ID_UNVERIFIED
+        );
+    }
+
+    #[test]
+    fn compact_ic_slot_layout_and_put_global_preserves_shape_id() {
+        assert!(
+            std::mem::size_of::<PropertyWitnessWords>() <= 72,
+            "PropertyWitnessWords bloated to {} bytes",
+            std::mem::size_of::<PropertyWitnessWords>()
+        );
+        assert!(
+            std::mem::size_of::<IpIcSlot>() <= 128,
+            "IpIcSlot bloated to {} bytes",
+            std::mem::size_of::<IpIcSlot>()
+        );
+        assert!(matches!(
+            PropertyWitnessWords::for_own_string("a", ObjectId(1)),
+            PropertyWitnessWords::Inline6(_)
+        ));
+        assert!(matches!(
+            PropertyWitnessWords::for_own_string("sum", ObjectId(12)),
+            PropertyWitnessWords::Inline7(_)
+        ));
+        assert!(matches!(
+            PropertyWitnessWords::for_own_string("long_prop_name", ObjectId(12)),
+            PropertyWitnessWords::Inline8(_)
+        ));
+        assert!(matches!(
+            PropertyWitnessWords::for_own_string(
+                "very_long_property_identifier_overflow",
+                ObjectId(12)
+            ),
+            PropertyWitnessWords::Overflow(_)
+        ));
+
+        use crate::ir_contract::{Ir3Instruction, Ir3Module, IrHeader, IrLevel, IrSchemaVersion};
+
+        let mut config = super::super::InterpreterConfig::quickjs_defaults();
+        config.granted_capabilities = [
+            crate::capability::RuntimeCapability::VmDispatch,
+            crate::capability::RuntimeCapability::HeapAllocate,
+        ]
+        .into_iter()
+        .collect();
+        let mut core = InterpreterCore::new(config, "wave15b-global-shape");
+        let bootstrap = Ir3Module {
+            header: IrHeader {
+                schema_version: IrSchemaVersion::CURRENT,
+                level: IrLevel::Ir3,
+                source_hash: None,
+                source_label: "wave15b-global-shape".to_string(),
+            },
+            instructions: vec![Ir3Instruction::Halt],
+            constant_pool: Vec::new(),
+            function_table: Vec::new(),
+            specialization: None,
+            required_capabilities: Vec::new(),
+            function_lengths: Default::default(),
+            function_sources: Default::default(),
+            sloppy_functions: Default::default(),
+            instruction_locations: Vec::new(),
+        };
+        core.execute(&bootstrap).expect("initialize realm global");
+        core.put_runtime_name("counter", Value::Int(0), false)
+            .expect("define counter");
+        let global_id = core
+            .name_resolving_global_object()
+            .expect("realm global object");
+
+        let shape_before = core.ensure_plain_object_shape_id(global_id);
+        assert_ne!(shape_before, SHAPE_ID_UNVERIFIED);
+        let mem_before = core.estimated_memory_bytes;
+        let slot = core.shape_table.meta(shape_before).expect("meta").key_slots["counter"].0;
+
+        // Static overwrite (Int -> Int) via Tier-R put_global_object_name must preserve shape_id.
+        core.put_runtime_name("counter", Value::Int(42), false)
+            .expect("put Int");
+        assert_eq!(
+            core.heap.slot_shape_id(global_id.0 as usize),
+            Some(shape_before),
+            "Tier-R global static overwrite must preserve cached shape_id"
+        );
+        assert_eq!(core.estimated_memory_bytes, mem_before);
+        assert_eq!(
+            core.heap
+                .get_with_shape(global_id.0 as usize)
+                .map(|(s, o)| (s, o.properties.get_ordinary_slot(slot).cloned())),
+            Some((shape_before, Some(Value::Int(42))))
+        );
+
+        // Dynamic overwrite (Int -> Str -> Int) via Tier-R must also preserve shape_id and memory parity.
+        core.put_runtime_name("counter", Value::Str(JsString::from("hello_world")), false)
+            .expect("put Str");
+        assert_eq!(
+            core.heap.slot_shape_id(global_id.0 as usize),
+            Some(shape_before),
+            "Tier-R global string overwrite must preserve cached shape_id"
+        );
+        assert!(core.estimated_memory_bytes > mem_before);
+        core.put_runtime_name("counter", Value::Int(7), false)
+            .expect("put Int back");
+        assert_eq!(
+            core.heap.slot_shape_id(global_id.0 as usize),
+            Some(shape_before)
+        );
+        assert_eq!(core.estimated_memory_bytes, mem_before);
+
+        // Single-lookup overwrite_plain_ordinary_slot_with_shape verifies shape guard.
+        assert_eq!(
+            core.heap.value.overwrite_plain_ordinary_slot_with_shape(
+                global_id.0 as usize,
+                shape_before.wrapping_add(1),
+                slot,
+                &Value::Int(99),
+            ),
+            None,
+            "mismatched shape must return None (IC miss)"
+        );
+        assert_eq!(
+            core.heap.value.overwrite_plain_ordinary_slot_with_shape(
+                global_id.0 as usize,
+                shape_before,
+                slot,
+                &Value::Int(99),
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            core.heap
+                .get(global_id.0 as usize)
+                .and_then(|o| o.properties.get_ordinary_slot(slot)),
+            Some(&Value::Int(99))
+        );
+    }
+
+    #[test]
+    fn tier_r_new_object_array_stamps_shapes_and_mutate_builtin_prototypes_invalidates() {
+        use crate::ir_contract::{Ir3Instruction, Ir3Module, IrHeader, IrLevel, IrSchemaVersion};
+
+        let mut config = super::super::InterpreterConfig::quickjs_defaults();
+        config.granted_capabilities = [
+            crate::capability::RuntimeCapability::VmDispatch,
+            crate::capability::RuntimeCapability::HeapAllocate,
+        ]
+        .into_iter()
+        .collect();
+        let mut core = InterpreterCore::new(config, "wave15-shape-stamp");
+        let module = Ir3Module {
+            header: IrHeader {
+                schema_version: IrSchemaVersion::CURRENT,
+                level: IrLevel::Ir3,
+                source_hash: None,
+                source_label: "wave15-shape-stamp".to_string(),
+            },
+            instructions: vec![
+                Ir3Instruction::NewObject { dst: 0 },
+                Ir3Instruction::NewArray { dst: 1 },
+                Ir3Instruction::Halt,
+            ],
+            constant_pool: Vec::new(),
+            function_table: Vec::new(),
+            specialization: None,
+            required_capabilities: Vec::new(),
+            function_lengths: Default::default(),
+            function_sources: Default::default(),
+            sloppy_functions: Default::default(),
+            instruction_locations: Vec::new(),
+        };
+        core.execute(&module).expect("execute NewObject/NewArray");
+
+        let obj_id = match core.read_reg(0).expect("reg 0") {
+            Value::Object(id) => id,
+            other => panic!("expected Object in r0, got {other:?}"),
+        };
+        let arr_id = match core.read_reg(1).expect("reg 1") {
+            Value::Object(id) => id,
+            other => panic!("expected Array in r1, got {other:?}"),
+        };
+
+        let expected_plain = core.shape_table.empty_plain_shape_id();
+        let expected_array = core.shape_table.empty_array_shape_id();
+        assert_eq!(
+            core.heap.slot_shape_id(obj_id.0 as usize),
+            Some(expected_plain),
+            "Tier-R NewObject must stamp empty_plain_shape_id immediately"
+        );
+        assert_eq!(
+            core.heap.slot_shape_id(arr_id.0 as usize),
+            Some(expected_array),
+            "Tier-R NewArray must stamp empty_array_shape_id immediately"
+        );
+        assert_eq!(core.ensure_plain_object_shape_id(obj_id), expected_plain);
+        assert_eq!(core.ensure_plain_object_shape_id(arr_id), expected_array);
+
+        // Promoting an already-shaped object into builtin_prototypes must
+        // invalidate its cached non-builtin shape and re-intern as a builtin prototype.
+        core.mutate_builtin_prototypes(|prototypes| {
+            prototypes.insert("__wave15_test_proto".to_string(), obj_id);
+        });
+        assert_eq!(
+            core.heap.slot_shape_id(obj_id.0 as usize),
+            Some(SHAPE_ID_UNVERIFIED),
+            "mutate_builtin_prototypes insertion must invalidate cached shape_id"
+        );
+        let proto_shape = core.ensure_plain_object_shape_id(obj_id);
+        assert_ne!(proto_shape, SHAPE_ID_UNVERIFIED);
+        assert_ne!(
+            proto_shape, expected_plain,
+            "builtin prototype must get a distinct ShapeId with is_builtin_prototype=true"
+        );
+
+        // Removing it from builtin_prototypes must also invalidate its cached shape.
+        core.mutate_builtin_prototypes(|prototypes| {
+            prototypes.remove("__wave15_test_proto");
+        });
+        assert_eq!(
+            core.heap.slot_shape_id(obj_id.0 as usize),
+            Some(SHAPE_ID_UNVERIFIED),
+            "mutate_builtin_prototypes removal must invalidate cached shape_id"
+        );
+        assert_eq!(
+            core.ensure_plain_object_shape_id(obj_id),
+            expected_plain,
+            "removed prototype must re-intern back to plain empty shape"
         );
     }
 }

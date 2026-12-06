@@ -16853,12 +16853,20 @@ impl InterpreterCore {
                 Ir3Instruction::NewObject { dst } => {
                     self.run_pre_allocation_hook(module, AllocKind::Object, 0)?;
                     let id = self.alloc_object_with_prototype(None)?;
+                    let empty_shape_id = self.shape_table.empty_plain_shape_id();
+                    self.heap
+                        .value
+                        .set_slot_shape_id(id.0 as usize, empty_shape_id);
                     self.write_reg(dst, Value::Object(id))?;
                     self.ip += 1;
                 }
                 Ir3Instruction::NewArray { dst } => {
                     self.run_pre_allocation_hook(module, AllocKind::Array, 0)?;
                     let id = self.alloc_array_with_prototype(None)?;
+                    let empty_shape_id = self.shape_table.empty_array_shape_id();
+                    self.heap
+                        .value
+                        .set_slot_shape_id(id.0 as usize, empty_shape_id);
                     self.write_reg(dst, Value::Object(id))?;
                     self.ip += 1;
                 }

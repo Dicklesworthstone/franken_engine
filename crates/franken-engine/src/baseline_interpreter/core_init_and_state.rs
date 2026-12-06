@@ -488,7 +488,7 @@ impl InterpreterCore {
                     || object.typed_array.is_some()
                     || object.data_view.is_some()
                     || object.brand() == Some(PROXY_TYPE_TAG)
-                    || object.properties.exact_len() != object.properties.len()
+                    || object.properties.has_exact_only_keys()
                     || !object.property_labels_is_empty()
                 {
                     return None;
@@ -534,10 +534,12 @@ impl InterpreterCore {
                 }
                 let heap_index = global.0 as usize;
                 self.mutate_heap(|heap| {
-                    if let Some(object) = heap.get_mut(heap_index)
+                    if let Err(fallback_value) =
+                        heap.overwrite_plain_ordinary_slot_with_delta(heap_index, slot, value)
+                        && let Some(object) = heap.get_mut(heap_index)
                         && let Some(cell) = object.properties.get_ordinary_slot_mut(slot)
                     {
-                        *cell = value;
+                        *cell = fallback_value;
                     }
                 });
                 self.estimated_memory_bytes = requested_bytes;
@@ -921,7 +923,7 @@ impl InterpreterCore {
                         || object.typed_array.is_some()
                         || object.data_view.is_some()
                         || object.brand() == Some(PROXY_TYPE_TAG)
-                        || object.properties.exact_len() != object.properties.len()
+                        || object.properties.has_exact_only_keys()
                     {
                         return None;
                     }

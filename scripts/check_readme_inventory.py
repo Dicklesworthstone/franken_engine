@@ -106,12 +106,44 @@ class Surface:
     advisory: bool = False
 
 
+def _gitignored_rel_paths(rel_paths: list[str]) -> set[str]:
+    """Return untracked `.gitignore`d paths when `REPO` is a Git checkout.
+
+    Clean clones and GitHub Actions checkouts never carry gitignored scratch
+    files (such as local probe tests or Rule-1-retained orphan stubs), so
+    excluding them here guarantees local dev runs measure the exact same
+    committed/working inventory as CI without requiring file deletion.
+    """
+    if not rel_paths or not (REPO / ".git").exists():
+        return set()
+    try:
+        completed = subprocess.run(
+            ["git", "-C", str(REPO), "check-ignore", "-z", "--stdin"],
+            input=("\0".join(rel_paths) + "\0").encode("utf-8"),
+            capture_output=True,
+            check=False,
+        )
+    except OSError:
+        return set()
+    if completed.returncode not in (0, 1):
+        return set()
+    return {
+        entry.decode("utf-8", errors="surrogateescape")
+        for entry in completed.stdout.split(b"\0")
+        if entry
+    }
+
+
 def _count_files(rel: str, pattern: str, maxdepth1: bool = True) -> int:
     base = REPO / rel
     if not base.is_dir():
         return 0
     globber = base.glob if maxdepth1 else base.rglob
-    return sum(1 for p in globber(pattern) if p.is_file())
+    candidates = [
+        p.relative_to(REPO).as_posix() for p in globber(pattern) if p.is_file()
+    ]
+    ignored = _gitignored_rel_paths(candidates)
+    return sum(1 for rel_path in candidates if rel_path not in ignored)
 
 
 def measure() -> list[Surface]:
@@ -258,13 +290,16 @@ def measure_inventory() -> dict:
     """Recompute what the generator reports, from the tree."""
     modules: dict[str, str] = {}
     if SRC.is_dir():
+        candidates: list[tuple[Path, str]] = []
         for path in SRC.rglob("*.rs"):
             rel = path.relative_to(SRC)
             if rel.parts[0] == "bin" or path.name == "lib.rs":
                 continue
-            modules[_module_path(rel)] = (
-                path.relative_to(REPO).as_posix()
-            )
+            candidates.append((rel, path.relative_to(REPO).as_posix()))
+        ignored = _gitignored_rel_paths([repo_rel for _, repo_rel in candidates])
+        for rel, repo_rel in candidates:
+            if repo_rel not in ignored:
+                modules[_module_path(rel)] = repo_rel
 
     exports: list[tuple[str, int]] = []
     disabled: list[tuple[str, int]] = []

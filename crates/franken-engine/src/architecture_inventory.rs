@@ -254,7 +254,54 @@ fn collect_source_modules(
 ) -> Result<Vec<SourceModule>, ArchitectureInventoryError> {
     let mut modules = Vec::new();
     collect_source_modules_recursive(repo_root, src_root, src_root, &mut modules)?;
+    let ignored = gitignored_source_paths(repo_root, &modules);
+    if !ignored.is_empty() {
+        modules.retain(|module| !ignored.contains(&module.source_path));
+    }
     Ok(modules)
+}
+
+/// Filter out untracked `.gitignore`d scratch files when `repo_root` is a Git
+/// checkout so local generator runs match clean CI clones deterministically.
+fn gitignored_source_paths(repo_root: &Path, modules: &[SourceModule]) -> BTreeSet<String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    if modules.is_empty() || !repo_root.join(".git").exists() {
+        return BTreeSet::new();
+    }
+    let Ok(mut child) = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["check-ignore", "-z", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return BTreeSet::new();
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        for module in modules {
+            if stdin.write_all(module.source_path.as_bytes()).is_err()
+                || stdin.write_all(&[0u8]).is_err()
+            {
+                break;
+            }
+        }
+    }
+    let Ok(output) = child.wait_with_output() else {
+        return BTreeSet::new();
+    };
+    if !matches!(output.status.code(), Some(0 | 1)) {
+        return BTreeSet::new();
+    }
+    output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|slice| !slice.is_empty())
+        .filter_map(|slice| std::str::from_utf8(slice).ok().map(str::to_string))
+        .collect()
 }
 
 fn collect_source_modules_recursive(
@@ -693,5 +740,43 @@ mod tests {
             source: io_error,
         };
         assert!(error.source().is_some());
+    }
+
+    #[test]
+    fn collect_workspace_inventory_excludes_untracked_gitignored_scratch_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let init = std::process::Command::new("git")
+            .arg("init")
+            .arg("-q")
+            .current_dir(root)
+            .status()
+            .expect("git init");
+        assert!(init.success(), "git init must succeed in temp dir");
+
+        let src = root.join("crates/franken-engine/src");
+        fs::create_dir_all(&src).expect("mkdir src");
+        fs::write(
+            root.join("crates/franken-engine/Cargo.toml"),
+            "[package]\nname = \"frankenengine-engine\"\nversion = \"0.3.0\"\n",
+        )
+        .expect("write Cargo.toml");
+        fs::write(src.join("lib.rs"), "pub mod alpha;\n").expect("write lib.rs");
+        fs::write(src.join("alpha.rs"), "pub fn a() {}\n").expect("write alpha.rs");
+        fs::write(src.join("scratch_ignored.rs"), "// scratch\n").expect("write scratch");
+        fs::write(
+            root.join(".gitignore"),
+            "/crates/franken-engine/src/scratch_ignored.rs\n",
+        )
+        .expect("write .gitignore");
+
+        let inventory = collect_workspace_inventory(root).expect("collect inventory");
+        let names: Vec<&str> = inventory
+            .source_modules
+            .iter()
+            .map(|m| m.module_path.as_str())
+            .collect();
+        assert_eq!(names, vec!["alpha"]);
+        assert!(inventory.unexported_root_modules.is_empty());
     }
 }

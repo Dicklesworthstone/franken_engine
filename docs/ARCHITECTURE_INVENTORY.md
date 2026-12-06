@@ -8,13 +8,13 @@ This file is an exact golden artifact. Update it only by regenerating the invent
 
 | Metric | Count |
 | --- | ---: |
-| Source module files | 909 |
+| Source module files | 908 |
 | lib.rs public module exports | 630 |
 | Disabled lib.rs exports | 0 |
 | Gate module files | 62 |
 | Release binary targets | 74 |
 | Missing exported source files | 0 |
-| Unexported root module files | 17 |
+| Unexported root module files | 16 |
 
 ## Drift Checks
 
@@ -573,7 +573,6 @@ This file is an exact golden artifact. Update it only by regenerating the invent
 - `monitor_scheduler` — `crates/franken-engine/src/monitor_scheduler.rs`
 - `moonshot_contract` — `crates/franken-engine/src/moonshot_contract.rs`
 - `moonshot_disruption_track` — `crates/franken-engine/src/moonshot_disruption_track.rs`
-- `moonshot_ranking_report` — `crates/franken-engine/src/moonshot_ranking_report.rs`
 - `moonshot_weekly_report` — `crates/franken-engine/src/moonshot_weekly_report.rs`
 - `native_addon_cohort_gate` — `crates/franken-engine/src/native_addon_cohort_gate.rs`
 - `native_addon_membrane` — `crates/franken-engine/src/native_addon_membrane.rs`
@@ -1727,7 +1726,6 @@ None.
 - `crypto_key_wrap`
 - `crypto_x25519`
 - `intrinsics_array_table`
-- `moonshot_ranking_report`
 - `parser_inline_tests`
 - `promise_model_combinator_regressions`
 - `promise_model_fatal_adoption_regressions`

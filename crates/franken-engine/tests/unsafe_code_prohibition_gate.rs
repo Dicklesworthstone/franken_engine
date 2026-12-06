@@ -356,6 +356,10 @@ fn enforced_crate_roots() -> Vec<PathBuf> {
         if main_rs.exists() {
             roots.push(main_rs);
         }
+        let build_rs = crate_path.join("build.rs");
+        if build_rs.exists() {
+            roots.push(build_rs);
+        }
         collect_dir_roots(&crate_path.join("src").join("bin"), &mut roots);
         collect_dir_roots(&crate_path.join("examples"), &mut roots);
         collect_dir_roots(&crate_path.join("benches"), &mut roots);
@@ -449,6 +453,93 @@ fn crate_roots_gate_covers_all_workspace_and_root_fuzz_targets() {
             required.display()
         );
     }
+}
+
+/// Cross-checks `cargo metadata --no-deps --format-version 1` against
+/// `enforced_crate_roots()` (`[RC-A4]` / `bd-rc-2026-11-11-epic-g2vrp.5`) so no
+/// newly added workspace member or `lib`/`proc-macro`/`bin`/`example`/`bench`/
+/// `custom-build`/non-engine `test` Cargo target can silently omit
+/// `#![forbid(unsafe_code)]`.
+#[test]
+fn cargo_metadata_targets_are_covered_and_declare_unconditional_forbid() {
+    let root = workspace_root();
+    let manifest = root.join("Cargo.toml");
+    let output = std::process::Command::new(env!("CARGO"))
+        .args([
+            "metadata",
+            "--no-deps",
+            "--format-version",
+            "1",
+            "--manifest-path",
+        ])
+        .arg(&manifest)
+        .output()
+        .expect("run cargo metadata --no-deps");
+    assert!(
+        output.status.success(),
+        "cargo metadata --no-deps failed: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let metadata: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("parse cargo metadata JSON");
+    let packages = metadata["packages"]
+        .as_array()
+        .expect("cargo metadata packages array");
+    assert_eq!(
+        packages.len(),
+        WORKSPACE_CRATE_DIRS.len(),
+        "WORKSPACE_CRATE_DIRS must match the exact Cargo workspace member count"
+    );
+
+    let enforced: std::collections::BTreeSet<PathBuf> = enforced_crate_roots()
+        .into_iter()
+        .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
+        .collect();
+    let mut missing_from_enforced = Vec::new();
+    let mut missing_forbid = Vec::new();
+    let mut checked_targets = 0usize;
+
+    for pkg in packages {
+        let pkg_name = pkg["name"].as_str().expect("package name");
+        let is_engine = pkg_name == "frankenengine-engine";
+        let targets = pkg["targets"].as_array().expect("package targets array");
+        for target in targets {
+            let kinds = target["kind"].as_array().expect("target kind array");
+            let is_test = kinds.iter().any(|k| k.as_str() == Some("test"));
+            if is_engine && is_test {
+                // Remaining `crates/franken-engine/tests/*.rs` roots are burned down
+                // incrementally under `bd-rc-2026-11-11-epic-g2vrp.5` while
+                // `no_source_file_contains_unsafe_constructs` enforces 0 `unsafe`
+                // constructs across all of them.
+                continue;
+            }
+            let src_path = PathBuf::from(target["src_path"].as_str().expect("target src_path"));
+            let canonical = std::fs::canonicalize(&src_path).unwrap_or(src_path);
+            checked_targets += 1;
+            if !enforced.contains(&canonical) {
+                missing_from_enforced.push(format!("{pkg_name}: {}", canonical.display()));
+            }
+            let text = std::fs::read_to_string(&canonical).expect("read cargo metadata target");
+            if !declares_unconditional_forbid(&text) || weakens_prohibition(&text) {
+                missing_forbid.push(format!("{pkg_name}: {}", canonical.display()));
+            }
+        }
+    }
+
+    assert!(
+        checked_targets >= 200,
+        "expected >=200 non-engine/lib/bin/example/bench/build Cargo targets, saw {checked_targets}"
+    );
+    assert!(
+        missing_from_enforced.is_empty(),
+        "Cargo metadata targets missing from enforced_crate_roots():\n  {}",
+        missing_from_enforced.join("\n  ")
+    );
+    assert!(
+        missing_forbid.is_empty(),
+        "Cargo metadata targets missing unconditional #![forbid(unsafe_code)]:\n  {}",
+        missing_forbid.join("\n  ")
+    );
 }
 
 // ---------------------------------------------------------------------------

@@ -67,3 +67,13 @@ lto = "thin"
 codegen-units = 1
 debug = "line-tables-only"
 strip = false
+
+# Keep pure-Rust elliptic-curve and SHA-256 primitives optimized in dev/test
+# builds so multi-thousand-entry Ed25519 evidence chains (e.g. 10k-timer
+# event-loop tests) run in seconds rather than minutes. Does not alter release
+# builds or verification semantics.
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3

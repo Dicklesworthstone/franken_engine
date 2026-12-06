@@ -682,8 +682,10 @@ fn namespace_function_body_with_braces_handled_correctly() {
     let out = norm(
         "namespace Logic {\n  export function check(x: number) {\n    if (x > 0) { return true; }\n    return false;\n  }\n}",
     );
-    assert!(out.contains("const Logic"));
+    assert!(out.contains("var Logic;"));
     assert!(out.contains("__franken_namespace_0.check = check;"));
+    assert!(out.contains("if (x > 0) { return true; }"));
+    assert!(out.contains("})(Logic || (Logic = {}));"));
 }
 
 #[test]

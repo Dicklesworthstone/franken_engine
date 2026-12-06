@@ -58,10 +58,15 @@ impl Eraser<'_> {
         let mut previous: Option<usize> = None;
         let mut cursor = 0;
         while cursor < self.tokens.len() {
+            // Require at least one non-empty type token inside `<...>` and never
+            // treat self-closing (`<Widget />`), closing (`</Widget>`), or empty
+            // fragment (`<>`) JSX tags as prefix type assertions.
             if self.text(cursor) == "<"
                 && !previous.is_some_and(|index| self.suffix_operand(index))
                 && let Some(end) = self.angle_end(cursor)
-                && end > cursor + 1
+                && end > cursor + 2
+                && self.text(cursor + 1) != "/"
+                && self.text(end - 2) != "/"
                 && self.assertion_operand_at(end)
                 && !self.generic_arrow_parameters_at(end)
             {

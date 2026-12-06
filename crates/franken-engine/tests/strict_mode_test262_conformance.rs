@@ -436,9 +436,14 @@ mod tests {
                 "7",
             ),
             (
-                "sloppy generated-function write survives module snapshots",
-                r#"Function("generated_global_bd_0k19b = 9")(); generated_global_bd_0k19b;"#,
+                "sloppy generated-function write persists in the canonical generated realm across module snapshots",
+                r#"Function("generated_global_bd_0k19b = 9")(); Function("return generated_global_bd_0k19b;")();"#,
                 "9",
+            ),
+            (
+                "sloppy generated-function write stays isolated from the caller realm (bd-fw7zd.8.3)",
+                r#"Function("isolated_generated_bd_0k19b = 9")(); typeof isolated_generated_bd_0k19b;"#,
+                "undefined",
             ),
             (
                 "strict function updates a preexisting sloppy global",

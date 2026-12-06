@@ -64,6 +64,13 @@ mod tests {
         check_assertions("const m = f<number>(1);");
         check_assertions("const n = async <T>(x: T) => x;");
         check_assertions("const r = /<b>x/.test(\"<T>x\");");
+        // Self-closing, closing, and empty-fragment JSX tags are never valid
+        // TypeScript prefix type assertions, while string-literal types with `/`
+        // still erase cleanly.
+        check_assertions("class D extends B { constructor() { <Widget />\nsuper(); } }");
+        check_assertions("const frag = <>x</>;");
+        check_assertions("</Widget>foo;");
+        check_assertions("const s = ⟦<\"a/b\">⟧raw;");
     }
 
     pub(super) fn check(marked: &str) {

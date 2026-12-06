@@ -2517,10 +2517,31 @@ fn preceded_by_member_dot(source: &str, index: usize) -> bool {
     true
 }
 
+/// Returns `true` when `as` at `index` cannot be a postfix `as const` assertion
+/// because it is at the start of input or immediately preceded by a line
+/// terminator (TS `[no LineTerminator here] as`), `;`, or `{`. Unlike
+/// [`is_statement_start`], a preceding `}` on the same line can close an object
+/// literal (`{} as const`, `{ a: 1 } as const`) or function/class expression, so
+/// it is permitted here while `{ ... } as\nconst x = 2` remains protected by
+/// the newline+binding lookahead below.
+fn cannot_precede_const_assertion(source: &str, index: usize) -> bool {
+    for ch in source[..index].chars().rev() {
+        if matches!(ch, '\n' | '\r') {
+            return true;
+        }
+        if ch.is_ascii_whitespace() {
+            continue;
+        }
+        return matches!(ch, ';' | '{');
+    }
+
+    true
+}
+
 fn strip_const_assertions(source: &str) -> String {
     rewrite_outside_strings_and_comments(source, |source, index, output| {
         if !starts_with_keyword(source, index, "as")
-            || is_statement_start(source, index)
+            || cannot_precede_const_assertion(source, index)
             || preceded_by_member_dot(source, index)
         {
             return None;
@@ -4891,6 +4912,21 @@ abstract class Base { }"#;
             strip_const_assertions("const arr = [1, 2] as\nconst satisfies readonly number[];"),
             "const arr = [1, 2] satisfies readonly number[];"
         );
+        // Object literals ending with `}` on the same line before `as const`
+        // must be stripped by `const_assertion_normalization`, while a block
+        // followed by ASI `as\nconst x = 2` or newline-prefixed `as const` stays intact.
+        assert_eq!(
+            strip_const_assertions("const x = {} as const;"),
+            "const x = {};"
+        );
+        assert_eq!(
+            strip_const_assertions("const x = {\n  a: 1\n} as const;"),
+            "const x = {\n  a: 1\n};"
+        );
+        let block_as_asi = "let as = 1; { foo(); } as\nconst x = 2;\n";
+        assert_eq!(strip_const_assertions(block_as_asi), block_as_asi);
+        let newline_as_const = "const x = {}\nas const;\n";
+        assert_eq!(strip_const_assertions(newline_as_const), newline_as_const);
 
         // `abstract\nclass` is ASI + class declaration (TS `[no LineTerminator here]`).
         let abs_asi = "let abstract = 1;\nabstract\nclass C {}\n";

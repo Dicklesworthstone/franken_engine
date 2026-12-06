@@ -359,7 +359,7 @@ fn type_only_import_results_in_empty_source_error() {
 
 #[test]
 fn type_space_only_source_results_in_empty_source_error() {
-    let source = "export interface Foo { value: string; }\nexport type Id = string;";
+    let source = "interface Foo { value: string; }\ntype Id = string;";
     let error = normalize_typescript_to_es2020(
         source,
         &TsNormalizationConfig::default(),
@@ -367,9 +367,30 @@ fn type_space_only_source_results_in_empty_source_error() {
         "decision-type-space-only",
         "policy-type-space-only",
     )
-    .expect_err("type-space-only source should produce EmptySource after stripping");
+    .expect_err("non-exported type-space-only source should produce EmptySource after stripping");
 
     assert_eq!(error, TsNormalizationError::EmptySource);
+}
+
+#[test]
+fn exported_type_space_only_source_preserves_module_export_marker() {
+    let source = "export interface Foo { value: string; }\nexport type Id = string;";
+    let output = normalize_typescript_to_es2020(
+        source,
+        &TsNormalizationConfig::default(),
+        "trace-exported-type-space-only",
+        "decision-exported-type-space-only",
+        "policy-exported-type-space-only",
+    )
+    .expect("exported type-only module must preserve ES module identity via export{};");
+
+    assert_eq!(output.normalized_source.trim(), "export{};");
+    assert_eq!(
+        output.normalized_source.len(),
+        source.len(),
+        "erased exported type-only module must preserve original UTF-8 byte length"
+    );
+    assert_eq!(output.source_map.len(), 2);
 }
 
 #[test]

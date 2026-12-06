@@ -8218,6 +8218,7 @@ impl Value {
     }
 
     /// Truthiness: Undefined, Null, Bool(false), Int(0), Float(0.0/-0.0/NaN), Str("") are falsy.
+    #[inline]
     pub fn is_truthy(&self) -> bool {
         match self {
             Self::Undefined | Self::Null => false,
@@ -8243,6 +8244,7 @@ impl Value {
         }
     }
 
+    #[inline]
     pub fn is_nullish(&self) -> bool {
         matches!(self, Self::Undefined | Self::Null)
     }
@@ -9688,7 +9690,20 @@ impl Heap {
         else {
             return false;
         };
-        slot.object.properties.insert(key.to_string(), value);
+        let next_shape = if to_shape_id != shape_ic::SHAPE_ID_UNVERIFIED {
+            let inserted_slot = slot
+                .object
+                .properties
+                .insert_new_ordinary_unchecked(key.to_string(), value);
+            if inserted_slot == expected_slot {
+                to_shape_id
+            } else {
+                shape_ic::SHAPE_ID_UNVERIFIED
+            }
+        } else {
+            slot.object.properties.insert(key.to_string(), value);
+            shape_ic::SHAPE_ID_UNVERIFIED
+        };
         if !slot.dirty.get() {
             let slot_bytes = slot.measured_bytes.get().saturating_add(new_entry_bytes);
             slot.measured_bytes.set(slot_bytes);
@@ -9696,13 +9711,6 @@ impl Heap {
             self.measured_bytes.set(total_bytes);
         }
         slot.dense_moves_plain.set(None);
-        let next_shape = if to_shape_id != shape_ic::SHAPE_ID_UNVERIFIED
-            && slot.object.properties.ordinary_key_at_slot(expected_slot) == Some(key)
-        {
-            to_shape_id
-        } else {
-            shape_ic::SHAPE_ID_UNVERIFIED
-        };
         slot.shape_id.set(next_shape);
         true
     }
@@ -10180,6 +10188,18 @@ impl Heap {
         is_array: bool,
         shape_id: u32,
     ) {
+        self.push_plain_empty_with_cap(prototype, constructor_function, is_array, shape_id, 0);
+    }
+
+    #[inline]
+    pub(super) fn push_plain_empty_with_cap(
+        &mut self,
+        prototype: Option<ObjectId>,
+        constructor_function: Option<u32>,
+        is_array: bool,
+        shape_id: u32,
+        ordinary_cap: usize,
+    ) {
         if self.len.is_multiple_of(HEAP_CHUNK_SLOTS) {
             self.chunks.push(Some(HeapChunk {
                 slots: Vec::with_capacity(HEAP_CHUNK_SLOTS),
@@ -10187,6 +10207,9 @@ impl Heap {
             }));
         }
         let mut object = HeapObject::new();
+        if ordinary_cap > 0 {
+            object.properties = OrderedStringMap::with_ordinary_capacity(ordinary_cap);
+        }
         object.prototype = prototype;
         object.constructor_function = constructor_function;
         if is_array {

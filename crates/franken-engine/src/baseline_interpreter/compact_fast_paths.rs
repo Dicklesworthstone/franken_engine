@@ -389,11 +389,98 @@ pub(super) fn compile_fast_program(
     frame_widths_verified: bool,
     scope_inert_leaves: &[bool],
 ) -> CompiledFastProgram {
-    let ops: Vec<FastOp> = module
+    let mut ops: Vec<FastOp> = module
         .instructions
         .iter()
         .map(|instr| compile_fast_instruction(instr).unwrap_or(FastOp::BASELINE))
         .collect();
+    // Pre-size literal `NewObject` allocations with the exact count of
+    // straight-line `CreateDataProperty` ops targeting that register (`0..=8`),
+    // eliminating 0->4 over-allocation on 1–3 property literals (`{ idx, payload }`,
+    // `{ a, b, c }`) and reallocations on 5–8 property literals.
+    let instr_len = module.instructions.len();
+    for i in 0..instr_len {
+        let Ir3Instruction::NewObject { dst } = module.instructions[i] else {
+            continue;
+        };
+        if ops[i].opcode != FastOpcode::NewObject {
+            continue;
+        }
+        let mut count = 0u64;
+        let scan_end = (i + 32).min(instr_len);
+        for instr in &module.instructions[i + 1..scan_end] {
+            match instr {
+                Ir3Instruction::CreateDataProperty { obj, .. } if *obj == dst => {
+                    count += 1;
+                    if count == 8 {
+                        break;
+                    }
+                }
+                Ir3Instruction::Jump { .. }
+                | Ir3Instruction::JumpIf { .. }
+                | Ir3Instruction::JumpIfNullish { .. }
+                | Ir3Instruction::Call { .. }
+                | Ir3Instruction::CallMethod { .. }
+                | Ir3Instruction::Construct { .. }
+                | Ir3Instruction::Return { .. }
+                | Ir3Instruction::Throw { .. }
+                | Ir3Instruction::Halt
+                | Ir3Instruction::BeginTry { .. }
+                | Ir3Instruction::EndTry
+                | Ir3Instruction::EnterCatch { .. }
+                | Ir3Instruction::EnterFinally
+                | Ir3Instruction::EndFinally
+                | Ir3Instruction::ForInNext { .. }
+                | Ir3Instruction::ForOfNext { .. } => break,
+                Ir3Instruction::NewObject { dst: d }
+                | Ir3Instruction::NewArray { dst: d }
+                | Ir3Instruction::Move { dst: d, .. }
+                | Ir3Instruction::LoadInt { dst: d, .. }
+                | Ir3Instruction::LoadFloat { dst: d, .. }
+                | Ir3Instruction::LoadBool { dst: d, .. }
+                | Ir3Instruction::LoadNull { dst: d }
+                | Ir3Instruction::LoadUndefined { dst: d }
+                | Ir3Instruction::LoadStr { dst: d, .. }
+                | Ir3Instruction::LoadName { dst: d, .. }
+                | Ir3Instruction::LoadScoped { dst: d, .. }
+                | Ir3Instruction::GetProperty { dst: d, .. }
+                | Ir3Instruction::Add { dst: d, .. }
+                | Ir3Instruction::Sub { dst: d, .. }
+                | Ir3Instruction::Mul { dst: d, .. }
+                | Ir3Instruction::Div { dst: d, .. }
+                | Ir3Instruction::Mod { dst: d, .. }
+                | Ir3Instruction::Inc { dst: d, .. }
+                | Ir3Instruction::Dec { dst: d, .. }
+                | Ir3Instruction::UnaryNeg { dst: d, .. }
+                | Ir3Instruction::UnaryPlus { dst: d, .. }
+                | Ir3Instruction::LogicalNot { dst: d, .. }
+                | Ir3Instruction::BitNot { dst: d, .. }
+                | Ir3Instruction::Void { dst: d, .. }
+                | Ir3Instruction::Lt { dst: d, .. }
+                | Ir3Instruction::Lte { dst: d, .. }
+                | Ir3Instruction::Gt { dst: d, .. }
+                | Ir3Instruction::Gte { dst: d, .. }
+                | Ir3Instruction::Eq { dst: d, .. }
+                | Ir3Instruction::StrictEq { dst: d, .. }
+                | Ir3Instruction::NotEq { dst: d, .. }
+                | Ir3Instruction::StrictNotEq { dst: d, .. }
+                | Ir3Instruction::BitAnd { dst: d, .. }
+                | Ir3Instruction::BitOr { dst: d, .. }
+                | Ir3Instruction::BitXor { dst: d, .. }
+                | Ir3Instruction::Shl { dst: d, .. }
+                | Ir3Instruction::Shr { dst: d, .. }
+                | Ir3Instruction::Ushr { dst: d, .. }
+                | Ir3Instruction::LoadThis { dst: d }
+                | Ir3Instruction::LoadNewTarget { dst: d }
+                    if *d == dst =>
+                {
+                    break;
+                }
+                _ => {}
+            }
+        }
+        ops[i].payload = count;
+    }
     let (scc_ids, quanta) = compute_fast_tarjan_loop_quanta(module, &ops);
     let fast_call_fns =
         compute_fast_call_fn_meta(module, &ops, frame_widths_verified, scope_inert_leaves);
@@ -906,20 +993,39 @@ fn copy_fast_property_value(value: &Value) -> Option<Value> {
     copy_static_property_value(value)
 }
 
-/// Format an `i64` in decimal into a stack buffer with zero heap allocation.
+/// Format an `i64` in decimal into a stack buffer with zero heap allocation,
+/// using a 2-digit lookup table to halve integer divisions on hot `"prefix" + i`
+/// string concatenations.
 #[inline]
 fn format_i64_stack(n: i64, buf: &mut [u8; 24]) -> &str {
+    const DIGITS2: &[u8; 200] = b"\
+        0001020304050607080910111213141516171819\
+        2021222324252627282930313233343536373839\
+        4041424344454647484950515253545556575859\
+        6061626364656667686970717273747576777879\
+        8081828384858687888990919293949596979899";
     let neg = n < 0;
     let mut mag = n.unsigned_abs();
     let mut pos = buf.len();
-    if mag == 0 {
+    if mag < 10 {
         pos -= 1;
-        buf[pos] = b'0';
+        buf[pos] = b'0' + mag as u8;
     } else {
-        while mag > 0 {
+        while mag >= 100 {
+            let pair = ((mag % 100) as usize) * 2;
+            mag /= 100;
+            pos -= 2;
+            buf[pos] = DIGITS2[pair];
+            buf[pos + 1] = DIGITS2[pair + 1];
+        }
+        if mag >= 10 {
+            let pair = (mag as usize) * 2;
+            pos -= 2;
+            buf[pos] = DIGITS2[pair];
+            buf[pos + 1] = DIGITS2[pair + 1];
+        } else {
             pos -= 1;
-            buf[pos] = b'0' + (mag % 10) as u8;
-            mag /= 10;
+            buf[pos] = b'0' + mag as u8;
         }
     }
     if neg {
@@ -1157,6 +1263,34 @@ fn number_as_f64(value: &Value) -> Option<f64> {
 }
 
 impl InterpreterCore {
+    /// Hot-section string register writer for `Op::LoadStr`, `Op::Add` (string
+    /// concat), and `StringSubstr`. Kept out of `.text.unlikely` (no `#[cold]`)
+    /// so string-heavy loops avoid L1-I misses, and passes the 16-byte `JsString`
+    /// in registers rather than a 32-byte `Value`.
+    #[inline(never)]
+    fn replace_str_register(
+        &mut self,
+        phys: usize,
+        s: JsString,
+        est_mem: u64,
+        max_mem: u64,
+    ) -> Option<(u64, u64)> {
+        let slot = &self.registers.value[phys];
+        let old_bytes = match slot {
+            Value::Str(old_s) => Self::estimate_js_string_bytes(old_s),
+            other if Self::static_register_value(other) => 0,
+            other => Self::estimate_value_bytes(other),
+        };
+        let new_bytes = Self::estimate_js_string_bytes(&s);
+        let next_mem = est_mem.saturating_sub(old_bytes).saturating_add(new_bytes);
+        if self.memory_request_exceeds_budget(next_mem, max_mem) {
+            None
+        } else {
+            self.registers.value[phys] = Value::Str(s);
+            Some((old_bytes, new_bytes))
+        }
+    }
+
     #[cold]
     #[inline(never)]
     fn replace_dynamic_register_cold(
@@ -1746,12 +1880,13 @@ impl InterpreterCore {
     pub(super) fn array_append_proto_steps(&self, array_id: ObjectId) -> Option<u32> {
         let mut current = array_id;
         let mut steps = 0u32;
+        let has_mutation_labels = !self.object_mutation_labels.is_empty();
         loop {
             steps += 1;
             if steps > 3 {
                 return None;
             }
-            if self.object_mutation_labels.contains_key(&current)
+            if (has_mutation_labels && self.object_mutation_labels.contains_key(&current))
                 || self.binary_storage_label_ref(current).is_some()
                 || self.is_module_namespace(current)
             {
@@ -1789,6 +1924,94 @@ impl InterpreterCore {
                 None => return Some(steps),
             }
         }
+    }
+
+    /// Fast `Array.prototype` -> `Object.prototype` verification for `ArrayPush`
+    /// and dense index append inside the hoisted quantum, caching verified
+    /// `(array_proto_shape_id, object_proto_shape_id, total_steps)` across calls.
+    #[inline]
+    fn array_append_proto_steps_cached(
+        &mut self,
+        array_id: ObjectId,
+        array_proto_id: Option<ObjectId>,
+        object_proto_id: Option<ObjectId>,
+        cached_tail: &mut Option<(u32, u32, u32)>,
+    ) -> Option<u32> {
+        if let Some((arr_ps, obj_ps, total_steps)) = *cached_tail
+            && let Some(apid) = array_proto_id
+            && array_id != apid
+            && (self.object_mutation_labels.is_empty()
+                || (!self.object_mutation_labels.contains_key(&array_id)
+                    && !self.object_mutation_labels.contains_key(&apid)
+                    && object_proto_id
+                        .is_none_or(|opid| !self.object_mutation_labels.contains_key(&opid))))
+            && self.heap.value.slot_shape_id(apid.0 as usize) == Some(arr_ps)
+            && self
+                .heap
+                .value
+                .get(apid.0 as usize)
+                .is_some_and(|ap| !ap.properties.has_index_keys())
+            && object_proto_id.is_none_or(|opid| {
+                self.heap.value.slot_shape_id(opid.0 as usize) == Some(obj_ps)
+                    && self
+                        .heap
+                        .value
+                        .get(opid.0 as usize)
+                        .is_some_and(|op| !op.properties.has_index_keys())
+            })
+            && let Some(obj) = self.heap.value.get(array_id.0 as usize)
+            && obj.is_array
+            && !obj.is_frozen
+            && !obj.is_null_prototype
+            && obj.prototype.is_none()
+            && obj.extensible()
+            && !obj.is_import_meta
+            && obj.primitive_value().is_none()
+            && obj.array_buffer.is_none()
+            && obj.typed_array.is_none()
+            && obj.data_view.is_none()
+            && obj.brand() != Some(super::PROXY_TYPE_TAG)
+            && obj.properties.exact_len() == obj.properties.len()
+            && obj.property_labels_exact_empty()
+            && obj.all_property_attributes_writable()
+            && self.binary_storage_label_ref(array_id).is_none()
+            && !self.is_module_namespace(array_id)
+        {
+            return Some(total_steps);
+        }
+        let steps = self.array_append_proto_steps(array_id)?;
+        let receiver_uses_default_chain = self
+            .heap
+            .value
+            .get(array_id.0 as usize)
+            .is_some_and(|obj| !obj.is_null_prototype && obj.prototype.is_none());
+        if receiver_uses_default_chain
+            && let Some(apid) = array_proto_id
+            && array_id != apid
+        {
+            let arr_ps = self.ensure_plain_object_shape_id(apid);
+            let obj_ps = match object_proto_id {
+                Some(opid) => self.ensure_plain_object_shape_id(opid),
+                None => 0,
+            };
+            let arr_proto_has_no_indices = self.heap.value.get(apid.0 as usize).is_some_and(|p| {
+                !p.is_null_prototype && p.prototype.is_none() && !p.properties.has_index_keys()
+            });
+            let obj_proto_has_no_indices = object_proto_id.is_none_or(|opid| {
+                self.heap
+                    .value
+                    .get(opid.0 as usize)
+                    .is_some_and(|p| p.prototype.is_none() && !p.properties.has_index_keys())
+            });
+            if arr_ps != SHAPE_ID_UNVERIFIED
+                && (object_proto_id.is_none() || obj_ps != SHAPE_ID_UNVERIFIED)
+                && arr_proto_has_no_indices
+                && obj_proto_has_no_indices
+            {
+                *cached_tail = Some((arr_ps, obj_ps, steps));
+            }
+        }
+        Some(steps)
     }
 
     fn populate_scoped_cell_ic(
@@ -2033,6 +2256,13 @@ impl InterpreterCore {
         let header_scc_id = quantum.header_scc_id;
         let scope_stamp = self.scope_chain.structural_stamp();
         let global_id = self.name_resolving_global_object();
+        // Loop-invariant builtin prototype IDs (no FastOpcode mutates `builtin_prototypes`).
+        let object_proto_id = self.builtin_prototypes.get("Object").copied();
+        let array_proto_id = self.builtin_prototypes.get("Array").copied();
+        let string_proto_id = self.builtin_prototypes.get("String").copied();
+        let regexp_proto_id = self.builtin_prototypes.get("RegExp").copied();
+        let mut last_regexp_proto_exec: Option<(ObjectId, u32, Option<usize>)> = None;
+        let mut cached_array_proto_tail: Option<(u32, u32, u32)> = None;
         let max_mem = self.config.max_total_memory_bytes;
         let max_heap_objects = self.config.max_heap_objects as usize;
         let jit_hot_threshold = self.jit_hot_threshold;
@@ -2168,6 +2398,26 @@ impl InterpreterCore {
                 total_writes += 1;
                 if phys + 1 > max_reg_written_end {
                     max_reg_written_end = phys + 1;
+                }
+            }};
+        }
+
+        macro_rules! write_str_reg {
+            ($dst_idx:expr, $s:expr) => {{
+                let phys = base + $dst_idx;
+                if let Some((old_bytes, new_bytes)) =
+                    self.replace_str_register(phys, $s, est_mem, max_mem)
+                {
+                    est_mem = est_mem.saturating_sub(old_bytes).saturating_add(new_bytes);
+                    reg_bytes_released = reg_bytes_released.saturating_add(old_bytes);
+                    reg_bytes_added = reg_bytes_added.saturating_add(new_bytes);
+                    total_writes += 1;
+                    if phys + 1 > max_reg_written_end {
+                        max_reg_written_end = phys + 1;
+                    }
+                    true
+                } else {
+                    false
                 }
             }};
         }
@@ -2323,22 +2573,8 @@ impl InterpreterCore {
                         if phys + 1 > max_reg_written_end {
                             max_reg_written_end = phys + 1;
                         }
-                    } else {
-                        let Some((old_bytes, new_bytes)) = self.replace_dynamic_register_cold(
-                            phys,
-                            Value::Str(pool_str.clone()),
-                            est_mem,
-                            max_mem,
-                        ) else {
-                            break;
-                        };
-                        est_mem = est_mem.saturating_sub(old_bytes).saturating_add(new_bytes);
-                        reg_bytes_released = reg_bytes_released.saturating_add(old_bytes);
-                        reg_bytes_added = reg_bytes_added.saturating_add(new_bytes);
-                        total_writes += 1;
-                        if phys + 1 > max_reg_written_end {
-                            max_reg_written_end = phys + 1;
-                        }
+                    } else if !write_str_reg!(dst, pool_str.clone()) {
+                        break;
                     }
                     exec_ticks += 1;
                     tier_i_ops += 1;
@@ -2394,12 +2630,13 @@ impl InterpreterCore {
                             && self.heap.value.slot_shape_id(gid.0 as usize)
                                 == Some(*global_shape_id) =>
                         {
-                            let sc = self
-                                .heap
-                                .value
-                                .get(gid.0 as usize)
-                                .and_then(|obj| obj.properties.get_ordinary_slot(*slot))
-                                .and_then(FastScalar::from_value);
+                            let sc = match self.heap.value.get(gid.0 as usize) {
+                                Some(obj) => match obj.properties.get_ordinary_slot(*slot) {
+                                    Some(v) => FastScalar::from_value(v),
+                                    None => None,
+                                },
+                                None => None,
+                            };
                             if sc.is_some() {
                                 witness.fold_into(&mut read_witness);
                             }
@@ -3303,14 +3540,15 @@ impl InterpreterCore {
                                     last_obj_id,
                                     witness,
                                 } if obj_shape == Some(*shape_id) && key == key_str => {
-                                    let sc = self
-                                        .heap
-                                        .value
-                                        .get(oid.0 as usize)
-                                        .and_then(|o| o.properties.get_ordinary_slot(*slot))
-                                        .and_then(|v| {
-                                            FastScalar::from_public_prop(v, closure_meta)
-                                        });
+                                    let sc = match self.heap.value.get(oid.0 as usize) {
+                                        Some(o) => match o.properties.get_ordinary_slot(*slot) {
+                                            Some(v) => {
+                                                FastScalar::from_public_prop(v, closure_meta)
+                                            }
+                                            None => None,
+                                        },
+                                        None => None,
+                                    };
                                     if sc.is_some() {
                                         if *last_obj_id == oid {
                                             witness.fold_into(&mut read_witness);
@@ -3330,16 +3568,18 @@ impl InterpreterCore {
                                             .iter()
                                             .find(|e| e.shape_id == s && &e.key == key_str)
                                     {
-                                        let sc = self
-                                            .heap
-                                            .value
-                                            .get(oid.0 as usize)
-                                            .and_then(|o| {
-                                                o.properties.get_ordinary_slot(entry.slot)
-                                            })
-                                            .and_then(|v| {
-                                                FastScalar::from_public_prop(v, closure_meta)
-                                            });
+                                        let sc = match self.heap.value.get(oid.0 as usize) {
+                                            Some(o) => {
+                                                match o.properties.get_ordinary_slot(entry.slot) {
+                                                    Some(v) => FastScalar::from_public_prop(
+                                                        v,
+                                                        closure_meta,
+                                                    ),
+                                                    None => None,
+                                                }
+                                            }
+                                            None => None,
+                                        };
                                         if sc.is_some()
                                             && let Some(k) = entry.key.as_str()
                                         {
@@ -3443,19 +3683,14 @@ impl InterpreterCore {
                                                             .slot_shape_id(pid.0 as usize)
                                                             == Some(*proto_shape_id)
                                                             && (receiver_proto.is_some()
-                                                                || self.builtin_prototypes.get(
-                                                                    if obj.is_array {
-                                                                        "Array"
-                                                                    } else {
-                                                                        "Object"
-                                                                    },
-                                                                ) == Some(pid))
+                                                                || (if obj.is_array {
+                                                                    array_proto_id
+                                                                } else {
+                                                                    object_proto_id
+                                                                }) == Some(*pid))
                                                     }
                                                     None => {
-                                                        obj.is_array
-                                                            && !self
-                                                                .builtin_prototypes
-                                                                .contains_key("Array")
+                                                        obj.is_array && array_proto_id.is_none()
                                                     }
                                                 }
                                         });
@@ -3668,11 +3903,11 @@ impl InterpreterCore {
                                 } if key == key_js => {
                                     let valid = match proto_id {
                                         Some(pid) => {
-                                            self.builtin_prototypes.get("String") == Some(pid)
+                                            string_proto_id == Some(*pid)
                                                 && self.heap.value.slot_shape_id(pid.0 as usize)
                                                     == Some(*proto_shape_id)
                                         }
-                                        None => !self.builtin_prototypes.contains_key("String"),
+                                        None => string_proto_id.is_none(),
                                     };
                                     let resolved = if !valid {
                                         None
@@ -3772,7 +4007,7 @@ impl InterpreterCore {
                                 from_shape_id,
                                 receiver_proto,
                                 proto_shape_id,
-                                object_proto_id,
+                                object_proto_id: cached_obj_proto_id,
                                 object_proto_shape_id,
                                 key,
                                 steps,
@@ -3789,9 +4024,8 @@ impl InterpreterCore {
                                     }) && receiver_proto.is_none_or(|pid| {
                                         self.heap.value.slot_shape_id(pid.0 as usize)
                                             == Some(*proto_shape_id)
-                                    }) && self.builtin_prototypes.get("Object").copied()
-                                        == *object_proto_id
-                                        && object_proto_id.is_none_or(|opid| {
+                                    }) && object_proto_id == *cached_obj_proto_id
+                                        && cached_obj_proto_id.is_none_or(|opid| {
                                             self.heap.value.slot_shape_id(opid.0 as usize)
                                                 == Some(*object_proto_shape_id)
                                         });
@@ -3813,16 +4047,32 @@ impl InterpreterCore {
                                 to_shape_id,
                                 to_slot,
                             } => {
-                                let Some(val) =
-                                    copy_fast_property_value(&self.registers.value[base + val_reg])
-                                else {
-                                    break;
-                                };
                                 let Some(key_utf8) = key_str.as_str() else {
                                     break;
                                 };
+                                let (val, val_bytes) = if let Some(sc) =
+                                    FastScalar::from_value(&self.registers.value[base + val_reg])
+                                {
+                                    (sc.into_value(), 0u64)
+                                } else if let Value::Str(s) = &self.registers.value[base + val_reg]
+                                {
+                                    let cloned = s.clone();
+                                    let bytes = Self::estimate_js_string_bytes(&cloned);
+                                    (Value::Str(cloned), bytes)
+                                } else {
+                                    let Some(val) = copy_fast_property_value(
+                                        &self.registers.value[base + val_reg],
+                                    ) else {
+                                        break;
+                                    };
+                                    let bytes = Self::estimate_value_bytes(&val);
+                                    (val, bytes)
+                                };
                                 let add_ticks = 1 + u64::from(steps) + 3;
-                                let new_bytes = Self::estimate_property_entry_bytes(key_utf8, &val);
+                                let key_bytes = Self::estimate_string_bytes(key_utf8);
+                                let new_bytes = super::MEMORY_ESTIMATE_MAP_ENTRY_BYTES
+                                    .saturating_add(key_bytes.saturating_mul(2))
+                                    .saturating_add(val_bytes);
                                 let next_mem = est_mem.saturating_add(new_bytes);
                                 if self.memory_request_exceeds_budget(next_mem, max_mem)
                                     || exec_ticks.saturating_add(add_ticks) > budget_limit
@@ -4007,7 +4257,12 @@ impl InterpreterCore {
                                 .value
                                 .get(oid.0 as usize)
                                 .is_some_and(|o| o.cached_dense_length == Some(idx))
-                            && let Some(proto_steps) = self.array_append_proto_steps(oid)
+                            && let Some(proto_steps) = self.array_append_proto_steps_cached(
+                                oid,
+                                array_proto_id,
+                                object_proto_id,
+                                &mut cached_array_proto_tail,
+                            )
                         {
                             let entry_bytes = estimate_index_property_entry_bytes(idx, 0);
                             let next_mem = est_mem.saturating_add(entry_bytes);
@@ -4029,6 +4284,9 @@ impl InterpreterCore {
                                 .is_err()
                             {
                                 break;
+                            }
+                            if Some(oid) == array_proto_id {
+                                cached_array_proto_tail = None;
                             }
                             est_mem = next_mem;
                             note_remembered!(oid);
@@ -4069,9 +4327,13 @@ impl InterpreterCore {
                         break;
                     }
                     let empty_shape_id = self.shape_table.empty_plain_shape_id();
-                    self.heap
-                        .value
-                        .push_plain_empty(None, None, false, empty_shape_id);
+                    self.heap.value.push_plain_empty_with_cap(
+                        None,
+                        None,
+                        false,
+                        empty_shape_id,
+                        op.payload as usize,
+                    );
                     est_mem = next_mem;
                     // +1 seed_epoch for mutate_heap, +1 inside write_object_reg!
                     total_writes += 1;
@@ -4358,11 +4620,6 @@ impl InterpreterCore {
                             else {
                                 break;
                             };
-                            let Some(elem) =
-                                copy_fast_property_value(&self.registers.value[base + args_start])
-                            else {
-                                break;
-                            };
                             let Some(len_u32) = self
                                 .heap
                                 .value
@@ -4372,14 +4629,32 @@ impl InterpreterCore {
                                 break;
                             };
                             if len_u32 >= u32::MAX - 1
-                                || self.array_append_proto_steps(arr_id).is_none()
+                                || self
+                                    .array_append_proto_steps_cached(
+                                        arr_id,
+                                        array_proto_id,
+                                        object_proto_id,
+                                        &mut cached_array_proto_tail,
+                                    )
+                                    .is_none()
                             {
                                 break;
                             }
-                            let entry_bytes = estimate_index_property_entry_bytes(
-                                len_u32,
-                                Self::estimate_value_bytes(&elem),
-                            );
+                            let (elem, elem_bytes) = if let Some(sc) =
+                                FastScalar::from_value(&self.registers.value[base + args_start])
+                            {
+                                (sc.into_value(), 0u64)
+                            } else {
+                                let Some(elem) = copy_fast_property_value(
+                                    &self.registers.value[base + args_start],
+                                ) else {
+                                    break;
+                                };
+                                let bytes = Self::estimate_value_bytes(&elem);
+                                (elem, bytes)
+                            };
+                            let entry_bytes =
+                                estimate_index_property_entry_bytes(len_u32, elem_bytes);
                             let length_entry_bytes =
                                 Self::estimate_property_entry_bytes("length", &Value::Int(1));
                             let worst_mem = est_mem
@@ -4397,6 +4672,9 @@ impl InterpreterCore {
                             ) else {
                                 break;
                             };
+                            if Some(arr_id) == array_proto_id {
+                                cached_array_proto_tail = None;
+                            }
                             est_mem = est_mem.saturating_add(added_bytes);
                             note_remembered!(arr_id);
                             total_writes += 1;
@@ -4530,9 +4808,13 @@ impl InterpreterCore {
                                 Value::Str(s) => s.clone(),
                                 _ => break,
                             };
-                            let Ok(Some(matched)) =
-                                self.try_fast_regexp_test_public(regexp_id, &subject, true)
-                            else {
+                            let Ok(Some(matched)) = self.try_fast_regexp_test_public_with_proto(
+                                regexp_id,
+                                subject,
+                                true,
+                                regexp_proto_id,
+                                &mut last_regexp_proto_exec,
+                            ) else {
                                 break;
                             };
                             write_bool_reg!(dst, matched);
@@ -4561,7 +4843,7 @@ impl InterpreterCore {
                             } else {
                                 s.utf16_slice(start as usize, (start + result_length) as usize)
                             };
-                            if !write_any_reg!(dst, Value::Str(out)) {
+                            if !write_str_reg!(dst, out) {
                                 break;
                             }
                             exec_ticks += 1;
@@ -4582,40 +4864,12 @@ impl InterpreterCore {
                     let Value::Object(oid) = self.registers.value[base + obj_reg] else {
                         break;
                     };
-                    let Some(val) = copy_fast_property_value(&self.registers.value[base + val_reg])
-                    else {
-                        break;
-                    };
                     let Value::Str(ref key_js) = self.registers.value[base + key_reg] else {
                         break;
                     };
                     let Some(key_str) = key_js.as_str() else {
                         break;
                     };
-                    if key_str == "__proto__" {
-                        break;
-                    }
-                    let can_fast_define = self.heap.value.get(oid.0 as usize).is_some_and(|obj| {
-                        !obj.is_array
-                            && !obj.is_frozen
-                            && obj.extensible()
-                            && !obj.is_import_meta
-                            && obj.primitive_value().is_none()
-                            && obj.typed_array.is_none()
-                            && obj.array_buffer.is_none()
-                            && obj.data_view.is_none()
-                            && obj.brand() != Some(super::PROXY_TYPE_TAG)
-                            && obj.properties.exact_len() == obj.properties.len()
-                            && !obj.properties.contains_key(key_str)
-                    });
-                    if !can_fast_define {
-                        break;
-                    }
-                    let new_bytes = Self::estimate_property_entry_bytes(key_str, &val);
-                    let next_mem = est_mem.saturating_add(new_bytes);
-                    if self.memory_request_exceeds_budget(next_mem, max_mem) {
-                        break;
-                    }
                     let from_shape_id = self
                         .heap
                         .value
@@ -4637,6 +4891,41 @@ impl InterpreterCore {
                         _ => None,
                     };
                     if let Some((to_shape_id, to_slot)) = hit {
+                        // `from_shape_id == cached_from` proves the receiver is a plain
+                        // non-array, non-frozen, non-exotic object with `exact_len == len`
+                        // and `!contains_key(key_str)` (learned only for non-index keys != "__proto__").
+                        // Only `extensible()` is outside `ShapeSignature`.
+                        let Some(obj) = self.heap.value.get(oid.0 as usize) else {
+                            break;
+                        };
+                        if !obj.extensible() {
+                            break;
+                        }
+                        let (val, val_bytes) = if let Some(sc) =
+                            FastScalar::from_value(&self.registers.value[base + val_reg])
+                        {
+                            (sc.into_value(), 0u64)
+                        } else if let Value::Str(s) = &self.registers.value[base + val_reg] {
+                            let cloned = s.clone();
+                            let bytes = Self::estimate_js_string_bytes(&cloned);
+                            (Value::Str(cloned), bytes)
+                        } else {
+                            let Some(val) =
+                                copy_fast_property_value(&self.registers.value[base + val_reg])
+                            else {
+                                break;
+                            };
+                            let bytes = Self::estimate_value_bytes(&val);
+                            (val, bytes)
+                        };
+                        let key_bytes = Self::estimate_string_bytes(key_str);
+                        let new_bytes = super::MEMORY_ESTIMATE_MAP_ENTRY_BYTES
+                            .saturating_add(key_bytes.saturating_mul(2))
+                            .saturating_add(val_bytes);
+                        let next_mem = est_mem.saturating_add(new_bytes);
+                        if self.memory_request_exceeds_budget(next_mem, max_mem) {
+                            break;
+                        }
                         if !self.heap.value.insert_plain_property_with_delta(
                             oid.0 as usize,
                             key_str,
@@ -4647,48 +4936,85 @@ impl InterpreterCore {
                         ) {
                             break;
                         }
-                    } else {
-                        let key_js_owned = key_js.clone();
-                        let key_utf8 = key_js_owned.as_str().unwrap_or_default();
-                        let learn_transition = from_shape_id != SHAPE_ID_UNVERIFIED
-                            && Self::canonical_array_index_key(key_utf8).is_none()
-                            && self.shape_table.meta(from_shape_id).is_some_and(|meta| {
-                                !meta.is_array
-                                    && !meta.is_frozen
-                                    && !meta.is_builtin_prototype
-                                    && meta.all_indices_writable
-                                    && !meta.contains_own_key(key_utf8)
-                            })
-                            && self.heap.value.get(oid.0 as usize).is_some_and(|obj| {
-                                obj.property_attributes_is_empty()
-                                    && obj.property_labels_exact_empty()
-                            });
-                        if !self.heap.value.insert_plain_property_with_delta(
-                            oid.0 as usize,
-                            key_utf8,
-                            val,
-                            new_bytes,
-                            usize::MAX,
-                            SHAPE_ID_UNVERIFIED,
-                        ) {
-                            break;
-                        }
-                        if learn_transition {
-                            let to_shape_id = self.ensure_plain_object_shape_id(oid);
-                            if to_shape_id != SHAPE_ID_UNVERIFIED
-                                && let Some(to_slot) = self
-                                    .heap
-                                    .value
-                                    .get(oid.0 as usize)
-                                    .and_then(|o| o.properties.ordinary_slot_of(key_utf8))
-                            {
-                                *ic_slot = IpIcSlot::CreateProp {
-                                    from_shape_id,
-                                    key: key_js_owned,
-                                    to_shape_id,
-                                    to_slot,
-                                };
-                            }
+                        est_mem = next_mem;
+                        note_remembered!(oid);
+                        // Tier-R calls `join_object_mutation_label` (+1) and
+                        // `define_own_property_value` -> `mutate_heap` (+1).
+                        total_writes += 2;
+                        exec_ticks += 1;
+                        tier_i_ops += 1;
+                        specialized_ops += 1;
+                        ip += 1;
+                        continue;
+                    }
+                    if key_str == "__proto__" {
+                        break;
+                    }
+                    let Some(val) = copy_fast_property_value(&self.registers.value[base + val_reg])
+                    else {
+                        break;
+                    };
+                    let Some(obj) = self.heap.value.get(oid.0 as usize) else {
+                        break;
+                    };
+                    if obj.is_array
+                        || obj.is_frozen
+                        || !obj.extensible()
+                        || obj.is_import_meta
+                        || obj.primitive_value().is_some()
+                        || obj.typed_array.is_some()
+                        || obj.array_buffer.is_some()
+                        || obj.data_view.is_some()
+                        || obj.brand() == Some(super::PROXY_TYPE_TAG)
+                        || obj.properties.exact_len() != obj.properties.len()
+                        || obj.properties.contains_key(key_str)
+                    {
+                        break;
+                    }
+                    let new_bytes = Self::estimate_property_entry_bytes(key_str, &val);
+                    let next_mem = est_mem.saturating_add(new_bytes);
+                    if self.memory_request_exceeds_budget(next_mem, max_mem) {
+                        break;
+                    }
+                    let key_js_owned = key_js.clone();
+                    let key_utf8 = key_js_owned.as_str().unwrap_or_default();
+                    let learn_transition = from_shape_id != SHAPE_ID_UNVERIFIED
+                        && Self::canonical_array_index_key(key_utf8).is_none()
+                        && self.shape_table.meta(from_shape_id).is_some_and(|meta| {
+                            !meta.is_array
+                                && !meta.is_frozen
+                                && !meta.is_builtin_prototype
+                                && meta.all_indices_writable
+                                && !meta.contains_own_key(key_utf8)
+                        })
+                        && self.heap.value.get(oid.0 as usize).is_some_and(|obj| {
+                            obj.property_attributes_is_empty() && obj.property_labels_exact_empty()
+                        });
+                    if !self.heap.value.insert_plain_property_with_delta(
+                        oid.0 as usize,
+                        key_utf8,
+                        val,
+                        new_bytes,
+                        usize::MAX,
+                        SHAPE_ID_UNVERIFIED,
+                    ) {
+                        break;
+                    }
+                    if learn_transition {
+                        let to_shape_id = self.ensure_plain_object_shape_id(oid);
+                        if to_shape_id != SHAPE_ID_UNVERIFIED
+                            && let Some(to_slot) = self
+                                .heap
+                                .value
+                                .get(oid.0 as usize)
+                                .and_then(|o| o.properties.ordinary_slot_of(key_utf8))
+                        {
+                            *ic_slot = IpIcSlot::CreateProp {
+                                from_shape_id,
+                                key: key_js_owned,
+                                to_shape_id,
+                                to_slot,
+                            };
                         }
                     }
                     est_mem = next_mem;
@@ -4737,7 +5063,7 @@ impl InterpreterCore {
                                 {
                                     break;
                                 }
-                                Some(Value::Str(a.concat(b)))
+                                Some(a.concat(b))
                             }
                             (Value::Str(a), Value::Int(n)) => {
                                 let mut buf = [0u8; 24];
@@ -4756,12 +5082,16 @@ impl InterpreterCore {
                                     out[..a_str.len()].copy_from_slice(a_str.as_bytes());
                                     out[a_str.len()..total].copy_from_slice(dec.as_bytes());
                                     if let Ok(combined) = std::str::from_utf8(&out[..total]) {
-                                        Some(Value::Str(JsString::from(combined)))
+                                        if a.is_ascii() {
+                                            Some(JsString::from_well_formed_ascii(combined))
+                                        } else {
+                                            Some(JsString::from(combined))
+                                        }
                                     } else {
-                                        Some(Value::Str(a.concat(&JsString::from(dec))))
+                                        Some(a.concat(&JsString::from_well_formed_ascii(dec)))
                                     }
                                 } else {
-                                    Some(Value::Str(a.concat(&JsString::from(dec))))
+                                    Some(a.concat(&JsString::from_well_formed_ascii(dec)))
                                 }
                             }
                             (Value::Int(n), Value::Str(b)) => {
@@ -4781,12 +5111,16 @@ impl InterpreterCore {
                                     out[..dec.len()].copy_from_slice(dec.as_bytes());
                                     out[dec.len()..total].copy_from_slice(b_str.as_bytes());
                                     if let Ok(combined) = std::str::from_utf8(&out[..total]) {
-                                        Some(Value::Str(JsString::from(combined)))
+                                        if b.is_ascii() {
+                                            Some(JsString::from_well_formed_ascii(combined))
+                                        } else {
+                                            Some(JsString::from(combined))
+                                        }
                                     } else {
-                                        Some(Value::Str(JsString::from(dec).concat(b)))
+                                        Some(JsString::from_well_formed_ascii(dec).concat(b))
                                     }
                                 } else {
-                                    Some(Value::Str(JsString::from(dec).concat(b)))
+                                    Some(JsString::from_well_formed_ascii(dec).concat(b))
                                 }
                             }
                             _ => None,
@@ -4794,7 +5128,7 @@ impl InterpreterCore {
                         let Some(joined) = concat_res else {
                             break;
                         };
-                        if !write_any_reg!(dst, joined) {
+                        if !write_str_reg!(dst, joined) {
                             break;
                         }
                         exec_ticks += 1;
@@ -7875,6 +8209,173 @@ mod tests {
                 .expect("Tier-R execution succeeds");
 
             let mut tier_i = InterpreterCore::new(cfg, "wave12h-parity");
+            let i_res = tier_i
+                .execute_with_trace_handoff(&module, Some(&prog), TraceHandoff::RetainInCore)
+                .expect("Tier-I execution succeeds");
+
+            assert!(tier_i.tier_i_specialized_instructions_executed > 0);
+            assert_eq!(i_res.value, r_res.value);
+            assert_eq!(i_res.instructions_executed, r_res.instructions_executed);
+            assert_eq!(
+                tier_i.estimated_memory_bytes(),
+                tier_r.estimated_memory_bytes()
+            );
+            assert_eq!(
+                tier_i.estimated_memory_bytes(),
+                tier_i.recompute_estimated_memory_bytes()
+            );
+            assert_eq!(tier_i.seed_epoch, tier_r.seed_epoch);
+            assert_eq!(tier_i.register_dirty_end, tier_r.register_dirty_end);
+            assert_eq!(tier_i.nondeterminism_trace, tier_r.nondeterminism_trace);
+        }
+    }
+
+    #[test]
+    fn fast_wave13b_object_cap_create_prop_ic_regexp_cache_and_str_write_match_tier_r() {
+        use super::{FastOpcode, format_i64_stack};
+
+        let samples = [
+            0i64,
+            1,
+            -1,
+            9,
+            -9,
+            10,
+            -10,
+            42,
+            -42,
+            99,
+            -99,
+            100,
+            -100,
+            999,
+            -999,
+            1000,
+            -1000,
+            9999,
+            10000,
+            123_456_789,
+            -987_654_321,
+            i64::MAX,
+            i64::MIN,
+        ];
+        for n in samples {
+            let mut buf = [0u8; 24];
+            assert_eq!(format_i64_stack(n, &mut buf), n.to_string());
+        }
+
+        // Verify NewObject compile-time literal property-count hint (`op.payload`).
+        let lit_mod = lower_script(
+            r#"
+            var i = 0;
+            while (i < 5) {
+                var o2 = { idx: i, payload: "x" + i };
+                var o3 = { a: i, b: i + 1, c: i + 2 };
+                i = i + 1;
+            }
+            "#,
+        );
+        let lit_prog = CompactTier1Program::compile(&lit_mod).expect("compact program");
+        let new_obj_hints: Vec<u64> = lit_prog
+            .fast_ops_slice()
+            .iter()
+            .filter(|op| op.opcode == FastOpcode::NewObject)
+            .map(|op| op.payload)
+            .collect();
+        assert!(
+            new_obj_hints.contains(&2) && new_obj_hints.contains(&3),
+            "expected NewObject literal hints 2 and 3, got {new_obj_hints:?}"
+        );
+
+        // Full Tier-I vs Tier-R parity covering NewObject cap hints, CreateDataProperty
+        // IC-first + FastScalar, ArrayPush cached prototype tail invalidation,
+        // RegExpTest hoisted proto + RegExp.prototype.exec override invalidation,
+        // StringSubstr, and Str+Int / Int+Str hot string register replacement.
+        let src = r#"
+            class Counter {
+                constructor(v) { this.value = v; }
+                bump() { this.value = this.value + 1; return this.value; }
+            }
+            var re = /fox\d+bar/;
+            var arr = [];
+            var i = 0;
+            var hits = 0;
+            var sum = 0;
+            while (i < 24) {
+                var o = { a: i, b: i + 1, c: "x" + i };
+                arr.push(o);
+                var c = new Counter(i);
+                sum = sum + c.bump() + o.a;
+                var s = "quick" + i + "fox" + i + "bar" + (i % 7);
+                if (re.test(s)) {
+                    hits = hits + 1;
+                }
+                if (s.substr(0, 5) === "quick") {
+                    sum = sum + 1;
+                }
+                if (i === 10) {
+                    var origExec = RegExp.prototype.exec;
+                    var execCalls = 0;
+                    RegExp.prototype.exec = function(str) {
+                        execCalls = execCalls + 1;
+                        return origExec.call(this, str);
+                    };
+                    if (re.test("fox99bar")) {
+                        hits = hits + execCalls * 10;
+                    }
+                    RegExp.prototype.exec = origExec;
+                }
+                i = i + 1;
+            }
+            // Verify Array.prototype and Object.prototype index mutations both
+            // invalidate cached_array_proto_tail, including inside the same loop.
+            var origLen = Array.prototype.length;
+            var checkArr = [];
+            var j = 0;
+            while (j < 6) {
+                if (j === 2) {
+                    Array.prototype.push(777);
+                }
+                if (j === 4) {
+                    Object.prototype[0] = 555;
+                }
+                checkArr.push(j);
+                j = j + 1;
+            }
+            delete Object.prototype[0];
+            Array.prototype.length = origLen;
+            // Verify RegExp.prototype exact/symbol key addition invalidates cached proto exec.
+            var sym = Symbol("re");
+            var symHits = 0;
+            var k = 0;
+            while (k < 6) {
+                if (k === 3) {
+                    RegExp.prototype[sym] = 1;
+                }
+                if (re.test("fox" + k + "bar")) {
+                    symHits = symHits + 1;
+                }
+                k = k + 1;
+            }
+            delete RegExp.prototype[sym];
+            "" + sum + "|" + hits + "|" + arr.length + "|" + arr[5].c + "|" + checkArr[2] + "|" + symHits;
+        "#;
+        let module = lower_script(src);
+        let prog = CompactTier1Program::compile(&module).expect("compact program");
+        for profile in [
+            InterpreterConfig::quickjs_defaults(),
+            InterpreterConfig::v8_defaults(),
+        ] {
+            let mut cfg = profile.clone();
+            cfg.instruction_budget = 2_000_000;
+            cfg.granted_capabilities = test_capabilities();
+
+            let mut tier_r = InterpreterCore::new(cfg.clone(), "wave13b-parity");
+            let r_res = tier_r
+                .execute_with_trace_handoff(&module, None, TraceHandoff::RetainInCore)
+                .expect("Tier-R execution succeeds");
+
+            let mut tier_i = InterpreterCore::new(cfg, "wave13b-parity");
             let i_res = tier_i
                 .execute_with_trace_handoff(&module, Some(&prog), TraceHandoff::RetainInCore)
                 .expect("Tier-I execution succeeds");

@@ -56,19 +56,19 @@ impl InterpreterCore {
     /// heap allocations.
     pub(super) fn record_legacy_regexp_single_span(
         &mut self,
-        input: &JsString,
+        input: JsString,
         span: (usize, usize),
         label: Option<Label>,
     ) {
         if let Some(record) = self.legacy_regexp_match.as_mut() {
-            record.input = input.clone();
+            record.input = input;
             record.spans.clear();
             record.spans.push(Some(span));
             record.utf16_spans = false;
             record.label = label;
         } else {
             self.legacy_regexp_match = Some(LegacyRegExpMatch {
-                input: input.clone(),
+                input,
                 spans: vec![Some(span)],
                 utf16_spans: false,
                 label,

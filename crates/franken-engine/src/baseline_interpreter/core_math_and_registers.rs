@@ -3034,6 +3034,7 @@ impl InterpreterCore {
         values.fold(0u64, u64::saturating_add)
     }
 
+    #[inline]
     pub(super) fn estimate_js_string_bytes(text: &JsString) -> u64 {
         let malformed_utf16_bytes = if text.is_well_formed() {
             0

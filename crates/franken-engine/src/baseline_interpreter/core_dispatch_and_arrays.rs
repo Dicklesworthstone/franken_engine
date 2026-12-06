@@ -41,6 +41,25 @@ impl InterpreterCore {
         subject: &JsString,
         label_public_directly: bool,
     ) -> Result<Option<bool>, InterpreterError> {
+        let regexp_proto = self.builtin_prototypes.get("RegExp").copied();
+        let mut proto_exec_cache = None;
+        self.try_fast_regexp_test_public_with_proto(
+            regexp_id,
+            subject.clone(),
+            label_public_directly,
+            regexp_proto,
+            &mut proto_exec_cache,
+        )
+    }
+
+    pub(super) fn try_fast_regexp_test_public_with_proto(
+        &mut self,
+        regexp_id: ObjectId,
+        subject: JsString,
+        label_public_directly: bool,
+        regexp_proto: Option<ObjectId>,
+        proto_exec_cache: &mut Option<(ObjectId, u32, Option<usize>)>,
+    ) -> Result<Option<bool>, InterpreterError> {
         if !subject.is_well_formed() {
             return Ok(None);
         }
@@ -55,22 +74,31 @@ impl InterpreterCore {
         let Some(obj) = self.heap.get(regexp_id.0 as usize) else {
             return Ok(None);
         };
+        let is_prim = |value: &Value| {
+            matches!(
+                value,
+                Value::Undefined
+                    | Value::Null
+                    | Value::Bool(_)
+                    | Value::Int(_)
+                    | Value::Float(_)
+                    | Value::Str(_)
+            )
+        };
+        let own_props_ok = if obj.properties.len() == 1
+            && obj.properties.ordinary_key_at_slot(0) == Some("lastIndex")
+        {
+            obj.properties.get_ordinary_slot(0).is_some_and(is_prim)
+        } else {
+            obj.properties.get("exec").is_none()
+                && obj.properties.get("lastIndex").is_some_and(is_prim)
+        };
         if obj.brand() != Some("RegExp")
             || !obj.property_labels_exact_empty()
             || obj.properties.exact_len() != obj.properties.len()
-            || obj.properties.get("exec").is_some()
-            || obj.properties.get("lastIndex").is_none_or(|value| {
-                !matches!(
-                    value,
-                    Value::Undefined
-                        | Value::Null
-                        | Value::Bool(_)
-                        | Value::Int(_)
-                        | Value::Float(_)
-                        | Value::Str(_)
-                )
-            })
+            || !own_props_ok
             || obj.is_null_prototype
+            || obj.prototype != regexp_proto
         {
             return Ok(None);
         }
@@ -86,14 +114,11 @@ impl InterpreterCore {
         // cannot alias U+F0000..=U+F07FF or mismatch surrogate-pair patterns
         // (bd-9vouw.458).
         if (full_unicode && !subject.is_ascii())
-            || RegExpInput::needs_encoding(subject, full_unicode)
+            || RegExpInput::needs_encoding(&subject, full_unicode)
         {
             return Ok(None);
         }
-        let regexp_proto = self.builtin_prototypes.get("RegExp").copied();
-        if obj.prototype != regexp_proto {
-            return Ok(None);
-        }
+        let mut need_cache_proto: Option<(ObjectId, Option<usize>)> = None;
         if let Some(proto_id) = regexp_proto {
             if !self.object_mutation_labels.is_empty()
                 && self.object_mutation_labels.contains_key(&proto_id)
@@ -103,35 +128,69 @@ impl InterpreterCore {
             let Some(proto) = self.heap.get(proto_id.0 as usize) else {
                 return Ok(None);
             };
-            if proto.brand() == Some(PROXY_TYPE_TAG)
-                || !proto.property_labels_exact_empty()
-                || proto.properties.exact_len() != proto.properties.len()
-            {
-                return Ok(None);
-            }
-            match proto.properties.get("exec") {
-                None => {
-                    if !proto.deleted_virtual_keys_is_empty()
-                        && proto.has_deleted_virtual_key(&RuntimePropertyKey::String(
-                            JsString::from("exec"),
-                        ))
-                    {
-                        return Ok(None);
+            let proto_cached_ok = match *proto_exec_cache {
+                Some((cached_pid, cached_shape, cached_exec_slot))
+                    if cached_pid == proto_id
+                        && self.heap.slot_shape_id(proto_id.0 as usize) == Some(cached_shape)
+                        && proto.properties.exact_len() == proto.properties.len() =>
+                {
+                    match cached_exec_slot {
+                        Some(exec_slot) => matches!(
+                            proto.properties.get_ordinary_slot(exec_slot),
+                            Some(Value::BuiltinFunction(b))
+                                if b.kind == BuiltinFunctionKind::RegExpPrototypeExec
+                        ),
+                        None => true,
                     }
                 }
-                Some(Value::BuiltinFunction(b))
-                    if b.kind == BuiltinFunctionKind::RegExpPrototypeExec => {}
-                Some(_) => return Ok(None),
+                _ => false,
+            };
+            if !proto_cached_ok {
+                if proto.brand() == Some(PROXY_TYPE_TAG)
+                    || !proto.property_labels_exact_empty()
+                    || proto.properties.exact_len() != proto.properties.len()
+                {
+                    return Ok(None);
+                }
+                let exec_slot = proto.properties.ordinary_slot_of("exec");
+                match exec_slot.and_then(|s| proto.properties.get_ordinary_slot(s)) {
+                    None => {
+                        if !proto.deleted_virtual_keys_is_empty()
+                            && proto.has_deleted_virtual_key(&RuntimePropertyKey::String(
+                                JsString::from("exec"),
+                            ))
+                        {
+                            return Ok(None);
+                        }
+                    }
+                    Some(Value::BuiltinFunction(b))
+                        if b.kind == BuiltinFunctionKind::RegExpPrototypeExec => {}
+                    Some(_) => return Ok(None),
+                }
+                need_cache_proto = Some((proto_id, exec_slot));
             }
         }
 
         let match_result = {
             let cache = self.regexp_cache.borrow();
-            cache
-                .iter()
-                .find(|(p, f, _)| p == &slots.source && f == &slots.flags)
-                .map(|(_, _, compiled)| compiled.find_single_span_at(text, 0, false))
+            if let Some((p, f, compiled)) = cache.back()
+                && p == &slots.source
+                && f == &slots.flags
+            {
+                Some(compiled.find_single_span_at(text, 0, false))
+            } else {
+                cache
+                    .iter()
+                    .find(|(p, f, _)| p == &slots.source && f == &slots.flags)
+                    .map(|(_, _, compiled)| compiled.find_single_span_at(text, 0, false))
+            }
         };
+        if let Some((proto_id, exec_slot)) = need_cache_proto {
+            let proto_shape = self.ensure_plain_object_shape_id(proto_id);
+            if proto_shape != shape_ic::SHAPE_ID_UNVERIFIED {
+                *proto_exec_cache = Some((proto_id, proto_shape, exec_slot));
+            }
+        }
         let Some(match_result) = match_result else {
             return Ok(None);
         };

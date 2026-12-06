@@ -1670,10 +1670,13 @@ pub type Reg = u32;
 pub type InstrIndex = u32;
 
 /// `DeclareBinding` modes for a classic script's global object record.
-/// These declarations form a contiguous prelude and create ordinary data
-/// properties; they never create a copied lexical/capture cell.
+/// These declarations form a contiguous prelude: `var` / `function` create
+/// ordinary data properties (never copied lexical/capture cells), and
+/// `GLOBAL_LEXICAL_BINDING_KIND` validates ES2020 `HasRestrictedGlobalProperty`
+/// before any script statement executes.
 pub const GLOBAL_VAR_BINDING_KIND: u8 = 6;
 pub const GLOBAL_FUNCTION_BINDING_KIND: u8 = 7;
+pub const GLOBAL_LEXICAL_BINDING_KIND: u8 = 8;
 
 /// Register range [start, start+count).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -3544,7 +3547,9 @@ pub fn verify_ir3_specialization(module: &Ir3Module) -> Result<(), IrError> {
         } = instruction
             && matches!(
                 *kind,
-                GLOBAL_VAR_BINDING_KIND | GLOBAL_FUNCTION_BINDING_KIND
+                GLOBAL_VAR_BINDING_KIND
+                    | GLOBAL_FUNCTION_BINDING_KIND
+                    | GLOBAL_LEXICAL_BINDING_KIND
             )
         {
             require_script_global_schema(&module.header)?;
@@ -4452,7 +4457,11 @@ mod tests {
             IrErrorCode::SchemaVersionMismatch,
         );
 
-        for kind in [GLOBAL_VAR_BINDING_KIND, GLOBAL_FUNCTION_BINDING_KIND] {
+        for kind in [
+            GLOBAL_VAR_BINDING_KIND,
+            GLOBAL_FUNCTION_BINDING_KIND,
+            GLOBAL_LEXICAL_BINDING_KIND,
+        ] {
             let mut ir3 = Ir3Module::new(source_hash, "script.js");
             ir3.constant_pool.push("globalName".into());
             ir3.instructions.push(Ir3Instruction::DeclareBinding {

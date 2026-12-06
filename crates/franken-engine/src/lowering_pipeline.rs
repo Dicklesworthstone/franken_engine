@@ -59,15 +59,16 @@ use crate::hash_tiers::ContentHash;
 use crate::ifc_artifacts::{Label, ProofMethod};
 use crate::ir_contract::{
     AccessorKind, BindingId, BindingKind, CapabilityTag, EffectBoundary, FlowAnnotation,
-    GLOBAL_FUNCTION_BINDING_KIND, GLOBAL_VAR_BINDING_KIND, Ir0Module, Ir1DiagnosticLocations,
-    Ir1Literal, Ir1Module, Ir1Op, Ir1OpLocationEntry, Ir1OpSpanEntry, Ir1PropertyKey, Ir2Module,
-    Ir2Op, Ir3FunctionDesc, Ir3Instruction, Ir3Module, IrError, IrLevel, IteratorCloseReason, Reg,
-    RegRange, ResolvedBinding, ScopeId, ScopeKind, ScopeNode, verify_ir0_import_attributes_schema,
-    verify_ir0_script_global_schema, verify_ir1_derived_constructor_schema,
-    verify_ir1_import_attributes_schema, verify_ir1_object_method_schema,
-    verify_ir1_script_global_schema, verify_ir1_source, verify_ir2_derived_constructor_schema,
-    verify_ir2_import_attributes_schema, verify_ir2_object_method_schema,
-    verify_ir2_script_global_schema, verify_ir3_specialization, verify_schema_version,
+    GLOBAL_FUNCTION_BINDING_KIND, GLOBAL_LEXICAL_BINDING_KIND, GLOBAL_VAR_BINDING_KIND, Ir0Module,
+    Ir1DiagnosticLocations, Ir1Literal, Ir1Module, Ir1Op, Ir1OpLocationEntry, Ir1OpSpanEntry,
+    Ir1PropertyKey, Ir2Module, Ir2Op, Ir3FunctionDesc, Ir3Instruction, Ir3Module, IrError, IrLevel,
+    IteratorCloseReason, Reg, RegRange, ResolvedBinding, ScopeId, ScopeKind, ScopeNode,
+    verify_ir0_import_attributes_schema, verify_ir0_script_global_schema,
+    verify_ir1_derived_constructor_schema, verify_ir1_import_attributes_schema,
+    verify_ir1_object_method_schema, verify_ir1_script_global_schema, verify_ir1_source,
+    verify_ir2_derived_constructor_schema, verify_ir2_import_attributes_schema,
+    verify_ir2_object_method_schema, verify_ir2_script_global_schema, verify_ir3_specialization,
+    verify_schema_version,
 };
 use crate::js_string::JsString;
 use crate::parser::{
@@ -6793,6 +6794,14 @@ fn lower_statement_to_ir1_with_flow(
             });
 
             // Bind the yielded key to the loop variable.
+            let loop_binding_scope = if matches!(
+                for_in_stmt.binding_kind,
+                Some(VariableDeclarationKind::Let | VariableDeclarationKind::Const)
+            ) {
+                nested_statement_scope(scope_id)
+            } else {
+                scope_id
+            };
             let bid = match for_in_stmt.binding_kind {
                 None => match &for_in_stmt.binding {
                     BindingPattern::Identifier(name)
@@ -6813,7 +6822,7 @@ fn lower_statement_to_ir1_with_flow(
                         bindings,
                         binding_lookup,
                         binding_index,
-                        scope_id,
+                        loop_binding_scope,
                         &for_in_stmt.binding,
                         binding_kind_for_variable_declaration(kind),
                     )
@@ -6905,7 +6914,7 @@ fn lower_statement_to_ir1_with_flow(
                     bindings,
                     binding_lookup,
                     binding_index,
-                    scope_id,
+                    loop_binding_scope,
                     label_counter,
                     span_table,
                     match for_in_stmt.binding_kind {
@@ -7045,6 +7054,14 @@ fn lower_statement_to_ir1_with_flow(
             }
 
             // Bind the yielded value to the loop variable.
+            let loop_binding_scope = if matches!(
+                for_of_stmt.binding_kind,
+                Some(VariableDeclarationKind::Let | VariableDeclarationKind::Const)
+            ) {
+                nested_statement_scope(scope_id)
+            } else {
+                scope_id
+            };
             let bid = match for_of_stmt.binding_kind {
                 None => match &for_of_stmt.binding {
                     BindingPattern::Identifier(name)
@@ -7065,7 +7082,7 @@ fn lower_statement_to_ir1_with_flow(
                         bindings,
                         binding_lookup,
                         binding_index,
-                        scope_id,
+                        loop_binding_scope,
                         &for_of_stmt.binding,
                         binding_kind_for_variable_declaration(kind),
                     )
@@ -7157,7 +7174,7 @@ fn lower_statement_to_ir1_with_flow(
                     bindings,
                     binding_lookup,
                     binding_index,
-                    scope_id,
+                    loop_binding_scope,
                     label_counter,
                     span_table,
                     match for_of_stmt.binding_kind {
@@ -9655,6 +9672,23 @@ fn lower_ir2_to_ir3_with_input_hash(
         })
         .map(|(_, binding)| (binding.binding_id, binding.name.clone()))
         .collect::<BTreeMap<_, _>>();
+    // ES2020 §15.1.11 GlobalDeclarationInstantiation Step 5
+    // (HasRestrictedGlobalProperty): classic-script top-level lexical
+    // declarations (`let`/`const`/`class`) colliding with non-configurable
+    // global value properties (`undefined`, `NaN`, `Infinity`) must throw a
+    // `SyntaxError` before any statement runs, without changing IR3 for
+    // scripts that do not declare them.
+    let script_restricted_global_lexicals = script_scope
+        .into_iter()
+        .flat_map(|scope| scope.bindings.iter().map(move |binding| (scope, binding)))
+        .filter(|(scope, binding)| {
+            !is_internal_lowering_binding(&binding.name)
+                && binding.scope == scope.scope_id
+                && matches!(binding.kind, BindingKind::Let | BindingKind::Const)
+                && global_value_literal(&binding.name).is_some()
+        })
+        .map(|(_, binding)| binding.name.clone())
+        .collect::<BTreeSet<_>>();
     let mut scoped_runtime_binding_ids = BTreeSet::<BindingId>::new();
     scoped_runtime_binding_ids.extend(script_global_bindings.keys());
     if is_commonjs {
@@ -10010,11 +10044,21 @@ fn lower_ir2_to_ir3_with_input_hash(
         })
         .collect();
 
-    // GlobalDeclarationInstantiation precedes every source statement. Function
-    // names are instantiated first; a var redeclaration of a function does not
-    // replace it with undefined. The runtime validates the entire prelude
+    // GlobalDeclarationInstantiation precedes every source statement. Step 5
+    // validates restricted global lexical collisions first; function names are
+    // instantiated next, then vars (a var redeclaration of a function does not
+    // replace it with undefined). The runtime validates the entire prelude
     // before creating any property.
     let mut declared_global_names = BTreeSet::new();
+    for name in &script_restricted_global_lexicals {
+        if declared_global_names.insert(name) {
+            let name_pool_index = push_constant_optimized(&mut constant_pool, name);
+            ir3.instructions.push(Ir3Instruction::DeclareBinding {
+                name_pool_index,
+                kind: GLOBAL_LEXICAL_BINDING_KIND,
+            });
+        }
+    }
     for op in &ir2.ops {
         if let Ir1Op::DeclareFunction { binding_id, .. } = &op.inner
             && let Some(name) = script_global_bindings.get(binding_id)

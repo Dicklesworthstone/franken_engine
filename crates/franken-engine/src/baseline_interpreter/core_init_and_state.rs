@@ -63,7 +63,9 @@ impl InterpreterCore {
             };
             if !matches!(
                 *kind,
-                GLOBAL_VAR_BINDING_KIND | GLOBAL_FUNCTION_BINDING_KIND
+                GLOBAL_VAR_BINDING_KIND
+                    | GLOBAL_FUNCTION_BINDING_KIND
+                    | crate::ir_contract::GLOBAL_LEXICAL_BINDING_KIND
             ) {
                 break;
             }
@@ -73,6 +75,17 @@ impl InterpreterCore {
                 .heap
                 .get(object_id.0 as usize)
                 .ok_or(InterpreterError::ObjectNotFound { id: object_id.0 })?;
+            if *kind == crate::ir_contract::GLOBAL_LEXICAL_BINDING_KIND {
+                if object.own_runtime_property_descriptor(&key).is_some()
+                    && !object.own_property_attributes(&key).configurable
+                {
+                    return Err(self.throw_js_error(
+                        "SyntaxError",
+                        format!("Identifier '{name}' has already been declared"),
+                    ));
+                }
+                continue;
+            }
             let permitted = match object.own_runtime_property_descriptor(&key) {
                 None => object.extensible(),
                 Some(_) if *kind == GLOBAL_VAR_BINDING_KIND => true,

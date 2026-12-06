@@ -640,3 +640,23 @@ fn generated_functions_resolve_immutable_global_names() {
     check("Function('undefined', 'return undefined')(7);", "7");
     check("Function('const NaN = 3; return NaN')();", "3");
 }
+
+#[test]
+fn global_script_lexical_restricted_properties_throw_syntax_error_bd_9vouw_296() {
+    for source in [
+        "let NaN = 1;",
+        "const Infinity = 2;",
+        "class undefined {}",
+        "const [NaN] = [1];",
+    ] {
+        let err = HybridRouter::default()
+            .eval(source)
+            .expect_err(&format!("global lexical {source:?} must throw SyntaxError"));
+        assert!(
+            err.to_string().contains("SyntaxError"),
+            "{source:?}: expected SyntaxError, got {err}"
+        );
+    }
+    check("let Math = 1; Math;", "1");
+    check("for (let NaN of [7]) { NaN; }", "7");
+}

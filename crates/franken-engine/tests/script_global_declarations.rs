@@ -168,6 +168,70 @@ fn a_function_cannot_replace_a_restricted_global_property() {
 }
 
 #[test]
+fn top_level_script_lexical_declarations_reject_restricted_globals_bd_9vouw_296() {
+    // ES2020 §15.1.11 GlobalDeclarationInstantiation Step 5
+    // (HasRestrictedGlobalProperty): script top-level `let`/`const`/`class`
+    // colliding with non-configurable `undefined`/`NaN`/`Infinity` must throw
+    // SyntaxError before any statement executes.
+    for source in [
+        "let NaN = 1;",
+        "const Infinity = 2;",
+        "class undefined {}",
+        "const [NaN] = [1];",
+        "let { a: Infinity } = { a: 2 };",
+        "'use strict'; let NaN = 1;",
+        "console.log('should-not-run'); let NaN = 1;",
+        "function Infinity() {} let NaN = 1;",
+    ] {
+        let error = run(source, ParseGoal::Script)
+            .expect_err(&format!("restricted global lexical must fail: {source}"));
+        assert!(
+            error.to_string().contains("SyntaxError"),
+            "expected SyntaxError for {source:?}, got: {error}"
+        );
+    }
+
+    // Configurable global properties, block/loop/switch/try/catch/finally/function
+    // scopes, and ESM modules remain allowed.
+    assert_script_output(
+        r#"
+let Math = 1;
+{ let NaN = 2; console.log(Math, NaN); }
+for (let NaN = 0; NaN < 1; NaN++) { console.log(NaN); }
+for (let Infinity of [3]) { console.log(Infinity); }
+for (const [Infinity] of [[5]]) { console.log(Infinity); }
+for (let NaN in { k: 1 }) { console.log(NaN); }
+switch (1) { case 1: const Infinity = 6; console.log(Infinity); break; }
+try { let NaN = 7; console.log(NaN); throw { a: 8 }; } catch ({ a: Infinity }) { console.log(Infinity); } finally { const undefined = 9; console.log(undefined); }
+try { throw 10; } catch (undefined) { console.log(undefined); }
+function local() { let undefined = 4; return undefined; }
+console.log(local(), NaN !== NaN, Infinity === 1 / 0, typeof undefined);
+"#,
+        &[
+            "1 2",
+            "0",
+            "3",
+            "5",
+            "k",
+            "6",
+            "7",
+            "8",
+            "9",
+            "10",
+            "4 true true undefined",
+        ],
+    );
+    assert_eq!(
+        run(
+            "let NaN = 1; const Infinity = 2; class undefined {}; console.log(NaN, Infinity, typeof undefined);",
+            ParseGoal::Module,
+        )
+        .expect("ESM module lexical bindings may shadow immutable global names"),
+        ["1 2 function"]
+    );
+}
+
+#[test]
 fn script_declarations_of_materialized_globals_use_the_object_record() {
     assert_script_output(
         r#"

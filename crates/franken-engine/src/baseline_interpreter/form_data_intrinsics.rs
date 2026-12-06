@@ -5,6 +5,69 @@ use super::*;
 
 const BUFFER_CARRIER_KEY: &str = "\0franken-engine/native-buffer";
 const FORM_DATA_INTRINSICS_KEY: &str = "__franken_form_data_intrinsics";
+const STREAM_WEB_CARRIER_KEY: &str = "\0franken-engine/native-stream/web";
+
+pub(super) const NATIVE_WEB_STREAM_CONSTRUCTORS: [&str; 15] = [
+    "ReadableStream",
+    "ReadableStreamDefaultReader",
+    "ReadableStreamDefaultController",
+    "ReadableByteStreamController",
+    "ReadableStreamBYOBReader",
+    "ReadableStreamBYOBRequest",
+    "WritableStream",
+    "WritableStreamDefaultWriter",
+    "WritableStreamDefaultController",
+    "TransformStream",
+    "TransformStreamDefaultController",
+    "CountQueuingStrategy",
+    "ByteLengthQueuingStrategy",
+    "TextEncoderStream",
+    "TextDecoderStream",
+];
+
+pub(super) fn native_web_constructor_accessor_name(
+    name: Option<&str>,
+    setter: bool,
+) -> &'static str {
+    match (name, setter) {
+        (Some("File"), false) => "get File",
+        (Some("File"), true) => "set File",
+        (Some("FormData"), false) => "get FormData",
+        (Some("FormData"), true) => "set FormData",
+        (Some("ReadableStream"), false) => "get ReadableStream",
+        (Some("ReadableStream"), true) => "set ReadableStream",
+        (Some("ReadableStreamDefaultReader"), false) => "get ReadableStreamDefaultReader",
+        (Some("ReadableStreamDefaultReader"), true) => "set ReadableStreamDefaultReader",
+        (Some("ReadableStreamDefaultController"), false) => "get ReadableStreamDefaultController",
+        (Some("ReadableStreamDefaultController"), true) => "set ReadableStreamDefaultController",
+        (Some("ReadableByteStreamController"), false) => "get ReadableByteStreamController",
+        (Some("ReadableByteStreamController"), true) => "set ReadableByteStreamController",
+        (Some("ReadableStreamBYOBReader"), false) => "get ReadableStreamBYOBReader",
+        (Some("ReadableStreamBYOBReader"), true) => "set ReadableStreamBYOBReader",
+        (Some("ReadableStreamBYOBRequest"), false) => "get ReadableStreamBYOBRequest",
+        (Some("ReadableStreamBYOBRequest"), true) => "set ReadableStreamBYOBRequest",
+        (Some("WritableStream"), false) => "get WritableStream",
+        (Some("WritableStream"), true) => "set WritableStream",
+        (Some("WritableStreamDefaultWriter"), false) => "get WritableStreamDefaultWriter",
+        (Some("WritableStreamDefaultWriter"), true) => "set WritableStreamDefaultWriter",
+        (Some("WritableStreamDefaultController"), false) => "get WritableStreamDefaultController",
+        (Some("WritableStreamDefaultController"), true) => "set WritableStreamDefaultController",
+        (Some("TransformStream"), false) => "get TransformStream",
+        (Some("TransformStream"), true) => "set TransformStream",
+        (Some("TransformStreamDefaultController"), false) => "get TransformStreamDefaultController",
+        (Some("TransformStreamDefaultController"), true) => "set TransformStreamDefaultController",
+        (Some("CountQueuingStrategy"), false) => "get CountQueuingStrategy",
+        (Some("CountQueuingStrategy"), true) => "set CountQueuingStrategy",
+        (Some("ByteLengthQueuingStrategy"), false) => "get ByteLengthQueuingStrategy",
+        (Some("ByteLengthQueuingStrategy"), true) => "set ByteLengthQueuingStrategy",
+        (Some("TextEncoderStream"), false) => "get TextEncoderStream",
+        (Some("TextEncoderStream"), true) => "set TextEncoderStream",
+        (Some("TextDecoderStream"), false) => "get TextDecoderStream",
+        (Some("TextDecoderStream"), true) => "set TextDecoderStream",
+        (_, false) => "get FormData",
+        (_, true) => "set FormData",
+    }
+}
 
 impl InterpreterCore {
     /// The retained File/FormData factory receives these through an
@@ -184,6 +247,50 @@ impl InterpreterCore {
         Ok(())
     }
 
+    /// Snapshot the canonical Web Streams constructors onto the private carrier
+    /// before public `stream/web` exports escape, so lazy global constructors
+    /// match `require('stream/web')` and cannot be poisoned by later export
+    /// mutations.
+    pub(super) fn capture_web_stream_intrinsics(
+        &mut self,
+        carrier: ObjectId,
+        exports: &Value,
+    ) -> Result<(), InterpreterError> {
+        let Value::Object(exports) = exports else {
+            return Err(InterpreterError::InternalError {
+                details: "native stream factory exported a non-object".to_string(),
+            });
+        };
+        for name in NATIVE_WEB_STREAM_CONSTRUCTORS {
+            let value = self.form_data_intrinsic_member(*exports, name)?;
+            self.json_store_parsed_property(carrier, JsString::from(name), value)?;
+        }
+        Ok(())
+    }
+
+    fn web_stream_intrinsics(
+        &mut self,
+        module: Option<&Ir3Module>,
+    ) -> Result<ObjectId, InterpreterError> {
+        if let Some(carrier) = self.builtin_prototypes.get(STREAM_WEB_CARRIER_KEY).copied() {
+            return Ok(carrier);
+        }
+        let module = module.ok_or_else(|| InterpreterError::InternalError {
+            details: "native Web Streams initialization requires an executable caller".to_string(),
+        })?;
+        // Canonical engine-owned Web Streams factory; lazy global access
+        // shares the same carrier as `require('stream/web')` and Fetch
+        // body streams without granting ModuleLoad or network authority.
+        self.source_builtin_module(module, NativeBuiltinModule::StreamWeb, None)?;
+        self.observe_scoped_callback_result()?;
+        self.builtin_prototypes
+            .get(STREAM_WEB_CARRIER_KEY)
+            .copied()
+            .ok_or_else(|| InterpreterError::InternalError {
+                details: "native stream factory did not retain its Web Streams carrier".to_string(),
+            })
+    }
+
     /// Brand tests can refuse non-FormData values without initializing an
     /// unused source factory. Every authentic FormData already owns a carrier.
     pub(super) fn cached_form_data_intrinsics(&self) -> Result<Option<ObjectId>, InterpreterError> {
@@ -323,7 +430,10 @@ impl InterpreterCore {
         &mut self,
         global: ObjectId,
     ) -> Result<(), InterpreterError> {
-        for name in ["File", "FormData"] {
+        for name in ["File", "FormData"]
+            .into_iter()
+            .chain(NATIVE_WEB_STREAM_CONSTRUCTORS)
+        {
             self.set_object_property(
                 global,
                 name.to_string(),
@@ -348,11 +458,20 @@ impl InterpreterCore {
     fn native_web_constructor_owner(
         &self,
         builtin: &BuiltinFunction,
-    ) -> Result<(&'static str, ObjectId), InterpreterError> {
-        let name = match builtin.module_specifier.0.as_deref() {
-            Some("File") => "File",
-            Some("FormData") => "FormData",
-            _ => {
+    ) -> Result<(&'static str, ObjectId, bool), InterpreterError> {
+        let (name, is_stream_web) = match builtin.module_specifier.0.as_deref() {
+            Some("File") => ("File", false),
+            Some("FormData") => ("FormData", false),
+            Some(candidate) => {
+                let matched = NATIVE_WEB_STREAM_CONSTRUCTORS
+                    .into_iter()
+                    .find(|&name| name == candidate)
+                    .ok_or_else(|| InterpreterError::InternalError {
+                        details: "unknown lazy native web constructor".to_string(),
+                    })?;
+                (matched, true)
+            }
+            None => {
                 return Err(InterpreterError::InternalError {
                     details: "unknown lazy native web constructor".to_string(),
                 });
@@ -366,7 +485,7 @@ impl InterpreterCore {
                 details: "lazy native web constructor has no authenticated realm global"
                     .to_string(),
             })?;
-        Ok((name, global))
+        Ok((name, global, is_stream_web))
     }
 
     fn native_web_constructor_attributes(
@@ -396,8 +515,12 @@ impl InterpreterCore {
         builtin: &BuiltinFunction,
     ) -> Result<Value, InterpreterError> {
         self.with_form_data_observation(|core| {
-            let (name, global) = core.native_web_constructor_owner(builtin)?;
-            let intrinsics = core.form_data_intrinsics(Some(module))?;
+            let (name, global, is_stream_web) = core.native_web_constructor_owner(builtin)?;
+            let intrinsics = if is_stream_web {
+                core.web_stream_intrinsics(Some(module))?
+            } else {
+                core.form_data_intrinsics(Some(module))?
+            };
             let value = core.form_data_intrinsic_member(intrinsics, name)?;
             let key = RuntimePropertyKey::String(JsString::from(name));
             core.json_observe_label(core.own_stored_runtime_property_label(intrinsics, &key))?;
@@ -423,7 +546,7 @@ impl InterpreterCore {
         let observation =
             self.begin_property_observation((args.count != 0).then_some(args.start))?;
         let outcome = (|| {
-            let (name, global) = self.native_web_constructor_owner(builtin)?;
+            let (name, global, _) = self.native_web_constructor_owner(builtin)?;
             let Some(mut attributes) = self.native_web_constructor_attributes(global, name) else {
                 return Ok(Value::Undefined);
             };

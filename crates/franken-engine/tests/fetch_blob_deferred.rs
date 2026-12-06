@@ -5,7 +5,7 @@
 
 use frankenengine_engine::ast::ParseGoal;
 use frankenengine_engine::baseline_interpreter::{
-    InterpreterConfig, InterpreterCore, InterpreterError, Value,
+    ConsoleEntry, InterpreterConfig, InterpreterCore, InterpreterError, Value,
 };
 use frankenengine_engine::capability::RuntimeCapability;
 use frankenengine_engine::ifc_artifacts::Label;
@@ -61,11 +61,12 @@ fn assert_accounting(core: &InterpreterCore) {
     );
 }
 
+fn entry_messages(entries: &[ConsoleEntry]) -> Vec<&str> {
+    entries.iter().map(|entry| entry.message.as_str()).collect()
+}
+
 fn messages(core: &InterpreterCore) -> Vec<&str> {
-    core.console_output()
-        .iter()
-        .map(|entry| entry.message.as_str())
-        .collect()
+    entry_messages(core.console_output())
 }
 
 fn labelled_source(source: &str, input_register: u32) -> Ir3Module {
@@ -120,8 +121,8 @@ fn private_call_context_survives_deferred_blob_completion() {
                 core.set_gc_stress_interval(Some(1));
                 let result = core.execute(&module);
                 if label == Label::Public {
-                    result.expect("public caller completes deferred conversion");
-                    assert_eq!(messages(&core), ["text/plain"]);
+                    let output = result.expect("public caller completes deferred conversion");
+                    assert_eq!(entry_messages(&output.console_output), ["text/plain"]);
                 } else {
                     assert!(
                         matches!(result, Err(InterpreterError::CapabilityDenied { .. })),
@@ -165,8 +166,8 @@ fn checkpoint_header_mutations_classify_both_the_blob_and_its_settlement() {
                         .unwrap();
                     let result = core.execute(&module);
                     if label == Label::Public {
-                        result.expect("public checkpoint mutation settles normally");
-                        assert_eq!(messages(&core), [expected]);
+                        let output = result.expect("public checkpoint mutation settles normally");
+                        assert_eq!(entry_messages(&output.console_output), [expected]);
                     } else {
                         assert!(
                             matches!(result, Err(InterpreterError::CapabilityDenied { .. })),
@@ -229,9 +230,14 @@ fn queued_sources_and_settled_blobs_survive_collection_with_exact_bytes() {
         for stress_interval in [None, Some(1), Some(7)] {
             let mut core = InterpreterCore::new(config.clone(), "fetch-blob-gc");
             core.set_gc_stress_interval(stress_interval);
-            core.execute(&module)
+            let output = core
+                .execute(&module)
                 .expect("queued body conversion survives collection");
-            assert_eq!(messages(&core), ["ok"], "stress {stress_interval:?}");
+            assert_eq!(
+                entry_messages(&output.console_output),
+                ["ok"],
+                "stress {stress_interval:?}"
+            );
             if stress_interval.is_some() {
                 assert!(core.gc_stats().collections > 0, "collection actually ran");
             }
@@ -266,15 +272,18 @@ fn deferred_byte_and_mime_work_share_the_budget_and_do_not_become_rejections() {
             let setup_result = setup_core
                 .execute(&setup_module)
                 .expect("constructor setup fits the normal budget");
-            assert_eq!(messages(&setup_core), ["queued"]);
+            assert_eq!(entry_messages(&setup_result.console_output), ["queued"]);
             assert_accounting(&setup_core);
 
             let mut success_core =
                 InterpreterCore::new(config.clone(), "fetch-blob-budget-control");
-            success_core
+            let success_result = success_core
                 .execute(&module)
                 .expect("normal budget completes the same conversion");
-            assert_eq!(messages(&success_core), ["queued", "resolved"]);
+            assert_eq!(
+                entry_messages(&success_result.console_output),
+                ["queued", "resolved"]
+            );
             assert_accounting(&success_core);
 
             let mut limited = config;

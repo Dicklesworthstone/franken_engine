@@ -117,12 +117,20 @@ fn assert_accounting(core: &InterpreterCore) {
 }
 
 fn public_case(source: &str, expected: &[&str]) {
+    public_case_with_extra_caps(source, expected, &[]);
+}
+
+fn public_case_with_extra_caps(source: &str, expected: &[&str], extra_caps: &[RuntimeCapability]) {
     let module = lower(source);
     for v8 in [false, true] {
         for stress in [None, Some(7)] {
             let provider = Arc::new(NoHostIo::default());
             let recorder = recording();
-            let mut core = InterpreterCore::new(config(v8, true), "fetch-local-public");
+            let mut settings = config(v8, true);
+            settings
+                .granted_capabilities
+                .extend(extra_caps.iter().copied());
+            let mut core = InterpreterCore::new(settings, "fetch-local-public");
             core.set_gc_stress_interval(stress);
             core.set_host_io(provider.clone(), Some(recorder.clone()));
             let result = core.execute(&module).unwrap_or_else(|error| {
@@ -438,7 +446,11 @@ order.push('sync');
 
 #[test]
 fn local_success_is_published_after_the_current_microtask_checkpoint() {
-    public_case(LOCAL_TURNS, &["sync,promise,microtask,fetch"]);
+    public_case_with_extra_caps(
+        LOCAL_TURNS,
+        &["sync,promise,microtask,fetch"],
+        &[RuntimeCapability::Timer],
+    );
 }
 
 #[test]

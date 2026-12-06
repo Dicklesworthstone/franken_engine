@@ -253,3 +253,54 @@ fn first_use_does_not_run_public_array_iterators_or_base64_getters() {
         "#,
     );
 }
+
+#[test]
+fn web_stream_constructors_are_canonical_lazy_globals_and_survive_export_tampering() {
+    assert_script(
+        r#"
+        const names = [
+          'ReadableStream',
+          'ReadableStreamDefaultReader',
+          'ReadableStreamDefaultController',
+          'ReadableByteStreamController',
+          'ReadableStreamBYOBReader',
+          'ReadableStreamBYOBRequest',
+          'WritableStream',
+          'WritableStreamDefaultWriter',
+          'WritableStreamDefaultController',
+          'TransformStream',
+          'TransformStreamDefaultController',
+          'CountQueuingStrategy',
+          'ByteLengthQueuingStrategy',
+          'TextEncoderStream',
+          'TextDecoderStream',
+        ];
+        for (const name of names) {
+          const desc = Object.getOwnPropertyDescriptor(globalThis, name);
+          check(desc && typeof desc.get === 'function' && typeof desc.set === 'function',
+                'lazy accessor exists for ' + name);
+          check(desc.configurable && !desc.enumerable, 'lazy descriptor flags for ' + name);
+          check(desc.get.name === 'get ' + name && desc.get.length === 0, 'getter name ' + name);
+          check(desc.set.name === 'set ' + name && desc.set.length === 1, 'setter name ' + name);
+        }
+        const savedGetter = Object.getOwnPropertyDescriptor(globalThis, 'WritableStream').get;
+        WritableStream = 'guest-writable';
+        delete globalThis.TransformStream;
+        const rs = new ReadableStream({
+          start(controller) { controller.enqueue(new Uint8Array([1, 2])); controller.close(); }
+        });
+        check(rs instanceof ReadableStream && globalThis.ReadableStream === ReadableStream,
+              'canonical ReadableStream global without ModuleLoad');
+        const resolvedDesc = Object.getOwnPropertyDescriptor(globalThis, 'ReadableStream');
+        check(resolvedDesc.writable && resolvedDesc.configurable && !resolvedDesc.enumerable,
+              'memoized global descriptor');
+        check(WritableStream === 'guest-writable', 'assigned global preserved');
+        check(!Object.hasOwn(globalThis, 'TransformStream'), 'deleted global not resurrected');
+        const CapturedWritable = savedGetter();
+        check(new CapturedWritable() instanceof CapturedWritable,
+              'captured getter still returns canonical constructor');
+        check(WritableStream === 'guest-writable', 'captured getter does not overwrite assignment');
+        console.log('ok');
+        "#,
+    );
+}

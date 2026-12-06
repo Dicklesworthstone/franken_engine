@@ -5,15 +5,22 @@ use std::collections::BTreeMap;
 
 use frankenengine_engine::baseline_interpreter::LaneChoice;
 use frankenengine_engine::execution_orchestrator::{
-    ExecutionOrchestrator, ExtensionPackage, LabFixtureExecutionOrchestratorExt, OrchestratorConfig,
+    ExecutionOrchestrator, ExtensionPackage, OrchestratorConfig,
 };
+use frankenengine_engine::runtime_config::RuntimeConfig;
 
 fn check(source: &str, expected: &[&str]) {
     for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
-        let mut engine = ExecutionOrchestrator::new(OrchestratorConfig {
-            force_lane: Some(lane),
-            ..OrchestratorConfig::default()
-        });
+        let mut runtime_config = RuntimeConfig::default();
+        runtime_config.execution.deterministic_budget = 3_000_000;
+        runtime_config.execution.throughput_budget = 3_000_000;
+        let mut engine = ExecutionOrchestrator::new_lab_with_runtime_config(
+            OrchestratorConfig {
+                force_lane: Some(lane),
+                ..OrchestratorConfig::default()
+            },
+            runtime_config,
+        );
         let package = ExtensionPackage {
             extension_id: "web-stream-bytes".into(),
             source: source.into(),

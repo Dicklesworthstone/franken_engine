@@ -8,8 +8,9 @@ use std::sync::Arc;
 
 use frankenengine_engine::baseline_interpreter::LaneChoice;
 use frankenengine_engine::execution_orchestrator::{
-    ExecutionOrchestrator, ExtensionPackage, LabFixtureExecutionOrchestratorExt, OrchestratorConfig,
+    ExecutionOrchestrator, ExtensionPackage, OrchestratorConfig,
 };
+use frankenengine_engine::runtime_config::RuntimeConfig;
 use frankenengine_extension_host::host_io::{
     FsOperation, HostIoOutcome, HostIoRecorder, HostIoRequest, InMemoryHostIoTranscript,
     SandboxedHostIo,
@@ -21,10 +22,15 @@ fn run(source: &str, root: &Path, caps: &[&str], lane: LaneChoice) -> Result<Run
     let provider = Arc::new(SandboxedHostIo::with_root(root).expect("sandbox provider"));
     let recording = Arc::new(InMemoryHostIoTranscript::recording());
     let recorder: Arc<dyn HostIoRecorder> = recording.clone();
-    let mut orchestrator = ExecutionOrchestrator::new(OrchestratorConfig {
-        force_lane: Some(lane),
-        ..OrchestratorConfig::default()
-    });
+    let mut runtime_config = RuntimeConfig::default();
+    runtime_config.execution.deterministic_budget = runtime_config.execution.throughput_budget;
+    let mut orchestrator = ExecutionOrchestrator::new_lab_with_runtime_config(
+        OrchestratorConfig {
+            force_lane: Some(lane),
+            ..OrchestratorConfig::default()
+        },
+        runtime_config,
+    );
     orchestrator.set_host_io(provider, Some(recorder));
     let mut capabilities = vec![
         "vm_dispatch",

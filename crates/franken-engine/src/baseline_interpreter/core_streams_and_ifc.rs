@@ -16485,6 +16485,7 @@ impl InterpreterCore {
                     self.capture_form_data_intrinsics(carrier, &value)?;
                 }
                 if matches!(factory, NativeBuiltinModule::StreamWeb) {
+                    self.capture_web_stream_intrinsics(carrier, &value)?;
                     let Value::Object(exports) = &value else {
                         return Err(InterpreterError::InternalError {
                             details: "native stream factory exported a non-object".to_string(),

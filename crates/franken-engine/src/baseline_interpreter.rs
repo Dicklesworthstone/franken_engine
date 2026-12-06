@@ -6107,18 +6107,16 @@ impl BuiltinFunction {
                 _ => "",
             },
             BuiltinFunctionKind::NativeWebConstructorGetter => {
-                if self.module_specifier.0.as_deref() == Some("File") {
-                    "get File"
-                } else {
-                    "get FormData"
-                }
+                form_data_intrinsics::native_web_constructor_accessor_name(
+                    self.module_specifier.0.as_deref(),
+                    false,
+                )
             }
             BuiltinFunctionKind::NativeWebConstructorSetter => {
-                if self.module_specifier.0.as_deref() == Some("File") {
-                    "set File"
-                } else {
-                    "set FormData"
-                }
+                form_data_intrinsics::native_web_constructor_accessor_name(
+                    self.module_specifier.0.as_deref(),
+                    true,
+                )
             }
             BuiltinFunctionKind::GeneratedFunction => "anonymous",
             BuiltinFunctionKind::IteratorNext

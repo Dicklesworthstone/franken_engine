@@ -1503,6 +1503,7 @@ pub(crate) struct ValidatedChainedBatch {
     receipt: EvidenceChainReceipt,
     pending_ids: BTreeSet<String>,
     next_sequence: u64,
+    expected_ledger_token: Arc<u8>,
     expected_ledger_id: String,
     expected_first_sequence: u64,
     expected_previous_head: Option<String>,
@@ -2317,7 +2318,7 @@ struct AuthorizedEvidenceProducer {
     verification_key: PreparedVerificationKey,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct InMemoryLedger {
     entries: Vec<EvidenceEntry>,
     entry_ids: std::collections::BTreeSet<String>,
@@ -2331,6 +2332,28 @@ pub struct InMemoryLedger {
     evidence_chain_next_sequence: u64,
     evidence_chain_head: Option<String>,
     registry_revision: u64,
+    // Unique per-instance identity token so a pre-validated batch minted by one
+    // ledger can never skip full validation against a different ledger instance
+    // or a clone of this ledger.
+    ledger_token: Arc<u8>,
+}
+
+impl Clone for InMemoryLedger {
+    fn clone(&self) -> Self {
+        Self {
+            entries: self.entries.clone(),
+            entry_ids: self.entry_ids.clone(),
+            current_epoch: self.current_epoch,
+            allow_lab_authority: self.allow_lab_authority,
+            authorized_producers: self.authorized_producers.clone(),
+            authorized_policy_ids: self.authorized_policy_ids.clone(),
+            evidence_chain_ledger_id: self.evidence_chain_ledger_id.clone(),
+            evidence_chain_next_sequence: self.evidence_chain_next_sequence,
+            evidence_chain_head: self.evidence_chain_head.clone(),
+            registry_revision: self.registry_revision,
+            ledger_token: Arc::new(0),
+        }
+    }
 }
 
 /// Public-key trust registry for detached runtime evidence.
@@ -2365,6 +2388,7 @@ impl InMemoryLedger {
             evidence_chain_next_sequence: 0,
             evidence_chain_head: None,
             registry_revision: 0,
+            ledger_token: Arc::new(0),
         }
     }
 
@@ -2941,7 +2965,7 @@ impl InMemoryLedger {
     /// registered producer key, and return an unforgeable commit token.
     ///
     /// Semantically identical to `EvidenceChainReceipt::issue_with_authority`
-    /// followed by `validate_chained_batch_for_commit`, while verifying each
+    /// followed by [`Self::validate_chained_batch`], while verifying each
     /// entry's Ed25519 signature once against the ledger's prepared key rather
     /// than repeating per-entry verification across sealing and validation.
     pub(crate) fn issue_and_validate_chained_batch_for_commit(
@@ -3012,6 +3036,7 @@ impl InMemoryLedger {
             receipt,
             pending_ids,
             next_sequence,
+            expected_ledger_token: Arc::clone(&self.ledger_token),
             expected_ledger_id: ledger_id.to_string(),
             expected_first_sequence: self.evidence_chain_next_sequence,
             expected_previous_head: self.evidence_chain_head.clone(),
@@ -3021,15 +3046,16 @@ impl InMemoryLedger {
     }
 
     /// Commit a batch previously validated by
-    /// [`Self::validate_chained_batch_for_commit`]. If the ledger tip, trust
-    /// registry, epoch, or entry set changed since validation, falls back
-    /// fail-closed to full [`Self::emit_chained_batch`] validation.
+    /// [`Self::issue_and_validate_chained_batch_for_commit`]. If the ledger
+    /// instance, tip, trust registry, epoch, or entry set changed since
+    /// validation, falls back fail-closed to full [`Self::emit_chained_batch`]
+    /// validation.
     pub(crate) fn commit_validated_chained_batch(
         &mut self,
         batch: ValidatedChainedBatch,
     ) -> Result<(), LedgerError> {
-        let tip_unchanged = self.evidence_chain_ledger_id.as_deref()
-            == Some(batch.expected_ledger_id.as_str())
+        let tip_unchanged = Arc::ptr_eq(&self.ledger_token, &batch.expected_ledger_token)
+            && self.evidence_chain_ledger_id.as_deref() == Some(batch.expected_ledger_id.as_str())
             && self.evidence_chain_next_sequence == batch.expected_first_sequence
             && self.evidence_chain_head == batch.expected_previous_head
             && self.current_epoch == batch.expected_current_epoch
@@ -8025,5 +8051,39 @@ mod tests {
             ledger_fused.evidence_chain_head(),
             Some(reference_receipt.head_chain_hash.as_str())
         );
+
+        // 6. Cross-ledger isolation: a batch pre-validated on ledger_a must NOT
+        // bypass full validation on a distinct ledger_b that happens to share the
+        // same ledger_id, sequence, head, epoch, and registry_revision but trusts
+        // only authority_b.
+        let mut ledger_a = InMemoryLedger::for_verification_identity(
+            SecurityEpoch::from_raw(1),
+            &authority_a.verification_identity(),
+        )
+        .expect("ledger a");
+        ledger_a
+            .bind_evidence_chain("ledger-shared-id")
+            .expect("bind a");
+        let mut ledger_b = InMemoryLedger::for_verification_identity(
+            SecurityEpoch::from_raw(1),
+            &authority_b.verification_identity(),
+        )
+        .expect("ledger b");
+        ledger_b
+            .bind_evidence_chain("ledger-shared-id")
+            .expect("bind b");
+        let validated_on_a = ledger_a
+            .issue_and_validate_chained_batch_for_commit(
+                vec![make_entry(&authority_a, "dec-cross-ledger")],
+                &authority_a,
+            )
+            .expect("validate on a");
+        assert!(
+            ledger_b
+                .commit_validated_chained_batch(validated_on_a)
+                .is_err(),
+            "batch pre-validated on ledger_a must fail closed on distinct ledger_b"
+        );
+        assert!(ledger_b.is_empty());
     }
 }

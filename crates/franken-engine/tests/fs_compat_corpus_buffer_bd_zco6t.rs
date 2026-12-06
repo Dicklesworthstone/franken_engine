@@ -35,14 +35,6 @@ fn sandbox_root(name: &str) -> PathBuf {
 }
 
 fn run_fixture(name: &str, source: &str) -> (PathBuf, OrchestratorResult) {
-    run_fixture_with_capabilities(name, source, &[])
-}
-
-fn run_fixture_with_capabilities(
-    name: &str,
-    source: &str,
-    additional_capabilities: &[&str],
-) -> (PathBuf, OrchestratorResult) {
     let root = sandbox_root(name);
     let provider = Arc::new(SandboxedHostIo::with_root(&root).expect("sandboxed provider"));
     let recorder = Arc::new(InMemoryHostIoTranscript::recording());
@@ -51,7 +43,7 @@ fn run_fixture_with_capabilities(
     let recorder_dyn: Arc<dyn HostIoRecorder> = recorder.clone();
     orchestrator.set_host_io(provider, Some(recorder_dyn));
 
-    let mut package = ExtensionPackage {
+    let package = ExtensionPackage {
         extension_id: format!("{name}-e2e"),
         source: source.to_string(),
         source_file: None,
@@ -59,6 +51,7 @@ fn run_fixture_with_capabilities(
         capabilities: vec![
             "vm_dispatch".to_string(),
             "heap_allocate".to_string(),
+            "builtin".to_string(),
             "console".to_string(),
             "fs_read".to_string(),
             "fs_write".to_string(),
@@ -66,12 +59,6 @@ fn run_fixture_with_capabilities(
         version: "1.0.0".to_string(),
         metadata: BTreeMap::new(),
     };
-
-    package.capabilities.extend(
-        additional_capabilities
-            .iter()
-            .map(|capability| (*capability).to_string()),
-    );
 
     let result = orchestrator
         .execute(&package)
@@ -146,7 +133,7 @@ fn fixture_0038_writefilesync_roundtrips_binary_bytes_bd_zco6t() {
 /// host I/O, including lone surrogates, the BOM, and an ignored odd final byte.
 #[test]
 fn readfilesync_utf16_aliases_preserve_code_units_through_real_io() {
-    let (root, result) = run_fixture_with_capabilities(
+    let (root, result) = run_fixture(
         "fe_fs_utf16_exact",
         r#"
 const fs = require('fs');
@@ -163,7 +150,6 @@ for (const encoding of encodings) {
     console.log(Buffer.from(text, encoding).toString('hex'));
 }
 "#,
-        &["builtin"],
     );
 
     let expected = [

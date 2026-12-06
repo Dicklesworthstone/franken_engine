@@ -26,7 +26,15 @@ fn run(source: &str, root: &Path, caps: &[&str], lane: LaneChoice) -> Result<Run
         ..OrchestratorConfig::default()
     });
     runtime.set_host_io(provider, Some(recorder));
-    let mut capabilities = vec!["vm_dispatch", "heap_allocate", "builtin", "console"];
+    // `%StreamNextTick` schedules stream lifecycle turns through `builtin:ProcessNextTick`,
+    // which enforces explicit `timer` authority (matching `fs_streams.rs`).
+    let mut capabilities = vec![
+        "vm_dispatch",
+        "heap_allocate",
+        "builtin",
+        "console",
+        "timer",
+    ];
     capabilities.extend_from_slice(caps);
     let package = ExtensionPackage {
         extension_id: "file-read-lines".into(),

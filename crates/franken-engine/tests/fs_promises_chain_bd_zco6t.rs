@@ -55,6 +55,7 @@ fn run_fixture(name: &str, source: &str) -> (PathBuf, OrchestratorResult) {
         capabilities: vec![
             "vm_dispatch".to_string(),
             "heap_allocate".to_string(),
+            "builtin".to_string(),
             "console".to_string(),
             "fs_read".to_string(),
             "fs_write".to_string(),

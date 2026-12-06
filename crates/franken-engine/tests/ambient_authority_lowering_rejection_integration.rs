@@ -10,9 +10,13 @@ use std::fs;
 use std::path::Path;
 
 use frankenengine_engine::{
+    baseline_interpreter::{InterpreterConfig, InterpreterError, QuickJsLane, V8Lane},
+    capability::RuntimeCapability,
     effect_set::EffectKind,
     ir_contract::Ir0Module,
-    lowering_pipeline::{LoweringPipelineError, lower_ir0_to_ir1},
+    lowering_pipeline::{
+        LoweringContext, LoweringPipelineError, lower_ir0_to_ir1, lower_ir0_to_ir3,
+    },
     parser_api_stability::parse_module,
 };
 
@@ -120,16 +124,17 @@ fn specific_ambient_authority_patterns_rejected() {
         ("eval('console.log(1)')", Some(EffectKind::Eval)),
         // globalThis.process access
         ("globalThis.process", Some(EffectKind::EnvRead)),
-        // globalThis.fetch access
-        ("globalThis.fetch", Some(EffectKind::NetConnect)),
-        // globalThis.crypto access
-        ("globalThis.crypto", Some(EffectKind::RandomRead)),
         // Direct process access
         ("process.env", Some(EffectKind::EnvRead)),
         // Direct require access
         ("require('fs')", Some(EffectKind::FsRead)),
         // Cross-runtime Web/Deno/Bun ambient surfaces (bd-7fhp3)
         ("globalThis.WebSocket", Some(EffectKind::NetConnect)),
+        ("globalThis.XMLHttpRequest", Some(EffectKind::NetConnect)),
+        ("globalThis.EventSource", Some(EffectKind::NetConnect)),
+        ("globalThis.importScripts", Some(EffectKind::Eval)),
+        ("globalThis.sessionStorage", Some(EffectKind::FsRead)),
+        ("globalThis.indexedDB", Some(EffectKind::FsRead)),
         ("XMLHttpRequest", Some(EffectKind::NetConnect)),
         ("EventSource", Some(EffectKind::NetConnect)),
         ("Deno", Some(EffectKind::Global)),
@@ -139,11 +144,16 @@ fn specific_ambient_authority_patterns_rejected() {
         // Constant-folded computed string concatenation on globalThis (bd-7fhp3)
         ("globalThis['pro' + 'cess']", Some(EffectKind::EnvRead)),
         ("globalThis['req' + 'uire']", Some(EffectKind::FsRead)),
-        // Safe patterns that should NOT be rejected
+        // Safe patterns that should NOT be rejected at lowering time.
+        // Reading pure realm references `globalThis.fetch` (96bd528ff) and
+        // `globalThis.crypto` (5f0178f03) grants no authority; invoking them
+        // still fails closed with CapabilityDenied at runtime (verified below).
         ("console.log('hello')", None),
         ("Math.PI", None),
         ("JSON.stringify({})", None),
         ("globalThis.Array", None),
+        ("globalThis.fetch", None),
+        ("globalThis.crypto", None),
         (
             "((process) => process.platform)({ platform: 'linux' })",
             None,
@@ -255,5 +265,82 @@ fn ambient_authority_require_denial_carries_call_site_span() {
             );
         }
         other => panic!("Expected AmbientAuthorityViolation for require, got {other:?}"),
+    }
+}
+
+/// First-class `globalThis.fetch` (96bd528ff) and `globalThis.crypto`
+/// (5f0178f03) references lower cleanly because reading the pure realm binding
+/// grants no authority; invoking either surface (directly or via an alias, even
+/// wrapped in `try/catch`) MUST still fail closed with a fatal
+/// `InterpreterError::CapabilityDenied` when network or entropy capabilities
+/// are withheld.
+#[test]
+fn first_class_fetch_and_crypto_references_require_runtime_capabilities_on_invocation() {
+    let cases = [
+        (
+            "direct_fetch",
+            "try { globalThis.fetch('https://example.com'); } catch (e) { console.log('caught'); }",
+            "net:request",
+        ),
+        (
+            "aliased_fetch",
+            "try { const f = globalThis.fetch; f('https://example.com'); } catch (e) { console.log('caught'); }",
+            "net:request",
+        ),
+        (
+            "direct_crypto_random_uuid",
+            "try { globalThis.crypto.randomUUID(); } catch (e) { console.log('caught'); }",
+            "random_read",
+        ),
+        (
+            "aliased_crypto_get_random_values",
+            "try { const c = globalThis.crypto; c.getRandomValues(new Uint8Array(4)); } catch (e) { console.log('caught'); }",
+            "random_read",
+        ),
+    ];
+
+    for (label, source, expected_capability) in cases {
+        let tree = parse_module(source).expect("adversarial invocation should parse");
+        let ir0 = Ir0Module::from_syntax_tree(tree, label);
+        let ctx = LoweringContext::new("trace-ambient-rt", "dec-ambient-rt", "pol-ambient-rt");
+        let ir3 = lower_ir0_to_ir3(&ir0, &ctx)
+            .unwrap_or_else(|err| panic!("case `{label}` failed to lower: {err:?}"))
+            .ir3;
+
+        let mut quickjs_cfg = InterpreterConfig::quickjs_defaults();
+        let mut v8_cfg = InterpreterConfig::v8_defaults();
+        for cfg in [&mut quickjs_cfg, &mut v8_cfg] {
+            cfg.granted_capabilities = [
+                RuntimeCapability::VmDispatch,
+                RuntimeCapability::HeapAllocate,
+                RuntimeCapability::Builtin,
+                RuntimeCapability::Console,
+            ]
+            .into_iter()
+            .collect();
+        }
+
+        for (lane_name, result) in [
+            (
+                "quickjs",
+                QuickJsLane::with_config(quickjs_cfg).execute(&ir3, label),
+            ),
+            ("v8", V8Lane::with_config(v8_cfg).execute(&ir3, label)),
+        ] {
+            let err = result.expect_err(&format!(
+                "case `{label}` on `{lane_name}` must fail closed without {expected_capability} capability"
+            ));
+            match err {
+                InterpreterError::CapabilityDenied { capability } => {
+                    assert_eq!(
+                        capability, expected_capability,
+                        "case `{label}` on `{lane_name}` denied wrong capability"
+                    );
+                }
+                other => panic!(
+                    "case `{label}` on `{lane_name}` expected CapabilityDenied({expected_capability}), got {other:?}"
+                ),
+            }
+        }
     }
 }

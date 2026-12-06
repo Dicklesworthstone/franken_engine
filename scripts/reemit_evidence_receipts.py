@@ -196,7 +196,7 @@ def substitute(command: str, use_rch: bool = False, commit: str | None = None) -
         )
         rch_prefix = (
             f"rch exec --require-remote {overlay_args}-- env RUSTUP_TOOLCHAIN={toolchain} "
-            "CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0"
+            "CARGO_BUILD_JOBS=4 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0"
         )
         if "rch exec -- env " in cmd:
             cmd = cmd.replace("rch exec -- env ", f"{rch_prefix} ")
@@ -364,7 +364,14 @@ def run_command(
         tail = output.strip().splitlines()[-3:]
         return proc.returncode, "\n".join(tail), time.monotonic() - started, output
     except subprocess.TimeoutExpired as exc:
-        partial = (exc.stdout or "") + (exc.stderr or "")
+        def _as_text(chunk: str | bytes | None) -> str:
+            if chunk is None:
+                return ""
+            if isinstance(chunk, bytes):
+                return chunk.decode("utf-8", errors="replace")
+            return chunk
+
+        partial = _as_text(exc.stdout) + _as_text(exc.stderr)
         msg = f"TIMEOUT after {timeout}s"
         return 124, msg, time.monotonic() - started, f"{partial}\n{msg}"
 

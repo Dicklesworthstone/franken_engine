@@ -46,7 +46,13 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, "scripts")
-from reemit_evidence_receipts import WARM_TARGET, classify_failure, load_signatures, substitute
+from reemit_evidence_receipts import (
+    WARM_TARGET,
+    classify_failure,
+    load_signatures,
+    run_command,
+    substitute,
+)
 
 failures: list[str] = []
 
@@ -226,6 +232,13 @@ check(
 print("\nexit-code contract")
 check("regression exits 1", "if failed:\n        return 1" in src)
 check("infrastructure-only exits 3", "return 3 if blocked else 0" in src)
+to_code, to_tail, _, to_out = run_command("python3 -c 'import sys, time; sys.stdout.write(\"tick\\n\"); sys.stdout.flush(); time.sleep(5)'", timeout=1)
+to_kind, _ = classify_failure(to_code, to_out, sigs)
+check(
+    "TimeoutExpired handles bytes stdout/stderr without TypeError and classifies as infrastructure",
+    to_code == 124 and to_kind == "infrastructure" and "TIMEOUT after 1s" in to_tail,
+    f"code={to_code} kind={to_kind} tail={to_tail!r}",
+)
 
 print()
 if failures:

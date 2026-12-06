@@ -64,7 +64,7 @@
         "must_contain": "Deterministic replay for the declared high-severity inventory",
         "start_line": 141
       },
-      "verification_command": "rch exec -- env CARGO_TARGET_DIR=/tmp/rch_target_<agent> CARGO_INCREMENTAL=0 RUSTFLAGS=\"-C linker=cc -Clinker-features=-lld\" cargo test -p frankenengine-engine --features governance-surfaces --test deterministic_replay_integration --test counterfactual_replay_engine_integration"
+      "verification_command": "rch exec -- env CARGO_TARGET_DIR=/tmp/rch_target_<agent> CARGO_INCREMENTAL=0 RUSTFLAGS=\"-C linker=cc -Clinker-features=-lld\" cargo test -p frankenengine-engine --no-default-features --features governance-surfaces --test deterministic_replay_integration --test counterfactual_replay_engine_integration"
     },
     {
       "actual_wording_state": "observed",
@@ -317,7 +317,7 @@
         "must_contain": "`100%` deterministic replay coverage",
         "start_line": 60
       },
-      "verification_command": "./scripts/run_replay_coverage_metric_gate.sh ci && rch exec -- env CARGO_TARGET_DIR=/tmp/rch_target_<agent> CARGO_INCREMENTAL=0 RUSTFLAGS=\"-C linker=cc -Clinker-features=-lld\" cargo test -p frankenengine-engine --test deterministic_replay_integration frankenctl_compile_and_run_artifacts_are_deterministic_with_fixed_inputs"
+      "verification_command": "./scripts/run_replay_coverage_metric_gate.sh ci && rch exec -- env CARGO_TARGET_DIR=/tmp/rch_target_<agent> CARGO_INCREMENTAL=0 RUSTFLAGS=\"-C linker=cc -Clinker-features=-lld\" cargo test -p frankenengine-engine --no-default-features --test deterministic_replay_integration frankenctl_compile_and_run_artifacts_are_deterministic_with_fixed_inputs"
     },
     {
       "actual_wording_state": "target",

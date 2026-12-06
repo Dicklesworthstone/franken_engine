@@ -40,9 +40,9 @@ OBSERVED_CLAIMS = [
         "claim_id": "FE-CLAIM-003",
         "claim_scope": "replay",
         "original_artifact_path": "crates/franken-engine/src/counterfactual_replay_engine.rs",
-        "verification_command": "rch exec -- env CARGO_TARGET_DIR=/tmp/rch_target_<agent> CARGO_INCREMENTAL=0 RUSTFLAGS=\"-C linker=cc -Clinker-features=-lld\" cargo test -p frankenengine-engine --features governance-surfaces --test deterministic_replay_integration --test counterfactual_replay_engine_integration",
+        "verification_command": "rch exec -- env CARGO_TARGET_DIR=/tmp/rch_target_<agent> CARGO_INCREMENTAL=0 RUSTFLAGS=\"-C linker=cc -Clinker-features=-lld\" cargo test -p frankenengine-engine --no-default-features --features governance-surfaces --test deterministic_replay_integration --test counterfactual_replay_engine_integration",
         "replay_commands": [
-            "cargo test -p frankenengine-engine --features governance-surfaces --test deterministic_replay_integration --test counterfactual_replay_engine_integration"
+            "cargo test -p frankenengine-engine --no-default-features --features governance-surfaces --test deterministic_replay_integration --test counterfactual_replay_engine_integration"
         ]
     },
     {

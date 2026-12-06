@@ -1561,12 +1561,13 @@ fn lower_ir0_to_ir1_on_current_stack(
         None => ir0,
     };
     // An import of a core module with a `require` facade becomes that
-    // `require` (before the util rewrite, which builds `require('util')`).
+    // `require` (before the util rewrite, which builds `require('util')` and
+    // `require('fs')`).
     let imports_rewritten;
     let ir0 = match if preserve_esm_core_imports {
         None
     } else {
-        esm_core_imports::rewrite_core_module_imports(&ir0.tree)
+        esm_core_imports::rewrite_core_module_imports_with_fs(&ir0.tree, allow_fs_module_object)
     } {
         Some(tree) => {
             imports_rewritten = Ir0Module {
@@ -2287,8 +2288,15 @@ fn lower_ir0_to_ir1_on_current_stack(
                                         ),
                                     )
                             });
-                        let named_builtin_import =
-                            (module_source_matches(&import.source, is_fs_module_specifier)
+                        let complete_fs_named_import =
+                            module_source_matches(&import.source, is_fs_module_specifier)
+                                && !specifiers.is_empty()
+                                && specifiers.iter().all(|spec| {
+                                    matches!(
+                                        spec.import_name.as_str(),
+                                        "readFileSync" | "writeFileSync" | "readFile" | "writeFile"
+                                    )
+                                })
                                 && specifiers.iter().any(|spec| {
                                     binding_lookup.contains_key(&fs_named_import_sentinel(
                                         &spec.local_name,
@@ -2297,11 +2305,14 @@ fn lower_ir0_to_ir1_on_current_stack(
                                         &spec.local_name,
                                         "fs:write",
                                     ))
-                                }))
-                                || (module_source_matches(
-                                    &import.source,
-                                    is_fs_promises_module_specifier,
-                                ) && specifiers.iter().any(|spec| {
+                                });
+                        let complete_fs_promises_named_import =
+                            module_source_matches(&import.source, is_fs_promises_module_specifier)
+                                && !specifiers.is_empty()
+                                && specifiers.iter().all(|spec| {
+                                    matches!(spec.import_name.as_str(), "readFile" | "writeFile")
+                                })
+                                && specifiers.iter().any(|spec| {
                                     binding_lookup.contains_key(&fs_promises_named_import_sentinel(
                                         &spec.local_name,
                                         "fs:read",
@@ -2311,11 +2322,11 @@ fn lower_ir0_to_ir1_on_current_stack(
                                             "fs:write",
                                         ),
                                     )
-                                }))
-                                || (module_source_matches(
-                                    &import.source,
-                                    is_http_module_specifier,
-                                ) && specifiers.iter().any(|spec| {
+                                });
+                        let named_builtin_import = complete_fs_named_import
+                            || complete_fs_promises_named_import
+                            || (module_source_matches(&import.source, is_http_module_specifier)
+                                && specifiers.iter().any(|spec| {
                                     binding_lookup.contains_key(&http_named_import_sentinel(
                                         &spec.local_name,
                                         "builtin:HttpGet",
@@ -2327,10 +2338,8 @@ fn lower_ir0_to_ir1_on_current_stack(
                                         "builtin:HttpCreateServer",
                                     ))
                                 }))
-                                || (module_source_matches(
-                                    &import.source,
-                                    is_https_module_specifier,
-                                ) && specifiers.iter().any(|spec| {
+                            || (module_source_matches(&import.source, is_https_module_specifier)
+                                && specifiers.iter().any(|spec| {
                                     binding_lookup.contains_key(&http_named_import_sentinel(
                                         &spec.local_name,
                                         "net:request",
@@ -2339,16 +2348,14 @@ fn lower_ir0_to_ir1_on_current_stack(
                                         "net:client_request",
                                     ))
                                 }))
-                                || (module_source_matches(
-                                    &import.source,
-                                    is_events_module_specifier,
-                                ) && specifiers.iter().any(|spec| {
+                            || (module_source_matches(&import.source, is_events_module_specifier)
+                                && specifiers.iter().any(|spec| {
                                     binding_lookup.contains_key(&events_once_binding_sentinel(
                                         &spec.local_name,
                                     ))
                                 }))
-                                || complete_stream_named_import
-                                || complete_stream_promises_named_import;
+                            || complete_stream_named_import
+                            || complete_stream_promises_named_import;
                         if (module_source_matches(&import.source, is_stream_module_specifier)
                             || module_source_matches(
                                 &import.source,

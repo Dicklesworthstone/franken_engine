@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
+use frankenengine_engine::ast::ParseGoal;
 use frankenengine_engine::baseline_interpreter::LaneChoice;
 use frankenengine_engine::execution_orchestrator::{
     ExecutionOrchestrator, ExtensionPackage, LabFixtureExecutionOrchestratorExt, OrchestratorConfig,
@@ -19,12 +20,14 @@ fn run(
     source: &str,
     root: &Path,
     lane: LaneChoice,
+    parse_goal: ParseGoal,
 ) -> (Vec<String>, Vec<(HostIoRequest, HostIoOutcome)>) {
     let provider = Arc::new(SandboxedHostIo::with_root(root).expect("sandbox provider"));
     let transcript = Arc::new(InMemoryHostIoTranscript::recording());
     let recorder: Arc<dyn HostIoRecorder> = transcript.clone();
     let mut runtime = ExecutionOrchestrator::new(OrchestratorConfig {
         force_lane: Some(lane),
+        parse_goal,
         ..OrchestratorConfig::default()
     });
     runtime.set_host_io(provider, Some(recorder));
@@ -150,7 +153,7 @@ returned = true;
         ] {
             std::fs::write(root.path().join(path), b"abcdef").unwrap();
         }
-        let (mut output, entries) = run(source, root.path(), lane);
+        let (mut output, entries) = run(source, root.path(), lane, ParseGoal::Module);
         // The two deferred APIs need not complete in the same order. Each
         // asserts its own completion timing and the file state it observes.
         output.sort();
@@ -234,7 +237,7 @@ fs.promises.chmod('promise.txt', '600').then(function () {
         for path in ["direct.txt", "callback.txt", "promise.txt"] {
             std::fs::write(root.path().join(path), b"metadata").unwrap();
         }
-        let (output, entries) = run(source, root.path(), lane);
+        let (output, entries) = run(source, root.path(), lane, ParseGoal::Module);
         assert_eq!(
             output,
             [
@@ -327,7 +330,7 @@ fs.promises.open('zero.txt', 'w+').then(function (handle) {
     for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
         let root = tempfile::tempdir().expect("sandbox");
         std::fs::write(root.path().join("clock.txt"), b"clock").unwrap();
-        let (output, entries) = run(source, root.path(), lane);
+        let (output, entries) = run(source, root.path(), lane, ParseGoal::Module);
         assert_eq!(output, ["NOW true", "ZERO 0 384"]);
         let mut observed = Vec::new();
         for (request, _) in entries {
@@ -397,7 +400,7 @@ returned = true;
     for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
         let root = tempfile::tempdir().expect("sandbox");
         std::fs::write(root.path().join("input.txt"), b"abcdef").unwrap();
-        let (output, entries) = run(source, root.path(), lane);
+        let (output, entries) = run(source, root.path(), lane, ParseGoal::Module);
         assert_eq!(
             output,
             [
@@ -475,7 +478,7 @@ fs.promises.open('owned.txt', 'w+').then(function (value) {
 "#;
     for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
         let root = tempfile::tempdir().expect("sandbox");
-        let (output, entries) = run(source, root.path(), lane);
+        let (output, entries) = run(source, root.path(), lane, ParseGoal::Script);
         assert_eq!(
             output,
             [
@@ -533,7 +536,7 @@ fs.promises.writeFile('owned.txt', 'must not overwrite', { flag: 'wx' }).catch(f
 "#;
     for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
         let root = tempfile::tempdir().expect("sandbox");
-        let (output, entries) = run(source, root.path(), lane);
+        let (output, entries) = run(source, root.path(), lane, ParseGoal::Script);
         assert_eq!(
             output,
             [
@@ -601,7 +604,7 @@ returned = true;
     for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
         let root = tempfile::tempdir().expect("sandbox");
         std::fs::write(root.path().join("owned.txt"), b"original").unwrap();
-        let (output, entries) = run(source, root.path(), lane);
+        let (output, entries) = run(source, root.path(), lane, ParseGoal::Module);
         assert_eq!(
             output,
             [

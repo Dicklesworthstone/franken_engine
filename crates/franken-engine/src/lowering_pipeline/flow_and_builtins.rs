@@ -7272,79 +7272,538 @@ pub(super) fn fs_named_import_sentinel(local_name: &str, capability: &str) -> St
     format!("\0fsnamed\0{capability}\0{local_name}")
 }
 
-/// Confirmed fs *namespace/default* ESM import aliases (bd-1xl17.b): a local
-/// bound via `import * as <local> from 'node:fs'` or `import <local> from
-/// 'node:fs'` that is actually used as `<local>.readFileSync/writeFileSync(...)`
-/// at a top-level program position. These reuse the SAME member-call recognizer
-/// and [`fs_module_alias_sentinel`] as the require-binding form (bd-1xl17.a), so
-/// the call sites need no additional handling. Gated on usage so a bare/unused fs
-/// import keeps its current (runtime module-load) behavior — the fail-closed
-/// analogue of the `require`-binding ambient-denial contract.
-pub(super) fn confirmed_fs_namespace_import_aliases(body: &[Statement]) -> BTreeSet<String> {
-    let mut candidates = BTreeSet::new();
-    for stmt in body {
-        if let Statement::Import(import) = stmt
-            && import.import_attributes.is_empty()
-            && module_source_matches(&import.source, is_fs_module_specifier)
-        {
+fn is_primitive_fs_option(expr: &Expression) -> bool {
+    matches!(
+        expr,
+        Expression::UndefinedLiteral | Expression::NullLiteral | Expression::StringLiteral(_)
+    )
+}
+
+fn is_valid_legacy_fs_named_call(import_name: &str, arguments: &[Expression]) -> bool {
+    if arguments
+        .iter()
+        .any(|arg| matches!(arg, Expression::SpreadElement(_)))
+    {
+        return false;
+    }
+    match import_name {
+        "readFileSync" => {
+            (1..=2).contains(&arguments.len())
+                && arguments.get(1).is_none_or(is_primitive_fs_option)
+        }
+        "writeFileSync" => {
+            (2..=3).contains(&arguments.len())
+                && arguments.get(2).is_none_or(is_primitive_fs_option)
+        }
+        "readFile" => {
+            arguments.len() == 2 || (arguments.len() == 3 && is_primitive_fs_option(&arguments[1]))
+        }
+        "writeFile" => {
+            arguments.len() == 3 && !matches!(arguments[2], Expression::ObjectLiteral(_))
+        }
+        _ => false,
+    }
+}
+
+fn is_valid_legacy_fs_promises_named_call(import_name: &str, arguments: &[Expression]) -> bool {
+    if arguments
+        .iter()
+        .any(|arg| matches!(arg, Expression::SpreadElement(_)))
+    {
+        return false;
+    }
+    match import_name {
+        "readFile" => {
+            (1..=2).contains(&arguments.len())
+                && arguments.get(1).is_none_or(is_primitive_fs_option)
+        }
+        "writeFile" => arguments.len() == 2,
+        _ => false,
+    }
+}
+
+fn is_valid_legacy_fs_namespace_method_call(method: &str, arguments: &[Expression]) -> bool {
+    if arguments
+        .iter()
+        .any(|arg| matches!(arg, Expression::SpreadElement(_)))
+    {
+        return false;
+    }
+    if matches!(method, "readFile" | "writeFile") {
+        return is_valid_legacy_fs_named_call(method, arguments);
+    }
+    let Some(spec) = fs_sync_builtin_spec(method) else {
+        return false;
+    };
+    spec.accepts_arity(arguments.len())
+        && (!matches!(method, "readFileSync" | "readdirSync")
+            || arguments.get(1).is_none_or(is_primitive_fs_option))
+        && (!matches!(method, "writeFileSync" | "appendFileSync")
+            || arguments.get(2).is_none_or(is_primitive_fs_option))
+}
+
+fn is_valid_legacy_fs_promises_namespace_method_call(
+    method: &str,
+    arguments: &[Expression],
+) -> bool {
+    if arguments
+        .iter()
+        .any(|arg| matches!(arg, Expression::SpreadElement(_)))
+    {
+        return false;
+    }
+    match method {
+        "readFile" | "readdir" | "mkdir" => {
+            (1..=2).contains(&arguments.len())
+                && arguments.get(1).is_none_or(is_primitive_fs_option)
+        }
+        "writeFile" => arguments.len() == 2,
+        _ => false,
+    }
+}
+
+#[derive(Default)]
+struct FsLegacyBindingUse {
+    is_promises: bool,
+    import_name: String,
+    valid_uses: usize,
+    invalid_or_escaped: bool,
+}
+
+struct FsLegacyEsmUses {
+    scopes: Vec<BTreeSet<String>>,
+    named: BTreeMap<String, FsLegacyBindingUse>,
+    namespaces: BTreeMap<String, FsLegacyBindingUse>,
+    assignment_target: bool,
+}
+
+impl FsLegacyEsmUses {
+    fn analyze(body: &[Statement]) -> Self {
+        let mut named = BTreeMap::new();
+        let mut namespaces = BTreeMap::new();
+        for stmt in body {
+            let Statement::Import(import) = stmt else {
+                continue;
+            };
+            if !import.import_attributes.is_empty() {
+                continue;
+            }
+            let is_promises = if module_source_matches(&import.source, is_fs_module_specifier) {
+                false
+            } else if module_source_matches(&import.source, is_fs_promises_module_specifier) {
+                true
+            } else {
+                continue;
+            };
             match &import.clause {
                 ImportClause::Namespace { local } | ImportClause::Default { local } => {
-                    candidates.insert(local.clone());
+                    namespaces.insert(
+                        local.clone(),
+                        FsLegacyBindingUse {
+                            is_promises,
+                            import_name: String::new(),
+                            valid_uses: 0,
+                            invalid_or_escaped: false,
+                        },
+                    );
+                }
+                ImportClause::Named { specifiers } => {
+                    for spec in specifiers {
+                        named.insert(
+                            spec.local_name.clone(),
+                            FsLegacyBindingUse {
+                                is_promises,
+                                import_name: spec.import_name.clone(),
+                                valid_uses: 0,
+                                invalid_or_escaped: false,
+                            },
+                        );
+                    }
                 }
                 _ => {}
             }
         }
+        let mut walker = Self {
+            scopes: Vec::new(),
+            named,
+            namespaces,
+            assignment_target: false,
+        };
+        if walker.named.is_empty() && walker.namespaces.is_empty() {
+            return walker;
+        }
+        for stmt in body {
+            if let Statement::Export(export) = stmt
+                && let ExportKind::NamedClause(clause) = &export.kind
+                && clause.source().is_none()
+            {
+                for (local, _) in parse_named_export_clause_bindings(clause.canonical_head()) {
+                    if let Some(entry) = walker.named.get_mut(&local) {
+                        entry.invalid_or_escaped = true;
+                    }
+                    if let Some(entry) = walker.namespaces.get_mut(&local) {
+                        entry.invalid_or_escaped = true;
+                    }
+                }
+            }
+        }
+        let mut cloned_body = body.to_vec();
+        let _ = with_statement::Walk::statements(&mut walker, &mut cloned_body);
+        walker
     }
-    let mut used = BTreeSet::new();
-    for name in &candidates {
-        let single: BTreeSet<String> = std::iter::once(name.clone()).collect();
-        if body.iter().any(|stmt| {
-            timers_scan_statement_deep(stmt, &|candidate| {
-                is_fs_alias_constant_member(candidate, &single)
-                    || matches!(candidate,
-                        Expression::Call { callee, .. } | Expression::OptionalCall { callee, .. }
-                            if is_fs_alias_method_callee(callee, &single))
-            })
-        }) {
-            used.insert(name.clone());
+
+    fn scoped(
+        &mut self,
+        names: BTreeSet<String>,
+        walk: impl FnOnce(&mut Self) -> with_statement::Outcome,
+    ) -> with_statement::Outcome {
+        self.scopes.push(names);
+        let outcome = walk(self);
+        self.scopes.pop();
+        outcome
+    }
+
+    fn shadowed(&self, name: &str) -> bool {
+        self.scopes.iter().any(|scope| scope.contains(name))
+    }
+
+    fn invalidate_all(&mut self) {
+        for entry in self.named.values_mut() {
+            entry.invalid_or_escaped = true;
+        }
+        for entry in self.namespaces.values_mut() {
+            entry.invalid_or_escaped = true;
         }
     }
-    used
+
+    fn import_handled_by_legacy_oneshot(&self, import: &crate::ast::ImportDeclaration) -> bool {
+        if !import.import_attributes.is_empty() {
+            return false;
+        }
+        let is_promises = if module_source_matches(&import.source, is_fs_module_specifier) {
+            false
+        } else if module_source_matches(&import.source, is_fs_promises_module_specifier) {
+            true
+        } else {
+            return false;
+        };
+        match &import.clause {
+            ImportClause::Namespace { local } | ImportClause::Default { local } => self
+                .namespaces
+                .get(local)
+                .is_some_and(|entry| !entry.invalid_or_escaped && entry.valid_uses > 0),
+            ImportClause::Named { specifiers } => {
+                if specifiers.is_empty() {
+                    return false;
+                }
+                let mut any_called = false;
+                for spec in specifiers {
+                    let supported = if is_promises {
+                        matches!(spec.import_name.as_str(), "readFile" | "writeFile")
+                    } else {
+                        matches!(
+                            spec.import_name.as_str(),
+                            "readFileSync" | "writeFileSync" | "readFile" | "writeFile"
+                        )
+                    };
+                    if !supported {
+                        return false;
+                    }
+                    let Some(entry) = self.named.get(&spec.local_name) else {
+                        return false;
+                    };
+                    if entry.invalid_or_escaped {
+                        return false;
+                    }
+                    if entry.valid_uses > 0 {
+                        any_called = true;
+                    }
+                }
+                any_called
+            }
+            _ => false,
+        }
+    }
+}
+
+impl with_statement::Walk for FsLegacyEsmUses {
+    fn block(&mut self, statements: &mut [Statement]) -> with_statement::Outcome {
+        let mut names = BTreeSet::new();
+        with_statement::lexical_names(statements, &mut names);
+        self.scoped(names, |walker| {
+            with_statement::Walk::statements(walker, statements)
+        })
+    }
+
+    fn catch_clause(&mut self, clause: &mut crate::ast::CatchClause) -> with_statement::Outcome {
+        let mut names: BTreeSet<String> = clause.parameter.iter().cloned().collect();
+        with_statement::lexical_names(&clause.body.body, &mut names);
+        self.scoped(names, |walker| {
+            with_statement::Walk::statements(walker, &mut clause.body.body)
+        })
+    }
+
+    fn switch_cases(&mut self, cases: &mut [crate::ast::SwitchCase]) -> with_statement::Outcome {
+        let mut names = BTreeSet::new();
+        for case in cases.iter() {
+            with_statement::lexical_names(&case.consequent, &mut names);
+        }
+        self.scoped(names, |walker| {
+            with_statement::walk_switch_cases(walker, cases)
+        })
+    }
+
+    fn function(&mut self, function: with_statement::FunctionParts<'_>) -> with_statement::Outcome {
+        let mut names = BTreeSet::new();
+        names.extend(function.own_name.map(str::to_string));
+        for param in function.params.iter() {
+            names.extend(
+                param
+                    .pattern
+                    .binding_names()
+                    .into_iter()
+                    .map(str::to_string),
+            );
+        }
+        if let with_statement::FunctionBody::Block(block) = &function.body {
+            with_statement::var_names(&block.body, &mut names);
+            with_statement::lexical_names(&block.body, &mut names);
+        }
+        self.scoped(names, |walker| {
+            with_statement::walk_function(walker, function)
+        })
+    }
+
+    fn statement(&mut self, statement: &mut Statement) -> with_statement::Outcome {
+        if matches!(statement, Statement::With(_)) {
+            self.invalidate_all();
+            return Ok(());
+        }
+        let names = |pattern: &BindingPattern| {
+            pattern
+                .binding_names()
+                .into_iter()
+                .map(str::to_string)
+                .collect::<BTreeSet<_>>()
+        };
+        let head = match &*statement {
+            Statement::For(for_stmt) => match for_stmt.init.as_deref() {
+                Some(Statement::VariableDeclaration(declaration)) => declaration
+                    .declarations
+                    .iter()
+                    .flat_map(|declarator| names(&declarator.pattern))
+                    .collect(),
+                _ => BTreeSet::new(),
+            },
+            Statement::ForIn(for_in) if for_in.binding_kind.is_some() => names(&for_in.binding),
+            Statement::ForOf(for_of) if for_of.binding_kind.is_some() => names(&for_of.binding),
+            _ => BTreeSet::new(),
+        };
+        if head.is_empty() {
+            with_statement::walk_statement(self, statement)
+        } else {
+            self.scoped(head, |walker| {
+                with_statement::walk_statement(walker, statement)
+            })
+        }
+    }
+
+    fn class(
+        &mut self,
+        name: Option<&str>,
+        super_class: Option<&mut Expression>,
+        body: &mut [MethodDefinition],
+    ) -> with_statement::Outcome {
+        let names: BTreeSet<String> = name.map(str::to_string).into_iter().collect();
+        self.scoped(names, |walker| {
+            with_statement::walk_class(walker, super_class, body)
+        })
+    }
+
+    fn expression(&mut self, expression: &mut Expression) -> with_statement::Outcome {
+        let is_target = self.assignment_target;
+        self.assignment_target = false;
+        if let Expression::Assignment { left, right, .. } = expression {
+            self.assignment_target = true;
+            let outcome = self.expression(left);
+            self.assignment_target = false;
+            outcome?;
+            return self.expression(right);
+        }
+        if let Expression::Unary {
+            operator: UnaryOperator::Delete | UnaryOperator::StrictDelete,
+            argument,
+        } = expression
+        {
+            self.assignment_target = true;
+            let outcome = self.expression(argument);
+            self.assignment_target = false;
+            return outcome;
+        }
+        if !is_target
+            && let Expression::Member {
+                object,
+                property: const_prop,
+                computed: false,
+                ..
+            } = expression
+            && let Expression::Member {
+                object: fs_obj,
+                property: constants_prop,
+                computed: false,
+                ..
+            } = object.as_ref()
+            && well_formed_static_name(constants_prop) == Some("constants")
+            && matches!(
+                well_formed_static_name(const_prop),
+                Some("F_OK" | "R_OK" | "W_OK" | "X_OK")
+            )
+            && let Expression::Identifier(local) = fs_obj.as_ref()
+            && !self.shadowed(local)
+            && let Some(entry) = self.namespaces.get_mut(local)
+            && !entry.is_promises
+        {
+            entry.valid_uses += 1;
+            return Ok(());
+        }
+        if !is_target
+            && let Expression::Call {
+                callee, arguments, ..
+            } = expression
+        {
+            if let Expression::Identifier(local) = callee.as_ref()
+                && !self.shadowed(local)
+                && self.named.contains_key(local)
+            {
+                let local = local.clone();
+                for arg in arguments.iter_mut() {
+                    self.expression(arg)?;
+                }
+                if let Some(entry) = self.named.get_mut(&local) {
+                    let valid = if entry.is_promises {
+                        is_valid_legacy_fs_promises_named_call(&entry.import_name, arguments)
+                    } else {
+                        is_valid_legacy_fs_named_call(&entry.import_name, arguments)
+                    };
+                    if valid {
+                        entry.valid_uses += 1;
+                    } else {
+                        entry.invalid_or_escaped = true;
+                    }
+                }
+                return Ok(());
+            }
+            if let Expression::Member {
+                object,
+                property,
+                computed: false,
+                ..
+            } = callee.as_ref()
+                && let Expression::Identifier(local) = object.as_ref()
+                && !self.shadowed(local)
+                && self.namespaces.contains_key(local)
+            {
+                let local = local.clone();
+                let method = well_formed_static_name(property).map(str::to_string);
+                for arg in arguments.iter_mut() {
+                    self.expression(arg)?;
+                }
+                if let Some(entry) = self.namespaces.get_mut(&local) {
+                    let valid = method.as_deref().is_some_and(|method| {
+                        if entry.is_promises {
+                            is_valid_legacy_fs_promises_namespace_method_call(method, arguments)
+                        } else {
+                            is_valid_legacy_fs_namespace_method_call(method, arguments)
+                        }
+                    });
+                    if valid {
+                        entry.valid_uses += 1;
+                    } else {
+                        entry.invalid_or_escaped = true;
+                    }
+                }
+                return Ok(());
+            }
+        }
+        if let Expression::Identifier(name) = expression
+            && !self.shadowed(name)
+        {
+            if let Some(entry) = self.named.get_mut(name) {
+                entry.invalid_or_escaped = true;
+            }
+            if let Some(entry) = self.namespaces.get_mut(name) {
+                entry.invalid_or_escaped = true;
+            }
+            return Ok(());
+        }
+        with_statement::walk_expression(self, expression)
+    }
+}
+
+/// True when `import` (targeting `'fs'` / `'node:fs'` / `'fs/promises'` /
+/// `'node:fs/promises'`) is completely and soundly handled by the lightweight
+/// one-shot ESM direct-call lowering (no option objects, no unsupported exports,
+/// no escaping value uses).
+pub(super) fn fs_import_handled_by_legacy_oneshot(
+    body: &[Statement],
+    import: &crate::ast::ImportDeclaration,
+) -> bool {
+    FsLegacyEsmUses::analyze(body).import_handled_by_legacy_oneshot(import)
+}
+
+/// Confirmed fs *namespace/default* ESM import aliases (bd-1xl17.b): a local
+/// bound via `import * as <local> from 'node:fs'` or `import <local> from
+/// 'node:fs'` whose every unshadowed use in `body` is a compatible one-shot
+/// `<local>.readFileSync/writeFileSync/readFile/writeFile(...)` call or
+/// `<local>.constants.<F_OK|R_OK|W_OK|X_OK>` read. Gated on usage so a
+/// bare/unused fs import keeps its fail-closed runtime module-load behavior.
+pub(super) fn confirmed_fs_namespace_import_aliases(body: &[Statement]) -> BTreeSet<String> {
+    let uses = FsLegacyEsmUses::analyze(body);
+    let mut confirmed = BTreeSet::new();
+    for stmt in body {
+        if let Statement::Import(import) = stmt
+            && module_source_matches(&import.source, is_fs_module_specifier)
+            && uses.import_handled_by_legacy_oneshot(import)
+            && let ImportClause::Namespace { local } | ImportClause::Default { local } =
+                &import.clause
+        {
+            confirmed.insert(local.clone());
+        }
+    }
+    confirmed
 }
 
 /// Confirmed fs *named* ESM imports (bd-1xl17.b): `import { readFileSync[,
-/// writeFileSync] } from 'node:fs'` (incl. `as` renames) whose local binding is
-/// used as a direct call `<local>(...)` at a top-level program position. Returns
-/// a map local-name -> fs capability ("fs:read"/"fs:write"). Recorded as
-/// NUL-sentinels (see [`fs_named_import_sentinel`]) and gated on usage, exactly
-/// like the binding/namespace forms.
+/// writeFileSync, readFile, writeFile] } from 'node:fs'` (incl. `as` renames)
+/// where EVERY specifier in the import statement is in the one-shot set, every
+/// unshadowed use is a compatible direct call (no option objects, no spread, no
+/// escaping value reference), and at least one specifier is called.
 pub(super) fn confirmed_fs_named_imports(body: &[Statement]) -> BTreeMap<String, &'static str> {
-    let mut candidates: BTreeMap<String, &'static str> = BTreeMap::new();
+    let uses = FsLegacyEsmUses::analyze(body);
+    let mut confirmed: BTreeMap<String, &'static str> = BTreeMap::new();
     for stmt in body {
         if let Statement::Import(import) = stmt
-            && import.import_attributes.is_empty()
             && module_source_matches(&import.source, is_fs_module_specifier)
+            && uses.import_handled_by_legacy_oneshot(import)
             && let ImportClause::Named { specifiers } = &import.clause
         {
             for spec in specifiers {
+                let Some(entry) = uses.named.get(&spec.local_name) else {
+                    continue;
+                };
+                if entry.valid_uses == 0 {
+                    continue;
+                }
                 let capability = match spec.import_name.as_str() {
-                    // sync forms (bd-1xl17.b)
-                    "readFileSync" => "fs:read",
-                    "writeFileSync" => "fs:write",
-                    // async callback forms (bd-201vt) — same fs: capability; the
-                    // trailing callback closure is detected at dispatch.
-                    "readFile" => "fs:read",
-                    "writeFile" => "fs:write",
+                    "readFileSync" | "readFile" => "fs:read",
+                    "writeFileSync" | "writeFile" => "fs:write",
                     _ => continue,
                 };
-                candidates.insert(spec.local_name.clone(), capability);
+                confirmed.insert(spec.local_name.clone(), capability);
             }
         }
     }
-    candidates
-        .into_iter()
-        .filter(|(local, _)| body_deep_contains_fs_named_call(body, local))
-        .collect()
+    confirmed
 }
 
 /// bd-rmaze: confirmed *destructured CJS* sync-fs requires — `const {
@@ -7496,27 +7955,31 @@ pub(super) fn fs_promises_named_import_sentinel(local_name: &str, capability: &s
 pub(super) fn confirmed_fs_promises_named_imports(
     body: &[Statement],
 ) -> BTreeMap<String, &'static str> {
-    let mut candidates: BTreeMap<String, &'static str> = BTreeMap::new();
+    let uses = FsLegacyEsmUses::analyze(body);
+    let mut confirmed: BTreeMap<String, &'static str> = BTreeMap::new();
     for stmt in body {
         if let Statement::Import(import) = stmt
-            && import.import_attributes.is_empty()
             && module_source_matches(&import.source, is_fs_promises_module_specifier)
+            && uses.import_handled_by_legacy_oneshot(import)
             && let ImportClause::Named { specifiers } = &import.clause
         {
             for spec in specifiers {
+                let Some(entry) = uses.named.get(&spec.local_name) else {
+                    continue;
+                };
+                if entry.valid_uses == 0 {
+                    continue;
+                }
                 let capability = match spec.import_name.as_str() {
                     "readFile" => "fs:read",
                     "writeFile" => "fs:write",
                     _ => continue,
                 };
-                candidates.insert(spec.local_name.clone(), capability);
+                confirmed.insert(spec.local_name.clone(), capability);
             }
         }
     }
-    candidates
-        .into_iter()
-        .filter(|(local, _)| body_deep_contains_fs_named_call(body, local))
-        .collect()
+    confirmed
 }
 
 /// Recognize a direct call to an fs/promises *named import* —
@@ -7678,34 +8141,19 @@ pub(super) fn confirmed_fs_promises_module_aliases(
 pub(super) fn confirmed_fs_promises_namespace_import_aliases(
     body: &[Statement],
 ) -> BTreeSet<String> {
-    let mut candidates = BTreeSet::new();
+    let uses = FsLegacyEsmUses::analyze(body);
+    let mut confirmed = BTreeSet::new();
     for stmt in body {
         if let Statement::Import(import) = stmt
-            && import.import_attributes.is_empty()
             && module_source_matches(&import.source, is_fs_promises_module_specifier)
+            && uses.import_handled_by_legacy_oneshot(import)
+            && let ImportClause::Namespace { local } | ImportClause::Default { local } =
+                &import.clause
         {
-            match &import.clause {
-                ImportClause::Namespace { local } | ImportClause::Default { local } => {
-                    candidates.insert(local.clone());
-                }
-                _ => {}
-            }
+            confirmed.insert(local.clone());
         }
     }
-    let mut used = BTreeSet::new();
-    for name in &candidates {
-        let single: BTreeSet<String> = std::iter::once(name.clone()).collect();
-        if body.iter().any(|stmt| {
-            timers_scan_statement_deep(stmt, &|candidate| {
-                matches!(candidate,
-                    Expression::Call { callee, .. } | Expression::OptionalCall { callee, .. }
-                        if is_fs_promises_alias_method_callee(callee, &single))
-            })
-        }) {
-            used.insert(name.clone());
-        }
-    }
-    used
+    confirmed
 }
 
 /// Recognize an fs/promises read/write member call — inline

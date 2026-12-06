@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
+use frankenengine_engine::ast::ParseGoal;
 use frankenengine_engine::baseline_interpreter::LaneChoice;
 use frankenengine_engine::execution_orchestrator::{
     ExecutionOrchestrator, ExtensionPackage, LabFixtureExecutionOrchestratorExt, OrchestratorConfig,
@@ -20,12 +21,13 @@ struct Execution {
     entries: Vec<(HostIoRequest, HostIoOutcome)>,
 }
 
-fn run(source: &str, root: &Path, lane: LaneChoice) -> Execution {
+fn run(source: &str, root: &Path, lane: LaneChoice, parse_goal: ParseGoal) -> Execution {
     let provider = Arc::new(SandboxedHostIo::with_root(root).expect("sandbox provider"));
     let transcript = Arc::new(InMemoryHostIoTranscript::recording());
     let recorder: Arc<dyn HostIoRecorder> = transcript.clone();
     let mut runtime = ExecutionOrchestrator::new(OrchestratorConfig {
         force_lane: Some(lane),
+        parse_goal,
         ..OrchestratorConfig::default()
     });
     runtime.set_host_io(provider, Some(recorder));
@@ -94,7 +96,7 @@ returned = true;
     for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
         let root = tempfile::tempdir().expect("sandbox");
         std::fs::write(root.path().join("input.txt"), b"abcdef").unwrap();
-        let execution = run(source, root.path(), lane);
+        let execution = run(source, root.path(), lane, ParseGoal::Module);
         assert_eq!(
             execution.output,
             [
@@ -180,7 +182,7 @@ fs.promises.open('owned.txt', 'w').then(function (value) {
 "#;
     for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
         let root = tempfile::tempdir().expect("sandbox");
-        let execution = run(source, root.path(), lane);
+        let execution = run(source, root.path(), lane, ParseGoal::Script);
         assert_eq!(
             execution.output,
             ["OWNED 1 bigint 5 true", "CLOSED EBADF fstat"]

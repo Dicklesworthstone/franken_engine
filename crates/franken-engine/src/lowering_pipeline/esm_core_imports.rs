@@ -45,7 +45,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::util_module::scoped_walk;
 use super::with_statement::{
-    FunctionBody, FunctionParts, Outcome, Walk, lexical_names, var_names, walk_expression,
+    FunctionBody, FunctionParts, Outcome, Search, Walk, lexical_names, var_names, walk_expression,
     walk_function, walk_statement, walk_switch_cases,
 };
 use crate::ast::{
@@ -101,16 +101,62 @@ const ALIAS_PREFIX: &str = "%core_import_";
 /// The hidden locals a re-export declares.
 const REEXPORT_PREFIX: &str = "%core_reexport_";
 
+fn is_fs_or_promises_module(module: &str) -> bool {
+    matches!(module, "fs" | "fs/promises")
+}
+
 /// The module a core module specifier names, without `node:`, when the
 /// rewrite handles it.
-fn handled_module(specifier: &str) -> Option<&str> {
+fn handled_module(specifier: &str, include_fs: bool) -> Option<&str> {
     let module = specifier.strip_prefix("node:").unwrap_or(specifier);
-    (FACADE_MODULES.contains(&module) || GLOBAL_EXPORTS.iter().any(|(name, _)| *name == module))
-        .then_some(module)
+    (FACADE_MODULES.contains(&module)
+        || GLOBAL_EXPORTS.iter().any(|(name, _)| *name == module)
+        || (include_fs && is_fs_or_promises_module(module)))
+    .then_some(module)
+}
+
+fn import_has_referenced_binding(
+    import: &ImportDeclaration,
+    referenced: &BTreeSet<String>,
+) -> bool {
+    import
+        .clause
+        .binding_names()
+        .into_iter()
+        .any(|name| referenced.contains(name))
+}
+
+fn has_fs_require_call(body: &[Statement]) -> bool {
+    const FS_REQUIRE_SEARCH: Search = Search {
+        statement: |_| false,
+        expression: |expression| {
+            let Expression::Call {
+                callee, arguments, ..
+            } = expression
+            else {
+                return false;
+            };
+            matches!(callee.as_ref(), Expression::Identifier(name) if name == "require")
+                && matches!(
+                    arguments.as_slice(),
+                    [Expression::StringLiteral(specifier)]
+                        if specifier.as_str().is_some_and(|spec| {
+                            super::is_fs_module_specifier(spec)
+                                || super::is_fs_promises_module_specifier(spec)
+                        })
+                )
+        },
+    };
+    body.iter()
+        .any(|statement| FS_REQUIRE_SEARCH.in_statement(statement))
 }
 
 /// The module an import of a core module names, when the rewrite handles it.
-fn rewritten_module(statement: &Statement) -> Option<&str> {
+fn rewritten_module<'a>(
+    statement: &'a Statement,
+    include_fs: bool,
+    referenced: Option<&BTreeSet<String>>,
+) -> Option<&'a str> {
     let Statement::Import(import) = statement else {
         return None;
     };
@@ -119,7 +165,17 @@ fn rewritten_module(statement: &Statement) -> Option<&str> {
     if !import.import_attributes.is_empty() {
         return None;
     }
-    let module = handled_module(import.source.as_str()?)?;
+    let module = handled_module(import.source.as_str()?, include_fs)?;
+    if is_fs_or_promises_module(module) {
+        if matches!(import.clause, ImportClause::SideEffect) {
+            return None;
+        }
+        if let Some(referenced) = referenced
+            && !import_has_referenced_binding(import, referenced)
+        {
+            return None;
+        }
+    }
     let all_published = match &import.clause {
         ImportClause::SideEffect
         | ImportClause::Default { .. }
@@ -139,6 +195,7 @@ fn rewritten_module(statement: &Statement) -> Option<&str> {
 /// left as it is.
 fn reexported_module(
     statement: &Statement,
+    include_fs: bool,
 ) -> Option<(&ExportDeclaration, &NamedExportClause, &str)> {
     let Statement::Export(export) = statement else {
         return None;
@@ -153,7 +210,7 @@ fn reexported_module(
     if !(head.starts_with('{') || head.starts_with("* as ")) {
         return None;
     }
-    let module = handled_module(clause.source()?.as_str()?)?;
+    let module = handled_module(clause.source()?.as_str()?, include_fs)?;
     if !head.starts_with("* as ")
         && !super::parse_named_export_clause_bindings(head)
             .into_iter()
@@ -162,6 +219,35 @@ fn reexported_module(
         return None;
     }
     Some((export, clause, module))
+}
+
+fn should_rewrite_fs_imports(body: &[Statement], referenced: &BTreeSet<String>) -> bool {
+    let mut candidate_imports = Vec::new();
+    let mut has_fs_reexport = false;
+    for statement in body {
+        if let Statement::Import(import) = statement
+            && rewritten_module(statement, true, Some(referenced))
+                .is_some_and(is_fs_or_promises_module)
+        {
+            candidate_imports.push(import);
+        } else if reexported_module(statement, true)
+            .is_some_and(|(_, _, module)| is_fs_or_promises_module(module))
+        {
+            has_fs_reexport = true;
+        }
+    }
+    if has_fs_reexport {
+        return true;
+    }
+    if candidate_imports.is_empty() {
+        return false;
+    }
+    if has_fs_require_call(body) {
+        return true;
+    }
+    candidate_imports
+        .iter()
+        .any(|import| !super::fs_import_handled_by_legacy_oneshot(body, import))
 }
 
 fn is_global_export(module: &str, name: &str) -> bool {
@@ -201,12 +287,26 @@ fn has_private_package_import(statement: &Statement) -> bool {
 /// none, uses `#...` package-imports (which may alias native core modules and
 /// must share their runtime namespace/default identity), or binds `require`
 /// itself.
+#[cfg(test)]
 pub(super) fn rewrite_core_module_imports(tree: &SyntaxTree) -> Option<SyntaxTree> {
+    rewrite_core_module_imports_with_fs(tree, false)
+}
+
+/// Same as [`rewrite_core_module_imports`], and when `allow_fs_module_object`
+/// is true also routes used standalone `'fs'` / `'node:fs'` / `'fs/promises'` /
+/// `'node:fs/promises'` ESM imports and re-exports that exceed the lightweight
+/// one-shot recognizer (or share the module with `require('fs')`) through the
+/// shared `%fs_module` lowering path.
+pub(super) fn rewrite_core_module_imports_with_fs(
+    tree: &SyntaxTree,
+    allow_fs_module_object: bool,
+) -> Option<SyntaxTree> {
     if tree.body.iter().any(has_private_package_import) {
         return None;
     }
     if !tree.body.iter().any(|statement| {
-        rewritten_module(statement).is_some() || reexported_module(statement).is_some()
+        rewritten_module(statement, allow_fs_module_object, None).is_some()
+            || reexported_module(statement, allow_fs_module_object).is_some()
     }) {
         return None;
     }
@@ -228,7 +328,17 @@ pub(super) fn rewrite_core_module_imports(tree: &SyntaxTree) -> Option<SyntaxTre
         return None;
     }
     let (referenced, exported) = referenced_names(&tree.body);
-    let aliased_modules = default_or_namespace_imported_modules(&tree.body);
+    let include_fs = allow_fs_module_object
+        && !super::util_module::mutates_global_require(tree)
+        && should_rewrite_fs_imports(&tree.body, &referenced);
+    if !tree.body.iter().any(|statement| {
+        rewritten_module(statement, include_fs, Some(&referenced)).is_some()
+            || reexported_module(statement, include_fs).is_some()
+    }) {
+        return None;
+    }
+    let aliased_modules =
+        default_or_namespace_imported_modules(&tree.body, include_fs, &referenced);
     let direct_call_only = direct_call_only_locals(&tree.body, &referenced);
     let mut rewrite = Rewrite {
         referenced,
@@ -242,10 +352,10 @@ pub(super) fn rewrite_core_module_imports(tree: &SyntaxTree) -> Option<SyntaxTre
     };
     let mut rest = Vec::with_capacity(tree.body.len());
     for statement in &tree.body {
-        if let (Statement::Import(import), Some(module)) = (statement, rewritten_module(statement))
-        {
+        let matched = rewritten_module(statement, include_fs, Some(&rewrite.referenced));
+        if let (Statement::Import(import), Some(module)) = (statement, matched) {
             rewrite.import(import, module);
-        } else if let Some((export, clause, module)) = reexported_module(statement) {
+        } else if let Some((export, clause, module)) = reexported_module(statement, include_fs) {
             rest.push(rewrite.reexport(export, clause, module));
         } else {
             rest.push(statement.clone());
@@ -306,11 +416,17 @@ fn referenced_names(statements: &[Statement]) -> (BTreeSet<String>, BTreeSet<Str
     (referenced, exported)
 }
 
-fn default_or_namespace_imported_modules(statements: &[Statement]) -> BTreeSet<String> {
+fn default_or_namespace_imported_modules(
+    statements: &[Statement],
+    include_fs: bool,
+    referenced: &BTreeSet<String>,
+) -> BTreeSet<String> {
     let mut modules = BTreeSet::new();
     for statement in statements {
-        if let (Statement::Import(import), Some(module)) = (statement, rewritten_module(statement))
-        {
+        if let (Statement::Import(import), Some(module)) = (
+            statement,
+            rewritten_module(statement, include_fs, Some(referenced)),
+        ) {
             match &import.clause {
                 ImportClause::Default { .. }
                 | ImportClause::Namespace { .. }
@@ -874,5 +990,100 @@ mod web_stream_tests {
             })
             .collect();
         assert_eq!(retained, ["./data.mjs"]);
+    }
+
+    #[test]
+    fn standalone_fs_esm_imports_route_extended_and_option_calls_to_shared_fs_module() {
+        for source in [
+            "import { truncateSync, statSync, readFileSync } from 'node:fs'; const fs = require('fs'); truncateSync('a', 1); statSync('a'); readFileSync('a'); fs.truncate('b', 0, () => {});",
+            "import { writeFileSync, appendFileSync, readFileSync } from 'node:fs'; writeFileSync('a', 'x', { flag: 'wx' }); appendFileSync('a', 'y', { flag: 'ax' }); readFileSync('a', 'utf8');",
+            "import { writeFileSync } from 'node:fs'; writeFileSync('a', 'x', { flag: 'wx' });",
+            "import { openSync, fstatSync, fstat } from 'node:fs'; const fd = openSync('a', 'r'); fstatSync(fd); fstat(fd, () => {});",
+            "import { readdir } from 'node:fs/promises'; readdir('tree', { recursive: true, withFileTypes: true });",
+            "import { opendir } from 'node:fs'; import { promisify } from 'node:util'; promisify(opendir)('tree');",
+            "export { openSync, fstatSync } from 'node:fs';",
+        ] {
+            let original = parse(source);
+            let rewritten = rewrite_core_module_imports_with_fs(&original, true)
+                .unwrap_or_else(|| panic!("expected fs ESM rewrite for: {source}"));
+            assert!(
+                rewrite_core_module_imports_with_fs(&rewritten, true).is_none(),
+                "fs ESM rewrite must be idempotent for: {source}"
+            );
+            assert!(
+                !rewritten
+                    .body
+                    .iter()
+                    .any(|statement| matches!(statement, Statement::Import(_))),
+                "no unrewritten fs import should remain for: {source}"
+            );
+            let shared = super::super::util_module::rewrite_util_requires(&rewritten)
+                .expect("shared lowering")
+                .expect("shared fs module rewrite");
+            assert!(
+                super::super::util_module::rewrite_util_requires(&shared)
+                    .unwrap()
+                    .is_none(),
+                "util/fs module expansion must be idempotent for: {source}"
+            );
+            assert_eq!(original, parse(source), "input AST remains unchanged");
+        }
+    }
+
+    #[test]
+    fn standalone_fs_esm_rewrite_preserves_oneshot_and_fail_closed_boundaries() {
+        // Simple one-shot calls keep their zero-builtin direct-call lowering.
+        for oneshot in [
+            "import { writeFileSync, readFileSync } from 'node:fs'; writeFileSync('out.txt', 'bytes'); readFileSync('out.txt');",
+            "import { readFile, writeFileSync } from 'node:fs'; writeFileSync('out.txt', 'bytes'); readFile('out.txt', function (err, data) {});",
+            "import { writeFile, readFile } from 'node:fs/promises'; writeFile('out.txt', 'bytes'); readFile('out.txt');",
+            "import fs from 'node:fs'; fs.writeFileSync('out.txt', 'bytes'); fs.readFileSync('out.txt');",
+            "import * as fsp from 'node:fs/promises'; fsp.readFile('out.txt');",
+        ] {
+            assert!(
+                rewrite_core_module_imports_with_fs(&parse(oneshot), true).is_none(),
+                "simple one-shot import must stay on the lightweight direct-call path: {oneshot}"
+            );
+        }
+
+        // Unused, side-effect, unknown-export, attributed, and require-shadowed
+        // fs imports must fail closed.
+        for refused in [
+            "import { readFileSync } from 'node:fs';",
+            "import * as fs from 'node:fs';",
+            "import 'node:fs';",
+            "import { notAnFsExport } from 'node:fs'; notAnFsExport();",
+            "import { openSync } from 'node:fs' with { type: 'unsupported' }; openSync('a');",
+            "import require from './loader.mjs'; import { openSync } from 'node:fs'; openSync('a');",
+            "globalThis.require = () => ({}); import { openSync } from 'node:fs'; openSync('a');",
+        ] {
+            assert!(
+                rewrite_core_module_imports_with_fs(&parse(refused), true).is_none(),
+                "fail-closed fs import must not be rewritten: {refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_oneshot_never_partially_elides_or_drops_write_option_objects() {
+        for source in [
+            "import { writeFileSync, appendFileSync, readFileSync } from 'node:fs'; writeFileSync('a', 'b'); appendFileSync('a', 'c'); readFileSync('a');",
+            "import { writeFileSync } from 'node:fs'; writeFileSync('a', 'b', { flag: 'wx' });",
+            "import { readFileSync } from 'node:fs'; readFileSync('a', { encoding: 'utf8' });",
+            "import { readFile } from 'node:fs/promises'; readFile('a', { encoding: 'utf8' });",
+            "import { writeFile } from 'node:fs/promises'; writeFile('a', 'b', { flag: 'wx' });",
+        ] {
+            let ir0 =
+                crate::ir_contract::Ir0Module::from_syntax_tree(parse(source), "oneshot-guard.mjs");
+            let ir1 = super::super::lower_ir0_to_ir1(&ir0)
+                .expect("IR0->IR1 lowering preserves ImportModule")
+                .module;
+            assert!(
+                ir1.ops
+                    .iter()
+                    .any(|op| matches!(op, crate::ir_contract::Ir1Op::ImportModule { .. })),
+                "standalone IR0->IR1 must keep ImportModule instead of partial elision or option dropping: {source}"
+            );
+        }
     }
 }

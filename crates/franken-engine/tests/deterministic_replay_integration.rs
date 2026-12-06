@@ -143,24 +143,67 @@ fn execute_real_trace_fixture(trace_id: &str) -> ExecutionResult {
         .expect("real trace fixture should execute")
 }
 
-/// Normalize the four run-report fields derived from the per-invocation
+/// Normalize the five run-report fields derived from the per-invocation
 /// runtime signing authority (bd-8yhg4 mints a fresh Ed25519 key per CLI
-/// invocation, so the embedded evidence chain and the ids/hashes derived
-/// from it are the only legitimately unstable report content — bd-gmslv).
-/// Everything else, including the sealed IR4 witness (bd-drb55), must be
-/// byte-identical across runs for fixed inputs. Chain integrity itself is
-/// enforced by `verify_genesis` inside the CLI and the bd-8yhg4 test.
+/// invocation, so the embedded evidence chain, the ids/hashes derived from
+/// it, and the detached `replay_input_signature` envelope are the only
+/// legitimately unstable report content — bd-gmslv). Everything else,
+/// including `replay_input` itself and the sealed IR4 witness (bd-drb55),
+/// must be byte-identical across runs for fixed inputs. Chain integrity
+/// itself is enforced by `verify_genesis` inside the CLI and the bd-8yhg4 test.
 fn normalize_run_signing_authority(bytes: &[u8]) -> serde_json::Value {
     let mut parsed: serde_json::Value =
         serde_json::from_slice(bytes).expect("run output must parse as JSON");
     let obj = parsed
         .as_object_mut()
         .expect("run output must be a JSON object");
+    {
+        let sig_env = obj
+            .get("replay_input_signature")
+            .and_then(serde_json::Value::as_object)
+            .expect("run report must carry `replay_input_signature` object; the schema drifted");
+        assert_eq!(
+            sig_env
+                .get("key_provenance")
+                .and_then(|kp| kp.get("authority_class"))
+                .and_then(serde_json::Value::as_str),
+            Some("runtime"),
+            "replay_input_signature must be issued by runtime authority"
+        );
+        assert_eq!(
+            sig_env
+                .get("verification_key")
+                .and_then(|vk| vk.get("inner"))
+                .and_then(serde_json::Value::as_array)
+                .map(Vec::len),
+            Some(32),
+            "replay_input_signature verification_key must be 32 bytes"
+        );
+        assert_eq!(
+            sig_env
+                .get("signature")
+                .and_then(|sig| sig.get("lower"))
+                .and_then(serde_json::Value::as_array)
+                .map(Vec::len),
+            Some(32),
+            "replay_input_signature signature.lower must be 32 bytes"
+        );
+        assert_eq!(
+            sig_env
+                .get("signature")
+                .and_then(|sig| sig.get("upper"))
+                .and_then(serde_json::Value::as_array)
+                .map(Vec::len),
+            Some(32),
+            "replay_input_signature signature.upper must be 32 bytes"
+        );
+    }
     for (field, placeholder) in [
         ("evidence_chain_artifact", "[FRESH_AUTHORITY_CHAIN]"),
         ("evidence_chain_instance_id", "[FRESH_AUTHORITY_ID]"),
         ("evidence_ledger_id", "[FRESH_AUTHORITY_ID]"),
         ("evidence_chain_head", "[FRESH_AUTHORITY_HASH]"),
+        ("replay_input_signature", "[FRESH_AUTHORITY_REPLAY_SIG]"),
     ] {
         assert!(
             obj.contains_key(field),
@@ -398,19 +441,18 @@ fn replay_strict_validates_trace_captured_by_real_execution() {
     let live_trace = &live.nondeterminism_trace;
 
     assert!(
-        recorded_trace.event_count() > 0,
-        "real execution fixture must capture nondeterminism events"
-    );
-    assert!(
         recorded_trace.is_finalised(),
         "real execution trace must be finalised before replay"
     );
+    // Deterministic engine-internal property-resolution decisions are folded
+    // into `deterministic_witness` (bd-9vouw.18) rather than expanding `events`.
     assert!(
-        recorded_trace
-            .events
-            .iter()
-            .any(|event| event.source == NondeterminismSource::PropertyResolution),
-        "fixture should exercise real property-resolution trace capture"
+        recorded_trace.deterministic_witness.event_count > 0,
+        "real execution fixture must fold property-resolution decisions into deterministic_witness"
+    );
+    assert_eq!(
+        recorded_trace.deterministic_witness, live_trace.deterministic_witness,
+        "independent executions must produce identical deterministic_witness digests"
     );
     assert_eq!(
         recorded_trace.events.len(),
@@ -434,9 +476,24 @@ fn replay_strict_validates_trace_captured_by_real_execution() {
             live_event.sequence
         );
     }
+    engine
+        .verify_deterministic_witness(&live_trace.deterministic_witness)
+        .expect("strict replay must accept matching deterministic_witness");
 
     assert!(engine.is_complete());
     assert_eq!(engine.divergence_count(), 0);
+
+    // Negative control: tampering the deterministic_witness digest must fail closed in Strict mode.
+    let mut tampered = live_trace.deterministic_witness;
+    tampered.digest ^= 1;
+    let mut strict_tamper_engine = ReplayEngine::new(recorded_trace.clone(), ReplayMode::Strict);
+    assert!(
+        strict_tamper_engine
+            .verify_deterministic_witness(&tampered)
+            .is_err(),
+        "strict replay must reject a tampered deterministic_witness digest"
+    );
+    assert_eq!(strict_tamper_engine.divergence_count(), 1);
 }
 
 #[test]
@@ -1549,10 +1606,11 @@ fn json_field_names_nondeterminism_trace() {
         "next_sequence",
         "capture_started_vts",
         "capture_ended_vts",
+        "deterministic_witness",
     ] {
         assert!(obj.contains_key(key), "missing key: {key}");
     }
-    assert_eq!(obj.len(), 5);
+    assert_eq!(obj.len(), 6);
 }
 
 #[test]

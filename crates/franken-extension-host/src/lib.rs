@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::too_many_arguments)]
 
+pub mod effect_control;
 pub mod host_effect_journal;
 pub mod host_io;
 pub mod process_spawn;

@@ -854,6 +854,10 @@ mod standalone {
             action: String,
             value: f64,
         },
+        InvalidTopFeature {
+            name: String,
+            value: f64,
+        },
         CalibrationOutOfRange {
             value: f64,
         },
@@ -896,6 +900,12 @@ mod standalone {
                     write!(
                         f,
                         "expected_loss for '{action}' must be finite, got {value}"
+                    )
+                }
+                Self::InvalidTopFeature { name, value } => {
+                    write!(
+                        f,
+                        "top_feature weight for '{name}' must be finite, got {value}"
                     )
                 }
                 Self::CalibrationOutOfRange { value } => {
@@ -992,6 +1002,21 @@ mod standalone {
                     errors.push(EvidenceValidationError::NegativeExpectedLoss {
                         action: action.clone(),
                         value: loss,
+                    });
+                }
+            }
+
+            // Feature weights must be finite. serde_json serializes NaN/Inf/-Inf
+            // all to JSON `null`, so a non-finite weight would collapse distinct
+            // entries to an identical `artifact_hash` (and thus `chain_hash`),
+            // breaking the injectivity the tamper-evidence chain relies on.
+            // Sign is unconstrained: a feature contribution may legitimately be
+            // negative. Fail closed at `build()` before any hash is minted.
+            for (name, weight) in &self.top_features {
+                if !weight.is_finite() {
+                    errors.push(EvidenceValidationError::InvalidTopFeature {
+                        name: name.clone(),
+                        value: *weight,
                     });
                 }
             }
@@ -1378,6 +1403,150 @@ impl<C: CapabilitySet> ContextAdapter for KernelContext<'_, C> {
         } else {
             Err(ControlPlaneAdapterError::BudgetExhausted { requested_ms })
         }
+    }
+}
+
+pub use frankenengine_extension_host::effect_control::{
+    EffectBoundaryKind, EffectControlError, EffectControlGate, EffectControlReceipt,
+    EffectControlVerdict, HOST_IO_CX_BUDGET_EXHAUSTED, HOST_IO_EXECUTION_CANCELLED,
+    PROCESS_SPAWN_CX_BUDGET_EXHAUSTED, PROCESS_SPAWN_EXECUTION_CANCELLED,
+    perform_host_io_controlled, perform_process_spawn_controlled,
+};
+
+/// Canonical adapter bridging a [`ContextAdapter`] (`Cx` + `Budget` + `TraceId`)
+/// into the thread-safe extension-host [`EffectControlGate`] used across
+/// `HostIoProvider` and `ProcessSpawnProvider` boundaries (`Plan §8.4.3`
+/// Invariant #1).
+#[derive(Debug)]
+pub struct CxEffectGate {
+    trace_id: TraceId,
+    gate: std::sync::Arc<EffectControlGate>,
+    synced_consumed_ms: std::sync::atomic::AtomicU64,
+}
+
+impl CxEffectGate {
+    /// Derive an extension-host effect gate from an enclosing canonical context.
+    pub fn from_context<C: ContextAdapter>(cx: &C) -> Self {
+        let trace_id = cx.trace_id();
+        let initial_budget_ms = cx.budget().remaining_ms();
+        Self {
+            trace_id,
+            gate: std::sync::Arc::new(EffectControlGate::new(
+                trace_id.to_string(),
+                initial_budget_ms,
+            )),
+            synced_consumed_ms: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    pub fn trace_id(&self) -> TraceId {
+        self.trace_id
+    }
+
+    pub fn effect_gate(&self) -> std::sync::Arc<EffectControlGate> {
+        std::sync::Arc::clone(&self.gate)
+    }
+
+    pub fn cancel(&self) {
+        self.gate.cancel();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.gate.is_cancelled()
+    }
+
+    pub fn is_budget_exhausted(&self) -> bool {
+        self.gate.is_budget_exhausted()
+    }
+
+    pub fn remaining_budget_ms(&self) -> u64 {
+        self.gate.remaining_budget_ms()
+    }
+
+    pub fn consumed_budget_ms(&self) -> u64 {
+        self.gate.consumed_budget_ms()
+    }
+
+    pub fn receipts(&self) -> Vec<EffectControlReceipt> {
+        self.gate.receipts()
+    }
+
+    pub fn admit_host_io(
+        &self,
+        operation: impl Into<String>,
+        cost_ms: u64,
+    ) -> Result<EffectControlReceipt, EffectControlError> {
+        self.gate
+            .admit_effect(EffectBoundaryKind::HostIo, operation, cost_ms)
+    }
+
+    pub fn admit_process_spawn(
+        &self,
+        operation: impl Into<String>,
+        cost_ms: u64,
+    ) -> Result<EffectControlReceipt, EffectControlError> {
+        self.gate
+            .admit_effect(EffectBoundaryKind::ProcessSpawn, operation, cost_ms)
+    }
+
+    pub fn perform_host_io(
+        &self,
+        provider: &dyn frankenengine_extension_host::host_io::HostIoProvider,
+        request: &frankenengine_extension_host::host_io::HostIoRequest,
+        granted: &[frankenengine_extension_host::host_io::HostIoCapability],
+        cost_ms: u64,
+    ) -> frankenengine_extension_host::host_io::HostIoOutcome {
+        perform_host_io_controlled(provider, request, granted, &self.gate, cost_ms)
+    }
+
+    pub fn perform_process_spawn(
+        &self,
+        provider: &dyn frankenengine_extension_host::process_spawn::ProcessSpawnProvider,
+        request: &frankenengine_extension_host::process_spawn::ProcessSpawnRequest,
+        granted: &[frankenengine_extension_host::process_spawn::ProcessSpawnCapability],
+        cost_ms: u64,
+    ) -> Result<
+        frankenengine_extension_host::process_spawn::ProcessSpawnResponse,
+        Box<frankenengine_extension_host::process_spawn::ProcessSpawnError>,
+    > {
+        perform_process_spawn_controlled(provider, request, granted, &self.gate, cost_ms)
+            .map_err(Box::new)
+    }
+
+    /// Synchronize any newly consumed extension-host budget back into the
+    /// enclosing canonical [`ContextAdapter`]. Idempotent across repeated calls.
+    pub fn sync_consumed_budget_to<C: ContextAdapter>(
+        &self,
+        cx: &mut C,
+    ) -> Result<u64, ControlPlaneAdapterError> {
+        let consumed = self.gate.consumed_budget_ms();
+        let already_synced = self
+            .synced_consumed_ms
+            .load(std::sync::atomic::Ordering::Acquire);
+        let delta = consumed.saturating_sub(already_synced);
+        if delta == 0 {
+            return Ok(0);
+        }
+        cx.consume_budget(delta)?;
+        self.synced_consumed_ms
+            .store(consumed, std::sync::atomic::Ordering::Release);
+        Ok(delta)
+    }
+}
+
+impl frankenengine_extension_host::host_io::HostIoControl for CxEffectGate {
+    fn checkpoint(&self) -> Result<(), frankenengine_extension_host::host_io::HostIoError> {
+        frankenengine_extension_host::host_io::HostIoControl::checkpoint(self.gate.as_ref())
+    }
+}
+
+impl frankenengine_extension_host::process_spawn::ProcessSpawnControl for CxEffectGate {
+    fn checkpoint(
+        &self,
+    ) -> Result<(), frankenengine_extension_host::process_spawn::ProcessSpawnError> {
+        frankenengine_extension_host::process_spawn::ProcessSpawnControl::checkpoint(
+            self.gate.as_ref(),
+        )
     }
 }
 
@@ -3224,5 +3393,91 @@ mod tests {
         let cx = MockCx::new(trace_id_from_seed(7), MockBudget::new(77));
         let cx2 = cx.clone();
         assert_eq!(cx, cx2);
+    }
+
+    #[test]
+    fn cx_effect_gate_threads_kernel_context_budget_cancellation_and_sync() {
+        let trace_id = TraceId::from_parts(1_700_000_000_000, 42);
+        let mut kernel_cx = KernelContext::new(Cx::new(trace_id, Budget::new(10), NoCaps));
+        let gate = CxEffectGate::from_context(&kernel_cx);
+
+        assert_eq!(gate.trace_id(), trace_id);
+        assert_eq!(gate.remaining_budget_ms(), 10);
+
+        let r1 = gate.admit_host_io("fs_read", 4).expect("admit host io");
+        assert_eq!(r1.trace_id, trace_id.to_string());
+        assert_eq!(r1.budget_before_ms, 10);
+        assert_eq!(r1.budget_after_ms, 6);
+
+        let r2 = gate
+            .admit_process_spawn("spawn", 6)
+            .expect("admit process spawn");
+        assert_eq!(r2.budget_before_ms, 6);
+        assert_eq!(r2.budget_after_ms, 0);
+
+        let exhausted = gate
+            .admit_host_io("fs_write", 1)
+            .expect_err("exhausted budget must fail closed");
+        assert!(matches!(
+            exhausted,
+            EffectControlError::BudgetExhausted {
+                requested_ms: 1,
+                remaining_ms: 0,
+                ..
+            }
+        ));
+        assert!(gate.is_budget_exhausted());
+
+        // Synchronize consumed budget back into canonical KernelContext (idempotent).
+        assert_eq!(
+            gate.sync_consumed_budget_to(&mut kernel_cx)
+                .expect("first sync"),
+            10
+        );
+        assert_eq!(kernel_cx.budget().remaining_ms(), 0);
+        assert_eq!(
+            gate.sync_consumed_budget_to(&mut kernel_cx)
+                .expect("idempotent second sync"),
+            0
+        );
+
+        // Cancellation fails closed without deducting remaining budget.
+        let mut cancel_cx = KernelContext::new(Cx::new(trace_id, Budget::new(25), NoCaps));
+        let cancel_gate = CxEffectGate::from_context(&cancel_cx);
+        cancel_gate.cancel();
+        assert!(matches!(
+            cancel_gate.admit_host_io("fs_read", 5),
+            Err(EffectControlError::Cancelled { .. })
+        ));
+        assert_eq!(
+            cancel_gate
+                .sync_consumed_budget_to(&mut cancel_cx)
+                .expect("cancelled sync consumes zero"),
+            0
+        );
+        assert_eq!(cancel_cx.budget().remaining_ms(), 25);
+    }
+
+    #[cfg(not(feature = "asupersync-integration"))]
+    #[test]
+    fn standalone_evidence_builder_rejects_non_finite_top_feature_weights() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let err = EvidenceLedgerBuilder::new()
+                .ts_unix_ms(1_700_000_000_000)
+                .component("control_plane")
+                .action("allow")
+                .posterior(vec![0.7, 0.3])
+                .expected_loss("allow", 0.1)
+                .chosen_expected_loss(0.1)
+                .calibration_score(0.9)
+                .fallback_active(false)
+                .top_feature("risk", bad)
+                .build()
+                .expect_err("non-finite top_feature weight must fail closed");
+            assert!(
+                err.to_string().contains("top_feature weight"),
+                "unexpected error: {err}"
+            );
+        }
     }
 }

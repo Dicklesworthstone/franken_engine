@@ -39,7 +39,9 @@ use crate::containment_executor::{
     ContainmentContext, ContainmentError, ContainmentExecutor, ContainmentReceipt,
     ContainmentState, SandboxPolicy,
 };
-use crate::control_plane::{Budget, Cx, KernelContext, NoCaps, TraceId};
+use crate::control_plane::{
+    Budget, Cx, CxEffectGate, EffectControlReceipt, KernelContext, NoCaps, TraceId,
+};
 use crate::data_contract::DataContractIfcIngress;
 use crate::deterministic_replay::NondeterminismTrace;
 use crate::engine_object_id::EngineObjectId;
@@ -196,29 +198,45 @@ fn runtime_capability_for_host_io(capability: HostIoCapability) -> RuntimeCapabi
 struct CellAuthorizedHostIoProvider {
     provider: Arc<dyn HostIoProvider>,
     permit: CellExecutionPermit,
+    cx_gate: Arc<CxEffectGate>,
+    effect_cost_ms: u64,
 }
 
 impl CellAuthorizedHostIoProvider {
-    fn new(provider: Arc<dyn HostIoProvider>, permit: CellExecutionPermit) -> Self {
-        Self { provider, permit }
+    fn new(
+        provider: Arc<dyn HostIoProvider>,
+        permit: CellExecutionPermit,
+        cx_gate: Arc<CxEffectGate>,
+        effect_cost_ms: u64,
+    ) -> Self {
+        Self {
+            provider,
+            permit,
+            cx_gate,
+            effect_cost_ms,
+        }
     }
 }
 
-/// Poll the same live token as the interpreter, including work-scope ancestry.
-/// This control is attached to one call; it never revokes a shared provider.
+/// Poll the same live token and control-plane `Cx` gate as the interpreter,
+/// including work-scope ancestry. This control is attached to one call; it
+/// never revokes a shared provider.
 #[derive(Debug)]
 struct CellHostIoControl {
     cancellation_token: CancellationToken,
+    cx_gate: Arc<CxEffectGate>,
     upstream: Arc<dyn HostIoControl>,
 }
 
 impl HostIoControl for CellHostIoControl {
     fn checkpoint(&self) -> Result<(), HostIoError> {
         if self.cancellation_token.is_cancelled() {
+            self.cx_gate.cancel();
             return Err(HostIoError::Denied {
                 reason: "HOST_IO_EXECUTION_CANCELLED".to_string(),
             });
         }
+        HostIoControl::checkpoint(self.cx_gate.as_ref())?;
         self.upstream.checkpoint()
     }
 }
@@ -244,8 +262,16 @@ impl HostIoProvider for CellAuthorizedHostIoProvider {
     ) -> HostIoOutcome {
         let control = Arc::new(CellHostIoControl {
             cancellation_token: self.permit.cancellation_token().clone(),
+            cx_gate: Arc::clone(&self.cx_gate),
             upstream: control,
         });
+        if self.permit.cancellation_token().is_cancelled() {
+            self.cx_gate.cancel();
+        }
+        control.upstream.checkpoint()?;
+        self.cx_gate
+            .admit_host_io(request.kind(), self.effect_cost_ms)
+            .map_err(|error| error.into_host_io_error())?;
         control.checkpoint()?;
         let required = runtime_capability_for_host_io(request.required_capability());
         let proposal = self
@@ -450,6 +476,8 @@ struct CellAuthorizedProcessSpawnProvider {
     provider: Arc<dyn ProcessSpawnProvider>,
     permit: CellExecutionPermit,
     authority: ProcessSpawnAttemptAuthority,
+    cx_gate: Arc<CxEffectGate>,
+    effect_cost_ms: u64,
 }
 
 impl CellAuthorizedProcessSpawnProvider {
@@ -457,11 +485,15 @@ impl CellAuthorizedProcessSpawnProvider {
         provider: Arc<dyn ProcessSpawnProvider>,
         permit: CellExecutionPermit,
         authority: ProcessSpawnAttemptAuthority,
+        cx_gate: Arc<CxEffectGate>,
+        effect_cost_ms: u64,
     ) -> Self {
         Self {
             provider,
             permit,
             authority,
+            cx_gate,
+            effect_cost_ms,
         }
     }
 
@@ -476,6 +508,7 @@ impl CellAuthorizedProcessSpawnProvider {
 struct CellProcessSpawnControl {
     permit: CellExecutionPermit,
     authority: ProcessSpawnAttemptAuthority,
+    cx_gate: Arc<CxEffectGate>,
     upstream: Arc<dyn ProcessSpawnControl>,
 }
 
@@ -485,10 +518,12 @@ impl ProcessSpawnControl for CellProcessSpawnControl {
             .ensure_current()
             .map_err(ProcessSpawnAttemptError::provider_error)?;
         if self.permit.cancellation_token().is_cancelled() {
+            self.cx_gate.cancel();
             return Err(ProcessSpawnError::Denied {
                 reason: "PROCESS_SPAWN_EXECUTION_CANCELLED".to_string(),
             });
         }
+        ProcessSpawnControl::checkpoint(self.cx_gate.as_ref())?;
         self.upstream.checkpoint()
     }
 }
@@ -531,8 +566,19 @@ impl ProcessSpawnProvider for CellAuthorizedProcessSpawnProvider {
         let control = Arc::new(CellProcessSpawnControl {
             permit: self.permit.clone(),
             authority: self.authority.clone(),
+            cx_gate: Arc::clone(&self.cx_gate),
             upstream: control,
         });
+        self.authority
+            .ensure_current()
+            .map_err(ProcessSpawnAttemptError::provider_error)?;
+        if self.permit.cancellation_token().is_cancelled() {
+            self.cx_gate.cancel();
+        }
+        control.upstream.checkpoint()?;
+        self.cx_gate
+            .admit_process_spawn(request.kind(), self.effect_cost_ms)
+            .map_err(|error| error.into_process_spawn_error())?;
         control.checkpoint()?;
         let proposal = self
             .permit
@@ -1457,6 +1503,10 @@ pub struct OrchestratorResult {
     /// host-I/O runs may install it without process authority; process-authorized
     /// runs share the same journal to preserve interleaving across families.
     pub host_effect_journal: Vec<HostEffectJournalEntry>,
+    /// Structured control-plane `Cx` budget/cancellation receipts emitted at
+    /// every guarded `HostIo` and `ProcessSpawn` boundary (`Plan §8.4.3`
+    /// Invariant #1).
+    pub cx_effect_receipts: Vec<EffectControlReceipt>,
 
     /// Hashes of the exact filesystem source and package-manifest bytes read
     /// during this run, keyed by canonical paths relative to the module root.
@@ -2371,6 +2421,15 @@ pub struct ExecutionOrchestrator {
     module_source_integrity: ModuleSourceIntegrity,
     /// Optional per-run cancellation signal supplied by the product supervisor.
     cancellation_token: Option<CancellationToken>,
+    /// Optional control-plane `Cx` budget ceiling (ms) threaded across every
+    /// `HostIo` and `ProcessSpawn` boundary (`Plan §8.4.3` Invariant #1).
+    host_effect_cx_budget_ms: Option<u64>,
+    /// Per-effect control-plane budget cost (ms) charged to the threaded `Cx`
+    /// gate at each admitted `HostIo` / `ProcessSpawn` boundary.
+    host_effect_cx_cost_ms: u64,
+    /// Structured `Cx` effect receipts emitted during the most recent attempt
+    /// (retained on both `Ok` and `Err` outcomes for failure diagnostics).
+    last_cx_effect_receipts: Vec<EffectControlReceipt>,
     /// Optional data-contract IFC ingress binding (bd-fqlfw.8.2): the labeled
     /// run input plus declared sinks/routes. When set, `execute` gates every
     /// declared sink against the ingress label fail-closed and records flow
@@ -2724,6 +2783,9 @@ impl ExecutionOrchestrator {
             module_resolver: None,
             module_source_integrity: ModuleSourceIntegrity::default(),
             cancellation_token: None,
+            host_effect_cx_budget_ms: None,
+            host_effect_cx_cost_ms: 1,
+            last_cx_effect_receipts: Vec::new(),
             data_contract_ingress: None,
             data_contract_flow_events: Vec::new(),
             capability_witness: None,
@@ -3187,6 +3249,27 @@ impl ExecutionOrchestrator {
         self.cancellation_token = Some(cancellation_token);
     }
 
+    /// Configure an explicit control-plane `Cx` budget (in milliseconds) and
+    /// per-effect cost threaded from `ExecutionOrchestrator` across every
+    /// `HostIo` and `ProcessSpawn` boundary (`Plan §8.4.3` Invariant #1).
+    pub fn set_host_effect_cx_budget(&mut self, budget_ms: u64, per_effect_cost_ms: u64) {
+        self.host_effect_cx_budget_ms = Some(budget_ms);
+        self.host_effect_cx_cost_ms = per_effect_cost_ms;
+    }
+
+    /// Return the configured `(budget_ms, per_effect_cost_ms)` for threaded
+    /// `Cx` host-effect gating, if explicitly bounded.
+    pub fn host_effect_cx_budget(&self) -> Option<(u64, u64)> {
+        self.host_effect_cx_budget_ms
+            .map(|budget_ms| (budget_ms, self.host_effect_cx_cost_ms))
+    }
+
+    /// Structured `Cx` effect receipts recorded during the most recent
+    /// execution attempt (populated on both success and failure).
+    pub fn last_cx_effect_receipts(&self) -> &[EffectControlReceipt] {
+        &self.last_cx_effect_receipts
+    }
+
     fn ensure_not_cancelled(&self) -> Result<(), OrchestratorError> {
         if self
             .cancellation_token
@@ -3636,6 +3719,7 @@ impl ExecutionOrchestrator {
         self.module_source_integrity = self.module_source_integrity.new_attempt();
         self.last_failed_host_effect_journal.clear();
         self.last_failed_host_effect_journal_records.clear();
+        self.last_cx_effect_receipts.clear();
         self.last_failed_trace_id = None;
         self.failed_execution_capture = Arc::default();
         self.last_failed_execution_replay_context = None;
@@ -3732,6 +3816,12 @@ impl ExecutionOrchestrator {
         let mut pending_adaptive_router: Option<StagedAdaptiveRouterUpdate> = None;
         let mut pending_failed_execution_replay_context = None;
         let mut pending_validated_batch: Option<ValidatedChainedBatch> = None;
+        let mut execution_cx = Self::build_cell_close_context(
+            &trace_id,
+            self.host_effect_cx_budget_ms.unwrap_or(u64::MAX),
+        );
+        let cx_effect_gate = Arc::new(CxEffectGate::from_context(&execution_cx));
+        let host_effect_cx_cost_ms = self.host_effect_cx_cost_ms;
         let pipeline_result = (|| -> Result<OrchestratorResult, PendingPostCellFailure> {
             // Step 3: Register extension in containment executor and bind any
             // live host-I/O network-revocation handle so containment actions
@@ -3834,8 +3924,12 @@ impl ExecutionOrchestrator {
             }
             let execution = match cell.run_interpreter(|permit| {
                 let host_io = self.host_io.clone().map(|provider| {
-                    Arc::new(CellAuthorizedHostIoProvider::new(provider, permit.clone()))
-                        as Arc<dyn HostIoProvider>
+                    Arc::new(CellAuthorizedHostIoProvider::new(
+                        provider,
+                        permit.clone(),
+                        Arc::clone(&cx_effect_gate),
+                        host_effect_cx_cost_ms,
+                    )) as Arc<dyn HostIoProvider>
                 });
                 let process_spawn = process_spawn
                     .clone()
@@ -3845,6 +3939,8 @@ impl ExecutionOrchestrator {
                             provider,
                             permit.clone(),
                             authority,
+                            Arc::clone(&cx_effect_gate),
+                            host_effect_cx_cost_ms,
                         )) as Arc<dyn ProcessSpawnProvider>
                     });
                 let timer_effect_authority =
@@ -4336,12 +4432,20 @@ impl ExecutionOrchestrator {
                 cell_execution_transcript: None,
                 host_effect_transcript,
                 host_effect_journal: host_effect_journal_entries,
+                cx_effect_receipts: Vec::new(),
                 imported_module_hashes,
                 nondeterminism_trace: exec_result.nondeterminism_trace.clone(),
                 ir4_witness,
                 epoch: self.config.epoch,
             })
         })();
+
+        // Synchronize extension-host `Cx` effect budget consumption back into
+        // the execution context and retain all structured boundary receipts on
+        // both success and failure outcomes.
+        let _ = cx_effect_gate.sync_consumed_budget_to(&mut execution_cx);
+        let cx_effect_receipts = cx_effect_gate.receipts();
+        self.last_cx_effect_receipts = cx_effect_receipts.clone();
 
         // Step 11: Close the execution cell after every post-creation outcome.
         let deadline = DrainDeadline {
@@ -4446,6 +4550,7 @@ impl ExecutionOrchestrator {
                 result.cell_events = cell_events;
                 result.finalize_result = Some(finalize_result);
                 result.cell_execution_transcript = cell_execution_transcript;
+                result.cx_effect_receipts = cx_effect_receipts;
                 if let Some(staged) = pending_adaptive_router.take() {
                     self.adaptive_router = staged.router;
                     self.adaptive_router_state_epoch = Some(self.config.epoch);

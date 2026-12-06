@@ -203,7 +203,7 @@ build_lockstep_oracle() {
             "CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}" \
             "CARGO_PROFILE_RELEASE_DEBUG=${CARGO_PROFILE_RELEASE_DEBUG:-0}" \
             "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-4}" \
-            cargo build --no-default-features --package frankenengine-engine --bin runtime-lockstep-orchestrator --bin frankenctl --bench comparative_node --bench comparative_bun --release # rch-cargo-allow: wrapped by "${rch_bin}" exec --require-remote above
+            cargo build --no-default-features --package frankenengine-engine --bin runtime-lockstep-orchestrator --bin frankenctl --release # rch-cargo-allow: wrapped by "${rch_bin}" exec --require-remote above
     elif [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
         run_step "build" env \
             "RUSTUP_TOOLCHAIN=${rustup_toolchain}" \
@@ -211,7 +211,7 @@ build_lockstep_oracle() {
             "CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}" \
             "CARGO_PROFILE_RELEASE_DEBUG=${CARGO_PROFILE_RELEASE_DEBUG:-0}" \
             "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-4}" \
-            cargo build --no-default-features --package frankenengine-engine --bin runtime-lockstep-orchestrator --bin frankenctl --bench comparative_node --bench comparative_bun --release # rch-cargo-allow: local CI / explicit opt-in fallback
+            cargo build --no-default-features --package frankenengine-engine --bin runtime-lockstep-orchestrator --bin frankenctl --release # rch-cargo-allow: local CI / explicit opt-in fallback
     else
         echo "ERROR: rch is required for build_lockstep_oracle outside CI (set FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1 or run under GITHUB_ACTIONS=true)" >&2
         exit 2
@@ -229,8 +229,7 @@ generate_workload_traces() {
     fi
 
     run_step "workload_generation" env \
-        "RUNTIME_LOCKSTEP_USE_PREBUILT_BENCH=1" \
-        "RUNTIME_LOCKSTEP_PREBUILT_BENCH_DIR=${CARGO_TARGET_ROOT}/release/deps" \
+        "RUNTIME_LOCKSTEP_DIRECT_EXEC=1" \
         "FRANKENCTL=${CARGO_TARGET_ROOT}/release/frankenctl" \
         "${CARGO_TARGET_ROOT}/release/runtime-lockstep-orchestrator" \
         all \

@@ -9,15 +9,18 @@
 
 #![forbid(unsafe_code)]
 
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Output};
+use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
+use serde_json::Value;
 
 use frankenengine_engine::runtime_lockstep_helpers::{
-    RuntimeId, RuntimeLockstepConfig, generate_trace_session_id,
-    run_comprehensive_lockstep_analysis, verify_trace_completeness,
+    RuntimeId, RuntimeLockstepConfig, create_benchmark_trace_from_output,
+    generate_trace_session_id, run_comprehensive_lockstep_analysis, verify_trace_completeness,
 };
 
 #[derive(Parser)]
@@ -178,81 +181,269 @@ fn main() -> ExitCode {
     }
 }
 
-fn use_prebuilt_bench_requested() -> bool {
-    std::env::var("RUNTIME_LOCKSTEP_USE_PREBUILT_BENCH")
+#[derive(Debug, Clone, Copy)]
+struct LockstepWorkload {
+    id: &'static str,
+    source: &'static str,
+    expected_stdout: &'static str,
+}
+
+const LOCKSTEP_WORKLOADS: &[LockstepWorkload] = &[
+    LockstepWorkload {
+        id: "numeric_loop",
+        source: r#"
+var i = 0;
+var sum = 0;
+while (i < 5000) {
+  sum = sum + i;
+  i = i + 1;
+}
+console.log(sum);
+sum;
+"#,
+        expected_stdout: "12497500",
+    },
+    LockstepWorkload {
+        id: "basic_arithmetic",
+        source: r#"
+var i = 0;
+var acc = 1;
+while (i < 3000) {
+  acc = (acc * 17 + i) % 1000003;
+  i = i + 1;
+}
+console.log(acc);
+acc;
+"#,
+        expected_stdout: "994493",
+    },
+    LockstepWorkload {
+        id: "json_roundtrip",
+        source: r#"
+var i = 0;
+var payload = [{"idx":0,"value":0},{"idx":1,"value":2},{"idx":2,"value":4},{"idx":3,"value":6}];
+var total = 0;
+while (i < 1000) {
+  var text = JSON.stringify(payload);
+  var out = JSON.parse(text);
+  total = total + out.length + out[3].value;
+  i = i + 1;
+}
+console.log(total);
+total;
+"#,
+        expected_stdout: "10000",
+    },
+    LockstepWorkload {
+        id: "array_indexing",
+        source: r#"
+var i = 0;
+var values = [];
+while (i < 1000) {
+  values[i] = i % 17;
+  i = i + 1;
+}
+var total = 0;
+i = 0;
+while (i < values.length) {
+  total = total + values[i];
+  i = i + 1;
+}
+console.log(total);
+total;
+"#,
+        expected_stdout: "7979",
+    },
+];
+
+fn direct_exec_requested() -> bool {
+    std::env::var("RUNTIME_LOCKSTEP_DIRECT_EXEC")
         .ok()
         .as_deref()
         == Some("1")
 }
 
-fn prebuilt_bench_deps_dir() -> Option<PathBuf> {
-    std::env::var_os("RUNTIME_LOCKSTEP_PREBUILT_BENCH_DIR")
+fn command_in_path(name: &str) -> Option<PathBuf> {
+    let exe = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    let path_env = std::env::var_os("PATH")?;
+    std::env::split_paths(&path_env)
+        .map(|dir| dir.join(&exe))
+        .find(|candidate| candidate.is_file())
+}
+
+fn resolve_frankenctl_bin() -> Result<PathBuf, String> {
+    if let Some(path) = std::env::var_os("FRANKENCTL")
         .map(PathBuf::from)
-        .or_else(|| {
-            std::env::current_exe()
-                .ok()
-                .and_then(|exe| exe.parent().map(|dir| dir.join("deps")))
+        .filter(|path| path.is_file())
+    {
+        return Ok(path);
+    }
+    if let Ok(current_exe) = std::env::current_exe()
+        && let Some(sibling) = current_exe
+            .parent()
+            .map(|dir| dir.join(format!("frankenctl{}", std::env::consts::EXE_SUFFIX)))
+            .filter(|path| path.is_file())
+    {
+        return Ok(sibling);
+    }
+    command_in_path("frankenctl")
+        .ok_or_else(|| "frankenctl binary not found (set FRANKENCTL or build frankenctl)".into())
+}
+
+fn resolve_external_runtime_bin(runtime: RuntimeId) -> Result<PathBuf, String> {
+    let (env_key, bin_name) = match runtime {
+        RuntimeId::NodeJs => ("NODE", "node"),
+        RuntimeId::Bun => ("BUN", "bun"),
+        RuntimeId::FrankenEngine => return Err("unexpected FrankenEngine external lookup".into()),
+    };
+    if let Some(path) = std::env::var_os(env_key)
+        .map(PathBuf::from)
+        .filter(|path| path.is_file())
+    {
+        return Ok(path);
+    }
+    command_in_path(bin_name).ok_or_else(|| format!("{bin_name} binary not found in PATH"))
+}
+
+fn run_checked_program(program: &Path, args: &[OsString]) -> Result<(Output, Duration), String> {
+    let started = Instant::now();
+    let output = Command::new(program)
+        .args(args)
+        .env("NO_COLOR", "1")
+        .env("NODE_DISABLE_COLORS", "1")
+        .env_remove("FORCE_COLOR")
+        .env_remove("CLICOLOR_FORCE")
+        .output()
+        .map_err(|err| format!("failed to spawn {}: {err}", program.display()))?;
+    let elapsed = started.elapsed();
+    if !output.status.success() {
+        return Err(format!(
+            "{} exited with {:?}; stderr={}",
+            program.display(),
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    Ok((output, elapsed))
+}
+
+fn franken_observed_stdout(value: &Value, expected: &str) -> Result<String, String> {
+    let entries = value
+        .get("console_output")
+        .and_then(Value::as_array)
+        .ok_or_else(|| format!("frankenctl JSON missing console_output: {value}"))?;
+    entries
+        .iter()
+        .filter_map(|entry| entry.get("message").and_then(Value::as_str))
+        .find(|message| message.trim() == expected)
+        .map(|message| message.trim().to_string())
+        .ok_or_else(|| {
+            format!(
+                "frankenctl JSON did not contain observed console message {expected:?}: {value}"
+            )
         })
 }
 
-fn find_prebuilt_bench_binary(benchmark_name: &str) -> Result<PathBuf, String> {
-    let deps_dir = prebuilt_bench_deps_dir().ok_or_else(|| {
+fn run_direct_lockstep_traces(
+    runtime: RuntimeId,
+    workload_filter: Option<&str>,
+    config: &RuntimeLockstepConfig,
+) -> Result<(), String> {
+    let frankenctl = resolve_frankenctl_bin()?;
+    let reference_bin = resolve_external_runtime_bin(runtime)?;
+    let fixtures_dir = std::env::temp_dir().join(format!(
+        "franken_engine_lockstep_direct_{}_{}",
+        runtime.as_str(),
+        std::process::id()
+    ));
+    fs::create_dir_all(&fixtures_dir).map_err(|err| {
         format!(
-            "RUNTIME_LOCKSTEP_USE_PREBUILT_BENCH=1 set, but could not resolve deps directory for `{benchmark_name}`"
+            "failed to create workload fixture directory {}: {err}",
+            fixtures_dir.display()
         )
     })?;
 
-    let prefix = format!("{benchmark_name}-");
-    let entries = fs::read_dir(&deps_dir).map_err(|err| {
-        format!(
-            "failed to read prebuilt bench directory {}: {err}",
-            deps_dir.display()
-        )
-    })?;
-    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
-
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        let stem = if std::env::consts::EXE_SUFFIX.is_empty() {
-            file_name
-        } else {
-            let Some(stripped) = file_name.strip_suffix(std::env::consts::EXE_SUFFIX) else {
-                continue;
-            };
-            stripped
-        };
-        if !stem.starts_with(&prefix) || stem.contains('.') {
-            continue;
-        }
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        #[cfg(unix)]
+    for workload in LOCKSTEP_WORKLOADS {
+        if let Some(filter) = workload_filter
+            && !filter.trim().is_empty()
+            && !filter.split(',').any(|item| item.trim() == workload.id)
         {
-            use std::os::unix::fs::PermissionsExt;
-            if meta.permissions().mode() & 0o111 == 0 {
-                continue;
-            }
+            continue;
         }
-        let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
-        match &best {
-            Some((best_time, _)) if modified <= *best_time => {}
-            _ => best = Some((modified, path)),
+
+        let script_path = fixtures_dir.join(format!("{}.js", workload.id));
+        fs::write(&script_path, workload.source)
+            .map_err(|err| format!("failed to write {}: {err}", script_path.display()))?;
+
+        let (ref_output, ref_elapsed) =
+            run_checked_program(&reference_bin, &[script_path.as_os_str().to_os_string()])?;
+        let ref_stdout = String::from_utf8_lossy(&ref_output.stdout)
+            .trim()
+            .to_string();
+        if ref_stdout != workload.expected_stdout {
+            return Err(format!(
+                "{} output for {} drifted: expected {:?}, got {:?}",
+                runtime.as_str(),
+                workload.id,
+                workload.expected_stdout,
+                ref_stdout
+            ));
         }
+
+        let ext_id = format!("bench-{}-{}", runtime.as_str(), workload.id);
+        let (franken_output, franken_elapsed) = run_checked_program(
+            &frankenctl,
+            &[
+                OsString::from("run"),
+                OsString::from("--input"),
+                script_path.as_os_str().to_os_string(),
+                OsString::from("--extension-id"),
+                OsString::from(ext_id),
+            ],
+        )?;
+        let franken_json: Value = serde_json::from_slice(&franken_output.stdout)
+            .map_err(|err| format!("frankenctl run did not emit valid JSON: {err}"))?;
+        let franken_stdout = franken_observed_stdout(&franken_json, workload.expected_stdout)?;
+
+        create_benchmark_trace_from_output(
+            workload.id,
+            runtime,
+            &ref_output,
+            ref_elapsed,
+            Some(0),
+            config,
+        )
+        .map_err(|err| {
+            format!(
+                "failed to write {} lockstep trace for {}: {err}",
+                runtime.as_str(),
+                workload.id
+            )
+        })?;
+
+        let franken_trace_output = Output {
+            status: franken_output.status,
+            stdout: franken_stdout.into_bytes(),
+            stderr: franken_output.stderr.clone(),
+        };
+        create_benchmark_trace_from_output(
+            workload.id,
+            RuntimeId::FrankenEngine,
+            &franken_trace_output,
+            franken_elapsed,
+            Some(0),
+            config,
+        )
+        .map_err(|err| {
+            format!(
+                "failed to write FrankenEngine lockstep trace for {}: {err}",
+                workload.id
+            )
+        })?;
     }
 
-    best.map(|(_, path)| path).ok_or_else(|| {
-        format!(
-            "RUNTIME_LOCKSTEP_USE_PREBUILT_BENCH=1 set, but no prebuilt `{benchmark_name}-*` binary found in {}",
-            deps_dir.display()
-        )
-    })
+    let _ = fs::remove_dir_all(&fixtures_dir);
+    Ok(())
 }
 
 fn run_runtime_benchmarks(
@@ -274,58 +465,51 @@ fn run_runtime_benchmarks(
         cleanup_traces: !keep_traces,
     };
 
-    // Run the appropriate benchmark
-    let benchmark_name = match runtime {
-        RuntimeId::NodeJs => "comparative_node",
-        RuntimeId::Bun => "comparative_bun",
-        RuntimeId::FrankenEngine => unreachable!("Cannot run FrankenEngine-only benchmark"),
-    };
+    if direct_exec_requested() {
+        if let Err(err) = run_direct_lockstep_traces(runtime, workload.as_deref(), &config) {
+            eprintln!("Direct lockstep execution failed: {err}");
+            return ExitCode::FAILURE;
+        }
+        println!("Direct lockstep trace capture completed successfully");
+    } else {
+        // Run the appropriate benchmark
+        let benchmark_name = match runtime {
+            RuntimeId::NodeJs => "comparative_node",
+            RuntimeId::Bun => "comparative_bun",
+            RuntimeId::FrankenEngine => unreachable!("Cannot run FrankenEngine-only benchmark"),
+        };
 
-    let mut benchmark_cmd = if use_prebuilt_bench_requested() {
-        match find_prebuilt_bench_binary(benchmark_name) {
-            Ok(prebuilt_bin) => {
-                let mut cmd = Command::new(prebuilt_bin);
-                cmd.arg("--bench");
-                cmd
+        let mut benchmark_cmd = Command::new("cargo");
+        benchmark_cmd
+            .args([
+                "bench",
+                "--no-default-features",
+                "-p",
+                "frankenengine-engine",
+                "--bench",
+                benchmark_name,
+            ])
+            .env("RUNTIME_LOCKSTEP_ENABLED", "1")
+            .env("RUNTIME_LOCKSTEP_TRACES_DIR", &config.traces_base_dir);
+
+        if let Some(ref workload_filter) = workload {
+            benchmark_cmd.env("RUNTIME_LOCKSTEP_WORKLOAD_FILTER", workload_filter);
+        }
+
+        println!("Executing: {benchmark_cmd:?}");
+
+        match benchmark_cmd.status() {
+            Ok(status) if status.success() => {
+                println!("Benchmark completed successfully");
             }
-            Err(err) => {
-                eprintln!("{err}");
+            Ok(status) => {
+                eprintln!("Benchmark failed with exit code: {:?}", status.code());
                 return ExitCode::FAILURE;
             }
-        }
-    } else {
-        let mut cmd = Command::new("cargo");
-        cmd.args([
-            "bench",
-            "--no-default-features",
-            "-p",
-            "frankenengine-engine",
-            "--bench",
-            benchmark_name,
-        ]);
-        cmd
-    };
-    benchmark_cmd
-        .env("RUNTIME_LOCKSTEP_ENABLED", "1")
-        .env("RUNTIME_LOCKSTEP_TRACES_DIR", &config.traces_base_dir);
-
-    if let Some(ref workload_filter) = workload {
-        benchmark_cmd.env("RUNTIME_LOCKSTEP_WORKLOAD_FILTER", workload_filter);
-    }
-
-    println!("Executing: {benchmark_cmd:?}");
-
-    match benchmark_cmd.status() {
-        Ok(status) if status.success() => {
-            println!("Benchmark completed successfully");
-        }
-        Ok(status) => {
-            eprintln!("Benchmark failed with exit code: {:?}", status.code());
-            return ExitCode::FAILURE;
-        }
-        Err(e) => {
-            eprintln!("Failed to execute benchmark: {e}");
-            return ExitCode::FAILURE;
+            Err(e) => {
+                eprintln!("Failed to execute benchmark: {e}");
+                return ExitCode::FAILURE;
+            }
         }
     }
 

@@ -5111,3 +5111,1003 @@ fn plas_authenticated_witness_positive_dual_capability_fs_and_console_completes_
         ["plas-verified-payload"]
     );
 }
+
+// ---------------------------------------------------------------------------
+// Control-plane runtime wiring: PolicyCheckpointV2, self_replacement +
+// SlotRegistry + ReplacementLineageEntry, and anti_entropy O(Delta) sync
+// (bd-rc-2026-11-11-epic-g2vrp.13)
+// ---------------------------------------------------------------------------
+
+fn build_signed_policy_checkpoint_v2(
+    prev: Option<&frankenengine_engine::policy_checkpoint::PolicyCheckpointV2>,
+    seq: u64,
+    epoch: u64,
+    tick: u64,
+    zone: &str,
+    policy_version: u64,
+    signers: &[SigningKey],
+) -> frankenengine_engine::policy_checkpoint::PolicyCheckpointV2 {
+    use frankenengine_engine::hash_tiers::ContentHash;
+    use frankenengine_engine::policy_checkpoint::{
+        DeterministicTimestamp, PolicyCheckpointV2Builder, PolicyHead, PolicyType,
+    };
+
+    let head = PolicyHead {
+        policy_type: PolicyType::RuntimeExecution,
+        policy_hash: ContentHash::compute(
+            format!("policy-doc:{zone}:seq:{seq}:ver:{policy_version}").as_bytes(),
+        ),
+        policy_version,
+    };
+    let builder = match prev {
+        None => PolicyCheckpointV2Builder::genesis(
+            SecurityEpoch::from_raw(epoch),
+            DeterministicTimestamp(tick),
+            zone,
+        ),
+        Some(parent) => PolicyCheckpointV2Builder::after(
+            parent,
+            seq,
+            SecurityEpoch::from_raw(epoch),
+            DeterministicTimestamp(tick),
+        )
+        .expect("PolicyCheckpointV2Builder::after"),
+    };
+    builder
+        .add_policy_head(head)
+        .build(signers)
+        .expect("PolicyCheckpointV2 build")
+}
+
+fn build_signed_replacement_receipt(
+    slot_id: &frankenengine_engine::slot_registry::SlotId,
+    old_digest: &str,
+    new_digest: &str,
+    epoch: SecurityEpoch,
+    timestamp_ns: u64,
+    zone: &str,
+    validation_passed: bool,
+    threshold: u32,
+    signers: &[(&SigningKey, &str)],
+) -> frankenengine_engine::self_replacement::ReplacementReceipt {
+    use frankenengine_engine::self_replacement::{
+        CreateReceiptInput, ReplacementReceipt, ValidationArtifactKind, ValidationArtifactRef,
+    };
+
+    let artifacts = vec![ValidationArtifactRef {
+        kind: ValidationArtifactKind::EquivalenceResult,
+        artifact_digest: format!("sha256:equiv-{old_digest}-{new_digest}"),
+        passed: validation_passed,
+        summary: "differential conformance equivalence suite".to_string(),
+    }];
+    let mut receipt = ReplacementReceipt::create_unsigned(CreateReceiptInput {
+        slot_id,
+        old_slot_id: slot_id,
+        new_slot_id: slot_id,
+        old_cell_digest: old_digest,
+        new_cell_digest: new_digest,
+        translation_validation_proof_ref: "proof:tv-ir3-001",
+        content_hash_chain_into_lineage: "sha256:lineage-prev-000",
+        validation_artifacts: &artifacts,
+        rollback_token: "rollback-token-001",
+        promotion_rationale: "native delegate replacement verified",
+        timestamp_ns,
+        epoch,
+        zone,
+        required_signatures: threshold,
+    })
+    .expect("create unsigned replacement receipt");
+    for (key, role) in signers {
+        receipt
+            .add_signature(key, role)
+            .expect("sign replacement receipt");
+    }
+    receipt
+}
+
+#[test]
+fn policy_checkpoint_v2_install_enforces_quorum_linkage_and_persists_across_reopen() {
+    use frankenengine_engine::execution_orchestrator::ControlPlaneStateError;
+    use frankenengine_engine::policy_checkpoint::VersionedCheckpointError;
+    use frankenengine_engine::storage_adapter::InMemoryStorageAdapter;
+
+    let signer_a = SigningKey::from_bytes([0x11; 32]).unwrap();
+    let signer_b = SigningKey::from_bytes([0x22; 32]).unwrap();
+    let stranger = SigningKey::from_bytes([0x99; 32]).unwrap();
+    let authorized = vec![signer_a.verification_key(), signer_b.verification_key()];
+
+    let mut orch = ExecutionOrchestrator::with_defaults();
+    assert!(orch.latest_policy_checkpoint().is_none());
+    assert!(
+        orch.load_policy_checkpoint_head("zone-prod")
+            .expect("empty load succeeds")
+            .is_none()
+    );
+
+    let cp0 = build_signed_policy_checkpoint_v2(
+        None,
+        0,
+        1,
+        1_000,
+        "zone-prod",
+        1,
+        &[signer_a.clone(), signer_b.clone()],
+    );
+    let cp1 = build_signed_policy_checkpoint_v2(
+        Some(&cp0),
+        1,
+        1,
+        2_000,
+        "zone-prod",
+        2,
+        &[signer_a.clone(), signer_b.clone()],
+    );
+    let cp2 = build_signed_policy_checkpoint_v2(
+        Some(&cp1),
+        2,
+        2,
+        3_000,
+        "zone-prod",
+        3,
+        &[signer_a.clone(), signer_b.clone()],
+    );
+
+    // Non-genesis initial checkpoint fails closed.
+    let non_genesis_err = orch
+        .install_policy_checkpoint(cp1.clone(), 2, &authorized)
+        .expect_err("initial checkpoint must be genesis");
+    assert!(matches!(
+        non_genesis_err,
+        ControlPlaneStateError::Integrity { .. }
+    ));
+
+    // Insufficient quorum (1 of 2) fails closed.
+    let under_quorum = build_signed_policy_checkpoint_v2(
+        None,
+        0,
+        1,
+        1_000,
+        "zone-prod",
+        1,
+        std::slice::from_ref(&signer_a),
+    );
+    let quorum_err = orch
+        .install_policy_checkpoint(under_quorum, 2, &authorized)
+        .expect_err("under-quorum checkpoint must fail closed");
+    assert!(matches!(quorum_err, ControlPlaneStateError::Checkpoint(_)));
+
+    // Untrusted signer fails closed even when signature count matches threshold.
+    let untrusted = build_signed_policy_checkpoint_v2(
+        None,
+        0,
+        1,
+        1_000,
+        "zone-prod",
+        1,
+        &[signer_a.clone(), stranger.clone()],
+    );
+    let untrusted_err = orch
+        .install_policy_checkpoint(untrusted, 2, &authorized)
+        .expect_err("untrusted signer must fail closed");
+    assert!(matches!(
+        untrusted_err,
+        ControlPlaneStateError::Checkpoint(_)
+    ));
+
+    // Valid genesis + linked successors install cleanly.
+    let installed0 = orch
+        .install_policy_checkpoint(cp0.clone(), 2, &authorized)
+        .expect("genesis install succeeds");
+    assert_eq!(installed0.checkpoint_seq, 0);
+    assert_eq!(orch.latest_policy_checkpoint(), Some(&cp0));
+
+    let installed1 = orch
+        .install_policy_checkpoint(cp1.clone(), 2, &authorized)
+        .expect("seq 1 install succeeds");
+    assert_eq!(installed1.checkpoint_seq, 1);
+
+    // Rollback to seq 0 or duplicate seq 1 fails closed.
+    let rollback_err = orch
+        .install_policy_checkpoint(cp0.clone(), 2, &authorized)
+        .expect_err("rollback to seq 0 must fail closed");
+    assert!(matches!(
+        rollback_err,
+        ControlPlaneStateError::Checkpoint(ref e)
+            if matches!(**e, VersionedCheckpointError::MissingPredecessor)
+    ));
+
+    // Forked chain whose predecessor does not match persisted head fails closed.
+    let fork_genesis = build_signed_policy_checkpoint_v2(
+        None,
+        0,
+        1,
+        9_999,
+        "zone-prod",
+        99,
+        &[signer_a.clone(), signer_b.clone()],
+    );
+    let fork_seq2 = build_signed_policy_checkpoint_v2(
+        Some(&fork_genesis),
+        2,
+        2,
+        10_000,
+        "zone-prod",
+        100,
+        &[signer_a.clone(), signer_b.clone()],
+    );
+    let fork_err = orch
+        .install_policy_checkpoint(fork_seq2, 2, &authorized)
+        .expect_err("forked predecessor must fail closed");
+    assert!(matches!(
+        fork_err,
+        ControlPlaneStateError::Checkpoint(ref e)
+            if matches!(**e, VersionedCheckpointError::ChainLinkageBroken)
+    ));
+
+    // Valid seq 2 advances head and is reloaded cleanly from durable storage.
+    let installed2 = orch
+        .install_policy_checkpoint(cp2.clone(), 2, &authorized)
+        .expect("seq 2 install succeeds");
+    assert_eq!(installed2.checkpoint_seq, 2);
+    let reloaded = orch
+        .load_policy_checkpoint_head("zone-prod")
+        .expect("reload head")
+        .expect("head exists");
+    assert_eq!(reloaded, cp2);
+
+    // Swapping storage adapters clears any stale in-memory cached head.
+    orch.set_storage_adapter(InMemoryStorageAdapter::new());
+    assert!(orch.latest_policy_checkpoint().is_none());
+    assert!(
+        orch.load_policy_checkpoint_head("zone-prod")
+            .expect("empty load after adapter swap")
+            .is_none()
+    );
+}
+
+#[test]
+fn self_replacement_promotion_and_demotion_enforce_trust_authority_and_persist_typed_lineage() {
+    use frankenengine_engine::execution_orchestrator::ControlPlaneStateError;
+    use frankenengine_engine::slot_registry::{
+        AuthorityEnvelope, PromotionStatus, SlotCapability, SlotId, SlotKind, SlotRegistryError,
+    };
+
+    let approver_a = SigningKey::from_bytes([0x31; 32]).unwrap();
+    let approver_b = SigningKey::from_bytes([0x32; 32]).unwrap();
+    let attacker = SigningKey::from_bytes([0x33; 32]).unwrap();
+    let trusted = vec![approver_a.verification_key(), approver_b.verification_key()];
+
+    let mut orch = ExecutionOrchestrator::with_defaults();
+    let slot_id = SlotId::new("parser").unwrap();
+    let delegate_authority = AuthorityEnvelope {
+        required: vec![SlotCapability::ReadSource],
+        permitted: vec![SlotCapability::ReadSource, SlotCapability::EmitIr],
+    };
+    let native_authority = AuthorityEnvelope {
+        required: vec![SlotCapability::ReadSource],
+        permitted: vec![SlotCapability::ReadSource, SlotCapability::EmitIr],
+    };
+    let broadened_authority = AuthorityEnvelope {
+        required: vec![SlotCapability::ReadSource],
+        permitted: vec![
+            SlotCapability::ReadSource,
+            SlotCapability::EmitIr,
+            SlotCapability::HeapAlloc,
+        ],
+    };
+
+    let registered = orch
+        .register_replacement_slot(
+            slot_id.clone(),
+            SlotKind::Parser,
+            delegate_authority.clone(),
+            "sha256:delegate-v1".to_string(),
+            "2026-12-06T00:00:00Z".to_string(),
+        )
+        .expect("register delegate slot");
+    assert_eq!(registered.status, PromotionStatus::Delegate);
+
+    let valid_receipt = build_signed_replacement_receipt(
+        &slot_id,
+        "sha256:delegate-v1",
+        "sha256:native-v1",
+        SecurityEpoch::from_raw(1),
+        1_700_000_000_000_000,
+        "zone-prod",
+        true,
+        2,
+        &[(&approver_a, "governance"), (&approver_b, "security")],
+    );
+
+    // 1. Empty trusted approver list fails closed.
+    let err = orch
+        .promote_replacement_slot(
+            &valid_receipt,
+            &[],
+            &native_authority,
+            "2026-12-06T00:01:00Z".to_string(),
+        )
+        .expect_err("empty approvers must fail closed");
+    assert!(matches!(err, ControlPlaneStateError::Integrity { .. }));
+
+    // 2. Untrusted signer fails closed.
+    let forged = build_signed_replacement_receipt(
+        &slot_id,
+        "sha256:delegate-v1",
+        "sha256:native-v1",
+        SecurityEpoch::from_raw(1),
+        1_700_000_000_000_000,
+        "zone-prod",
+        true,
+        2,
+        &[(&approver_a, "governance"), (&attacker, "forger")],
+    );
+    let err = orch
+        .promote_replacement_slot(
+            &forged,
+            &trusted,
+            &native_authority,
+            "2026-12-06T00:01:00Z".to_string(),
+        )
+        .expect_err("untrusted signer must fail closed");
+    assert!(matches!(err, ControlPlaneStateError::Integrity { .. }));
+
+    // 3. Duplicate-key threshold padding (same key signing twice for threshold=2) fails closed.
+    let duplicate_padded = build_signed_replacement_receipt(
+        &slot_id,
+        "sha256:delegate-v1",
+        "sha256:native-v1",
+        SecurityEpoch::from_raw(1),
+        1_700_000_000_000_000,
+        "zone-prod",
+        true,
+        2,
+        &[(&approver_a, "governance"), (&approver_a, "security")],
+    );
+    let err = orch
+        .promote_replacement_slot(
+            &duplicate_padded,
+            &trusted,
+            &native_authority,
+            "2026-12-06T00:01:00Z".to_string(),
+        )
+        .expect_err("duplicate-key padding must fail closed");
+    assert!(matches!(err, ControlPlaneStateError::Integrity { .. }));
+
+    // 4. Failing validation artifact fails closed.
+    let failed_validation = build_signed_replacement_receipt(
+        &slot_id,
+        "sha256:delegate-v1",
+        "sha256:native-v1",
+        SecurityEpoch::from_raw(1),
+        1_700_000_000_000_000,
+        "zone-prod",
+        false,
+        2,
+        &[(&approver_a, "governance"), (&approver_b, "security")],
+    );
+    let err = orch
+        .promote_replacement_slot(
+            &failed_validation,
+            &trusted,
+            &native_authority,
+            "2026-12-06T00:01:00Z".to_string(),
+        )
+        .expect_err("failed validation must fail closed");
+    assert!(matches!(err, ControlPlaneStateError::Integrity { .. }));
+
+    // 5. Epoch mismatch fails closed.
+    let wrong_epoch = build_signed_replacement_receipt(
+        &slot_id,
+        "sha256:delegate-v1",
+        "sha256:native-v1",
+        SecurityEpoch::from_raw(99),
+        1_700_000_000_000_000,
+        "zone-prod",
+        true,
+        2,
+        &[(&approver_a, "governance"), (&approver_b, "security")],
+    );
+    let err = orch
+        .promote_replacement_slot(
+            &wrong_epoch,
+            &trusted,
+            &native_authority,
+            "2026-12-06T00:01:00Z".to_string(),
+        )
+        .expect_err("epoch mismatch must fail closed");
+    assert!(matches!(err, ControlPlaneStateError::Integrity { .. }));
+
+    // 6. Authority broadening fails closed without mutating slot_registry.
+    let err = orch
+        .promote_replacement_slot(
+            &valid_receipt,
+            &trusted,
+            &broadened_authority,
+            "2026-12-06T00:01:00Z".to_string(),
+        )
+        .expect_err("authority broadening must fail closed");
+    assert!(matches!(
+        err,
+        ControlPlaneStateError::SlotRegistry(ref e)
+            if matches!(**e, SlotRegistryError::AuthorityBroadening { .. })
+    ));
+
+    // Verify zero mutation of slot_registry or lineage across all rejections.
+    assert_eq!(
+        orch.slot_registry().get(&slot_id).unwrap().status,
+        PromotionStatus::Delegate
+    );
+    assert!(
+        orch.load_replacement_lineage(Some(&slot_id))
+            .expect("empty lineage")
+            .is_empty()
+    );
+
+    // Valid promotion succeeds and persists typed ReplacementLineageEntry.
+    let (promoted_slot, promo_row) = orch
+        .promote_replacement_slot(
+            &valid_receipt,
+            &trusted,
+            &native_authority,
+            "2026-12-06T00:02:00Z".to_string(),
+        )
+        .expect("valid promotion succeeds");
+    assert!(promoted_slot.status.is_native());
+    assert_eq!(promoted_slot.implementation_digest, "sha256:native-v1");
+    assert_eq!(promo_row.operation_type, "promotion");
+    assert_eq!(promo_row.source_state, "sha256:delegate-v1");
+    assert_eq!(promo_row.target_state, "sha256:native-v1");
+
+    // Demotion rolls back to delegate digest and persists signed demotion row.
+    let (demoted_slot, demo_row) = orch
+        .demote_replacement_slot(
+            &slot_id,
+            "canary latency regression",
+            "2026-12-06T00:03:00Z".to_string(),
+            1_700_000_060_000,
+        )
+        .expect("demotion succeeds");
+    assert_eq!(demoted_slot.implementation_digest, "sha256:delegate-v1");
+    assert!(matches!(
+        demoted_slot.status,
+        PromotionStatus::Demoted { .. }
+    ));
+    assert_eq!(demo_row.operation_type, "demotion");
+    assert_eq!(demo_row.source_state, "sha256:native-v1");
+    assert_eq!(demo_row.target_state, "sha256:delegate-v1");
+    assert_eq!(demo_row.receipt_signature.len(), 128);
+
+    // Re-promotion from Demoted records operation_type = "re_promotion".
+    let re_promo_receipt = build_signed_replacement_receipt(
+        &slot_id,
+        "sha256:delegate-v1",
+        "sha256:native-v2",
+        SecurityEpoch::from_raw(1),
+        1_700_000_120_000_000,
+        "zone-prod",
+        true,
+        2,
+        &[(&approver_a, "governance"), (&approver_b, "security")],
+    );
+    let (repromoted_slot, repromo_row) = orch
+        .promote_replacement_slot(
+            &re_promo_receipt,
+            &trusted,
+            &native_authority,
+            "2026-12-06T00:04:00Z".to_string(),
+        )
+        .expect("re-promotion succeeds");
+    assert_eq!(repromoted_slot.implementation_digest, "sha256:native-v2");
+    assert_eq!(repromo_row.operation_type, "re_promotion");
+
+    let lineage = orch
+        .load_replacement_lineage(Some(&slot_id))
+        .expect("load persisted typed lineage");
+    assert_eq!(lineage.len(), 3);
+    assert_eq!(
+        lineage
+            .iter()
+            .map(|r| r.operation_type.as_str())
+            .collect::<Vec<_>>(),
+        vec!["promotion", "demotion", "re_promotion"]
+    );
+    assert!(lineage[0].sequence_id < lineage[1].sequence_id);
+    assert!(lineage[1].sequence_id < lineage[2].sequence_id);
+}
+
+#[test]
+fn anti_entropy_reconcile_store_with_peer_converges_replay_index_checkpoints_and_lineage() {
+    use frankenengine_engine::anti_entropy::ReconcileConfig;
+    use frankenengine_engine::slot_registry::{
+        AuthorityEnvelope, SlotCapability, SlotId, SlotKind,
+    };
+    use frankenengine_engine::storage_adapter::StoreKind;
+
+    let signer = SigningKey::from_bytes([0x41; 32]).unwrap();
+    let authorized = vec![signer.verification_key()];
+
+    let mut peer_a = ExecutionOrchestrator::new(OrchestratorConfig {
+        trace_id_prefix: "peer-a".to_string(),
+        ..OrchestratorConfig::default()
+    });
+    let mut peer_b = ExecutionOrchestrator::new(OrchestratorConfig {
+        trace_id_prefix: "peer-b".to_string(),
+        ..OrchestratorConfig::default()
+    });
+
+    // Real JS execution on both peers populates StoreKind::ReplayIndex.
+    assert_eq!(
+        peer_a
+            .execute(&simple_package("sync-ext-a", "10 + 20"))
+            .expect("peer_a execute")
+            .execution_value,
+        "30"
+    );
+    assert_eq!(
+        peer_b
+            .execute(&simple_package("sync-ext-b", "30 + 40"))
+            .expect("peer_b execute")
+            .execution_value,
+        "70"
+    );
+
+    // Peer A has genesis cp0; Peer B has cp0 -> cp1 -> cp2.
+    let cp0 = build_signed_policy_checkpoint_v2(
+        None,
+        0,
+        1,
+        1_000,
+        "zone-mesh",
+        1,
+        std::slice::from_ref(&signer),
+    );
+    let cp1 = build_signed_policy_checkpoint_v2(
+        Some(&cp0),
+        1,
+        1,
+        2_000,
+        "zone-mesh",
+        2,
+        std::slice::from_ref(&signer),
+    );
+    let cp2 = build_signed_policy_checkpoint_v2(
+        Some(&cp1),
+        2,
+        2,
+        3_000,
+        "zone-mesh",
+        3,
+        std::slice::from_ref(&signer),
+    );
+    peer_a
+        .install_policy_checkpoint(cp0.clone(), 1, &authorized)
+        .expect("peer_a cp0");
+    peer_b
+        .install_policy_checkpoint(cp0.clone(), 1, &authorized)
+        .expect("peer_b cp0");
+    peer_b
+        .install_policy_checkpoint(cp1.clone(), 1, &authorized)
+        .expect("peer_b cp1");
+    peer_b
+        .install_policy_checkpoint(cp2.clone(), 1, &authorized)
+        .expect("peer_b cp2");
+
+    // Peer A promotes a slot, persisting typed ReplacementLineageEntry.
+    let slot_id = SlotId::new("interpreter").unwrap();
+    let envelope = AuthorityEnvelope {
+        required: vec![SlotCapability::ReadSource],
+        permitted: vec![SlotCapability::ReadSource, SlotCapability::EmitIr],
+    };
+    peer_a
+        .register_replacement_slot(
+            slot_id.clone(),
+            SlotKind::Interpreter,
+            envelope.clone(),
+            "sha256:interp-delegate".to_string(),
+            "2026-12-06T00:00:00Z".to_string(),
+        )
+        .expect("register slot on peer_a");
+    let receipt = build_signed_replacement_receipt(
+        &slot_id,
+        "sha256:interp-delegate",
+        "sha256:interp-native",
+        SecurityEpoch::from_raw(1),
+        1_700_000_000_000_000,
+        "zone-mesh",
+        true,
+        1,
+        &[(&signer, "governance")],
+    );
+    peer_a
+        .promote_replacement_slot(
+            &receipt,
+            &authorized,
+            &envelope,
+            "2026-12-06T00:01:00Z".to_string(),
+        )
+        .expect("promote slot on peer_a");
+
+    let cfg = ReconcileConfig::default();
+
+    // 1. Bidirectional O(Delta) IBLT convergence on ReplayIndex.
+    let replay_report = peer_a
+        .reconcile_store_with_peer(StoreKind::ReplayIndex, &mut peer_b, "peer-b", cfg.clone())
+        .expect("reconcile ReplayIndex");
+    assert!(
+        !replay_report.fallback_triggered,
+        "small ReplayIndex delta must peel via O(Delta) IBLT without fallback"
+    );
+    assert!(!replay_report.fetched_keys.is_empty());
+    assert!(!replay_report.sent_keys.is_empty());
+
+    // Second round is a zero-delta no-op.
+    let replay_noop = peer_a
+        .reconcile_store_with_peer(StoreKind::ReplayIndex, &mut peer_b, "peer-b", cfg.clone())
+        .expect("second ReplayIndex reconcile");
+    assert!(replay_noop.fetched_keys.is_empty());
+    assert!(replay_noop.sent_keys.is_empty());
+
+    // 2. PolicyCache advances Peer A monotonically from seq 0 -> seq 2 without rolling back Peer B.
+    let cp_report = peer_a
+        .reconcile_store_with_peer(StoreKind::PolicyCache, &mut peer_b, "peer-b", cfg.clone())
+        .expect("reconcile PolicyCache");
+    assert!(!cp_report.fallback_triggered);
+    assert!(
+        cp_report
+            .fetched_keys
+            .iter()
+            .any(|k| k == "policy_checkpoint_v2/zone-mesh/head")
+    );
+    assert!(
+        !cp_report
+            .sent_keys
+            .iter()
+            .any(|k| k == "policy_checkpoint_v2/zone-mesh/head"),
+        "Peer B must never roll back its seq=2 head to Peer A's seq=0 head"
+    );
+    assert_eq!(peer_a.latest_policy_checkpoint(), Some(&cp2));
+    assert_eq!(
+        peer_a
+            .load_policy_checkpoint_head("zone-mesh")
+            .unwrap()
+            .as_ref(),
+        Some(&cp2)
+    );
+    assert_eq!(
+        peer_b
+            .load_policy_checkpoint_head("zone-mesh")
+            .unwrap()
+            .as_ref(),
+        Some(&cp2)
+    );
+
+    // 3. ReplacementLineage converges typed SQLModel rows from Peer A to Peer B.
+    let lineage_report = peer_a
+        .reconcile_store_with_peer(
+            StoreKind::ReplacementLineage,
+            &mut peer_b,
+            "peer-b",
+            cfg.clone(),
+        )
+        .expect("reconcile ReplacementLineage");
+    assert!(!lineage_report.fallback_triggered);
+    assert_eq!(lineage_report.sent_keys.len(), 1);
+    let peer_b_lineage = peer_b
+        .load_replacement_lineage(Some(&slot_id))
+        .expect("peer_b typed lineage query");
+    assert_eq!(peer_b_lineage.len(), 1);
+    assert_eq!(peer_b_lineage[0].target_state, "sha256:interp-native");
+
+    // 4. Deterministic exact-difference fallback when delta exceeds tiny IBLT capacity.
+    for idx in 0..6 {
+        peer_a
+            .execute(&simple_package(
+                &format!("overflow-ext-{idx}"),
+                &format!("100 + {idx}"),
+            ))
+            .expect("populate overflow executions");
+    }
+    let tiny_cfg = ReconcileConfig {
+        iblt_cells: 2,
+        iblt_hashes: 3,
+        max_retries: 0,
+        retry_scale_factor: 1,
+    };
+    let fallback_report = peer_a
+        .reconcile_store_with_peer(StoreKind::ReplayIndex, &mut peer_b, "peer-b", tiny_cfg)
+        .expect("fallback reconcile succeeds");
+    assert!(
+        fallback_report.fallback_triggered,
+        "2-cell IBLT over 6 new entries must trigger exact-difference fallback"
+    );
+    assert_eq!(fallback_report.sent_keys.len(), 6);
+}
+
+#[test]
+fn anti_entropy_rejects_forked_policy_checkpoint_chain_and_key_spoofing() {
+    use frankenengine_engine::anti_entropy::ReconcileConfig;
+    use frankenengine_engine::execution_orchestrator::ControlPlaneStateError;
+    use frankenengine_engine::policy_checkpoint::VersionedCheckpointError;
+    use frankenengine_engine::storage_adapter::{EventContext, StoreKind};
+
+    let signer = SigningKey::from_bytes([0x51; 32]).unwrap();
+    let authorized = vec![signer.verification_key()];
+
+    // Fork test: Peer A has genesis A0; Peer B has independent forked genesis B0 -> B1.
+    let mut peer_a = ExecutionOrchestrator::new(OrchestratorConfig {
+        trace_id_prefix: "peer-a".to_string(),
+        ..OrchestratorConfig::default()
+    });
+    let mut peer_b = ExecutionOrchestrator::new(OrchestratorConfig {
+        trace_id_prefix: "peer-b".to_string(),
+        ..OrchestratorConfig::default()
+    });
+
+    let cp_a0 = build_signed_policy_checkpoint_v2(
+        None,
+        0,
+        1,
+        1_000,
+        "zone-fork",
+        1,
+        std::slice::from_ref(&signer),
+    );
+    let cp_b0 = build_signed_policy_checkpoint_v2(
+        None,
+        0,
+        1,
+        2_000,
+        "zone-fork",
+        99,
+        std::slice::from_ref(&signer),
+    );
+    let cp_b1 = build_signed_policy_checkpoint_v2(
+        Some(&cp_b0),
+        1,
+        1,
+        3_000,
+        "zone-fork",
+        100,
+        std::slice::from_ref(&signer),
+    );
+    peer_a
+        .install_policy_checkpoint(cp_a0.clone(), 1, &authorized)
+        .expect("install A0");
+    peer_b
+        .install_policy_checkpoint(cp_b0, 1, &authorized)
+        .expect("install B0");
+    peer_b
+        .install_policy_checkpoint(cp_b1, 1, &authorized)
+        .expect("install B1");
+
+    let fork_err = peer_a
+        .reconcile_store_with_peer(
+            StoreKind::PolicyCache,
+            &mut peer_b,
+            "forked-peer",
+            ReconcileConfig::default(),
+        )
+        .expect_err("forked checkpoint chain must fail closed during anti-entropy");
+    assert!(matches!(
+        fork_err,
+        ControlPlaneStateError::Checkpoint(ref e)
+            if matches!(**e, VersionedCheckpointError::ChainLinkageBroken)
+    ));
+    assert_eq!(
+        peer_a
+            .load_policy_checkpoint_head("zone-fork")
+            .unwrap()
+            .as_ref(),
+        Some(&cp_a0),
+        "Peer A head must remain intact on rejected fork"
+    );
+
+    // Key spoofing test: Peer C stores a valid `zone-real` checkpoint under `zone-spoof/head`.
+    let mut clean_peer = ExecutionOrchestrator::with_defaults();
+    let mut spoof_peer = ExecutionOrchestrator::with_defaults();
+    let real_cp = build_signed_policy_checkpoint_v2(
+        None,
+        0,
+        1,
+        1_000,
+        "zone-real",
+        1,
+        std::slice::from_ref(&signer),
+    );
+    let spoof_ctx = EventContext::new("spoof-setup", "spoof", "policy-spoof").unwrap();
+    spoof_peer
+        .storage_adapter_mut()
+        .put(
+            StoreKind::PolicyCache,
+            "policy_checkpoint_v2/zone-spoof/head".to_string(),
+            serde_json::to_vec(&real_cp).unwrap(),
+            BTreeMap::new(),
+            &spoof_ctx,
+        )
+        .expect("inject spoofed key on malicious peer");
+
+    let spoof_err = clean_peer
+        .reconcile_store_with_peer(
+            StoreKind::PolicyCache,
+            &mut spoof_peer,
+            "spoof-peer",
+            ReconcileConfig::default(),
+        )
+        .expect_err("key/zone spoofed checkpoint record must fail closed");
+    assert!(matches!(
+        spoof_err,
+        ControlPlaneStateError::Integrity { .. }
+    ));
+    assert!(
+        clean_peer
+            .load_policy_checkpoint_head("zone-spoof")
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[cfg(feature = "sibling-persistence")]
+#[test]
+fn durable_frankensqlite_checkpoint_replacement_and_anti_entropy_survive_restart() {
+    use frankenengine_engine::anti_entropy::ReconcileConfig;
+    use frankenengine_engine::slot_registry::{
+        AuthorityEnvelope, SlotCapability, SlotId, SlotKind,
+    };
+    use frankenengine_engine::storage_adapter::StoreKind;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_a = tmp.path().join("peer_a.sqlite");
+    let db_b = tmp.path().join("peer_b.sqlite");
+
+    let signer_a = SigningKey::from_bytes([0x71; 32]).unwrap();
+    let signer_b = SigningKey::from_bytes([0x72; 32]).unwrap();
+    let authorized = vec![signer_a.verification_key(), signer_b.verification_key()];
+    let slot_id = SlotId::new("object-model").unwrap();
+    let envelope = AuthorityEnvelope {
+        required: vec![SlotCapability::ReadSource],
+        permitted: vec![SlotCapability::ReadSource, SlotCapability::EmitIr],
+    };
+
+    let cp0 = build_signed_policy_checkpoint_v2(
+        None,
+        0,
+        1,
+        1_000,
+        "zone-durable",
+        1,
+        &[signer_a.clone(), signer_b.clone()],
+    );
+    let cp1 = build_signed_policy_checkpoint_v2(
+        Some(&cp0),
+        1,
+        1,
+        2_000,
+        "zone-durable",
+        2,
+        &[signer_a.clone(), signer_b.clone()],
+    );
+
+    // Phase 1: Write real execution, PolicyCheckpointV2 chain, and typed
+    // promotion + demotion rows into Peer A's on-disk FrankenSQLite DB, then drop.
+    {
+        let mut peer_a = ExecutionOrchestrator::with_defaults();
+        peer_a.open_state_db(&db_a).expect("open peer_a state db");
+        assert_eq!(
+            peer_a
+                .execute(&simple_package("durable-js-a", "6 * 7"))
+                .expect("durable execute")
+                .execution_value,
+            "42"
+        );
+        peer_a
+            .install_policy_checkpoint(cp0.clone(), 2, &authorized)
+            .expect("durable cp0");
+        peer_a
+            .install_policy_checkpoint(cp1.clone(), 2, &authorized)
+            .expect("durable cp1");
+        peer_a
+            .register_replacement_slot(
+                slot_id.clone(),
+                SlotKind::ObjectModel,
+                envelope.clone(),
+                "sha256:obj-delegate".to_string(),
+                "2026-12-06T01:00:00Z".to_string(),
+            )
+            .expect("register durable slot");
+        let receipt = build_signed_replacement_receipt(
+            &slot_id,
+            "sha256:obj-delegate",
+            "sha256:obj-native",
+            SecurityEpoch::from_raw(1),
+            1_700_000_000_000_000,
+            "zone-durable",
+            true,
+            2,
+            &[(&signer_a, "governance"), (&signer_b, "security")],
+        );
+        peer_a
+            .promote_replacement_slot(
+                &receipt,
+                &authorized,
+                &envelope,
+                "2026-12-06T01:01:00Z".to_string(),
+            )
+            .expect("durable promotion");
+        peer_a
+            .demote_replacement_slot(
+                &slot_id,
+                "scheduled rollback drill",
+                "2026-12-06T01:02:00Z".to_string(),
+                1_700_000_060_000,
+            )
+            .expect("durable demotion");
+    }
+
+    // Phase 2: Reopen fresh orchestrators on db_a and db_b, verify Peer A
+    // crash/restart recovery, and converge Peer B via anti_entropy over all 3 stores.
+    {
+        let mut peer_a = ExecutionOrchestrator::with_defaults();
+        peer_a.open_state_db(&db_a).expect("reopen peer_a state db");
+        assert_eq!(
+            peer_a
+                .load_policy_checkpoint_head("zone-durable")
+                .expect("recover cp1 from disk")
+                .as_ref(),
+            Some(&cp1)
+        );
+        let recovered_lineage = peer_a
+            .load_replacement_lineage(Some(&slot_id))
+            .expect("recover typed lineage from disk");
+        assert_eq!(recovered_lineage.len(), 2);
+        assert_eq!(recovered_lineage[0].operation_type, "promotion");
+        assert_eq!(recovered_lineage[1].operation_type, "demotion");
+
+        let mut peer_b = ExecutionOrchestrator::with_defaults();
+        peer_b.open_state_db(&db_b).expect("open peer_b state db");
+        assert!(
+            peer_b
+                .load_policy_checkpoint_head("zone-durable")
+                .expect("empty peer_b")
+                .is_none()
+        );
+
+        let cfg = ReconcileConfig::default();
+        for store in [
+            StoreKind::ReplayIndex,
+            StoreKind::PolicyCache,
+            StoreKind::ReplacementLineage,
+        ] {
+            let report = peer_a
+                .reconcile_store_with_peer(store, &mut peer_b, "durable-peer-b", cfg.clone())
+                .expect("durable anti-entropy reconcile");
+            assert!(!report.fallback_triggered);
+            assert!(
+                !report.sent_keys.is_empty(),
+                "expected records synced to peer_b for store {store}"
+            );
+        }
+    }
+
+    // Phase 3: Reopen a third fresh orchestrator on db_b alone to prove Peer B's
+    // reconciled checkpoint head and typed lineage rows persisted to FrankenSQLite.
+    let mut peer_b_reopened = ExecutionOrchestrator::with_defaults();
+    peer_b_reopened
+        .open_state_db(&db_b)
+        .expect("reopen peer_b state db after sync");
+    assert_eq!(
+        peer_b_reopened
+            .load_policy_checkpoint_head("zone-durable")
+            .expect("peer_b recovered synced cp1")
+            .as_ref(),
+        Some(&cp1)
+    );
+    let peer_b_lineage = peer_b_reopened
+        .load_replacement_lineage(Some(&slot_id))
+        .expect("peer_b recovered synced typed lineage");
+    assert_eq!(peer_b_lineage.len(), 2);
+    assert_eq!(peer_b_lineage[0].operation_type, "promotion");
+    assert_eq!(peer_b_lineage[0].target_state, "sha256:obj-native");
+    assert_eq!(peer_b_lineage[1].operation_type, "demotion");
+    assert_eq!(peer_b_lineage[1].target_state, "sha256:obj-delegate");
+}

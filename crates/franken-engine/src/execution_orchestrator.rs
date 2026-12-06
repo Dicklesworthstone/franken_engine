@@ -23,6 +23,9 @@ use serde::{Deserialize, Serialize};
 
 pub use frankenengine_core::execution_work_budget::{ExecutionWorkPool, WorkBudgetError};
 
+use crate::anti_entropy::{
+    Iblt, ReconcileConfig, ReconcileError, ReconcileEvent, ReconcileSession,
+};
 use crate::ast::ParseGoal;
 use crate::baseline_interpreter::{
     CompactTier1Program, ConsoleEntry, ExecutionResult, FailedConsoleSink,
@@ -90,6 +93,9 @@ use crate::optimal_stopping::{
     STOPPING_SCHEMA_VERSION, StoppingDecision,
 };
 use crate::parser::{CanonicalEs2020Parser, ParseError, ParserOptions, ParserSource};
+use crate::policy_checkpoint::{
+    PolicyCheckpointV2, VersionedCheckpointError, verify_chain_linkage_v2,
+};
 use crate::region_lifecycle::{CancelReason, DrainDeadline, FinalizeResult};
 use crate::regret_bounded_router::{
     LaneArm as AdaptiveLaneArm, ROUTING_SCHEMA_VERSION, RegimeKind, RegretBoundedRouter,
@@ -104,12 +110,17 @@ use crate::saga_orchestrator::{
     revocation_saga_steps,
 };
 use crate::security_epoch::SecurityEpoch;
+use crate::self_replacement::{ReplacementReceipt, SelfReplacementError};
 use crate::signature_preimage::VerificationKey;
+use crate::slot_registry::{
+    AuthorityEnvelope, PromotionStatus, SlotEntry, SlotId, SlotKind, SlotRegistry,
+    SlotRegistryError,
+};
 #[cfg(feature = "sibling-persistence")]
 use crate::storage_adapter::DurableFrankensqliteStorageAdapter;
 use crate::storage_adapter::{
-    CompareAndSwapOutcome, EventContext, InMemoryStorageAdapter, StorageAdapter, StorageError,
-    StoreKind, StoreRecord,
+    BatchPutEntry, CompareAndSwapOutcome, EventContext, InMemoryStorageAdapter, StorageAdapter,
+    StorageError, StoreKind, StoreQuery, StoreRecord,
 };
 use crate::tropical_semiring::{
     InstructionCostGraph, InstructionNode, ScheduleOptimizer, TropicalError, TropicalWeight,
@@ -118,7 +129,8 @@ use crate::ts_normalization::{
     SourceIngestionSummary, TsNormalizationError, prepare_source_entry_for_public_entrypoints,
 };
 use crate::typed_persistence_models::{
-    PlasWitnessEntry, TypedStorageAdapterExt, allocate_typed_record_id,
+    PlasWitnessEntry, ReplacementLineageEntry, TypedRecordIdAllocation, TypedStorageAdapterExt,
+    allocate_typed_record_id,
 };
 use frankenengine_extension_host::host_effect_journal::{
     HostEffectJournalAttemptRecord, HostEffectJournalEntry, InMemoryHostEffectJournal,
@@ -2240,6 +2252,88 @@ impl fmt::Display for OrchestratorError {
 
 impl std::error::Error for OrchestratorError {}
 
+/// Typed fail-closed error returned by the control-plane persistence, policy
+/// checkpoint, self-replacement, and anti-entropy runtime hooks wired onto
+/// [`ExecutionOrchestrator`] (`bd-rc-2026-11-11-epic-g2vrp.13`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ControlPlaneStateError {
+    Storage(Box<StorageError>),
+    Checkpoint(Box<VersionedCheckpointError>),
+    SelfReplacement(Box<SelfReplacementError>),
+    SlotRegistry(Box<SlotRegistryError>),
+    Reconcile(Box<ReconcileError>),
+    Ledger(Box<LedgerError>),
+    Integrity { detail: String },
+    Serialization { detail: String },
+}
+
+impl fmt::Display for ControlPlaneStateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Storage(err) => write!(f, "control-plane storage error: {err}"),
+            Self::Checkpoint(err) => write!(f, "policy checkpoint error: {err}"),
+            Self::SelfReplacement(err) => write!(f, "self-replacement error: {err}"),
+            Self::SlotRegistry(err) => write!(f, "slot registry error: {err}"),
+            Self::Reconcile(err) => write!(f, "anti-entropy reconciliation error: {err}"),
+            Self::Ledger(err) => write!(f, "evidence signing error: {err}"),
+            Self::Integrity { detail } => write!(f, "control-plane integrity violation: {detail}"),
+            Self::Serialization { detail } => {
+                write!(f, "control-plane serialization error: {detail}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ControlPlaneStateError {}
+
+impl From<StorageError> for ControlPlaneStateError {
+    fn from(err: StorageError) -> Self {
+        Self::Storage(Box::new(err))
+    }
+}
+
+impl From<VersionedCheckpointError> for ControlPlaneStateError {
+    fn from(err: VersionedCheckpointError) -> Self {
+        Self::Checkpoint(Box::new(err))
+    }
+}
+
+impl From<SelfReplacementError> for ControlPlaneStateError {
+    fn from(err: SelfReplacementError) -> Self {
+        Self::SelfReplacement(Box::new(err))
+    }
+}
+
+impl From<SlotRegistryError> for ControlPlaneStateError {
+    fn from(err: SlotRegistryError) -> Self {
+        Self::SlotRegistry(Box::new(err))
+    }
+}
+
+impl From<ReconcileError> for ControlPlaneStateError {
+    fn from(err: ReconcileError) -> Self {
+        Self::Reconcile(Box::new(err))
+    }
+}
+
+impl From<LedgerError> for ControlPlaneStateError {
+    fn from(err: LedgerError) -> Self {
+        Self::Ledger(Box::new(err))
+    }
+}
+
+/// Deterministic summary of an `anti_entropy` O(Delta) state reconciliation
+/// round between two [`ExecutionOrchestrator`] storage adapters.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateDeltaSyncReport {
+    pub store: StoreKind,
+    pub peer_id: String,
+    pub fetched_keys: Vec<String>,
+    pub sent_keys: Vec<String>,
+    pub fallback_triggered: bool,
+    pub events: Vec<ReconcileEvent>,
+}
+
 impl OrchestratorError {
     /// First error observed by the post-cell pipeline.
     #[must_use]
@@ -2450,6 +2544,12 @@ pub struct ExecutionOrchestrator {
     /// deterministic in-memory storage and upgrades to FrankenSQLite via
     /// [`Self::open_state_db`].
     storage_adapter: Box<dyn StorageAdapter + Send>,
+    /// Live self-replacement slot registry (`g2vrp.13`), durably journaled to
+    /// `StoreKind::ReplacementLineage` via typed `ReplacementLineageEntry` rows.
+    slot_registry: SlotRegistry,
+    /// Latest verified `PolicyCheckpointV2` installed or loaded from durable
+    /// `StoreKind::PolicyCache` (`g2vrp.13`).
+    latest_policy_checkpoint: Option<PolicyCheckpointV2>,
     #[cfg(test)]
     evidence_compression_status_override: Option<EvidenceCompressionStatus>,
     #[cfg(test)]
@@ -2792,6 +2892,8 @@ impl ExecutionOrchestrator {
             capability_witness_trust_root: None,
             capability_witness_revocation: None,
             storage_adapter: Box::new(InMemoryStorageAdapter::new()),
+            slot_registry: SlotRegistry::new(),
+            latest_policy_checkpoint: None,
             #[cfg(test)]
             evidence_compression_status_override: None,
             #[cfg(test)]
@@ -2988,6 +3090,7 @@ impl ExecutionOrchestrator {
     /// adapter on every attempt; swapping it cannot reset in-memory containment.
     pub fn set_storage_adapter<A: StorageAdapter + Send + 'static>(&mut self, adapter: A) {
         self.storage_adapter = Box::new(adapter);
+        self.latest_policy_checkpoint = None;
     }
 
     /// Mutable access to the active [`StorageAdapter`].
@@ -3109,6 +3212,901 @@ impl ExecutionOrchestrator {
     /// provenance index), for certificates and operator surfaces.
     pub fn data_contract_flow_events(&self) -> &[FlowEventRecord] {
         &self.data_contract_flow_events
+    }
+
+    fn policy_checkpoint_head_key(zone: &str) -> String {
+        format!("policy_checkpoint_v2/{zone}/head")
+    }
+
+    fn policy_checkpoint_seq_key(zone: &str, checkpoint_seq: u64) -> String {
+        format!("policy_checkpoint_v2/{zone}/seq/{checkpoint_seq:020}")
+    }
+
+    fn record_content_digest(record: &StoreRecord) -> [u8; 32] {
+        let mut canonical = Vec::new();
+        let store_bytes = record.store.as_str().as_bytes();
+        canonical.extend_from_slice(&(store_bytes.len() as u64).to_be_bytes());
+        canonical.extend_from_slice(store_bytes);
+        canonical.extend_from_slice(&(record.key.len() as u64).to_be_bytes());
+        canonical.extend_from_slice(record.key.as_bytes());
+        canonical.extend_from_slice(&(record.value.len() as u64).to_be_bytes());
+        canonical.extend_from_slice(&record.value);
+        canonical.extend_from_slice(&(record.metadata.len() as u64).to_be_bytes());
+        for (meta_k, meta_v) in &record.metadata {
+            canonical.extend_from_slice(&(meta_k.len() as u64).to_be_bytes());
+            canonical.extend_from_slice(meta_k.as_bytes());
+            canonical.extend_from_slice(&(meta_v.len() as u64).to_be_bytes());
+            canonical.extend_from_slice(meta_v.as_bytes());
+        }
+        *ContentHash::compute(&canonical).as_bytes()
+    }
+
+    fn control_plane_event_context(
+        &self,
+        trace_id: &str,
+        decision_id: &str,
+    ) -> Result<EventContext, ControlPlaneStateError> {
+        EventContext::new(trace_id, decision_id, self.config.policy_id.clone())
+            .map_err(ControlPlaneStateError::from)
+    }
+
+    /// Return the latest verified `PolicyCheckpointV2` observed in memory.
+    pub fn latest_policy_checkpoint(&self) -> Option<&PolicyCheckpointV2> {
+        self.latest_policy_checkpoint.as_ref()
+    }
+
+    /// Read and re-validate the latest persisted `PolicyCheckpointV2` head for
+    /// `zone` from `self.storage_adapter` (`StoreKind::PolicyCache`).
+    pub fn load_policy_checkpoint_head(
+        &mut self,
+        zone: &str,
+    ) -> Result<Option<PolicyCheckpointV2>, ControlPlaneStateError> {
+        if zone.trim().is_empty() {
+            return Err(ControlPlaneStateError::Integrity {
+                detail: "policy checkpoint zone must not be empty".to_string(),
+            });
+        }
+        let ctx = self.control_plane_event_context("policy-checkpoint-load", zone)?;
+        let head_key = Self::policy_checkpoint_head_key(zone);
+        let Some(record) = self
+            .storage_adapter
+            .get(StoreKind::PolicyCache, &head_key, &ctx)?
+        else {
+            return Ok(None);
+        };
+        let checkpoint: PolicyCheckpointV2 =
+            serde_json::from_slice(&record.value).map_err(|err| {
+                ControlPlaneStateError::Serialization {
+                    detail: format!("failed to decode persisted policy checkpoint head: {err}"),
+                }
+            })?;
+        checkpoint.validate_identity()?;
+        if checkpoint.zone != zone {
+            return Err(ControlPlaneStateError::Integrity {
+                detail: format!(
+                    "persisted policy checkpoint zone `{}` does not match requested `{zone}`",
+                    checkpoint.zone
+                ),
+            });
+        }
+        self.latest_policy_checkpoint = Some(checkpoint.clone());
+        Ok(Some(checkpoint))
+    }
+
+    /// Verify a signed [`PolicyCheckpointV2`] against `authorized_signers`
+    /// (`quorum_threshold`), enforce strict monotonic chain linkage against any
+    /// persisted head for its zone, and atomically commit both the sequence
+    /// record and head pointer to `StoreKind::PolicyCache`.
+    pub fn install_policy_checkpoint(
+        &mut self,
+        checkpoint: PolicyCheckpointV2,
+        quorum_threshold: usize,
+        authorized_signers: &[VerificationKey],
+    ) -> Result<PolicyCheckpointV2, ControlPlaneStateError> {
+        checkpoint.validate_identity()?;
+        checkpoint.verify_quorum(quorum_threshold, authorized_signers)?;
+
+        let prior_head = self.load_policy_checkpoint_head(&checkpoint.zone)?;
+        match prior_head.as_ref() {
+            Some(prev) => {
+                verify_chain_linkage_v2(prev, &checkpoint)?;
+            }
+            None => {
+                if checkpoint.checkpoint_seq != 0 || checkpoint.prev_checkpoint.is_some() {
+                    return Err(ControlPlaneStateError::Integrity {
+                        detail: format!(
+                            "initial policy checkpoint for zone `{}` must be genesis (seq=0, prev=None), got seq={}",
+                            checkpoint.zone, checkpoint.checkpoint_seq
+                        ),
+                    });
+                }
+            }
+        }
+
+        let payload = serde_json::to_vec(&checkpoint).map_err(|err| {
+            ControlPlaneStateError::Serialization {
+                detail: format!("failed to encode policy checkpoint: {err}"),
+            }
+        })?;
+        let metadata = BTreeMap::from([
+            ("zone".to_string(), checkpoint.zone.clone()),
+            (
+                "checkpoint_seq".to_string(),
+                checkpoint.checkpoint_seq.to_string(),
+            ),
+            (
+                "epoch".to_string(),
+                checkpoint.epoch_id.as_u64().to_string(),
+            ),
+        ]);
+        let seq_key = Self::policy_checkpoint_seq_key(&checkpoint.zone, checkpoint.checkpoint_seq);
+        let head_key = Self::policy_checkpoint_head_key(&checkpoint.zone);
+        let ctx = self.control_plane_event_context(
+            "policy-checkpoint-install",
+            &format!("{}:{}", checkpoint.zone, checkpoint.checkpoint_seq),
+        )?;
+        self.storage_adapter.put_batch(
+            StoreKind::PolicyCache,
+            vec![
+                BatchPutEntry {
+                    key: seq_key,
+                    value: payload.clone(),
+                    metadata: metadata.clone(),
+                },
+                BatchPutEntry {
+                    key: head_key,
+                    value: payload,
+                    metadata,
+                },
+            ],
+            &ctx,
+        )?;
+        self.latest_policy_checkpoint = Some(checkpoint.clone());
+        Ok(checkpoint)
+    }
+
+    /// Read-only access to the live self-replacement [`SlotRegistry`].
+    pub fn slot_registry(&self) -> &SlotRegistry {
+        &self.slot_registry
+    }
+
+    /// Mutable access to the live self-replacement [`SlotRegistry`].
+    pub fn slot_registry_mut(&mut self) -> &mut SlotRegistry {
+        &mut self.slot_registry
+    }
+
+    /// Register a delegate slot in the orchestrator's live [`SlotRegistry`].
+    pub fn register_replacement_slot(
+        &mut self,
+        id: SlotId,
+        kind: SlotKind,
+        authority: AuthorityEnvelope,
+        delegate_digest: String,
+        timestamp: String,
+    ) -> Result<SlotEntry, ControlPlaneStateError> {
+        let entry = self
+            .slot_registry
+            .register_delegate(id, kind, authority, delegate_digest, timestamp)?
+            .clone();
+        Ok(entry)
+    }
+
+    /// Verify a signed [`ReplacementReceipt`] against externally trusted
+    /// `authorized_approvers`, enforce non-empty passing validation artifacts,
+    /// derived receipt-ID integrity, epoch binding, current digest match, and
+    /// authority non-broadening, promote the slot in [`SlotRegistry`], and
+    /// durably persist a typed [`ReplacementLineageEntry`] into
+    /// `StoreKind::ReplacementLineage`.
+    ///
+    /// Fails atomically: if validation or storage fails, `self.slot_registry`
+    /// is left completely unchanged.
+    pub fn promote_replacement_slot(
+        &mut self,
+        receipt: &ReplacementReceipt,
+        authorized_approvers: &[VerificationKey],
+        native_authority: &AuthorityEnvelope,
+        timestamp: String,
+    ) -> Result<(SlotEntry, ReplacementLineageEntry), ControlPlaneStateError> {
+        if authorized_approvers.is_empty() {
+            return Err(ControlPlaneStateError::Integrity {
+                detail: "slot promotion requires at least one trusted approver verification key"
+                    .to_string(),
+            });
+        }
+        if receipt.signature_bundle.threshold == 0 {
+            return Err(ControlPlaneStateError::Integrity {
+                detail: "replacement receipt signature threshold must be at least 1".to_string(),
+            });
+        }
+        let expected_receipt_id = ReplacementReceipt::derive_receipt_id(
+            &receipt.slot_id,
+            &receipt.old_slot_id,
+            &receipt.new_slot_id,
+            &receipt.old_cell_digest,
+            &receipt.new_cell_digest,
+            &receipt.translation_validation_proof_ref,
+            &receipt.content_hash_chain_into_lineage,
+            receipt.timestamp_ns,
+            &receipt.zone,
+        )
+        .map_err(|err| ControlPlaneStateError::Integrity {
+            detail: format!("failed to derive replacement receipt id: {err}"),
+        })?;
+        if receipt.receipt_id != expected_receipt_id {
+            return Err(ControlPlaneStateError::Integrity {
+                detail: "replacement receipt_id does not match canonical derived id".to_string(),
+            });
+        }
+        receipt.verify_signatures()?;
+        let mut verified_distinct_keys = BTreeSet::new();
+        for signer in &receipt.signature_bundle.signers {
+            if !authorized_approvers.contains(&signer.verification_key) {
+                return Err(ControlPlaneStateError::Integrity {
+                    detail: format!(
+                        "replacement receipt signer `{}` is not in the trusted approver set",
+                        signer.role
+                    ),
+                });
+            }
+            verified_distinct_keys.insert(*signer.verification_key.as_bytes());
+        }
+        if verified_distinct_keys.len() < receipt.signature_bundle.threshold as usize {
+            return Err(ControlPlaneStateError::Integrity {
+                detail: format!(
+                    "replacement receipt has only {} distinct trusted approvers, threshold requires {}",
+                    verified_distinct_keys.len(),
+                    receipt.signature_bundle.threshold
+                ),
+            });
+        }
+        if receipt.validation_artifacts.is_empty() || !receipt.all_validations_passed() {
+            return Err(ControlPlaneStateError::Integrity {
+                detail: format!(
+                    "replacement receipt for slot `{}` must include non-empty passing validation artifacts",
+                    receipt.slot_id
+                ),
+            });
+        }
+        if receipt.epoch != self.config.epoch {
+            return Err(ControlPlaneStateError::Integrity {
+                detail: format!(
+                    "replacement receipt epoch {} does not match orchestrator epoch {}",
+                    receipt.epoch.as_u64(),
+                    self.config.epoch.as_u64()
+                ),
+            });
+        }
+
+        if receipt.new_cell_digest.trim().is_empty() {
+            return Err(ControlPlaneStateError::Integrity {
+                detail: "replacement receipt new_cell_digest must not be empty".to_string(),
+            });
+        }
+        if receipt.new_cell_digest == receipt.old_cell_digest {
+            return Err(ControlPlaneStateError::Integrity {
+                detail: format!(
+                    "replacement receipt for slot `{}` must transition to a distinct cell digest",
+                    receipt.slot_id
+                ),
+            });
+        }
+        let existing = self.slot_registry.get(&receipt.slot_id).ok_or_else(|| {
+            SlotRegistryError::SlotNotFound {
+                id: receipt.slot_id.to_string(),
+            }
+        })?;
+        if existing.implementation_digest != receipt.old_cell_digest {
+            return Err(ControlPlaneStateError::Integrity {
+                detail: format!(
+                    "replacement receipt old_cell_digest `{}` does not match active slot digest `{}`",
+                    receipt.old_cell_digest, existing.implementation_digest
+                ),
+            });
+        }
+        if let PromotionStatus::PromotionCandidate { candidate_digest } = &existing.status
+            && candidate_digest != &receipt.new_cell_digest
+        {
+            return Err(ControlPlaneStateError::Integrity {
+                detail: format!(
+                    "replacement receipt new_cell_digest `{}` does not match active candidate digest `{candidate_digest}`",
+                    receipt.new_cell_digest
+                ),
+            });
+        }
+        if !native_authority.is_consistent() {
+            return Err(SlotRegistryError::InconsistentAuthority {
+                id: receipt.slot_id.to_string(),
+                detail: "native required capabilities not within permitted set".to_string(),
+            }
+            .into());
+        }
+        if !existing.authority.subsumes(native_authority) {
+            return Err(SlotRegistryError::AuthorityBroadening {
+                id: receipt.slot_id.to_string(),
+                detail: "native cell authority exceeds delegate envelope".to_string(),
+            }
+            .into());
+        }
+
+        let operation_type = if matches!(existing.status, PromotionStatus::Demoted { .. }) {
+            "re_promotion"
+        } else {
+            "promotion"
+        };
+        let needs_candidacy = matches!(
+            existing.status,
+            PromotionStatus::Delegate | PromotionStatus::Demoted { .. }
+        );
+        let receipt_hex = hex::encode(receipt.receipt_id.as_bytes());
+        let bundle_bytes = serde_json::to_vec(&receipt.signature_bundle).map_err(|err| {
+            ControlPlaneStateError::Serialization {
+                detail: format!("failed to encode signature bundle: {err}"),
+            }
+        })?;
+        let receipt_signature = ContentHash::compute(&bundle_bytes).to_hex();
+        let metadata_json = serde_json::json!({
+            "zone": receipt.zone,
+            "epoch": receipt.epoch.as_u64(),
+            "rollback_token": receipt.rollback_token,
+            "promotion_rationale": receipt.promotion_rationale,
+            "translation_validation_proof_ref": receipt.translation_validation_proof_ref,
+        })
+        .to_string();
+        let timestamp_ms = i64::try_from(receipt.timestamp_ns / 1_000_000).map_err(|_| {
+            ControlPlaneStateError::Integrity {
+                detail: format!(
+                    "replacement receipt timestamp_ns {} overflows i64 milliseconds",
+                    receipt.timestamp_ns
+                ),
+            }
+        })?;
+        let ctx = self.control_plane_event_context("slot-promote", &receipt_hex)?;
+        let natural_key = format!(
+            "{operation_type}:{}:{receipt_hex}",
+            receipt.slot_id.as_str()
+        );
+
+        let snapshot = self.slot_registry.clone();
+        let transition_result =
+            (|| -> Result<(SlotEntry, ReplacementLineageEntry), ControlPlaneStateError> {
+                if needs_candidacy {
+                    self.slot_registry.begin_candidacy(
+                        &receipt.slot_id,
+                        receipt.new_cell_digest.clone(),
+                        timestamp.clone(),
+                    )?;
+                }
+                let promoted_entry = self
+                    .slot_registry
+                    .promote(
+                        &receipt.slot_id,
+                        receipt.new_cell_digest.clone(),
+                        native_authority,
+                        receipt_hex.clone(),
+                        timestamp,
+                    )?
+                    .clone();
+                let sequence_id = allocate_typed_record_id::<ReplacementLineageEntry, _>(
+                    &mut self.storage_adapter,
+                    &natural_key,
+                    &ctx,
+                )?;
+                if let Some(occupied) = self
+                    .storage_adapter
+                    .get_typed_by_id::<ReplacementLineageEntry>(sequence_id, &ctx)?
+                    && occupied.receipt_artifact_id != receipt_hex
+                {
+                    return Err(ControlPlaneStateError::Integrity {
+                        detail: format!(
+                            "replacement lineage sequence_id {sequence_id} is already occupied by receipt `{}`",
+                            occupied.receipt_artifact_id
+                        ),
+                    });
+                }
+                let lineage_entry = ReplacementLineageEntry {
+                    sequence_id,
+                    slot_id: receipt.slot_id.as_str().to_string(),
+                    operation_type: operation_type.to_string(),
+                    source_state: receipt.old_cell_digest.clone(),
+                    target_state: receipt.new_cell_digest.clone(),
+                    receipt_artifact_id: receipt_hex,
+                    receipt_signature,
+                    timestamp_ms,
+                    metadata_json,
+                };
+                self.storage_adapter.put_typed(&lineage_entry, &ctx)?;
+                Ok((promoted_entry, lineage_entry))
+            })();
+
+        if transition_result.is_err() {
+            self.slot_registry = snapshot;
+        }
+        transition_result
+    }
+
+    /// Demote a promoted native slot back to its rollback delegate digest and
+    /// persist a signed typed [`ReplacementLineageEntry`] in
+    /// `StoreKind::ReplacementLineage`. Fails atomically on storage errors.
+    pub fn demote_replacement_slot(
+        &mut self,
+        slot_id: &SlotId,
+        reason: impl Into<String>,
+        timestamp: String,
+        timestamp_ms: i64,
+    ) -> Result<(SlotEntry, ReplacementLineageEntry), ControlPlaneStateError> {
+        let reason = reason.into();
+        if reason.trim().is_empty() {
+            return Err(ControlPlaneStateError::Integrity {
+                detail: "slot demotion reason must not be empty".to_string(),
+            });
+        }
+        if timestamp_ms < 0 {
+            return Err(ControlPlaneStateError::Integrity {
+                detail: format!(
+                    "slot demotion timestamp_ms must be non-negative, got {timestamp_ms}"
+                ),
+            });
+        }
+        let prior =
+            self.slot_registry
+                .get(slot_id)
+                .ok_or_else(|| SlotRegistryError::SlotNotFound {
+                    id: slot_id.to_string(),
+                })?;
+        let source_state = prior.implementation_digest.clone();
+        let snapshot = self.slot_registry.clone();
+        let transition_result =
+            (|| -> Result<(SlotEntry, ReplacementLineageEntry), ControlPlaneStateError> {
+                let demoted_entry = self
+                    .slot_registry
+                    .demote(slot_id, reason.clone(), timestamp.clone())?
+                    .clone();
+                let demotion_payload = format!(
+                    "slot_demotion|{}|{}|{}|{}|{}",
+                    slot_id.as_str(),
+                    source_state,
+                    demoted_entry.implementation_digest,
+                    reason,
+                    timestamp_ms
+                );
+                let receipt_artifact_id =
+                    ContentHash::compute(demotion_payload.as_bytes()).to_hex();
+                let envelope = self
+                    .evidence_signing_authority
+                    .sign_detached(demotion_payload.as_bytes(), self.config.epoch)?;
+                let receipt_signature = hex::encode(envelope.signature.to_bytes());
+                let metadata_json = serde_json::json!({
+                    "reason": reason,
+                    "timestamp": timestamp,
+                    "epoch": self.config.epoch.as_u64(),
+                })
+                .to_string();
+                let ctx = self.control_plane_event_context("slot-demote", &receipt_artifact_id)?;
+                let natural_key = format!("demotion:{}:{receipt_artifact_id}", slot_id.as_str());
+                let sequence_id = allocate_typed_record_id::<ReplacementLineageEntry, _>(
+                    &mut self.storage_adapter,
+                    &natural_key,
+                    &ctx,
+                )?;
+                if let Some(occupied) = self
+                    .storage_adapter
+                    .get_typed_by_id::<ReplacementLineageEntry>(sequence_id, &ctx)?
+                    && occupied.receipt_artifact_id != receipt_artifact_id
+                {
+                    return Err(ControlPlaneStateError::Integrity {
+                        detail: format!(
+                            "replacement lineage sequence_id {sequence_id} is already occupied by receipt `{}`",
+                            occupied.receipt_artifact_id
+                        ),
+                    });
+                }
+                let lineage_entry = ReplacementLineageEntry {
+                    sequence_id,
+                    slot_id: slot_id.as_str().to_string(),
+                    operation_type: "demotion".to_string(),
+                    source_state,
+                    target_state: demoted_entry.implementation_digest.clone(),
+                    receipt_artifact_id,
+                    receipt_signature,
+                    timestamp_ms,
+                    metadata_json,
+                };
+                self.storage_adapter.put_typed(&lineage_entry, &ctx)?;
+                Ok((demoted_entry, lineage_entry))
+            })();
+
+        if transition_result.is_err() {
+            self.slot_registry = snapshot;
+        }
+        transition_result
+    }
+
+    fn store_query_for_control_plane(store: StoreKind) -> StoreQuery {
+        let key_prefix = match store {
+            StoreKind::ShadowEvidenceJournal
+            | StoreKind::PlasWitness
+            | StoreKind::ReplacementLineage
+            | StoreKind::IfcProvenance
+            | StoreKind::SpecializationIndex
+            | StoreKind::FleetTrustState => Some(format!("typed/{}/", store.as_str())),
+            _ => None,
+        };
+        StoreQuery {
+            key_prefix,
+            metadata_filters: BTreeMap::new(),
+            limit: None,
+        }
+    }
+
+    /// Query and validate all durable typed [`ReplacementLineageEntry`] records
+    /// from `StoreKind::ReplacementLineage`, optionally filtered to one slot.
+    pub fn load_replacement_lineage(
+        &mut self,
+        slot_id: Option<&SlotId>,
+    ) -> Result<Vec<ReplacementLineageEntry>, ControlPlaneStateError> {
+        let decision = slot_id.map_or("all", SlotId::as_str);
+        let ctx = self.control_plane_event_context("slot-lineage-load", decision)?;
+        let query = Self::store_query_for_control_plane(StoreKind::ReplacementLineage);
+        let mut entries = self
+            .storage_adapter
+            .query_typed::<ReplacementLineageEntry>(&query, &ctx)?;
+        if let Some(target_slot) = slot_id {
+            entries.retain(|entry| entry.slot_id == target_slot.as_str());
+        }
+        entries.sort_by_key(|entry| entry.sequence_id);
+        Ok(entries)
+    }
+
+    /// Build an `anti_entropy` [`Iblt`] sketch and digest-indexed record map
+    /// over all records persisted in `store`.
+    pub fn build_state_reconciliation_iblt(
+        &mut self,
+        store: StoreKind,
+        config: &ReconcileConfig,
+    ) -> Result<(Iblt, BTreeMap<[u8; 32], StoreRecord>), ControlPlaneStateError> {
+        let ctx = self.control_plane_event_context("anti-entropy-sketch", store.as_str())?;
+        let query = Self::store_query_for_control_plane(store);
+        let records = self.storage_adapter.query(store, &query, &ctx)?;
+        let mut by_digest = BTreeMap::new();
+        let mut digests = BTreeSet::new();
+        for record in records {
+            let digest = Self::record_content_digest(&record);
+            digests.insert(digest);
+            by_digest.insert(digest, record);
+        }
+        let session = ReconcileSession::new(self.config.epoch, config.clone());
+        let iblt = session.build_iblt(&digests);
+        Ok((iblt, by_digest))
+    }
+
+    fn maybe_advance_cached_policy_checkpoint(&mut self, incoming: PolicyCheckpointV2) {
+        let should_update = match self.latest_policy_checkpoint.as_ref() {
+            None => true,
+            Some(current) => {
+                current.zone == incoming.zone
+                    && incoming.checkpoint_seq > current.checkpoint_seq
+                    && incoming.epoch_id >= current.epoch_id
+            }
+        };
+        if should_update {
+            self.latest_policy_checkpoint = Some(incoming);
+        }
+    }
+
+    fn verify_reconciled_checkpoint_chain(
+        adapter: &mut (dyn StorageAdapter + Send),
+        current_cp: &PolicyCheckpointV2,
+        incoming_cp: &PolicyCheckpointV2,
+        ctx: &EventContext,
+    ) -> Result<(), ControlPlaneStateError> {
+        const MAX_CHAIN_WALK_STEPS: u64 = 1024;
+        let gap = incoming_cp
+            .checkpoint_seq
+            .saturating_sub(current_cp.checkpoint_seq);
+        if gap == 0 || gap > MAX_CHAIN_WALK_STEPS {
+            return Err(ControlPlaneStateError::Integrity {
+                detail: format!(
+                    "reconciled policy checkpoint head gap {gap} from seq {} to {} is out of bounds",
+                    current_cp.checkpoint_seq, incoming_cp.checkpoint_seq
+                ),
+            });
+        }
+        let mut prev = current_cp.clone();
+        for seq in (current_cp.checkpoint_seq + 1)..incoming_cp.checkpoint_seq {
+            let seq_key = Self::policy_checkpoint_seq_key(&incoming_cp.zone, seq);
+            let Some(step_record) = adapter.get(StoreKind::PolicyCache, &seq_key, ctx)? else {
+                return Err(ControlPlaneStateError::Integrity {
+                    detail: format!(
+                        "missing intermediate policy checkpoint `{seq_key}` while advancing head from seq {} to {}",
+                        current_cp.checkpoint_seq, incoming_cp.checkpoint_seq
+                    ),
+                });
+            };
+            let step_cp: PolicyCheckpointV2 =
+                serde_json::from_slice(&step_record.value).map_err(|err| {
+                    ControlPlaneStateError::Serialization {
+                        detail: format!(
+                            "failed to decode intermediate policy checkpoint `{seq_key}`: {err}"
+                        ),
+                    }
+                })?;
+            verify_chain_linkage_v2(&prev, &step_cp)?;
+            prev = step_cp;
+        }
+        verify_chain_linkage_v2(&prev, incoming_cp)?;
+        Ok(())
+    }
+
+    fn apply_reconciled_record(
+        adapter: &mut (dyn StorageAdapter + Send),
+        store: StoreKind,
+        incoming: &StoreRecord,
+        ctx: &EventContext,
+    ) -> Result<(bool, Option<PolicyCheckpointV2>), ControlPlaneStateError> {
+        let is_policy_checkpoint_record =
+            store == StoreKind::PolicyCache && incoming.key.starts_with("policy_checkpoint_v2/");
+        let mut is_policy_head_key = false;
+        let decoded_incoming_cp = if is_policy_checkpoint_record {
+            let cp: PolicyCheckpointV2 =
+                serde_json::from_slice(&incoming.value).map_err(|err| {
+                    ControlPlaneStateError::Serialization {
+                        detail: format!("failed to decode remote policy checkpoint record: {err}"),
+                    }
+                })?;
+            cp.validate_identity()?;
+            let expected_head_key = Self::policy_checkpoint_head_key(&cp.zone);
+            let expected_seq_key = Self::policy_checkpoint_seq_key(&cp.zone, cp.checkpoint_seq);
+            is_policy_head_key = incoming.key == expected_head_key;
+            if !is_policy_head_key && incoming.key != expected_seq_key {
+                return Err(ControlPlaneStateError::Integrity {
+                    detail: format!(
+                        "reconciled policy checkpoint key `{}` does not match zone `{}` / seq {}",
+                        incoming.key, cp.zone, cp.checkpoint_seq
+                    ),
+                });
+            }
+            Some(cp)
+        } else {
+            None
+        };
+
+        if store == StoreKind::PolicyCache && incoming.key.starts_with("typed_id_allocation/") {
+            let allocation: TypedRecordIdAllocation = serde_json::from_slice(&incoming.value)
+                .map_err(|err| ControlPlaneStateError::Serialization {
+                    detail: format!("failed to decode remote typed_id_allocation record: {err}"),
+                })?;
+            if allocation.typed_record_id < 0 {
+                return Err(ControlPlaneStateError::Integrity {
+                    detail: format!(
+                        "remote typed_id_allocation `{}` has negative id {}",
+                        incoming.key, allocation.typed_record_id
+                    ),
+                });
+            }
+            let prefix = format!(
+                "typed_id_allocation/{}/{}/",
+                allocation.store.as_str(),
+                allocation.model_name
+            );
+            if !incoming.key.starts_with(&prefix) {
+                return Err(ControlPlaneStateError::Integrity {
+                    detail: format!(
+                        "remote typed_id_allocation key `{}` does not match prefix `{prefix}`",
+                        incoming.key
+                    ),
+                });
+            }
+            let existing_allocs = adapter.query(
+                StoreKind::PolicyCache,
+                &StoreQuery {
+                    key_prefix: Some(prefix),
+                    metadata_filters: BTreeMap::new(),
+                    limit: None,
+                },
+                ctx,
+            )?;
+            for row in existing_allocs {
+                if let Ok(local_alloc) =
+                    serde_json::from_slice::<TypedRecordIdAllocation>(&row.value)
+                    && local_alloc.typed_record_id == allocation.typed_record_id
+                    && local_alloc.natural_key != allocation.natural_key
+                {
+                    return Ok((false, None));
+                }
+            }
+        }
+
+        let existing = adapter.get(store, &incoming.key, ctx)?;
+        if let Some(current) = existing {
+            if current.value == incoming.value && current.metadata == incoming.metadata {
+                return Ok((false, None));
+            }
+            // Policy checkpoint heads may only advance monotonically along a
+            // verified hash chain; never roll back or silently overwrite
+            // arbitrary divergent keys.
+            if let Some(incoming_cp) = decoded_incoming_cp
+                && is_policy_head_key
+            {
+                let current_cp: PolicyCheckpointV2 = serde_json::from_slice(&current.value)
+                    .map_err(|err| ControlPlaneStateError::Serialization {
+                        detail: format!("failed to decode local checkpoint head: {err}"),
+                    })?;
+                current_cp.validate_identity()?;
+                if incoming_cp.zone == current_cp.zone
+                    && incoming_cp.checkpoint_seq > current_cp.checkpoint_seq
+                    && incoming_cp.epoch_id >= current_cp.epoch_id
+                {
+                    Self::verify_reconciled_checkpoint_chain(
+                        adapter,
+                        &current_cp,
+                        &incoming_cp,
+                        ctx,
+                    )?;
+                    adapter.put(
+                        store,
+                        incoming.key.clone(),
+                        incoming.value.clone(),
+                        incoming.metadata.clone(),
+                        ctx,
+                    )?;
+                    return Ok((true, Some(incoming_cp)));
+                }
+            }
+            return Ok((false, None));
+        }
+
+        if let Some(incoming_cp) = decoded_incoming_cp.as_ref() {
+            if incoming_cp.checkpoint_seq == 0 && incoming_cp.prev_checkpoint.is_some() {
+                return Err(ControlPlaneStateError::Integrity {
+                    detail: format!(
+                        "genesis policy checkpoint for zone `{}` must not specify a predecessor",
+                        incoming_cp.zone
+                    ),
+                });
+            }
+            if is_policy_head_key {
+                let seq_key =
+                    Self::policy_checkpoint_seq_key(&incoming_cp.zone, incoming_cp.checkpoint_seq);
+                if let Some(seq_rec) = adapter.get(StoreKind::PolicyCache, &seq_key, ctx)? {
+                    let seq_cp: PolicyCheckpointV2 = serde_json::from_slice(&seq_rec.value)
+                        .map_err(|err| ControlPlaneStateError::Serialization {
+                            detail: format!("failed to decode local seq record `{seq_key}`: {err}"),
+                        })?;
+                    if seq_cp.checkpoint_id != incoming_cp.checkpoint_id {
+                        return Err(ControlPlaneStateError::Integrity {
+                            detail: format!(
+                                "reconciled policy checkpoint head does not match `{seq_key}`"
+                            ),
+                        });
+                    }
+                }
+            }
+            if incoming_cp.checkpoint_seq > 0 {
+                let prev_key = Self::policy_checkpoint_seq_key(
+                    &incoming_cp.zone,
+                    incoming_cp.checkpoint_seq - 1,
+                );
+                if let Some(prev_rec) = adapter.get(StoreKind::PolicyCache, &prev_key, ctx)? {
+                    let prev_cp: PolicyCheckpointV2 = serde_json::from_slice(&prev_rec.value)
+                        .map_err(|err| ControlPlaneStateError::Serialization {
+                            detail: format!(
+                                "failed to decode predecessor record `{prev_key}`: {err}"
+                            ),
+                        })?;
+                    verify_chain_linkage_v2(&prev_cp, incoming_cp)?;
+                }
+            }
+        }
+
+        adapter.put(
+            store,
+            incoming.key.clone(),
+            incoming.value.clone(),
+            incoming.metadata.clone(),
+            ctx,
+        )?;
+        Ok((
+            true,
+            if is_policy_head_key {
+                decoded_incoming_cp
+            } else {
+                None
+            },
+        ))
+    }
+
+    fn sort_reconcile_records<'a>(
+        digests: impl IntoIterator<Item = [u8; 32]>,
+        records_by_digest: &'a BTreeMap<[u8; 32], StoreRecord>,
+    ) -> Vec<&'a StoreRecord> {
+        let mut records: Vec<&'a StoreRecord> = digests
+            .into_iter()
+            .filter_map(|digest| records_by_digest.get(&digest))
+            .collect();
+        // Apply policy checkpoint sequence entries in ascending order BEFORE
+        // advancing `/head` pointers so full hash-chain verification succeeds.
+        records.sort_by(|left, right| {
+            let left_head = u8::from(
+                left.key.starts_with("policy_checkpoint_v2/") && left.key.ends_with("/head"),
+            );
+            let right_head = u8::from(
+                right.key.starts_with("policy_checkpoint_v2/") && right.key.ends_with("/head"),
+            );
+            left_head
+                .cmp(&right_head)
+                .then_with(|| left.key.cmp(&right.key))
+        });
+        records
+    }
+
+    /// Perform bidirectional O(Delta) `anti_entropy` state synchronization for
+    /// `store` between `self` and `remote` using IBLT exchange (with automatic
+    /// exact-difference fallback when the symmetric delta exceeds IBLT cells).
+    pub fn reconcile_store_with_peer(
+        &mut self,
+        store: StoreKind,
+        remote: &mut ExecutionOrchestrator,
+        peer_id: &str,
+        config: ReconcileConfig,
+    ) -> Result<StateDeltaSyncReport, ControlPlaneStateError> {
+        let (_, local_map) = self.build_state_reconciliation_iblt(store, &config)?;
+        let (remote_iblt, remote_map) = remote.build_state_reconciliation_iblt(store, &config)?;
+        let local_hashes: BTreeSet<[u8; 32]> = local_map.keys().copied().collect();
+        let remote_hashes: BTreeSet<[u8; 32]> = remote_map.keys().copied().collect();
+
+        let trace_id = format!("anti-entropy:{}:{peer_id}", store.as_str());
+        let mut session = ReconcileSession::new(self.config.epoch, config);
+        let result = session.reconcile(&local_hashes, &remote_iblt, peer_id, &trace_id)?;
+        let (to_send, to_fetch) = if result.fallback_triggered {
+            ReconcileSession::exact_difference(&local_hashes, &remote_hashes)
+        } else {
+            (result.objects_to_send, result.objects_to_fetch)
+        };
+
+        let local_ctx = self.control_plane_event_context(&trace_id, "reconcile-fetch")?;
+        let remote_ctx = remote.control_plane_event_context(&trace_id, "reconcile-send")?;
+
+        let mut fetched_keys = Vec::new();
+        for record in Self::sort_reconcile_records(to_fetch, &remote_map) {
+            let (applied, applied_head) = Self::apply_reconciled_record(
+                &mut *self.storage_adapter,
+                store,
+                record,
+                &local_ctx,
+            )?;
+            if applied {
+                fetched_keys.push(record.key.clone());
+                if let Some(head_cp) = applied_head {
+                    self.maybe_advance_cached_policy_checkpoint(head_cp);
+                }
+            }
+        }
+        let mut sent_keys = Vec::new();
+        for record in Self::sort_reconcile_records(to_send, &local_map) {
+            let (applied, applied_head) = Self::apply_reconciled_record(
+                &mut *remote.storage_adapter,
+                store,
+                record,
+                &remote_ctx,
+            )?;
+            if applied {
+                sent_keys.push(record.key.clone());
+                if let Some(head_cp) = applied_head {
+                    remote.maybe_advance_cached_policy_checkpoint(head_cp);
+                }
+            }
+        }
+        fetched_keys.sort();
+        sent_keys.sort();
+
+        Ok(StateDeltaSyncReport {
+            store,
+            peer_id: peer_id.to_string(),
+            fetched_keys,
+            sent_keys,
+            fallback_triggered: result.fallback_triggered,
+            events: session.drain_events(),
+        })
     }
 
     /// Create a test orchestrator with default configuration.

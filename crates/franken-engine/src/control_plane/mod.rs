@@ -304,7 +304,10 @@ pub(crate) mod mocks {
 
 #[cfg(test)]
 mod tests {
-    use super::mocks::{MockBudget, MockCx, trace_id_from_seed};
+    use super::mocks::{
+        MockBudget, MockCx, MockDecisionContract, MockEvidenceEmitter, MockFailureMode,
+        decision_id_from_seed, policy_id_from_seed, schema_version_from_seed, trace_id_from_seed,
+    };
     use super::*;
 
     #[test]
@@ -325,5 +328,80 @@ mod tests {
         let mut mock_cx = MockCx::new(trace_id_from_seed(3), MockBudget::new(20));
         mock_cx.consume_budget(4).expect("mock consume");
         assert_eq!(mock_cx.budget().remaining_ms(), 16);
+    }
+
+    #[test]
+    fn control_plane_mocks_cover_budget_failure_modes_and_evidence_emitter() {
+        let schema = schema_version_from_seed(42);
+        assert_eq!(schema, SchemaVersion::new(1, 2, 42));
+
+        let mut budget = MockBudget::new(10).panic_on_overspend(false);
+        assert_eq!(budget.remaining_ms(), 10);
+        budget.consume(4).expect("budget consume");
+        assert_eq!(budget.remaining_ms(), 6);
+        assert_eq!(budget.consumed_ms(), 4);
+        assert!(matches!(
+            budget.consume(99),
+            Err(ControlPlaneAdapterError::BudgetExhausted { requested_ms: 99 })
+        ));
+
+        let mut panic_budget = MockBudget::new(2).panic_on_overspend(true);
+        let overspend_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = panic_budget.consume(5);
+        }));
+        assert!(overspend_panic.is_err());
+
+        let request = DecisionRequest {
+            decision_id: decision_id_from_seed(7),
+            policy_id: policy_id_from_seed(7),
+            trace_id: trace_id_from_seed(7),
+            ts_unix_ms: 1_700_000_000_007,
+            calibration_score_bps: 9_500,
+            e_process_milli: 1_000,
+            ci_width_milli: 50,
+        };
+
+        let mut latency_contract = MockDecisionContract::new([DecisionVerdict::Allow])
+            .with_failure_mode(MockFailureMode::LatencyInjection { millis: 0 });
+        assert_eq!(
+            latency_contract.evaluate(&request).expect("latency allow"),
+            DecisionVerdict::Allow
+        );
+
+        let mut panic_contract = MockDecisionContract::new([DecisionVerdict::Allow])
+            .with_failure_mode(MockFailureMode::PanicOnCall);
+        let contract_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = panic_contract.evaluate(&request);
+        }));
+        assert!(contract_panic.is_err());
+
+        let entry = EvidenceLedgerBuilder::new()
+            .ts_unix_ms(request.ts_unix_ms)
+            .component("control_plane_test")
+            .action("allow")
+            .posterior(vec![0.9, 0.1])
+            .expected_loss("allow", 0.05)
+            .expected_loss("deny", 0.95)
+            .chosen_expected_loss(0.05)
+            .calibration_score(0.95)
+            .fallback_active(false)
+            .build()
+            .expect("valid evidence entry");
+
+        let mut emitter = MockEvidenceEmitter::new();
+        emitter.emit(&request, entry.clone()).expect("emit ok");
+        assert_eq!(emitter.entries().len(), 1);
+        assert_eq!(emitter.events().len(), 1);
+
+        let mut failing_emitter =
+            MockEvidenceEmitter::new().with_failure_mode(MockFailureMode::FailAlways {
+                code: "E_EMIT_FAIL",
+            });
+        assert!(matches!(
+            failing_emitter.emit(&request, entry),
+            Err(ControlPlaneAdapterError::EvidenceEmission {
+                code: "E_EMIT_FAIL"
+            })
+        ));
     }
 }

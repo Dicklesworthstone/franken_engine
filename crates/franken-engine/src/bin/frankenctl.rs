@@ -88,7 +88,9 @@ use frankenengine_engine::non_use_certificate::{
     CertificateStatus, CertifierInputs, E8_CERTIFIER_PRODUCER_ID,
     emit_certificate_bundle_with_runtime_authority,
 };
-use frankenengine_engine::package_intake::{PackageIntakeReport, onboard_package};
+use frankenengine_engine::package_intake::{
+    PackageIntakeOutcome, PackageIntakeReport, onboard_package,
+};
 use frankenengine_engine::parser::{
     CanonicalEs2020Parser, ParseBudgetKind, ParseEventIr, ParserOptions,
 };
@@ -419,6 +421,10 @@ struct OnboardArgs {
     format: CheckOutputFormat,
     /// Optional bundle directory for `run_manifest.json` + `events.jsonl`.
     out: Option<PathBuf>,
+    /// Optional output path for a synthesized Draft PLAS capability witness.
+    emit_witness: Option<PathBuf>,
+    witness_signing_key: Option<PathBuf>,
+    witness_epoch: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -740,6 +746,7 @@ struct ReplayArgs {
     fleet_trace: Option<PathBuf>,
     evidence_trust: Option<ReplayEvidenceTrustArgs>,
     witness_trust: Option<WitnessTrustArgs>,
+    tui_snapshot: Option<(u16, u16)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1910,6 +1917,14 @@ struct ReplayCommandOutput {
     /// Original per-node trace identities and witnesses bound by fleet replay.
     #[serde(skip_serializing_if = "Option::is_none")]
     fleet_nodes: Option<Vec<FleetNodeProvenance>>,
+    /// Deterministic SHA-256 hash of the rendered headless Frankentui frame
+    /// when `--tui-snapshot <WxH>` is requested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tui_frame_hash: Option<String>,
+    /// Rendered headless Frankentui IncidentReplay grid lines joined with `\n`
+    /// when `--tui-snapshot <WxH>` is requested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tui_snapshot: Option<String>,
     observability_mode: ObservabilityModeOutput,
 }
 
@@ -2823,6 +2838,9 @@ fn parse_onboard_command(args: &[String]) -> Result<CommandSpec, String> {
     let mut goal = ParseGoal::Module;
     let mut format = CheckOutputFormat::Human;
     let mut out: Option<PathBuf> = None;
+    let mut emit_witness: Option<PathBuf> = None;
+    let mut witness_signing_key: Option<PathBuf> = None;
+    let mut witness_epoch: Option<u64> = None;
 
     let mut index = 0usize;
     while index < args.len() {
@@ -2834,6 +2852,22 @@ fn parse_onboard_command(args: &[String]) -> Result<CommandSpec, String> {
                 format = parse_check_output_format(&next_arg(args, &mut index, "--format")?)?
             }
             "--out" => out = Some(PathBuf::from(next_arg(args, &mut index, "--out")?)),
+            "--emit-witness" => {
+                emit_witness = Some(PathBuf::from(next_arg(args, &mut index, "--emit-witness")?))
+            }
+            "--witness-signing-key" => {
+                witness_signing_key = Some(PathBuf::from(next_arg(
+                    args,
+                    &mut index,
+                    "--witness-signing-key",
+                )?));
+            }
+            "--witness-epoch" => {
+                witness_epoch = Some(parse_positive_u64(
+                    &next_arg(args, &mut index, "--witness-epoch")?,
+                    "--witness-epoch",
+                )?);
+            }
             value if !value.starts_with("--") && target.is_none() => {
                 target = Some(PathBuf::from(value));
             }
@@ -2844,6 +2878,11 @@ fn parse_onboard_command(args: &[String]) -> Result<CommandSpec, String> {
 
     let target = target
         .ok_or_else(|| "onboard requires <pkg-dir|entry-file> or --target <path>".to_string())?;
+    if emit_witness.is_some() != witness_signing_key.is_some()
+        || emit_witness.is_some() != witness_epoch.is_some()
+    {
+        return Err("witness synthesis requires --emit-witness, --witness-signing-key, and --witness-epoch together; the result is a Draft requiring independent promotion".to_string());
+    }
 
     Ok(CommandSpec::Onboard(OnboardArgs {
         target,
@@ -2851,6 +2890,9 @@ fn parse_onboard_command(args: &[String]) -> Result<CommandSpec, String> {
         parse_goal: goal,
         format,
         out,
+        emit_witness,
+        witness_signing_key,
+        witness_epoch,
     }))
 }
 
@@ -2928,6 +2970,7 @@ fn onboard_usage() -> String {
         "onboard usage:",
         "  frankenctl onboard <pkg-dir|entry.js> [--root <dir>] [--goal module|script]",
         "      [--format human|json] [--out <bundle-dir>]",
+        "      [--emit-witness <draft.json> --witness-signing-key <private.seed> --witness-epoch <n>]",
         "  frankenctl onboard --target <pkg-dir|entry.js> [--root <dir>] [--format json]",
         "",
         "  Walks the static ES-module graph reachable from the entry and reports,",
@@ -3965,6 +4008,7 @@ fn parse_replay_run_command(args: &[String]) -> Result<CommandSpec, String> {
     let mut witness_trust_root: Option<PathBuf> = None;
     let mut expected_witness_trust_digest: Option<String> = None;
     let mut witness_epoch: Option<u64> = None;
+    let mut tui_snapshot: Option<(u16, u16)> = None;
 
     let mut index = 0usize;
     while index < args.len() {
@@ -4013,6 +4057,13 @@ fn parse_replay_run_command(args: &[String]) -> Result<CommandSpec, String> {
                     "--witness-epoch",
                 )?);
             }
+            "--tui-snapshot" => {
+                tui_snapshot = Some(parse_tui_snapshot_dimensions(&next_arg(
+                    args,
+                    &mut index,
+                    "--tui-snapshot",
+                )?)?);
+            }
             flag => return Err(format!("unknown replay run flag `{flag}`")),
         }
         index += 1;
@@ -4057,7 +4108,29 @@ fn parse_replay_run_command(args: &[String]) -> Result<CommandSpec, String> {
         fleet_trace,
         evidence_trust,
         witness_trust,
+        tui_snapshot,
     }))
+}
+
+fn parse_tui_snapshot_dimensions(value: &str) -> Result<(u16, u16), String> {
+    let Some((width_raw, height_raw)) = value.split_once('x').or_else(|| value.split_once('X'))
+    else {
+        return Err(format!(
+            "invalid --tui-snapshot `{value}` (expected <width>x<height>, e.g. 80x24)"
+        ));
+    };
+    let width = width_raw.parse::<u16>().map_err(|_| {
+        format!("invalid --tui-snapshot width `{width_raw}` (expected positive integer)")
+    })?;
+    let height = height_raw.parse::<u16>().map_err(|_| {
+        format!("invalid --tui-snapshot height `{height_raw}` (expected positive integer)")
+    })?;
+    if width == 0 || height == 0 {
+        return Err(format!(
+            "invalid --tui-snapshot `{value}` (width and height must be non-zero)"
+        ));
+    }
+    Ok((width, height))
 }
 
 fn parse_witness_trust_args(
@@ -5816,9 +5889,49 @@ fn render_check_events_jsonl(report: &AuthorityFootprintReport) -> Result<String
 }
 
 fn execute_onboard(args: OnboardArgs) -> Result<i32, String> {
+    if args.emit_witness.is_some() != args.witness_signing_key.is_some()
+        || args.emit_witness.is_some() != args.witness_epoch.is_some()
+    {
+        return Err(
+            "witness synthesis requires an explicit private signing key and epoch".to_string(),
+        );
+    }
     let (root_dir, entry_relative) = resolve_package_entry(&args.target, args.root.as_deref())?;
     let root_label = root_dir.display().to_string();
     let report = onboard_package(&root_dir, &entry_relative, &root_label, args.parse_goal);
+
+    if let Some(witness_path) = args.emit_witness.as_ref() {
+        if report.outcome() != PackageIntakeOutcome::Clean {
+            return Err(format!(
+                "cannot emit PLAS capability witness for `{}`: package intake outcome is {:?} (must be Clean)",
+                args.target.display(),
+                report.outcome()
+            ));
+        }
+        let signing_key =
+            read_private_evidence_signing_key(args.witness_signing_key.as_deref().ok_or_else(
+                || "--emit-witness requires --witness-signing-key <private.seed>".to_string(),
+            )?)?;
+        let epoch = args.witness_epoch.ok_or_else(|| {
+            "--emit-witness requires --witness-epoch <positive integer>".to_string()
+        })?;
+        let entry_path = root_dir.join(&entry_relative);
+        let entry_source = fs::read_to_string(&entry_path).map_err(|error| {
+            format!(
+                "failed to read onboard entry `{}` for witness synthesis: {error}",
+                entry_path.display()
+            )
+        })?;
+        let witness = synthesize_onboard_capability_witness(
+            &report,
+            &entry_path,
+            &entry_source,
+            args.parse_goal,
+            signing_key,
+            SecurityEpoch::from_raw(epoch),
+        )?;
+        write_json_file(witness_path, &witness)?;
+    }
 
     // Optional content-addressed bundle: run_manifest.json + events.jsonl.
     // The report carries no wall-clock/host facts beyond the root label, so the
@@ -5837,6 +5950,99 @@ fn execute_onboard(args: OnboardArgs) -> Result<i32, String> {
     }
 
     Ok(report.outcome().exit_code())
+}
+
+fn synthesize_onboard_capability_witness(
+    report: &PackageIntakeReport,
+    entry_path: &Path,
+    entry_source: &str,
+    parse_goal: ParseGoal,
+    signing_key: SigningKey,
+    epoch: SecurityEpoch,
+) -> Result<CapabilityWitness, String> {
+    let source_sha256 = ContentHash::compute(entry_source.as_bytes()).to_hex();
+    let schema_id = SchemaId::from_definition(b"frankenctl.onboard.plas-witness.v1");
+    let extension_id = derive_id(
+        ObjectDomain::Attestation,
+        "frankenctl-onboard",
+        &schema_id,
+        source_sha256.as_bytes(),
+    )
+    .map_err(|error| format!("failed to derive onboard witness extension id: {error}"))?;
+    let policy_id = derive_id(
+        ObjectDomain::Attestation,
+        "frankenctl-onboard",
+        &schema_id,
+        b"frankenctl.onboard.v1",
+    )
+    .map_err(|error| format!("failed to derive onboard witness policy id: {error}"))?;
+
+    let mut required_tags: BTreeSet<String> = run_cli_capability_set(parse_goal, false)
+        .into_iter()
+        .map(|cap| cap.to_string())
+        .collect();
+    for req in &report.capability_profile_proposal.capabilities {
+        required_tags.insert(req.capability_tag.clone());
+    }
+
+    let report_hash = ContentHash::compute(report.report_sha256.as_bytes());
+    let synthesizer_verification_key = signing_key.verification_key().to_hex();
+    let mut builder = WitnessBuilder::new(extension_id, policy_id, epoch, 0, signing_key)
+        .transcript_hash(report_hash)
+        // Package intake is static analysis; empirical observation & promotion happen separately.
+        .confidence(ConfidenceInterval::from_trials(0, 0))
+        .meta("witness_purpose", "package_intake_draft")
+        .meta(
+            "trusted_synthesizer_verification_key",
+            synthesizer_verification_key,
+        )
+        .meta("source_path", entry_path.display().to_string())
+        .meta("entry", report.entry.clone())
+        .meta("source_sha256", source_sha256)
+        .meta("report_sha256", report.report_sha256.clone())
+        .meta("parse_goal", report.parse_goal.clone());
+
+    for tag in &required_tags {
+        let cap = PolicyCapability::new(tag.as_str());
+        let proof_artifact_id = derive_id(
+            ObjectDomain::EvidenceRecord,
+            "frankenctl-onboard",
+            &schema_id,
+            format!("{}:{tag}", report.report_sha256).as_bytes(),
+        )
+        .map_err(|error| {
+            format!("failed to derive onboard witness proof id for `{tag}`: {error}")
+        })?;
+        builder = builder.require(cap.clone()).proof(ProofObligation {
+            capability: cap,
+            kind: ProofKind::StaticAnalysis,
+            proof_artifact_id,
+            justification: format!(
+                "frankenctl onboard clean static capability profile ({})",
+                report.report_sha256
+            ),
+            artifact_hash: report_hash,
+        });
+    }
+
+    for ambient_tag in [
+        "env_read",
+        "process_spawn",
+        "network_egress",
+        "fs_read",
+        "fs_write",
+    ] {
+        if !required_tags.contains(ambient_tag) {
+            builder = builder.deny(
+                PolicyCapability::new(ambient_tag),
+                "not present in clean package intake capability profile",
+            );
+        }
+    }
+
+    builder
+        .build()
+        .map_err(|error| format!("failed to synthesize onboard PLAS capability witness: {error}"))
 }
 
 fn execute_diff_behavior(args: DiffBehaviorArgs) -> Result<i32, String> {
@@ -7187,6 +7393,7 @@ mod run_profile_tests {
                 expected_digest: trust.canonical_digest().unwrap().to_hex(),
             }),
             witness_trust: None,
+            tui_snapshot: None,
         }
     }
 
@@ -10167,6 +10374,7 @@ mod failed_run_input_compatibility_tests {
                     .to_string(),
             }),
             witness_trust: None,
+            tui_snapshot: None,
         };
         assert_eq!(
             execute_replay(args.clone()).expect("captured graph replay"),
@@ -12733,7 +12941,7 @@ fn execute_replay(args: ReplayArgs) -> Result<i32, String> {
         .verify_deterministic_witness(&replay_witness)
         .map_err(|error| format!("replay comparison failed after captured events: {error}"))?;
 
-    let output = ReplayCommandOutput {
+    let mut output = ReplayCommandOutput {
         schema_version: FRANKENCTL_SCHEMA_VERSION.to_string(),
         trace_id,
         decision_id,
@@ -12755,14 +12963,119 @@ fn execute_replay(args: ReplayArgs) -> Result<i32, String> {
         randomness_transcript_match: None,
         decisions_match: None,
         fleet_nodes,
+        tui_frame_hash: None,
+        tui_snapshot: None,
         observability_mode: default_capture_observability_mode(),
     };
+    attach_replay_tui_snapshot(&mut output, args.tui_snapshot)?;
 
     if let Some(path) = args.out {
         write_json_file(&path, &output)?;
     }
     print_json(&output)?;
     Ok(0)
+}
+
+#[cfg(feature = "sibling-tui")]
+fn attach_replay_tui_snapshot(
+    output: &mut ReplayCommandOutput,
+    dimensions: Option<(u16, u16)>,
+) -> Result<(), String> {
+    let Some((width, height)) = dimensions else {
+        return Ok(());
+    };
+    use frankenengine_engine::frankentui_adapter::ftui_surface::render_envelope_to_buffer;
+    use frankenengine_engine::frankentui_adapter::{
+        AdapterEnvelope, AdapterStream, FrankentuiViewPayload, IncidentReplayView, ReplayEventView,
+        ReplayStatus, UpdateKind,
+    };
+
+    let outcome_label = if output.complete && output.divergence_count == 0 {
+        "pass"
+    } else {
+        "diverged"
+    };
+    let mut events = vec![
+        ReplayEventView::new(
+            1,
+            "frankenctl_replay",
+            format!(
+                "replay_kind={} mode={} replayed={}/{}",
+                output.replay_kind, output.mode, output.replayed_events, output.event_count
+            ),
+            outcome_label,
+            0,
+        ),
+        ReplayEventView::new(
+            2,
+            "frankenctl_replay",
+            format!(
+                "divergences={} critical={} authenticated={}",
+                output.divergence_count, output.critical_divergences, output.evidence_authenticated
+            ),
+            outcome_label,
+            1,
+        ),
+    ];
+    if let Some(ir3_match) = output.ir3_hash_match {
+        events.push(ReplayEventView::new(
+            3,
+            "frankenctl_replay",
+            format!(
+                "ir3_match={} content_match={} decisions_match={}",
+                ir3_match,
+                output
+                    .unsigned_execution_content_match
+                    .or(output.failed_execution_content_match)
+                    .unwrap_or(false),
+                output.decisions_match.unwrap_or(false),
+            ),
+            outcome_label,
+            2,
+        ));
+    }
+
+    let mut view = IncidentReplayView::snapshot(
+        output.trace_id.clone(),
+        format!("{}:{}", output.replay_kind, output.session_id),
+        events,
+    );
+    view.deterministic = output.complete && output.divergence_count == 0;
+    view.replay_status = if output.complete && output.divergence_count == 0 {
+        ReplayStatus::Complete
+    } else {
+        ReplayStatus::Failed
+    };
+    view.artifact_handles.push(output.trace_path.clone());
+
+    let envelope = AdapterEnvelope::new(
+        output.trace_id.clone(),
+        0,
+        AdapterStream::IncidentReplay,
+        UpdateKind::Snapshot,
+        FrankentuiViewPayload::IncidentReplay(view),
+    )
+    .with_decision_context(output.decision_id.clone(), output.policy_id.clone());
+
+    let rendered = render_envelope_to_buffer(&envelope, width, height).map_err(|error| {
+        format!("failed to render headless Frankentui replay snapshot: {error}")
+    })?;
+    output.tui_frame_hash = Some(rendered.frame_hash);
+    output.tui_snapshot = Some(rendered.lines.join("\n"));
+    Ok(())
+}
+
+#[cfg(not(feature = "sibling-tui"))]
+fn attach_replay_tui_snapshot(
+    _output: &mut ReplayCommandOutput,
+    dimensions: Option<(u16, u16)>,
+) -> Result<(), String> {
+    if dimensions.is_some() {
+        return Err(
+            "--tui-snapshot requires building frankenctl with `--features sibling-tui`".to_string(),
+        );
+    }
+    Ok(())
 }
 
 /// A private CLI composition with no live host effects. During replay the
@@ -13193,7 +13506,7 @@ fn execute_run_report_replay(args: ReplayArgs) -> Result<i32, String> {
 
     let session_id = input.randomness_transcript.session_id.clone();
     let (trace_id, decision_id, policy_id) = cli_replay_ids(&session_id, args.mode);
-    let output = ReplayCommandOutput {
+    let mut output = ReplayCommandOutput {
         schema_version: FRANKENCTL_SCHEMA_VERSION.to_string(),
         trace_id,
         decision_id,
@@ -13219,8 +13532,11 @@ fn execute_run_report_replay(args: ReplayArgs) -> Result<i32, String> {
         randomness_transcript_match: Some(randomness_transcript_match),
         decisions_match: Some(decisions_match),
         fleet_nodes: None,
+        tui_frame_hash: None,
+        tui_snapshot: None,
         observability_mode: default_capture_observability_mode(),
     };
+    attach_replay_tui_snapshot(&mut output, args.tui_snapshot)?;
     if let Some(path) = args.out {
         write_json_file(&path, &output)?;
     }
@@ -13643,7 +13959,7 @@ fn execute_failed_run_report_replay(
         |execution| execution.randomness_transcript.session_id.clone(),
     );
     let (trace_id, decision_id, policy_id) = cli_replay_ids(&session_id, args.mode);
-    let output = ReplayCommandOutput {
+    let mut output = ReplayCommandOutput {
         schema_version: FRANKENCTL_SCHEMA_VERSION.to_string(),
         trace_id,
         decision_id,
@@ -13674,8 +13990,11 @@ fn execute_failed_run_report_replay(
         randomness_transcript_match,
         decisions_match: Some(decisions_match),
         fleet_nodes: None,
+        tui_frame_hash: None,
+        tui_snapshot: None,
         observability_mode: default_capture_observability_mode(),
     };
+    attach_replay_tui_snapshot(&mut output, args.tui_snapshot)?;
     if let Some(path) = args.out {
         write_json_file(&path, &output)?;
     }
@@ -19105,7 +19424,7 @@ fn replay_run_usage() -> String {
         "replay run usage:",
         "  frankenctl replay run --trace <trace.json> [--compare-trace <trace.json>]",
         "      [--mode strict|best-effort|validate] [--out <report.json>]",
-        "      [--fleet-trace <dir|trace.json>]",
+        "      [--fleet-trace <dir|trace.json>] [--tui-snapshot <WxH>]",
         "      [--trust-snapshot <public-trust.json> --expected-trust-digest <sha256>]",
         "      [--witness-trust-root <root.json> --expected-witness-trust-digest <sha256> --witness-epoch <n>]",
         "",
@@ -19284,13 +19603,13 @@ fn react_usage() -> String {
     [
         "react usage:",
         "  frankenctl react compile --input <path> --source-form <jsx|tsx|jsx-fragment>",
-        "      [--runtime <classic|automatic>] [--out <report.json>]",
-        "      [--trace-id <id>] [--decision-id <id>] [--policy-id <id>]",
+        "      [--runtime <classic|automatic|jsx-dev>] [--mode <development|production>] [--sourcemap]",
+        "      [--out <report.json>] [--trace-id <id>] [--decision-id <id>] [--policy-id <id>]",
         "  frankenctl react build --entry <path> --target <ssr|client|hydration>",
         "      [--root <project>] [--runtime <classic|automatic|jsx-dev>]",
         "      [--mode <development|production>] [--external <specifier>=<URL>] [--out-dir <assets>]",
         "      [--out <report.json>] [--trace-id <id>] [--decision-id <id>] [--policy-id <id>]",
-        "  frankenctl react doctor --catalog <react_mismatch_catalog.json> [--summary]",
+        "  frankenctl react doctor [--input <path> | --catalog <react_mismatch_catalog.json>] [--summary]",
         "      [--min-severity <info|warning|error|critical>] [--include-resolved]",
         "      [--target <nodejs|bun|deno|v8_reference>] [--current-epoch <n>]",
         "      [--out <react_doctor_report.json>] [--trace-id <id>] [--decision-id <id>]",

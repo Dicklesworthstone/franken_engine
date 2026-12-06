@@ -3806,7 +3806,7 @@ impl ExecutionOrchestrator {
                     decision_id: decision_id.clone(),
                     policy_id: self.config.policy_id.clone(),
                     policy_epoch: self.config.epoch,
-                    capabilities: Self::execution_capabilities(package),
+                    capabilities: self.granted_execution_capabilities(package),
                     initial_ifc_label: Label::Public,
                     instruction_budget,
                     memory_budget_bytes,
@@ -5124,12 +5124,12 @@ impl ExecutionOrchestrator {
         memory_budget_bytes: u64,
         widest_frame: u32,
     ) -> Result<LaneRouter, OrchestratorError> {
-        // Console is granted by default because orchestrated console output is
-        // capture-only: it lands in `OrchestratorResult::console_output` and the
-        // evidence stream, never an ambient host sink. Requiring packages to
-        // declare `console` would deny `console.log` in every CLI-shaped run
-        // (bd-lduxz); the raw interpreter without this grant still fails closed.
-        let granted_capabilities = Self::execution_capabilities(package);
+        // Console is granted by default for non-witness orchestrated runs because
+        // console output is capture-only (bd-lduxz). When an authenticated
+        // CapabilityWitness is active, runtime grants are strictly intersected
+        // with its envelope so dynamic code cannot escape omitted or denied
+        // capabilities (bd-11ua).
+        let granted_capabilities = self.granted_execution_capabilities(package);
 
         let module_root = if self.module_resolver.is_some() {
             // A delivered entry's source label is an opaque identity. Do not
@@ -5159,6 +5159,7 @@ impl ExecutionOrchestrator {
         quickjs_config.process_argv = self.process_argv.clone();
         quickjs_config.process_shape_read_allowed =
             self.ambient_authority_grant == AmbientAuthorityGrant::TrustedProcessShape;
+        quickjs_config.restrict_codegen_to_caller_grants = true;
         if let Some((root, canonical_root)) = module_root.as_ref() {
             quickjs_config.module_root = Some(root.clone());
             quickjs_config.canonical_module_root = canonical_root.clone();
@@ -5180,6 +5181,7 @@ impl ExecutionOrchestrator {
         v8_config.process_argv = self.process_argv.clone();
         v8_config.process_shape_read_allowed =
             self.ambient_authority_grant == AmbientAuthorityGrant::TrustedProcessShape;
+        v8_config.restrict_codegen_to_caller_grants = true;
         if let Some((root, canonical_root)) = module_root {
             v8_config.module_root = Some(root);
             v8_config.canonical_module_root = canonical_root;
@@ -5205,6 +5207,51 @@ impl ExecutionOrchestrator {
                 .filter_map(|capability| RuntimeCapability::from_tag_str(capability)),
         );
         granted_capabilities
+    }
+
+    fn witness_denied_whole_capabilities(
+        witness: &CapabilityWitness,
+    ) -> BTreeSet<RuntimeCapability> {
+        witness
+            .denied_capabilities
+            .iter()
+            .filter_map(|cap| {
+                let parsed = RuntimeCapability::from_tag_str(cap.as_str())?;
+                (cap.as_str() == parsed.to_string()).then_some(parsed)
+            })
+            .collect()
+    }
+
+    /// Runtime capability grants after enforcing any authenticated
+    /// [`CapabilityWitness`] envelope (bd-11ua). Core VM execution primitives
+    /// (`VmDispatch`, `HeapAllocate`) remain available so bytecode evaluation
+    /// can run; all other capabilities (including `Console`) require witness
+    /// allowance and must not be whole-capability denied.
+    fn granted_execution_capabilities(
+        &self,
+        package: &ExtensionPackage,
+    ) -> BTreeSet<RuntimeCapability> {
+        let mut granted = Self::execution_capabilities(package);
+        if let Some(witness) = self.capability_witness.as_ref() {
+            let mut witness_allowed = BTreeSet::from([
+                RuntimeCapability::VmDispatch,
+                RuntimeCapability::HeapAllocate,
+            ]);
+            witness_allowed.extend(
+                witness
+                    .required_capabilities
+                    .iter()
+                    .filter_map(|cap| RuntimeCapability::from_tag_str(cap.as_str())),
+            );
+            let witness_denied = Self::witness_denied_whole_capabilities(witness);
+            granted.retain(|cap| {
+                matches!(
+                    cap,
+                    RuntimeCapability::VmDispatch | RuntimeCapability::HeapAllocate
+                ) || (witness_allowed.contains(cap) && !witness_denied.contains(cap))
+            });
+        }
+        granted
     }
 
     fn execution_budget_for_lane(&self, lane: LaneChoice) -> (u64, u64) {
@@ -5419,12 +5466,27 @@ impl ExecutionOrchestrator {
     fn guardplane_adapter_for_package(&self, package: &ExtensionPackage) -> Arc<GuardplaneAdapter> {
         // Every package gets live host-effect monitoring. Metadata selects only
         // the additional instruction heuristics; it cannot opt a package out of
-        // observing the capability membrane before an external effect.
-        let context = GuardplaneExtensionContext::new(
-            package.extension_id.clone(),
-            package.capabilities.iter().cloned().collect(),
-            package.metadata.clone(),
-        );
+        // observing the capability membrane before an external effect. When a
+        // cryptographically authenticated CapabilityWitness has passed
+        // `phase_enforce_capability_witness`, bind it authoritatively so caller
+        // metadata cannot widen capabilities, drop denials, or inflate trust
+        // (bd-11ua).
+        let declared_capabilities: BTreeSet<String> =
+            package.capabilities.iter().cloned().collect();
+        let context = if let Some(witness) = self.capability_witness.as_ref() {
+            GuardplaneExtensionContext::with_authenticated_witness(
+                package.extension_id.clone(),
+                declared_capabilities,
+                package.metadata.clone(),
+                witness,
+            )
+        } else {
+            GuardplaneExtensionContext::new(
+                package.extension_id.clone(),
+                declared_capabilities,
+                package.metadata.clone(),
+            )
+        };
         let instruction_hooks_enabled = context.instruction_hooks_enabled();
         let constructor = if instruction_hooks_enabled {
             GuardplaneAdapter::from_runtime_config
@@ -5603,14 +5665,7 @@ impl ExecutionOrchestrator {
         // `fs.write`, `env:read`) so alias mismatch cannot bypass explicit
         // witness exclusions. Fine-grained denials (for example `console:log`)
         // remain exact-tag, and `allowed` remains strictly exact-tag.
-        let denied_whole_caps: BTreeSet<RuntimeCapability> = witness
-            .denied_capabilities
-            .iter()
-            .filter_map(|cap| {
-                let parsed = RuntimeCapability::from_tag_str(cap.as_str())?;
-                (cap.as_str() == parsed.to_string()).then_some(parsed)
-            })
-            .collect();
+        let denied_whole_caps = Self::witness_denied_whole_capabilities(&witness);
         let is_denied_by_witness = |tag: &str| {
             denied.contains(tag)
                 || RuntimeCapability::from_tag_str(tag)

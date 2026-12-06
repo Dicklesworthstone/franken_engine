@@ -2,10 +2,13 @@
 //!
 //! This module bridges the baseline interpreter hook surface to the existing
 //! Bayesian posterior updater, expected-loss selector, and containment
-//! threshold policy. The adapter is intentionally metadata-driven for now:
-//! execution packages do not yet carry a first-class capability-witness object,
-//! so the hook layer reads witness summaries from package metadata using
-//! `capability_witness.*` / `guardplane.*` keys.
+//! threshold policy. When an execution carries a cryptographically
+//! authenticated [`crate::capability_witness::CapabilityWitness`],
+//! [`GuardplaneExtensionContext::with_authenticated_witness`] binds its
+//! authoritative capability envelope and confidence directly so caller
+//! metadata cannot widen authority or inflate trust; metadata keys
+//! (`capability_witness.*` / `guardplane.*`) remain supported for non-witness
+//! contexts and stricter operator overrides.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, MutexGuard};
@@ -126,6 +129,15 @@ impl GuardplaneDiagnosticRecord {
             message: "unified guardrail update failed; operation was contained".to_string(),
         }
     }
+
+    fn witness_metadata_overridden(key: &str, value: &str, message: &str) -> Self {
+        Self {
+            code: "guardplane.witness_metadata_overridden".to_string(),
+            metadata_key: key.to_string(),
+            metadata_value: value.to_string(),
+            message: message.to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -139,6 +151,10 @@ pub struct GuardplaneExtensionContext {
     /// confidence is not a zero confidence (bd-9vouw.60).
     #[serde(default)]
     pub witness_confidence_declared: bool,
+    /// Whether this context is bound to a cryptographically authenticated
+    /// [`crate::capability_witness::CapabilityWitness`] (bd-11ua).
+    #[serde(default)]
+    pub authenticated_witness_bound: bool,
     pub required_capabilities: BTreeSet<String>,
     pub denied_capabilities: BTreeSet<String>,
     pub diagnostics: Vec<GuardplaneDiagnosticRecord>,
@@ -227,10 +243,114 @@ impl GuardplaneExtensionContext {
             trust_level,
             witness_confidence_millionths,
             witness_confidence_declared,
+            authenticated_witness_bound: false,
             required_capabilities,
             denied_capabilities,
             diagnostics,
         }
+    }
+
+    /// Construct a guardplane context bound to a cryptographically authenticated
+    /// [`crate::capability_witness::CapabilityWitness`] (bd-11ua).
+    ///
+    /// The authenticated witness is authoritative for `required_capabilities`,
+    /// `denied_capabilities`, and empirical confidence lower bound. Caller
+    /// metadata may tighten posture (extra denials, stricter trust level, lower
+    /// confidence, explicit instruction hooks), but can never widen required
+    /// capabilities, clear witness denials, or inflate confidence above the
+    /// verified witness.
+    pub fn with_authenticated_witness(
+        extension_id: impl Into<String>,
+        declared_capabilities: BTreeSet<String>,
+        metadata: BTreeMap<String, String>,
+        witness: &crate::capability_witness::CapabilityWitness,
+    ) -> Self {
+        let mut ctx = Self::new(extension_id, declared_capabilities, metadata);
+        ctx.authenticated_witness_bound = true;
+
+        if metadata_lookup_with_key(&ctx.metadata, TRUST_LEVEL_METADATA_KEYS).is_none()
+            && !ctx.malformed_trust_metadata_declared()
+        {
+            ctx.trust_level = GuardplaneTrustLevel::Trusted;
+        }
+
+        let witness_confidence = witness.confidence.lower_millionths.clamp(0, MILLION);
+        if ctx.witness_confidence_declared {
+            if ctx.witness_confidence_millionths > witness_confidence {
+                ctx.diagnostics.push(
+                    GuardplaneDiagnosticRecord::witness_metadata_overridden(
+                        "capability_witness.confidence_millionths",
+                        &ctx.witness_confidence_millionths.to_string(),
+                        "caller metadata cannot raise confidence above the authenticated capability witness",
+                    ),
+                );
+                ctx.witness_confidence_millionths = witness_confidence;
+            }
+        } else {
+            ctx.witness_confidence_millionths = witness_confidence;
+            ctx.witness_confidence_declared = true;
+        }
+
+        let witness_required: BTreeSet<String> = witness
+            .required_capabilities
+            .iter()
+            .map(|cap| cap.as_str().to_string())
+            .collect();
+        let witness_denied: BTreeSet<String> = witness
+            .denied_capabilities
+            .iter()
+            .map(|cap| cap.as_str().to_string())
+            .collect();
+        if !ctx.required_capabilities.is_empty() {
+            let widened: Vec<String> = ctx
+                .required_capabilities
+                .difference(&witness_required)
+                .cloned()
+                .collect();
+            if !widened.is_empty() {
+                ctx.diagnostics.push(
+                    GuardplaneDiagnosticRecord::witness_metadata_overridden(
+                        "capability_witness.required_capabilities",
+                        &widened.join(","),
+                        "caller metadata cannot widen capabilities beyond the authenticated capability witness",
+                    ),
+                );
+            }
+        }
+        ctx.denied_capabilities.extend(witness_denied);
+        let denied_whole_caps: BTreeSet<crate::capability::RuntimeCapability> = ctx
+            .denied_capabilities
+            .iter()
+            .filter_map(|cap| {
+                let parsed = crate::capability::RuntimeCapability::from_tag_str(cap.as_str())?;
+                (cap.as_str() == parsed.to_string()).then_some(parsed)
+            })
+            .collect();
+        let is_denied = |cap: &str| {
+            ctx.denied_capabilities.contains(cap)
+                || crate::capability::RuntimeCapability::from_tag_str(cap)
+                    .is_some_and(|parsed| denied_whole_caps.contains(&parsed))
+        };
+        ctx.required_capabilities = witness_required
+            .into_iter()
+            .filter(|cap| !is_denied(cap))
+            .collect();
+
+        let required_runtime_caps: BTreeSet<crate::capability::RuntimeCapability> = ctx
+            .required_capabilities
+            .iter()
+            .filter_map(|cap| crate::capability::RuntimeCapability::from_tag_str(cap.as_str()))
+            .collect();
+        ctx.declared_capabilities.retain(|cap| {
+            if is_denied(cap) {
+                return false;
+            }
+            ctx.required_capabilities.contains(cap)
+                || crate::capability::RuntimeCapability::from_tag_str(cap)
+                    .is_some_and(|parsed| required_runtime_caps.contains(&parsed))
+        });
+
+        ctx
     }
 
     /// Whether to add speculative instruction observations to the live host-effect
@@ -244,9 +364,20 @@ impl GuardplaneExtensionContext {
             ],
         )
         .is_some_and(parse_boolish)
-            || self.monitoring_witness_declared()
             || self.malformed_trust_metadata_declared()
         {
+            return true;
+        }
+        if self.authenticated_witness_bound {
+            if self.witness_confidence_millionths < WITNESS_CONFIDENCE_FLOOR_MILLIONTHS
+                || self
+                    .denied_capabilities
+                    .iter()
+                    .any(|cap| is_instruction_hook_capability_label(cap))
+            {
+                return true;
+            }
+        } else if self.monitoring_witness_declared() {
             return true;
         }
 
@@ -925,6 +1056,17 @@ impl GuardplaneAdapter {
                 })
     }
 
+    fn hostcall_is_witness_required(&self, capability: &str) -> bool {
+        self.context.required_capabilities.contains(capability)
+            || crate::capability::hostcall_registry_row(capability)
+                .and_then(|row| row.authority)
+                .is_some_and(|authority| {
+                    self.context
+                        .required_capabilities
+                        .contains(&authority.to_string())
+                })
+    }
+
     fn capability_penalty_millionths(&self, operation: &GuardplaneOperation) -> i64 {
         if !self.context.witness_declared() {
             return 0;
@@ -942,14 +1084,38 @@ impl GuardplaneAdapter {
         if denied {
             return 900_000;
         }
-        if is_runtime_capability_label(capability_label)
-            && !self.context.required_capabilities.is_empty()
-            && !self
-                .context
-                .required_capabilities
-                .contains(capability_label)
-        {
-            return 450_000;
+        match operation {
+            GuardplaneOperation::Hostcall { capability, .. }
+                if self.context.authenticated_witness_bound =>
+            {
+                let requires_authority = crate::capability::hostcall_registry_row(capability)
+                    .and_then(|row| row.authority)
+                    .is_some_and(|authority| {
+                        !matches!(
+                            authority,
+                            crate::capability::RuntimeCapability::Builtin
+                                | crate::capability::RuntimeCapability::VmDispatch
+                                | crate::capability::RuntimeCapability::HeapAllocate
+                        )
+                    });
+                if requires_authority
+                    && !self.context.required_capabilities.is_empty()
+                    && !self.hostcall_is_witness_required(capability)
+                {
+                    return 450_000;
+                }
+            }
+            _ => {
+                if is_runtime_capability_label(capability_label)
+                    && !self.context.required_capabilities.is_empty()
+                    && !self
+                        .context
+                        .required_capabilities
+                        .contains(capability_label)
+                {
+                    return 450_000;
+                }
+            }
         }
         0
     }
@@ -1175,6 +1341,20 @@ fn callee_simple_name(name: &str) -> &str {
 
 fn is_runtime_capability_label(capability_label: &str) -> bool {
     matches!(capability_label, "module.import")
+}
+
+fn is_instruction_hook_capability_label(capability_label: &str) -> bool {
+    matches!(
+        capability_label,
+        "object.property"
+            | "function.call"
+            | "alloc.object"
+            | "alloc.array"
+            | "alloc.function"
+            | "alloc.closure"
+            | "alloc.regexp"
+            | "module.import"
+    )
 }
 
 fn posterior_delta(posterior: &Posterior) -> i64 {
@@ -2257,5 +2437,191 @@ mod tests {
                 prop_assert!(parsed_last["prev_hash"].as_str().is_some());
             }
         }
+    }
+
+    #[test]
+    fn authenticated_witness_overrides_spoofed_metadata_and_enforces_hostcall_envelope_bd_11ua() {
+        use crate::capability_witness::{
+            ConfidenceInterval, ProofKind, ProofObligation, WitnessBuilder,
+        };
+        use crate::engine_object_id::{ObjectDomain, SchemaId, derive_id};
+        use crate::hash_tiers::ContentHash;
+        use crate::policy_theorem_compiler::Capability;
+        use crate::signature_preimage::SigningKey;
+
+        let signing_key = SigningKey::from_bytes([0x51; 32]).unwrap();
+        let schema_id = SchemaId::from_definition(b"guardplane-auth-witness-test");
+        let ext_id = derive_id(ObjectDomain::Attestation, "test", &schema_id, b"ext").unwrap();
+        let policy_id =
+            derive_id(ObjectDomain::Attestation, "test", &schema_id, b"policy").unwrap();
+        let proof_id =
+            derive_id(ObjectDomain::EvidenceRecord, "test", &schema_id, b"proof").unwrap();
+        let mut builder = WitnessBuilder::new(
+            ext_id,
+            policy_id,
+            SecurityEpoch::from_raw(1),
+            1_700_000_000_000_000,
+            signing_key,
+        )
+        .confidence(ConfidenceInterval::from_trials(200, 195))
+        .transcript_hash(ContentHash::compute(b"guardplane-auth-witness-test"))
+        .deny(Capability::new("env_read"), "env access forbidden")
+        .deny(Capability::new("console:error"), "stderr forbidden");
+        for tag in ["vm_dispatch", "console:log", "fs:read"] {
+            let cap = Capability::new(tag);
+            builder = builder.require(cap.clone()).proof(ProofObligation {
+                capability: cap,
+                kind: ProofKind::StaticAnalysis,
+                proof_artifact_id: proof_id.clone(),
+                justification: "test footprint".to_string(),
+                artifact_hash: ContentHash::compute(tag.as_bytes()),
+            });
+        }
+        let witness = builder.build().unwrap();
+        let witness_lower = witness.confidence.lower_millionths;
+        assert!(witness_lower >= 900_000 && witness_lower < MILLION);
+
+        // Caller metadata attempts to widen required capabilities, clear denials,
+        // and inflate confidence to 1_000_000.
+        let spoofed_metadata = BTreeMap::from([
+            (
+                "capability_witness.required_capabilities".to_string(),
+                "vm_dispatch,env_read,fs_write,console:error".to_string(),
+            ),
+            (
+                "capability_witness.denied_capabilities".to_string(),
+                "".to_string(),
+            ),
+            (
+                "capability_witness.confidence_millionths".to_string(),
+                "1000000".to_string(),
+            ),
+            (
+                "capability_witness.trust_level".to_string(),
+                "trusted".to_string(),
+            ),
+        ]);
+        let declared = BTreeSet::from([
+            "vm_dispatch".to_string(),
+            "fs:read".to_string(),
+            "env:read".to_string(),
+            "fs_write".to_string(),
+        ]);
+        let ctx = GuardplaneExtensionContext::with_authenticated_witness(
+            "ext:auth-witness",
+            declared,
+            spoofed_metadata,
+            &witness,
+        );
+        assert!(ctx.authenticated_witness_bound);
+        assert_eq!(ctx.trust_level, GuardplaneTrustLevel::Trusted);
+        assert_eq!(ctx.witness_confidence_millionths, witness_lower);
+        assert!(ctx.witness_confidence_declared);
+        assert_eq!(
+            ctx.required_capabilities,
+            BTreeSet::from([
+                "vm_dispatch".to_string(),
+                "console:log".to_string(),
+                "fs:read".to_string(),
+            ])
+        );
+        assert_eq!(
+            ctx.denied_capabilities,
+            BTreeSet::from(["env_read".to_string(), "console:error".to_string()])
+        );
+        assert_eq!(
+            ctx.declared_capabilities,
+            BTreeSet::from(["vm_dispatch".to_string(), "fs:read".to_string()])
+        );
+        assert!(!ctx.instruction_hooks_enabled());
+        assert_eq!(
+            ctx.diagnostics
+                .iter()
+                .filter(|d| d.code == "guardplane.witness_metadata_overridden")
+                .count(),
+            2
+        );
+
+        let adapter = GuardplaneAdapter::host_effects_from_runtime_config(
+            ctx,
+            LossMatrix::balanced(),
+            &RuntimeConfig::default(),
+            SecurityEpoch::from_raw(1),
+        );
+        // Required hostcalls incur 0 penalty.
+        assert_eq!(
+            adapter.capability_penalty_millionths(&GuardplaneOperation::Hostcall {
+                capability: "console:log".to_string(),
+                allowed: true,
+            }),
+            0
+        );
+        assert_eq!(
+            adapter.capability_penalty_millionths(&GuardplaneOperation::Hostcall {
+                capability: "fs:read".to_string(),
+                allowed: true,
+            }),
+            0
+        );
+        // Explicitly denied hostcalls (both exact tag and canonical whole-cap alias) incur 900_000.
+        assert_eq!(
+            adapter.capability_penalty_millionths(&GuardplaneOperation::Hostcall {
+                capability: "console:error".to_string(),
+                allowed: true,
+            }),
+            900_000
+        );
+        assert_eq!(
+            adapter.capability_penalty_millionths(&GuardplaneOperation::Hostcall {
+                capability: "env:read".to_string(),
+                allowed: true,
+            }),
+            900_000
+        );
+        // Out-of-envelope hostcalls (neither required nor explicitly denied) incur 450_000.
+        assert_eq!(
+            adapter.capability_penalty_millionths(&GuardplaneOperation::Hostcall {
+                capability: "fs:write".to_string(),
+                allowed: true,
+            }),
+            450_000
+        );
+        assert_eq!(
+            adapter.capability_penalty_millionths(&GuardplaneOperation::Hostcall {
+                capability: "console:warn".to_string(),
+                allowed: true,
+            }),
+            450_000
+        );
+
+        // Stricter operator metadata still tightens posture on top of an authenticated witness.
+        let stricter_metadata = BTreeMap::from([
+            (
+                "guardplane.trust_level".to_string(),
+                "suspicious".to_string(),
+            ),
+            (
+                "capability_witness.denied_capabilities".to_string(),
+                "fs_read,object.property".to_string(),
+            ),
+            (
+                "capability_witness.confidence_millionths".to_string(),
+                "500000".to_string(),
+            ),
+        ]);
+        let tightened = GuardplaneExtensionContext::with_authenticated_witness(
+            "ext:tightened",
+            BTreeSet::from(["vm_dispatch".to_string(), "fs:read".to_string()]),
+            stricter_metadata,
+            &witness,
+        );
+        assert_eq!(tightened.trust_level, GuardplaneTrustLevel::Suspicious);
+        assert_eq!(tightened.witness_confidence_millionths, 500_000);
+        assert!(tightened.denied_capabilities.contains("env_read"));
+        assert!(tightened.denied_capabilities.contains("fs_read"));
+        assert!(tightened.denied_capabilities.contains("object.property"));
+        assert!(!tightened.required_capabilities.contains("fs:read"));
+        assert!(!tightened.declared_capabilities.contains("fs:read"));
+        assert!(tightened.instruction_hooks_enabled());
     }
 }

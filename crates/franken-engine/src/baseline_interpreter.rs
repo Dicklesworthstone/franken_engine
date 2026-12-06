@@ -15959,6 +15959,11 @@ pub struct InterpreterConfig {
     /// `CapabilityDenied { capability: "eval" }`.
     #[serde(default)]
     pub disallow_dynamic_codegen: bool,
+    /// When true, dynamically generated functions (`new Function(...)`) are
+    /// additionally intersected with the caller program's `granted_capabilities`
+    /// so generated code can never escalate to `Console` or `Timer` (bd-11ua).
+    #[serde(default)]
+    pub restrict_codegen_to_caller_grants: bool,
     /// Optional explicit IFC flow policy enforced at runtime sink checks.
     #[serde(default)]
     pub ifc_flow_policy: Option<crate::ifc_artifacts::FlowPolicy>,
@@ -15994,6 +15999,7 @@ impl PartialEq for InterpreterConfig {
             && self.process_argv == other.process_argv
             && self.process_shape_read_allowed == other.process_shape_read_allowed
             && self.disallow_dynamic_codegen == other.disallow_dynamic_codegen
+            && self.restrict_codegen_to_caller_grants == other.restrict_codegen_to_caller_grants
             && self.ifc_flow_policy == other.ifc_flow_policy
             && self.declassification_receipts == other.declassification_receipts
             && self.trusted_declassification_authorizers
@@ -16026,6 +16032,7 @@ impl InterpreterConfig {
             process_argv: Vec::new(),
             process_shape_read_allowed: false,
             disallow_dynamic_codegen: false,
+            restrict_codegen_to_caller_grants: false,
             ifc_flow_policy: None,
             declassification_receipts: Vec::new(),
             trusted_declassification_authorizers: Vec::new(),
@@ -16058,6 +16065,7 @@ impl InterpreterConfig {
             process_argv: Vec::new(),
             process_shape_read_allowed: false,
             disallow_dynamic_codegen: false,
+            restrict_codegen_to_caller_grants: false,
             ifc_flow_policy: None,
             declassification_receipts: Vec::new(),
             trusted_declassification_authorizers: Vec::new(),
@@ -16096,6 +16104,7 @@ impl InterpreterConfig {
             process_argv: Vec::new(),
             process_shape_read_allowed: false,
             disallow_dynamic_codegen: false,
+            restrict_codegen_to_caller_grants: false,
             ifc_flow_policy: None,
             declassification_receipts: Vec::new(),
             trusted_declassification_authorizers: Vec::new(),
@@ -16134,6 +16143,7 @@ impl InterpreterConfig {
             process_argv: Vec::new(),
             process_shape_read_allowed: false,
             disallow_dynamic_codegen: false,
+            restrict_codegen_to_caller_grants: false,
             ifc_flow_policy: None,
             declassification_receipts: Vec::new(),
             trusted_declassification_authorizers: Vec::new(),

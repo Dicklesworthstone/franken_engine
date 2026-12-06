@@ -17594,6 +17594,18 @@ impl InterpreterCore {
                 granted.insert(capability);
             }
         }
+        if self.config.restrict_codegen_to_caller_grants {
+            let caller_grants = self
+                .codegen_caller_grants
+                .first()
+                .unwrap_or(&self.config.granted_capabilities);
+            granted.retain(|capability| {
+                matches!(
+                    capability,
+                    RuntimeCapability::VmDispatch | RuntimeCapability::HeapAllocate
+                ) || caller_grants.contains(capability)
+            });
+        }
         Ok(granted.into_iter().collect())
     }
 

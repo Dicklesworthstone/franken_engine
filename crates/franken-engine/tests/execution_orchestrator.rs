@@ -4799,3 +4799,315 @@ fn orchestrator_enforces_static_semantics_early_errors_before_lowering() {
         .expect("CommonJS top-level return must be allowed by ExecutionOrchestrator");
     assert_eq!(cjs_res.execution_value, "undefined");
 }
+
+fn build_active_custom_plas_witness(
+    signing_key: &SigningKey,
+    source: &str,
+    required_tags: &[&str],
+    denied_tags: &[(&str, &str)],
+) -> (
+    frankenengine_engine::capability_witness::CapabilityWitness,
+    frankenengine_engine::capability_witness::CapabilityWitnessTrustRoot,
+) {
+    use frankenengine_engine::capability_witness::{
+        CapabilityWitnessTrustRoot, ConfidenceInterval, LifecycleState, PromotionTheoremInput,
+        ProofKind, ProofObligation, RollbackToken, SourceCapabilitySet, WitnessBuilder,
+    };
+    use frankenengine_engine::engine_object_id::{ObjectDomain, SchemaId, derive_id};
+    use frankenengine_engine::hash_tiers::ContentHash;
+    use frankenengine_engine::policy_theorem_compiler::Capability;
+
+    let schema_id = SchemaId::from_definition(b"bd-11ua-runtime-wiring");
+    let ext_id = derive_id(ObjectDomain::Attestation, "bd-11ua", &schema_id, b"ext").unwrap();
+    let policy_id = derive_id(ObjectDomain::Attestation, "bd-11ua", &schema_id, b"policy").unwrap();
+    let mut builder = WitnessBuilder::new(
+        ext_id,
+        policy_id,
+        SecurityEpoch::from_raw(1),
+        1_700_000_000_000_000,
+        signing_key.clone(),
+    )
+    .confidence(ConfidenceInterval::from_trials(200, 195))
+    .transcript_hash(ContentHash::compute(b"bd-11ua-runtime-wiring-transcript"))
+    .meta("fixture_evidence_kind", "synthetic-test-inputs")
+    .meta(
+        "trusted_synthesizer_verification_key",
+        signing_key.verification_key().to_hex(),
+    )
+    .meta(
+        "source_sha256",
+        ContentHash::compute(source.as_bytes()).to_hex(),
+    )
+    .meta("parse_goal", "script");
+
+    for tag in required_tags {
+        let cap = Capability::new(*tag);
+        let proof_id = derive_id(
+            ObjectDomain::EvidenceRecord,
+            "bd-11ua",
+            &schema_id,
+            tag.as_bytes(),
+        )
+        .unwrap();
+        builder = builder.require(cap.clone()).proof(ProofObligation {
+            capability: cap,
+            kind: ProofKind::StaticAnalysis,
+            proof_artifact_id: proof_id,
+            justification: "explicit test capability footprint".to_string(),
+            artifact_hash: ContentHash::compute(tag.as_bytes()),
+        });
+    }
+    for (tag, reason) in denied_tags {
+        builder = builder.deny(Capability::new(*tag), *reason);
+    }
+
+    builder = builder.rollback(RollbackToken {
+        previous_witness_hash: ContentHash::compute(b"bd-11ua-previous-witness"),
+        previous_witness_id: None,
+        created_epoch: SecurityEpoch::from_raw(1),
+        sequence: 1,
+    });
+    let mut witness = builder.build().expect("custom PLAS witness build");
+    let input = PromotionTheoremInput {
+        source_capability_sets: vec![SourceCapabilitySet {
+            source_id: "bd-11ua-fixture".to_string(),
+            capabilities: witness.required_capabilities.clone(),
+        }],
+        manifest_capabilities: witness.required_capabilities.clone(),
+        capability_lattice: BTreeMap::new(),
+        non_interference_dependencies: BTreeMap::new(),
+        custom_extensions: Vec::new(),
+    };
+    let report = witness
+        .evaluate_promotion_theorems_signed_by(&input, signing_key)
+        .unwrap();
+    assert!(report.all_passed);
+    witness.apply_promotion_theorem_report(&report).unwrap();
+    witness.transition_to(LifecycleState::Validated).unwrap();
+    witness.add_promotion_signature(signing_key).unwrap();
+    let trust_root = CapabilityWitnessTrustRoot::single_authority(signing_key.verification_key());
+    witness
+        .transition_to_with_trust_root(LifecycleState::Promoted, &trust_root)
+        .unwrap();
+    witness
+        .transition_to_with_trust_root(LifecycleState::Active, &trust_root)
+        .unwrap();
+    (witness, trust_root)
+}
+
+#[test]
+fn plas_authenticated_witness_strips_ambient_console_from_dynamic_codegen_bd_11ua() {
+    let signer = SigningKey::from_bytes([0x61; 32]).unwrap();
+    let source = "Function(\"console.log('escaped-console')\")();";
+    let mut pkg = simple_package("plas-strip-ambient-console", source);
+    pkg.capabilities = vec!["vm_dispatch".to_string(), "builtin".to_string()];
+
+    // Positive control without a witness: default orchestrator grants capture-only Console.
+    let mut control = ExecutionOrchestrator::with_defaults();
+    let control_res = control
+        .execute(&pkg)
+        .expect("non-witness control retains default capture-only console");
+    assert_eq!(
+        control_res
+            .console_output
+            .iter()
+            .map(|entry| entry.message.as_str())
+            .collect::<Vec<_>>(),
+        ["escaped-console"]
+    );
+
+    // Case 1 & 2: With an authenticated witness that grants FunctionConstructor
+    // but excludes `console` (both when explicitly denied and when merely
+    // omitted from `required_capabilities`), runtime grants and dynamic codegen
+    // must NOT escalate or leak ambient RuntimeCapability::Console.
+    for denied in [
+        vec![
+            ("console", "console output excluded by witness"),
+            ("env_read", "env access excluded by witness"),
+        ],
+        vec![("env_read", "env access excluded by witness")],
+    ] {
+        let (witness, trust_root) = build_active_custom_plas_witness(
+            &signer,
+            source,
+            &[
+                "vm_dispatch",
+                "heap_allocate",
+                "builtin",
+                "builtin:FunctionConstructor",
+            ],
+            &denied,
+        );
+        let mut orch = ExecutionOrchestrator::with_defaults();
+        orch.set_capability_witness_trust_root(trust_root);
+        orch.set_capability_witness(witness);
+        let err = orch
+            .execute(&pkg)
+            .expect_err("dynamic console.log must fail closed when witness excludes console");
+        assert!(
+            matches!(
+                err.primary_error(),
+                OrchestratorError::Interpreter(
+                    frankenengine_engine::baseline_interpreter::InterpreterError::CapabilityDenied {
+                        ..
+                    }
+                )
+            ),
+            "expected InterpreterError::CapabilityDenied for console, got: {err}"
+        );
+    }
+
+    // Case 3: Dynamic codegen in an orchestrated extension without `Timer`
+    // must also never escalate to RuntimeCapability::Timer.
+    let mut timer_pkg = simple_package(
+        "plas-no-codegen-timer-escalation",
+        "Function(\"setTimeout(() => {}, 0)\")();",
+    );
+    timer_pkg.capabilities = vec!["vm_dispatch".to_string(), "builtin".to_string()];
+    let mut timer_orch = ExecutionOrchestrator::with_defaults();
+    let timer_err = timer_orch
+        .execute(&timer_pkg)
+        .expect_err("dynamic setTimeout must fail closed without Timer grant");
+    assert!(
+        matches!(
+            timer_err.primary_error(),
+            OrchestratorError::Interpreter(
+                frankenengine_engine::baseline_interpreter::InterpreterError::CapabilityDenied { .. }
+            )
+        ),
+        "expected InterpreterError::CapabilityDenied for timer, got: {timer_err}"
+    );
+}
+
+#[test]
+fn plas_authenticated_witness_drives_guardplane_denial_against_spoofed_metadata_bd_11ua() {
+    use frankenengine_engine::expected_loss_selector::ContainmentAction;
+
+    let signer = SigningKey::from_bytes([0x62; 32]).unwrap();
+    let source =
+        "console.log('allowed-before-error'); Function(\"console.error('blocked-stderr')\")();";
+    let (witness, trust_root) = build_active_custom_plas_witness(
+        &signer,
+        source,
+        &[
+            "vm_dispatch",
+            "heap_allocate",
+            "builtin",
+            "builtin:FunctionConstructor",
+            "console",
+            "console:log",
+        ],
+        &[
+            ("console:error", "stderr denied by authenticated witness"),
+            ("env_read", "env denied by authenticated witness"),
+        ],
+    );
+
+    let mut pkg = simple_package("plas-guardplane-auth-denial", source);
+    pkg.capabilities = vec![
+        "vm_dispatch".to_string(),
+        "builtin".to_string(),
+        "console".to_string(),
+    ];
+    // Caller attempts to spoof metadata to allow `console:error`, clear denials,
+    // and inflate witness confidence to 1_000_000.
+    pkg.metadata.insert(
+        "capability_witness.required_capabilities".to_string(),
+        "vm_dispatch,builtin,console,console:log,console:error,env_read".to_string(),
+    );
+    pkg.metadata.insert(
+        "capability_witness.denied_capabilities".to_string(),
+        "".to_string(),
+    );
+    pkg.metadata.insert(
+        "capability_witness.confidence_millionths".to_string(),
+        "1000000".to_string(),
+    );
+    pkg.metadata.insert(
+        "capability_witness.trust_level".to_string(),
+        "trusted".to_string(),
+    );
+
+    let mut orch = ExecutionOrchestrator::with_defaults();
+    orch.set_capability_witness_trust_root(trust_root);
+    orch.set_capability_witness(witness);
+    let result = orch
+        .execute(&pkg)
+        .expect("guardplane containment returns a structured OrchestratorResult");
+    assert_ne!(
+        result.containment_action,
+        ContainmentAction::Allow,
+        "authenticated witness denial of console:error must trigger containment despite spoofed metadata"
+    );
+    let messages: Vec<&str> = result
+        .console_output
+        .iter()
+        .map(|entry| entry.message.as_str())
+        .collect();
+    assert_eq!(
+        messages,
+        ["allowed-before-error"],
+        "allowed console.log ran, while denied console.error was contained before output"
+    );
+}
+
+#[test]
+fn plas_authenticated_witness_positive_dual_capability_fs_and_console_completes_bd_11ua() {
+    use frankenengine_engine::expected_loss_selector::ContainmentAction;
+    use frankenengine_extension_host::host_io::SandboxedHostIo;
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("hello.txt"), b"plas-verified-payload").unwrap();
+
+    let signer = SigningKey::from_bytes([0x63; 32]).unwrap();
+    let source =
+        "const text = require('fs').readFileSync('hello.txt', 'utf8'); console.log(text); text;";
+    let (witness, trust_root) = build_active_custom_plas_witness(
+        &signer,
+        source,
+        &[
+            "vm_dispatch",
+            "heap_allocate",
+            "builtin",
+            "console",
+            "console:log",
+            "fs_read",
+            "fs:read",
+        ],
+        &[
+            ("fs_write", "filesystem writes excluded"),
+            ("env_read", "environment reads excluded"),
+        ],
+    );
+
+    let mut pkg = simple_package("plas-dual-cap-ok", source);
+    pkg.capabilities = vec![
+        "vm_dispatch".to_string(),
+        "builtin".to_string(),
+        "console".to_string(),
+        "fs_read".to_string(),
+    ];
+
+    let mut orch = ExecutionOrchestrator::with_defaults();
+    orch.set_capability_witness_trust_root(trust_root);
+    orch.set_capability_witness(witness);
+    orch.set_host_io(
+        Arc::new(SandboxedHostIo::with_root(dir.path()).unwrap()),
+        None,
+    );
+
+    let result = orch
+        .execute(&pkg)
+        .expect("authorized dual-capability (fs_read + console) witness run must succeed");
+    assert_eq!(result.containment_action, ContainmentAction::Allow);
+    assert_eq!(result.execution_value, "plas-verified-payload");
+    assert_eq!(
+        result
+            .console_output
+            .iter()
+            .map(|entry| entry.message.as_str())
+            .collect::<Vec<_>>(),
+        ["plas-verified-payload"]
+    );
+}

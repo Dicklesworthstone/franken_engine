@@ -2725,6 +2725,13 @@ pub(crate) fn run_command_with_timeout<'a>(
     let mut command = Command::new(program);
     command
         .args(args)
+        // Strip terminal-color overrides inherited from CI/RCH wrappers so
+        // external JS runtimes (`node`, `bun`) emit plain unstyled stdout/stderr
+        // matching non-TTY execution instead of ANSI escape sequences.
+        .env_remove("FORCE_COLOR")
+        .env_remove("CLICOLOR_FORCE")
+        .env("NO_COLOR", "1")
+        .env("NODE_DISABLE_COLORS", "1")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     // Every external runtime owns a fresh process group. A timeout therefore
@@ -6116,5 +6123,26 @@ mod tests {
             ));
             assert_eq!(reverify, defect.signature, "defect {}", defect.case_id);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_command_with_timeout_disables_ansi_color_env() {
+        let output = run_command_with_timeout(
+            "/bin/sh",
+            [
+                "-c",
+                "printf '%s|%s|%s|%s' \"${FORCE_COLOR:-}\" \"${CLICOLOR_FORCE:-}\" \"${NO_COLOR:-}\" \"${NODE_DISABLE_COLORS:-}\"",
+            ],
+            Duration::from_secs(5),
+        )
+        .expect("spawn /bin/sh");
+        assert!(output.status.success());
+        assert!(!output.timed_out);
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "||1|1",
+            "external runtime commands must clear FORCE_COLOR/CLICOLOR_FORCE and set NO_COLOR=1/NODE_DISABLE_COLORS=1"
+        );
     }
 }

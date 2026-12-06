@@ -185,6 +185,30 @@
       "args": []
     },
     {
+      "benchmark_id": "macro-es2020-class-tree-traversal",
+      "category": "macro",
+      "program_path": "programs/macro_es2020_class_tree_traversal.js",
+      "args": []
+    },
+    {
+      "benchmark_id": "macro-es2020-destructuring-closures",
+      "category": "macro",
+      "program_path": "programs/macro_es2020_destructuring_closures.js",
+      "args": []
+    },
+    {
+      "benchmark_id": "macro-es2020-json-regexp-pipeline",
+      "category": "macro",
+      "program_path": "programs/macro_es2020_json_regexp_pipeline.js",
+      "args": []
+    },
+    {
+      "benchmark_id": "macro-section14-extension-pipeline",
+      "category": "macro",
+      "program_path": "programs/macro_section14_extension_pipeline.js",
+      "args": []
+    },
+    {
       "benchmark_id": "memory-allocation-pressure",
       "category": "memory",
       "program_path": "programs/memory_allocation_pressure.js",

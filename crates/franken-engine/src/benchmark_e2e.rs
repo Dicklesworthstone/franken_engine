@@ -1607,6 +1607,14 @@ fn benchmark_comparison_finish_reader(
     }
 }
 
+fn disable_ansi_color_env(command: &mut Command) {
+    command
+        .env_remove("FORCE_COLOR")
+        .env_remove("CLICOLOR_FORCE")
+        .env("NO_COLOR", "1")
+        .env("NODE_DISABLE_COLORS", "1");
+}
+
 fn run_benchmark_comparison_warmup(
     case: &BenchmarkComparisonCase,
     runtime: RuntimeId,
@@ -1616,6 +1624,7 @@ fn run_benchmark_comparison_warmup(
 ) -> Result<(), BenchmarkComparisonError> {
     let timeout = Duration::from_millis(case_timeout_ms);
     let mut command = Command::new(runtime_bin);
+    disable_ansi_color_env(&mut command);
     #[cfg(target_os = "linux")]
     let mut warmup_stderr_memfd =
         benchmark_comparison_create_capture_memfd("franken-bench-warmup-stderr").ok();
@@ -2220,6 +2229,7 @@ fn run_single_benchmark_comparison_sample_direct_linux(
 ) -> Result<BenchmarkComparisonSample, BenchmarkComparisonError> {
     let timeout = Duration::from_millis(case_timeout_ms);
     let mut command = Command::new(runtime_bin);
+    disable_ansi_color_env(&mut command);
     let mut stdout_memfd = benchmark_comparison_create_capture_memfd("franken-bench-stdout").ok();
     let mut stderr_memfd = benchmark_comparison_create_capture_memfd("franken-bench-stderr").ok();
     command.args(runtime_args);
@@ -2383,6 +2393,7 @@ fn run_single_benchmark_comparison_sample_time_wrapper(
     let timing_marker = benchmark_comparison_timing_marker();
     let timeout = Duration::from_millis(case_timeout_ms);
     let mut command = Command::new("/usr/bin/time");
+    disable_ansi_color_env(&mut command);
     command
         .arg("-q")
         .arg("-f")

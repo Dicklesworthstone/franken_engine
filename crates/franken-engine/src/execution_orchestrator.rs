@@ -49,8 +49,8 @@ use crate::entropy_evidence_compressor::{
 use crate::evidence_ledger::{
     CandidateAction, ChosenAction, DecisionType, EvidenceChainArtifact, EvidenceChainReceipt,
     EvidenceEntry, EvidenceEntryBuilder, EvidenceSigningAuthority, EvidenceVerificationIdentity,
-    InMemoryLedger, LabEvidenceAuthority, LedgerError, RuntimeEvidenceAuthority, Witness,
-    derive_runtime_evidence_ledger_id,
+    InMemoryLedger, LabEvidenceAuthority, LedgerError, RuntimeEvidenceAuthority,
+    ValidatedChainedBatch, Witness, derive_runtime_evidence_ledger_id,
 };
 use crate::execution_cell::{
     CellEffectGuard, CellError, CellEvent, CellExecutionAuthority, CellExecutionAuthoritySnapshot,
@@ -3731,6 +3731,7 @@ impl ExecutionOrchestrator {
         // and the signed ledger batch have all committed successfully.
         let mut pending_adaptive_router: Option<StagedAdaptiveRouterUpdate> = None;
         let mut pending_failed_execution_replay_context = None;
+        let mut pending_validated_batch: Option<ValidatedChainedBatch> = None;
         let pipeline_result = (|| -> Result<OrchestratorResult, PendingPostCellFailure> {
             // Step 3: Register extension in containment executor and bind any
             // live host-I/O network-revocation handle so containment actions
@@ -4227,30 +4228,28 @@ impl ExecutionOrchestrator {
             // The ledger transition is committed only after containment and
             // execution-cell close both succeed, so a later lifecycle failure
             // cannot advance the chain while discarding its portable receipt.
-            let (
-                entries,
-                evidence_chain_receipt,
-                evidence_compression_certificate,
-                evidence_compression_status,
-            ) = self.phase_record_evidence(EvidenceRecordInput {
-                trace_id: &trace_id,
-                decision_id: &decision_id,
-                package,
-                decision: &action_decision,
-                effective_action: containment_action,
-                effective_expected_loss_millionths: expected_loss_millionths,
-                exec: &exec_result,
-                update: &update_result,
-                ir3_schedule_cost,
-                ir4_witness_hash: ir4_witness.content_hash(),
-                adaptive_routing_decision: &adaptive_routing_decision,
-                adaptive_router_summary: adaptive_router_summary.as_ref(),
-                adaptive_router_update_status,
-                optimal_stopping_certificate: optimal_stopping_certificate.as_ref(),
-                guardplane_report: guardplane_report.as_ref(),
-                capability_summary: evidence_capability_summary,
-            })?;
-            let evidence_entries = entries;
+            let (validated_batch, evidence_compression_certificate, evidence_compression_status) =
+                self.phase_record_evidence(EvidenceRecordInput {
+                    trace_id: &trace_id,
+                    decision_id: &decision_id,
+                    package,
+                    decision: &action_decision,
+                    effective_action: containment_action,
+                    effective_expected_loss_millionths: expected_loss_millionths,
+                    exec: &exec_result,
+                    update: &update_result,
+                    ir3_schedule_cost,
+                    ir4_witness_hash: ir4_witness.content_hash(),
+                    adaptive_routing_decision: &adaptive_routing_decision,
+                    adaptive_router_summary: adaptive_router_summary.as_ref(),
+                    adaptive_router_update_status,
+                    optimal_stopping_certificate: optimal_stopping_certificate.as_ref(),
+                    guardplane_report: guardplane_report.as_ref(),
+                    capability_summary: evidence_capability_summary,
+                })?;
+            let evidence_entries = validated_batch.entries().to_vec();
+            let evidence_chain_receipt = validated_batch.receipt().clone();
+            pending_validated_batch = Some(validated_batch);
 
             // Step 10: Execute any selected containment action and attach a saga
             // only for the actions that require follow-up orchestration.
@@ -4408,10 +4407,15 @@ impl ExecutionOrchestrator {
                         },
                     )));
                 }
-                if let Err(ledger_error) = self.commit_evidence_chain_batch(
-                    result.evidence_entries.clone(),
-                    result.evidence_chain_receipt.clone(),
-                ) {
+                let commit_result = if let Some(validated_batch) = pending_validated_batch.take() {
+                    self.commit_validated_evidence_chain_batch(validated_batch)
+                } else {
+                    self.commit_evidence_chain_batch(
+                        result.evidence_entries.clone(),
+                        result.evidence_chain_receipt.clone(),
+                    )
+                };
+                if let Err(ledger_error) = commit_result {
                     let uncommitted_evidence_chain = self
                         .build_uncommitted_evidence_chain_evidence(
                             result.evidence_entries.clone(),
@@ -4657,6 +4661,19 @@ impl ExecutionOrchestrator {
             });
         }
         self.ledger.emit_chained_batch(entries, receipt)
+    }
+
+    fn commit_validated_evidence_chain_batch(
+        &mut self,
+        batch: ValidatedChainedBatch,
+    ) -> Result<(), LedgerError> {
+        #[cfg(test)]
+        if std::mem::take(&mut self.ledger_commit_failure_override) {
+            return Err(LedgerError::SchemaValidationFailed {
+                reason: "injected post-close evidence ledger commit failure".to_string(),
+            });
+        }
+        self.ledger.commit_validated_chained_batch(batch)
     }
 
     /// Stage a signed terminal decision as a chained `SecurityAction` batch.
@@ -6032,8 +6049,7 @@ impl ExecutionOrchestrator {
         input: EvidenceRecordInput<'_>,
     ) -> Result<
         (
-            Vec<EvidenceEntry>,
-            EvidenceChainReceipt,
+            ValidatedChainedBatch,
             Option<CompressionCertificate>,
             EvidenceCompressionStatus,
         ),
@@ -6416,23 +6432,11 @@ impl ExecutionOrchestrator {
             }
         }
 
-        let ledger_id = self.evidence_ledger_id().to_string();
-        let first_sequence = self.ledger.evidence_chain_next_sequence();
-        let previous_chain_hash = self.ledger.evidence_chain_head().map(str::to_string);
-        let receipt = EvidenceChainReceipt::issue_with_authority(
-            ledger_id,
-            first_sequence,
-            previous_chain_hash.as_deref(),
-            &entries,
+        let validated_batch = self.ledger.issue_and_validate_chained_batch_for_commit(
+            entries,
             &self.evidence_signing_authority,
         )?;
-        self.ledger.validate_chained_batch(&entries, &receipt)?;
-        Ok((
-            entries,
-            receipt,
-            compression_certificate,
-            compression_status,
-        ))
+        Ok((validated_batch, compression_certificate, compression_status))
     }
 
     fn build_guardplane_decision_entry(

@@ -183,13 +183,19 @@ def pinned_toolchain() -> str:
     return "nightly-2026-09-21"
 
 
-def substitute(command: str, use_rch: bool = False) -> str:
+def substitute(command: str, use_rch: bool = False, commit: str | None = None) -> str:
     """Rewrite a matrix verification_command for local hosted-CI or remote RCH runs."""
     cmd = command.replace("<agent>", AGENT)
     if use_rch:
         toolchain = os.environ.get("RUSTUP_TOOLCHAIN") or pinned_toolchain()
+        base_rev = commit or head_commit()
+        overlay_args = (
+            f"--clean-overlay --no-overlay --base {base_rev} "
+            if base_rev and base_rev != "unknown"
+            else ""
+        )
         rch_prefix = (
-            f"rch exec --require-remote -- env RUSTUP_TOOLCHAIN={toolchain} "
+            f"rch exec --require-remote {overlay_args}-- env RUSTUP_TOOLCHAIN={toolchain} "
             "CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0"
         )
         if "rch exec -- env " in cmd:
@@ -507,7 +513,6 @@ def main() -> int:
             print(f"[{cid}] SKIP (no verification_command)")
             results.append({"claim_id": cid, "freshness_tier": tier, "status": "skipped"})
             continue
-        command = substitute(raw, use_rch=args.use_rch)
         # Captured HERE, not once for the whole run. A claim can take 90 minutes,
         # and this script exists to run several of them back to back; stamping every
         # receipt with HEAD-as-of-process-start attributes each pass to whatever the
@@ -515,6 +520,7 @@ def main() -> int:
         # while they ran. FE-CLAIM-022 hit exactly that: its receipt named a commit
         # made 34 seconds before the fix that let the command succeed at all.
         claim_commit = head_commit()
+        command = substitute(raw, use_rch=args.use_rch, commit=claim_commit)
         covered = load_covered_paths(cid)
         dirty = dirty_covered_paths(covered)
         if dirty:

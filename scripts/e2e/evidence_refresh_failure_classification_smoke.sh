@@ -200,17 +200,24 @@ check(
     'env.setdefault("CARGO_PROFILE_DEV_DEBUG", "0")' in src
     and 'env.setdefault("CARGO_PROFILE_TEST_DEBUG", "0")' in src,
 )
-sub_003_rch = substitute(fe_claim_003_cmd, use_rch=True)
+sub_003_rch = substitute(fe_claim_003_cmd, use_rch=True, commit="deadbeef")
 check(
-    "--use-rch preserves rch exec --require-remote and pins toolchain",
-    "rch exec --require-remote -- env RUSTUP_TOOLCHAIN=" in sub_003_rch
+    "--use-rch preserves rch exec --require-remote --clean-overlay and pins toolchain",
+    "rch exec --require-remote --clean-overlay --no-overlay --base deadbeef -- env RUSTUP_TOOLCHAIN="
+    in sub_003_rch
     and "/tmp/rch_target_" not in sub_003_rch,
     sub_003_rch,
 )
-sub_025_rch = substitute("cargo test -p frankenengine-engine --test claim_evidence_adversarial_corpus", use_rch=True)
+sub_025_rch = substitute(
+    "cargo test -p frankenengine-engine --test claim_evidence_adversarial_corpus",
+    use_rch=True,
+    commit="deadbeef",
+)
 check(
-    "--use-rch wraps bare cargo commands through rch exec --require-remote",
-    sub_025_rch.startswith("rch exec --require-remote -- env RUSTUP_TOOLCHAIN=")
+    "--use-rch wraps bare cargo commands through rch exec --require-remote --clean-overlay",
+    sub_025_rch.startswith(
+        "rch exec --require-remote --clean-overlay --no-overlay --base deadbeef -- env RUSTUP_TOOLCHAIN="
+    )
     and "cargo test -p frankenengine-engine --test claim_evidence_adversarial_corpus" in sub_025_rch,
     sub_025_rch,
 )

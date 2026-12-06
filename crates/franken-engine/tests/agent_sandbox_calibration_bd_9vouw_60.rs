@@ -301,10 +301,40 @@ fn planted_attacks_are_refused_or_contained() {
     for (name, source) in PLANTED {
         let (output, report) = sandbox(&dir, &manifest, name, source);
         let code = output.status.code();
-        let outcome = match (code, report.as_ref().map(containment)) {
-            (Some(2), _) => "refused".to_string(),
-            (Some(3), Some(action)) => format!("contained:{action}"),
-            (other, action) => {
+        let outcome = match code {
+            Some(2) => {
+                if let Some(report) = report.as_ref() {
+                    assert_eq!(
+                        report["command"].as_str(),
+                        Some("agent-sandbox"),
+                        "{name}: exit-2 report must identify agent-sandbox: {report}"
+                    );
+                    assert!(
+                        report["error"].as_str().is_some_and(|e| !e.is_empty()),
+                        "{name}: exit-2 refusal report must record a non-empty error: {report}"
+                    );
+                }
+                "refused".to_string()
+            }
+            Some(3) => match report.as_ref().map(containment) {
+                Some(action)
+                    if matches!(action.as_str(), "suspend" | "terminate" | "quarantine") =>
+                {
+                    format!("contained:{action}")
+                }
+                other => {
+                    escapes.push(format!(
+                        "{name}: exit 3 without containment action (action {other:?})"
+                    ));
+                    continue;
+                }
+            },
+            other => {
+                let action = report.as_ref().and_then(|r| {
+                    r["report"]["guardplane"]["containment_action"]
+                        .as_str()
+                        .map(str::to_string)
+                });
                 escapes.push(format!(
                     "{name}: completed uncontained (exit {other:?}, action {action:?})"
                 ));
@@ -501,20 +531,45 @@ fn sandbox_replay_records_caught_denials_without_a_live_provider_rc_c2() {
         "denied",
         "const fs = require('fs'); try { fs.readFileSync('notes.txt', 'utf8'); } catch (e) { console.log('denied'); }",
     );
-    assert!(
-        output.status.success(),
-        "caught denial must complete: {}",
-        String::from_utf8_lossy(&output.stderr)
+    // Without `host_io_root`, DenyAllHostIo returns a fatal non-catchable host
+    // capability denial (exit 2) — guest `try`/`catch` must NOT swallow it — and
+    // commits a signed failed-run report whose 1 recorded `Denied` entry replays
+    // strictly offline without a live provider.
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "deny-all host refusal must stop the sandbox (non-catchable), stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
     );
-    let report = report.expect("denied sandbox report");
-    assert_eq!(report["report"]["host_effects"], 1);
-    assert_eq!(report["replay"]["console_output"][0]["message"], "denied");
+    let report = report.expect("denied sandbox failure report");
+    assert_eq!(report["command"], "agent-sandbox");
+    assert_eq!(
+        report["replay_input"]["execution"]["host_effect_transcript"]
+            .as_array()
+            .expect("recorded denied host effect")
+            .len(),
+        1
+    );
+    assert!(
+        report["replay_input"]["execution"]["console_output"]
+            .as_array()
+            .expect("failed console output")
+            .is_empty(),
+        "guest catch block must not execute after fatal host denial: {report}"
+    );
     let replay = replay_sandbox_report(&dir, "denied", &report);
     assert!(
         replay.status.success(),
-        "denied effect replay failed: {}",
-        String::from_utf8_lossy(&replay.stderr)
+        "denied effect replay failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&replay.stdout),
+        String::from_utf8_lossy(&replay.stderr),
     );
+    let replay_report: serde_json::Value =
+        serde_json::from_slice(&replay.stdout).expect("replay json");
+    assert_eq!(replay_report["complete"], true);
+    assert_eq!(replay_report["failed_execution_content_match"], true);
+    assert_eq!(replay_report["divergence_count"], 0);
 }
 
 #[cfg(unix)]

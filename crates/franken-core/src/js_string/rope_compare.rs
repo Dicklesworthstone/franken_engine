@@ -278,7 +278,10 @@ impl ByteCursor {
             self.pending.push(left.utf8);
         } else {
             // Publication can win after the cache check but before parts().
-            debug_assert!(node.joined.get().is_some());
+            let _ = node
+                .joined
+                .get()
+                .expect("concatenation parts are released only after publication");
             self.pending.push(Text::Complex(complex));
         }
     }

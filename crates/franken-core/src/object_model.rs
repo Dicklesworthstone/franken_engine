@@ -646,7 +646,7 @@ impl<V> KeyedValues<V> {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn get_slot(&self, slot: usize) -> Option<&V> {
         match self {
             Self::Small(entries) => entries.get(slot).map(|(_, value)| value),
@@ -654,7 +654,7 @@ impl<V> KeyedValues<V> {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn get_slot_mut(&mut self, slot: usize) -> Option<&mut V> {
         match self {
             Self::Small(entries) => entries.get_mut(slot).map(|(_, value)| value),
@@ -847,6 +847,23 @@ impl<V> OrderedStringMap<V> {
         Self::default()
     }
 
+    /// Create empty ordered storage with pre-reserved small ordinary property
+    /// capacity (`<= SMALL_KEYED_VALUES`), avoiding over-allocation (`0 -> 4`)
+    /// for 1–3 property object literals and zero reallocations up to `ordinary_cap`.
+    #[inline]
+    pub fn with_ordinary_capacity(ordinary_cap: usize) -> Self {
+        let cap = ordinary_cap.min(SMALL_KEYED_VALUES);
+        Self {
+            by_key: KeyedValues::Small(if cap == 0 {
+                Vec::new()
+            } else {
+                Vec::with_capacity(cap)
+            }),
+            array_entries: IndexedValues::new(),
+            sidecars: None,
+        }
+    }
+
     fn sidecars(&self) -> Option<&Sidecars<V>> {
         self.sidecars.as_deref()
     }
@@ -947,13 +964,13 @@ impl<V> OrderedStringMap<V> {
     }
 
     /// O(1) direct-slot read for a verified ordinary property slot.
-    #[inline]
+    #[inline(always)]
     pub fn get_ordinary_slot(&self, slot: usize) -> Option<&V> {
         self.by_key.get_slot(slot)
     }
 
     /// O(1) direct-slot mutable borrow for a verified ordinary property slot.
-    #[inline]
+    #[inline(always)]
     pub fn get_ordinary_slot_mut(&mut self, slot: usize) -> Option<&mut V> {
         self.by_key.get_slot_mut(slot)
     }
@@ -1110,6 +1127,43 @@ impl<V> OrderedStringMap<V> {
             removed[tail_start..].reverse();
         }
         Ok(removed)
+    }
+
+    /// Insert a brand-new well-formed ordinary (non-array-index) string property,
+    /// returning its physical ordinary slot index.
+    ///
+    /// Caller invariant: `key` is NOT a canonical array index and is NOT already
+    /// present in `self` (guaranteed by shape-transition ICs). When `self` has no
+    /// sidecars and stays in `KeyedValues::Small`, this skips `canonical_array_index`,
+    /// linear duplicate scans, and redundant post-insert slot lookups; otherwise it
+    /// delegates cleanly to `insert` + `ordinary_slot_of`.
+    #[inline]
+    pub fn insert_new_ordinary_unchecked(&mut self, key: String, value: V) -> usize {
+        debug_assert!(canonical_array_index(&key).is_none());
+        debug_assert!(!self.by_key.contains_key(&key));
+        if self.sidecars.is_none()
+            && let KeyedValues::Small(entries) = &mut self.by_key
+            && entries.len() < SMALL_KEYED_VALUES
+        {
+            let slot = entries.len();
+            if entries.capacity() == 0 {
+                entries.reserve_exact(2);
+            }
+            entries.push((key, value));
+            return slot;
+        }
+        self.insert_new_ordinary_slow(key, value)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn insert_new_ordinary_slow(&mut self, key: String, value: V) -> usize {
+        let prev = self.insert(key, value);
+        debug_assert!(prev.is_none());
+        match &self.by_key {
+            KeyedValues::Small(entries) => entries.len() - 1,
+            KeyedValues::Large(large) => large.entries.len() - 1,
+        }
     }
 
     /// Insert or replace a value.
@@ -10770,5 +10824,83 @@ mod tests {
         }
         let sorted_map: BTreeMap<String, u32> = map.iter().map(|(k, &v)| (k.clone(), v)).collect();
         assert_eq!(sorted_map, reference);
+    }
+
+    #[test]
+    fn wave13a_with_ordinary_capacity_and_insert_new_ordinary_unchecked_match_insert() {
+        // Exact pre-reserved small capacities avoid 0->4 over-allocation for 1-3 prop literals.
+        for cap in [0usize, 1, 2, 3, SMALL_KEYED_VALUES, SMALL_KEYED_VALUES + 5] {
+            let m: OrderedStringMap<u32> = OrderedStringMap::with_ordinary_capacity(cap);
+            let KeyedValues::Small(ref entries) = m.by_key else {
+                panic!("with_ordinary_capacity must initialize Small storage");
+            };
+            assert_eq!(entries.capacity(), cap.min(SMALL_KEYED_VALUES));
+        }
+
+        // Default-capacity map reserves 2 (not 4) on first unchecked ordinary insert.
+        let mut small_one: OrderedStringMap<u32> = OrderedStringMap::new();
+        assert_eq!(
+            small_one.insert_new_ordinary_unchecked("value".into(), 42),
+            0
+        );
+        if let KeyedValues::Small(ref entries) = small_one.by_key {
+            assert_eq!(entries.capacity(), 2);
+        } else {
+            panic!("1-prop object must stay Small");
+        }
+
+        // Exact parity across Small -> Large promotion and >=32 position-index build.
+        let mut fast: OrderedStringMap<u32> = OrderedStringMap::with_ordinary_capacity(3);
+        let mut canonical: OrderedStringMap<u32> = OrderedStringMap::new();
+        for i in 0..40u32 {
+            let key = format!("prop_{i}");
+            let slot = fast.insert_new_ordinary_unchecked(key.clone(), i * 3);
+            canonical.insert(key.clone(), i * 3);
+            assert_eq!(fast.get_ordinary_slot(slot), Some(&(i * 3)));
+            assert_eq!(fast.ordinary_key_at_slot(slot), Some(key.as_str()));
+            assert_eq!(fast.ordinary_slot_of(&key), Some(slot));
+        }
+        assert_eq!(fast, canonical);
+        assert_eq!(
+            fast.iter()
+                .map(|(k, &v)| (k.as_str(), v))
+                .collect::<Vec<_>>(),
+            canonical
+                .iter()
+                .map(|(k, &v)| (k.as_str(), v))
+                .collect::<Vec<_>>()
+        );
+
+        // Sidecar fallback (lone-surrogate exact-only key present) preserves exact order & slots.
+        let mut with_sidecar: OrderedStringMap<u32> = OrderedStringMap::new();
+        let lone = JsString::from_code_units(&[0xD800]);
+        with_sidecar.insert_exact(lone.clone(), 99);
+        let mut canonical_sidecar = with_sidecar.clone();
+        let slot_a = with_sidecar.insert_new_ordinary_unchecked("alpha".into(), 1);
+        let slot_b = with_sidecar.insert_new_ordinary_unchecked("beta".into(), 2);
+        canonical_sidecar.insert("alpha".into(), 1);
+        canonical_sidecar.insert("beta".into(), 2);
+        assert_eq!(with_sidecar.get_ordinary_slot(slot_a), Some(&1));
+        assert_eq!(with_sidecar.get_ordinary_slot(slot_b), Some(&2));
+        assert_eq!(with_sidecar, canonical_sidecar);
+
+        // Large map after deletions + compaction where insertion-order position != physical slot.
+        for i in 0..30u32 {
+            let key = format!("prop_{i}");
+            fast.remove(&key);
+            canonical.remove(&key);
+        }
+        let post_compact_slot = fast.insert_new_ordinary_unchecked("post_compact".into(), 777);
+        canonical.insert("post_compact".into(), 777);
+        assert_eq!(fast.get_ordinary_slot(post_compact_slot), Some(&777));
+        assert_eq!(
+            fast.ordinary_key_at_slot(post_compact_slot),
+            Some("post_compact")
+        );
+        assert_eq!(
+            fast.ordinary_slot_of("post_compact"),
+            Some(post_compact_slot)
+        );
+        assert_eq!(fast, canonical);
     }
 }

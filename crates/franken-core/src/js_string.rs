@@ -656,6 +656,19 @@ impl JsString {
         }
     }
 
+    /// Construct a `JsString` from a string slice already known to be pure ASCII,
+    /// skipping the redundant `is_ascii()` byte scan on hot ASCII string builders.
+    #[inline]
+    pub fn from_well_formed_ascii(text: &str) -> Self {
+        debug_assert!(text.is_ascii());
+        if text.is_empty() {
+            return Self::empty();
+        }
+        Self {
+            utf8: Text::Ascii(Arc::from(text)),
+        }
+    }
+
     /// A well-formed string, its UTF-16 length counted from the UTF-8 bytes
     /// without decoding: ASCII is one unit per byte, otherwise every byte
     /// that starts a character is one unit and a four-byte lead (a
@@ -879,11 +892,24 @@ impl JsString {
     /// while joining is transient, like other temporaries. Sparse UTF-16
     /// checkpoints are reserved up front, including on an unjoined rope;
     /// first indexed access therefore cannot increase retained memory.
+    #[inline]
     pub fn retained_bytes(&self, buffer_base_bytes: u64) -> u64 {
+        match &self.utf8 {
+            Text::Ascii(text) => {
+                buffer_base_bytes.saturating_add(u64::try_from(text.len()).unwrap_or(u64::MAX))
+            }
+            Text::Complex(complex) => Self::retained_bytes_complex(complex, buffer_base_bytes),
+        }
+    }
+
+    #[cold]
+    fn retained_bytes_complex(complex: &ComplexText, buffer_base_bytes: u64) -> u64 {
         let to_u64 = |count: usize| u64::try_from(count).unwrap_or(u64::MAX);
-        match self.utf8.concat_node() {
-            None => buffer_base_bytes.saturating_add(to_u64(self.utf8.len())),
-            Some(node) => to_u64(node.tree.nodes)
+        match complex {
+            ComplexText::NonAscii { utf8, .. } | ComplexText::Exact { utf8, .. } => {
+                buffer_base_bytes.saturating_add(to_u64(utf8.len()))
+            }
+            ComplexText::Concat { node, .. } => to_u64(node.tree.nodes)
                 .saturating_mul(to_u64(CONCAT_NODE_BYTES))
                 .saturating_add(to_u64(node.tree.pieces).saturating_mul(buffer_base_bytes))
                 .saturating_add(to_u64(node.tree.piece_bytes))
@@ -1323,7 +1349,11 @@ impl From<char> for JsString {
 }
 
 impl From<&String> for JsString {
+    #[inline]
     fn from(value: &String) -> Self {
+        if value.is_empty() {
+            return Self::empty();
+        }
         Self::well_formed(Arc::from(value.as_str()))
     }
 }
@@ -2928,5 +2958,12 @@ mod tests {
         }
         assert_eq!(chain.utf16_len(), 4_001 * (CONCAT_COPY_MAX_BYTES + 1));
         drop(chain);
+
+        // `from_well_formed_ascii` & inline `retained_bytes` parity.
+        let ascii_fast = JsString::from_well_formed_ascii("quick123fox");
+        assert_eq!(ascii_fast, JsString::from("quick123fox"));
+        assert_eq!(ascii_fast.retained_bytes(48), 48 + 11);
+        assert!(JsString::from_well_formed_ascii("").is_empty());
+        assert_eq!(JsString::from(&String::new()), JsString::empty());
     }
 }

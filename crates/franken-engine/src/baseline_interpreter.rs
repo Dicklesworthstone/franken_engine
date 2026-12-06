@@ -18535,10 +18535,11 @@ struct ReadablePipeLink {
 
 use core_init_and_state::{
     WritableCallbackRecord, WritableEndCallbackRecord, WritableErrorOrigin, WritableFinalStatus,
-    WritableState, WritableStreamFlavor, WritableTerminalCallbackError,
-    WritableTerminalCallbackRecord, WritableTerminalState, WritableTickPhase, WritableWriteQueue,
-    WritableWriteRecord, WritableWriteStatus,
+    WritableState, WritableStreamFlavor, WritableTerminalCallbackRecord, WritableTerminalState,
+    WritableTickPhase, WritableWriteQueue, WritableWriteRecord,
 };
+#[cfg(test)]
+use core_init_and_state::{WritableTerminalCallbackError, WritableWriteStatus};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum StreamPipelineCompletion {

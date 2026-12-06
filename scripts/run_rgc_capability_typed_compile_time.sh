@@ -279,14 +279,14 @@ run_cargo_test() {
         "CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}" \
         "CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-0}" \
         "CARGO_PROFILE_TEST_DEBUG=${CARGO_PROFILE_TEST_DEBUG:-0}" \
-        cargo test -p frankenengine-engine --test "${test_target}" -- --nocapture >"${cargo_log}" 2>&1 # rch-cargo-allow: wrapped by "${rch_bin}" exec --require-remote above
+        cargo test -p frankenengine-engine --no-default-features --test "${test_target}" -- --nocapture >"${cargo_log}" 2>&1 # rch-cargo-allow: wrapped by "${rch_bin}" exec --require-remote above
     else
       env \
         "RUSTUP_TOOLCHAIN=${rustup_toolchain}" \
         "CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}" \
         "CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-0}" \
         "CARGO_PROFILE_TEST_DEBUG=${CARGO_PROFILE_TEST_DEBUG:-0}" \
-        cargo test -p frankenengine-engine --test "${test_target}" -- --nocapture >"${cargo_log}" 2>&1 # rch-cargo-allow: local CI / explicit opt-in fallback
+        cargo test -p frankenengine-engine --no-default-features --test "${test_target}" -- --nocapture >"${cargo_log}" 2>&1 # rch-cargo-allow: local CI / explicit opt-in fallback
     fi
     cargo_exit=$?
     set -e

@@ -178,6 +178,83 @@ fn main() -> ExitCode {
     }
 }
 
+fn use_prebuilt_bench_requested() -> bool {
+    std::env::var("RUNTIME_LOCKSTEP_USE_PREBUILT_BENCH")
+        .ok()
+        .as_deref()
+        == Some("1")
+}
+
+fn prebuilt_bench_deps_dir() -> Option<PathBuf> {
+    std::env::var_os("RUNTIME_LOCKSTEP_PREBUILT_BENCH_DIR")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(|dir| dir.join("deps")))
+        })
+}
+
+fn find_prebuilt_bench_binary(benchmark_name: &str) -> Result<PathBuf, String> {
+    let deps_dir = prebuilt_bench_deps_dir().ok_or_else(|| {
+        format!(
+            "RUNTIME_LOCKSTEP_USE_PREBUILT_BENCH=1 set, but could not resolve deps directory for `{benchmark_name}`"
+        )
+    })?;
+
+    let prefix = format!("{benchmark_name}-");
+    let entries = fs::read_dir(&deps_dir).map_err(|err| {
+        format!(
+            "failed to read prebuilt bench directory {}: {err}",
+            deps_dir.display()
+        )
+    })?;
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let stem = if std::env::consts::EXE_SUFFIX.is_empty() {
+            file_name
+        } else {
+            let Some(stripped) = file_name.strip_suffix(std::env::consts::EXE_SUFFIX) else {
+                continue;
+            };
+            stripped
+        };
+        if !stem.starts_with(&prefix) || stem.contains('.') {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o111 == 0 {
+                continue;
+            }
+        }
+        let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        match &best {
+            Some((best_time, _)) if modified <= *best_time => {}
+            _ => best = Some((modified, path)),
+        }
+    }
+
+    best.map(|(_, path)| path).ok_or_else(|| {
+        format!(
+            "RUNTIME_LOCKSTEP_USE_PREBUILT_BENCH=1 set, but no prebuilt `{benchmark_name}-*` binary found in {}",
+            deps_dir.display()
+        )
+    })
+}
+
 fn run_runtime_benchmarks(
     runtime: RuntimeId,
     traces_dir: PathBuf,
@@ -204,15 +281,31 @@ fn run_runtime_benchmarks(
         RuntimeId::FrankenEngine => unreachable!("Cannot run FrankenEngine-only benchmark"),
     };
 
-    let mut benchmark_cmd = Command::new("cargo");
-    benchmark_cmd
-        .args([
+    let mut benchmark_cmd = if use_prebuilt_bench_requested() {
+        match find_prebuilt_bench_binary(benchmark_name) {
+            Ok(prebuilt_bin) => {
+                let mut cmd = Command::new(prebuilt_bin);
+                cmd.arg("--bench");
+                cmd
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        let mut cmd = Command::new("cargo");
+        cmd.args([
             "bench",
+            "--no-default-features",
             "-p",
             "frankenengine-engine",
             "--bench",
             benchmark_name,
-        ])
+        ]);
+        cmd
+    };
+    benchmark_cmd
         .env("RUNTIME_LOCKSTEP_ENABLED", "1")
         .env("RUNTIME_LOCKSTEP_TRACES_DIR", &config.traces_base_dir);
 

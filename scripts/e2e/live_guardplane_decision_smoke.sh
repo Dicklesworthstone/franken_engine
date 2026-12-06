@@ -43,8 +43,9 @@ cargo_args=(
     "CARGO_INCREMENTAL=${cargo_incremental}"
     "CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-0}"
     "CARGO_PROFILE_TEST_DEBUG=${CARGO_PROFILE_TEST_DEBUG:-0}"
+    "CARGO_PROFILE_RELEASE_DEBUG=${CARGO_PROFILE_RELEASE_DEBUG:-0}"
     "CARGO_BUILD_JOBS=${cargo_build_jobs}"
-    cargo build -p frankenengine-engine --example live_guardplane_decision_example --release # rch-cargo-allow: wrapped by rch exec unless GITHUB_ACTIONS=true or FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1
+    cargo build -p frankenengine-engine --no-default-features --example live_guardplane_decision_example --release # rch-cargo-allow: wrapped by rch exec unless GITHUB_ACTIONS=true or FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1
 )
 if command -v "$rch_bin" >/dev/null 2>&1; then
     build_log="$output_dir/build.log"

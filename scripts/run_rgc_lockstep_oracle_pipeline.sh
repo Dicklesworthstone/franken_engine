@@ -39,10 +39,16 @@
 
 set -euo pipefail
 
-# Logging discipline per bd-cixqu.45
+# Logging discipline per bd-cixqu.45 (portable fallback when moreutils `ts` is absent)
 if ! command -v ts >/dev/null 2>&1; then
-    echo "ERROR: ts command required for timestamp logging (apt-get install moreutils)" >&2
-    exit 1
+    ts() {
+        local fmt="${1:-%Y-%m-%dT%H:%M:%S+0000 }"
+        local line stamp
+        while IFS= read -r line; do
+            stamp="$(date -u "+${fmt}" 2>/dev/null || date -u +%Y-%m-%dT%H:%M:%SZ)"
+            printf '%s%s\n' "${stamp}" "${line}"
+        done
+    }
 fi
 
 # Configuration
@@ -193,13 +199,19 @@ build_lockstep_oracle() {
     if command -v "${rch_bin}" >/dev/null 2>&1; then
         run_step "build" "${rch_bin}" exec --require-remote -- env \
             "RUSTUP_TOOLCHAIN=${rustup_toolchain}" \
+            "CARGO_TARGET_DIR=${CARGO_TARGET_ROOT}" \
             "CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}" \
-            cargo build --package frankenengine-engine --bin runtime-lockstep-orchestrator --bin frankenctl --release # rch-cargo-allow: wrapped by "${rch_bin}" exec --require-remote above
+            "CARGO_PROFILE_RELEASE_DEBUG=${CARGO_PROFILE_RELEASE_DEBUG:-0}" \
+            "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-4}" \
+            cargo build --no-default-features --package frankenengine-engine --bin runtime-lockstep-orchestrator --bin frankenctl --bench comparative_node --bench comparative_bun --release # rch-cargo-allow: wrapped by "${rch_bin}" exec --require-remote above
     elif [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
         run_step "build" env \
             "RUSTUP_TOOLCHAIN=${rustup_toolchain}" \
+            "CARGO_TARGET_DIR=${CARGO_TARGET_ROOT}" \
             "CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}" \
-            cargo build --package frankenengine-engine --bin runtime-lockstep-orchestrator --bin frankenctl --release # rch-cargo-allow: local CI / explicit opt-in fallback
+            "CARGO_PROFILE_RELEASE_DEBUG=${CARGO_PROFILE_RELEASE_DEBUG:-0}" \
+            "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-4}" \
+            cargo build --no-default-features --package frankenengine-engine --bin runtime-lockstep-orchestrator --bin frankenctl --bench comparative_node --bench comparative_bun --release # rch-cargo-allow: local CI / explicit opt-in fallback
     else
         echo "ERROR: rch is required for build_lockstep_oracle outside CI (set FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1 or run under GITHUB_ACTIONS=true)" >&2
         exit 2
@@ -216,10 +228,14 @@ generate_workload_traces() {
         workload_args=(--workload "${WORKLOAD_FILTER}")
     fi
 
-    run_step "workload_generation" "${CARGO_TARGET_ROOT}/release/runtime-lockstep-orchestrator" \
+    run_step "workload_generation" env \
+        "RUNTIME_LOCKSTEP_USE_PREBUILT_BENCH=1" \
+        "RUNTIME_LOCKSTEP_PREBUILT_BENCH_DIR=${CARGO_TARGET_ROOT}/release/deps" \
+        "FRANKENCTL=${CARGO_TARGET_ROOT}/release/frankenctl" \
+        "${CARGO_TARGET_ROOT}/release/runtime-lockstep-orchestrator" \
         all \
         --traces-dir "${WORKLOAD_TRACES_DIR}" \
-        "${workload_args[@]}" \
+        ${workload_args[@]+"${workload_args[@]}"} \
         --traces-only \
         --keep-traces
 

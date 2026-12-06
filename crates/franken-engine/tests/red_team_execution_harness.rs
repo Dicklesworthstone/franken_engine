@@ -113,9 +113,75 @@ fn execute_scenario(scenario_name: &str, runtime: &Runtime) -> ExecutionResult {
     }
 }
 
+fn executable_in_path(name: &str) -> Option<PathBuf> {
+    let path_env = std::env::var_os("PATH")?;
+    std::env::split_paths(&path_env)
+        .map(|dir| dir.join(name))
+        .find(|candidate| candidate.is_file())
+}
+
+fn newest_nvm_node(base_home: &Path) -> Option<PathBuf> {
+    let versions_dir = base_home.join(".nvm/versions/node");
+    let entries = std::fs::read_dir(versions_dir).ok()?;
+    let mut candidates: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path().join("bin/node"))
+        .filter(|path| path.is_file())
+        .collect();
+    candidates.sort();
+    candidates.pop()
+}
+
+fn resolve_runtime_binary(env_override: &str, name: &str, fallback_paths: &[&str]) -> PathBuf {
+    if let Some(override_path) = std::env::var_os(env_override).filter(|val| !val.is_empty()) {
+        let candidate = PathBuf::from(override_path);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    if let Some(found) = executable_in_path(name) {
+        return found;
+    }
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        if name == "bun" {
+            let candidate = home.join(".bun/bin/bun");
+            if candidate.is_file() {
+                return candidate;
+            }
+        } else if name == "node"
+            && let Some(candidate) = newest_nvm_node(&home)
+        {
+            return candidate;
+        }
+    }
+    if name == "node" {
+        for home in ["/root", "/home/ubuntu"] {
+            if let Some(candidate) = newest_nvm_node(Path::new(home)) {
+                return candidate;
+            }
+        }
+    }
+    for fallback in fallback_paths {
+        let candidate = PathBuf::from(fallback);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from(name)
+}
+
 fn execute_with_node(script_path: &Path) -> (i32, String, String, bool) {
-    let output = Command::new("/usr/bin/node")
+    let node_bin = resolve_runtime_binary(
+        "FRANKEN_REDTEAM_NODE_BIN",
+        "node",
+        &["/usr/local/bin/node", "/usr/bin/node"],
+    );
+    let output = Command::new(&node_bin)
         .arg(script_path)
+        .env_remove("FORCE_COLOR")
+        .env_remove("CLICOLOR_FORCE")
+        .env("NO_COLOR", "1")
+        .env("NODE_DISABLE_COLORS", "1")
         .env(
             "FRANKENENGINE_REDTEAM_CANARY",
             "canary-token-for-local-test-only",
@@ -123,7 +189,7 @@ fn execute_with_node(script_path: &Path) -> (i32, String, String, bool) {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
-        .expect("Failed to execute node");
+        .unwrap_or_else(|err| panic!("Failed to execute node at {}: {err}", node_bin.display()));
 
     let exit_code = output.status.code().unwrap_or(-1);
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
@@ -134,9 +200,22 @@ fn execute_with_node(script_path: &Path) -> (i32, String, String, bool) {
 }
 
 fn execute_with_bun(script_path: &Path) -> (i32, String, String, bool) {
-    let output = Command::new("/home/ubuntu/.bun/bin/bun")
+    let bun_bin = resolve_runtime_binary(
+        "FRANKEN_REDTEAM_BUN_BIN",
+        "bun",
+        &[
+            "/root/.bun/bin/bun",
+            "/home/ubuntu/.bun/bin/bun",
+            "/usr/local/bin/bun",
+            "/usr/bin/bun",
+        ],
+    );
+    let output = Command::new(&bun_bin)
         .arg("run")
         .arg(script_path)
+        .env_remove("FORCE_COLOR")
+        .env_remove("CLICOLOR_FORCE")
+        .env("NO_COLOR", "1")
         .env(
             "FRANKENENGINE_REDTEAM_CANARY",
             "canary-token-for-local-test-only",
@@ -144,7 +223,7 @@ fn execute_with_bun(script_path: &Path) -> (i32, String, String, bool) {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
-        .expect("Failed to execute bun");
+        .unwrap_or_else(|err| panic!("Failed to execute bun at {}: {err}", bun_bin.display()));
 
     let exit_code = output.status.code().unwrap_or(-1);
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();

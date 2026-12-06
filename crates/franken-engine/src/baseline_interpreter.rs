@@ -9745,22 +9745,29 @@ impl Heap {
             || slot.object.brand().is_some()
             || slot.object.typed_array.is_some()
             || slot.object.cached_dense_length != Some(elem_index)
-            || slot.object.properties.exact_len() != slot.object.properties.len()
+            || slot.object.properties.has_exact_only_keys()
             || !slot.object.property_labels_exact_empty()
             || !slot.object.all_property_attributes_writable()
             || slot.object.properties.get_index(elem_index).is_some()
         {
             return Err(value);
         }
-        if !matches!(
-            slot.object.properties.get("length"),
-            Some(Value::Int(cur)) if *cur == i64::from(elem_index)
-        ) {
+        let len_at_slot0 = slot.object.properties.ordinary_key_at_slot(0) == Some("length");
+        let len_val = if len_at_slot0 {
+            slot.object.properties.get_ordinary_slot(0)
+        } else {
+            slot.object.properties.get("length")
+        };
+        if !matches!(len_val, Some(Value::Int(cur)) if *cur == i64::from(elem_index)) {
             return Err(value);
         }
         let next_len = elem_index + 1;
         slot.object.properties.insert_index(elem_index, value);
-        if let Some(len_slot) = slot.object.properties.get_mut("length") {
+        if len_at_slot0 {
+            if let Some(len_slot) = slot.object.properties.get_ordinary_slot_mut(0) {
+                *len_slot = Value::Int(i64::from(next_len));
+            }
+        } else if let Some(len_slot) = slot.object.properties.get_mut("length") {
             *len_slot = Value::Int(i64::from(next_len));
         }
         slot.object.cached_dense_length = Some(next_len);
@@ -9786,7 +9793,9 @@ impl Heap {
         value: Value,
         entry_bytes: u64,
         length_entry_bytes: u64,
+        array_shapes: (u32, u32),
     ) -> Result<u64, Value> {
+        let (empty_array_shape_id, dense_array_shape_id) = array_shapes;
         if elem_index >= u32::MAX - 1 || matches!(value, Value::Symbol(_) | Value::Accessor { .. })
         {
             return Err(value);
@@ -9806,28 +9815,53 @@ impl Heap {
             || slot.object.brand().is_some()
             || slot.object.typed_array.is_some()
             || slot.object.cached_dense_length != Some(elem_index)
-            || slot.object.properties.exact_len() != slot.object.properties.len()
+            || slot.object.properties.has_exact_only_keys()
             || !slot.object.property_labels_exact_empty()
             || !slot.object.all_property_attributes_writable()
             || slot.object.properties.get_index(elem_index).is_some()
         {
             return Err(value);
         }
-        let needs_length_init = match slot.object.properties.get("length") {
-            Some(Value::Int(cur)) if *cur == i64::from(elem_index) => false,
-            None if elem_index == 0 => true,
-            _ => return Err(value),
-        };
+        let (needs_length_init, len_at_slot0) =
+            if slot.object.properties.ordinary_key_at_slot(0) == Some("length") {
+                match slot.object.properties.get_ordinary_slot(0) {
+                    Some(Value::Int(cur)) if *cur == i64::from(elem_index) => (false, true),
+                    _ => return Err(value),
+                }
+            } else if elem_index == 0 && slot.object.properties.ordinary_len() == 0 {
+                (true, false)
+            } else {
+                match slot.object.properties.get("length") {
+                    Some(Value::Int(cur)) if *cur == i64::from(elem_index) => (false, false),
+                    None if elem_index == 0 => (true, false),
+                    _ => return Err(value),
+                }
+            };
         let next_len = elem_index + 1;
         slot.object.properties.insert_index(elem_index, value);
         let added_bytes = if needs_length_init {
-            slot.object
-                .properties
-                .insert("length".to_string(), Value::Int(i64::from(next_len)));
-            slot.shape_id.set(shape_ic::SHAPE_ID_UNVERIFIED);
+            let prev_shape = slot.shape_id.get();
+            let inserted_slot = slot.object.properties.insert_new_ordinary_unchecked(
+                "length".to_string(),
+                Value::Int(i64::from(next_len)),
+            );
+            let next_shape = if prev_shape != shape_ic::SHAPE_ID_UNVERIFIED
+                && prev_shape == empty_array_shape_id
+                && inserted_slot == 0
+                && dense_array_shape_id != shape_ic::SHAPE_ID_UNVERIFIED
+            {
+                dense_array_shape_id
+            } else {
+                shape_ic::SHAPE_ID_UNVERIFIED
+            };
+            slot.shape_id.set(next_shape);
             entry_bytes.saturating_add(length_entry_bytes)
         } else {
-            if let Some(len_slot) = slot.object.properties.get_mut("length") {
+            if len_at_slot0 {
+                if let Some(len_slot) = slot.object.properties.get_ordinary_slot_mut(0) {
+                    *len_slot = Value::Int(i64::from(next_len));
+                }
+            } else if let Some(len_slot) = slot.object.properties.get_mut("length") {
                 *len_slot = Value::Int(i64::from(next_len));
             }
             entry_bytes
@@ -9861,7 +9895,7 @@ impl Heap {
         if !slot.object.is_array
             || slot.object.is_frozen
             || slot.object.cached_dense_length != Some(expected_len)
-            || slot.object.properties.exact_len() != slot.object.properties.len()
+            || slot.object.properties.has_exact_only_keys()
             || !slot.object.property_labels_exact_empty()
             || slot.object.properties.get_index(expected_len).is_some()
             || !slot.object.property_attributes().is_none_or(|attrs| {
@@ -9876,10 +9910,13 @@ impl Heap {
         {
             return None;
         }
-        if !matches!(
-            slot.object.properties.get("length"),
-            Some(Value::Int(cur)) if *cur == i64::from(expected_len)
-        ) {
+        let len_at_slot0 = slot.object.properties.ordinary_key_at_slot(0) == Some("length");
+        let len_val = if len_at_slot0 {
+            slot.object.properties.get_ordinary_slot(0)
+        } else {
+            slot.object.properties.get("length")
+        };
+        if !matches!(len_val, Some(Value::Int(cur)) if *cur == i64::from(expected_len)) {
             return None;
         }
         if matches!(
@@ -9889,7 +9926,11 @@ impl Heap {
             return None;
         }
         let popped = slot.object.properties.remove_index(last_index)?;
-        if let Some(len_slot) = slot.object.properties.get_mut("length") {
+        if len_at_slot0 {
+            if let Some(len_slot) = slot.object.properties.get_ordinary_slot_mut(0) {
+                *len_slot = Value::Int(i64::from(last_index));
+            }
+        } else if let Some(len_slot) = slot.object.properties.get_mut("length") {
             *len_slot = Value::Int(i64::from(last_index));
         }
         slot.object.cached_dense_length = Some(last_index);
@@ -9926,7 +9967,7 @@ impl Heap {
         if !slot.object.is_array
             || slot.object.is_frozen
             || slot.object.cached_dense_length != Some(len)
-            || slot.object.properties.exact_len() != slot.object.properties.len()
+            || slot.object.properties.has_exact_only_keys()
             || !slot.object.property_labels_exact_empty()
             || slot.object.properties.get_index(len).is_some()
             || !slot.object.property_attributes().is_none_or(|attrs| {
@@ -9941,10 +9982,13 @@ impl Heap {
         {
             return None;
         }
-        if !matches!(
-            slot.object.properties.get("length"),
-            Some(Value::Int(cur)) if *cur == i64::from(len)
-        ) {
+        let len_at_slot0 = slot.object.properties.ordinary_key_at_slot(0) == Some("length");
+        let len_val = if len_at_slot0 {
+            slot.object.properties.get_ordinary_slot(0)
+        } else {
+            slot.object.properties.get("length")
+        };
+        if !matches!(len_val, Some(Value::Int(cur)) if *cur == i64::from(len)) {
             return None;
         }
         if slot.dense_moves_plain.get() != Some(true) {
@@ -9961,7 +10005,11 @@ impl Heap {
             slot.dense_moves_plain.set(Some(true));
         }
         let shifted = slot.object.properties.shift_dense_index_values(len)?;
-        if let Some(len_slot) = slot.object.properties.get_mut("length") {
+        if len_at_slot0 {
+            if let Some(len_slot) = slot.object.properties.get_ordinary_slot_mut(0) {
+                *len_slot = Value::Int(i64::from(last_index));
+            }
+        } else if let Some(len_slot) = slot.object.properties.get_mut("length") {
             *len_slot = Value::Int(i64::from(last_index));
         }
         slot.object.cached_dense_length = Some(last_index);

@@ -370,6 +370,8 @@ pub(super) struct ShapeTable {
     by_signature: BTreeMap<ShapeSignature, u32>,
     metas: Vec<ShapeMeta>,
     empty_plain_shape_id: u32,
+    empty_array_shape_id: u32,
+    dense_array_with_length_shape_id: u32,
 }
 
 const MAX_SHAPES: usize = 4096;
@@ -379,6 +381,8 @@ impl ShapeTable {
         self.by_signature.clear();
         self.metas.clear();
         self.empty_plain_shape_id = SHAPE_ID_UNVERIFIED;
+        self.empty_array_shape_id = SHAPE_ID_UNVERIFIED;
+        self.dense_array_with_length_shape_id = SHAPE_ID_UNVERIFIED;
     }
 
     /// Cached deterministic `ShapeId` for a freshly allocated empty plain
@@ -390,6 +394,35 @@ impl ShapeTable {
         }
         let shape_id = self.intern_plain_object(&HeapObject::new(), false);
         self.empty_plain_shape_id = shape_id;
+        shape_id
+    }
+
+    /// Cached deterministic `ShapeId` for a freshly allocated empty array `[]`
+    /// (`is_array = true`, no own properties yet).
+    #[inline]
+    pub(super) fn empty_array_shape_id(&mut self) -> u32 {
+        if self.empty_array_shape_id != SHAPE_ID_UNVERIFIED {
+            return self.empty_array_shape_id;
+        }
+        let mut obj = HeapObject::new();
+        obj.is_array = true;
+        let shape_id = self.intern_plain_object(&obj, false);
+        self.empty_array_shape_id = shape_id;
+        shape_id
+    }
+
+    /// Cached deterministic `ShapeId` for a plain dense array whose sole own
+    /// ordinary property is `"length"` at slot 0.
+    #[inline]
+    pub(super) fn dense_array_with_length_shape_id(&mut self) -> u32 {
+        if self.dense_array_with_length_shape_id != SHAPE_ID_UNVERIFIED {
+            return self.dense_array_with_length_shape_id;
+        }
+        let mut obj = HeapObject::new();
+        obj.is_array = true;
+        obj.properties.insert("length".to_string(), Value::Int(1));
+        let shape_id = self.intern_plain_object(&obj, false);
+        self.dense_array_with_length_shape_id = shape_id;
         shape_id
     }
 
@@ -539,6 +572,7 @@ pub(super) enum IpIcSlot {
         proto_id: Option<ObjectId>,
         proto_shape_id: u32,
         proto_slot: Option<usize>,
+        last_obj_id: ObjectId,
         key: JsString,
         value: Value,
         witness: Option<PropertyWitnessWords>,
@@ -575,11 +609,15 @@ pub(super) enum IpIcSlot {
         to_shape_id: u32,
         to_slot: usize,
     },
-    /// Monomorphic own canonical array-index read (`arr[0]`, `arr[3]`, `arr[7]`)
-    /// caching pre-encoded `PropertyWitnessWords` for constant `(object_id, index)`.
+    /// Monomorphic own canonical array-index read (`arr[0]`, `arr[3]`, `a[r]`)
+    /// caching pre-encoded `PropertyWitnessWords` for repeated `(object_id, index)`
+    /// with 2-hit promotion (`prev_miss_*`) so outer-loop invariant reads like `a[r]`
+    /// promote without thrashing inner-loop streaming reads like `a[r][k]`.
     IndexRead {
         last_obj_id: ObjectId,
         last_index: u32,
+        prev_miss_obj_id: ObjectId,
+        prev_miss_index: u32,
         witness: PropertyWitnessWords,
     },
     /// Monomorphic plain base constructor (`Construct`) cache.
@@ -1196,5 +1234,37 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn array_cached_shape_ids_match_intern_plain_object_and_reset_on_clear() {
+        let mut table = ShapeTable::default();
+        let empty_arr = table.empty_array_shape_id();
+        let dense_arr = table.dense_array_with_length_shape_id();
+        assert_ne!(empty_arr, SHAPE_ID_UNVERIFIED);
+        assert_ne!(dense_arr, SHAPE_ID_UNVERIFIED);
+        assert_ne!(empty_arr, dense_arr);
+        assert_ne!(empty_arr, table.empty_plain_shape_id());
+
+        let mut raw_empty = HeapObject::new();
+        raw_empty.is_array = true;
+        assert_eq!(table.intern_plain_object(&raw_empty, false), empty_arr);
+
+        let mut raw_dense = HeapObject::new();
+        raw_dense.is_array = true;
+        raw_dense.properties.insert_index(0, Value::Int(42));
+        raw_dense
+            .properties
+            .insert_new_ordinary_unchecked("length".to_string(), Value::Int(1));
+        assert_eq!(table.intern_plain_object(&raw_dense, false), dense_arr);
+
+        table.clear();
+        assert_eq!(table.empty_array_shape_id, SHAPE_ID_UNVERIFIED);
+        assert_eq!(table.dense_array_with_length_shape_id, SHAPE_ID_UNVERIFIED);
+        assert_ne!(table.empty_array_shape_id(), SHAPE_ID_UNVERIFIED);
+        assert_ne!(
+            table.dense_array_with_length_shape_id(),
+            SHAPE_ID_UNVERIFIED
+        );
     }
 }

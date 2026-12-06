@@ -864,6 +864,7 @@ impl<V> OrderedStringMap<V> {
         }
     }
 
+    #[inline]
     fn sidecars(&self) -> Option<&Sidecars<V>> {
         self.sidecars.as_deref()
     }
@@ -873,21 +874,33 @@ impl<V> OrderedStringMap<V> {
         self.sidecars.get_or_insert_with(Box::default)
     }
 
+    #[inline]
     fn exact_only_by_key(&self) -> Option<&ExactPropertyMap<V>> {
         self.sidecars().map(|sidecars| &sidecars.exact_only_by_key)
     }
 
+    #[inline]
     fn exact_only_is_empty(&self) -> bool {
         self.exact_only_by_key()
             .is_none_or(ExactPropertyMap::is_empty)
     }
 
+    /// Return whether any exact-only (lone-surrogate) key is stored.
+    /// Equivalent to `self.exact_len() != self.len()` in O(1) via a single
+    /// sidecar check.
+    #[inline]
+    pub fn has_exact_only_keys(&self) -> bool {
+        !self.exact_only_is_empty()
+    }
+
     /// Return the number of well-formed entries in the compatibility view.
+    #[inline]
     pub fn len(&self) -> usize {
         self.array_entries.len() + self.by_key.len()
     }
 
     /// Return whether the well-formed compatibility view has no entries.
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -1016,6 +1029,7 @@ impl<V> OrderedStringMap<V> {
     }
 
     /// True when any canonical array index key is present.
+    #[inline]
     pub fn has_index_keys(&self) -> bool {
         !self.array_entries.is_empty()
     }
@@ -1336,6 +1350,7 @@ impl<V> OrderedStringMap<V> {
     }
 
     /// Return the number of exact data entries, including exact-only keys.
+    #[inline]
     pub fn exact_len(&self) -> usize {
         self.by_key.len()
             + self.array_entries.len()
@@ -1343,6 +1358,7 @@ impl<V> OrderedStringMap<V> {
     }
 
     /// Return whether the exact data carrier has no entries.
+    #[inline]
     pub fn exact_is_empty(&self) -> bool {
         self.by_key.is_empty() && self.array_entries.is_empty() && self.exact_only_is_empty()
     }
@@ -2226,11 +2242,13 @@ impl<V> ExactOrderedStringMap<V> {
     }
 
     /// Return the number of entries.
+    #[inline]
     pub fn len(&self) -> usize {
         self.by_key.len()
     }
 
     /// Return whether the map has no entries.
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.by_key.is_empty()
     }
@@ -10873,8 +10891,14 @@ mod tests {
 
         // Sidecar fallback (lone-surrogate exact-only key present) preserves exact order & slots.
         let mut with_sidecar: OrderedStringMap<u32> = OrderedStringMap::new();
+        assert!(!with_sidecar.has_exact_only_keys());
         let lone = JsString::from_code_units(&[0xD800]);
         with_sidecar.insert_exact(lone.clone(), 99);
+        assert!(with_sidecar.has_exact_only_keys());
+        assert_eq!(
+            with_sidecar.has_exact_only_keys(),
+            with_sidecar.exact_len() != with_sidecar.len()
+        );
         let mut canonical_sidecar = with_sidecar.clone();
         let slot_a = with_sidecar.insert_new_ordinary_unchecked("alpha".into(), 1);
         let slot_b = with_sidecar.insert_new_ordinary_unchecked("beta".into(), 2);
@@ -10883,6 +10907,12 @@ mod tests {
         assert_eq!(with_sidecar.get_ordinary_slot(slot_a), Some(&1));
         assert_eq!(with_sidecar.get_ordinary_slot(slot_b), Some(&2));
         assert_eq!(with_sidecar, canonical_sidecar);
+        assert_eq!(with_sidecar.remove_exact(&lone), Some(99));
+        assert!(!with_sidecar.has_exact_only_keys());
+        assert_eq!(
+            with_sidecar.has_exact_only_keys(),
+            with_sidecar.exact_len() != with_sidecar.len()
+        );
 
         // Large map after deletions + compaction where insertion-order position != physical slot.
         for i in 0..30u32 {

@@ -29,6 +29,14 @@ struct ModuleExportDependents {
     temporary_bytes: u64,
 }
 
+/// Quantum-local fast cache for `RegExp.prototype.test(str)`, scoped strictly to
+/// a single hoisted quantum where `RegExp.prototype.compile` cannot execute.
+#[derive(Default)]
+pub(super) struct RegExpTestFastCache {
+    pub(super) proto_exec: Option<(ObjectId, u32, Option<usize>)>,
+    pub(super) compiled: Option<(ObjectId, u32, bool, CompiledRegExp)>,
+}
+
 impl InterpreterCore {
     /// Zero-allocation fast path for `RegExp.prototype.test(str)` on a cached,
     /// non-global, non-sticky, zero-capture-group automaton RegExp with a
@@ -42,13 +50,13 @@ impl InterpreterCore {
         label_public_directly: bool,
     ) -> Result<Option<bool>, InterpreterError> {
         let regexp_proto = self.builtin_prototypes.get("RegExp").copied();
-        let mut proto_exec_cache = None;
+        let mut cache = RegExpTestFastCache::default();
         self.try_fast_regexp_test_public_with_proto(
             regexp_id,
             subject.clone(),
             label_public_directly,
             regexp_proto,
-            &mut proto_exec_cache,
+            &mut cache,
         )
     }
 
@@ -58,7 +66,7 @@ impl InterpreterCore {
         subject: JsString,
         label_public_directly: bool,
         regexp_proto: Option<ObjectId>,
-        proto_exec_cache: &mut Option<(ObjectId, u32, Option<usize>)>,
+        fast_cache: &mut RegExpTestFastCache,
     ) -> Result<Option<bool>, InterpreterError> {
         if !subject.is_well_formed() {
             return Ok(None);
@@ -85,9 +93,64 @@ impl InterpreterCore {
                     | Value::Str(_)
             )
         };
-        let own_props_ok = if obj.properties.len() == 1
-            && obj.properties.ordinary_key_at_slot(0) == Some("lastIndex")
+        if let Some((cached_id, cached_shape, full_unicode, ref compiled)) = fast_cache.compiled
+            && cached_id == regexp_id
+            && self.heap.slot_shape_id(regexp_id.0 as usize) == Some(cached_shape)
+            && !obj.properties.has_exact_only_keys()
+            && obj.properties.get_ordinary_slot(0).is_some_and(is_prim)
+            && !obj.is_null_prototype
+            && obj.prototype == regexp_proto
         {
+            if !subject.is_ascii() && (full_unicode || RegExpInput::needs_encoding(&subject, false))
+            {
+                return Ok(None);
+            }
+            let proto_ok = if let Some(proto_id) = regexp_proto {
+                if !self.object_mutation_labels.is_empty()
+                    && self.object_mutation_labels.contains_key(&proto_id)
+                {
+                    return Ok(None);
+                }
+                match (self.heap.get(proto_id.0 as usize), fast_cache.proto_exec) {
+                    (Some(proto), Some((cached_pid, cached_pshape, cached_exec_slot)))
+                        if cached_pid == proto_id
+                            && self.heap.slot_shape_id(proto_id.0 as usize)
+                                == Some(cached_pshape)
+                            && !proto.properties.has_exact_only_keys() =>
+                    {
+                        match cached_exec_slot {
+                            Some(exec_slot) => matches!(
+                                proto.properties.get_ordinary_slot(exec_slot),
+                                Some(Value::BuiltinFunction(b))
+                                    if b.kind == BuiltinFunctionKind::RegExpPrototypeExec
+                            ),
+                            None => true,
+                        }
+                    }
+                    _ => false,
+                }
+            } else {
+                true
+            };
+            if proto_ok {
+                let Some(opt_span) = compiled.find_single_span_at(text, 0, false)? else {
+                    return Ok(None);
+                };
+                return if let Some(span) = opt_span {
+                    self.record_legacy_regexp_single_span(
+                        subject,
+                        span,
+                        label_public_directly.then_some(Label::Public),
+                    );
+                    Ok(Some(true))
+                } else {
+                    Ok(Some(false))
+                };
+            }
+        }
+        let is_single_last_index = obj.properties.len() == 1
+            && obj.properties.ordinary_key_at_slot(0) == Some("lastIndex");
+        let own_props_ok = if is_single_last_index {
             obj.properties.get_ordinary_slot(0).is_some_and(is_prim)
         } else {
             obj.properties.get("exec").is_none()
@@ -95,7 +158,7 @@ impl InterpreterCore {
         };
         if obj.brand() != Some("RegExp")
             || !obj.property_labels_exact_empty()
-            || obj.properties.exact_len() != obj.properties.len()
+            || obj.properties.has_exact_only_keys()
             || !own_props_ok
             || obj.is_null_prototype
             || obj.prototype != regexp_proto
@@ -113,9 +176,7 @@ impl InterpreterCore {
         // `RegExpInput`'s private-use UTF-16 code-unit encoding so raw UTF-8
         // cannot alias U+F0000..=U+F07FF or mismatch surrogate-pair patterns
         // (bd-9vouw.458).
-        if (full_unicode && !subject.is_ascii())
-            || RegExpInput::needs_encoding(&subject, full_unicode)
-        {
+        if !subject.is_ascii() && (full_unicode || RegExpInput::needs_encoding(&subject, false)) {
             return Ok(None);
         }
         let mut need_cache_proto: Option<(ObjectId, Option<usize>)> = None;
@@ -128,11 +189,11 @@ impl InterpreterCore {
             let Some(proto) = self.heap.get(proto_id.0 as usize) else {
                 return Ok(None);
             };
-            let proto_cached_ok = match *proto_exec_cache {
+            let proto_cached_ok = match fast_cache.proto_exec {
                 Some((cached_pid, cached_shape, cached_exec_slot))
                     if cached_pid == proto_id
                         && self.heap.slot_shape_id(proto_id.0 as usize) == Some(cached_shape)
-                        && proto.properties.exact_len() == proto.properties.len() =>
+                        && !proto.properties.has_exact_only_keys() =>
                 {
                     match cached_exec_slot {
                         Some(exec_slot) => matches!(
@@ -148,7 +209,7 @@ impl InterpreterCore {
             if !proto_cached_ok {
                 if proto.brand() == Some(PROXY_TYPE_TAG)
                     || !proto.property_labels_exact_empty()
-                    || proto.properties.exact_len() != proto.properties.len()
+                    || proto.properties.has_exact_only_keys()
                 {
                     return Ok(None);
                 }
@@ -171,24 +232,37 @@ impl InterpreterCore {
             }
         }
 
+        let mut compiled_to_cache: Option<CompiledRegExp> = None;
         let match_result = {
             let cache = self.regexp_cache.borrow();
-            if let Some((p, f, compiled)) = cache.back()
+            let entry = if let Some((p, f, compiled)) = cache.back()
                 && p == &slots.source
                 && f == &slots.flags
             {
-                Some(compiled.find_single_span_at(text, 0, false))
+                Some(compiled)
             } else {
                 cache
                     .iter()
                     .find(|(p, f, _)| p == &slots.source && f == &slots.flags)
-                    .map(|(_, _, compiled)| compiled.find_single_span_at(text, 0, false))
-            }
+                    .map(|(_, _, compiled)| compiled)
+            };
+            entry.map(|compiled| {
+                if is_single_last_index {
+                    compiled_to_cache = Some(compiled.clone());
+                }
+                compiled.find_single_span_at(text, 0, false)
+            })
         };
         if let Some((proto_id, exec_slot)) = need_cache_proto {
             let proto_shape = self.ensure_plain_object_shape_id(proto_id);
             if proto_shape != shape_ic::SHAPE_ID_UNVERIFIED {
-                *proto_exec_cache = Some((proto_id, proto_shape, exec_slot));
+                fast_cache.proto_exec = Some((proto_id, proto_shape, exec_slot));
+            }
+        }
+        if let Some(compiled) = compiled_to_cache {
+            let re_shape = self.ensure_plain_object_shape_id(regexp_id);
+            if re_shape != shape_ic::SHAPE_ID_UNVERIFIED {
+                fast_cache.compiled = Some((regexp_id, re_shape, full_unicode, compiled));
             }
         }
         let Some(match_result) = match_result else {
@@ -1482,6 +1556,10 @@ impl InterpreterCore {
                             ));
                         }
                         self.before_seed_surface_write();
+                        let array_shapes = (
+                            self.shape_table.empty_array_shape_id(),
+                            self.shape_table.dense_array_with_length_shape_id(),
+                        );
                         let mut cur_idx = start_u32;
                         let mut pushed_all = true;
                         for i in 0..args.count {
@@ -1497,6 +1575,7 @@ impl InterpreterCore {
                                 element,
                                 entry_bytes,
                                 length_entry_bytes,
+                                array_shapes,
                             ) {
                                 Ok(added) => {
                                     self.estimated_memory_bytes =

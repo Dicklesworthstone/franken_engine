@@ -1291,6 +1291,35 @@ impl InterpreterCore {
         }
     }
 
+    /// Hot-section builtin function register writer for `ProtoMethod` and
+    /// `StringProtoMethod` hits. Kept out of `.text.unlikely` (no `#[cold]`) so
+    /// method-call loops (`arr.push`/`arr.pop`/`re.test`/`s.substr`) avoid L1-I
+    /// thrash when alternating methods in the same destination register.
+    #[inline(never)]
+    fn replace_builtin_register(
+        &mut self,
+        phys: usize,
+        b: super::BuiltinFunction,
+        est_mem: u64,
+        max_mem: u64,
+    ) -> Option<(u64, u64)> {
+        let slot = &self.registers.value[phys];
+        let old_bytes = match slot {
+            Value::BuiltinFunction(old_b) => Self::estimate_string_bytes(&old_b.module_specifier),
+            Value::Str(old_s) => Self::estimate_js_string_bytes(old_s),
+            other if Self::static_register_value(other) => 0,
+            other => Self::estimate_value_bytes(other),
+        };
+        let new_bytes = Self::estimate_string_bytes(&b.module_specifier);
+        let next_mem = est_mem.saturating_sub(old_bytes).saturating_add(new_bytes);
+        if self.memory_request_exceeds_budget(next_mem, max_mem) {
+            None
+        } else {
+            self.registers.value[phys] = Value::BuiltinFunction(b);
+            Some((old_bytes, new_bytes))
+        }
+    }
+
     #[cold]
     #[inline(never)]
     fn replace_dynamic_register_cold(
@@ -1536,6 +1565,7 @@ impl InterpreterCore {
                 proto_id: Some(proto_id),
                 proto_shape_id,
                 proto_slot,
+                last_obj_id: object_id,
                 key: key.clone(),
                 value: val.clone(),
                 witness: Some(witness),
@@ -1543,22 +1573,25 @@ impl InterpreterCore {
             return Some(val);
         }
 
-        // Implicit unmaterialized Array.prototype fallback.
+        // Implicit unmaterialized Array.prototype fallback: witness folds
+        // `(key, receiver_id, depth=1)`, so cache it keyed by `last_obj_id`.
         if is_array && !self.canonical_virtual_property_deleted("Array", &prop_key) {
             let val = if key_str == "constructor" {
                 Value::BuiltinFunction(super::BuiltinFunction::standard_constructor("Array"))
             } else {
                 Self::array_prototype_method(key_str).map(Value::BuiltinFunction)?
             };
+            let witness = PropertyWitnessWords::for_string_at_depth(key_str, object_id, 1);
             *current_slot = IpIcSlot::ProtoMethod {
                 receiver_shape_id,
                 receiver_proto: None,
                 proto_id: None,
                 proto_shape_id: 0,
                 proto_slot: None,
+                last_obj_id: object_id,
                 key: key.clone(),
                 value: val.clone(),
-                witness: None,
+                witness: Some(witness),
             };
             return Some(val);
         }
@@ -1906,7 +1939,7 @@ impl InterpreterCore {
                 if !obj.is_array
                     || obj.is_frozen
                     || !obj.extensible()
-                    || obj.properties.exact_len() != obj.properties.len()
+                    || obj.properties.has_exact_only_keys()
                     || !obj.property_labels_exact_empty()
                 {
                     return None;
@@ -1914,9 +1947,7 @@ impl InterpreterCore {
                 if !obj.all_property_attributes_writable() {
                     return None;
                 }
-            } else if obj.properties.has_index_keys()
-                || obj.properties.exact_len() != obj.properties.len()
-            {
+            } else if obj.properties.has_index_keys() || obj.properties.has_exact_only_keys() {
                 return None;
             }
             match self.observable_prototype_link(obj, current) {
@@ -1928,56 +1959,80 @@ impl InterpreterCore {
 
     /// Fast `Array.prototype` -> `Object.prototype` verification for `ArrayPush`
     /// and dense index append inside the hoisted quantum, caching verified
-    /// `(array_proto_shape_id, object_proto_shape_id, total_steps)` across calls.
+    /// `(array_proto_shape_opt, object_proto_shape_opt, total_steps)` across calls
+    /// (covering both materialized and lazily unmaterialized `Array.prototype`).
     #[inline]
     fn array_append_proto_steps_cached(
         &mut self,
         array_id: ObjectId,
-        array_proto_id: Option<ObjectId>,
-        object_proto_id: Option<ObjectId>,
-        cached_tail: &mut Option<(u32, u32, u32)>,
+        proto_ids: (Option<ObjectId>, Option<ObjectId>),
+        array_shapes: (u32, u32),
+        cached_tail: &mut Option<(Option<u32>, Option<u32>, u32)>,
     ) -> Option<u32> {
-        if let Some((arr_ps, obj_ps, total_steps)) = *cached_tail
-            && let Some(apid) = array_proto_id
-            && array_id != apid
+        let (array_proto_id, object_proto_id) = proto_ids;
+        let (empty_arr_shape, dense_arr_shape) = array_shapes;
+        if let Some((arr_ps_opt, obj_ps_opt, total_steps)) = *cached_tail
+            && Some(array_id) != array_proto_id
+            && Some(array_id) != object_proto_id
             && (self.object_mutation_labels.is_empty()
                 || (!self.object_mutation_labels.contains_key(&array_id)
-                    && !self.object_mutation_labels.contains_key(&apid)
+                    && array_proto_id
+                        .is_none_or(|apid| !self.object_mutation_labels.contains_key(&apid))
                     && object_proto_id
                         .is_none_or(|opid| !self.object_mutation_labels.contains_key(&opid))))
-            && self.heap.value.slot_shape_id(apid.0 as usize) == Some(arr_ps)
-            && self
-                .heap
-                .value
-                .get(apid.0 as usize)
-                .is_some_and(|ap| !ap.properties.has_index_keys())
-            && object_proto_id.is_none_or(|opid| {
-                self.heap.value.slot_shape_id(opid.0 as usize) == Some(obj_ps)
-                    && self
-                        .heap
-                        .value
-                        .get(opid.0 as usize)
-                        .is_some_and(|op| !op.properties.has_index_keys())
-            })
+            && match (array_proto_id, arr_ps_opt) {
+                (Some(apid), Some(arr_ps)) => {
+                    self.heap.value.slot_shape_id(apid.0 as usize) == Some(arr_ps)
+                        && self.heap.value.get(apid.0 as usize).is_some_and(|ap| {
+                            !ap.properties.has_index_keys() && !ap.properties.has_exact_only_keys()
+                        })
+                }
+                (None, None) => true,
+                _ => false,
+            }
+            && match (object_proto_id, obj_ps_opt) {
+                (Some(opid), Some(obj_ps)) => {
+                    self.heap.value.slot_shape_id(opid.0 as usize) == Some(obj_ps)
+                        && self.heap.value.get(opid.0 as usize).is_some_and(|op| {
+                            !op.properties.has_index_keys() && !op.properties.has_exact_only_keys()
+                        })
+                }
+                (None, None) => true,
+                _ => false,
+            }
             && let Some(obj) = self.heap.value.get(array_id.0 as usize)
-            && obj.is_array
-            && !obj.is_frozen
-            && !obj.is_null_prototype
-            && obj.prototype.is_none()
-            && obj.extensible()
-            && !obj.is_import_meta
-            && obj.primitive_value().is_none()
-            && obj.array_buffer.is_none()
-            && obj.typed_array.is_none()
-            && obj.data_view.is_none()
-            && obj.brand() != Some(super::PROXY_TYPE_TAG)
-            && obj.properties.exact_len() == obj.properties.len()
-            && obj.property_labels_exact_empty()
-            && obj.all_property_attributes_writable()
-            && self.binary_storage_label_ref(array_id).is_none()
-            && !self.is_module_namespace(array_id)
         {
-            return Some(total_steps);
+            let receiver_shape = self.heap.value.slot_shape_id(array_id.0 as usize);
+            let shape_verified = receiver_shape.is_some_and(|s| {
+                s != SHAPE_ID_UNVERIFIED && (s == dense_arr_shape || s == empty_arr_shape)
+            });
+            let receiver_ok = if shape_verified {
+                !obj.is_null_prototype
+                    && obj.prototype.is_none()
+                    && obj.extensible()
+                    && obj.all_property_attributes_writable()
+                    && self.binary_storage_label_ref(array_id).is_none()
+            } else {
+                obj.is_array
+                    && !obj.is_frozen
+                    && !obj.is_null_prototype
+                    && obj.prototype.is_none()
+                    && obj.extensible()
+                    && !obj.is_import_meta
+                    && obj.primitive_value().is_none()
+                    && obj.array_buffer.is_none()
+                    && obj.typed_array.is_none()
+                    && obj.data_view.is_none()
+                    && obj.brand() != Some(super::PROXY_TYPE_TAG)
+                    && !obj.properties.has_exact_only_keys()
+                    && obj.property_labels_exact_empty()
+                    && obj.all_property_attributes_writable()
+                    && self.binary_storage_label_ref(array_id).is_none()
+                    && !self.is_module_namespace(array_id)
+            };
+            if receiver_ok {
+                return Some(total_steps);
+            }
         }
         let steps = self.array_append_proto_steps(array_id)?;
         let receiver_uses_default_chain = self
@@ -1986,29 +2041,46 @@ impl InterpreterCore {
             .get(array_id.0 as usize)
             .is_some_and(|obj| !obj.is_null_prototype && obj.prototype.is_none());
         if receiver_uses_default_chain
-            && let Some(apid) = array_proto_id
-            && array_id != apid
+            && Some(array_id) != array_proto_id
+            && Some(array_id) != object_proto_id
         {
-            let arr_ps = self.ensure_plain_object_shape_id(apid);
-            let obj_ps = match object_proto_id {
-                Some(opid) => self.ensure_plain_object_shape_id(opid),
-                None => 0,
+            let arr_ps_opt = match array_proto_id {
+                Some(apid) => {
+                    let s = self.ensure_plain_object_shape_id(apid);
+                    if s == SHAPE_ID_UNVERIFIED {
+                        return Some(steps);
+                    }
+                    Some(s)
+                }
+                None => None,
             };
-            let arr_proto_has_no_indices = self.heap.value.get(apid.0 as usize).is_some_and(|p| {
-                !p.is_null_prototype && p.prototype.is_none() && !p.properties.has_index_keys()
+            let obj_ps_opt = match object_proto_id {
+                Some(opid) => {
+                    let s = self.ensure_plain_object_shape_id(opid);
+                    if s == SHAPE_ID_UNVERIFIED {
+                        return Some(steps);
+                    }
+                    Some(s)
+                }
+                None => None,
+            };
+            let arr_proto_ok = array_proto_id.is_none_or(|apid| {
+                self.heap.value.get(apid.0 as usize).is_some_and(|p| {
+                    !p.is_null_prototype
+                        && p.prototype.is_none()
+                        && !p.properties.has_index_keys()
+                        && !p.properties.has_exact_only_keys()
+                })
             });
-            let obj_proto_has_no_indices = object_proto_id.is_none_or(|opid| {
-                self.heap
-                    .value
-                    .get(opid.0 as usize)
-                    .is_some_and(|p| p.prototype.is_none() && !p.properties.has_index_keys())
+            let obj_proto_ok = object_proto_id.is_none_or(|opid| {
+                self.heap.value.get(opid.0 as usize).is_some_and(|p| {
+                    p.prototype.is_none()
+                        && !p.properties.has_index_keys()
+                        && !p.properties.has_exact_only_keys()
+                })
             });
-            if arr_ps != SHAPE_ID_UNVERIFIED
-                && (object_proto_id.is_none() || obj_ps != SHAPE_ID_UNVERIFIED)
-                && arr_proto_has_no_indices
-                && obj_proto_has_no_indices
-            {
-                *cached_tail = Some((arr_ps, obj_ps, steps));
+            if arr_proto_ok && obj_proto_ok {
+                *cached_tail = Some((arr_ps_opt, obj_ps_opt, steps));
             }
         }
         Some(steps)
@@ -2261,8 +2333,10 @@ impl InterpreterCore {
         let array_proto_id = self.builtin_prototypes.get("Array").copied();
         let string_proto_id = self.builtin_prototypes.get("String").copied();
         let regexp_proto_id = self.builtin_prototypes.get("RegExp").copied();
-        let mut last_regexp_proto_exec: Option<(ObjectId, u32, Option<usize>)> = None;
-        let mut cached_array_proto_tail: Option<(u32, u32, u32)> = None;
+        let empty_array_shape_id = self.shape_table.empty_array_shape_id();
+        let dense_array_shape_id = self.shape_table.dense_array_with_length_shape_id();
+        let mut regexp_fast_cache = super::core_dispatch_and_arrays::RegExpTestFastCache::default();
+        let mut cached_array_proto_tail: Option<(Option<u32>, Option<u32>, u32)> = None;
         let max_mem = self.config.max_total_memory_bytes;
         let max_heap_objects = self.config.max_heap_objects as usize;
         let jit_hot_threshold = self.jit_hot_threshold;
@@ -2422,6 +2496,43 @@ impl InterpreterCore {
             }};
         }
 
+        macro_rules! write_builtin_reg_ref {
+            ($dst_idx:expr, $b:expr) => {{
+                let phys = base + $dst_idx;
+                let b_ref: &super::BuiltinFunction = $b;
+                let same_builtin = matches!(
+                    &self.registers.value[phys],
+                    Value::BuiltinFunction(cur)
+                        if cur.kind == b_ref.kind
+                            && cur.bound_object == b_ref.bound_object
+                            && cur.iterator_handle == b_ref.iterator_handle
+                            && ((cur.module_specifier.is_empty()
+                                && b_ref.module_specifier.is_empty())
+                                || cur.module_specifier == b_ref.module_specifier)
+                );
+                if same_builtin {
+                    total_writes += 1;
+                    if phys + 1 > max_reg_written_end {
+                        max_reg_written_end = phys + 1;
+                    }
+                    true
+                } else if let Some((old_bytes, new_bytes)) =
+                    self.replace_builtin_register(phys, b_ref.clone(), est_mem, max_mem)
+                {
+                    est_mem = est_mem.saturating_sub(old_bytes).saturating_add(new_bytes);
+                    reg_bytes_released = reg_bytes_released.saturating_add(old_bytes);
+                    reg_bytes_added = reg_bytes_added.saturating_add(new_bytes);
+                    total_writes += 1;
+                    if phys + 1 > max_reg_written_end {
+                        max_reg_written_end = phys + 1;
+                    }
+                    true
+                } else {
+                    false
+                }
+            }};
+        }
+
         macro_rules! write_any_reg {
             ($dst_idx:expr, $val:expr) => {{
                 let phys = base + $dst_idx;
@@ -2437,6 +2548,40 @@ impl InterpreterCore {
                     }
                     std::mem::forget(val);
                     true
+                } else if let Value::Str(s) = val {
+                    if let Some((old_bytes, new_bytes)) =
+                        self.replace_str_register(phys, s, est_mem, max_mem)
+                    {
+                        est_mem = est_mem.saturating_sub(old_bytes).saturating_add(new_bytes);
+                        reg_bytes_released = reg_bytes_released.saturating_add(old_bytes);
+                        reg_bytes_added = reg_bytes_added.saturating_add(new_bytes);
+                        true
+                    } else {
+                        false
+                    }
+                } else if let Value::BuiltinFunction(b) = val {
+                    let same_builtin = matches!(
+                        &self.registers.value[phys],
+                        Value::BuiltinFunction(cur)
+                            if cur.kind == b.kind
+                                && cur.bound_object == b.bound_object
+                                && cur.iterator_handle == b.iterator_handle
+                                && ((cur.module_specifier.is_empty()
+                                    && b.module_specifier.is_empty())
+                                    || cur.module_specifier == b.module_specifier)
+                    );
+                    if same_builtin {
+                        true
+                    } else if let Some((old_bytes, new_bytes)) =
+                        self.replace_builtin_register(phys, b, est_mem, max_mem)
+                    {
+                        est_mem = est_mem.saturating_sub(old_bytes).saturating_add(new_bytes);
+                        reg_bytes_released = reg_bytes_released.saturating_add(old_bytes);
+                        reg_bytes_added = reg_bytes_added.saturating_add(new_bytes);
+                        true
+                    } else {
+                        false
+                    }
                 } else if let Some((old_bytes, new_bytes)) =
                     self.replace_dynamic_register_cold(phys, val, est_mem, max_mem)
                 {
@@ -3666,12 +3811,13 @@ impl InterpreterCore {
                                     proto_id,
                                     proto_shape_id,
                                     proto_slot,
+                                    last_obj_id,
                                     key,
                                     value,
                                     witness,
                                 } if obj_shape == Some(*receiver_shape_id) && key == key_str => {
-                                    let proto_ok =
-                                        self.heap.value.get(oid.0 as usize).is_some_and(|obj| {
+                                    let proto_ok = match self.heap.value.get(oid.0 as usize) {
+                                        Some(obj) => {
                                             !obj.is_null_prototype
                                                 && obj.prototype == *receiver_proto
                                                 && (receiver_proto.is_some()
@@ -3693,14 +3839,111 @@ impl InterpreterCore {
                                                         obj.is_array && array_proto_id.is_none()
                                                     }
                                                 }
-                                        });
+                                        }
+                                        None => false,
+                                    };
+                                    if proto_ok {
+                                        // Zero-clone fast path for BuiltinFunction methods
+                                        // (`arr.push`, `arr.pop`, `arr.shift`, `re.test`, ...).
+                                        let builtin_hit = if let (Some(pid), Some(slot)) =
+                                            (*proto_id, *proto_slot)
+                                        {
+                                            match self.heap.value.get(pid.0 as usize) {
+                                                Some(o) => {
+                                                    match o.properties.get_ordinary_slot(slot) {
+                                                        Some(Value::BuiltinFunction(b))
+                                                            if b.bound_object.is_none() =>
+                                                        {
+                                                            let same_builtin = matches!(
+                                                                &self.registers.value[base + dst],
+                                                                Value::BuiltinFunction(cur)
+                                                                    if cur.kind == b.kind
+                                                                        && cur.bound_object == b.bound_object
+                                                                        && cur.iterator_handle == b.iterator_handle
+                                                                        && ((cur.module_specifier.is_empty()
+                                                                            && b.module_specifier.is_empty())
+                                                                            || cur.module_specifier
+                                                                                == b.module_specifier)
+                                                            );
+                                                            Some(if same_builtin {
+                                                                None
+                                                            } else {
+                                                                Some(b.clone())
+                                                            })
+                                                        }
+                                                        _ => None,
+                                                    }
+                                                }
+                                                None => None,
+                                            }
+                                        } else if let Value::BuiltinFunction(b) = value {
+                                            let same_builtin = matches!(
+                                                &self.registers.value[base + dst],
+                                                Value::BuiltinFunction(cur)
+                                                    if cur.kind == b.kind
+                                                        && cur.bound_object == b.bound_object
+                                                        && cur.iterator_handle == b.iterator_handle
+                                                        && ((cur.module_specifier.is_empty()
+                                                            && b.module_specifier.is_empty())
+                                                            || cur.module_specifier
+                                                                == b.module_specifier)
+                                            );
+                                            Some(if same_builtin { None } else { Some(b.clone()) })
+                                        } else {
+                                            None
+                                        };
+                                        if let Some(opt_new_b) = builtin_hit {
+                                            if let Some(w) = witness
+                                                && (proto_id.is_some() || *last_obj_id == oid)
+                                            {
+                                                w.fold_into(&mut read_witness);
+                                            } else if let Some(k) = key.as_str() {
+                                                fold_string_property_found_at_depth(
+                                                    &mut read_witness,
+                                                    k,
+                                                    oid,
+                                                    1,
+                                                );
+                                            }
+                                            if let Some(new_b) = opt_new_b {
+                                                let phys = base + dst;
+                                                let Some((old_bytes, new_bytes)) = self
+                                                    .replace_builtin_register(
+                                                        phys, new_b, est_mem, max_mem,
+                                                    )
+                                                else {
+                                                    break;
+                                                };
+                                                est_mem = est_mem
+                                                    .saturating_sub(old_bytes)
+                                                    .saturating_add(new_bytes);
+                                                reg_bytes_released =
+                                                    reg_bytes_released.saturating_add(old_bytes);
+                                                reg_bytes_added =
+                                                    reg_bytes_added.saturating_add(new_bytes);
+                                            }
+                                            total_writes += 1;
+                                            let phys_end = base + dst + 1;
+                                            if phys_end > max_reg_written_end {
+                                                max_reg_written_end = phys_end;
+                                            }
+                                            self.nondeterminism_trace.deterministic_witness =
+                                                read_witness;
+                                            exec_ticks += 1;
+                                            tier_i_ops += 1;
+                                            specialized_ops += 1;
+                                            ip += 1;
+                                            continue;
+                                        }
+                                    }
                                     let resolved = if !proto_ok {
                                         None
-                                    } else if let (Some(pid), Some(slot)) = (proto_id, proto_slot) {
+                                    } else if let (Some(pid), Some(slot)) = (*proto_id, *proto_slot)
+                                    {
                                         self.heap
                                             .value
                                             .get(pid.0 as usize)
-                                            .and_then(|o| o.properties.get_ordinary_slot(*slot))
+                                            .and_then(|o| o.properties.get_ordinary_slot(slot))
                                             .and_then(|v| match v {
                                                 Value::BuiltinFunction(b) => {
                                                     b.bound_object.is_none().then(|| v.clone())
@@ -3717,7 +3960,9 @@ impl InterpreterCore {
                                         Some(value.clone())
                                     };
                                     if let Some(resolved_val) = resolved {
-                                        if let Some(w) = witness {
+                                        if let Some(w) = witness
+                                            && (proto_id.is_some() || *last_obj_id == oid)
+                                        {
                                             w.fold_into(&mut read_witness);
                                         } else if let Some(k) = key.as_str() {
                                             fold_string_property_found_at_depth(
@@ -3807,9 +4052,29 @@ impl InterpreterCore {
                                     IpIcSlot::IndexRead {
                                         last_obj_id,
                                         last_index,
+                                        prev_miss_obj_id,
+                                        prev_miss_index,
                                         witness,
-                                    } if *last_obj_id == oid && *last_index == idx => {
-                                        witness.fold_into(&mut read_witness);
+                                    } => {
+                                        if *last_obj_id == oid && *last_index == idx {
+                                            witness.fold_into(&mut read_witness);
+                                        } else if *prev_miss_obj_id == oid
+                                            && *prev_miss_index == idx
+                                        {
+                                            *last_obj_id = oid;
+                                            *last_index = idx;
+                                            *witness =
+                                                PropertyWitnessWords::for_own_index(idx, oid);
+                                            witness.fold_into(&mut read_witness);
+                                        } else {
+                                            *prev_miss_obj_id = oid;
+                                            *prev_miss_index = idx;
+                                            fold_own_index_property_found(
+                                                &mut read_witness,
+                                                idx,
+                                                oid,
+                                            );
+                                        }
                                     }
                                     IpIcSlot::Empty => {
                                         let witness = PropertyWitnessWords::for_own_index(idx, oid);
@@ -3817,6 +4082,8 @@ impl InterpreterCore {
                                         *ic_slot = IpIcSlot::IndexRead {
                                             last_obj_id: oid,
                                             last_index: idx,
+                                            prev_miss_obj_id: oid,
+                                            prev_miss_index: idx,
                                             witness,
                                         };
                                     }
@@ -3848,9 +4115,22 @@ impl InterpreterCore {
                                 IpIcSlot::IndexRead {
                                     last_obj_id,
                                     last_index,
+                                    prev_miss_obj_id,
+                                    prev_miss_index,
                                     witness,
-                                } if *last_obj_id == oid && *last_index == idx => {
-                                    witness.fold_into(&mut read_witness);
+                                } => {
+                                    if *last_obj_id == oid && *last_index == idx {
+                                        witness.fold_into(&mut read_witness);
+                                    } else if *prev_miss_obj_id == oid && *prev_miss_index == idx {
+                                        *last_obj_id = oid;
+                                        *last_index = idx;
+                                        *witness = PropertyWitnessWords::for_own_index(idx, oid);
+                                        witness.fold_into(&mut read_witness);
+                                    } else {
+                                        *prev_miss_obj_id = oid;
+                                        *prev_miss_index = idx;
+                                        fold_own_index_property_found(&mut read_witness, idx, oid);
+                                    }
                                 }
                                 IpIcSlot::Empty => {
                                     let witness = PropertyWitnessWords::for_own_index(idx, oid);
@@ -3858,6 +4138,8 @@ impl InterpreterCore {
                                     *ic_slot = IpIcSlot::IndexRead {
                                         last_obj_id: oid,
                                         last_index: idx,
+                                        prev_miss_obj_id: oid,
+                                        prev_miss_index: idx,
                                         witness,
                                     };
                                 }
@@ -3909,6 +4191,24 @@ impl InterpreterCore {
                                         }
                                         None => string_proto_id.is_none(),
                                     };
+                                    if valid
+                                        && proto_slot.is_none()
+                                        && let Value::BuiltinFunction(ref b) = *value
+                                    {
+                                        if let Some(w) = witness {
+                                            w.fold_into(&mut read_witness);
+                                        }
+                                        if !write_builtin_reg_ref!(dst, b) {
+                                            break;
+                                        }
+                                        self.nondeterminism_trace.deterministic_witness =
+                                            read_witness;
+                                        exec_ticks += 1;
+                                        tier_i_ops += 1;
+                                        specialized_ops += 1;
+                                        ip += 1;
+                                        continue;
+                                    }
                                     let resolved = if !valid {
                                         None
                                     } else if let (Some(pid), Some(slot)) = (proto_id, proto_slot) {
@@ -4259,8 +4559,8 @@ impl InterpreterCore {
                                 .is_some_and(|o| o.cached_dense_length == Some(idx))
                             && let Some(proto_steps) = self.array_append_proto_steps_cached(
                                 oid,
-                                array_proto_id,
-                                object_proto_id,
+                                (array_proto_id, object_proto_id),
+                                (empty_array_shape_id, dense_array_shape_id),
                                 &mut cached_array_proto_tail,
                             )
                         {
@@ -4365,7 +4665,7 @@ impl InterpreterCore {
                     }
                     self.heap
                         .value
-                        .push_plain_empty(None, None, true, SHAPE_ID_UNVERIFIED);
+                        .push_plain_empty(None, None, true, empty_array_shape_id);
                     est_mem = next_mem;
                     // +1 seed_epoch for mutate_heap, +1 inside write_object_reg!
                     total_writes += 1;
@@ -4620,20 +4920,25 @@ impl InterpreterCore {
                             else {
                                 break;
                             };
-                            let Some(len_u32) = self
-                                .heap
-                                .value
-                                .get(arr_id.0 as usize)
-                                .and_then(|o| o.cached_dense_length)
-                            else {
+                            let Some(len_u32) = (match self.heap.value.get(arr_id.0 as usize) {
+                                Some(o) => o.cached_dense_length,
+                                None => None,
+                            }) else {
                                 break;
                             };
                             if len_u32 >= u32::MAX - 1
+                                || (len_u32 == 0
+                                    && self
+                                        .heap
+                                        .value
+                                        .get(arr_id.0 as usize)
+                                        .is_some_and(|o| o.properties.get("length").is_none())
+                                    && self.chain_data_property(arr_id, "length").is_some())
                                 || self
                                     .array_append_proto_steps_cached(
                                         arr_id,
-                                        array_proto_id,
-                                        object_proto_id,
+                                        (array_proto_id, object_proto_id),
+                                        (empty_array_shape_id, dense_array_shape_id),
                                         &mut cached_array_proto_tail,
                                     )
                                     .is_none()
@@ -4669,6 +4974,7 @@ impl InterpreterCore {
                                 elem,
                                 entry_bytes,
                                 length_entry_bytes,
+                                (empty_array_shape_id, dense_array_shape_id),
                             ) else {
                                 break;
                             };
@@ -4677,7 +4983,10 @@ impl InterpreterCore {
                             }
                             est_mem = est_mem.saturating_add(added_bytes);
                             note_remembered!(arr_id);
-                            total_writes += 1;
+                            // Tier-R performs `before_seed_surface_write` (+1) for the heap
+                            // push plus `propagate_builtin_binary_mutation_label` ->
+                            // `join_object_mutation_label` (+1), plus +1 inside `write_int_reg!`.
+                            total_writes += 2;
                             write_int_reg!(dst, i64::from(len_u32 + 1));
                             exec_ticks += 1;
                             tier_i_ops += 1;
@@ -4692,28 +5001,37 @@ impl InterpreterCore {
                             if !self.iterators.is_empty() {
                                 break;
                             }
-                            let pop_meta = self.heap.value.get(arr_id.0 as usize).and_then(|obj| {
-                                (obj.is_array
-                                    && !obj.is_frozen
-                                    && obj.brand() != Some(super::PROXY_TYPE_TAG)
-                                    && obj.typed_array.is_none())
-                                .then_some(obj.cached_dense_length)
-                                .flatten()
-                            });
-                            let Some(len_u32) = pop_meta else {
+                            let Some(len_u32) = (match self.heap.value.get(arr_id.0 as usize) {
+                                Some(obj)
+                                    if obj.is_array
+                                        && !obj.is_frozen
+                                        && obj.brand() != Some(super::PROXY_TYPE_TAG)
+                                        && obj.typed_array.is_none() =>
+                                {
+                                    obj.cached_dense_length
+                                }
+                                _ => None,
+                            }) else {
                                 break;
                             };
                             if len_u32 == 0 {
-                                let len_zero =
-                                    self.heap.value.get(arr_id.0 as usize).is_some_and(|obj| {
-                                        matches!(
-                                            obj.properties.get("length"),
-                                            None | Some(Value::Int(0))
-                                        )
-                                    });
+                                let len_zero = match self
+                                    .heap
+                                    .value
+                                    .get(arr_id.0 as usize)
+                                    .and_then(|obj| obj.properties.get("length"))
+                                {
+                                    Some(Value::Int(0)) => true,
+                                    None => self.chain_data_property(arr_id, "length").is_none(),
+                                    _ => false,
+                                };
                                 if !len_zero {
                                     break;
                                 }
+                                // Tier-R `finish_builtin_dispatch` still runs
+                                // `propagate_builtin_binary_mutation_label` (+1) on empty pop,
+                                // plus +1 inside `write_static_variant!`.
+                                total_writes += 1;
                                 write_static_variant!(dst, Value::Undefined, FastScalar::Undefined);
                                 exec_ticks += 1;
                                 tier_i_ops += 1;
@@ -4729,12 +5047,19 @@ impl InterpreterCore {
                                 };
                                 est_mem = est_mem.saturating_sub(removed_bytes);
                                 note_remembered!(arr_id);
-                                total_writes += 1;
-                                let wrote = write_any_reg!(dst, popped);
-                                debug_assert!(
-                                    wrote,
-                                    "popped element bytes are <= removed entry bytes"
-                                );
+                                // +1 heap pop + +1 `propagate_builtin_binary_mutation_label`,
+                                // plus +1 inside `write_fast_scalar!`/`write_any_reg!`.
+                                total_writes += 2;
+                                if let Some(sc) = FastScalar::from_value(&popped) {
+                                    write_fast_scalar!(dst, sc);
+                                    std::mem::forget(popped);
+                                } else {
+                                    let wrote = write_any_reg!(dst, popped);
+                                    debug_assert!(
+                                        wrote,
+                                        "popped element bytes are <= removed entry bytes"
+                                    );
+                                }
                                 exec_ticks += 1;
                                 tier_i_ops += 1;
                                 specialized_ops += 1;
@@ -4749,29 +5074,37 @@ impl InterpreterCore {
                             if !self.iterators.is_empty() {
                                 break;
                             }
-                            let shift_meta =
-                                self.heap.value.get(arr_id.0 as usize).and_then(|obj| {
-                                    (obj.is_array
+                            let Some(len_u32) = (match self.heap.value.get(arr_id.0 as usize) {
+                                Some(obj)
+                                    if obj.is_array
                                         && !obj.is_frozen
                                         && obj.brand() != Some(super::PROXY_TYPE_TAG)
-                                        && obj.typed_array.is_none())
-                                    .then_some(obj.cached_dense_length)
-                                    .flatten()
-                                });
-                            let Some(len_u32) = shift_meta else {
+                                        && obj.typed_array.is_none() =>
+                                {
+                                    obj.cached_dense_length
+                                }
+                                _ => None,
+                            }) else {
                                 break;
                             };
                             if len_u32 == 0 {
-                                let len_zero =
-                                    self.heap.value.get(arr_id.0 as usize).is_some_and(|obj| {
-                                        matches!(
-                                            obj.properties.get("length"),
-                                            None | Some(Value::Int(0))
-                                        )
-                                    });
+                                let len_zero = match self
+                                    .heap
+                                    .value
+                                    .get(arr_id.0 as usize)
+                                    .and_then(|obj| obj.properties.get("length"))
+                                {
+                                    Some(Value::Int(0)) => true,
+                                    None => self.chain_data_property(arr_id, "length").is_none(),
+                                    _ => false,
+                                };
                                 if !len_zero {
                                     break;
                                 }
+                                // Tier-R `finish_builtin_dispatch` still runs
+                                // `propagate_builtin_binary_mutation_label` (+1) on empty shift,
+                                // plus +1 inside `write_static_variant!`.
+                                total_writes += 1;
                                 write_static_variant!(dst, Value::Undefined, FastScalar::Undefined);
                                 exec_ticks += 1;
                                 tier_i_ops += 1;
@@ -4787,12 +5120,19 @@ impl InterpreterCore {
                                 };
                                 est_mem = est_mem.saturating_sub(removed_bytes);
                                 note_remembered!(arr_id);
-                                total_writes += 1;
-                                let wrote = write_any_reg!(dst, shifted);
-                                debug_assert!(
-                                    wrote,
-                                    "shifted element bytes are <= removed entry bytes"
-                                );
+                                // +1 heap shift + +1 `propagate_builtin_binary_mutation_label`,
+                                // plus +1 inside `write_fast_scalar!`/`write_any_reg!`.
+                                total_writes += 2;
+                                if let Some(sc) = FastScalar::from_value(&shifted) {
+                                    write_fast_scalar!(dst, sc);
+                                    std::mem::forget(shifted);
+                                } else {
+                                    let wrote = write_any_reg!(dst, shifted);
+                                    debug_assert!(
+                                        wrote,
+                                        "shifted element bytes are <= removed entry bytes"
+                                    );
+                                }
                                 exec_ticks += 1;
                                 tier_i_ops += 1;
                                 specialized_ops += 1;
@@ -4813,7 +5153,7 @@ impl InterpreterCore {
                                 subject,
                                 true,
                                 regexp_proto_id,
-                                &mut last_regexp_proto_exec,
+                                &mut regexp_fast_cache,
                             ) else {
                                 break;
                             };
@@ -8394,6 +8734,213 @@ mod tests {
             assert_eq!(tier_i.seed_epoch, tier_r.seed_epoch);
             assert_eq!(tier_i.register_dirty_end, tier_r.register_dirty_end);
             assert_eq!(tier_i.nondeterminism_trace, tier_r.nondeterminism_trace);
+        }
+    }
+
+    #[test]
+    fn fast_wave14_array_shapes_builtin_reg_index_promotion_and_regexp_cache_match_tier_r() {
+        let sec1 = r#"
+            var q = [];
+            var emptyArr = [];
+            var i = 0;
+            var popSum = 0;
+            var emptyUndefs = 0;
+            while (i < 40) {
+                q.push(i);
+                q.push(i + 1);
+                popSum = popSum + q.pop();
+                if (q.length > 8) {
+                    popSum = popSum + q.shift();
+                }
+                if (emptyArr.pop() === undefined) {
+                    emptyUndefs = emptyUndefs + 1;
+                }
+                if (emptyArr.shift() === undefined) {
+                    emptyUndefs = emptyUndefs + 1;
+                }
+                i = i + 1;
+            }
+            // Hoist Object.prototype so `while (k < 6)` compiles as a pure
+            // hoisted quantum and exercises mid-quantum `cached_array_proto_tail`
+            // invalidation when `objProto[0]` is mutated while `Array.prototype`
+            // remains unmaterialized.
+            var objProto = Object.prototype;
+            var afterObjProto = [];
+            var k = 0;
+            while (k < 6) {
+                if (k === 3) {
+                    objProto[0] = 999;
+                }
+                afterObjProto.push(k);
+                k = k + 1;
+            }
+            delete Object.prototype[0];
+            // Inherited `Object.prototype.length` on a fresh `[]` must bail to
+            // Tier-R rather than assuming length 0.
+            var inheritedLenArr = [];
+            var inheritedLenOk = 0;
+            objProto.length = 5;
+            var p = 0;
+            while (p < 2) {
+                if (p === 0) {
+                    inheritedLenArr.push(77);
+                } else {
+                    if (inheritedLenArr.pop() === 77) {
+                        inheritedLenOk = inheritedLenOk + 1;
+                    }
+                }
+                p = p + 1;
+            }
+            delete Object.prototype.length;
+            "" + popSum + "|" + q.length + "|" + emptyUndefs + "|" + afterObjProto.length + "|" + inheritedLenOk;
+        "#;
+        let sec2 = r#"
+            var n = 6;
+            var a = [];
+            var b = [];
+            var r = 0;
+            while (r < n) {
+                var ra = [];
+                var rb = [];
+                var c = 0;
+                while (c < n) {
+                    ra.push((r + c) % 7);
+                    rb.push((r - c) % 5);
+                    c = c + 1;
+                }
+                a.push(ra);
+                b.push(rb);
+                r = r + 1;
+            }
+            var matSum = 0;
+            r = 0;
+            while (r < n) {
+                var c2 = 0;
+                while (c2 < n) {
+                    var k2 = 0;
+                    var acc = 0;
+                    while (k2 < n) {
+                        acc = acc + (a[r][k2] * b[k2][c2]);
+                        k2 = k2 + 1;
+                    }
+                    matSum = matSum + acc;
+                    c2 = c2 + 1;
+                }
+                r = r + 1;
+            }
+            "" + matSum;
+        "#;
+        let sec3 = r#"
+            var re = /fox\d+bar/;
+            var reHits = 0;
+            var reCoercions = 0;
+            var ownExecCalls = 0;
+            var origExec = RegExp.prototype.exec;
+            var badLastIndex = {
+                valueOf: function() {
+                    reCoercions = reCoercions + 1;
+                    return 0;
+                }
+            };
+            var customExec = function(str) {
+                ownExecCalls = ownExecCalls + 1;
+                return origExec.call(this, str);
+            };
+            function clearOwnExec(rx) {
+                delete rx.exec;
+            }
+            var m = 0;
+            while (m < 24) {
+                var s = "quick" + m + "fox" + m + "bar";
+                if (s.substr(0, 5) === "quick" && s.indexOf("fox") > 0) {
+                    if (re.test(s)) {
+                        reHits = reHits + 1;
+                    }
+                }
+                if (m === 6) {
+                    re.lastIndex = badLastIndex;
+                    if (re.test("fox77bar")) {
+                        reHits = reHits + 1;
+                    }
+                    re.lastIndex = 0;
+                }
+                if (m === 12) {
+                    re.exec = customExec;
+                    if (re.test("fox88bar")) {
+                        reHits = reHits + 1;
+                    }
+                    clearOwnExec(re);
+                }
+                if (m === 18) {
+                    re.compile("dog\\d+cat");
+                    if (re.test("dog42cat")) {
+                        reHits = reHits + 100;
+                    }
+                    if (re.test("fox99bar")) {
+                        reHits = reHits + 1000;
+                    }
+                    re.compile("fox\\d+bar");
+                }
+                m = m + 1;
+            }
+            "" + reHits + "|" + reCoercions + "|" + ownExecCalls;
+        "#;
+        let combined = format!("{sec1}\n{sec2}\n{sec3}");
+        for (label, src) in [
+            ("sec1_queue_and_obj_proto", sec1),
+            ("sec2_matrix_shapes_and_index_read", sec2),
+            ("sec3_regexp_cache_invalidation", sec3),
+            ("combined", combined.as_str()),
+        ] {
+            let module = lower_script(src);
+            let prog = CompactTier1Program::compile(&module).expect("compact program");
+            for profile in [
+                InterpreterConfig::quickjs_defaults(),
+                InterpreterConfig::v8_defaults(),
+            ] {
+                let mut cfg = profile.clone();
+                cfg.instruction_budget = 2_000_000;
+                cfg.granted_capabilities = test_capabilities();
+
+                let mut tier_r = InterpreterCore::new(cfg.clone(), "wave14-parity");
+                let r_res = tier_r
+                    .execute_with_trace_handoff(&module, None, TraceHandoff::RetainInCore)
+                    .expect("Tier-R execution succeeds");
+
+                let mut tier_i = InterpreterCore::new(cfg, "wave14-parity");
+                let i_res = tier_i
+                    .execute_with_trace_handoff(&module, Some(&prog), TraceHandoff::RetainInCore)
+                    .expect("Tier-I execution succeeds");
+
+                assert!(
+                    tier_i.tier_i_specialized_instructions_executed > 0,
+                    "{label}"
+                );
+                assert_eq!(i_res.value, r_res.value, "{label}: value");
+                assert_eq!(
+                    i_res.instructions_executed, r_res.instructions_executed,
+                    "{label}: instructions_executed"
+                );
+                assert_eq!(
+                    tier_i.estimated_memory_bytes(),
+                    tier_r.estimated_memory_bytes(),
+                    "{label}: estimated_memory_bytes"
+                );
+                assert_eq!(
+                    tier_i.estimated_memory_bytes(),
+                    tier_i.recompute_estimated_memory_bytes(),
+                    "{label}: recompute_estimated_memory_bytes"
+                );
+                assert_eq!(tier_i.seed_epoch, tier_r.seed_epoch, "{label}: seed_epoch");
+                assert_eq!(
+                    tier_i.register_dirty_end, tier_r.register_dirty_end,
+                    "{label}: register_dirty_end"
+                );
+                assert_eq!(
+                    tier_i.nondeterminism_trace, tier_r.nondeterminism_trace,
+                    "{label}: nondeterminism_trace"
+                );
+            }
         }
     }
 }

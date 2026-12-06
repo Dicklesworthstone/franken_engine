@@ -1038,6 +1038,7 @@ fn source_looks_typescript(source: &str) -> bool {
     if source_contains_type_only_import_export_syntax(&code)
         || contains_as_const_assertion(&code_with_template_exprs)
         || contains_definite_assignment_assertion(&code)
+        || contains_ts_constructor_parameter_property(&code)
     {
         return true;
     }
@@ -1096,11 +1097,152 @@ fn line_looks_like_typescript_construct(line: &str) -> bool {
     {
         return true;
     }
-    if line_declares_type_alias(trimmed) {
+    if line_declares_type_alias(trimmed)
+        || line_declares_ambient_typescript(trimmed)
+        || line_starts_with_ts_member_modifier(trimmed)
+    {
         return true;
     }
 
     looks_like_typed_variable_declaration(trimmed)
+}
+
+/// `declare const|let|var|function|async|class|abstract|enum|namespace|module|global|type|interface ...`
+/// (with optional leading `export `). Plain JS calls (`declare(x)`) or
+/// assignments (`declare = 1`) do not match.
+fn line_declares_ambient_typescript(line: &str) -> bool {
+    let rest = line.strip_prefix("export ").unwrap_or(line).trim_start();
+    let Some(after_declare) = rest
+        .strip_prefix("declare")
+        .filter(|tail| tail.starts_with(|c: char| c.is_ascii_whitespace()))
+    else {
+        return false;
+    };
+    let after_declare = after_declare.trim_start();
+    let kw_len = after_declare
+        .find(|c: char| !is_identifier_char(c))
+        .unwrap_or(after_declare.len());
+    let kw = &after_declare[..kw_len];
+    let after_kw = &after_declare[kw_len..];
+    matches!(
+        kw,
+        "const"
+            | "let"
+            | "var"
+            | "function"
+            | "async"
+            | "class"
+            | "abstract"
+            | "enum"
+            | "namespace"
+            | "module"
+            | "global"
+            | "type"
+            | "interface"
+    ) && after_kw.starts_with(|c: char| c.is_ascii_whitespace() || c == '{')
+}
+
+/// TypeScript class member / constructor parameter-property modifier line:
+/// `public readonly name: string`, `private count: number`, `protected scale = 3`,
+/// `readonly id: string`, etc. Rejects plain JS uses such as `public = 1`,
+/// `public()`, `public: label`, `public instanceof Foo`, and `public in obj`.
+fn line_starts_with_ts_member_modifier(line: &str) -> bool {
+    let mut rest = line;
+    let mut saw_ts_modifier = false;
+    loop {
+        let word_len = rest
+            .find(|c: char| !is_identifier_char(c))
+            .unwrap_or(rest.len());
+        if word_len == 0 {
+            return false;
+        }
+        let word = &rest[..word_len];
+        let after_word = &rest[word_len..];
+        let is_primary = matches!(word, "public" | "private" | "protected" | "readonly");
+        let is_secondary = saw_ts_modifier && matches!(word, "override" | "static" | "abstract");
+        if (is_primary || is_secondary) && after_word.starts_with([' ', '\t']) {
+            saw_ts_modifier = true;
+            rest = after_word.trim_start_matches([' ', '\t']);
+            continue;
+        }
+        if !saw_ts_modifier {
+            return false;
+        }
+        // Reject JS binary/contextual keywords (`public instanceof Foo`, `public in obj`,
+        // `readonly of x`).
+        if matches!(word, "in" | "instanceof" | "of" | "as" | "from") {
+            return false;
+        }
+        let next = after_word.trim_start_matches([' ', '\t']);
+        return next.is_empty()
+            || next.starts_with(':')
+            || next.starts_with('?')
+            || next.starts_with('!')
+            || next.starts_with('=')
+            || next.starts_with(',')
+            || next.starts_with(')')
+            || next.starts_with(';')
+            || next.starts_with('(');
+    }
+}
+
+/// Detects single-line or multi-line TypeScript constructor parameter properties
+/// (`constructor(public x: number)`, `constructor(private readonly id = 1)`).
+fn contains_ts_constructor_parameter_property(code: &str) -> bool {
+    for (idx, _) in code.match_indices("constructor") {
+        if !has_token_boundary_before(code, idx) {
+            continue;
+        }
+        let after = code[idx + "constructor".len()..].trim_start();
+        let Some(mut params) = after.strip_prefix('(') else {
+            continue;
+        };
+        let mut depth = 1usize;
+        let mut end = None;
+        for (offset, ch) in params.char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(offset);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(close) = end else {
+            continue;
+        };
+        params = &params[..close];
+        // Split top-level comma-separated parameters (depth 0 across ()/{}/[]).
+        let mut seg_start = 0usize;
+        let mut paren = 0usize;
+        let mut brace = 0usize;
+        let mut bracket = 0usize;
+        for (offset, ch) in params.char_indices() {
+            match ch {
+                '(' => paren += 1,
+                ')' => paren = paren.saturating_sub(1),
+                '{' => brace += 1,
+                '}' => brace = brace.saturating_sub(1),
+                '[' => bracket += 1,
+                ']' => bracket = bracket.saturating_sub(1),
+                ',' if paren == 0 && brace == 0 && bracket == 0 => {
+                    if line_starts_with_ts_member_modifier(params[seg_start..offset].trim()) {
+                        return true;
+                    }
+                    seg_start = offset + 1;
+                }
+                _ => {}
+            }
+        }
+        if line_starts_with_ts_member_modifier(params[seg_start..].trim()) {
+            return true;
+        }
+    }
+    false
 }
 
 /// `type Name = ...` or `type Name<T> = ...`, not an assignment to a
@@ -4824,6 +4966,40 @@ abstract class Base { }"#;
         assert!(!source_looks_typescript("const re = /!:/g; const x = 1;"));
         assert!(!source_looks_typescript(
             "const s = \"!:\"; const y = true ? 1 : 2;"
+        ));
+    }
+
+    #[test]
+    fn source_looks_typescript_detects_parameter_properties_and_ambient_declare_without_js_false_positives()
+     {
+        // Positive TypeScript forms without .ts filename
+        assert!(source_looks_typescript(
+            "class Metric {\n    constructor(\n        public readonly name: string,\n        private count: number,\n        protected scale: number = 3,\n    ) {}\n}\n"
+        ));
+        assert!(source_looks_typescript(
+            "class Box { constructor(public value = 1) {} }"
+        ));
+        assert!(source_looks_typescript("declare const FOO: number; 1 + 2;"));
+        assert!(source_looks_typescript(
+            "declare namespace Legacy { export function ping(): void; }\n42;"
+        ));
+        assert!(source_looks_typescript(
+            "class C {\n    private readonly id: string = 'a';\n}"
+        ));
+
+        // Plain JavaScript constructs using contextual/sloppy identifiers must stay JS
+        assert!(!source_looks_typescript("var public = 1; public = 2;"));
+        assert!(!source_looks_typescript(
+            "function f(public) { return public instanceof Object; }"
+        ));
+        assert!(!source_looks_typescript(
+            "function g(private, obj) { return private in obj; }"
+        ));
+        assert!(!source_looks_typescript(
+            "class C { readonly = 1; public() { return this.readonly; } }"
+        ));
+        assert!(!source_looks_typescript(
+            "function declare(x) { return x; } declare(42);"
         ));
     }
 

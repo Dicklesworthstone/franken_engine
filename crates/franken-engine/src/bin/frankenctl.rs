@@ -19619,8 +19619,8 @@ fn react_usage() -> String {
         "",
         "notes:",
         "  react compile executes shipped JSX/TSX capability rows and emits native pipeline output;",
-        "  react build --target client compiles bounded ESM and strict CommonJS graphs to browser assets;",
-        "  external runtime providers require explicit --external mappings. SSR/hydration fail closed.",
+        "  react build compiles bounded ESM and strict CommonJS graphs to client assets, native SSR HTML, or paired hydration handoffs;",
+        "  external runtime providers require explicit --external mappings.",
         "  react doctor consumes a machine-readable mismatch catalog and emits support guidance",
         "  for unsupported React product surfaces.",
     ]
@@ -19663,7 +19663,7 @@ fn react_build_usage() -> String {
         "  Literal import('./module') calls join the bounded graph and retain lazy ESM execution.",
         "  JSON ESM imports require type: 'json'; CommonJS JSON requires share the same data value.",
         "  Sloppy CommonJS, computed/aliased loading and synchronous ESM/external requires are rejected.",
-        "  Unsupported host APIs and other import options are rejected; SSR/hydration remain unsupported.",
+        "  Unsupported host APIs and other import options are rejected; client, native SSR, and paired hydration targets are supported.",
     ]
     .join("\n")
 }

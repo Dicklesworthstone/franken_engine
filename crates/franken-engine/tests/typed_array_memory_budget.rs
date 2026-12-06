@@ -361,10 +361,17 @@ fn typed_array_from_mapper_allocations_include_the_collected_source() {
         // allocation (262_144 + 1 * slots) must share one ceiling, including
         // for a custom destination: a 1-element source fits under
         // 262_144 + 2 * slots, while a 4096-element source is refused inside
-        // the mapper and succeeds once the extra slot carrier is budgeted.
+        // the mapper and succeeds once the extra slot carrier plus the two
+        // 4096-byte Uint8Array backing stores (source + destination) are budgeted.
+        let backing = 2 * 4096_u64;
         check(&control, &["mapper", "1"], 262_144 + 2 * slots, false);
         check(&source, &["mapper"], 262_144 + 2 * slots, true);
-        check(&source, &["mapper", "4096"], 262_144 + 3 * slots, false);
+        check(
+            &source,
+            &["mapper", "4096"],
+            262_144 + 3 * slots + backing,
+            false,
+        );
     }
 }
 

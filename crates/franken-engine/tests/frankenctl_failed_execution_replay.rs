@@ -289,7 +289,7 @@ fn instruction_budget_failure_replays_the_partial_clock_randomness_and_console_t
     let dir = directory("instructions");
     fs::write(
         dir.join("budget.js"),
-        "console.log('prefix', Date.now(), Math.random()); while (true) {}",
+        "console.log('prefix', Date.now(), Math.random(), performance.now(), performance.now()); while (true) {}",
     )
     .expect("source");
     let output = cli(
@@ -312,11 +312,37 @@ fn instruction_budget_failure_replays_the_partial_clock_randomness_and_console_t
     );
     let path = dir.join("failure.json");
     let report = failure_report(&output, &path);
-    assert!(report["replay_input"]["execution"]["error"]["BudgetExhausted"].is_object());
+    let execution = &report["replay_input"]["execution"];
+    assert!(execution["error"]["BudgetExhausted"].is_object());
     assert_eq!(report["replay_input"]["clock_epoch_ms"], 12345000);
+    let console_entries = execution["console_output"]
+        .as_array()
+        .expect("captured partial console output");
+    assert_eq!(console_entries.len(), 1);
+    let message = console_entries[0]["message"]
+        .as_str()
+        .expect("console message");
+    let parts: Vec<&str> = message.split_whitespace().collect();
+    assert_eq!(parts.len(), 5, "unexpected console line: {message}");
+    assert_eq!(parts[0], "prefix");
+    let observed_clock_ms: u64 = parts[1].parse().expect("Date.now() virtual clock ms");
+    assert!(
+        (12345000..12346000).contains(&observed_clock_ms),
+        "Date.now() should advance from --clock-epoch 12345000, got {observed_clock_ms}"
+    );
+    let observed_random: f64 = parts[2].parse().expect("Math.random() value");
+    assert!((0.0..1.0).contains(&observed_random));
+    assert!(
+        execution["randomness_transcript"]["deterministic_witness"]["event_count"]
+            .as_u64()
+            .expect("folded deterministic witness count")
+            >= 2
+    );
     let replayed = assert_exact_replay(&replay(&dir, &path, &report, true));
     assert_eq!(replayed["evidence_authenticated"], true);
-    assert!(replayed["event_count"].as_u64().expect("events") >= 2);
+    let event_count = replayed["event_count"].as_u64().expect("events");
+    assert!(event_count >= 2);
+    assert_eq!(replayed["replayed_events"].as_u64(), Some(event_count));
 }
 
 #[test]

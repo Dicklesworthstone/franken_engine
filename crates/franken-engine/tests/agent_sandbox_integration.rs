@@ -352,8 +352,8 @@ fn host_budget_manifest(budget: AgentHostIoBudget) -> (AgentSandboxManifest, std
         .extend(
             [RuntimeCapability::FsRead, RuntimeCapability::FsWrite].map(|capability| {
                 AgentToolGrant {
-                    tool_name: capability.as_str().to_string(),
-                    capability_tag: capability.as_str().to_string(),
+                    tool_name: capability.to_string(),
+                    capability_tag: capability.to_string(),
                     description: None,
                 }
             }),
@@ -616,8 +616,8 @@ fn journal_manifest() -> (
             RuntimeCapability::NetworkEgress,
         ]
         .map(|capability| AgentToolGrant {
-            tool_name: capability.as_str().to_string(),
-            capability_tag: capability.as_str().to_string(),
+            tool_name: capability.to_string(),
+            capability_tag: capability.to_string(),
             description: None,
         }),
     );
@@ -635,7 +635,7 @@ fn agent_host_effect_journal_preflights_every_host_family_in_both_lanes() {
         for source in [
             "require('fs').readFileSync('input.txt', 'utf8');",
             "require('fs').writeFileSync('blocked.txt', 'must not be written');",
-            "require('crypto').randomBytes(8);",
+            "const crypto = require('crypto'); crypto.randomBytes(8);",
             "fetch('http://127.0.0.1:9/');",
         ] {
             for (limits, expected) in [
@@ -785,8 +785,9 @@ fn agent_host_effect_journal_projects_exact_legacy_transcript_and_replays_offlin
     std::fs::write(root.join("input.txt"), b"original input").unwrap();
     let package = manifest
         .to_extension_package(
-            "const fs = require('fs'); fs.writeFileSync('output.txt', 'recorded'); \
-             fs.readFileSync('input.txt', 'utf8'); require('crypto').randomBytes(8);"
+            "const fs = require('fs'); const crypto = require('crypto'); \
+             fs.writeFileSync('output.txt', 'recorded'); \
+             fs.readFileSync('input.txt', 'utf8'); crypto.randomBytes(8);"
                 .into(),
             Some(INPUT_PATH.into()),
             "test",

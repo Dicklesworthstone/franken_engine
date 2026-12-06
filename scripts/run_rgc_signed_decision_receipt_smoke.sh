@@ -163,10 +163,50 @@ main() {
 
     # Persist captured receipt JSON locally (needed when remote RCH worker wrote
     # to its own workspace filesystem) so local structure/schema checks run on
-    # the exact emitted artifact.
+    # the exact emitted artifact. Under `rch exec`, remote stdout is streamed on
+    # stderr alongside RCH logs, leaving `gen_stdout` empty; in that case decode
+    # the exact JSON object emitted after `VERIFIED_ON_DISK:` fail-closed.
     local receipt_json="${ARTIFACT_DIR}/receipt.json"
-    if [[ ! -f "${receipt_json}" ]]; then
-        cp "${gen_stdout}" "${receipt_json}"
+    if [[ ! -s "${receipt_json}" ]]; then
+        if [[ -s "${gen_stdout}" ]]; then
+            cp "${gen_stdout}" "${receipt_json}"
+        else
+            python3 - "${gen_stderr}" "${receipt_json}" <<'PY'
+import json, pathlib, re, sys
+
+stderr_text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
+out_path = pathlib.Path(sys.argv[2])
+m = re.search(
+    r"VERIFIED_ON_DISK:\s+receipt_id=(\S+)\s+path=\S+\s+signer=([0-9a-f]{64})\s+tamper_rejected=true",
+    stderr_text,
+)
+if not m:
+    sys.stderr.write("error: VERIFIED_ON_DISK marker not found in stderr log\n")
+    sys.exit(1)
+expected_receipt_id, expected_signer = m.group(1), m.group(2)
+decoder = json.JSONDecoder()
+pos = stderr_text.find("{")
+while pos != -1:
+    try:
+        obj, _ = decoder.raw_decode(stderr_text, pos)
+        if (
+            isinstance(obj, dict)
+            and obj.get("schema_version") == "franken-engine.signed-decision-receipt.v1"
+            and obj.get("receipt_id") == expected_receipt_id
+            and isinstance(obj.get("signature_bundle"), dict)
+            and obj["signature_bundle"].get("public_key_hex") == expected_signer
+        ):
+            out_path.write_text(json.dumps(obj, indent=2) + "\n", encoding="utf-8")
+            sys.exit(0)
+    except json.JSONDecodeError:
+        pass
+    pos = stderr_text.find("{", pos + 1)
+sys.stderr.write(
+    f"error: no signed-decision-receipt JSON matching receipt_id={expected_receipt_id} signer={expected_signer}\n"
+)
+sys.exit(1)
+PY
+        fi
     fi
 
     # Step 2: Verify receipt JSON structure & cryptographic field formats.

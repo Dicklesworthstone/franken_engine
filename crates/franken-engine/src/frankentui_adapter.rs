@@ -4067,6 +4067,547 @@ fn compute_expected_value_score_millionths(input: &ReplacementOpportunityInput) 
         .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
 }
 
+/// Real `/dp/frankentui` (`ftui`) headless frame-buffer renderer and
+/// interactive `Model`/`App` operator dashboard surface (`ADR-0003`,
+/// `bd-rc-2026-11-11-epic-g2vrp.21`).
+///
+/// Gated behind opt-in `sibling-tui` so default/standalone CLI builds remain
+/// lean and zero `crossterm` enters the dependency graph.
+#[cfg(feature = "sibling-tui")]
+pub mod ftui_surface {
+    use std::fmt;
+
+    use ftui::layout::Rect;
+    use ftui::widgets::Widget;
+    use ftui::widgets::block::Block;
+    use ftui::widgets::borders::Borders;
+    use ftui::widgets::paragraph::Paragraph;
+    use ftui::{Buffer, Cmd, Frame, GraphemePool, PackedRgba, Style};
+    pub use ftui::{Event, KeyCode, KeyEvent, KeyEventKind, Model, Modifiers};
+    use serde::{Deserialize, Serialize};
+
+    use super::{AdapterEnvelope, AdapterStream, FrankentuiViewPayload};
+    use crate::hash_tiers::ContentHash;
+
+    pub const FRANKENTUI_FRAME_SNAPSHOT_SCHEMA_VERSION: &str =
+        "franken-engine.frankentui-frame-snapshot.v1";
+
+    /// Minimum readable operator terminal viewport dimensions.
+    pub const MIN_FRAME_WIDTH: u16 = 24;
+    pub const MIN_FRAME_HEIGHT: u16 = 8;
+
+    /// Typed fail-closed error for `/dp/frankentui` rendering and runtime operations.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum FrankentuiRenderError {
+        InvalidDimensions { width: u16, height: u16 },
+        EmptyEnvelopeSet,
+        RuntimeError { detail: String },
+    }
+
+    impl fmt::Display for FrankentuiRenderError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self {
+                Self::InvalidDimensions { width, height } => write!(
+                    f,
+                    "frankentui viewport {width}x{height} below minimum {MIN_FRAME_WIDTH}x{MIN_FRAME_HEIGHT}"
+                ),
+                Self::EmptyEnvelopeSet => {
+                    f.write_str("frankentui operator dashboard requires at least one envelope")
+                }
+                Self::RuntimeError { detail } => {
+                    write!(f, "frankentui interactive runtime error: {detail}")
+                }
+            }
+        }
+    }
+
+    impl std::error::Error for FrankentuiRenderError {}
+
+    /// Deterministic headless `ftui::Buffer` frame snapshot with canonical hash
+    /// and JSONL serialization for replay/CI verification.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct FrankentuiFrameSnapshot {
+        pub schema_version: String,
+        pub trace_id: String,
+        pub panel: AdapterStream,
+        pub width: u16,
+        pub height: u16,
+        pub active_panel_index: usize,
+        pub scroll_offset: u16,
+        pub replay_cursor: usize,
+        pub lines: Vec<String>,
+        pub frame_hash: String,
+        pub verdict: String,
+    }
+
+    impl FrankentuiFrameSnapshot {
+        /// Serialize this snapshot as a single deterministic JSONL record.
+        pub fn to_jsonl(&self) -> Result<String, serde_json::Error> {
+            serde_json::to_string(self)
+        }
+    }
+
+    fn validate_dimensions(width: u16, height: u16) -> Result<(), FrankentuiRenderError> {
+        if width < MIN_FRAME_WIDTH || height < MIN_FRAME_HEIGHT {
+            return Err(FrankentuiRenderError::InvalidDimensions { width, height });
+        }
+        Ok(())
+    }
+
+    fn extract_buffer_lines(buffer: &Buffer, pool: &GraphemePool) -> Vec<String> {
+        let mut lines = Vec::with_capacity(usize::from(buffer.height()));
+        for y in 0..buffer.height() {
+            let mut row = String::with_capacity(usize::from(buffer.width()));
+            for x in 0..buffer.width() {
+                if let Some(cell) = buffer.get(x, y) {
+                    if let Some(ch) = cell.content.as_char() {
+                        row.push(ch);
+                    } else if let Some(gid) = cell.content.grapheme_id() {
+                        if let Some(text) = pool.get(gid) {
+                            row.push_str(text);
+                        } else {
+                            row.push(' ');
+                        }
+                    } else if !cell.content.is_continuation() {
+                        row.push(' ');
+                    }
+                }
+            }
+            lines.push(row.trim_end().to_string());
+        }
+        lines
+    }
+
+    fn hash_frame(width: u16, height: u16, lines: &[String]) -> String {
+        let mut canonical = Vec::new();
+        canonical.extend_from_slice(&width.to_be_bytes());
+        canonical.extend_from_slice(&height.to_be_bytes());
+        canonical.extend_from_slice(&(lines.len() as u64).to_be_bytes());
+        for line in lines {
+            canonical.extend_from_slice(&(line.len() as u64).to_be_bytes());
+            canonical.extend_from_slice(line.as_bytes());
+        }
+        ContentHash::compute(&canonical).to_hex()
+    }
+
+    fn panel_title(envelope: &AdapterEnvelope) -> String {
+        let stream_label = match envelope.stream {
+            AdapterStream::IncidentReplay => "Incident Replay",
+            AdapterStream::PolicyExplanation => "Policy Explanation",
+            AdapterStream::ControlDashboard => "Control Dashboard",
+            AdapterStream::ControlPlaneInvariantsDashboard => "Control-Plane Invariants",
+            AdapterStream::FlowDecisionDashboard => "Flow & IFC Decisions",
+            AdapterStream::CapabilityDeltaDashboard => "Capability Delta",
+            AdapterStream::ReplacementProgressDashboard => "Replacement Progress",
+            AdapterStream::ProofSpecializationLineageDashboard => "Proof & Specialization",
+            AdapterStream::SimilarIncidents => "Similar Incidents",
+        };
+        format!(
+            " FrankenEngine :: {stream_label} [trace={}] ",
+            envelope.trace_id
+        )
+    }
+
+    fn format_envelope_body(envelope: &AdapterEnvelope, replay_cursor: usize) -> String {
+        let mut out = Vec::new();
+        out.push(format!(
+            "schema=v{} decision={} policy={} ts_ms={}",
+            envelope.schema_version,
+            envelope.decision_id.as_deref().unwrap_or("-"),
+            envelope.policy_id.as_deref().unwrap_or("-"),
+            envelope.generated_at_unix_ms
+        ));
+        match &envelope.payload {
+            FrankentuiViewPayload::IncidentReplay(view) => {
+                out.push(format!(
+                    "scenario={} deterministic={} status={:?} events={}",
+                    view.scenario_name,
+                    view.deterministic,
+                    view.replay_status,
+                    view.events.len()
+                ));
+                let bounded_cursor = if view.events.is_empty() {
+                    0
+                } else {
+                    replay_cursor.min(view.events.len() - 1)
+                };
+                for (idx, ev) in view.events.iter().enumerate() {
+                    let marker = if idx == bounded_cursor { ">" } else { " " };
+                    let err = ev.error_code.as_deref().unwrap_or("ok");
+                    out.push(format!(
+                        "{marker} #{:03} [{}] {} -> {} ({err})",
+                        ev.sequence, ev.component, ev.event, ev.outcome
+                    ));
+                }
+            }
+            FrankentuiViewPayload::PolicyExplanation(card) => {
+                out.push(format!(
+                    "action={} confidence_m={} expected_loss_m={}",
+                    card.selected_action, card.confidence_millionths, card.expected_loss_millionths
+                ));
+                for cand in &card.action_candidates {
+                    out.push(format!(
+                        "  candidate={} loss_m={}",
+                        cand.action, cand.expected_loss_millionths
+                    ));
+                }
+                for driver in &card.key_drivers {
+                    out.push(format!(
+                        "  driver={} contrib_m={}",
+                        driver.name, driver.contribution_millionths
+                    ));
+                }
+            }
+            FrankentuiViewPayload::ControlDashboard(dash) => {
+                out.push(format!(
+                    "cluster={} zone={} epoch={} mode={}",
+                    dash.cluster, dash.zone, dash.security_epoch, dash.runtime_mode
+                ));
+                out.push(format!(
+                    "metrics={} extensions={} incident_types={}",
+                    dash.metrics.len(),
+                    dash.extension_rows.len(),
+                    dash.incident_counts.len()
+                ));
+                for metric in &dash.metrics {
+                    out.push(format!(
+                        "  metric={} value={} unit={}",
+                        metric.metric, metric.value, metric.unit
+                    ));
+                }
+            }
+            FrankentuiViewPayload::ControlPlaneInvariantsDashboard(inv) => {
+                out.push(format!(
+                    "cluster={} zone={} mode={} evidence={} alert_rules={}",
+                    inv.cluster,
+                    inv.zone,
+                    inv.runtime_mode,
+                    inv.evidence_stream.len(),
+                    inv.alert_rules.len()
+                ));
+                out.push(format!(
+                    "obligations={} regions={} cancellations={} safe_modes={}",
+                    inv.obligation_rows.len(),
+                    inv.region_rows.len(),
+                    inv.cancellation_events.len(),
+                    inv.safe_mode_activations.len()
+                ));
+            }
+            FrankentuiViewPayload::FlowDecisionDashboard(flow) => {
+                out.push(format!(
+                    "cluster={} zone={} epoch={} blocked={} declass={} proofs={} alerts={}",
+                    flow.cluster,
+                    flow.zone,
+                    flow.security_epoch,
+                    flow.blocked_flows.len(),
+                    flow.declassification_history.len(),
+                    flow.confinement_proofs.len(),
+                    flow.alert_indicators.len()
+                ));
+            }
+            FrankentuiViewPayload::CapabilityDeltaDashboard(cap) => {
+                out.push(format!(
+                    "cluster={} zone={} epoch={} current={} proposed={} escrow={} alerts={}",
+                    cap.cluster,
+                    cap.zone,
+                    cap.security_epoch,
+                    cap.current_capability_rows.len(),
+                    cap.proposed_minimal_rows.len(),
+                    cap.escrow_event_feed.len(),
+                    cap.alert_indicators.len()
+                ));
+            }
+            FrankentuiViewPayload::ReplacementProgressDashboard(repl) => {
+                out.push(format!(
+                    "cluster={} zone={} epoch={} slots={} blocked={} rollbacks={}",
+                    repl.cluster,
+                    repl.zone,
+                    repl.security_epoch,
+                    repl.slot_status_overview.len(),
+                    repl.blocked_promotions.len(),
+                    repl.rollback_events.len()
+                ));
+                for row in &repl.slot_status_overview {
+                    out.push(format!(
+                        "  slot={} kind={} status={} health={}",
+                        row.slot_id, row.slot_kind, row.promotion_status, row.health
+                    ));
+                }
+            }
+            FrankentuiViewPayload::ProofSpecializationLineageDashboard(proof) => {
+                out.push(format!(
+                    "cluster={} zone={} epoch={} proofs={} active_specs={} invalidations={} fallbacks={}",
+                    proof.cluster,
+                    proof.zone,
+                    proof.security_epoch,
+                    proof.proof_inventory.len(),
+                    proof.active_specializations.len(),
+                    proof.invalidation_feed.len(),
+                    proof.fallback_events.len()
+                ));
+            }
+            FrankentuiViewPayload::SimilarIncidents(sim) => {
+                out.push(format!(
+                    "ref_incident={} scenario={} matches={}",
+                    sim.reference_incident_id,
+                    sim.reference_scenario,
+                    sim.similar_incidents.len()
+                ));
+                for entry in &sim.similar_incidents {
+                    out.push(format!(
+                        "  match={} scenario={}",
+                        entry.incident_id, entry.scenario_name
+                    ));
+                }
+            }
+        }
+        out.join("\n")
+    }
+
+    fn render_panel_to_frame(
+        envelope: &AdapterEnvelope,
+        panel_idx: usize,
+        total_panels: usize,
+        scroll_offset: u16,
+        replay_cursor: usize,
+        frame: &mut Frame<'_>,
+    ) {
+        let width = frame.buffer.width();
+        let height = frame.buffer.height();
+        let footer_h = u16::from(height >= 4);
+        let main_rect = Rect::new(0, 0, width, height.saturating_sub(footer_h));
+        let title = panel_title(envelope);
+        let body = format_envelope_body(envelope, replay_cursor);
+
+        let block = Block::new()
+            .borders(Borders::ALL)
+            .title(&title)
+            .border_style(Style::new().fg(PackedRgba::rgb(0, 205, 205)));
+        let paragraph = Paragraph::new(body).block(block).scroll((scroll_offset, 0));
+        paragraph.render(main_rect, frame);
+
+        if footer_h > 0 {
+            let footer_rect = Rect::new(0, height - 1, width, 1);
+            let footer_text = format!(
+                "panel {}/{} | Tab/Arrows: switch | j/k: scroll/step | q/Esc: quit",
+                panel_idx + 1,
+                total_panels.max(1)
+            );
+            Paragraph::new(footer_text)
+                .style(Style::new().fg(PackedRgba::rgb(128, 128, 128)))
+                .render(footer_rect, frame);
+        }
+    }
+
+    /// Render a single [`AdapterEnvelope`] into a deterministic headless
+    /// `ftui::Buffer` and return its hashed [`FrankentuiFrameSnapshot`].
+    pub fn render_envelope_to_buffer(
+        envelope: &AdapterEnvelope,
+        width: u16,
+        height: u16,
+    ) -> Result<FrankentuiFrameSnapshot, FrankentuiRenderError> {
+        validate_dimensions(width, height)?;
+        let mut pool = GraphemePool::new();
+        let mut frame = Frame::new(width, height, &mut pool);
+        render_panel_to_frame(envelope, 0, 1, 0, 0, &mut frame);
+        let lines = extract_buffer_lines(&frame.buffer, frame.pool);
+        let frame_hash = hash_frame(width, height, &lines);
+        Ok(FrankentuiFrameSnapshot {
+            schema_version: FRANKENTUI_FRAME_SNAPSHOT_SCHEMA_VERSION.to_string(),
+            trace_id: envelope.trace_id.clone(),
+            panel: envelope.stream.clone(),
+            width,
+            height,
+            active_panel_index: 0,
+            scroll_offset: 0,
+            replay_cursor: 0,
+            lines,
+            frame_hash,
+            verdict: "ok".to_string(),
+        })
+    }
+
+    /// Message type for [`OperatorDashboardApp`], directly convertible from
+    /// `ftui::Event` so it runs identically in headless tests and native TTY.
+    #[derive(Debug, Clone)]
+    pub enum OperatorDashboardMsg {
+        NextPanel,
+        PrevPanel,
+        ScrollDown,
+        ScrollUp,
+        Quit,
+        Noop,
+    }
+
+    impl From<Event> for OperatorDashboardMsg {
+        fn from(event: Event) -> Self {
+            match event {
+                Event::Key(KeyEvent {
+                    code,
+                    kind: KeyEventKind::Press | KeyEventKind::Repeat,
+                    ..
+                }) => match code {
+                    KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => Self::NextPanel,
+                    KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => Self::PrevPanel,
+                    KeyCode::Down | KeyCode::Char('j') => Self::ScrollDown,
+                    KeyCode::Up | KeyCode::Char('k') => Self::ScrollUp,
+                    KeyCode::Char('q') | KeyCode::Escape => Self::Quit,
+                    _ => Self::Noop,
+                },
+                _ => Self::Noop,
+            }
+        }
+    }
+
+    /// Interactive `/dp/frankentui` [`Model`] rendering one or more
+    /// [`AdapterEnvelope`] operator panels with replay stepping and scrolling.
+    #[derive(Debug, Clone)]
+    pub struct OperatorDashboardApp {
+        envelopes: Vec<AdapterEnvelope>,
+        active_panel: usize,
+        scroll_offset: u16,
+        replay_cursor: usize,
+        should_quit: bool,
+    }
+
+    impl OperatorDashboardApp {
+        /// Construct a dashboard app over a non-empty list of adapter envelopes.
+        pub fn new(envelopes: Vec<AdapterEnvelope>) -> Result<Self, FrankentuiRenderError> {
+            if envelopes.is_empty() {
+                return Err(FrankentuiRenderError::EmptyEnvelopeSet);
+            }
+            Ok(Self {
+                envelopes,
+                active_panel: 0,
+                scroll_offset: 0,
+                replay_cursor: 0,
+                should_quit: false,
+            })
+        }
+
+        pub fn active_panel_index(&self) -> usize {
+            self.active_panel
+        }
+
+        pub fn scroll_offset(&self) -> u16 {
+            self.scroll_offset
+        }
+
+        pub fn replay_cursor(&self) -> usize {
+            self.replay_cursor
+        }
+
+        pub fn should_quit(&self) -> bool {
+            self.should_quit
+        }
+
+        /// Render the current interactive state headlessly into an `ftui::Buffer`.
+        pub fn render_snapshot(
+            &self,
+            width: u16,
+            height: u16,
+        ) -> Result<FrankentuiFrameSnapshot, FrankentuiRenderError> {
+            validate_dimensions(width, height)?;
+            let mut pool = GraphemePool::new();
+            let mut frame = Frame::new(width, height, &mut pool);
+            self.view(&mut frame);
+            let lines = extract_buffer_lines(&frame.buffer, frame.pool);
+            let frame_hash = hash_frame(width, height, &lines);
+            let active = &self.envelopes[self.active_panel];
+            Ok(FrankentuiFrameSnapshot {
+                schema_version: FRANKENTUI_FRAME_SNAPSHOT_SCHEMA_VERSION.to_string(),
+                trace_id: active.trace_id.clone(),
+                panel: active.stream.clone(),
+                width,
+                height,
+                active_panel_index: self.active_panel,
+                scroll_offset: self.scroll_offset,
+                replay_cursor: self.replay_cursor,
+                lines,
+                frame_hash,
+                verdict: if self.should_quit { "quit" } else { "ok" }.to_string(),
+            })
+        }
+
+        /// Launch the interactive native Unix TTY application via `ftui::App`
+        /// (zero `crossterm` dependency; uses FrankenTUI's native `ftui-tty`).
+        #[cfg(unix)]
+        pub fn run_interactive(self) -> Result<(), FrankentuiRenderError> {
+            ftui::App::new(self)
+                .run()
+                .map_err(|err| FrankentuiRenderError::RuntimeError {
+                    detail: err.to_string(),
+                })
+        }
+
+        fn active_replay_len(&self) -> usize {
+            match &self.envelopes[self.active_panel].payload {
+                FrankentuiViewPayload::IncidentReplay(view) => view.events.len(),
+                _ => 0,
+            }
+        }
+    }
+
+    impl Model for OperatorDashboardApp {
+        type Message = OperatorDashboardMsg;
+
+        fn update(&mut self, msg: Self::Message) -> Cmd<Self::Message> {
+            match msg {
+                OperatorDashboardMsg::NextPanel => {
+                    self.active_panel = (self.active_panel + 1) % self.envelopes.len();
+                    self.scroll_offset = 0;
+                    self.replay_cursor = 0;
+                    Cmd::none()
+                }
+                OperatorDashboardMsg::PrevPanel => {
+                    self.active_panel = if self.active_panel == 0 {
+                        self.envelopes.len() - 1
+                    } else {
+                        self.active_panel - 1
+                    };
+                    self.scroll_offset = 0;
+                    self.replay_cursor = 0;
+                    Cmd::none()
+                }
+                OperatorDashboardMsg::ScrollDown => {
+                    let replay_len = self.active_replay_len();
+                    if replay_len > 0 && self.replay_cursor + 1 < replay_len {
+                        self.replay_cursor += 1;
+                    } else {
+                        self.scroll_offset = self.scroll_offset.saturating_add(1);
+                    }
+                    Cmd::none()
+                }
+                OperatorDashboardMsg::ScrollUp => {
+                    if self.replay_cursor > 0 {
+                        self.replay_cursor -= 1;
+                    } else {
+                        self.scroll_offset = self.scroll_offset.saturating_sub(1);
+                    }
+                    Cmd::none()
+                }
+                OperatorDashboardMsg::Quit => {
+                    self.should_quit = true;
+                    Cmd::quit()
+                }
+                OperatorDashboardMsg::Noop => Cmd::none(),
+            }
+        }
+
+        fn view(&self, frame: &mut Frame) {
+            let envelope = &self.envelopes[self.active_panel];
+            render_panel_to_frame(
+                envelope,
+                self.active_panel,
+                self.envelopes.len(),
+                self.scroll_offset,
+                self.replay_cursor,
+                frame,
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

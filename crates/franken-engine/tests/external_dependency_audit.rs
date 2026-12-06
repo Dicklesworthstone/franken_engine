@@ -150,6 +150,8 @@ fn dependency_isolation_contract_documents_registry_backed_surface() {
         ("sibling-persistence", true),
         ("sibling-service-api", true),
         ("sibling-dataframes", false),
+        ("sibling-tui", false),
+        ("sibling-lab", false),
     ] {
         assert!(
             feature_gates
@@ -191,6 +193,8 @@ fn dependency_isolation_contract_documents_registry_backed_surface() {
         ("fp-columnar", "sibling-dataframes", "crates.io", "0.2.0"),
         ("fp-index", "sibling-dataframes", "crates.io", "0.2.0"),
         ("fp-types", "sibling-dataframes", "crates.io", "0.2.0"),
+        ("ftui", "sibling-tui", "crates.io", "0.11.1"),
+        ("asupersync", "sibling-lab", "crates.io", "0.5.0"),
     ];
     assert_eq!(
         dependencies.len(),
@@ -344,6 +348,8 @@ fn dependency_isolation_contract_matches_workspace_feature_gates() {
                 ("fp-types", Some("0.2.0"), None),
             ],
         ),
+        ("sibling-tui", false, &[("ftui", Some("0.11.1"), None)]),
+        ("sibling-lab", false, &[("asupersync", Some("0.5.0"), None)]),
     ];
 
     for &(feature, should_be_default, dependencies) in expected_gates {

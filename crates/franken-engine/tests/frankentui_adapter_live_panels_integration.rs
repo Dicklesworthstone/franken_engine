@@ -398,3 +398,236 @@ fn all_three_panels_integrate_in_runtime_scenario() {
         Some("fs_capability_policy_v3")
     );
 }
+
+#[cfg(feature = "sibling-tui")]
+#[test]
+fn ftui_headless_buffer_snapshots_render_operator_panels_deterministically_g2vrp_21() {
+    use frankenengine_engine::frankentui_adapter::ftui_surface::{
+        FRANKENTUI_FRAME_SNAPSHOT_SCHEMA_VERSION, FrankentuiRenderError, render_envelope_to_buffer,
+    };
+
+    let replay_view = IncidentReplayView::snapshot(
+        "trace-ftui-001",
+        "guardplane-containment-replay",
+        vec![
+            ReplayEventView::new(
+                1,
+                "guardplane",
+                "posterior_update",
+                "elevated",
+                1_700_000_001,
+            ),
+            ReplayEventView::new(
+                2,
+                "containment",
+                "quarantine_applied",
+                "contained",
+                1_700_000_002,
+            ),
+        ],
+    );
+    let replay_env = AdapterEnvelope::new(
+        "trace-ftui-001",
+        1_700_000_002,
+        AdapterStream::IncidentReplay,
+        UpdateKind::Snapshot,
+        FrankentuiViewPayload::IncidentReplay(replay_view),
+    )
+    .with_decision_context("dec-ftui-001", "policy-ftui-v1");
+
+    let policy_view = PolicyExplanationCardView::from_partial(PolicyExplanationPartial {
+        decision_id: "dec-ftui-001".into(),
+        policy_id: "policy-ftui-v1".into(),
+        selected_action: "quarantine".into(),
+        confidence_millionths: Some(980_000),
+        expected_loss_millionths: Some(45_000),
+        action_candidates: vec![
+            ActionCandidateView {
+                action: "allow".into(),
+                expected_loss_millionths: 910_000,
+            },
+            ActionCandidateView {
+                action: "quarantine".into(),
+                expected_loss_millionths: 45_000,
+            },
+        ],
+        key_drivers: vec![DriverView {
+            name: "secret_to_egress_taint".into(),
+            contribution_millionths: 870_000,
+        }],
+    });
+    let policy_env = AdapterEnvelope::new(
+        "trace-ftui-001",
+        1_700_000_002,
+        AdapterStream::PolicyExplanation,
+        UpdateKind::Snapshot,
+        FrankentuiViewPayload::PolicyExplanation(policy_view),
+    )
+    .with_decision_context("dec-ftui-001", "policy-ftui-v1");
+
+    let mut incident_counts = BTreeMap::new();
+    incident_counts.insert("quarantine".to_string(), 2);
+    let control_view = ControlDashboardView::from_partial(ControlDashboardPartial {
+        cluster: "prod-west".into(),
+        zone: "zone-a".into(),
+        security_epoch: Some(7),
+        runtime_mode: "strict".into(),
+        metrics: vec![DashboardMetricView {
+            metric: "e_process_max".into(),
+            value: 142,
+            unit: "milli".into(),
+        }],
+        extension_rows: vec![ExtensionStatusRow {
+            extension_id: "ext-untrusted-01".into(),
+            state: "quarantined".into(),
+            trust_level: "low".into(),
+        }],
+        incident_counts,
+    });
+    let control_env = AdapterEnvelope::new(
+        "trace-ftui-001",
+        1_700_000_002,
+        AdapterStream::ControlDashboard,
+        UpdateKind::Snapshot,
+        FrankentuiViewPayload::ControlDashboard(control_view),
+    );
+
+    // Undersized viewports fail closed cleanly.
+    let err = render_envelope_to_buffer(&replay_env, 10, 4)
+        .expect_err("viewport below minimum must fail closed");
+    assert!(matches!(
+        err,
+        FrankentuiRenderError::InvalidDimensions { .. }
+    ));
+
+    // Render all panels headlessly into real ftui::Buffer grids and verify
+    // deterministic frame hashes, rendered borders/text, and structured JSONL.
+    let mut hashes = Vec::new();
+    for (env, expected_text) in [
+        (&replay_env, "guardplane-containment-replay"),
+        (&policy_env, "action=quarantine"),
+        (&control_env, "cluster=prod-west"),
+    ] {
+        let snap1 = render_envelope_to_buffer(env, 96, 18).expect("first headless render");
+        let snap2 = render_envelope_to_buffer(env, 96, 18).expect("repeat headless render");
+        assert_eq!(
+            snap1, snap2,
+            "same envelope + viewport must be byte-identical"
+        );
+        assert_eq!(
+            snap1.schema_version,
+            FRANKENTUI_FRAME_SNAPSHOT_SCHEMA_VERSION
+        );
+        assert_eq!(snap1.lines.len(), 18);
+        assert_eq!(snap1.frame_hash.len(), 64);
+        assert_eq!(snap1.verdict, "ok");
+
+        let joined = snap1.lines.join("\n");
+        assert!(
+            joined.contains("FrankenEngine ::"),
+            "rendered ftui frame must include bordered title bar, got:\n{joined}"
+        );
+        assert!(
+            joined.contains(expected_text),
+            "rendered ftui frame must contain `{expected_text}`, got:\n{joined}"
+        );
+
+        let jsonl = snap1.to_jsonl().expect("snapshot JSONL");
+        let parsed: serde_json::Value = serde_json::from_str(&jsonl).expect("valid JSONL");
+        assert_eq!(
+            parsed["frame_hash"].as_str(),
+            Some(snap1.frame_hash.as_str())
+        );
+        assert_eq!(parsed["verdict"].as_str(), Some("ok"));
+        hashes.push(snap1.frame_hash);
+    }
+    assert_ne!(hashes[0], hashes[1]);
+    assert_ne!(hashes[1], hashes[2]);
+}
+
+#[cfg(feature = "sibling-tui")]
+#[test]
+fn ftui_operator_dashboard_model_handles_keyboard_navigation_replay_stepping_and_quit_g2vrp_21() {
+    use frankenengine_engine::frankentui_adapter::ftui_surface::{
+        Event, FrankentuiRenderError, KeyCode, KeyEvent, KeyEventKind, Model, Modifiers,
+        OperatorDashboardApp, OperatorDashboardMsg,
+    };
+
+    assert!(matches!(
+        OperatorDashboardApp::new(vec![]),
+        Err(FrankentuiRenderError::EmptyEnvelopeSet)
+    ));
+
+    let replay_env = AdapterEnvelope::new(
+        "trace-nav-001",
+        1_700_000_010,
+        AdapterStream::IncidentReplay,
+        UpdateKind::Snapshot,
+        FrankentuiViewPayload::IncidentReplay(IncidentReplayView::snapshot(
+            "trace-nav-001",
+            "replay-step-drill",
+            vec![
+                ReplayEventView::new(1, "parser", "parse_ok", "ok", 1_700_000_010),
+                ReplayEventView::new(2, "ifc", "sink_blocked", "denied", 1_700_000_011),
+                ReplayEventView::new(3, "guardplane", "contained", "quarantine", 1_700_000_012),
+            ],
+        )),
+    );
+    let policy_env = AdapterEnvelope::new(
+        "trace-nav-001",
+        1_700_000_012,
+        AdapterStream::PolicyExplanation,
+        UpdateKind::Snapshot,
+        FrankentuiViewPayload::PolicyExplanation(PolicyExplanationCardView::from_partial(
+            PolicyExplanationPartial {
+                decision_id: "dec-nav-001".into(),
+                policy_id: "policy-nav-v1".into(),
+                selected_action: "quarantine".into(),
+                confidence_millionths: Some(950_000),
+                expected_loss_millionths: Some(50_000),
+                action_candidates: vec![],
+                key_drivers: vec![],
+            },
+        )),
+    );
+
+    let key = |code: KeyCode| {
+        OperatorDashboardMsg::from(Event::Key(KeyEvent {
+            code,
+            modifiers: Modifiers::NONE,
+            kind: KeyEventKind::Press,
+        }))
+    };
+
+    let mut app = OperatorDashboardApp::new(vec![replay_env, policy_env]).expect("create app");
+    let snap_initial = app.render_snapshot(96, 16).expect("initial frame");
+    assert_eq!(snap_initial.active_panel_index, 0);
+    assert_eq!(snap_initial.replay_cursor, 0);
+    assert!(snap_initial.lines.join("\n").contains("> #001"));
+
+    // Step replay cursor down with 'j' -> moves '>' to event #002 and changes frame_hash.
+    let _ = app.update(key(KeyCode::Char('j')));
+    let snap_step1 = app.render_snapshot(96, 16).expect("stepped frame");
+    assert_eq!(snap_step1.replay_cursor, 1);
+    assert!(snap_step1.lines.join("\n").contains("> #002"));
+    assert_ne!(snap_step1.frame_hash, snap_initial.frame_hash);
+
+    // Step replay cursor back up with Up -> restores initial frame_hash identically.
+    let _ = app.update(key(KeyCode::Up));
+    let snap_back = app.render_snapshot(96, 16).expect("restored frame");
+    assert_eq!(snap_back.frame_hash, snap_initial.frame_hash);
+
+    // Switch panel with Tab -> moves to PolicyExplanation panel 2/2.
+    let _ = app.update(key(KeyCode::Tab));
+    let snap_panel2 = app.render_snapshot(96, 16).expect("panel 2 frame");
+    assert_eq!(snap_panel2.active_panel_index, 1);
+    assert!(snap_panel2.lines.join("\n").contains("Policy Explanation"));
+    assert!(snap_panel2.lines.join("\n").contains("panel 2/2"));
+
+    // Quit with 'q' -> marks should_quit and emits quit verdict in snapshot.
+    assert!(!app.should_quit());
+    let _ = app.update(key(KeyCode::Char('q')));
+    assert!(app.should_quit());
+    let snap_quit = app.render_snapshot(96, 16).expect("quit frame");
+    assert_eq!(snap_quit.verdict, "quit");
+}

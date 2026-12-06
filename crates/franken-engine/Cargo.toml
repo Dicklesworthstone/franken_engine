@@ -4820,6 +4820,16 @@ sibling-dataframes = [
     "dep:fp-index",
     "dep:fp-types",
 ]
+# frankentui operator TUI renderer and interactive Model/App surface (ADR-0003).
+# Opt-in (`default = false`) with `default-features = false` + native Unix TTY
+# backend so headless CLI builds stay lean and zero `crossterm` enters the graph.
+sibling-tui = [
+    "governance-surfaces",
+    "dep:ftui",
+]
+# asupersync / frankenlab deterministic multi-seed LabRuntime exploration
+# (Plan §8.4 / §14). Opt-in (`default = false`) using the locked 0.5.0 crate.
+sibling-lab = ["dep:asupersync"]
 certified_rewrite_optimizer_integration = []
 native-capsule-fixed-probe = [
     "dep:franken-native-capsule-worker",
@@ -4952,6 +4962,8 @@ fp-frame = { version = "0.2.0", optional = true }
 fp-columnar = { version = "0.2.0", optional = true }
 fp-index = { version = "0.2.0", optional = true }
 fp-types = { version = "0.2.0", optional = true }
+ftui = { version = "0.11.1", default-features = false, features = ["runtime", "native-backend"], optional = true }
+asupersync = { version = "0.5.0", optional = true }
 # Bonawitz 2017 secure aggregation primitive (T.3). The QQ.2 protocol module
 # (`secure_aggregation.rs`) wraps this vetted sibling crate rather than inlining
 # ad-hoc cryptography.

@@ -41,6 +41,20 @@
         "fp-index",
         "fp-types"
       ]
+    },
+    {
+      "feature": "sibling-tui",
+      "default_enabled": false,
+      "enables_dependencies": [
+        "ftui"
+      ]
+    },
+    {
+      "feature": "sibling-lab",
+      "default_enabled": false,
+      "enables_dependencies": [
+        "asupersync"
+      ]
     }
   ],
   "dependencies": [
@@ -237,6 +251,45 @@
       ],
       "imported_symbols": [
         "Scalar"
+      ]
+    },
+    {
+      "dependency_key": "ftui",
+      "crate_module": "ftui",
+      "source_kind": "crates.io",
+      "version_requirement": "0.11.1",
+      "feature_gate": "sibling-tui",
+      "approved_boundary_files": [
+        "crates/franken-engine/src/frankentui_adapter.rs"
+      ],
+      "imported_symbols": [
+        "App",
+        "Buffer",
+        "Cmd",
+        "Event",
+        "Frame",
+        "GraphemePool",
+        "KeyCode",
+        "KeyEvent",
+        "Model",
+        "Style",
+        "Widget"
+      ]
+    },
+    {
+      "dependency_key": "asupersync",
+      "crate_module": "asupersync",
+      "source_kind": "crates.io",
+      "version_requirement": "0.5.0",
+      "feature_gate": "sibling-lab",
+      "approved_boundary_files": [
+        "crates/franken-engine/src/lab_runtime.rs"
+      ],
+      "imported_symbols": [
+        "Budget",
+        "LabConfig",
+        "LabRuntime",
+        "Outcome"
       ]
     }
   ],

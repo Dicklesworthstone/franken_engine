@@ -482,6 +482,483 @@ pub fn replay_transcript(transcript: &ScheduleTranscript) -> Vec<LabEvent> {
     rt.finalize().events
 }
 
+/// Real `asupersync::lab::LabRuntime` deterministic multi-seed schedule,
+/// cancellation, guardplane containment, and `anti_entropy` exploration
+/// runner (`Plan §8.4 / §14`, `bd-rc-2026-11-11-epic-g2vrp.21`).
+///
+/// Gated behind opt-in `sibling-lab` reusing the locked `asupersync = "0.5.0"`
+/// crate aligned with `franken-kernel`/`franken-decision`/`franken-evidence`.
+#[cfg(feature = "sibling-lab")]
+pub mod asupersync_lab {
+    use std::collections::BTreeMap;
+    use std::fmt;
+    use std::sync::{Arc, Mutex};
+
+    use asupersync::cx::Cx;
+    use asupersync::lab::{LabConfig, LabRuntime as UpstreamLabRuntime};
+    use asupersync::runtime::yield_now;
+    use asupersync::types::{Budget, CancelReason};
+    use serde::{Deserialize, Serialize};
+
+    use crate::anti_entropy::ReconcileConfig;
+    use crate::execution_orchestrator::{
+        ExecutionOrchestrator, ExtensionPackage, OrchestratorConfig,
+    };
+    use crate::hash_tiers::ContentHash;
+    use crate::storage_adapter::StoreKind;
+
+    pub const ASUPERSYNC_LAB_SEED_SCHEMA_VERSION: &str =
+        "franken-engine.asupersync-lab-seed-outcome.v1";
+
+    /// Deterministic multi-seed scenario executed on the real upstream
+    /// `asupersync::lab::LabRuntime`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum AsupersyncLabScenario {
+        /// Multi-task child region cancelled mid-flight via `cancel_request`,
+        /// verifying cooperative `Cx::checkpoint` unwind and zero leaks.
+        CooperativeCancellation,
+        /// Concurrent JS execution vs guardplane containment/revocation race
+        /// under deterministic lab task scheduling.
+        GuardplaneContainmentRace,
+        /// Two real `ExecutionOrchestrator` peers executing real JS in
+        /// separate lab-scheduled tasks and converging via `anti_entropy`.
+        AntiEntropyPeerConvergence,
+        /// Deterministic light-chaos fault injection (`LabConfig::with_light_chaos`)
+        /// over concurrent region tasks verifying quiescence and oracle health.
+        ChaosFaultInjection,
+    }
+
+    impl fmt::Display for AsupersyncLabScenario {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self {
+                Self::CooperativeCancellation => f.write_str("cooperative_cancellation"),
+                Self::GuardplaneContainmentRace => f.write_str("guardplane_containment_race"),
+                Self::AntiEntropyPeerConvergence => f.write_str("anti_entropy_peer_convergence"),
+                Self::ChaosFaultInjection => f.write_str("chaos_fault_injection"),
+            }
+        }
+    }
+
+    /// Structured per-seed verdict emitted by [`run_asupersync_lab_seed`].
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct AsupersyncLabSeedOutcome {
+        pub schema_version: String,
+        pub seed: u64,
+        pub scenario: AsupersyncLabScenario,
+        pub interleaving_digest: String,
+        pub trace_fingerprint: u64,
+        pub event_hash: u64,
+        pub schedule_hash: u64,
+        pub steps_executed: u64,
+        pub quiescent: bool,
+        pub oracles_passed: bool,
+        pub invariant_ok: bool,
+        pub outcome: String,
+    }
+
+    impl AsupersyncLabSeedOutcome {
+        /// Serialize this seed verdict as a deterministic JSONL line.
+        pub fn to_jsonl(&self) -> Result<String, serde_json::Error> {
+            serde_json::to_string(self)
+        }
+    }
+
+    fn lab_interleaving_digest(
+        seed: u64,
+        scenario: AsupersyncLabScenario,
+        trace_fingerprint: u64,
+        event_hash: u64,
+        schedule_hash: u64,
+        steps_total: u64,
+        trace_log: &[String],
+    ) -> String {
+        let mut canonical = Vec::new();
+        canonical.extend_from_slice(&seed.to_be_bytes());
+        let scenario_str = scenario.to_string();
+        canonical.extend_from_slice(&(scenario_str.len() as u64).to_be_bytes());
+        canonical.extend_from_slice(scenario_str.as_bytes());
+        canonical.extend_from_slice(&trace_fingerprint.to_be_bytes());
+        canonical.extend_from_slice(&event_hash.to_be_bytes());
+        canonical.extend_from_slice(&schedule_hash.to_be_bytes());
+        canonical.extend_from_slice(&steps_total.to_be_bytes());
+        canonical.extend_from_slice(&(trace_log.len() as u64).to_be_bytes());
+        for entry in trace_log {
+            canonical.extend_from_slice(&(entry.len() as u64).to_be_bytes());
+            canonical.extend_from_slice(entry.as_bytes());
+        }
+        ContentHash::compute(&canonical).to_hex()
+    }
+
+    fn simple_lab_package(id: &str, source: &str) -> ExtensionPackage {
+        ExtensionPackage {
+            extension_id: id.to_string(),
+            source: source.to_string(),
+            source_file: None,
+            module_root: None,
+            capabilities: Vec::new(),
+            version: "1.0.0".to_string(),
+            metadata: BTreeMap::new(),
+        }
+    }
+
+    /// Execute one deterministic seed of `scenario` on a fresh upstream
+    /// `asupersync::lab::LabRuntime` and return its structured verdict.
+    pub fn run_asupersync_lab_seed(
+        seed: u64,
+        scenario: AsupersyncLabScenario,
+    ) -> AsupersyncLabSeedOutcome {
+        let mut config = LabConfig::new(seed).panic_on_leak(false);
+        if matches!(scenario, AsupersyncLabScenario::ChaosFaultInjection) {
+            config = config.with_light_chaos();
+        }
+        let mut lab = UpstreamLabRuntime::new(config);
+        let root = lab.state.create_root_region(Budget::INFINITE);
+        let trace_log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+        match scenario {
+            AsupersyncLabScenario::CooperativeCancellation => {
+                let child = lab
+                    .state
+                    .create_child_region(root, Budget::INFINITE)
+                    .expect("create child region");
+                let cancelled_count = Arc::new(Mutex::new(0usize));
+                for worker_idx in 0..3usize {
+                    let log = Arc::clone(&trace_log);
+                    let cancelled = Arc::clone(&cancelled_count);
+                    let (tid, _handle) = lab
+                        .state
+                        .create_task(child, Budget::INFINITE, async move {
+                            for tick in 0..6usize {
+                                if let Some(cx) = Cx::current()
+                                    && cx.checkpoint().is_err()
+                                {
+                                    if let Ok(mut c) = cancelled.lock() {
+                                        *c += 1;
+                                    }
+                                    if let Ok(mut l) = log.lock() {
+                                        l.push(format!("worker-{worker_idx}:cancelled@{tick}"));
+                                    }
+                                    return;
+                                }
+                                if let Ok(mut l) = log.lock() {
+                                    l.push(format!("worker-{worker_idx}:step@{tick}"));
+                                }
+                                yield_now().await;
+                            }
+                            if let Ok(mut l) = log.lock() {
+                                l.push(format!("worker-{worker_idx}:completed"));
+                            }
+                        })
+                        .expect("create cancellation worker task");
+                    lab.scheduler.lock().schedule(tid, 0);
+                }
+                let pre_steps = 1 + (seed % 4);
+                for _ in 0..pre_steps {
+                    lab.step_for_test();
+                }
+                let (to_schedule, wakes) = lab
+                    .state
+                    .cancel_request(child, &CancelReason::user("lab_cancel_drill"), None)
+                    .into_parts();
+                {
+                    let mut sched = lab.scheduler.lock();
+                    for (tid, prio) in to_schedule {
+                        sched.schedule(tid, prio);
+                    }
+                }
+                wakes.dispatch();
+                let report = lab.run_until_quiescent_with_report();
+                let observed_cancels = cancelled_count.lock().map(|g| *g).unwrap_or(0);
+                let log_snapshot = trace_log.lock().map(|g| g.clone()).unwrap_or_default();
+                let oracles_passed = report.oracle_report.all_passed()
+                    && report.invariant_violations.is_empty()
+                    && report.temporal_invariant_failures.is_empty();
+                let scenario_ok = report.quiescent && oracles_passed && observed_cancels >= 1;
+                let detail = format!(
+                    "cancelled_tasks={observed_cancels},pre_steps={pre_steps},quiescent={}",
+                    report.quiescent
+                );
+                let digest = lab_interleaving_digest(
+                    seed,
+                    scenario,
+                    report.trace_fingerprint,
+                    report.trace_certificate.event_hash,
+                    report.trace_certificate.schedule_hash,
+                    report.steps_total,
+                    &log_snapshot,
+                );
+                AsupersyncLabSeedOutcome {
+                    schema_version: ASUPERSYNC_LAB_SEED_SCHEMA_VERSION.to_string(),
+                    seed,
+                    scenario,
+                    interleaving_digest: digest,
+                    trace_fingerprint: report.trace_fingerprint,
+                    event_hash: report.trace_certificate.event_hash,
+                    schedule_hash: report.trace_certificate.schedule_hash,
+                    steps_executed: report.steps_total,
+                    quiescent: report.quiescent,
+                    oracles_passed,
+                    invariant_ok: scenario_ok,
+                    outcome: if scenario_ok {
+                        format!("pass:{detail}")
+                    } else {
+                        format!("fail:{detail}")
+                    },
+                }
+            }
+            AsupersyncLabScenario::GuardplaneContainmentRace => {
+                let contained = Arc::new(Mutex::new(false));
+                let exec_value = Arc::new(Mutex::new(String::new()));
+                {
+                    let log = Arc::clone(&trace_log);
+                    let flag = Arc::clone(&contained);
+                    let (tid, _handle) = lab
+                        .state
+                        .create_task(root, Budget::INFINITE, async move {
+                            yield_now().await;
+                            if let Ok(mut g) = flag.lock() {
+                                *g = true;
+                            }
+                            if let Ok(mut l) = log.lock() {
+                                l.push("guardplane:containment_armed".to_string());
+                            }
+                        })
+                        .expect("create guardplane task");
+                    lab.scheduler.lock().schedule(tid, 0);
+                }
+                {
+                    let log = Arc::clone(&trace_log);
+                    let out = Arc::clone(&exec_value);
+                    let (tid, _handle) = lab
+                        .state
+                        .create_task(root, Budget::INFINITE, async move {
+                            let mut orch = ExecutionOrchestrator::new_lab(OrchestratorConfig {
+                                trace_id_prefix: format!("lab-gp-{seed}"),
+                                ..OrchestratorConfig::default()
+                            });
+                            yield_now().await;
+                            let pkg = simple_lab_package(
+                                &format!("gp-ext-{seed}"),
+                                &format!("{} + 7", seed % 100),
+                            );
+                            if let Ok(res) = orch.execute(&pkg) {
+                                if let Ok(mut v) = out.lock() {
+                                    *v = res.execution_value.clone();
+                                }
+                                if let Ok(mut l) = log.lock() {
+                                    l.push(format!("exec:{}", res.execution_value));
+                                }
+                            }
+                        })
+                        .expect("create executor task");
+                    lab.scheduler.lock().schedule(tid, 0);
+                }
+                let report = lab.run_until_quiescent_with_report();
+                let armed = contained.lock().map(|g| *g).unwrap_or(false);
+                let expected = format!("{}", (seed % 100) + 7);
+                let got = exec_value.lock().map(|g| g.clone()).unwrap_or_default();
+                let log_snapshot = trace_log.lock().map(|g| g.clone()).unwrap_or_default();
+                let oracles_passed = report.oracle_report.all_passed()
+                    && report.invariant_violations.is_empty()
+                    && report.temporal_invariant_failures.is_empty();
+                let scenario_ok = report.quiescent && oracles_passed && armed && got == expected;
+                let detail = format!("armed={armed},value={got},expected={expected}");
+                let digest = lab_interleaving_digest(
+                    seed,
+                    scenario,
+                    report.trace_fingerprint,
+                    report.trace_certificate.event_hash,
+                    report.trace_certificate.schedule_hash,
+                    report.steps_total,
+                    &log_snapshot,
+                );
+                AsupersyncLabSeedOutcome {
+                    schema_version: ASUPERSYNC_LAB_SEED_SCHEMA_VERSION.to_string(),
+                    seed,
+                    scenario,
+                    interleaving_digest: digest,
+                    trace_fingerprint: report.trace_fingerprint,
+                    event_hash: report.trace_certificate.event_hash,
+                    schedule_hash: report.trace_certificate.schedule_hash,
+                    steps_executed: report.steps_total,
+                    quiescent: report.quiescent,
+                    oracles_passed,
+                    invariant_ok: scenario_ok,
+                    outcome: if scenario_ok {
+                        format!("pass:{detail}")
+                    } else {
+                        format!("fail:{detail}")
+                    },
+                }
+            }
+            AsupersyncLabScenario::AntiEntropyPeerConvergence => {
+                let peer_a = Arc::new(Mutex::new(ExecutionOrchestrator::new_lab(
+                    OrchestratorConfig {
+                        trace_id_prefix: format!("lab-a-{seed}"),
+                        ..OrchestratorConfig::default()
+                    },
+                )));
+                let peer_b = Arc::new(Mutex::new(ExecutionOrchestrator::new_lab(
+                    OrchestratorConfig {
+                        trace_id_prefix: format!("lab-b-{seed}"),
+                        ..OrchestratorConfig::default()
+                    },
+                )));
+                for (tag, peer, expr) in [
+                    ("a", Arc::clone(&peer_a), format!("{} * 2", (seed % 50) + 1)),
+                    ("b", Arc::clone(&peer_b), format!("{} * 3", (seed % 50) + 1)),
+                ] {
+                    let log = Arc::clone(&trace_log);
+                    let (tid, _handle) = lab
+                        .state
+                        .create_task(root, Budget::INFINITE, async move {
+                            yield_now().await;
+                            if let Ok(mut guard) = peer.lock() {
+                                let pkg = simple_lab_package(&format!("ae-{tag}-{seed}"), &expr);
+                                if let Ok(res) = guard.execute(&pkg)
+                                    && let Ok(mut l) = log.lock()
+                                {
+                                    l.push(format!("peer-{tag}:{}", res.execution_value));
+                                }
+                            }
+                        })
+                        .expect("create anti-entropy peer task");
+                    lab.scheduler.lock().schedule(tid, 0);
+                }
+                let report = lab.run_until_quiescent_with_report();
+                let (sync_ok, detail) = match (peer_a.lock(), peer_b.lock()) {
+                    (Ok(mut a), Ok(mut b)) => match a.reconcile_store_with_peer(
+                        StoreKind::ReplayIndex,
+                        &mut b,
+                        "lab-peer-b",
+                        ReconcileConfig::default(),
+                    ) {
+                        Ok(sync_report) => {
+                            let ok = !sync_report.fallback_triggered
+                                && !sync_report.fetched_keys.is_empty()
+                                && !sync_report.sent_keys.is_empty();
+                            (
+                                ok,
+                                format!(
+                                    "fetched={},sent={},fallback={}",
+                                    sync_report.fetched_keys.len(),
+                                    sync_report.sent_keys.len(),
+                                    sync_report.fallback_triggered
+                                ),
+                            )
+                        }
+                        Err(err) => (false, format!("sync_error={err}")),
+                    },
+                    _ => (false, "mutex_poisoned".to_string()),
+                };
+                let log_snapshot = trace_log.lock().map(|g| g.clone()).unwrap_or_default();
+                let oracles_passed = report.oracle_report.all_passed()
+                    && report.invariant_violations.is_empty()
+                    && report.temporal_invariant_failures.is_empty();
+                let scenario_ok = report.quiescent && oracles_passed && sync_ok;
+                let digest = lab_interleaving_digest(
+                    seed,
+                    scenario,
+                    report.trace_fingerprint,
+                    report.trace_certificate.event_hash,
+                    report.trace_certificate.schedule_hash,
+                    report.steps_total,
+                    &log_snapshot,
+                );
+                AsupersyncLabSeedOutcome {
+                    schema_version: ASUPERSYNC_LAB_SEED_SCHEMA_VERSION.to_string(),
+                    seed,
+                    scenario,
+                    interleaving_digest: digest,
+                    trace_fingerprint: report.trace_fingerprint,
+                    event_hash: report.trace_certificate.event_hash,
+                    schedule_hash: report.trace_certificate.schedule_hash,
+                    steps_executed: report.steps_total,
+                    quiescent: report.quiescent,
+                    oracles_passed,
+                    invariant_ok: scenario_ok,
+                    outcome: if scenario_ok {
+                        format!("pass:{detail}")
+                    } else {
+                        format!("fail:{detail}")
+                    },
+                }
+            }
+            AsupersyncLabScenario::ChaosFaultInjection => {
+                let completed = Arc::new(Mutex::new(0usize));
+                for worker_idx in 0..4usize {
+                    let log = Arc::clone(&trace_log);
+                    let done = Arc::clone(&completed);
+                    let (tid, _handle) = lab
+                        .state
+                        .create_task(root, Budget::INFINITE, async move {
+                            for step in 0..3usize {
+                                if let Ok(mut l) = log.lock() {
+                                    l.push(format!("chaos-{worker_idx}:{step}"));
+                                }
+                                yield_now().await;
+                            }
+                            if let Ok(mut d) = done.lock() {
+                                *d += 1;
+                            }
+                        })
+                        .expect("create chaos task");
+                    lab.scheduler.lock().schedule(tid, 0);
+                }
+                let report = lab.run_until_quiescent_with_report();
+                let finished = completed.lock().map(|g| *g).unwrap_or(0);
+                let log_snapshot = trace_log.lock().map(|g| g.clone()).unwrap_or_default();
+                let oracles_passed = report.oracle_report.all_passed()
+                    && report.invariant_violations.is_empty()
+                    && report.temporal_invariant_failures.is_empty();
+                let scenario_ok = report.quiescent && oracles_passed && finished == 4;
+                let detail = format!("completed={finished}/4,chaos=light");
+                let digest = lab_interleaving_digest(
+                    seed,
+                    scenario,
+                    report.trace_fingerprint,
+                    report.trace_certificate.event_hash,
+                    report.trace_certificate.schedule_hash,
+                    report.steps_total,
+                    &log_snapshot,
+                );
+                AsupersyncLabSeedOutcome {
+                    schema_version: ASUPERSYNC_LAB_SEED_SCHEMA_VERSION.to_string(),
+                    seed,
+                    scenario,
+                    interleaving_digest: digest,
+                    trace_fingerprint: report.trace_fingerprint,
+                    event_hash: report.trace_certificate.event_hash,
+                    schedule_hash: report.trace_certificate.schedule_hash,
+                    steps_executed: report.steps_total,
+                    quiescent: report.quiescent,
+                    oracles_passed,
+                    invariant_ok: scenario_ok,
+                    outcome: if scenario_ok {
+                        format!("pass:{detail}")
+                    } else {
+                        format!("fail:{detail}")
+                    },
+                }
+            }
+        }
+    }
+
+    /// Run a deterministic sweep across `seeds` on the real upstream
+    /// `asupersync::lab::LabRuntime`.
+    pub fn run_asupersync_lab_seed_sweep(
+        seeds: &[u64],
+        scenario: AsupersyncLabScenario,
+    ) -> Vec<AsupersyncLabSeedOutcome> {
+        seeds
+            .iter()
+            .copied()
+            .map(|seed| run_asupersync_lab_seed(seed, scenario))
+            .collect()
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------

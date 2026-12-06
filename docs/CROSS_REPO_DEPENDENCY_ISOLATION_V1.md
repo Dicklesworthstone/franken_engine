@@ -16,6 +16,10 @@ feature gates:
   `fb15fa5025cfdc23ab99344db5e2a4939dbcf38e` (package version `0.4.4`)
 - dataframes: `fp-io`, `fp-frame`, `fp-columnar`, `fp-index`, `fp-types` at `0.2.0`
   (opt-in via `sibling-dataframes`, off by default so Arrow/Parquet stay out of core runtime builds)
+- operator TUI: `ftui` at `0.11.1` (`default-features = false`, `runtime` + `native-backend`,
+  zero `crossterm`; opt-in via `sibling-tui`, off by default so headless CLI builds stay lean)
+- deterministic lab runtime: `asupersync` at `0.5.0` (opt-in via `sibling-lab`, off by default,
+  reusing the locked 0.5.0 release aligned with `franken-kernel`/`franken-decision`/`franken-evidence`)
 
 These dependencies are optional at the Cargo layer, enabled by default through
 four explicit feature gates, and consumed as registry crates or an immutable

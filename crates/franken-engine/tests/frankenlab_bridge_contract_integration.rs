@@ -833,3 +833,100 @@ fn integration_seam_status_ordering() {
     assert!(SeamStatus::Clean < SeamStatus::Warning);
     assert!(SeamStatus::Warning < SeamStatus::ReleaseBlocked);
 }
+
+#[cfg(feature = "sibling-lab")]
+#[test]
+fn asupersync_lab_100_seed_exploration_verifies_cancellation_containment_and_anti_entropy_g2vrp_21()
+{
+    use frankenengine_engine::lab_runtime::asupersync_lab::{
+        ASUPERSYNC_LAB_SEED_SCHEMA_VERSION, AsupersyncLabScenario, run_asupersync_lab_seed,
+        run_asupersync_lab_seed_sweep,
+    };
+
+    // 1. Full 100-seed sweep across cooperative Cx cancellation on real
+    //    upstream asupersync::lab::LabRuntime, emitting structured JSONL.
+    let cancel_seeds: Vec<u64> = (0..100).collect();
+    let cancel_outcomes = run_asupersync_lab_seed_sweep(
+        &cancel_seeds,
+        AsupersyncLabScenario::CooperativeCancellation,
+    );
+    assert_eq!(cancel_outcomes.len(), 100);
+    let mut jsonl_lines = Vec::with_capacity(100);
+    for outcome in &cancel_outcomes {
+        assert_eq!(outcome.schema_version, ASUPERSYNC_LAB_SEED_SCHEMA_VERSION);
+        assert!(
+            outcome.quiescent,
+            "seed {} must reach quiescence: {outcome:?}",
+            outcome.seed
+        );
+        assert!(
+            outcome.oracles_passed,
+            "seed {} must pass all LabRuntime oracles: {outcome:?}",
+            outcome.seed
+        );
+        assert!(
+            outcome.invariant_ok,
+            "seed {} invariant must hold: {outcome:?}",
+            outcome.seed
+        );
+        assert_eq!(outcome.interleaving_digest.len(), 64);
+        let line = outcome.to_jsonl().expect("valid JSONL");
+        let parsed: serde_json::Value = serde_json::from_str(&line).expect("parse JSONL");
+        assert_eq!(parsed["seed"].as_u64(), Some(outcome.seed));
+        assert_eq!(
+            parsed["interleaving_digest"].as_str(),
+            Some(outcome.interleaving_digest.as_str())
+        );
+        assert_eq!(parsed["invariant_ok"].as_bool(), Some(true));
+        jsonl_lines.push(line);
+    }
+    assert_eq!(jsonl_lines.len(), 100);
+
+    // 2. Deterministic replay proof: re-running same seeds produces byte-identical
+    //    trace fingerprints and interleaving digests.
+    for replay_seed in [0u64, 7, 42, 99] {
+        let rerun =
+            run_asupersync_lab_seed(replay_seed, AsupersyncLabScenario::CooperativeCancellation);
+        assert_eq!(
+            rerun, cancel_outcomes[replay_seed as usize],
+            "same seed {replay_seed} must replay identically on upstream LabRuntime"
+        );
+    }
+
+    // 3. Guardplane containment race + real JS execution across 10 seeds.
+    let gp_seeds: Vec<u64> = (0..10).collect();
+    let gp_outcomes =
+        run_asupersync_lab_seed_sweep(&gp_seeds, AsupersyncLabScenario::GuardplaneContainmentRace);
+    for outcome in &gp_outcomes {
+        assert!(outcome.quiescent && outcome.oracles_passed && outcome.invariant_ok);
+    }
+    assert_eq!(
+        run_asupersync_lab_seed(3, AsupersyncLabScenario::GuardplaneContainmentRace)
+            .interleaving_digest,
+        gp_outcomes[3].interleaving_digest
+    );
+
+    // 4. Multi-peer anti_entropy O(Delta) convergence under LabRuntime scheduling.
+    let ae_seeds: Vec<u64> = (0..8).collect();
+    let ae_outcomes =
+        run_asupersync_lab_seed_sweep(&ae_seeds, AsupersyncLabScenario::AntiEntropyPeerConvergence);
+    for outcome in &ae_outcomes {
+        assert!(
+            outcome.quiescent && outcome.oracles_passed && outcome.invariant_ok,
+            "anti-entropy lab seed {} failed: {outcome:?}",
+            outcome.seed
+        );
+    }
+
+    // 5. Light-chaos fault-injection sweep across 25 seeds.
+    let chaos_seeds: Vec<u64> = (0..25).collect();
+    let chaos_outcomes =
+        run_asupersync_lab_seed_sweep(&chaos_seeds, AsupersyncLabScenario::ChaosFaultInjection);
+    for outcome in &chaos_outcomes {
+        assert!(
+            outcome.quiescent && outcome.oracles_passed && outcome.invariant_ok,
+            "chaos lab seed {} failed: {outcome:?}",
+            outcome.seed
+        );
+    }
+}

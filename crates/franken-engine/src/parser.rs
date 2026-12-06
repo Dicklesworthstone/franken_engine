@@ -3898,9 +3898,18 @@ fn merge_logical_lines(text: &str) -> Vec<LogicalLine> {
     merge_logical_lines_with(text, true)
 }
 
+/// Whether `source_tail` is a complete quoted module specifier with no
+/// trailing `with` clause or extra tokens — ready to accept an optional
+/// `WithClause` (`with { ... }`) on the next line (ES2025 16.2.2 / 16.2.3).
+fn module_specifier_awaits_with_clause(source_tail: &str) -> bool {
+    let trimmed = source_tail.trim();
+    module_quoted_token_end(trimmed).is_some_and(|end| end == trimmed.len())
+}
+
 /// A line terminator is ordinary trivia between the parts of a static module
 /// declaration. In particular, a closed named export list can still acquire
-/// a FromClause, but a completed module request ends before the next statement.
+/// a FromClause, and a completed module specifier without a trailing semicolon
+/// or `WithClause` can still acquire a `with { ... }` clause on the next line.
 fn module_clause_continues(previous: &str, next: &str) -> bool {
     if previous == "export" || previous == "import" {
         return true;
@@ -3908,7 +3917,7 @@ fn module_clause_continues(previous: &str, next: &str) -> bool {
     let body = if starts_import_declaration(previous) {
         let body = previous["import".len()..].trim_start();
         if body.starts_with(['\'', '"']) {
-            return false;
+            return starts_with_keyword(next, "with") && module_specifier_awaits_with_clause(body);
         }
         body
     } else if starts_export_declaration(previous) {
@@ -3920,11 +3929,27 @@ fn module_clause_continues(previous: &str, next: &str) -> bool {
             let Some(close) = module_specifier_list_close(list) else {
                 return false;
             };
-            return match list[close + 1..].trim() {
-                "" => starts_with_keyword(next, "from"),
-                "from" => next.starts_with(['\'', '"']),
-                _ => false,
-            };
+            let trailing = list[close + 1..].trim();
+            if trailing.is_empty() {
+                return starts_with_keyword(next, "from");
+            }
+            if trailing == "from" {
+                return next.starts_with(['\'', '"']);
+            }
+            if let Some(source_raw) = trailing
+                .strip_prefix("from")
+                .filter(|after| {
+                    after
+                        .chars()
+                        .next()
+                        .is_none_or(|ch| !is_identifier_continue(ch))
+                })
+                .map(str::trim_start)
+            {
+                return starts_with_keyword(next, "with")
+                    && module_specifier_awaits_with_clause(source_raw);
+            }
+            return false;
         }
         if !body.starts_with('*') {
             return false;
@@ -3933,15 +3958,18 @@ fn module_clause_continues(previous: &str, next: &str) -> bool {
     } else {
         return false;
     };
+    if let Some((_, source_raw)) = split_import_from(body) {
+        return starts_with_keyword(next, "with")
+            && module_specifier_awaits_with_clause(source_raw);
+    }
     // Handles both the named/default import and namespace forms. A newline
     // after `*` or a comma already continues in the general line scanner.
-    (starts_with_keyword(next, "from")
+    starts_with_keyword(next, "from")
         || starts_with_keyword(next, "as")
         || next.starts_with(['\'', '"'])
         || body
             .strip_suffix("as")
-            .is_some_and(|head| head.trim_end().ends_with('*')))
-        && split_import_from(body).is_none()
+            .is_some_and(|head| head.trim_end().ends_with('*'))
 }
 
 /// [`merge_logical_lines`], skipping a `#!` first line only when `text` is

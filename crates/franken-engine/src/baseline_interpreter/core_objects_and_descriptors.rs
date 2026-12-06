@@ -2985,7 +2985,7 @@ impl InterpreterCore {
     }
 
     pub(super) fn zlib_constants(&mut self) -> Result<Value, InterpreterError> {
-        let constants = self.alloc_object_with_properties(&[
+        let entries = [
             ("Z_BEST_COMPRESSION", Value::Int(9)),
             ("Z_NO_COMPRESSION", Value::Int(0)),
             ("Z_DEFAULT_COMPRESSION", Value::Int(-1)),
@@ -3000,7 +3000,23 @@ impl InterpreterCore {
             ("BROTLI_MODE_FONT", Value::Int(2)),
             ("BROTLI_DEFAULT_QUALITY", Value::Int(11)),
             ("BROTLI_DEFAULT_WINDOW", Value::Int(22)),
-        ])?;
+        ];
+        let constants = self.alloc_object_with_properties(&entries)?;
+        // Node defines every zlib.constants entry as non-writable, enumerable,
+        // non-configurable so strict mutations throw TypeError and values remain
+        // immutable across both direct-lowering and `%zlib_module` consumers.
+        let readonly = PropertyAttributes {
+            writable: false,
+            enumerable: true,
+            configurable: false,
+        };
+        for (name, _) in entries {
+            self.set_own_property_attributes(
+                constants,
+                &RuntimePropertyKey::String(JsString::from(name)),
+                readonly,
+            )?;
+        }
         Ok(Value::Object(constants))
     }
 

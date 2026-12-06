@@ -148,6 +148,39 @@ fn quoted_delimiters_decoded_keys_comments_and_unknown_types_are_preserved() {
 }
 
 #[test]
+fn multiline_with_clauses_continue_all_static_module_forms_without_merging_completed_statements() {
+    for source in [
+        "import 'pkg'\nwith { type: 'json' };",
+        "import 'pkg'\n/* comment */\nwith { type: 'json' };",
+        "import data from 'pkg'\nwith {\n  type: 'json',\n};",
+        "import * as ns from 'pkg'\nwith\n{ type: 'json' };",
+        "export * from 'pkg'\nwith { type: 'json' };",
+        "export * as ns from 'pkg'\nwith { type: 'json' };",
+        "export { default as data } from 'pkg'\nwith { type: 'json' };",
+        "export{default as data}from'pkg'\nwith{type:'json'};",
+    ] {
+        let tree = parse(source);
+        let attrs = attributes(&tree);
+        assert_eq!(attrs.len(), 1, "{source}");
+        assert_eq!(attrs[0].get("type"), Some("json"), "{source}");
+    }
+
+    for invalid in [
+        "import 'pkg';\nwith { type: 'json' };",
+        "import 'pkg' with { type: 'json' }\nwith { type: 'css' };",
+        "export { a }\nwith { type: 'json' };",
+        "import 'pkg'\nwith (x) {};",
+    ] {
+        assert!(
+            CanonicalEs2020Parser
+                .parse(invalid, ParseGoal::Module)
+                .is_err(),
+            "must reject invalid multiline with clause: {invalid}"
+        );
+    }
+}
+
+#[test]
 fn malformed_attributes_and_decoded_duplicate_keys_are_syntax_errors() {
     for tail in [
         r#"with { type: 'json', "typ\u0065": 'json' }"#,

@@ -87,11 +87,12 @@ let local=require('zlib');local={gzipSync:function(x){return x;}};
 console.log(local.gzipSync('reassigned'));
 try{z.constants={};}catch(error){console.log(error instanceof TypeError);}
 try{z.constants.Z_BEST_COMPRESSION=1;}catch(error){console.log(error instanceof TypeError);}
+try{delete z.constants.Z_BEST_COMPRESSION;}catch(error){console.log(error instanceof TypeError);}
 try{z.unsupportedMethod('x');}catch(error){console.log(error instanceof TypeError);}
 console.log(z.constants.Z_BEST_COMPRESSION);
 console.log('ZLIB_VALUES_COMPLETE');
 "#),
-        "object function\nshadow\nreassigned\ntrue\ntrue\ntrue\n9\nZLIB_VALUES_COMPLETE"
+        "object function\nshadow\nreassigned\ntrue\ntrue\ntrue\ntrue\n9\nZLIB_VALUES_COMPLETE"
     );
 }
 

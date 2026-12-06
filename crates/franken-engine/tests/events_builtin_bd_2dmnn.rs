@@ -497,15 +497,29 @@ fn handled_error_emits_and_unhandled_error_throws_original_value() {
 }
 
 #[test]
-fn unused_events_require_remains_ambient_refused() {
+fn dynamic_and_unknown_events_require_remains_ambient_refused() {
+    // First-class literal `require('events')` and `events.once` are implemented
+    // via `%events_module` (`events_default_import_bd_9vouw_165`,
+    // `events_once_bd_asw4m_1`), while dynamic and unknown module loads must
+    // remain fail-closed with ambient authority refusal.
+    assert_eq!(
+        eval_console(
+            r#"
+            const events = require('events');
+            const { EventEmitter, once } = require('events');
+            console.log(typeof events, typeof once, events.EventEmitter === EventEmitter);
+            "#
+        ),
+        "function function true"
+    );
     for source in [
-        "const events = require('events'); console.log('unreachable');",
-        "const { EventEmitter, once } = require('events'); new EventEmitter(); console.log(once);",
+        "const name = 'events'; require(name); console.log('unreachable');",
+        "const unknown = require('events/unknown'); console.log(unknown);",
     ] {
         let error = eval_error(source);
         assert!(
             error.contains("ambient authority violation"),
-            "unsupported or unused require('events') must stay ambient-refused, got: {error}"
+            "dynamic or unknown require('events') must stay ambient-refused, got: {error}"
         );
     }
 }

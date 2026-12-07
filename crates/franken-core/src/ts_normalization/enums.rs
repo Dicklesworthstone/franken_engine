@@ -14,12 +14,12 @@ const MAX_RETAINED_CONSTANT_BYTES: usize = 1_048_576;
 const MAX_EMITTED_ENUM_BYTES: usize = 8_388_608;
 
 #[derive(Default)]
-pub(super) struct Budget {
+pub(super) struct EnumEmissionBudget {
     retained: usize,
     emitted: usize,
 }
 
-impl Budget {
+impl EnumEmissionBudget {
     fn replace(
         &mut self,
         constants: &mut Constants,
@@ -479,7 +479,7 @@ pub(super) struct Emission<'a> {
     pub(super) identifiers: &'a mut BTreeSet<String>,
     pub(super) serial: &'a mut usize,
     pub(super) namespace_scope: bool,
-    pub(super) budget: &'a mut Budget,
+    pub(super) budget: &'a mut EnumEmissionBudget,
 }
 
 pub(super) fn render(
@@ -580,11 +580,14 @@ pub(super) fn render(
 /// Lower enums wherever declarations can occur. Braced lexical scopes own
 /// their own enum bindings; merged declarations in one scope share one object.
 pub fn lower(source: &str) -> Result<String, &'static str> {
-    lower_with_budget(source, &mut Budget::default())
+    lower_with_budget(source, &mut EnumEmissionBudget::default())
 }
 
 /// Share the caller's expansion budget when lowering a namespace body.
-pub(super) fn lower_with_budget(source: &str, budget: &mut Budget) -> Result<String, &'static str> {
+pub(super) fn lower_with_budget(
+    source: &str,
+    budget: &mut EnumEmissionBudget,
+) -> Result<String, &'static str> {
     if !source.contains("enum") {
         return Ok(source.to_owned());
     }
@@ -796,7 +799,7 @@ mod tests {
 
     #[test]
     fn emitted_output_budget_is_cumulative_and_exact() {
-        let mut budget = Budget::default();
+        let mut budget = EnumEmissionBudget::default();
         budget.reserve_output(MAX_EMITTED_ENUM_BYTES - 1).unwrap();
         budget.reserve_output(1).unwrap();
         assert_eq!(budget.reserve_output(1), Err("enum emitted output budget"));

@@ -558,7 +558,7 @@ struct Lowering {
     next_scope: usize,
     enum_constants: BTreeMap<usize, super::enums::Constants>,
     enum_members: BTreeMap<usize, BTreeSet<String>>,
-    enum_budget: super::enums::Budget,
+    enum_budget: super::enums::EnumEmissionBudget,
 }
 
 impl Lowering {

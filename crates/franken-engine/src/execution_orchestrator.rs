@@ -2481,6 +2481,14 @@ pub struct ExecutionOrchestrator {
         crate::profiling::Profiler,
         crate::profiling::ProfileCollector,
     )>,
+    /// Deterministic safe-mode fallback flag (`--safe-mode`,
+    /// `bd-perf-v8-qjs-gap-closure-e3bf8.8`): forces `RegimeKind::SafeMode`,
+    /// disables Compact Tier-1 / Tier-B fast paths, and runs purely on the
+    /// deterministic Tier-R baseline interpreter.
+    safe_mode: bool,
+    /// Regime saved when `set_safe_mode(true)` overrides `adaptive_router.active_regime`,
+    /// so `set_safe_mode(false)` restores the prior router regime cleanly.
+    pre_safe_mode_regime: Option<RegimeKind>,
     /// Optional sandboxed host-I/O provider (+ recorder) installed into the
     /// interpreter lane so authorized host effects perform and record real I/O
     /// (bd-f5b04.2.7). `None` keeps the fail-closed baseline (no host effects).
@@ -2868,6 +2876,8 @@ impl ExecutionOrchestrator {
             attempt_counter: 0,
             execution_counter: 0,
             profiling_session: None,
+            safe_mode: false,
+            pre_safe_mode_regime: None,
             host_io: None,
             host_io_recorder: None,
             host_io_journal: None,
@@ -2937,6 +2947,34 @@ impl ExecutionOrchestrator {
         self.profiling_session
             .as_ref()
             .map(|(profiler, _)| profiler)
+    }
+
+    /// Enable or disable deterministic safe-mode fallback (`--safe-mode`,
+    /// `bd-perf-v8-qjs-gap-closure-e3bf8.8`).
+    ///
+    /// When enabled, adaptive routing is locked into `RegimeKind::SafeMode`
+    /// (`AdaptiveRoutingReason::SafeModeFallback`), Compact Tier-1 / Tier-B
+    /// fast-path dispatch is bypassed, and execution runs strictly on the
+    /// deterministic Tier-R baseline lane.
+    pub fn set_safe_mode(&mut self, enabled: bool) {
+        if enabled {
+            if !self.safe_mode {
+                self.pre_safe_mode_regime = Some(self.adaptive_router.active_regime);
+            }
+            self.safe_mode = true;
+            self.adaptive_router.active_regime = RegimeKind::SafeMode;
+        } else {
+            self.safe_mode = false;
+            if let Some(previous_regime) = self.pre_safe_mode_regime.take() {
+                self.adaptive_router.active_regime = previous_regime;
+            }
+        }
+    }
+
+    /// Return whether deterministic safe-mode fallback is enabled.
+    #[must_use]
+    pub fn safe_mode_enabled(&self) -> bool {
+        self.safe_mode
     }
 
     /// Install a data-contract IFC ingress binding (bd-fqlfw.8.2). The next
@@ -6420,7 +6458,15 @@ impl ExecutionOrchestrator {
             extension_id: package.extension_id.clone(),
             policy_epoch: self.config.epoch,
             ir3_content_hash: ir3.content_hash(),
-            forced_lane: self.config.force_lane,
+            forced_lane: if self.safe_mode {
+                if self.runtime_config.orchestrator.adaptive_routing_enabled {
+                    None
+                } else {
+                    Some(LaneChoice::QuickJs)
+                }
+            } else {
+                self.config.force_lane
+            },
             static_lane,
             static_reason,
             has_required_capabilities: !ir3.required_capabilities.is_empty(),
@@ -6517,12 +6563,21 @@ impl ExecutionOrchestrator {
                 ResolutionContext::new(trace_id, decision_id, &self.config.policy_id),
             );
         }
-        let compact_tier1 = CompactTier1Program::compile_with_source_hash(ir3, ir3_hash);
+        let compact_tier1 = if self.safe_mode {
+            None
+        } else {
+            CompactTier1Program::compile_with_source_hash(ir3, ir3_hash)
+        };
+        let effective_force_lane = if self.safe_mode {
+            Some(LaneChoice::QuickJs)
+        } else {
+            adaptive_routing_decision.execution_force_lane()
+        };
         let routed = lane_router
             .execute_with_hook_and_compact_tier1(
                 ir3,
                 trace_id,
-                adaptive_routing_decision.execution_force_lane(),
+                effective_force_lane,
                 Some(hook),
                 compact_tier1.as_ref(),
             )
@@ -7702,6 +7757,13 @@ impl ExecutionOrchestrator {
     ) {
         if !self.runtime_config.orchestrator.adaptive_routing_enabled {
             return (None, None, AdaptiveRouterUpdateStatus::Disabled);
+        }
+        if self.safe_mode {
+            return (
+                None,
+                None,
+                AdaptiveRouterUpdateStatus::Fallback(AdaptiveRoutingReason::SafeModeFallback),
+            );
         }
         if matches!(
             decision_reason,

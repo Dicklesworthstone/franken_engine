@@ -508,6 +508,9 @@ struct RunArgs {
     parser_max_token_count: Option<u64>,
     /// Heap, console, and parser limit overrides (bd-9vouw.58).
     limits: ExecutionLimitOverrides,
+    /// `--safe-mode`: force deterministic Tier-R baseline execution and disable
+    /// Tier-B / Compact-Tier-1 fast paths (`bd-perf-v8-qjs-gap-closure-e3bf8.8`).
+    safe_mode: bool,
 }
 
 /// Upper bound for `frankenctl run --parser-max-tokens`. The source-byte
@@ -1251,6 +1254,11 @@ struct RunReplayInput {
     /// without signing wall-clock telemetry or the operator's output path.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     profile_execution: bool,
+    /// `--safe-mode` forces deterministic Tier-R fallback and disables
+    /// Compact Tier-1 / Tier-B fast paths (`bd-perf-v8-qjs-gap-closure-e3bf8.8`).
+    /// Absent when false so default run reports keep byte-identical encoding.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    safe_mode: bool,
     /// `--module-root` (bd-rff5g); absent when unset. Files the run loaded
     /// are read again on replay, not recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1363,6 +1371,8 @@ struct FailedRunReplayInput {
     commonjs_entry: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     profile_execution: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    safe_mode: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     module_root: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3148,6 +3158,7 @@ fn parse_run_command(args: &[String]) -> Result<CommandSpec, String> {
     let mut instruction_budget: Option<u64> = None;
     let mut parser_max_token_count: Option<u64> = None;
     let mut limits = ExecutionLimitOverrides::default();
+    let mut safe_mode = false;
 
     let mut index = 0usize;
     while index < args.len() {
@@ -3257,6 +3268,9 @@ fn parse_run_command(args: &[String]) -> Result<CommandSpec, String> {
             }
             "--emit-profile" => {
                 emit_profile = Some(PathBuf::from(next_arg(args, &mut index, "--emit-profile")?));
+            }
+            "--safe-mode" => {
+                safe_mode = true;
             }
             "--clock-epoch" => {
                 clock_epoch = Some(parse_clock_epoch_flag(&next_arg(
@@ -3374,6 +3388,7 @@ fn parse_run_command(args: &[String]) -> Result<CommandSpec, String> {
         instruction_budget,
         parser_max_token_count,
         limits,
+        safe_mode,
     })))
 }
 
@@ -7023,6 +7038,9 @@ fn execute_run(args: RunArgs) -> Result<i32, String> {
     if args.emit_profile.is_some() {
         orchestrator.enable_profiling(ProfilingConfig::default());
     }
+    if args.safe_mode {
+        orchestrator.set_safe_mode(true);
+    }
     if let Some(state_db) = args.state_db.as_ref() {
         orchestrator.open_state_db(state_db).map_err(|error| {
             format!(
@@ -7061,6 +7079,7 @@ fn execute_run(args: RunArgs) -> Result<i32, String> {
                 limits: args.limits,
                 commonjs_entry: args.commonjs_entry,
                 profile_execution: args.emit_profile.is_some(),
+                safe_mode: args.safe_mode,
                 emit_evidence_trust: args.emit_evidence_trust.as_deref(),
                 package: &package,
                 source_label: &source_label,
@@ -7238,6 +7257,7 @@ fn execute_run(args: RunArgs) -> Result<i32, String> {
         limits: args.limits,
         commonjs_entry: args.commonjs_entry,
         profile_execution: args.emit_profile.is_some(),
+        safe_mode: args.safe_mode,
         module_root,
         imported_module_hashes: result.imported_module_hashes.clone(),
         module_hashes_exact: true,
@@ -7500,8 +7520,48 @@ mod run_profile_tests {
             panic!("default run");
         };
         assert!(defaults.emit_profile.is_none());
+        assert!(!defaults.safe_mode);
         incomplete.push("--emit-profile".to_string());
         assert!(parse_run_command(&incomplete).is_err());
+    }
+
+    #[test]
+    fn run_safe_mode_executes_identically_and_authenticates_replay_mode() {
+        let mut fixture = fixture(
+            "let s = 0; for (let i = 0; i < 50; i++) { s = s + i; } console.log(s);",
+            "script",
+        );
+        fixture.args.emit_profile = None;
+        fixture.args.safe_mode = true;
+        assert_eq!(execute_run(fixture.args.clone()).unwrap(), 0);
+        let report: serde_json::Value = load_json_file(&fixture.report).unwrap();
+        assert_eq!(report["console_output"][0]["message"], "1225");
+        assert_eq!(report["replay_input"]["safe_mode"], true);
+        assert!(report["replay_input"].get("profile_execution").is_none());
+        assert_eq!(execute_replay(replay_args(&fixture)).unwrap(), 0);
+
+        // Tampering safe_mode inside the signed replay_input must fail closed.
+        let mut tampered_report = report;
+        tampered_report["replay_input"]["safe_mode"] = false.into();
+        let tampered_path = fixture.directory.join("tampered-safe-mode.json");
+        write_json_file(&tampered_path, &tampered_report).unwrap();
+        let mut replay = replay_args(&fixture);
+        replay.trace = tampered_path;
+        let error = execute_replay(replay).expect_err("safe_mode must be authenticated");
+        assert!(error.contains("signed replay input rejected"), "{error}");
+
+        // CLI parser recognizes --safe-mode cleanly.
+        let CommandSpec::Run(parsed) = parse_run_command(&[
+            "--input".to_string(),
+            "program.js".to_string(),
+            "--extension-id".to_string(),
+            "safe-mode-cli-test".to_string(),
+            "--safe-mode".to_string(),
+        ])
+        .unwrap() else {
+            panic!("safe-mode run args must parse");
+        };
+        assert!(parsed.safe_mode);
     }
 
     fn assert_profile_collision(args: RunArgs, flag: &str) {
@@ -8037,6 +8097,7 @@ fn execute_agent_sandbox(args: AgentSandboxArgs) -> Result<i32, String> {
                 limits: args.limits,
                 commonjs_entry: false,
                 profile_execution: false,
+                safe_mode: false,
                 emit_evidence_trust: args.emit_evidence_trust.as_deref(),
                 package: &package,
                 source_label: &source_label,
@@ -8153,6 +8214,7 @@ fn execute_agent_sandbox(args: AgentSandboxArgs) -> Result<i32, String> {
         limits: args.limits,
         commonjs_entry: false,
         profile_execution: false,
+        safe_mode: false,
         module_root: package.module_root.clone(),
         imported_module_hashes: result.imported_module_hashes.clone(),
         module_hashes_exact: true,
@@ -10146,6 +10208,7 @@ struct FailedRunEmitContext<'a> {
     limits: ExecutionLimitOverrides,
     commonjs_entry: bool,
     profile_execution: bool,
+    safe_mode: bool,
     emit_evidence_trust: Option<&'a Path>,
     package: &'a ExtensionPackage,
     source_label: &'a str,
@@ -10336,6 +10399,7 @@ mod failed_run_input_compatibility_tests {
             limits,
             commonjs_entry: true,
             profile_execution: false,
+            safe_mode: false,
             emit_evidence_trust: Some(&trust_path),
             package: &package,
             source_label: "unused-placeholder.cjs",
@@ -10503,6 +10567,7 @@ fn emit_orchestration_failure(
                     limits: ctx.limits,
                     commonjs_entry: ctx.commonjs_entry,
                     profile_execution: ctx.profile_execution,
+                    safe_mode: ctx.safe_mode,
                     module_root: if delivered_entry.is_some() {
                         None
                     } else {
@@ -13403,6 +13468,9 @@ fn execute_run_report_replay(args: ReplayArgs) -> Result<i32, String> {
     if input.profile_execution {
         orchestrator.enable_profiling(ProfilingConfig::default());
     }
+    if input.safe_mode {
+        orchestrator.set_safe_mode(true);
+    }
     if let Some(witness) = input.capability_witness.as_ref() {
         orchestrator.set_capability_witness(witness.clone());
     }
@@ -13816,6 +13884,9 @@ fn execute_failed_run_report_replay(
     }
     if input.profile_execution {
         orchestrator.enable_profiling(ProfilingConfig::default());
+    }
+    if input.safe_mode {
+        orchestrator.set_safe_mode(true);
     }
     if let Some(trust_root) = witness_trust {
         orchestrator.set_capability_witness_trust_root(trust_root);
@@ -18726,7 +18797,7 @@ fn usage() -> String {
         "  frankenctl run --input <source.js> --extension-id <id> [--goal script|module] [--out <report.json>]",
         "      [--data-contract <contract.json>] [--purpose <purpose>] [--certificate-out <bundle-dir>]",
         "      [--explain [bundle.json]] [--explain-out <bundle.json>]",
-        "      [--emit-profile <profile.json>]",
+        "      [--emit-profile <profile.json>] [--safe-mode]",
         "  frankenctl evidence init --producer-id <id> --key-out <private.seed> --trust-out <public.json> [--epoch <u64>]",
         "  frankenctl agent-sandbox --manifest <manifest.json> --input <generated.js> [--goal script|module]",
         "      [--data-contract <contract.json>] [--purpose <purpose>] [--certificate-out <bundle-dir>] [--out <report.json>]",
@@ -19043,7 +19114,7 @@ fn run_usage() -> String {
         "      [--data-contract <contract.json>] [--purpose <purpose>] [--certificate-out <bundle-dir>]",
         "      [--explain [bundle.json]] [--explain-out <bundle.json>]",
         "      [--emit-trace <trace.json>] [--emit-guardplane-latency <latency.json>]",
-        "      [--emit-profile <profile.json>]",
+        "      [--emit-profile <profile.json>] [--safe-mode]",
         "      [--clock-epoch <ms|now>] [--cell-close-budget-ms <n>]",
         "      [--emit-evidence-trust <public-trust.json>]",
         "      [--evidence-key-file <private.seed> --evidence-producer-id <id>",

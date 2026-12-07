@@ -118,6 +118,16 @@ positive = [
         1,
         "error: failed to read /dp/sqlmodel_rust/Cargo.toml",
     ),
+    (
+        "rch disk-budget pre-execution refusal (RCH-E330, real)",
+        120,
+        "Error [RCH-E330]: remote build failed on worker hz4: remote_build_disk_budget_exceeded",
+    ),
+    (
+        "rch source-namespace admission refusal (RCH-I001, real)",
+        103,
+        "Error [RCH-I001]: RCH_SOURCE_NAMESPACE_PRE_ADMISSION_FAILED: worker 'vmi1227854' failed worker admission (build disk headroom capacity sample expired)",
+    ),
 ]
 for name, code, output in positive:
     kind, reason = classify_failure(code, output, sigs)
@@ -154,6 +164,16 @@ negative = [
         "test writing its own fixture failed",
         1,
         "thread 'main' panicked at: failed to write /tmp/fixture_out.json",
+    ),
+    (
+        "bare exit 120 without RCH marker stays regression",
+        120,
+        "test deterministic_replay::tests::diverged ... FAILED",
+    ),
+    (
+        "bare exit 103 without RCH marker stays regression",
+        103,
+        "gate failed: unexpected witness hash",
     ),
 ]
 for name, code, output in negative:

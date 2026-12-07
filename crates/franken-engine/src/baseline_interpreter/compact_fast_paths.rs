@@ -3658,13 +3658,19 @@ impl InterpreterCore {
                         tier_i_ops += 1;
                         specialized_ops += 1;
                         ip = frame.return_ip;
-                        if fast_frames.is_empty()
-                            && (exec_ticks.saturating_add(max_iter_cost) > budget_limit
-                                || (checkpoint_guard.is_some()
-                                    && exec_ticks.saturating_add(max_iter_cost)
-                                        >= next_checkpoint_tick))
-                        {
-                            break;
+                        if fast_frames.is_empty() {
+                            if exec_ticks >= next_checkpoint_tick
+                                && let Some(guard) = checkpoint_guard.as_ref()
+                            {
+                                if guard.is_cancel_pending() {
+                                    break;
+                                }
+                                next_checkpoint_tick = ((exec_ticks / checkpoint_density) + 1)
+                                    .saturating_mul(checkpoint_density);
+                            }
+                            if exec_ticks.saturating_add(max_iter_cost) > budget_limit {
+                                break;
+                            }
                         }
                         continue;
                     }
@@ -3702,13 +3708,19 @@ impl InterpreterCore {
                     tier_i_ops += 1;
                     specialized_ops += 1;
                     ip = frame.return_ip;
-                    if fast_frames.is_empty()
-                        && (exec_ticks.saturating_add(max_iter_cost) > budget_limit
-                            || (checkpoint_guard.is_some()
-                                && exec_ticks.saturating_add(max_iter_cost)
-                                    >= next_checkpoint_tick))
-                    {
-                        break;
+                    if fast_frames.is_empty() {
+                        if exec_ticks >= next_checkpoint_tick
+                            && let Some(guard) = checkpoint_guard.as_ref()
+                        {
+                            if guard.is_cancel_pending() {
+                                break;
+                            }
+                            next_checkpoint_tick = ((exec_ticks / checkpoint_density) + 1)
+                                .saturating_mul(checkpoint_density);
+                        }
+                        if exec_ticks.saturating_add(max_iter_cost) > budget_limit {
+                            break;
+                        }
                     }
                 }
                 Op::GetProperty => {
@@ -9057,5 +9069,78 @@ mod tests {
         );
         assert_eq!(tier_i.seed_epoch, tier_r.seed_epoch);
         assert_eq!(tier_i.nondeterminism_trace, tier_r.nondeterminism_trace);
+    }
+
+    #[test]
+    fn fast_tarjan_return_from_callee_checkpoint_guard_no_false_bail_and_cancels() {
+        // Production `frankenctl` always installs a `CancellationToken` with
+        // `checkpoint_density = 1000`. Returning from constructors/methods inside
+        // a hoisted loop must check-and-advance `next_checkpoint_tick` in place
+        // rather than ejecting to canonical Tier-R on every uncancelled checkpoint.
+        let src = r#"
+            class Counter {
+                constructor(value) {
+                    this.value = value;
+                }
+                bump() {
+                    this.value = this.value + 1;
+                    return this.value;
+                }
+            }
+            var i = 0;
+            var sum = 0;
+            while (i < 1500) {
+                var c = new Counter(i);
+                sum = sum + c.bump();
+                i = i + 1;
+            }
+            sum;
+        "#;
+        let module = lower_script(src);
+        let prog = CompactTier1Program::compile(&module).expect("compact program");
+
+        let mut cfg = InterpreterConfig::quickjs_defaults();
+        cfg.instruction_budget = 2_000_000;
+        cfg.checkpoint_density = 500;
+        cfg.cancellation_token = Some(crate::checkpoint::CancellationToken::new());
+        cfg.granted_capabilities = test_capabilities();
+
+        let mut tier_r = InterpreterCore::new(cfg.clone(), "wave16b-cp-r");
+        let r_res = tier_r
+            .execute_with_trace_handoff(&module, None, TraceHandoff::RetainInCore)
+            .expect("Tier-R succeeds");
+        let mut tier_i = InterpreterCore::new(cfg.clone(), "wave16b-cp-i");
+        let i_res = tier_i
+            .execute_with_trace_handoff(&module, Some(&prog), TraceHandoff::RetainInCore)
+            .expect("Tier-I succeeds");
+
+        assert_eq!(i_res.value, r_res.value);
+        assert_eq!(i_res.instructions_executed, r_res.instructions_executed);
+        assert_eq!(
+            tier_i.estimated_memory_bytes(),
+            tier_r.estimated_memory_bytes()
+        );
+        assert_eq!(tier_i.nondeterminism_trace, tier_r.nondeterminism_trace);
+        // Without false checkpoint ejections, ~1,499 of 1,500 iterations (~53.9k ops)
+        // execute inside Tier-I; false ejections every 500 ticks would drop >2,000 ops.
+        assert!(
+            tier_i.tier_i_specialized_instructions_executed >= 52_500,
+            "uncancelled checkpoint guard must not eject hoisted callee loops to Tier-R (specialized={})",
+            tier_i.tier_i_specialized_instructions_executed
+        );
+
+        // Cancelled token still halts execution cleanly.
+        let cancelled = crate::checkpoint::CancellationToken::new();
+        cancelled.cancel();
+        let mut cancel_cfg = cfg;
+        cancel_cfg.cancellation_token = Some(cancelled);
+        let mut tier_i_cancel = InterpreterCore::new(cancel_cfg, "wave16b-cp-cancel");
+        let cancel_err = tier_i_cancel
+            .execute_with_trace_handoff(&module, Some(&prog), TraceHandoff::RetainInCore)
+            .expect_err("cancelled token must halt execution");
+        assert!(
+            matches!(cancel_err, InterpreterError::Cancelled),
+            "expected Cancelled error, got {cancel_err:?}"
+        );
     }
 }

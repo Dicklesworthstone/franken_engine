@@ -133,6 +133,11 @@ positive = [
         1,
         "at rch/src/hook.rs:6340 on ThreadId(1)\n[RCH] remote hz3 completion unconfirmed; ownership retained for recovery (no local fallback)",
     ),
+    (
+        "rch remote required retries exhausted refusal (real)",
+        103,
+        "at rch/src/hook.rs:6666 on ThreadId(1)\n[RCH] remote required; refusing local fallback (remote execution failed; remote retries exhausted) — retryable",
+    ),
 ]
 for name, code, output in positive:
     kind, reason = classify_failure(code, output, sigs)

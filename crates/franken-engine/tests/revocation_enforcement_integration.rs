@@ -90,6 +90,9 @@ fn revoke_target(
     let sk = head_signing_key();
     enforcer
         .chain_mut()
+        .authorize_head_key(sk.verification_key());
+    enforcer
+        .chain_mut()
         .authorize_revocation_key(rev_signing_key().verification_key());
     enforcer.chain_mut().append(rev, &sk, "t-revoke").unwrap();
 }

@@ -98,6 +98,7 @@ fn make_revocation(
 
 fn make_enforcer() -> RevocationEnforcer {
     let mut chain = RevocationChain::new(TEST_ZONE);
+    chain.authorize_head_key(head_signing_key().verification_key());
     chain.authorize_revocation_key(revocation_key().verification_key());
     RevocationEnforcer::new(chain, 5000)
 }

@@ -182,6 +182,7 @@ jobs:
             crates/franken-engine/tests/builtin_prototype_own_methods.rs \
             crates/franken-engine/tests/arguments_object_bd_9vouw_25.rs \
             crates/franken-engine/tests/array_iterator_live.rs \
+            crates/franken-engine/tests/typed_array_internal_length_bd_9vouw_287.rs \
             crates/franken-engine/tests/buffer_builtin_bd_ys3f4.rs \
             crates/franken-engine/tests/builtin_brands_bd_9vouw_150.rs \
             crates/franken-engine/tests/script_global_declarations.rs \
@@ -287,6 +288,7 @@ jobs:
             --test array_conversion_hooks_bd_9vouw_481 \
             --test array_callback_accessors_bd_9vouw_182 \
             --test array_iterator_live \
+            --test typed_array_internal_length_bd_9vouw_287 \
             --test buffer_builtin_bd_ys3f4 \
             -- --nocapture --test-threads=1
           cargo test --locked --no-default-features -p frankenengine-engine --lib \

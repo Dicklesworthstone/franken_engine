@@ -17,11 +17,11 @@
 //! including the flattening mapper, can request collection within the call.
 //!
 //! Proxy `values`/`keys`/`entries` use the same source-retaining iterator as
-//! ordinary arrays: construction reads neither length nor elements. Typed
-//! arrays used as array-likes keep their ordinary paths for the methods that
-//! only read, and run here for the ones that write and for concat
-//! (bd-9vouw.360). A function `this` runs
-//! here over its own properties (bd-9vouw.285). `flat`, `flatMap` and
+//! ordinary arrays: construction reads neither length nor elements. Borrowed
+//! Array.prototype methods run here on typed arrays too: LengthOfArrayLike
+//! observes a guest-defined length getter or conversion, while the native
+//! TypedArray.prototype methods retain their internal-slot length. A function
+//! `this` runs here over its own properties (bd-9vouw.285). `flat`, `flatMap` and
 //! `toSpliced` run here too (bd-9vouw.354).
 
 use super::*;
@@ -99,12 +99,11 @@ impl InterpreterCore {
     /// object holding its own properties (its indices and `length`,
     /// bd-9vouw.285; a callable proxy's record); and an Array receiver of a
     /// concat that must spread generically. Arrays read their element
-    /// storage, and typed arrays keep their own paths, except that
-    /// Array.prototype.join (not %TypedArray%.prototype.join,
-    /// `typed_array_method`) runs on a typed array generically: its length
-    /// is read before the separator's ToString, which may resize the
-    /// buffer, and an index past the new length reads undefined
-    /// (bd-9vouw.256).
+    /// storage when it is safe. Borrowed Array.prototype methods on typed
+    /// arrays run generically: their length is an observable property read,
+    /// not [[ArrayLength]], and its getter or conversion may mutate or detach
+    /// the view before elements are visited. Native %TypedArray%.prototype
+    /// methods (`typed_array_method`) retain their internal-slot algorithms.
     pub(super) fn generic_array_receiver(
         &mut self,
         module: &Ir3Module,
@@ -199,30 +198,15 @@ impl InterpreterCore {
                             && !self.array_has_dense_data_elements(object_id));
                     return Ok(generic.then_some(object_id));
                 }
-                // Array.prototype's own methods that write (fill, sort,
-                // push, ...) and concat run on a typed array generically too:
-                // [[Set]] converts into the buffer, and `length` and an
-                // element's [[Delete]] refuse, so push and pop throw a
-                // TypeError. The element-storage paths wrote nothing, and
-                // concat spread a typed array, which is not concat-spreadable.
-                let generic_typed_array = !typed_array_method
-                    && matches!(
-                        kind,
-                        K::ArrayJoin
-                            | K::ArrayFlat
-                            | K::ArrayFlatMap
-                            | K::ArrayConcat
-                            | K::ArrayFill
-                            | K::ArrayCopyWithin
-                            | K::ArrayReverse
-                            | K::ArraySort
-                            | K::ArrayPush
-                            | K::ArrayPop
-                            | K::ArrayShift
-                            | K::ArrayUnshift
-                            | K::ArraySplice
-                    );
-                Ok(((!is_typed_array || generic_typed_array) && !iterator).then_some(object_id))
+                // Every borrowed Array.prototype method uses ordinary
+                // LengthOfArrayLike, including readers such as map, slice,
+                // indexOf and reduce. The element-storage reader cannot call
+                // a length getter or ToNumber hook, and may inspect stale
+                // storage after either hook reenters. Share the observable
+                // path already used by typed-array writes and concat.
+                // Native TypedArray methods still use [[ArrayLength]], and
+                // iterator construction keeps its separate lazy path.
+                Ok(((!is_typed_array || !typed_array_method) && !iterator).then_some(object_id))
             }
             Some(
                 primitive @ (Value::Bool(_)

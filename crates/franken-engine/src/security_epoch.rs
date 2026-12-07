@@ -3,7 +3,7 @@
 //! All production security-epoch types live in the single canonical
 //! implementation at `frankenengine_core::security_epoch` and are re-exported
 //! verbatim here so `frankenengine-core` and `frankenengine-engine` share
-//! identical nominal `SecurityEpoch`, `EpochTracker`, `ValidityWindow`,
+//! identical nominal `SecurityEpoch`, `EpochTracker`, `EpochMetadata`,
 //! `TransitionReason`, `TransitionRecord`, `EpochValidationError`, and
 //! `MonotonicityViolation` types (`bd-rc-2026-11-11-epic-g2vrp.12`).
 
@@ -28,8 +28,13 @@ mod tests {
             .expect("monotonic epoch advance succeeds");
         assert_eq!(next, SecurityEpoch::from_raw(8));
 
-        let window: frankenengine_core::security_epoch::ValidityWindow =
-            ValidityWindow::new(SecurityEpoch::from_raw(5), SecurityEpoch::from_raw(10));
-        assert!(window.contains(next));
+        let metadata: frankenengine_core::security_epoch::EpochMetadata = EpochMetadata::windowed(
+            next,
+            SecurityEpoch::from_raw(5),
+            SecurityEpoch::from_raw(10),
+        );
+        tracker
+            .validate_artifact(&metadata)
+            .expect("epoch within validity window validates");
     }
 }

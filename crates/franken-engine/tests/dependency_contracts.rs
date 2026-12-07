@@ -319,31 +319,46 @@ mod canonical_type_unification_guards {
                 i = next_i;
                 continue;
             }
-            // Skip char / byte literals (e.g. `'"'`, `'\''`, `b'"'`) without
-            // confusing Rust lifetimes (`'a`, `'static`).
-            if b == b'\'' || (b == b'b' && i + 1 < len && bytes[i + 1] == b'\'') {
+            // Skip char / byte literals (e.g. `'"'`, `'\''`, `'\\'`, `'—'`, `b'"'`)
+            // without confusing Rust lifetimes (`'a`, `'static`).
+            let at_ident_boundary =
+                i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            if b == b'\''
+                || (b == b'b' && at_ident_boundary && i + 1 < len && bytes[i + 1] == b'\'')
+            {
                 let start = if b == b'b' { i + 1 } else { i };
-                if start + 2 < len && bytes[start + 1] == b'\\' {
-                    let mut k = start + 2;
-                    while k < len && bytes[k] != b'\'' && bytes[k] != b'\n' {
-                        if bytes[k] == b'\\' {
-                            k += 2;
-                        } else {
-                            k += 1;
-                        }
+                if start + 3 < len && bytes[start + 1] == b'\\' {
+                    // Consume the backslash and the escaped character (including `'\''` and `'\\'`),
+                    // then scan up to the closing `'` within the bounded escape length.
+                    let mut k = start + 3;
+                    let max_end = (start + 32).min(len);
+                    while k < max_end && bytes[k] != b'\'' && bytes[k] != b'\n' {
+                        k += 1;
                     }
-                    if k < len && bytes[k] == b'\'' {
+                    if k < max_end && bytes[k] == b'\'' {
                         out.push(' ');
                         i = k + 1;
                         continue;
                     }
-                } else if start + 2 < len && bytes[start + 2] == b'\'' {
-                    out.push(' ');
-                    i = start + 3;
-                    continue;
+                } else if start + 1 < len {
+                    let ch = src[start + 1..]
+                        .chars()
+                        .next()
+                        .expect("valid utf8 boundary");
+                    let close = start + 1 + ch.len_utf8();
+                    if ch != '\'' && ch != '\n' && close < len && bytes[close] == b'\'' {
+                        out.push(' ');
+                        i = close + 1;
+                        continue;
+                    }
                 }
             }
-            if b == b'"' || ((b == b'b' || b == b'c') && i + 1 < len && bytes[i + 1] == b'"') {
+            if b == b'"'
+                || ((b == b'b' || b == b'c')
+                    && at_ident_boundary
+                    && i + 1 < len
+                    && bytes[i + 1] == b'"')
+            {
                 out.push(' ');
                 if b != b'"' {
                     i += 1;
@@ -595,6 +610,10 @@ mod canonical_type_unification_guards {
 /* pub enum SchemaVersion { V1 } */
 const FIXTURE: &str = r#"pub struct PolicyId(String);"#;
 const QUOTE: char = '"';
+const ESCAPED_TICK: char = '\'';
+const ESCAPED_SLASH: char = '\\';
+const NON_ASCII_CHAR: char = '—';
+const AFTER_CHAR_LITERALS: &str = "pub struct PolicyId(String);";
 fn ignore_field_and_raw_ident(x: Foo) { let _ = x.type; let _ = r#type; }
 pub struct PolicyId(String);
 pub enum SchemaVersion { V1 }

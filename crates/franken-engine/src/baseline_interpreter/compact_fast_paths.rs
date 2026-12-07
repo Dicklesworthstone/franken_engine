@@ -10005,6 +10005,7 @@ mod tests {
         let big_prog = CompactTier1Program::compile(&big_mod).expect("compile big_mod");
         let mut big_cfg = InterpreterConfig::quickjs_defaults();
         big_cfg.instruction_budget = 10_000;
+        big_cfg.granted_capabilities = test_capabilities();
         let mut big_r = InterpreterCore::new(big_cfg.clone(), "w19-big-lt");
         let br = big_r
             .execute_with_trace_handoff(&big_mod, None, TraceHandoff::RetainInCore)
@@ -10016,5 +10017,10 @@ mod tests {
         assert_eq!(bi.value, Value::Int(4));
         assert_eq!(bi.value, br.value);
         assert_eq!(bi.instructions_executed, br.instructions_executed);
+        assert!(
+            big_i.tier_i_specialized_instructions_executed >= 20,
+            "expected >= 20 Tier-I specialized ops in big_mod loop, got {}",
+            big_i.tier_i_specialized_instructions_executed
+        );
     }
 }

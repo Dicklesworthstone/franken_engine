@@ -182,8 +182,10 @@ fn s1_scalar_loops_match_tier_r_and_safe_mode_bit_for_bit() {
     for adaptive in [true, false] {
         let mut rt_cfg = RuntimeConfig::default();
         rt_cfg.orchestrator.adaptive_routing_enabled = adaptive;
-        let mut orch_cfg = OrchestratorConfig::default();
-        orch_cfg.force_lane = Some(LaneChoice::V8);
+        let orch_cfg = OrchestratorConfig {
+            force_lane: Some(LaneChoice::V8),
+            ..OrchestratorConfig::default()
+        };
         let mut orch = ExecutionOrchestrator::try_new_lab_with_runtime_config(orch_cfg, rt_cfg)
             .expect("construct orchestrator");
         orch.set_safe_mode(true);

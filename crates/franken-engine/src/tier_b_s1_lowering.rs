@@ -929,9 +929,9 @@ fn lower_closed_slice(
     let mut ops = Vec::with_capacity(op_count);
     let mut exit_ips: BTreeSet<InstrIndex> = BTreeSet::new();
 
-    for ip in start..end {
+    for (offset, instr) in ir3.instructions[start..end].iter().enumerate() {
+        let ip = start + offset;
         let ir3_ip = u32::try_from(ip).unwrap_or(u32::MAX);
-        let instr = &ir3.instructions[ip];
         let s1_op = lower_ir3_instruction(instr, ir3_ip, start, end, frame_size, &mut exit_ips)?;
         ops.push(S1Instruction { ir3_ip, op: s1_op });
     }

@@ -1095,9 +1095,7 @@ impl EvidenceSignatureEnvelope {
             signature: &SENTINEL_SIGNATURE,
         };
         let mut buf = Vec::with_capacity(
-            DETACHED_EVIDENCE_SIGNATURE_DOMAIN.len()
-                + payload.len().saturating_mul(4)
-                + 512,
+            DETACHED_EVIDENCE_SIGNATURE_DOMAIN.len() + payload.len().saturating_mul(4) + 512,
         );
         buf.extend_from_slice(b"[\"");
         buf.extend_from_slice(DETACHED_EVIDENCE_SIGNATURE_DOMAIN.as_bytes());
@@ -8335,5 +8333,117 @@ mod tests {
                 .verify_genesis_with_prepared_key(&id_a, &prep_a, "ledger-wave18", "trace-wave18")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn wave19_single_pass_entry_and_detached_preimages_match_serde_verbatim() {
+        let authority = RuntimeEvidenceAuthority::from_signing_key(
+            "wave19.producer",
+            SigningKey::from_bytes([0x73; 32]).expect("signing key"),
+            SecurityEpoch::from_raw(3),
+            1,
+            None,
+        )
+        .expect("authority");
+        let signing_authority = EvidenceSigningAuthority::Runtime(authority.clone());
+
+        // Embed adversarial decoy substrings matching the spliced JSON keys
+        // inside user-controlled string fields to prove offsets are structural.
+        let decoy = r#"decoy "entry_id":"" and "evidence_hash":"" inside field"#;
+        let entry = EvidenceEntryBuilder::new_with_authority(
+            decoy,
+            "dec-wave19",
+            "pol-wave19",
+            SecurityEpoch::from_raw(3),
+            DecisionType::SecurityAction,
+            &signing_authority,
+        )
+        .candidate(CandidateAction::new("allow", 10))
+        .chosen(ChosenAction {
+            action_name: "allow".to_string(),
+            expected_loss_millionths: 10,
+            rationale: decoy.to_string(),
+        })
+        .witness(Witness {
+            witness_id: "w-1".to_string(),
+            witness_type: "decoy_check".to_string(),
+            value: decoy.to_string(),
+        })
+        .meta("k_decoy", decoy)
+        .build()
+        .expect("entry builds");
+
+        let (recomputed_id, recomputed_hash, template) = entry
+            .recomputed_content_ids_with_template()
+            .expect("single-pass template");
+        assert_eq!(recomputed_id, entry.entry_id);
+        assert_eq!(recomputed_hash, entry.evidence_hash);
+
+        let borrow_empty = entry
+            .write_unsigned_borrow_json("", "", "test-empty")
+            .expect("borrow empty json");
+        assert_eq!(template.empty_id_json, borrow_empty);
+
+        let spliced_preimage = template.splice_preimage(&entry.entry_id, &entry.evidence_hash);
+        let borrow_preimage = entry
+            .unsigned_signature_preimage()
+            .expect("borrow preimage");
+        let owned_preimage =
+            serde_json::to_vec(&entry.unsigned_signature_view()).expect("owned preimage");
+        assert_eq!(spliced_preimage, borrow_preimage);
+        assert_eq!(spliced_preimage, owned_preimage);
+
+        // Detached preimage must match serde_json byte-for-byte across empty,
+        // single-byte, full 0..=255 alphabet, and multi-KiB payloads.
+        let envelope = entry.signed_envelope();
+        let all_bytes: Vec<u8> = (0u8..=255u8).collect();
+        let large: Vec<u8> = (0..4096usize)
+            .map(|i| ((i * 31 + 7) & 0xFF) as u8)
+            .collect();
+        for payload in [
+            &[][..],
+            &[0u8][..],
+            &[9u8][..],
+            &[10u8][..],
+            &[99u8][..],
+            &[100u8][..],
+            &[255u8][..],
+            &all_bytes[..],
+            &large[..],
+        ] {
+            let fast = envelope
+                .detached_signature_preimage(payload)
+                .expect("fast detached preimage");
+            let mut unsigned_owned = envelope.clone();
+            unsigned_owned.signature = Signature::from_bytes(SIGNATURE_SENTINEL);
+            let reference =
+                serde_json::to_vec(&(DETACHED_EVIDENCE_SIGNATURE_DOMAIN, payload, unsigned_owned))
+                    .expect("reference detached preimage");
+            assert_eq!(
+                fast,
+                reference,
+                "detached preimage mismatch for len {}",
+                payload.len()
+            );
+        }
+
+        // Verify full ledger admission and prepared-key verification succeed
+        // and fail closed on tampering.
+        let id = authority.verification_identity();
+        let prep = authority.prepared_verification_key();
+        entry
+            .verify_with_prepared_key(&id, &prep)
+            .expect("verify_with_prepared_key succeeds");
+        let mut ledger =
+            InMemoryLedger::for_runtime_authority(SecurityEpoch::from_raw(3), &authority)
+                .expect("runtime ledger");
+        ledger.emit(entry.clone()).expect("ledger admits entry");
+
+        let mut tampered = entry;
+        tampered
+            .metadata
+            .insert("tamper".to_string(), "1".to_string());
+        assert!(tampered.verify_with_prepared_key(&id, &prep).is_err());
+        assert!(ledger.emit(tampered).is_err());
     }
 }

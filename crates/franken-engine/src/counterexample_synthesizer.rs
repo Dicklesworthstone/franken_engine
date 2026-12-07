@@ -3073,8 +3073,11 @@ mod tests {
         let trace_v2 = synth
             .to_replay_fixture(&scx_v2[0], 10)
             .expect("replay fixture v2");
-        assert_eq!(trace_v2.decisions[0].policy_id, policy_v1.policy_id.name());
-        assert_eq!(trace_v2.decisions[0].policy_version, 2);
+        assert_eq!(
+            trace_v2.entries[0].decision.policy_id,
+            policy_v1.policy_id.name()
+        );
+        assert_eq!(trace_v2.entries[0].decision.policy_version, 2);
 
         let diag_v2 = synth.build_diagnostic(&scx_v2[0]);
         assert!(

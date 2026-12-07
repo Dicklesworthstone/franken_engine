@@ -3567,4 +3567,57 @@ mod tests {
             ));
         }
     }
+
+    #[test]
+    fn wave19_matches_symbol_stream_stack_fast_path_and_mismatch_rejection() {
+        let byte_stream: Vec<u32> = vec![0, 1, 1, 42, 42, 42, 255, 17, 42, 0];
+        let mut est = EntropyEstimator::new();
+        est.observe_batch(&byte_stream);
+
+        assert!(est.matches_symbol_stream(&byte_stream));
+        // Permuted stream with identical histogram must match.
+        let mut permuted = byte_stream.clone();
+        permuted.reverse();
+        assert!(est.matches_symbol_stream(&permuted));
+
+        // Length mismatch, count drift, extra byte symbol, missing byte symbol,
+        // and non-byte symbol >= 256 must all be rejected.
+        assert!(!est.matches_symbol_stream(&byte_stream[..byte_stream.len() - 1]));
+        let mut count_drift = byte_stream.clone();
+        count_drift[0] = 1; // changes 0->1 while preserving length
+        assert!(!est.matches_symbol_stream(&count_drift));
+        let mut extra_byte = byte_stream.clone();
+        extra_byte[0] = 99;
+        assert!(!est.matches_symbol_stream(&extra_byte));
+        let mut non_byte = byte_stream.clone();
+        non_byte[0] = 256;
+        assert!(!est.matches_symbol_stream(&non_byte));
+
+        // Corrupted alphabet_size must fail closed.
+        let mut bad_alpha = est.clone();
+        bad_alpha.alphabet_size += 1;
+        assert!(!bad_alpha.matches_symbol_stream(&byte_stream));
+
+        // Non-byte estimator exercises fallback path cleanly.
+        let wide_stream: Vec<u32> = vec![10, 300, 300, 1024, 10];
+        let mut wide_est = EntropyEstimator::new();
+        wide_est.observe_batch(&wide_stream);
+        assert!(wide_est.matches_symbol_stream(&wide_stream));
+        assert!(!wide_est.matches_symbol_stream(&[10, 300, 301, 1024, 10]));
+
+        // CompressionCertificate::build_verified accepts exact estimator and
+        // rejects a mismatched estimator with the exact original error class.
+        let coder = ArithmeticCoder::from_estimator(&est).expect("coder");
+        let compressed = coder.encode(&byte_stream).expect("encode");
+        let cert = CompressionCertificate::build_verified(&est, &coder, &compressed)
+            .expect("matching estimator builds verified certificate");
+        cert.verify(&coder, &compressed).expect("cert verifies");
+
+        let mut wrong_est = est.clone();
+        wrong_est.observe(42);
+        assert!(
+            CompressionCertificate::build_verified(&wrong_est, &coder, &compressed).is_err(),
+            "mismatched estimator must be rejected"
+        );
+    }
 }

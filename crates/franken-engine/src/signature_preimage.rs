@@ -153,8 +153,9 @@ impl SigningKey {
         if is_all_zero_secret(&bytes) {
             return Err(SignatureError::InvalidSigningKey);
         }
-        // Ed25519SigningKey::from_bytes doesn't return a Result in ed25519-dalek 2.0
-        let _ed25519_sk = Ed25519SigningKey::from_bytes(&bytes);
+        // Every non-zero 32-byte seed is a valid ed25519-dalek 2.x SigningKey
+        // (`Ed25519SigningKey::from_bytes` is infallible); defer SHA-512 +
+        // basepoint scalar multiplication until expansion/signing needs it.
         Ok(Self { inner: bytes })
     }
 
@@ -469,6 +470,21 @@ impl PreparedSigningKey {
     /// The cached verification key (no per-call basepoint multiplication).
     pub fn verification_key(&self) -> VerificationKey {
         self.verification_key.clone()
+    }
+
+    /// Build a [`PreparedVerificationKey`] reusing the already-derived
+    /// Ed25519 public key point without re-running curve decompression.
+    pub fn prepared_verification_key(&self) -> PreparedVerificationKey {
+        let vk = self.ed25519.verifying_key();
+        let parsed = if self.verification_key.inner == [0u8; VERIFICATION_KEY_LEN] || vk.is_weak() {
+            None
+        } else {
+            Some(vk)
+        };
+        PreparedVerificationKey {
+            raw: self.verification_key.clone(),
+            parsed,
+        }
     }
 
     /// Sign a preimage; byte-identical to [`sign_preimage`] with the same key.
@@ -1049,6 +1065,35 @@ mod tests {
             verify_signature(&zero, preimage, &sig).unwrap_err(),
             SignatureError::InvalidVerificationKey
         );
+    }
+
+    #[test]
+    fn wave18_prepared_signing_key_reuses_verifying_point_and_from_bytes_matches() {
+        assert_eq!(
+            SigningKey::from_bytes([0u8; SIGNING_KEY_LEN]),
+            Err(SignatureError::InvalidSigningKey)
+        );
+        let key = SigningKey::from_bytes([0x5A; SIGNING_KEY_LEN]).expect("non-zero seed");
+        let prepared_sk = PreparedSigningKey::prepare(&key).expect("prepare signing key");
+        let vk = key.verification_key();
+        assert_eq!(prepared_sk.verification_key(), vk);
+
+        let reused_vk = prepared_sk.prepared_verification_key();
+        let decompressed_vk = PreparedVerificationKey::prepare(vk.clone());
+        assert_eq!(reused_vk.raw(), decompressed_vk.raw());
+
+        let preimage = b"wave18-prepared-verifying-point-reuse";
+        let sig = prepared_sk.sign(preimage);
+        assert_eq!(sig, sign_preimage(&key, preimage).expect("sign_preimage"));
+        assert!(reused_vk.verify(preimage, &sig).is_ok());
+        assert!(decompressed_vk.verify(preimage, &sig).is_ok());
+        assert!(reused_vk.verify(b"tampered", &sig).is_err());
+
+        let other = SigningKey::from_bytes([0x5B; SIGNING_KEY_LEN]).expect("other non-zero seed");
+        let other_reused_vk = PreparedSigningKey::prepare(&other)
+            .expect("prepare other key")
+            .prepared_verification_key();
+        assert!(other_reused_vk.verify(preimage, &sig).is_err());
     }
 
     #[test]

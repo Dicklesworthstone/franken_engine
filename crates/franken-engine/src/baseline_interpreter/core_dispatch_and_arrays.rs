@@ -13683,12 +13683,18 @@ impl InterpreterCore {
 
             // [RC-E1] Hoist budget, safepoint, PC-label, and trampoline checks
             // to basic-block entry for straight-line Compact Tier-I runs.
+            // Yield whenever straight-line fallthrough reaches a Tarjan loop
+            // header (`ran_any`) so a loop that bailed to Tier-R on an earlier
+            // iteration (e.g., cold IC / lazy constructor prototype) immediately
+            // re-enters `execute_hoisted_fast_tarjan_quantum` on the next
+            // iteration instead of stepping past the header and staying in Tier-R.
             if self.profiling_data.is_none()
                 && checkpoint_guard.is_none()
                 && self.state_capture_tick.is_none()
                 && self.pc_label_stack.is_empty()
                 && !self.gc_safe_point_due()
-                && let Some(block) = compact_tier1.and_then(|p| p.block_slice_at(self.ip))
+                && let Some(program) = compact_tier1
+                && let Some(block) = program.block_slice_at(self.ip)
                 && self
                     .instructions_executed
                     .saturating_add(block.len() as u64)
@@ -13696,7 +13702,12 @@ impl InterpreterCore {
             {
                 let mut ran_any = false;
                 for &cell in block {
-                    if self.compact_instruction_needs_baseline(&cell) {
+                    if (ran_any
+                        && self.all_register_labels_public
+                        && (program.fast_loop_quantum_at(self.ip).is_some()
+                            || program.loop_quantum_at(self.ip).is_some()))
+                        || self.compact_instruction_needs_baseline(&cell)
+                    {
                         break;
                     }
                     let ip_before = self.ip;

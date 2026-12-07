@@ -7105,6 +7105,7 @@ fn execute_run(args: RunArgs) -> Result<i32, String> {
     // carry this identity as a self-authenticating trust root; later verifiers
     // must resolve the receipt's signer through their own registry.
     let trusted_runtime_identity = orchestrator.evidence_verification_identity();
+    let trusted_runtime_prepared_key = orchestrator.evidence_prepared_verification_key();
     let evidence_chain_instance_id = orchestrator.evidence_chain_instance_id().to_string();
     let evidence_ledger_id = orchestrator.evidence_ledger_id().to_string();
     let evidence_chain_artifact = EvidenceChainArtifact::new(
@@ -7112,8 +7113,9 @@ fn execute_run(args: RunArgs) -> Result<i32, String> {
         result.evidence_chain_receipt.clone(),
     );
     evidence_chain_artifact
-        .verify_genesis(
+        .verify_genesis_with_prepared_key(
             &trusted_runtime_identity,
+            &trusted_runtime_prepared_key,
             &evidence_ledger_id,
             &result.trace_id,
         )
@@ -7209,8 +7211,9 @@ fn execute_run(args: RunArgs) -> Result<i32, String> {
         _ => None,
     };
 
+    let ir4_witness_hash = result.ir4_witness.content_hash().to_hex();
     let unsigned_execution_content = UnsignedExecutionContent {
-        ir4_witness_hash: result.ir4_witness.content_hash().to_hex(),
+        ir4_witness_hash: ir4_witness_hash.clone(),
         ir4_witness: result.ir4_witness.clone(),
         execution_value: result.execution_value.clone(),
         instructions_executed: result.instructions_executed,
@@ -7280,7 +7283,7 @@ fn execute_run(args: RunArgs) -> Result<i32, String> {
         evidence_chain_head: result.evidence_chain_receipt.head_chain_hash.clone(),
         evidence_chain_artifact,
         evidence_trust_snapshot_digest,
-        ir4_witness_hash: result.ir4_witness.content_hash().to_hex(),
+        ir4_witness_hash,
         ir4_witness: result.ir4_witness.clone(),
         replay_input,
         replay_input_signature,
@@ -7296,9 +7299,9 @@ fn execute_run(args: RunArgs) -> Result<i32, String> {
     }
 
     if let Some(path) = args.out.as_ref() {
-        write_json_file(path, &output)?;
+        write_bytes_file(path, &output_bytes)?;
     }
-    print_json(&output)?;
+    write_json_bytes_stdout(&output_bytes)?;
 
     Ok(0)
 }
@@ -8067,6 +8070,7 @@ fn execute_agent_sandbox(args: AgentSandboxArgs) -> Result<i32, String> {
         }
     };
     let trusted_runtime_identity = orchestrator.evidence_verification_identity();
+    let trusted_runtime_prepared_key = orchestrator.evidence_prepared_verification_key();
     let evidence_chain_instance_id = orchestrator.evidence_chain_instance_id().to_string();
     let evidence_ledger_id = orchestrator.evidence_ledger_id().to_string();
     let evidence_chain_artifact = EvidenceChainArtifact::new(
@@ -8074,8 +8078,9 @@ fn execute_agent_sandbox(args: AgentSandboxArgs) -> Result<i32, String> {
         result.evidence_chain_receipt.clone(),
     );
     evidence_chain_artifact
-        .verify_genesis(
+        .verify_genesis_with_prepared_key(
             &trusted_runtime_identity,
+            &trusted_runtime_prepared_key,
             &evidence_ledger_id,
             &result.trace_id,
         )
@@ -8121,8 +8126,9 @@ fn execute_agent_sandbox(args: AgentSandboxArgs) -> Result<i32, String> {
         _ => None,
     };
 
+    let ir4_witness_hash = result.ir4_witness.content_hash().to_hex();
     let unsigned_execution_content = UnsignedExecutionContent {
-        ir4_witness_hash: result.ir4_witness.content_hash().to_hex(),
+        ir4_witness_hash: ir4_witness_hash.clone(),
         ir4_witness: result.ir4_witness.clone(),
         execution_value: result.execution_value.clone(),
         instructions_executed: result.instructions_executed,
@@ -8174,7 +8180,7 @@ fn execute_agent_sandbox(args: AgentSandboxArgs) -> Result<i32, String> {
         decision_id: result.decision_id.clone(),
         policy_id,
         parse_goal: args.parse_goal.as_str().to_string(),
-        ir4_witness_hash: result.ir4_witness.content_hash().to_hex(),
+        ir4_witness_hash,
         ir4_witness: result.ir4_witness.clone(),
         execution_value: result.execution_value.clone(),
         instructions_executed: result.instructions_executed,
@@ -8208,10 +8214,11 @@ fn execute_agent_sandbox(args: AgentSandboxArgs) -> Result<i32, String> {
         replay,
         observability_mode: default_capture_observability_mode(),
     };
+    let output_bytes = encode_json_value(&output, "frankenctl agent-sandbox output")?;
     if let Some(path) = args.out.as_ref() {
-        write_json_file(path, &output)?;
+        write_bytes_file(path, &output_bytes)?;
     }
-    print_json(&output)?;
+    write_json_bytes_stdout(&output_bytes)?;
 
     // A contained run must not look like a successful one to the agent
     // framework consuming this shim (bd-9vouw.60): the report is still
@@ -18518,6 +18525,15 @@ fn print_json<T: Serialize>(value: &T) -> Result<(), String> {
         .map_err(|error| format!("failed to encode JSON output: {error}"))?;
     println!("{encoded}");
     Ok(())
+}
+
+fn write_json_bytes_stdout(encoded: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let mut stdout = std::io::stdout().lock();
+    stdout
+        .write_all(encoded)
+        .and_then(|()| stdout.write_all(b"\n"))
+        .map_err(|error| format!("failed to write JSON output to stdout: {error}"))
 }
 
 fn encode_json_value<T: Serialize>(value: &T, target: &str) -> Result<Vec<u8>, String> {

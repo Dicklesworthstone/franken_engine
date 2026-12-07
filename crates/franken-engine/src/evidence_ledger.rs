@@ -396,8 +396,7 @@ impl EvidenceSigningIdentity {
             previous_key_id,
         };
         key_provenance.validate(&verification_key)?;
-        let prepared_verification_key =
-            Arc::new(PreparedVerificationKey::prepare(verification_key));
+        let prepared_verification_key = Arc::new(prepared_signing_key.prepared_verification_key());
         Ok(Self(Arc::new(EvidenceSigningIdentityInner {
             producer_id,
             key_provenance,
@@ -660,6 +659,11 @@ impl RuntimeEvidenceAuthority {
         self.0.verification_identity()
     }
 
+    /// The pre-parsed verification key matching [`Self::verification_identity`].
+    pub fn prepared_verification_key(&self) -> PreparedVerificationKey {
+        (*self.0.prepared_verification_key).clone()
+    }
+
     pub fn sign_detached(
         &self,
         payload: &[u8],
@@ -713,6 +717,11 @@ impl LabEvidenceAuthority {
         self.0.verification_identity()
     }
 
+    /// The pre-parsed verification key matching [`Self::verification_identity`].
+    pub fn prepared_verification_key(&self) -> PreparedVerificationKey {
+        (*self.0.prepared_verification_key).clone()
+    }
+
     pub fn sign_detached(
         &self,
         payload: &[u8],
@@ -742,6 +751,10 @@ impl EvidenceSigningAuthority {
 
     pub(crate) fn verification_identity(&self) -> EvidenceVerificationIdentity {
         self.signing_identity().verification_identity()
+    }
+
+    pub(crate) fn prepared_verification_key(&self) -> PreparedVerificationKey {
+        (*self.signing_identity().prepared_verification_key).clone()
     }
 
     pub(crate) fn producer_id(&self) -> &str {
@@ -1938,6 +1951,37 @@ impl EvidenceChainArtifact {
             expected_run_id,
             0,
             None,
+        )
+    }
+
+    /// Verify a complete one-batch ledger beginning at genesis using a
+    /// pre-parsed [`PreparedVerificationKey`] whose raw bytes must match
+    /// `trusted_identity.verification_key`.
+    pub fn verify_genesis_with_prepared_key(
+        &self,
+        trusted_identity: &EvidenceVerificationIdentity,
+        prepared_key: &PreparedVerificationKey,
+        expected_ledger_id: &str,
+        expected_run_id: &str,
+    ) -> Result<(), LedgerError> {
+        trusted_identity.validate()?;
+        if prepared_key.raw() != &trusted_identity.verification_key {
+            return Err(LedgerError::SchemaValidationFailed {
+                reason: "prepared verification key does not match trusted evidence identity"
+                    .to_string(),
+            });
+        }
+        self.receipt.verify_exact_batch_inner(
+            &self.entries,
+            trusted_identity,
+            prepared_key,
+            ExactBatchExpectation {
+                ledger_id: expected_ledger_id,
+                run_id: expected_run_id,
+                first_sequence: 0,
+                previous_chain_hash: None,
+                entries_already_verified: false,
+            },
         )
     }
 }
@@ -8085,5 +8129,87 @@ mod tests {
             "batch pre-validated on ledger_a must fail closed on distinct ledger_b"
         );
         assert!(ledger_b.is_empty());
+    }
+
+    #[test]
+    fn wave18_verify_genesis_with_prepared_key_matches_and_rejects_mismatch() {
+        let authority_a = RuntimeEvidenceAuthority::from_signing_key(
+            "wave18.producer.a",
+            SigningKey::from_bytes([0x61; 32]).expect("signing key a"),
+            SecurityEpoch::from_raw(1),
+            1,
+            None,
+        )
+        .expect("authority a");
+        let authority_b = RuntimeEvidenceAuthority::from_signing_key(
+            "wave18.producer.b",
+            SigningKey::from_bytes([0x62; 32]).expect("signing key b"),
+            SecurityEpoch::from_raw(1),
+            1,
+            None,
+        )
+        .expect("authority b");
+
+        let signing_authority_a = EvidenceSigningAuthority::Runtime(authority_a.clone());
+        let entry = EvidenceEntryBuilder::new_with_authority(
+            "trace-wave18",
+            "dec-wave18",
+            "pol-wave18",
+            SecurityEpoch::from_raw(1),
+            DecisionType::SecurityAction,
+            &signing_authority_a,
+        )
+        .chosen(ChosenAction {
+            action_name: "allow".to_string(),
+            expected_loss_millionths: 0,
+            rationale: "ok".to_string(),
+        })
+        .build()
+        .expect("build entry");
+        let receipt = EvidenceChainReceipt::issue_with_authority(
+            "ledger-wave18",
+            0,
+            None,
+            std::slice::from_ref(&entry),
+            &signing_authority_a,
+        )
+        .expect("issue receipt");
+        let artifact = EvidenceChainArtifact::new(vec![entry.clone()], receipt.clone());
+
+        let id_a = authority_a.verification_identity();
+        let prep_a = authority_a.prepared_verification_key();
+        let prep_b = authority_b.prepared_verification_key();
+        assert_eq!(prep_a.raw(), &id_a.verification_key);
+
+        artifact
+            .verify_genesis(&id_a, "ledger-wave18", "trace-wave18")
+            .expect("verify_genesis succeeds");
+        artifact
+            .verify_genesis_with_prepared_key(&id_a, &prep_a, "ledger-wave18", "trace-wave18")
+            .expect("verify_genesis_with_prepared_key succeeds");
+
+        // Mismatched prepared key must fail closed.
+        let mismatch_err = artifact
+            .verify_genesis_with_prepared_key(&id_a, &prep_b, "ledger-wave18", "trace-wave18")
+            .expect_err("mismatched prepared key must fail closed");
+        assert!(matches!(
+            mismatch_err,
+            LedgerError::SchemaValidationFailed { .. }
+        ));
+
+        // Tampered entry must fail both paths.
+        let mut tampered_entry = entry;
+        tampered_entry.policy_id = "pol-tampered".to_string();
+        let tampered = EvidenceChainArtifact::new(vec![tampered_entry], receipt);
+        assert!(
+            tampered
+                .verify_genesis(&id_a, "ledger-wave18", "trace-wave18")
+                .is_err()
+        );
+        assert!(
+            tampered
+                .verify_genesis_with_prepared_key(&id_a, &prep_a, "ledger-wave18", "trace-wave18")
+                .is_err()
+        );
     }
 }

@@ -4369,6 +4369,13 @@ impl ExecutionOrchestrator {
         self.evidence_signing_authority.verification_identity()
     }
 
+    /// Pre-parsed verification key matching [`Self::evidence_verification_identity`].
+    pub fn evidence_prepared_verification_key(
+        &self,
+    ) -> crate::signature_preimage::PreparedVerificationKey {
+        self.evidence_signing_authority.prepared_verification_key()
+    }
+
     /// Stable identity of this orchestrator's authenticated evidence ledger.
     pub fn evidence_ledger_id(&self) -> &str {
         self.ledger

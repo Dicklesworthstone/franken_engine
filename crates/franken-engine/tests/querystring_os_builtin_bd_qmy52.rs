@@ -497,6 +497,29 @@ fn os_constants_errno_and_priority_values() {
     assert_eq!(eval_console(src), "true true\ntrue true\ntrue\ntrue\ntrue");
 }
 
+#[test]
+fn os_constants_entries_are_readonly_and_non_configurable_like_node() {
+    let src = r#"
+        'use strict';
+        const os = require('os');
+        const c = os.constants;
+        const sd = Object.getOwnPropertyDescriptor(c.signals, 'SIGINT');
+        const ed = Object.getOwnPropertyDescriptor(c.errno, 'ENOENT');
+        const pd = Object.getOwnPropertyDescriptor(c.priority, 'PRIORITY_NORMAL');
+        console.log(sd.value, sd.writable, sd.enumerable, sd.configurable);
+        console.log(ed.value, ed.writable, ed.enumerable, ed.configurable);
+        console.log(pd.value, pd.writable, pd.enumerable, pd.configurable);
+        try { c.signals.SIGINT = 99; } catch (err) { console.log(err instanceof TypeError); }
+        try { delete c.errno.ENOENT; } catch (err) { console.log(err instanceof TypeError); }
+        try { c.priority.PRIORITY_NORMAL = 7; } catch (err) { console.log(err instanceof TypeError); }
+        console.log(c.signals.SIGINT, c.errno.ENOENT, c.priority.PRIORITY_NORMAL);
+    "#;
+    assert_eq!(
+        eval_console(src),
+        "2 false true false\n2 false true false\n0 false true false\ntrue\ntrue\ntrue\n2 2 0"
+    );
+}
+
 // -------------------------------------------------------------------------
 // os identity/string methods (fixed engine-contained values)
 // -------------------------------------------------------------------------

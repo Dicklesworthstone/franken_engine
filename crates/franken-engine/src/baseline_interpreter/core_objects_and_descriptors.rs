@@ -2984,6 +2984,28 @@ impl InterpreterCore {
         Ok(())
     }
 
+    /// Allocate a builtin constants object whose entries match Node's
+    /// `{ writable: false, enumerable: true, configurable: false }` descriptors.
+    fn alloc_readonly_constants_object(
+        &mut self,
+        entries: &[(&str, Value)],
+    ) -> Result<ObjectId, InterpreterError> {
+        let constants = self.alloc_object_with_properties(entries)?;
+        let readonly = PropertyAttributes {
+            writable: false,
+            enumerable: true,
+            configurable: false,
+        };
+        for (name, _) in entries {
+            self.set_own_property_attributes(
+                constants,
+                &RuntimePropertyKey::String(JsString::from(*name)),
+                readonly,
+            )?;
+        }
+        Ok(constants)
+    }
+
     pub(super) fn zlib_constants(&mut self) -> Result<Value, InterpreterError> {
         let entries = [
             ("Z_BEST_COMPRESSION", Value::Int(9)),
@@ -3001,23 +3023,9 @@ impl InterpreterCore {
             ("BROTLI_DEFAULT_QUALITY", Value::Int(11)),
             ("BROTLI_DEFAULT_WINDOW", Value::Int(22)),
         ];
-        let constants = self.alloc_object_with_properties(&entries)?;
-        // Node defines every zlib.constants entry as non-writable, enumerable,
-        // non-configurable so strict mutations throw TypeError and values remain
-        // immutable across both direct-lowering and `%zlib_module` consumers.
-        let readonly = PropertyAttributes {
-            writable: false,
-            enumerable: true,
-            configurable: false,
-        };
-        for (name, _) in entries {
-            self.set_own_property_attributes(
-                constants,
-                &RuntimePropertyKey::String(JsString::from(name)),
-                readonly,
-            )?;
-        }
-        Ok(Value::Object(constants))
+        Ok(Value::Object(
+            self.alloc_readonly_constants_object(&entries)?,
+        ))
     }
 
     pub(super) fn zlib_input_byte_length(&self, value: &Value) -> Result<usize, InterpreterError> {
@@ -5517,7 +5525,7 @@ impl InterpreterCore {
                 got: format!("{} argument(s)", args.count),
             });
         }
-        Ok(Value::Object(self.alloc_object_with_properties(&[
+        Ok(Value::Object(self.alloc_readonly_constants_object(&[
             ("RSA_PKCS1_PADDING", Value::Int(1)),
             ("RSA_NO_PADDING", Value::Int(3)),
             ("RSA_PKCS1_OAEP_PADDING", Value::Int(4)),
@@ -9824,7 +9832,7 @@ impl InterpreterCore {
             .iter()
             .map(|(name, number)| (*name, Value::Int(*number)))
             .collect();
-        Ok(Value::Object(self.alloc_object_with_properties(&props)?))
+        Ok(Value::Object(self.alloc_readonly_constants_object(&props)?))
     }
 
     /// bd-9p2v3: allocate the hermetic primary-process `cluster` facade as one

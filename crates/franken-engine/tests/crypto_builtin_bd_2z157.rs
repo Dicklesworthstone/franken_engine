@@ -827,6 +827,23 @@ fn metadata_constants_and_static_invalid_random_int_match_node() {
 }
 
 #[test]
+fn crypto_constants_entries_are_readonly_and_non_configurable_like_node() {
+    let output = eval_console(
+        r#"
+        'use strict';
+        const crypto = require('crypto');
+        const c = crypto.constants;
+        const d = Object.getOwnPropertyDescriptor(c, 'RSA_PKCS1_PADDING');
+        console.log(d.value, d.writable, d.enumerable, d.configurable);
+        try { c.RSA_PKCS1_PADDING = 99; } catch (err) { console.log(err instanceof TypeError); }
+        try { delete c.RSA_PKCS1_PADDING; } catch (err) { console.log(err instanceof TypeError); }
+        console.log(c.RSA_PKCS1_PADDING, c.RSA_NO_PADDING, c.RSA_PKCS1_OAEP_PADDING);
+        "#,
+    );
+    assert_eq!(output, "1 false true false\ntrue\ntrue\n1 3 4");
+}
+
+#[test]
 fn asymmetric_inline_and_escaped_uses_remain_fail_closed() {
     for source in [
         "require('crypto').randomBytes(8);",

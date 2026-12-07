@@ -966,6 +966,7 @@ pub mod third_party_verifier;
 pub mod threshold_signing;
 #[cfg(feature = "governance-surfaces")]
 pub mod throughput_disruptive_floor_metric_gate;
+pub mod tier_b_s1_lowering;
 #[cfg(feature = "governance-surfaces")]
 pub mod tier_eligibility_substrate;
 #[cfg(feature = "governance-surfaces")]

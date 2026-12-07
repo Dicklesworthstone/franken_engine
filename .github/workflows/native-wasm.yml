@@ -8,6 +8,7 @@ on:
       - 'crates/franken-engine/src/wasm_numeric_vm/**'
       - 'crates/franken-engine/src/wasm_runtime_lane*'
       - 'crates/franken-engine/src/wasm_runtime_lane/**'
+      - 'crates/franken-engine/src/bin/franken_wasm_numeric.rs'
       - 'crates/franken-engine/tests/wasm_*.rs'
       - 'crates/franken-core/src/execution_work_budget*'
       - 'crates/franken-core/src/execution_work_budget/**'
@@ -16,6 +17,7 @@ on:
       - 'crates/franken-engine/tests/fixtures/wasi_file_smoke.*'
       - 'crates/franken-engine/tests/fixtures/wasi_random_smoke.*'
       - 'crates/franken-engine/tests/fixtures/wasi_clock_smoke.*'
+      - 'scripts/e2e/wasm_lane_smoke.sh'
       - 'Cargo.lock'
       - '.github/workflows/native-wasm.yml'
   workflow_dispatch:
@@ -68,3 +70,25 @@ jobs:
         run: >-
           cargo +"$RUSTUP_TOOLCHAIN" test --locked -p frankenengine-core --no-default-features
           --test execution_work_budget_errors
+
+  adr-0013-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      RUSTUP_TOOLCHAIN: nightly-2026-09-21
+      CARGO_BUILD_JOBS: 1
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_TARGET_DIR: target_wasm_lane_smoke
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - name: Execute ADR-0013 5-step Wasm lane E2E smoke runner
+        run: ./scripts/e2e/wasm_lane_smoke.sh
+      - name: Verify full wasm_numeric_vm_e2e suite
+        run: >-
+          cargo +"$RUSTUP_TOOLCHAIN" test --locked -p frankenengine-engine
+          --no-default-features --features governance-surfaces
+          --test wasm_numeric_vm_e2e

@@ -584,7 +584,7 @@ mod tests {
         let left_tail = JsString::from("a");
         let right_tail = JsString::from("b");
         let shape = prefix.joined_shape(&left_tail);
-        let a = JsString::joined(prefix.clone(), left_tail, shape.clone());
+        let a = JsString::joined(prefix.clone(), left_tail, shape);
         let b = JsString::joined(prefix, right_tail, shape);
         assert_eq!(a.cmp(&a.clone()), Ordering::Equal);
         assert_eq!(a.cmp(&b), Ordering::Less);
@@ -650,7 +650,7 @@ mod tests {
         let a = JsString::from("a");
         let b = JsString::from("b");
         let shape = a.joined_shape(&suffix);
-        let a = JsString::joined(a, suffix.clone(), shape.clone());
+        let a = JsString::joined(a, suffix.clone(), shape);
         let b = JsString::joined(b, suffix, shape);
         assert_eq!(a.cmp(&b), Ordering::Less);
         assert_ne!(a, "");

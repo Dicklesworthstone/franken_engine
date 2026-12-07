@@ -32,6 +32,7 @@ export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
 export CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-0}"
 export CARGO_PROFILE_TEST_DEBUG="${CARGO_PROFILE_TEST_DEBUG:-0}"
 export RUSTC_WRAPPER="${RUSTC_WRAPPER:-}"
+WASM_LANE_SMOKE_FEATURES="${WASM_LANE_SMOKE_FEATURES:-governance-surfaces}"
 RCH_EXEC_TIMEOUT_SECONDS="${RCH_EXEC_TIMEOUT_SECONDS:-1200}"
 RCH_CLEAN_OVERLAY_BASE="${RCH_CLEAN_OVERLAY_BASE:-}"
 
@@ -149,8 +150,15 @@ run_smoke_step() {
 
   # Executed through `rch exec --require-remote` whenever rch is available,
   # or under explicit GITHUB_ACTIONS=true / FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1.
+  # `franken_wasm_numeric` and `wasm_numeric_vm_e2e` require `governance-surfaces`
+  # in crates/franken-engine/Cargo.toml, so all five steps share that feature set.
   cargo_args=(
     cargo test -p frankenengine-engine --no-default-features # rch-cargo-allow
+  )
+  if [[ -n "${WASM_LANE_SMOKE_FEATURES}" ]]; then
+    cargo_args+=(--features "${WASM_LANE_SMOKE_FEATURES}")
+  fi
+  cargo_args+=(
     --test "${test_target}" -- "${test_filter}" --exact --nocapture
   )
 

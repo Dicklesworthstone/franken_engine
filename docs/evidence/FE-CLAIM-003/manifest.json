@@ -18,7 +18,7 @@
     "scope": "replay",
     "state": "observed"
   },
-  "generated_at_utc": "2026-12-07T12:50:42.456038+00:00",
+  "generated_at_utc": "2026-12-07T16:04:51.400827+00:00",
   "inputs": {
     "dependencies": [
       "frankenengine-engine",
@@ -46,9 +46,9 @@
     },
     "execution_trace": "deterministic",
     "exit_code": 0,
-    "verification_command": "rch exec --require-remote --clean-overlay --no-overlay --base 86f774ff0f01b876630b03e607ca98b50bbc9075 -- env RUSTUP_TOOLCHAIN=nightly-2026-09-21 CARGO_BUILD_JOBS=1 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 RUSTFLAGS=\"-C linker=cc -Clinker-features=-lld\" cargo test -p frankenengine-engine --no-default-features --features governance-surfaces --test deterministic_replay_integration --test counterfactual_replay_engine_integration",
+    "verification_command": "rch exec --require-remote --worker hz4 --clean-overlay --no-overlay --base e15bee652cb1290329e6d34a45a060db75380340 -- env RUSTUP_TOOLCHAIN=nightly-2026-09-21 CARGO_BUILD_JOBS=2 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 RUSTFLAGS=\"-C linker=cc -Clinker-features=-lld\" cargo test -p frankenengine-engine --no-default-features --features governance-surfaces --test deterministic_replay_integration --test counterfactual_replay_engine_integration",
     "verification_result": "passed",
-    "verified_at_utc": "2026-12-07T12:50:42.456038+00:00"
+    "verified_at_utc": "2026-12-07T16:04:51.400827+00:00"
   },
   "provenance": {
     "audit_source": "bd-cixqu.4.1",
@@ -60,11 +60,11 @@
     "immutable": true,
     "policy": "permanent"
   },
-  "schema_hash": "sha256:b19a0929a9b6bd7372232c66f2f6434c8767b13e14f677b49e3cdcfae21c639d",
+  "schema_hash": "sha256:30640f2bfc0163b73d1e6bf5ae4d296a816f9e482c27694945942487a0de7449",
   "schema_version": "frankenengine.reproducibility.manifest.v1",
   "source_revision": {
     "branch": "main",
-    "commit": "86f774ff0f01b876630b03e607ca98b50bbc9075",
+    "commit": "e15bee652cb1290329e6d34a45a060db75380340",
     "repository": "franken_engine",
     "worktree_dirty": false
   },

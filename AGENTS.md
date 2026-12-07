@@ -105,19 +105,23 @@ All ten members of the root workspace:
 
 ### Current Deviations (Requiring Follow-up)
 
-**DEVIATION RESOLVED** (2026-05-21): Typed-heavy persistence stores routing through generic storage_adapter - **RESOLVED** via `bd-cixqu.12.1` audit.
+**DEVIATION RESOLVED** (2026-05-21; `PlasWitness` & `FleetTrustState` reconciled under `bd-rc-2026-11-11-epic-g2vrp.13`): Typed-heavy persistence stores routing through generic `storage_adapter` - **RESOLVED** via `bd-cixqu.12.1` audit and `50254d7ee`.
 
-**Original Issue**: Documentation claimed `ReplacementLineage`, `IfcProvenance`, and `SpecializationIndex` stores used raw frankensqlite integration points instead of sqlmodel_rust typed boundaries.
+**Current 10-Store Classification** (`crates/franken-engine/src/storage_adapter.rs`, matching `docs/adr/ADR-0004-frankensqlite-reuse-scope.md` and `docs/FRANKENSQLITE_PERSISTENCE_INVENTORY.md`):
+- Raw `/dp/frankensqlite` stores (4):
+  - `ReplayIndex` → `frankensqlite::control_plane::replay_index`
+  - `EvidenceIndex` → `frankensqlite::control_plane::evidence_index`
+  - `BenchmarkLedger` → `frankensqlite::benchmark::ledger`
+  - `PolicyCache` → `frankensqlite::control_plane::policy_cache`
+- Typed `/dp/sqlmodel_rust` stores (6, validated via `typed_persistence_models.rs::TypedStoreRecord` with fail-closed policy enforcement):
+  - `ShadowEvidenceJournal` → `sqlmodel_rust::ShadowEvidenceJournalEntry`
+  - `PlasWitness` → `sqlmodel_rust::PlasWitnessEntry`
+  - `ReplacementLineage` → `sqlmodel_rust::ReplacementLineageEntry`
+  - `IfcProvenance` → `sqlmodel_rust::IfcProvenanceEntry`
+  - `SpecializationIndex` → `sqlmodel_rust::SpecializationIndexEntry`
+  - `FleetTrustState` → `sqlmodel_rust::FleetTrustStateEntry` (isolated CAS via `FleetTrustStateFrankensqliteStorageAdapter`)
 
-**What Actually Happened**: Audit found these stores *are* correctly implemented as sqlmodel_rust-backed:
-- `ShadowEvidenceJournal` → `sqlmodel_rust::ShadowEvidenceJournalEntry` ✅
-- `ReplacementLineage` → `sqlmodel_rust::ReplacementLineageEntry` ✅  
-- `IfcProvenance` → `sqlmodel_rust::IfcProvenanceEntry` ✅
-- `SpecializationIndex` → `sqlmodel_rust::SpecializationIndexEntry` ✅
-
-**Retrospective**: The prose was stale. These stores already use typed boundaries via `typed_persistence_models.rs::TypedStoreRecord` trait with proper validation, SQLModel integration, and fail-closed policy enforcement. The only identified issue was a documentation inconsistency for `PlasWitness` (inventory says sqlmodel_rust but code implements raw frankensqlite).
-
-**Reference**: See audit report at `crates/franken-engine/src/storage_adapter_audit_report.md` (bd-cixqu.12.1).
+**Reference**: See audit report at `crates/franken-engine/src/storage_adapter_audit_report.md` (`bd-cixqu.12.1`) and `docs/FRANKENSQLITE_PERSISTENCE_INVENTORY.md`.
 
 ---
 

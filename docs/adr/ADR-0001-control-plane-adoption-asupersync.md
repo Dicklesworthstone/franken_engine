@@ -4,7 +4,7 @@
 - Date: 2026-02-20
 - Owners: FrankenEngine maintainers + 10.11 primitive owners
 - Plan references: 10.13 item 1, 10.11 ownership model
-- Related beads: `bd-3vlb`, `bd-ypl4`, `bd-2fa1`
+- Related beads: `bd-3vlb`, `bd-ypl4`, `bd-2fa1`, `bd-rc-2026-11-11-epic-g2vrp.12`
 
 ## Context
 
@@ -21,10 +21,14 @@ inside this repository.
 
 ## Exact Imported Control-Plane Surface
 
-The approved import boundary is `crates/franken-engine/src/control_plane/mod.rs`.
-RC-6.3 contract tests in
-`crates/franken-engine/tests/asupersync_dependency_contracts.rs` type-check the
-exact upstream API surface below and fail early if `/dp/asupersync` drifts.
+The approved import boundary is `crates/franken-core/src/control_plane.rs`,
+re-exported directly by `crates/franken-engine/src/control_plane/mod.rs` under
+the `asupersync-integration` feature (enabled by default in `frankenengine-engine`
+and shipped in `.github/workflows/dist.yml`). RC-6.3 contract tests in
+`crates/franken-engine/tests/asupersync_dependency_contracts.rs` and
+`crates/franken-engine/tests/dependency_contracts.rs` type-check the
+exact upstream API surface below and fail early if `/dp/asupersync` drifts or
+if any local shadow definition is introduced.
 
 ### `franken-kernel` / `franken_kernel`
 
@@ -69,9 +73,9 @@ Version policy for `/dp/asupersync` imports is strict and explicit:
 
 | Cargo package | Allowed range | Pinning policy | Upgrade gate |
 | --- | --- | --- | --- |
-| `franken-kernel` | `>=0.2.0, <0.3.0` | Lockfile pins exact release | 10.11 owner review + compatibility notes |
-| `franken-decision` | `>=0.2.0, <0.3.0` | Lockfile pins exact release | 10.11 owner review + compatibility notes |
-| `franken-evidence` | `>=0.2.0, <0.3.0` | Lockfile pins exact release | 10.11 owner review + compatibility notes |
+| `franken-kernel` | `>=0.5.0, <0.6.0` | `Cargo.toml` + `Cargo.lock` pin exact `0.5.0` release | 10.11 owner review + compatibility notes |
+| `franken-decision` | `>=0.5.0, <0.6.0` | `Cargo.toml` + `Cargo.lock` pin exact `0.5.0` release | 10.11 owner review + compatibility notes |
+| `franken-evidence` | `>=0.5.0, <0.6.0` | `Cargo.toml` + `Cargo.lock` pin exact `0.5.0` release | 10.11 owner review + compatibility notes |
 
 For `0.x` crates, minor-version changes are treated as potentially breaking and require
 explicit review before adoption.
@@ -90,9 +94,9 @@ Correct `Cargo.toml` examples:
 
 ```toml
 [dependencies]
-franken-kernel = "0.2"
-franken-decision = "0.2"
-franken-evidence = "0.2"
+franken-kernel = { version = "0.5.0", optional = true }
+franken-decision = { version = "0.5.0", optional = true }
+franken-evidence = { version = "0.5.0", optional = true }
 ```
 
 Correct Rust source examples:
@@ -143,9 +147,10 @@ Current import ownership for the enforced boundary is:
 - `franken_decision`: `DecisionContract`, `DecisionOutcome`, `EvalContext`, `FallbackPolicy`, `LossMatrix`, `Posterior`, `evaluate`
 - `franken_evidence`: `EvidenceLedger`, `EvidenceLedgerBuilder`
 
-Enforcement is provided by `scripts/check_no_local_control_plane_type_forks.sh`.
-The script blocks new local definitions and supports an explicit baseline allowlist
-until legacy names are migrated.
+Enforcement is provided by `crates/franken-engine/tests/dependency_contracts.rs`
+(`check_no_forked_control_plane_types`, scanning `crates/franken-core/src`,
+`crates/franken-engine/src`, and `crates/franken-extension-host/src` with an
+empty legacy allowlist) alongside `scripts/check_no_local_control_plane_type_forks.sh`.
 
 Remediation process for violations:
 

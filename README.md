@@ -1039,23 +1039,21 @@ runtime decision → typed persistence models (typed_persistence_models.rs)
                 → frankensqlite_persistence_inventory.md compliance
 ```
 
-`crates/franken-engine/src/storage_adapter.rs` and `typed_persistence_models.rs` implement both generic `StoreRecord` interfaces (for raw frankensqlite stores) and typed `sqlmodel_rust` models. The `ShadowEvidenceJournal`, `ReplacementLineage`, `IfcProvenance`, and `SpecializationIndex` stores correctly use typed boundaries via `TypedStoreRecord` trait implementations.
+`crates/franken-engine/src/storage_adapter.rs` and `typed_persistence_models.rs` implement all 10 control-plane persistence stores across both generic `StoreRecord` interfaces (4 raw `frankensqlite` stores: `ReplayIndex`, `EvidenceIndex`, `BenchmarkLedger`, `PolicyCache`) and typed `sqlmodel_rust` models via `TypedStoreRecord` (6 typed stores: `ShadowEvidenceJournal`, `PlasWitness`, `ReplacementLineage`, `IfcProvenance`, `SpecializationIndex`, and `FleetTrustState`).
 
-### Resolution (bd-cixqu.12.1 audit, 2026-05-21)
+### Resolution (`bd-cixqu.12.1` audit & `bd-rc-2026-11-11-epic-g2vrp.13`)
 
-**Original concern**: Type safety from sqlmodel_rust typed layers being bypassed.
+**Original concern**: Type safety from `sqlmodel_rust` typed layers being bypassed and documentation drift across store inventories.
 
-**Audit findings**: The typed stores were already correctly implemented with:
+**Current verified state**: All 10 stores match [`docs/FRANKENSQLITE_PERSISTENCE_INVENTORY.md`](./docs/FRANKENSQLITE_PERSISTENCE_INVENTORY.md) and [`docs/adr/ADR-0004-frankensqlite-reuse-scope.md`](./docs/adr/ADR-0004-frankensqlite-reuse-scope.md):
 - Compile-time schema validation via `TypedStoreRecord` trait
-- SQLModel boundaries for ShadowEvidenceJournal, ReplacementLineage, IfcProvenance, SpecializationIndex
-- Fail-closed policy enforcement for typed-heavy operations
-- Full compliance with [`docs/FRANKENSQLITE_PERSISTENCE_INVENTORY.md`](./docs/FRANKENSQLITE_PERSISTENCE_INVENTORY.md)
-
-**Minor issue identified**: `PlasWitness` documentation inconsistency (inventory claims sqlmodel_rust but implementation uses raw frankensqlite).
+- Typed `sqlmodel_rust` boundaries for all 6 typed-heavy stores (`ShadowEvidenceJournal`, `PlasWitness`, `ReplacementLineage`, `IfcProvenance`, `SpecializationIndex`, `FleetTrustState`)
+- Raw `frankensqlite` boundaries for the 4 key-value / append-only stores (`ReplayIndex`, `EvidenceIndex`, `BenchmarkLedger`, `PolicyCache`)
+- Fail-closed policy enforcement for typed-heavy operations and isolated single-row CAS for `FleetTrustState`
 
 ### On the resolution
 
-The deviation was resolved not by code changes but by discovering the implementation already matched the required pattern. The documentation was stale, describing a historical state rather than the current typed implementation. See audit report at `crates/franken-engine/src/storage_adapter_audit_report.md`.
+The `bd-cixqu.12.1` audit confirmed that `ShadowEvidenceJournal`, `ReplacementLineage`, `IfcProvenance`, and `SpecializationIndex` already used typed boundaries, and `50254d7ee` (`bd-rc-2026-11-11-epic-g2vrp.13`) migrated `PlasWitness` onto `sqlmodel_rust::PlasWitnessEntry` alongside `FleetTrustState`'s typed CAS store (`sqlmodel_rust::FleetTrustStateEntry`). See `crates/franken-engine/src/storage_adapter_audit_report.md`.
 
 ---
 

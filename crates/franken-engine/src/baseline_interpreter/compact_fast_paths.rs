@@ -30,11 +30,12 @@ use super::shape_ic::{
 };
 use super::{
     BuiltinFunctionKind, CallFrame, CatchFrame, ClosureMethodMetadata, ClosureSideTable,
-    CompactLoopQuantum, CompactTier1Program, Float64, HeapObject, InterpreterCore,
-    InterpreterError, Ir3Module, Label, MAX_SAFE_INTEGER, MEMORY_ESTIMATE_CALL_FRAME_BASE_BYTES,
-    MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES, MEMORY_ESTIMATE_SCOPE_FRAME_BASE_BYTES,
-    MIN_SAFE_INTEGER, ObjectId, RuntimePropertyKey, Value, estimate_index_property_entry_bytes,
-    js_int_add, js_int_mod, js_int_mul, js_int_sub, register_file_slot_limit,
+    CompactLoopQuantum, CompactTier1Program, DenseIndexOverwrite, Float64, HeapObject,
+    InterpreterCore, InterpreterError, Ir3Module, Label, MAX_SAFE_INTEGER,
+    MEMORY_ESTIMATE_CALL_FRAME_BASE_BYTES, MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES,
+    MEMORY_ESTIMATE_SCOPE_FRAME_BASE_BYTES, MIN_SAFE_INTEGER, ObjectId, RuntimePropertyKey, Value,
+    estimate_index_property_entry_bytes, js_int_add, js_int_mod, js_int_mul, js_int_sub,
+    register_file_slot_limit,
 };
 
 /// Verified metadata for a function eligible to run on the flat register-window
@@ -1741,7 +1742,7 @@ impl InterpreterCore {
             if !obj.extensible()
                 || obj.is_null_prototype
                 || obj.brand().is_some()
-                || obj.properties.exact_len() != obj.properties.len()
+                || obj.properties.has_exact_only_keys()
                 || obj.properties.contains_key(key_str)
             {
                 return None;
@@ -1793,10 +1794,11 @@ impl InterpreterCore {
         {
             return None;
         }
-        let key_owned = key_str.to_string();
+        let key_arc = Arc::new(key_str.to_string());
         let to_slot = {
             let obj = self.heap.value.get_mut(object_id.0 as usize)?;
-            obj.properties.insert(key_owned, val);
+            obj.properties
+                .insert_new_ordinary_shared_unchecked(Arc::clone(&key_arc), val);
             obj.properties.ordinary_slot_of(key_str)
         };
         let (to_shape_id, to_slot) = match to_slot {
@@ -1810,7 +1812,7 @@ impl InterpreterCore {
             proto_shape_id,
             object_proto_id,
             object_proto_shape_id,
-            key: key.clone(),
+            key: key_arc,
             steps,
             to_shape_id,
             to_slot,
@@ -3656,6 +3658,14 @@ impl InterpreterCore {
                         tier_i_ops += 1;
                         specialized_ops += 1;
                         ip = frame.return_ip;
+                        if fast_frames.is_empty()
+                            && (exec_ticks.saturating_add(max_iter_cost) > budget_limit
+                                || (checkpoint_guard.is_some()
+                                    && exec_ticks.saturating_add(max_iter_cost)
+                                        >= next_checkpoint_tick))
+                        {
+                            break;
+                        }
                         continue;
                     }
                     let Some(raw_ret_val) = copy_fast_value(&self.registers.value[base + val_reg])
@@ -3692,6 +3702,14 @@ impl InterpreterCore {
                     tier_i_ops += 1;
                     specialized_ops += 1;
                     ip = frame.return_ip;
+                    if fast_frames.is_empty()
+                        && (exec_ticks.saturating_add(max_iter_cost) > budget_limit
+                            || (checkpoint_guard.is_some()
+                                && exec_ticks.saturating_add(max_iter_cost)
+                                    >= next_checkpoint_tick))
+                    {
+                        break;
+                    }
                 }
                 Op::GetProperty => {
                     let dst = usize::from(op.dst);
@@ -4034,83 +4052,47 @@ impl InterpreterCore {
                             specialized_ops += 1;
                             ip += 1;
                         } else if let Some(idx) = numeric_array_index(key_val) {
-                            let shape_id = match self.heap.value.slot_shape_id(oid.0 as usize) {
-                                Some(s) if s != SHAPE_ID_UNVERIFIED => s,
-                                _ => self.ensure_plain_object_shape_id(oid),
-                            };
-                            if shape_id == SHAPE_ID_UNVERIFIED {
-                                break;
+                            enum IndexReadVal {
+                                Scalar(FastScalar),
+                                Any(Value),
                             }
-                            let fast_sc = self
-                                .heap
-                                .value
-                                .get(oid.0 as usize)
-                                .and_then(|o| o.properties.get_index(idx))
-                                .and_then(|v| {
-                                    FastScalar::from_public_prop(v, &self.closure_method_metadata)
-                                });
-                            if let Some(sc) = fast_sc {
-                                let ic_slot = &mut ic_table.slots[ip];
-                                match ic_slot {
-                                    IpIcSlot::IndexRead {
-                                        last_obj_id,
-                                        last_index,
-                                        prev_miss_obj_id,
-                                        prev_miss_index,
-                                        witness,
-                                    } => {
-                                        if *last_obj_id == oid && *last_index == idx {
-                                            witness.fold_into(&mut read_witness);
-                                        } else if *prev_miss_obj_id == oid
-                                            && *prev_miss_index == idx
-                                        {
-                                            *last_obj_id = oid;
-                                            *last_index = idx;
-                                            *witness =
-                                                PropertyWitnessWords::for_own_index(idx, oid);
-                                            witness.fold_into(&mut read_witness);
-                                        } else {
-                                            *prev_miss_obj_id = oid;
-                                            *prev_miss_index = idx;
-                                            fold_own_index_property_found(
-                                                &mut read_witness,
-                                                idx,
-                                                oid,
-                                            );
-                                        }
+                            let loaded = if let Some((shape_id, obj)) =
+                                self.heap.value.get_with_shape(oid.0 as usize)
+                                && shape_id != SHAPE_ID_UNVERIFIED
+                            {
+                                obj.properties.get_index(idx).and_then(|v| {
+                                    if let Some(sc) = FastScalar::from_public_prop(
+                                        v,
+                                        &self.closure_method_metadata,
+                                    ) {
+                                        Some(IndexReadVal::Scalar(sc))
+                                    } else {
+                                        copy_public_prop_value(v, &self.closure_method_metadata)
+                                            .map(IndexReadVal::Any)
                                     }
-                                    IpIcSlot::Empty => {
-                                        let witness = PropertyWitnessWords::for_own_index(idx, oid);
-                                        witness.fold_into(&mut read_witness);
-                                        *ic_slot = IpIcSlot::IndexRead {
-                                            last_obj_id: oid,
-                                            last_index: idx,
-                                            prev_miss_obj_id: oid,
-                                            prev_miss_index: idx,
-                                            witness,
-                                        };
-                                    }
-                                    _ => {
-                                        fold_own_index_property_found(&mut read_witness, idx, oid);
-                                    }
-                                }
-                                write_fast_scalar!(dst, sc);
-                                self.nondeterminism_trace.deterministic_witness = read_witness;
-                                exec_ticks += 1;
-                                tier_i_ops += 1;
-                                specialized_ops += 1;
-                                ip += 1;
-                                continue;
-                            }
-                            let Some(val) = self
-                                .heap
-                                .value
-                                .get(oid.0 as usize)
-                                .and_then(|o| o.properties.get_index(idx))
-                                .and_then(|v| {
-                                    copy_public_prop_value(v, &self.closure_method_metadata)
                                 })
-                            else {
+                            } else {
+                                let shape_id = self.ensure_plain_object_shape_id(oid);
+                                if shape_id == SHAPE_ID_UNVERIFIED {
+                                    break;
+                                }
+                                self.heap
+                                    .value
+                                    .get(oid.0 as usize)
+                                    .and_then(|o| o.properties.get_index(idx))
+                                    .and_then(|v| {
+                                        if let Some(sc) = FastScalar::from_public_prop(
+                                            v,
+                                            &self.closure_method_metadata,
+                                        ) {
+                                            Some(IndexReadVal::Scalar(sc))
+                                        } else {
+                                            copy_public_prop_value(v, &self.closure_method_metadata)
+                                                .map(IndexReadVal::Any)
+                                        }
+                                    })
+                            };
+                            let Some(loaded) = loaded else {
                                 break;
                             };
                             let ic_slot = &mut ic_table.slots[ip];
@@ -4150,8 +4132,15 @@ impl InterpreterCore {
                                     fold_own_index_property_found(&mut read_witness, idx, oid);
                                 }
                             }
-                            if !write_any_reg!(dst, val) {
-                                break;
+                            match loaded {
+                                IndexReadVal::Scalar(sc) => {
+                                    write_fast_scalar!(dst, sc);
+                                }
+                                IndexReadVal::Any(val) => {
+                                    if !write_any_reg!(dst, val) {
+                                        break;
+                                    }
+                                }
                             }
                             exec_ticks += 1;
                             tier_i_ops += 1;
@@ -4297,6 +4286,7 @@ impl InterpreterCore {
                         enum PropStoreFastHit {
                             Write(usize),
                             Add {
+                                key_arc: Arc<String>,
                                 steps: u32,
                                 to_shape_id: u32,
                                 to_slot: usize,
@@ -4341,7 +4331,7 @@ impl InterpreterCore {
                                 steps,
                                 to_shape_id,
                                 to_slot,
-                            } if key == key_str => {
+                            } if key_str.as_str() == Some(key.as_str()) => {
                                 let chain_ok =
                                     self.heap.value.get_with_shape(oid.0 as usize).is_some_and(
                                         |(cur_shape, obj)| {
@@ -4362,6 +4352,7 @@ impl InterpreterCore {
                                         });
                                 if chain_ok {
                                     PropStoreFastHit::Add {
+                                        key_arc: Arc::clone(key),
                                         steps: *steps,
                                         to_shape_id: *to_shape_id,
                                         to_slot: *to_slot,
@@ -4374,13 +4365,11 @@ impl InterpreterCore {
                         };
                         match hit {
                             PropStoreFastHit::Add {
+                                key_arc,
                                 steps,
                                 to_shape_id,
                                 to_slot,
                             } => {
-                                let Some(key_utf8) = key_str.as_str() else {
-                                    break;
-                                };
                                 let (val, val_bytes) = if let Some(sc) =
                                     FastScalar::from_value(&self.registers.value[base + val_reg])
                                 {
@@ -4400,7 +4389,7 @@ impl InterpreterCore {
                                     (val, bytes)
                                 };
                                 let add_ticks = 1 + u64::from(steps) + 3;
-                                let key_bytes = Self::estimate_string_bytes(key_utf8);
+                                let key_bytes = Self::estimate_string_bytes(&key_arc);
                                 let new_bytes = super::MEMORY_ESTIMATE_MAP_ENTRY_BYTES
                                     .saturating_add(key_bytes.saturating_mul(2))
                                     .saturating_add(val_bytes);
@@ -4410,9 +4399,9 @@ impl InterpreterCore {
                                 {
                                     break;
                                 }
-                                if !self.heap.value.insert_plain_property_with_delta(
+                                if !self.heap.value.insert_plain_property_shared_with_delta(
                                     oid.0 as usize,
-                                    key_utf8,
+                                    key_arc,
                                     val,
                                     new_bytes,
                                     to_slot,
@@ -4546,86 +4535,107 @@ impl InterpreterCore {
                             }
                         }
                     } else if let Some(idx) = numeric_array_index(key_val) {
-                        let shape_id = match self.heap.value.slot_shape_id(oid.0 as usize) {
-                            Some(s) if s != SHAPE_ID_UNVERIFIED => s,
-                            _ => self.ensure_plain_object_shape_id(oid),
-                        };
-                        if shape_id == SHAPE_ID_UNVERIFIED {
-                            break;
-                        }
-                        let Some(meta) = self.shape_table.meta(shape_id) else {
-                            break;
-                        };
-                        if !meta.is_array || !meta.all_indices_writable {
-                            break;
-                        }
-                        if self.heap.value.overwrite_plain_dense_index_ref(
-                            oid.0 as usize,
-                            idx,
-                            &self.registers.value[base + val_reg],
-                        ) {
-                            note_remembered!(oid);
-                            // Tier-R calls `join_object_mutation_label` (+1),
-                            // 3x `reflect_admit_mutation_label` (+3),
-                            // `set_object_property` (+1), and
-                            // `maintain_array_index_assignment` (+1).
-                            total_writes += 6;
-                            // Own dense array element overwrite = 1 dispatch + 4 observation ticks.
-                            exec_ticks += 5;
-                            tier_i_ops += 1;
-                            specialized_ops += 1;
-                            ip += 1;
-                        } else if let Some(val_append) =
-                            copy_static_property_value(&self.registers.value[base + val_reg])
-                            && self
-                                .heap
-                                .value
-                                .get(oid.0 as usize)
-                                .is_some_and(|o| o.cached_dense_length == Some(idx))
-                            && let Some(proto_steps) = self.array_append_proto_steps_cached(
-                                oid,
-                                (array_proto_id, object_proto_id),
-                                (empty_array_shape_id, dense_array_shape_id),
-                                &mut cached_array_proto_tail,
-                            )
-                        {
-                            let entry_bytes = estimate_index_property_entry_bytes(idx, 0);
-                            let next_mem = est_mem.saturating_add(entry_bytes);
-                            let append_ticks = 1 + u64::from(proto_steps) + 3;
-                            if self.memory_request_exceeds_budget(next_mem, max_mem)
-                                || exec_ticks.saturating_add(append_ticks) > budget_limit
-                            {
+                        let outcome =
+                            match self.heap.value.overwrite_plain_dense_index_ref_if_shape(
+                                oid.0 as usize,
+                                idx,
+                                &self.registers.value[base + val_reg],
+                                |s| {
+                                    self.shape_table
+                                        .meta(s)
+                                        .is_some_and(|m| m.is_array && m.all_indices_writable)
+                                },
+                            ) {
+                                DenseIndexOverwrite::UnverifiedShape => {
+                                    if self.ensure_plain_object_shape_id(oid) == SHAPE_ID_UNVERIFIED
+                                    {
+                                        DenseIndexOverwrite::Rejected
+                                    } else {
+                                        self.heap.value.overwrite_plain_dense_index_ref_if_shape(
+                                            oid.0 as usize,
+                                            idx,
+                                            &self.registers.value[base + val_reg],
+                                            |s| {
+                                                self.shape_table.meta(s).is_some_and(|m| {
+                                                    m.is_array && m.all_indices_writable
+                                                })
+                                            },
+                                        )
+                                    }
+                                }
+                                other => other,
+                            };
+                        match outcome {
+                            DenseIndexOverwrite::Written => {
+                                note_remembered!(oid);
+                                // Tier-R calls `join_object_mutation_label` (+1),
+                                // 3x `reflect_admit_mutation_label` (+3),
+                                // `set_object_property` (+1), and
+                                // `maintain_array_index_assignment` (+1).
+                                total_writes += 6;
+                                // Own dense array element overwrite = 1 dispatch + 4 observation ticks.
+                                exec_ticks += 5;
+                                tier_i_ops += 1;
+                                specialized_ops += 1;
+                                ip += 1;
+                            }
+                            DenseIndexOverwrite::NeedsFallback {
+                                cached_dense_length,
+                            } => {
+                                if cached_dense_length == Some(idx)
+                                    && let Some(val_append) = copy_static_property_value(
+                                        &self.registers.value[base + val_reg],
+                                    )
+                                    && let Some(proto_steps) = self.array_append_proto_steps_cached(
+                                        oid,
+                                        (array_proto_id, object_proto_id),
+                                        (empty_array_shape_id, dense_array_shape_id),
+                                        &mut cached_array_proto_tail,
+                                    )
+                                {
+                                    let entry_bytes = estimate_index_property_entry_bytes(idx, 0);
+                                    let next_mem = est_mem.saturating_add(entry_bytes);
+                                    let append_ticks = 1 + u64::from(proto_steps) + 3;
+                                    if self.memory_request_exceeds_budget(next_mem, max_mem)
+                                        || exec_ticks.saturating_add(append_ticks) > budget_limit
+                                    {
+                                        break;
+                                    }
+                                    if self
+                                        .heap
+                                        .value
+                                        .append_plain_dense_index(
+                                            oid.0 as usize,
+                                            idx,
+                                            val_append,
+                                            entry_bytes,
+                                        )
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                    if Some(oid) == array_proto_id {
+                                        cached_array_proto_tail = None;
+                                    }
+                                    est_mem = next_mem;
+                                    note_remembered!(oid);
+                                    // Tier-R performs 4 label-admission writes
+                                    // (`join_object_mutation_label` + 3x `reflect_admit_mutation_label`)
+                                    // plus 4 `mutate_heap` calls for dense array append
+                                    // (`set_object_runtime_property` + length update + 2 cache updates).
+                                    total_writes += 8;
+                                    exec_ticks += append_ticks;
+                                    tier_i_ops += 1;
+                                    specialized_ops += 1;
+                                    ip += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            DenseIndexOverwrite::UnverifiedShape
+                            | DenseIndexOverwrite::Rejected => {
                                 break;
                             }
-                            if self
-                                .heap
-                                .value
-                                .append_plain_dense_index(
-                                    oid.0 as usize,
-                                    idx,
-                                    val_append,
-                                    entry_bytes,
-                                )
-                                .is_err()
-                            {
-                                break;
-                            }
-                            if Some(oid) == array_proto_id {
-                                cached_array_proto_tail = None;
-                            }
-                            est_mem = next_mem;
-                            note_remembered!(oid);
-                            // Tier-R performs 4 label-admission writes
-                            // (`join_object_mutation_label` + 3x `reflect_admit_mutation_label`)
-                            // plus 4 `mutate_heap` calls for dense array append
-                            // (`set_object_runtime_property` + length update + 2 cache updates).
-                            total_writes += 8;
-                            exec_ticks += append_ticks;
-                            tier_i_ops += 1;
-                            specialized_ops += 1;
-                            ip += 1;
-                        } else {
-                            break;
                         }
                     } else {
                         break;
@@ -5249,13 +5259,13 @@ impl InterpreterCore {
                             to_slot,
                         } if from_shape_id != SHAPE_ID_UNVERIFIED
                             && from_shape_id == *cached_from
-                            && key == key_js =>
+                            && key.as_str() == key_str =>
                         {
-                            Some((*to_shape_id, *to_slot))
+                            Some((Arc::clone(key), *to_shape_id, *to_slot))
                         }
                         _ => None,
                     };
-                    if let Some((to_shape_id, to_slot)) = hit {
+                    if let Some((key_arc, to_shape_id, to_slot)) = hit {
                         // `from_shape_id == cached_from` proves the receiver is a plain
                         // non-array, non-frozen, non-exotic object with `exact_len == len`
                         // and `!contains_key(key_str)` (learned only for non-index keys != "__proto__").
@@ -5280,7 +5290,7 @@ impl InterpreterCore {
                             let bytes = Self::estimate_value_bytes(&val);
                             (val, bytes)
                         };
-                        let key_bytes = Self::estimate_string_bytes(key_str);
+                        let key_bytes = Self::estimate_string_bytes(&key_arc);
                         let new_bytes = super::MEMORY_ESTIMATE_MAP_ENTRY_BYTES
                             .saturating_add(key_bytes.saturating_mul(2))
                             .saturating_add(val_bytes);
@@ -5288,9 +5298,9 @@ impl InterpreterCore {
                         if self.memory_request_exceeds_budget(next_mem, max_mem) {
                             break;
                         }
-                        if !self.heap.value.insert_plain_property_with_delta(
+                        if !self.heap.value.insert_plain_property_shared_with_delta(
                             oid.0 as usize,
-                            key_str,
+                            key_arc,
                             val,
                             new_bytes,
                             to_slot,
@@ -5328,7 +5338,7 @@ impl InterpreterCore {
                         || obj.array_buffer.is_some()
                         || obj.data_view.is_some()
                         || obj.brand() == Some(super::PROXY_TYPE_TAG)
-                        || obj.properties.exact_len() != obj.properties.len()
+                        || obj.properties.has_exact_only_keys()
                         || obj.properties.contains_key(key_str)
                     {
                         break;
@@ -5338,23 +5348,22 @@ impl InterpreterCore {
                     if self.memory_request_exceeds_budget(next_mem, max_mem) {
                         break;
                     }
-                    let key_js_owned = key_js.clone();
-                    let key_utf8 = key_js_owned.as_str().unwrap_or_default();
+                    let key_arc = Arc::new(key_str.to_string());
                     let learn_transition = from_shape_id != SHAPE_ID_UNVERIFIED
-                        && Self::canonical_array_index_key(key_utf8).is_none()
+                        && Self::canonical_array_index_key(&key_arc).is_none()
                         && self.shape_table.meta(from_shape_id).is_some_and(|meta| {
                             !meta.is_array
                                 && !meta.is_frozen
                                 && !meta.is_builtin_prototype
                                 && meta.all_indices_writable
-                                && !meta.contains_own_key(key_utf8)
+                                && !meta.contains_own_key(&key_arc)
                         })
                         && self.heap.value.get(oid.0 as usize).is_some_and(|obj| {
                             obj.property_attributes_is_empty() && obj.property_labels_exact_empty()
                         });
                     if !self.heap.value.insert_plain_property_with_delta(
                         oid.0 as usize,
-                        key_utf8,
+                        &key_arc,
                         val,
                         new_bytes,
                         usize::MAX,
@@ -5369,11 +5378,11 @@ impl InterpreterCore {
                                 .heap
                                 .value
                                 .get(oid.0 as usize)
-                                .and_then(|o| o.properties.ordinary_slot_of(key_utf8))
+                                .and_then(|o| o.properties.ordinary_slot_of(&key_arc))
                         {
                             *ic_slot = IpIcSlot::CreateProp {
                                 from_shape_id,
-                                key: key_js_owned,
+                                key: key_arc,
                                 to_shape_id,
                                 to_slot,
                             };
@@ -8923,5 +8932,130 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn fast_tarjan_return_from_callee_respects_exact_instruction_budget_exhaustion() {
+        // Exercises BOTH Op::Return arms (scalar FastScalar return via `add`,
+        // dynamic String return via `tag`) inside hoisted loops so returning
+        // to the caller loop body (`fast_frames.is_empty()` at `ip != header_ip`)
+        // never overshoots `instruction_budget` for any budget boundary.
+        let src = r#"
+            function add(a, b) {
+                let t = a + b;
+                let u = t * 3 - 1;
+                return u;
+            }
+            function tag(n) {
+                return "k" + n;
+            }
+            let sum = 0;
+            let last = "";
+            for (let i = 0; i < 50; i = i + 1) {
+                let v = add(i, 1);
+                sum = sum + v + i * 2 + 1;
+                if (i % 5 === 0) {
+                    last = tag(i);
+                }
+            }
+            "" + sum + ":" + last;
+        "#;
+        let module = lower_script(src);
+        let prog = CompactTier1Program::compile(&module).expect("compact program");
+
+        let mut saw_tier_i_exhaustion = false;
+        for budget in 80u64..=240u64 {
+            let mut cfg = InterpreterConfig::quickjs_defaults();
+            cfg.instruction_budget = budget;
+            cfg.granted_capabilities = test_capabilities();
+
+            let mut tier_r = InterpreterCore::new(cfg.clone(), "wave16-ret-budget-r");
+            let r_res =
+                tier_r.execute_with_trace_handoff(&module, None, TraceHandoff::RetainInCore);
+
+            let mut tier_i = InterpreterCore::new(cfg, "wave16-ret-budget-i");
+            let i_res =
+                tier_i.execute_with_trace_handoff(&module, Some(&prog), TraceHandoff::RetainInCore);
+
+            let err_r = r_res.expect_err("Tier-R must exhaust tight budget");
+            let err_i = i_res.expect_err("Tier-I must exhaust tight budget");
+            assert_eq!(
+                err_i, err_r,
+                "budget={budget}: exact exhaustion error parity"
+            );
+            assert_eq!(
+                tier_i.instructions_executed, tier_r.instructions_executed,
+                "budget={budget}: exact instructions_executed"
+            );
+            assert!(
+                tier_i.instructions_executed <= budget,
+                "budget={budget}: never overshoot budget (got {})",
+                tier_i.instructions_executed
+            );
+            assert_eq!(
+                tier_i.nondeterminism_trace, tier_r.nondeterminism_trace,
+                "budget={budget}: nondeterminism_trace"
+            );
+            if tier_i.tier_i_specialized_instructions_executed > 0 {
+                saw_tier_i_exhaustion = true;
+            }
+        }
+        assert!(
+            saw_tier_i_exhaustion,
+            "hoisted loop with callee returns must actually execute under Tier-I"
+        );
+
+        // Full completion parity across shared-key CreateProp/PropAdd + single-lookup
+        // scalar & string dense-array index reads and overwrites/appends.
+        let wave16_src = r#"
+            function Pair(a, b) {
+                this.first = a;
+                this.second = b;
+            }
+            let nums = [1, 2, 3, 4];
+            let strs = ["a", "bb", "ccc", "dddd"];
+            let total = 0;
+            let concat = "";
+            for (let i = 0; i < 24; i = i + 1) {
+                let lit = { idx: i, tag: "t" + i };
+                let p = new Pair(i + 1, "p" + i);
+                let slot = i % 4;
+                nums[slot] = nums[slot] + lit.idx + p.first;
+                total = total + nums[slot];
+                concat = strs[slot] + ":" + lit.tag + ":" + p.second;
+                if (i < 4) {
+                    nums[4 + i] = i * 10;
+                }
+            }
+            "" + total + "|" + nums.length + "|" + concat;
+        "#;
+        let w16_mod = lower_script(wave16_src);
+        let w16_prog = CompactTier1Program::compile(&w16_mod).expect("compact program");
+        let mut cfg = InterpreterConfig::quickjs_defaults();
+        cfg.instruction_budget = 2_000_000;
+        cfg.granted_capabilities = test_capabilities();
+
+        let mut tier_r = InterpreterCore::new(cfg.clone(), "wave16-parity-r");
+        let r_res = tier_r
+            .execute_with_trace_handoff(&w16_mod, None, TraceHandoff::RetainInCore)
+            .expect("Tier-R succeeds");
+        let mut tier_i = InterpreterCore::new(cfg, "wave16-parity-i");
+        let i_res = tier_i
+            .execute_with_trace_handoff(&w16_mod, Some(&w16_prog), TraceHandoff::RetainInCore)
+            .expect("Tier-I succeeds");
+
+        assert!(tier_i.tier_i_specialized_instructions_executed > 0);
+        assert_eq!(i_res.value, r_res.value);
+        assert_eq!(i_res.instructions_executed, r_res.instructions_executed);
+        assert_eq!(
+            tier_i.estimated_memory_bytes(),
+            tier_r.estimated_memory_bytes()
+        );
+        assert_eq!(
+            tier_i.estimated_memory_bytes(),
+            tier_i.recompute_estimated_memory_bytes()
+        );
+        assert_eq!(tier_i.seed_epoch, tier_r.seed_epoch);
+        assert_eq!(tier_i.nondeterminism_trace, tier_r.nondeterminism_trace);
     }
 }

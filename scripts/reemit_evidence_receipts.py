@@ -199,8 +199,14 @@ def substitute(command: str, use_rch: bool = False, commit: str | None = None) -
             or os.environ.get("CARGO_BUILD_JOBS")
             or "2"
         )
+        worker_raw = (os.environ.get("REEMIT_RCH_WORKER") or "").strip()
+        worker_args = (
+            f"--worker {worker_raw} "
+            if worker_raw and re.fullmatch(r"[A-Za-z0-9._-]+", worker_raw)
+            else ""
+        )
         rch_prefix = (
-            f"rch exec --require-remote {overlay_args}-- env RUSTUP_TOOLCHAIN={toolchain} "
+            f"rch exec --require-remote {worker_args}{overlay_args}-- env RUSTUP_TOOLCHAIN={toolchain} "
             f"CARGO_BUILD_JOBS={build_jobs} CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0"
         )
         if "rch exec -- env " in cmd:

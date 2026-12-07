@@ -79,10 +79,10 @@
     },
     {
       "id": "rch_pre_execution_refusal",
-      "reason": "remote build offloader refused worker admission, disk budget, slot capacity, or namespace lock before cargo executed",
-      "regex": "\\[RCH-E330\\]|\\[RCH-I001\\]|\\[RCH-I004\\]|remote_build_disk_budget_exceeded|RCH_SOURCE_NAMESPACE_PRE_ADMISSION_FAILED|RCH_SOURCE_NAMESPACE_METADATA_LOCK_BUSY|failed worker admission \\(|slots\\.request_exceeds_capacity",
-      "provenance": "Live 2026-12-07 FE-CLAIM-003 --use-rch reproducer: rch exited 120 with `[RCH-E330]` (`remote_build_disk_budget_exceeded`) and 103 with `[RCH-I001]` (`RCH_SOURCE_NAMESPACE_PRE_ADMISSION_FAILED`) before any remote cargo invocation started. No signature matched, so reemit_evidence_receipts.py misreported a fleet disk-admission refusal as a FE-CLAIM-003 claim regression.",
-      "why_this_is_never_a_regression": "Every branch is anchored to an explicit RCH harness diagnostic code or pre-execution admission token emitted before compilation or test execution begins. Bare exit codes 103 or 120 without an RCH marker intentionally remain classified as regressions per ADR-0012 5.1."
+      "reason": "remote build offloader refused worker admission, disk budget, slot capacity, namespace lock, or lost worker completion before returning a cargo verdict",
+      "regex": "\\[RCH-E330\\]|\\[RCH-I001\\]|\\[RCH-I004\\]|\\[RCH\\] remote [^\\n]* completion unconfirmed|remote_build_disk_budget_exceeded|RCH_SOURCE_NAMESPACE_PRE_ADMISSION_FAILED|RCH_SOURCE_NAMESPACE_METADATA_LOCK_BUSY|failed worker admission \\(|slots\\.request_exceeds_capacity",
+      "provenance": "Live 2026-12-07 FE-CLAIM-003 --use-rch reproducer: rch exited 120 with `[RCH-E330]` (`remote_build_disk_budget_exceeded`), 103 with `[RCH-I001]` (`RCH_SOURCE_NAMESPACE_PRE_ADMISSION_FAILED`), and 1 with `[RCH] remote hz3 completion unconfirmed; ownership retained for recovery (no local fallback)` when the worker circuit opened mid-run. No signature matched, so reemit_evidence_receipts.py misreported RCH harness/transport faults as FE-CLAIM-003 claim regressions.",
+      "why_this_is_never_a_regression": "Every branch is anchored to an explicit RCH harness diagnostic code or pre-execution/transport marker emitted by rch itself rather than by cargo or engine tests. Bare exit codes 1, 103, or 120 without an RCH marker intentionally remain classified as regressions per ADR-0012 5.1."
     }
   ],
   "known_divergence": {

@@ -128,6 +128,11 @@ positive = [
         103,
         "Error [RCH-I001]: RCH_SOURCE_NAMESPACE_PRE_ADMISSION_FAILED: worker 'vmi1227854' failed worker admission (build disk headroom capacity sample expired)",
     ),
+    (
+        "rch remote completion unconfirmed drop (real)",
+        1,
+        "at rch/src/hook.rs:6340 on ThreadId(1)\n[RCH] remote hz3 completion unconfirmed; ownership retained for recovery (no local fallback)",
+    ),
 ]
 for name, code, output in positive:
     kind, reason = classify_failure(code, output, sigs)

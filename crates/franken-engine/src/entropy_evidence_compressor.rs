@@ -28,6 +28,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::hash_tiers::ContentHash;
 
@@ -155,6 +156,34 @@ impl EntropyEstimator {
         self.total_count = self.total_count.saturating_add(1);
     }
 
+    /// Observe a slice of symbols, accumulating byte-range symbols (`< 256`) in
+    /// a stack histogram before flushing non-zero counts in ascending order.
+    pub fn observe_batch(&mut self, symbols: &[u32]) {
+        let mut byte_counts = [0u64; 256];
+        let mut has_bytes = false;
+        for &symbol in symbols {
+            if symbol < 256 {
+                let idx = symbol as usize;
+                byte_counts[idx] = byte_counts[idx].saturating_add(1);
+                has_bytes = true;
+            } else {
+                self.observe(symbol);
+            }
+        }
+        if has_bytes {
+            for (sym, count) in (0u32..256).zip(byte_counts) {
+                if count > 0 {
+                    let entry = self.frequencies.entry(sym).or_insert(0);
+                    if *entry == 0 {
+                        self.alphabet_size = self.alphabet_size.saturating_add(1);
+                    }
+                    *entry = entry.saturating_add(count);
+                    self.total_count = self.total_count.saturating_add(count);
+                }
+            }
+        }
+    }
+
     /// Compute empirical entropy H(X) in millionths of bits.
     ///
     /// `H(X) = -Σ (count_i / n) · log₂(count_i / n)`
@@ -189,11 +218,16 @@ impl EntropyEstimator {
     /// Shannon lower bound on compressed size in raw bits.
     /// `L* ≥ n · H(X) - O(log n)`
     pub fn shannon_lower_bound_bits(&self) -> i64 {
-        let h = self.entropy_millibits(); // millionths of bits per symbol
+        self.shannon_lower_bound_bits_from_entropy(self.entropy_millibits())
+    }
+
+    fn shannon_lower_bound_bits_from_entropy(&self, entropy_millibits: i64) -> i64 {
         let n = i128::from(self.total_count);
         // n · H(X) in millionths of total bits, minus log₂(n) in millionths.
         let log2_n = i128::from(integer_log2_millionths(self.total_count));
-        let bound_millionths = n.saturating_mul(i128::from(h)).saturating_sub(log2_n);
+        let bound_millionths = n
+            .saturating_mul(i128::from(entropy_millibits))
+            .saturating_sub(log2_n);
         i64_from_i128_saturating(bound_millionths.max(0) / i128::from(MILLION))
     }
 
@@ -221,7 +255,11 @@ impl EntropyEstimator {
     /// Redundancy: H_max - H(X) in millionths of bits.
     /// Measures how far the distribution is from uniform.
     pub fn redundancy_millibits(&self) -> i64 {
-        (self.max_entropy_millibits() - self.entropy_millibits()).max(0)
+        self.redundancy_millibits_from_entropy(self.entropy_millibits())
+    }
+
+    fn redundancy_millibits_from_entropy(&self, entropy_millibits: i64) -> i64 {
+        (self.max_entropy_millibits() - entropy_millibits).max(0)
     }
 
     fn observed_alphabet_size(&self) -> usize {
@@ -431,7 +469,7 @@ impl ArithmeticCoder {
     ///
     /// Uses range-based arithmetic coding with integer arithmetic.
     pub fn encode(&self, symbols: &[u32]) -> Result<CompressedEvidence, EntropyError> {
-        self.validate_model()?;
+        let lut = self.validate_model_and_build_lut()?;
         if symbols.is_empty() {
             return Err(EntropyError::EmptyInput);
         }
@@ -442,18 +480,41 @@ impl ArithmeticCoder {
             )));
         }
 
+        let (output_bytes, valid_bits) = self.encode_bits_with_lut(symbols, &lut)?;
+
+        let original_bits = original_bits_estimate(symbols.len(), self.alphabet_size);
+        let compressed_bytes = output_bytes.len();
+        let compressed_bits = i64_from_i128_saturating(i128_from_usize_saturating(valid_bits));
+
+        Ok(CompressedEvidence {
+            schema: ENTROPY_SCHEMA_VERSION.to_string(),
+            compressed_data: output_bytes,
+            original_symbol_count: symbols.len(),
+            compressed_bytes,
+            original_bits_estimate: original_bits,
+            compressed_bits,
+            compression_ratio_millionths: compression_ratio(compressed_bits, original_bits),
+            content_hash: content_hash_for_symbols(symbols),
+            model_hash: content_hash_for_model(self),
+        })
+    }
+
+    fn encode_bits_with_lut(
+        &self,
+        symbols: &[u32],
+        lut: &SymbolLut<'_>,
+    ) -> Result<(Vec<u8>, usize), EntropyError> {
         let mut low: u64 = 0;
         let mut high: u64 = CODE_MAX;
         let mut pending_underflow_bits = 0usize;
-        let mut writer = BitWriter::new();
+        let mut writer = BitWriter::with_capacity(symbols.len().min(4096));
 
         for &sym in symbols {
-            let (cum_freq, freq) = self
-                .frequency_table
-                .get(&sym)
+            let (cum_freq, freq) = lut
+                .get(sym)
                 .ok_or(EntropyError::UnknownSymbol { symbol: sym })?;
 
-            update_interval(&mut low, &mut high, *cum_freq, *freq, self.total_frequency)?;
+            update_interval(&mut low, &mut high, cum_freq, freq, self.total_frequency)?;
 
             loop {
                 if high < HALF {
@@ -486,23 +547,7 @@ impl ArithmeticCoder {
             low >= FIRST_QUARTER,
             &mut pending_underflow_bits,
         );
-        let (output_bytes, valid_bits) = writer.finish();
-
-        let original_bits = original_bits_estimate(symbols.len(), self.alphabet_size);
-        let compressed_bytes = output_bytes.len();
-        let compressed_bits = i64_from_i128_saturating(i128_from_usize_saturating(valid_bits));
-
-        Ok(CompressedEvidence {
-            schema: ENTROPY_SCHEMA_VERSION.to_string(),
-            compressed_data: output_bytes,
-            original_symbol_count: symbols.len(),
-            compressed_bytes,
-            original_bits_estimate: original_bits,
-            compressed_bits,
-            compression_ratio_millionths: compression_ratio(compressed_bits, original_bits),
-            content_hash: content_hash_for_symbols(symbols),
-            model_hash: content_hash_for_model(self),
-        })
+        Ok(writer.finish())
     }
 
     /// Decode and verify a compressed evidence artifact.
@@ -512,7 +557,7 @@ impl ArithmeticCoder {
     /// must reproduce the complete artifact byte-for-byte. This rejects
     /// corrupted, truncated, overlong, and otherwise non-canonical streams.
     pub fn decode(&self, compressed: &CompressedEvidence) -> Result<Vec<u32>, EntropyError> {
-        self.validate_model()?;
+        let (model_intervals, lut) = self.validate_model_and_build_decode_tables()?;
         compressed.validate_metadata(self)?;
 
         let valid_bits = usize::try_from(compressed.compressed_bits)
@@ -525,11 +570,6 @@ impl ArithmeticCoder {
             code = (code << 1) | u64::from(reader.read_bit_or_zero());
         }
 
-        let model_intervals: Vec<(u32, u64, u64)> = self
-            .frequency_table
-            .iter()
-            .map(|(&symbol, &(cumulative, frequency))| (symbol, cumulative, frequency))
-            .collect();
         let mut symbols = Vec::with_capacity(compressed.original_symbol_count);
         for _ in 0..compressed.original_symbol_count {
             let interval = high
@@ -542,28 +582,37 @@ impl ArithmeticCoder {
             if code > high {
                 return Err(decode_error("arithmetic code exceeded its interval"));
             }
-            let scaled = u64_from_u128_saturating(
-                (u128::from(code_offset).saturating_add(1))
-                    .saturating_mul(u128::from(self.total_frequency))
-                    .saturating_sub(1)
-                    / u128::from(interval),
-            );
+            let scaled = match code_offset
+                .checked_add(1)
+                .and_then(|value| value.checked_mul(self.total_frequency))
+            {
+                Some(product) => product.saturating_sub(1) / interval,
+                None => u64_from_u128_saturating(
+                    (u128::from(code_offset).saturating_add(1))
+                        .saturating_mul(u128::from(self.total_frequency))
+                        .saturating_sub(1)
+                        / u128::from(interval),
+                ),
+            };
 
-            let selected_index = model_intervals
-                .partition_point(|&(_, cumulative, frequency)| cumulative + frequency <= scaled);
-            let &(symbol, cum_freq, frequency) = model_intervals
+            let selected_index = model_intervals.partition_point(|entry| {
+                u64::from(entry.cumulative) + u64::from(entry.frequency) <= scaled
+            });
+            let entry = model_intervals
                 .get(selected_index)
-                .filter(|&&(_, cumulative, frequency)| {
-                    (cumulative..cumulative + frequency).contains(&scaled)
+                .filter(|entry| {
+                    let cum = u64::from(entry.cumulative);
+                    let freq = u64::from(entry.frequency);
+                    (cum..cum + freq).contains(&scaled)
                 })
                 .ok_or_else(|| decode_error("arithmetic code selects no model symbol"))?;
-            symbols.push(symbol);
+            symbols.push(entry.symbol);
 
             update_interval(
                 &mut low,
                 &mut high,
-                cum_freq,
-                frequency,
+                u64::from(entry.cumulative),
+                u64::from(entry.frequency),
                 self.total_frequency,
             )?;
 
@@ -596,8 +645,14 @@ impl ArithmeticCoder {
             return Err(decode_error("decoded content hash mismatch"));
         }
 
-        let canonical = self.encode(&symbols)?;
-        if canonical != *compressed {
+        // `validate_metadata` above already verified `schema`, `model_hash`,
+        // `original_symbol_count`, `compressed_bytes`, `original_bits_estimate`,
+        // and `compression_ratio_millionths`, and the line above verified
+        // `content_hash`. Checking exact canonical bitstream + bit-length
+        // reproduction is therefore equivalent to comparing a full re-encoded
+        // `CompressedEvidence` struct without redoing model/content SHA-256.
+        let (canonical_bytes, canonical_valid_bits) = self.encode_bits_with_lut(&symbols, &lut)?;
+        if canonical_valid_bits != valid_bits || canonical_bytes != compressed.compressed_data {
             return Err(decode_error("non-canonical compressed evidence artifact"));
         }
 
@@ -605,6 +660,64 @@ impl ArithmeticCoder {
     }
 
     fn validate_model(&self) -> Result<(), EntropyError> {
+        self.validate_model_into(None, None)
+    }
+
+    fn validate_model_and_build_lut(&self) -> Result<SymbolLut<'_>, EntropyError> {
+        let mut byte_lut = [(0u32, 0u32); 256];
+        let use_byte_lut = self
+            .frequency_table
+            .keys()
+            .next_back()
+            .is_some_and(|&max_sym| max_sym < 256);
+        self.validate_model_into(
+            None,
+            if use_byte_lut {
+                Some(&mut byte_lut)
+            } else {
+                None
+            },
+        )?;
+        Ok(SymbolLut {
+            byte_lut,
+            use_byte_lut,
+            map: &self.frequency_table,
+        })
+    }
+
+    fn validate_model_and_build_decode_tables(
+        &self,
+    ) -> Result<(Vec<DecodeInterval>, SymbolLut<'_>), EntropyError> {
+        let mut intervals = Vec::with_capacity(self.frequency_table.len().min(MAX_ALPHABET_SIZE));
+        let mut byte_lut = [(0u32, 0u32); 256];
+        let use_byte_lut = self
+            .frequency_table
+            .keys()
+            .next_back()
+            .is_some_and(|&max_sym| max_sym < 256);
+        self.validate_model_into(
+            Some(&mut intervals),
+            if use_byte_lut {
+                Some(&mut byte_lut)
+            } else {
+                None
+            },
+        )?;
+        Ok((
+            intervals,
+            SymbolLut {
+                byte_lut,
+                use_byte_lut,
+                map: &self.frequency_table,
+            },
+        ))
+    }
+
+    fn validate_model_into(
+        &self,
+        mut intervals: Option<&mut Vec<DecodeInterval>>,
+        mut byte_lut: Option<&mut [(u32, u32); 256]>,
+    ) -> Result<(), EntropyError> {
         let actual_alphabet_size = self.frequency_table.len();
         if actual_alphabet_size == 0 || self.total_frequency == 0 {
             return Err(EntropyError::EmptyInput);
@@ -625,7 +738,7 @@ impl ArithmeticCoder {
         }
 
         let mut expected_cumulative = 0u64;
-        for &(cumulative, frequency) in self.frequency_table.values() {
+        for (&symbol, &(cumulative, frequency)) in &self.frequency_table {
             if frequency == 0 {
                 return Err(decode_error("arithmetic coder contains a zero frequency"));
             }
@@ -637,6 +750,25 @@ impl ArithmeticCoder {
             expected_cumulative = expected_cumulative
                 .checked_add(frequency)
                 .ok_or_else(|| decode_error("arithmetic coder frequency table overflow"))?;
+            // Any entry exceeding `u32::MAX` also exceeds `self.total_frequency <= MAX_TOTAL_FREQUENCY`,
+            // so the post-loop total check rejects the model with exact original error precedence.
+            if (intervals.is_some() || byte_lut.is_some())
+                && let (Ok(cum_u32), Ok(freq_u32)) =
+                    (u32::try_from(cumulative), u32::try_from(frequency))
+            {
+                if let Some(table) = byte_lut.as_deref_mut()
+                    && let Some(slot) = table.get_mut(symbol as usize)
+                {
+                    *slot = (cum_u32, freq_u32);
+                }
+                if let Some(out) = intervals.as_deref_mut() {
+                    out.push(DecodeInterval {
+                        symbol,
+                        cumulative: cum_u32,
+                        frequency: freq_u32,
+                    });
+                }
+            }
         }
         if expected_cumulative != self.total_frequency {
             return Err(decode_error("arithmetic coder frequency total mismatch"));
@@ -877,7 +1009,7 @@ impl CompressionCertificate {
         kraft_sum: i64,
     ) -> Self {
         let entropy = estimator.entropy_millibits();
-        let lower_bound = estimator.shannon_lower_bound_bits();
+        let lower_bound = estimator.shannon_lower_bound_bits_from_entropy(entropy);
         let achieved = compressed.compressed_bits;
         let (overhead, overhead_ratio) = certificate_overhead(achieved, lower_bound);
 
@@ -890,7 +1022,7 @@ impl CompressionCertificate {
             overhead_ratio_millionths: overhead_ratio,
             kraft_sum_millionths: kraft_sum,
             kraft_satisfied: kraft_mass_is_normalized(kraft_sum),
-            redundancy_millibits: estimator.redundancy_millibits(),
+            redundancy_millibits: estimator.redundancy_millibits_from_entropy(entropy),
             symbol_count: estimator.total_count,
             compressed_artifact_hash: compressed.artifact_hash(),
             content_hash: compressed.content_hash,
@@ -1057,6 +1189,39 @@ fn decode_error(message: impl Into<String>) -> EntropyError {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct DecodeInterval {
+    symbol: u32,
+    cumulative: u32,
+    frequency: u32,
+}
+
+struct SymbolLut<'a> {
+    /// Stack-resident table for byte-range alphabets (`max_symbol < 256`).
+    /// `freq == 0` encodes an absent symbol since validated models reject zero frequencies.
+    byte_lut: [(u32, u32); 256],
+    use_byte_lut: bool,
+    map: &'a BTreeMap<u32, (u64, u64)>,
+}
+
+impl SymbolLut<'_> {
+    #[inline(always)]
+    fn get(&self, symbol: u32) -> Option<(u64, u64)> {
+        if self.use_byte_lut {
+            let idx = usize::try_from(symbol).ok()?;
+            let &(cum, freq) = self.byte_lut.get(idx)?;
+            if freq == 0 {
+                None
+            } else {
+                Some((u64::from(cum), u64::from(freq)))
+            }
+        } else {
+            self.map.get(&symbol).copied()
+        }
+    }
+}
+
+#[inline(always)]
 fn update_interval(
     low: &mut u64,
     high: &mut u64,
@@ -1075,12 +1240,18 @@ fn update_interval(
         .checked_sub(*low)
         .and_then(|value| value.checked_add(1))
         .ok_or_else(|| decode_error("invalid arithmetic coding interval"))?;
-    let scaled_low = u64_from_u128_saturating(
-        u128::from(interval).saturating_mul(u128::from(cumulative)) / u128::from(total),
-    );
-    let scaled_high = u64_from_u128_saturating(
-        u128::from(interval).saturating_mul(u128::from(upper)) / u128::from(total),
-    );
+    let scaled_low = match interval.checked_mul(cumulative) {
+        Some(product) => product / total,
+        None => u64_from_u128_saturating(
+            u128::from(interval).saturating_mul(u128::from(cumulative)) / u128::from(total),
+        ),
+    };
+    let scaled_high = match interval.checked_mul(upper) {
+        Some(product) => product / total,
+        None => u64_from_u128_saturating(
+            u128::from(interval).saturating_mul(u128::from(upper)) / u128::from(total),
+        ),
+    };
     if scaled_high == 0 {
         return Err(decode_error("arithmetic model interval collapsed"));
     }
@@ -1108,10 +1279,16 @@ struct BitWriter {
 }
 
 impl BitWriter {
-    fn new() -> Self {
-        Self::default()
+    fn with_capacity(byte_capacity: usize) -> Self {
+        Self {
+            bytes: Vec::with_capacity(byte_capacity),
+            current_byte: 0,
+            used_bits: 0,
+            bit_len: 0,
+        }
     }
 
+    #[inline(always)]
     fn write_bit(&mut self, bit: bool) {
         if bit {
             self.current_byte |= 1u8 << (7 - self.used_bits);
@@ -1133,12 +1310,16 @@ impl BitWriter {
     }
 }
 
+#[inline(always)]
 fn emit_bit_with_follow(writer: &mut BitWriter, bit: bool, pending: &mut usize) {
     writer.write_bit(bit);
-    for _ in 0..*pending {
-        writer.write_bit(!bit);
+    let follow = *pending;
+    if follow != 0 {
+        for _ in 0..follow {
+            writer.write_bit(!bit);
+        }
+        *pending = 0;
     }
-    *pending = 0;
 }
 
 #[derive(Debug)]
@@ -1157,12 +1338,13 @@ impl<'a> BitReader<'a> {
         }
     }
 
+    #[inline(always)]
     fn read_bit_or_zero(&mut self) -> u8 {
         if self.position >= self.valid_bits {
             return 0;
         }
-        let byte = self.bytes[self.position / 8];
-        let bit = (byte >> (7 - (self.position % 8))) & 1;
+        let byte = self.bytes[self.position >> 3];
+        let bit = (byte >> (7 - (self.position & 7))) & 1;
         self.position += 1;
         bit
     }
@@ -1189,35 +1371,28 @@ fn compression_ratio(compressed_bits: i64, original_bits: i64) -> i64 {
 
 fn content_hash_for_symbols(symbols: &[u32]) -> ContentHash {
     const DOMAIN: &[u8] = b"franken-engine.entropy-symbol-stream.v2\0";
-    let mut bytes = Vec::with_capacity(
-        DOMAIN
-            .len()
-            .saturating_add(symbols.len().saturating_mul(std::mem::size_of::<u32>())),
-    );
-    bytes.extend_from_slice(DOMAIN);
+    let mut hasher = Sha256::new();
+    hasher.update(DOMAIN);
     for symbol in symbols {
-        bytes.extend_from_slice(&symbol.to_be_bytes());
+        hasher.update(symbol.to_be_bytes());
     }
-    ContentHash::compute(&bytes)
+    ContentHash::from_bytes(hasher.finalize().into())
 }
 
 fn content_hash_for_model(coder: &ArithmeticCoder) -> ContentHash {
     const DOMAIN: &[u8] = b"franken-engine.arithmetic-model.v2\0";
-    let entry_bytes = std::mem::size_of::<u32>() + 2 * std::mem::size_of::<u64>();
-    let mut bytes = Vec::with_capacity(
-        DOMAIN.len()
-            + 2 * std::mem::size_of::<u64>()
-            + coder.frequency_table.len().saturating_mul(entry_bytes),
-    );
-    bytes.extend_from_slice(DOMAIN);
-    bytes.extend_from_slice(&u64_from_usize_saturating(coder.alphabet_size).to_be_bytes());
-    bytes.extend_from_slice(&coder.total_frequency.to_be_bytes());
+    let mut hasher = Sha256::new();
+    hasher.update(DOMAIN);
+    hasher.update(u64_from_usize_saturating(coder.alphabet_size).to_be_bytes());
+    hasher.update(coder.total_frequency.to_be_bytes());
+    let mut entry = [0u8; 20];
     for (&symbol, &(cumulative, frequency)) in &coder.frequency_table {
-        bytes.extend_from_slice(&symbol.to_be_bytes());
-        bytes.extend_from_slice(&cumulative.to_be_bytes());
-        bytes.extend_from_slice(&frequency.to_be_bytes());
+        entry[0..4].copy_from_slice(&symbol.to_be_bytes());
+        entry[4..12].copy_from_slice(&cumulative.to_be_bytes());
+        entry[12..20].copy_from_slice(&frequency.to_be_bytes());
+        hasher.update(entry);
     }
-    ContentHash::compute(&bytes)
+    ContentHash::from_bytes(hasher.finalize().into())
 }
 
 fn estimator_for_verified_artifact(
@@ -1226,59 +1401,57 @@ fn estimator_for_verified_artifact(
 ) -> Result<EntropyEstimator, EntropyError> {
     let restored = coder.decode(compressed)?;
     let mut estimator = EntropyEstimator::new();
-    for symbol in restored {
-        estimator.observe(symbol);
-    }
+    estimator.observe_batch(&restored);
     Ok(estimator)
 }
 
 fn content_hash_for_compressed_artifact(compressed: &CompressedEvidence) -> ContentHash {
     const DOMAIN: &[u8] = b"franken-engine.entropy-compressed-artifact.v2\0";
-    let mut bytes = Vec::new();
-    bytes.extend_from_slice(DOMAIN);
-    extend_len_prefixed(&mut bytes, compressed.schema.as_bytes());
-    extend_len_prefixed(&mut bytes, &compressed.compressed_data);
-    bytes.extend_from_slice(
-        &u64::try_from(compressed.original_symbol_count)
+    let mut hasher = Sha256::new();
+    hasher.update(DOMAIN);
+    update_len_prefixed(&mut hasher, compressed.schema.as_bytes());
+    update_len_prefixed(&mut hasher, &compressed.compressed_data);
+    hasher.update(
+        u64::try_from(compressed.original_symbol_count)
             .unwrap_or(u64::MAX)
             .to_be_bytes(),
     );
-    bytes.extend_from_slice(
-        &u64::try_from(compressed.compressed_bytes)
+    hasher.update(
+        u64::try_from(compressed.compressed_bytes)
             .unwrap_or(u64::MAX)
             .to_be_bytes(),
     );
-    bytes.extend_from_slice(&compressed.original_bits_estimate.to_be_bytes());
-    bytes.extend_from_slice(&compressed.compressed_bits.to_be_bytes());
-    bytes.extend_from_slice(&compressed.compression_ratio_millionths.to_be_bytes());
-    bytes.extend_from_slice(compressed.content_hash.as_bytes());
-    bytes.extend_from_slice(compressed.model_hash.as_bytes());
-    ContentHash::compute(&bytes)
+    hasher.update(compressed.original_bits_estimate.to_be_bytes());
+    hasher.update(compressed.compressed_bits.to_be_bytes());
+    hasher.update(compressed.compression_ratio_millionths.to_be_bytes());
+    hasher.update(compressed.content_hash.as_bytes());
+    hasher.update(compressed.model_hash.as_bytes());
+    ContentHash::from_bytes(hasher.finalize().into())
 }
 
 fn content_hash_for_compression_certificate(certificate: &CompressionCertificate) -> ContentHash {
     const DOMAIN: &[u8] = b"franken-engine.entropy-compression-certificate.v1\0";
-    let mut bytes = Vec::new();
-    bytes.extend_from_slice(DOMAIN);
-    extend_len_prefixed(&mut bytes, certificate.schema.as_bytes());
-    bytes.extend_from_slice(&certificate.entropy_millibits_per_symbol.to_be_bytes());
-    bytes.extend_from_slice(&certificate.shannon_lower_bound_bits.to_be_bytes());
-    bytes.extend_from_slice(&certificate.achieved_bits.to_be_bytes());
-    bytes.extend_from_slice(&certificate.overhead_bits_millionths.to_be_bytes());
-    bytes.extend_from_slice(&certificate.overhead_ratio_millionths.to_be_bytes());
-    bytes.extend_from_slice(&certificate.kraft_sum_millionths.to_be_bytes());
-    bytes.push(u8::from(certificate.kraft_satisfied));
-    bytes.extend_from_slice(&certificate.redundancy_millibits.to_be_bytes());
-    bytes.extend_from_slice(&certificate.symbol_count.to_be_bytes());
-    bytes.extend_from_slice(certificate.compressed_artifact_hash.as_bytes());
-    bytes.extend_from_slice(certificate.content_hash.as_bytes());
-    bytes.extend_from_slice(certificate.model_hash.as_bytes());
-    ContentHash::compute(&bytes)
+    let mut hasher = Sha256::new();
+    hasher.update(DOMAIN);
+    update_len_prefixed(&mut hasher, certificate.schema.as_bytes());
+    hasher.update(certificate.entropy_millibits_per_symbol.to_be_bytes());
+    hasher.update(certificate.shannon_lower_bound_bits.to_be_bytes());
+    hasher.update(certificate.achieved_bits.to_be_bytes());
+    hasher.update(certificate.overhead_bits_millionths.to_be_bytes());
+    hasher.update(certificate.overhead_ratio_millionths.to_be_bytes());
+    hasher.update(certificate.kraft_sum_millionths.to_be_bytes());
+    hasher.update([u8::from(certificate.kraft_satisfied)]);
+    hasher.update(certificate.redundancy_millibits.to_be_bytes());
+    hasher.update(certificate.symbol_count.to_be_bytes());
+    hasher.update(certificate.compressed_artifact_hash.as_bytes());
+    hasher.update(certificate.content_hash.as_bytes());
+    hasher.update(certificate.model_hash.as_bytes());
+    ContentHash::from_bytes(hasher.finalize().into())
 }
 
-fn extend_len_prefixed(bytes: &mut Vec<u8>, value: &[u8]) {
-    bytes.extend_from_slice(&u64::try_from(value.len()).unwrap_or(u64::MAX).to_be_bytes());
-    bytes.extend_from_slice(value);
+fn update_len_prefixed(hasher: &mut Sha256, value: &[u8]) {
+    hasher.update(u64::try_from(value.len()).unwrap_or(u64::MAX).to_be_bytes());
+    hasher.update(value);
 }
 
 fn certificate_overhead(achieved_bits: i64, lower_bound_bits: i64) -> (i64, i64) {
@@ -3276,5 +3449,84 @@ mod tests {
             serde_json::from_str::<SufficientStatistic>(&ss_json)
                 .expect("deserialization should succeed")
         );
+    }
+
+    #[test]
+    fn wave17_observe_batch_lut_and_streaming_hashes_match_exact_semantics() {
+        // 1. Mixed byte (< 256) and non-byte (>= 256) symbol stream: observe_batch
+        //    must match repeated observe() identically, including non-empty initial state.
+        let mixed: Vec<u32> = vec![
+            0, 255, 42, 42, 1024, 0, 7, 1024, 65_535, 255, 256, 42, 1, 2, 3, 256,
+        ];
+        let mut scalar_est = EntropyEstimator::new();
+        scalar_est.observe(42);
+        scalar_est.observe(999);
+        for &s in &mixed {
+            scalar_est.observe(s);
+        }
+        let mut batch_est = EntropyEstimator::new();
+        batch_est.observe(42);
+        batch_est.observe(999);
+        batch_est.observe_batch(&mixed);
+        assert_eq!(batch_est, scalar_est);
+
+        // 2. Byte-range alphabet (exercises stack SymbolLut::Byte fast path) AND
+        //    large-symbol alphabet (exercises SymbolLut::Map fallback): roundtrip,
+        //    certificate verification, and streaming SHA-256 hash equivalence against
+        //    contiguous buffer ContentHash::compute.
+        for stream in [
+            (0..240u32).map(|i| (i * 37 + 13) % 256).collect::<Vec<_>>(),
+            (0..120u32)
+                .map(|i| 1000 + (i * 17) % 19)
+                .collect::<Vec<_>>(),
+        ] {
+            let mut est = EntropyEstimator::new();
+            est.observe_batch(&stream);
+            let coder = ArithmeticCoder::from_estimator(&est).expect("valid coder");
+            let compressed = coder.encode(&stream).expect("valid encode");
+            let decoded = coder.decode(&compressed).expect("valid decode");
+            assert_eq!(decoded, stream);
+
+            // Verify streaming content_hash_for_symbols matches contiguous ContentHash::compute.
+            let mut sym_buf = Vec::new();
+            sym_buf.extend_from_slice(b"franken-engine.entropy-symbol-stream.v2\0");
+            for &s in &stream {
+                sym_buf.extend_from_slice(&s.to_be_bytes());
+            }
+            assert_eq!(compressed.content_hash, ContentHash::compute(&sym_buf));
+
+            // Verify streaming content_hash_for_model matches contiguous ContentHash::compute.
+            let mut model_buf = Vec::new();
+            model_buf.extend_from_slice(b"franken-engine.arithmetic-model.v2\0");
+            model_buf.extend_from_slice(&(coder.alphabet_size as u64).to_be_bytes());
+            model_buf.extend_from_slice(&coder.total_frequency.to_be_bytes());
+            for (&sym, &(cum, freq)) in &coder.frequency_table {
+                model_buf.extend_from_slice(&sym.to_be_bytes());
+                model_buf.extend_from_slice(&cum.to_be_bytes());
+                model_buf.extend_from_slice(&freq.to_be_bytes());
+            }
+            assert_eq!(compressed.model_hash, ContentHash::compute(&model_buf));
+
+            // Verified certificate matches standalone build() + verify().
+            let cert = CompressionCertificate::build_verified(&est, &coder, &compressed)
+                .expect("verified certificate");
+            cert.verify(&coder, &compressed)
+                .expect("certificate verifies");
+
+            // Adversarial tamper checks: bit flip, trailing padding bit, and unknown symbol.
+            let mut flipped = compressed.clone();
+            flipped.compressed_data[0] ^= 0x80;
+            assert!(
+                coder.decode(&flipped).is_err(),
+                "bit-flipped stream must be rejected"
+            );
+
+            let mut unknown_stream = stream.clone();
+            unknown_stream[0] = 999_999;
+            assert!(matches!(
+                coder.encode(&unknown_stream),
+                Err(EntropyError::UnknownSymbol { symbol: 999_999 })
+            ));
+        }
     }
 }

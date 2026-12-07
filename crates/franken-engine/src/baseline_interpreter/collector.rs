@@ -5066,15 +5066,17 @@ mod tests {
         );
         core.estimated_memory_bytes = core.recompute_estimated_memory_bytes();
 
-        let stats = core.collect_garbage();
+        let reclaimed_before = core.gc_stats().reclaimed_bytes;
+        core.collect_garbage();
+        let reclaimed_delta = core
+            .gc_stats()
+            .reclaimed_bytes
+            .saturating_sub(reclaimed_before);
         assert!(core.heap.is_reclaimed(clean_idx));
         assert!(core.heap.is_reclaimed(dirty_idx));
         assert!(
-            stats.reclaimed_bytes >= clean_exact.saturating_add(dirty_exact),
-            "reclaimed_bytes={} must cover clean={} + dirty={}",
-            stats.reclaimed_bytes,
-            clean_exact,
-            dirty_exact
+            reclaimed_delta >= clean_exact.saturating_add(dirty_exact),
+            "reclaimed_delta={reclaimed_delta} must cover clean={clean_exact} + dirty={dirty_exact}"
         );
         assert_eq!(
             core.estimated_memory_bytes(),

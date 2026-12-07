@@ -386,6 +386,26 @@ struct LargeKeyedValues<V> {
 }
 
 impl<V> LargeKeyedValues<V> {
+    fn with_capacity(capacity: usize) -> Self {
+        let bucket_cap = capacity
+            .saturating_mul(2)
+            .saturating_add(1)
+            .max(16)
+            .checked_next_power_of_two()
+            .unwrap_or(0);
+        Self {
+            entries: Vec::with_capacity(capacity),
+            by_name: BTreeMap::new(),
+            string_insertion_order: Vec::with_capacity(capacity),
+            buckets: if bucket_cap == 0 {
+                Vec::new()
+            } else {
+                vec![EMPTY_BUCKET; bucket_cap]
+            },
+            tombstones: 0,
+        }
+    }
+
     fn from_small(small: Vec<(SmallKey, V)>) -> Self {
         let mut entries = Vec::with_capacity(small.len() + 1);
         let mut by_name = BTreeMap::new();
@@ -654,6 +674,16 @@ impl<V> KeyedValues<V> {
         Self::Small(Vec::new())
     }
 
+    fn with_capacity(capacity: usize) -> Self {
+        if capacity == 0 {
+            Self::Small(Vec::new())
+        } else if capacity <= SMALL_KEYED_VALUES {
+            Self::Small(Vec::with_capacity(capacity))
+        } else {
+            Self::Large(Box::new(LargeKeyedValues::with_capacity(capacity)))
+        }
+    }
+
     fn len(&self) -> usize {
         match self {
             Self::Small(entries) => entries.len(),
@@ -903,6 +933,36 @@ impl<V> OrderedStringMap<V> {
     /// Create empty ordered storage.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Create empty ordered storage with pre-reserved ordinary property
+    /// capacity, allocating [`KeyedValues::Large`] directly when `capacity`
+    /// exceeds [`SMALL_KEYED_VALUES`] to avoid inline-to-large promotion and
+    /// bucket table rebuilds.
+    #[inline]
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            by_key: KeyedValues::with_capacity(capacity),
+            array_entries: IndexedValues::new(),
+            sidecars: None,
+        }
+    }
+
+    /// Return whether this map has no well-formed entries and no sidecars
+    /// (no exact-only lone-surrogate keys, no symbol properties, no accessors).
+    #[inline]
+    pub fn is_plain_empty(&self) -> bool {
+        self.by_key.is_empty() && self.array_entries.is_empty() && self.sidecars.is_none()
+    }
+
+    /// Pre-allocate plain string-key storage when no plain keys are stored yet,
+    /// leaving any symbol or exact-only sidecars intact.
+    #[inline]
+    pub fn reserve_plain_keys(&mut self, capacity: usize) {
+        if capacity == 0 || !self.by_key.is_empty() {
+            return;
+        }
+        self.by_key = KeyedValues::with_capacity(capacity);
     }
 
     /// Create empty ordered storage with pre-reserved small ordinary property
@@ -11128,5 +11188,58 @@ mod tests {
         assert_eq!(sidecar_map.get_ordinary_slot(s0), Some(&2));
         assert_eq!(sidecar_map.get_ordinary_slot(s1), Some(&3));
         assert_eq!(sidecar_map, sidecar_ref);
+    }
+
+    #[test]
+    fn wave17_ordered_string_map_with_capacity_and_reserve_preserve_semantics() {
+        for cap in [0usize, 3, SMALL_KEYED_VALUES, SMALL_KEYED_VALUES + 1, 64] {
+            let mut prealloc: OrderedStringMap<u32> = OrderedStringMap::with_capacity(cap);
+            assert!(prealloc.is_plain_empty());
+            let mut baseline: OrderedStringMap<u32> = OrderedStringMap::new();
+            for i in 0..40u32 {
+                let key = format!("prop_{i}");
+                prealloc.insert(key.clone(), i);
+                baseline.insert(key, i);
+            }
+            // Overwrite an existing key and remove another.
+            assert_eq!(prealloc.insert("prop_7".to_string(), 777), Some(7));
+            assert_eq!(baseline.insert("prop_7".to_string(), 777), Some(7));
+            assert_eq!(prealloc.remove("prop_19"), Some(19));
+            assert_eq!(baseline.remove("prop_19"), Some(19));
+            assert_eq!(prealloc, baseline);
+            assert_eq!(
+                prealloc.keys().cloned().collect::<Vec<_>>(),
+                baseline.keys().cloned().collect::<Vec<_>>()
+            );
+            assert!(!prealloc.is_plain_empty());
+        }
+
+        // Cross-representation equality: a Large-preallocated map with only 2 entries
+        // must compare equal to a Small map with the same 2 entries.
+        let mut large_small: OrderedStringMap<u32> = OrderedStringMap::with_capacity(32);
+        let mut small: OrderedStringMap<u32> = OrderedStringMap::new();
+        assert!(matches!(large_small.by_key, KeyedValues::Large(_)));
+        large_small.insert("a".to_string(), 1);
+        large_small.insert("b".to_string(), 2);
+        small.insert("a".to_string(), 1);
+        small.insert("b".to_string(), 2);
+        assert_eq!(large_small, small);
+
+        // `reserve_plain_keys` must preserve existing symbol/exact sidecars.
+        let mut with_sidecar: OrderedStringMap<u32> = OrderedStringMap::new();
+        with_sidecar.insert_exact(JsString::from_code_units(&[0xD800]), 99);
+        assert!(!with_sidecar.is_plain_empty());
+        with_sidecar.reserve_plain_keys(32);
+        assert!(matches!(with_sidecar.by_key, KeyedValues::Large(_)));
+        assert_eq!(
+            with_sidecar.get_exact(&JsString::from_code_units(&[0xD800])),
+            Some(&99)
+        );
+        with_sidecar.insert("abs".to_string(), 1);
+        assert_eq!(with_sidecar.get("abs"), Some(&1));
+        assert_eq!(
+            with_sidecar.get_exact(&JsString::from_code_units(&[0xD800])),
+            Some(&99)
+        );
     }
 }

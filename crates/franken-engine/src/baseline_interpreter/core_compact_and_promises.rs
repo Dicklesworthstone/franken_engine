@@ -12658,10 +12658,119 @@ impl InterpreterCore {
         props: &[(&str, Value)],
     ) -> Result<ObjectId, InterpreterError> {
         let id = self.alloc_object_with_prototype(None)?;
-        for (key, value) in props {
-            self.set_object_property(id, (*key).to_string(), value.clone())?;
+        if !props.is_empty() {
+            self.set_plain_object_properties_batch(id, props)?;
         }
         Ok(id)
+    }
+
+    /// Batch-install plain string properties onto a non-array, extensible,
+    /// unfrozen object in a single budget check and single heap mutation pass
+    /// (`bd-perf-v8-qjs-gap-closure-e3bf8.7`). Falls back to per-property
+    /// `set_object_property` whenever any exotic object precondition applies.
+    pub(super) fn set_plain_object_properties_batch(
+        &mut self,
+        object_id: ObjectId,
+        props: &[(&str, Value)],
+    ) -> Result<(), InterpreterError> {
+        if props.is_empty() {
+            return Ok(());
+        }
+        for (_, value) in props {
+            validate_symbol_value(&self.symbol_state, value).map_err(|got| {
+                InterpreterError::TypeError {
+                    expected: "resolved Symbol value".to_string(),
+                    got,
+                }
+            })?;
+        }
+        let heap_index = object_id.0 as usize;
+        let (is_plain_empty, needs_reserve, fallback_needed) = {
+            let Some(object) = self.heap.get(heap_index) else {
+                return Err(InterpreterError::ObjectNotFound { id: object_id.0 });
+            };
+            let fallback = object.is_array
+                || object.is_frozen
+                || !object.extensible()
+                || object.properties.has_exact_only_keys()
+                || !self.mapped_argument_bindings.is_empty();
+            (
+                object.properties.is_plain_empty(),
+                object.properties.is_empty(),
+                fallback,
+            )
+        };
+        if fallback_needed {
+            for (key, value) in props {
+                self.set_object_property(object_id, (*key).to_string(), value.clone())?;
+            }
+            return Ok(());
+        }
+        if is_plain_empty {
+            let mut properties = OrderedStringMap::with_capacity(props.len());
+            let mut added_bytes = 0u64;
+            for (key, value) in props {
+                let entry_bytes = Self::estimate_property_entry_bytes(key, value);
+                if let Some(previous) = properties.insert((*key).to_string(), value.clone()) {
+                    added_bytes = added_bytes
+                        .saturating_sub(Self::estimate_property_entry_bytes(key, &previous));
+                }
+                added_bytes = added_bytes.saturating_add(entry_bytes);
+            }
+            let requested_bytes = self.estimated_memory_bytes.saturating_add(added_bytes);
+            if self
+                .memory_request_exceeds_budget(requested_bytes, self.config.max_total_memory_bytes)
+            {
+                return Err(self.memory_budget_error(requested_bytes, self.heap_object_count_u32()));
+            }
+            self.mutate_heap(|heap| {
+                if let Some(object) = heap.get_mut(heap_index) {
+                    object.properties = properties;
+                }
+            });
+            self.estimated_memory_bytes = requested_bytes;
+            self.gc_write_barrier(object_id);
+            return Ok(());
+        }
+
+        let mut previous_bytes = 0u64;
+        let mut new_bytes = 0u64;
+        {
+            let Some(object) = self.heap.get(heap_index) else {
+                return Err(InterpreterError::ObjectNotFound { id: object_id.0 });
+            };
+            let mut pending: BTreeMap<&str, u64> = BTreeMap::new();
+            for (key, value) in props {
+                let entry_bytes = Self::estimate_property_entry_bytes(key, value);
+                if let Some(prev_in_batch) = pending.insert(*key, entry_bytes) {
+                    new_bytes = new_bytes.saturating_sub(prev_in_batch);
+                } else if let Some(existing) = object.properties.get(key) {
+                    previous_bytes = previous_bytes
+                        .saturating_add(Self::estimate_property_entry_bytes(key, existing));
+                }
+                new_bytes = new_bytes.saturating_add(entry_bytes);
+            }
+        }
+        let requested_bytes = self
+            .estimated_memory_bytes
+            .saturating_sub(previous_bytes)
+            .saturating_add(new_bytes);
+        if self.memory_request_exceeds_budget(requested_bytes, self.config.max_total_memory_bytes) {
+            return Err(self.memory_budget_error(requested_bytes, self.heap_object_count_u32()));
+        }
+        self.mutate_heap(|heap| {
+            if let Some(object) = heap.get_mut(heap_index) {
+                if needs_reserve {
+                    object.properties.reserve_plain_keys(props.len());
+                }
+                for (key, value) in props {
+                    object.properties.insert((*key).to_string(), value.clone());
+                }
+            }
+        });
+        self.estimated_memory_bytes = requested_bytes;
+        self.gc_write_barrier(object_id);
+        Ok(())
     }
 
     /// A host object of kind `brand` (bd-9vouw.150) with `props`.

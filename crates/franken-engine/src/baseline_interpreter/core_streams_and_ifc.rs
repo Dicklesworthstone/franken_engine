@@ -10712,150 +10712,203 @@ impl InterpreterCore {
                 configurable: true,
             },
         )?;
-        for (name, value) in [
-            (
-                "abs",
-                Value::BuiltinFunction(BuiltinFunction::new_kind(BuiltinFunctionKind::MathAbs)),
-            ),
-            (
-                "ceil",
-                Value::BuiltinFunction(BuiltinFunction::new_kind(BuiltinFunctionKind::MathCeil)),
-            ),
-            (
-                "floor",
-                Value::BuiltinFunction(BuiltinFunction::new_kind(BuiltinFunctionKind::MathFloor)),
-            ),
-            (
-                "round",
-                Value::BuiltinFunction(BuiltinFunction::new_kind(BuiltinFunctionKind::MathRound)),
-            ),
-            (
-                "max",
-                Value::BuiltinFunction(BuiltinFunction::new_kind(BuiltinFunctionKind::MathMax)),
-            ),
-            (
-                "min",
-                Value::BuiltinFunction(BuiltinFunction::new_kind(BuiltinFunctionKind::MathMin)),
-            ),
-            (
-                "random",
-                Value::BuiltinFunction(BuiltinFunction::new_kind(BuiltinFunctionKind::MathRandom)),
-            ),
-            (
-                "pow",
-                Value::BuiltinFunction(BuiltinFunction::new_kind(BuiltinFunctionKind::MathPow)),
-            ),
-            (
-                "sqrt",
-                Value::BuiltinFunction(BuiltinFunction::new_kind(BuiltinFunctionKind::MathSqrt)),
-            ),
-            (
-                "sin",
-                Value::BuiltinFunction(BuiltinFunction::new_kind(BuiltinFunctionKind::MathSin)),
-            ),
-            (
-                "cos",
-                Value::BuiltinFunction(BuiltinFunction::new_kind(BuiltinFunctionKind::MathCos)),
-            ),
-            (
-                "log",
-                Value::BuiltinFunction(BuiltinFunction::new_kind(BuiltinFunctionKind::MathLog)),
-            ),
-            (
-                "exp",
-                Value::BuiltinFunction(BuiltinFunction::new_kind(BuiltinFunctionKind::MathExp)),
-            ),
-            (
-                "tan",
-                Value::BuiltinFunction(BuiltinFunction::new_kind(BuiltinFunctionKind::MathTan)),
-            ),
-            (
-                "trunc",
-                Value::BuiltinFunction(BuiltinFunction::new_kind(BuiltinFunctionKind::MathTrunc)),
-            ),
-            (
-                "sign",
-                Value::BuiltinFunction(BuiltinFunction::new_kind(BuiltinFunctionKind::MathSign)),
-            ),
-            (
-                "atan2",
-                Value::BuiltinFunction(BuiltinFunction::new_kind(BuiltinFunctionKind::MathAtan2)),
-            ),
-            (
-                "asin",
-                Value::BuiltinFunction(BuiltinFunction::new_kind(BuiltinFunctionKind::MathAsin)),
-            ),
-            (
-                "acos",
-                Value::BuiltinFunction(BuiltinFunction::new_kind(BuiltinFunctionKind::MathAcos)),
-            ),
-            (
-                "hypot",
-                Value::BuiltinFunction(BuiltinFunction::new_kind(BuiltinFunctionKind::MathHypot)),
-            ),
-            (
-                "imul",
-                Value::BuiltinFunction(BuiltinFunction::new_kind(BuiltinFunctionKind::MathImul)),
-            ),
-            (
-                "atan",
-                Value::BuiltinFunction(BuiltinFunction::new_kind(BuiltinFunctionKind::MathAtan)),
-            ),
-            (
-                "log10",
-                Value::BuiltinFunction(BuiltinFunction::new_kind(BuiltinFunctionKind::MathLog10)),
-            ),
-            (
-                "log2",
-                Value::BuiltinFunction(BuiltinFunction::new_kind(BuiltinFunctionKind::MathLog2)),
-            ),
-            (
-                "cbrt",
-                Value::BuiltinFunction(BuiltinFunction::new_kind(BuiltinFunctionKind::MathCbrt)),
-            ),
-            (
-                "clz32",
-                Value::BuiltinFunction(BuiltinFunction::new_kind(BuiltinFunctionKind::MathClz32)),
-            ),
-            (
-                "fround",
-                Value::BuiltinFunction(BuiltinFunction::new_kind(BuiltinFunctionKind::MathFround)),
-            ),
-            (
-                "acosh",
-                Value::BuiltinFunction(BuiltinFunction::new_kind(BuiltinFunctionKind::MathAcosh)),
-            ),
-            (
-                "asinh",
-                Value::BuiltinFunction(BuiltinFunction::new_kind(BuiltinFunctionKind::MathAsinh)),
-            ),
-            (
-                "atanh",
-                Value::BuiltinFunction(BuiltinFunction::new_kind(BuiltinFunctionKind::MathAtanh)),
-            ),
-            (
-                "sinh",
-                Value::BuiltinFunction(BuiltinFunction::new_kind(BuiltinFunctionKind::MathSinh)),
-            ),
-            (
-                "cosh",
-                Value::BuiltinFunction(BuiltinFunction::new_kind(BuiltinFunctionKind::MathCosh)),
-            ),
-            (
-                "tanh",
-                Value::BuiltinFunction(BuiltinFunction::new_kind(BuiltinFunctionKind::MathTanh)),
-            ),
-            (
-                "expm1",
-                Value::BuiltinFunction(BuiltinFunction::new_kind(BuiltinFunctionKind::MathExpm1)),
-            ),
-            (
-                "log1p",
-                Value::BuiltinFunction(BuiltinFunction::new_kind(BuiltinFunctionKind::MathLog1p)),
-            ),
-        ] {
-            self.set_object_property(math, name.to_string(), value)?;
-        }
+        self.set_plain_object_properties_batch(
+            math,
+            &[
+                (
+                    "abs",
+                    Value::BuiltinFunction(BuiltinFunction::new_kind(BuiltinFunctionKind::MathAbs)),
+                ),
+                (
+                    "ceil",
+                    Value::BuiltinFunction(BuiltinFunction::new_kind(
+                        BuiltinFunctionKind::MathCeil,
+                    )),
+                ),
+                (
+                    "floor",
+                    Value::BuiltinFunction(BuiltinFunction::new_kind(
+                        BuiltinFunctionKind::MathFloor,
+                    )),
+                ),
+                (
+                    "round",
+                    Value::BuiltinFunction(BuiltinFunction::new_kind(
+                        BuiltinFunctionKind::MathRound,
+                    )),
+                ),
+                (
+                    "max",
+                    Value::BuiltinFunction(BuiltinFunction::new_kind(BuiltinFunctionKind::MathMax)),
+                ),
+                (
+                    "min",
+                    Value::BuiltinFunction(BuiltinFunction::new_kind(BuiltinFunctionKind::MathMin)),
+                ),
+                (
+                    "random",
+                    Value::BuiltinFunction(BuiltinFunction::new_kind(
+                        BuiltinFunctionKind::MathRandom,
+                    )),
+                ),
+                (
+                    "pow",
+                    Value::BuiltinFunction(BuiltinFunction::new_kind(BuiltinFunctionKind::MathPow)),
+                ),
+                (
+                    "sqrt",
+                    Value::BuiltinFunction(BuiltinFunction::new_kind(
+                        BuiltinFunctionKind::MathSqrt,
+                    )),
+                ),
+                (
+                    "sin",
+                    Value::BuiltinFunction(BuiltinFunction::new_kind(BuiltinFunctionKind::MathSin)),
+                ),
+                (
+                    "cos",
+                    Value::BuiltinFunction(BuiltinFunction::new_kind(BuiltinFunctionKind::MathCos)),
+                ),
+                (
+                    "log",
+                    Value::BuiltinFunction(BuiltinFunction::new_kind(BuiltinFunctionKind::MathLog)),
+                ),
+                (
+                    "exp",
+                    Value::BuiltinFunction(BuiltinFunction::new_kind(BuiltinFunctionKind::MathExp)),
+                ),
+                (
+                    "tan",
+                    Value::BuiltinFunction(BuiltinFunction::new_kind(BuiltinFunctionKind::MathTan)),
+                ),
+                (
+                    "trunc",
+                    Value::BuiltinFunction(BuiltinFunction::new_kind(
+                        BuiltinFunctionKind::MathTrunc,
+                    )),
+                ),
+                (
+                    "sign",
+                    Value::BuiltinFunction(BuiltinFunction::new_kind(
+                        BuiltinFunctionKind::MathSign,
+                    )),
+                ),
+                (
+                    "atan2",
+                    Value::BuiltinFunction(BuiltinFunction::new_kind(
+                        BuiltinFunctionKind::MathAtan2,
+                    )),
+                ),
+                (
+                    "asin",
+                    Value::BuiltinFunction(BuiltinFunction::new_kind(
+                        BuiltinFunctionKind::MathAsin,
+                    )),
+                ),
+                (
+                    "acos",
+                    Value::BuiltinFunction(BuiltinFunction::new_kind(
+                        BuiltinFunctionKind::MathAcos,
+                    )),
+                ),
+                (
+                    "hypot",
+                    Value::BuiltinFunction(BuiltinFunction::new_kind(
+                        BuiltinFunctionKind::MathHypot,
+                    )),
+                ),
+                (
+                    "imul",
+                    Value::BuiltinFunction(BuiltinFunction::new_kind(
+                        BuiltinFunctionKind::MathImul,
+                    )),
+                ),
+                (
+                    "atan",
+                    Value::BuiltinFunction(BuiltinFunction::new_kind(
+                        BuiltinFunctionKind::MathAtan,
+                    )),
+                ),
+                (
+                    "log10",
+                    Value::BuiltinFunction(BuiltinFunction::new_kind(
+                        BuiltinFunctionKind::MathLog10,
+                    )),
+                ),
+                (
+                    "log2",
+                    Value::BuiltinFunction(BuiltinFunction::new_kind(
+                        BuiltinFunctionKind::MathLog2,
+                    )),
+                ),
+                (
+                    "cbrt",
+                    Value::BuiltinFunction(BuiltinFunction::new_kind(
+                        BuiltinFunctionKind::MathCbrt,
+                    )),
+                ),
+                (
+                    "clz32",
+                    Value::BuiltinFunction(BuiltinFunction::new_kind(
+                        BuiltinFunctionKind::MathClz32,
+                    )),
+                ),
+                (
+                    "fround",
+                    Value::BuiltinFunction(BuiltinFunction::new_kind(
+                        BuiltinFunctionKind::MathFround,
+                    )),
+                ),
+                (
+                    "acosh",
+                    Value::BuiltinFunction(BuiltinFunction::new_kind(
+                        BuiltinFunctionKind::MathAcosh,
+                    )),
+                ),
+                (
+                    "asinh",
+                    Value::BuiltinFunction(BuiltinFunction::new_kind(
+                        BuiltinFunctionKind::MathAsinh,
+                    )),
+                ),
+                (
+                    "atanh",
+                    Value::BuiltinFunction(BuiltinFunction::new_kind(
+                        BuiltinFunctionKind::MathAtanh,
+                    )),
+                ),
+                (
+                    "sinh",
+                    Value::BuiltinFunction(BuiltinFunction::new_kind(
+                        BuiltinFunctionKind::MathSinh,
+                    )),
+                ),
+                (
+                    "cosh",
+                    Value::BuiltinFunction(BuiltinFunction::new_kind(
+                        BuiltinFunctionKind::MathCosh,
+                    )),
+                ),
+                (
+                    "tanh",
+                    Value::BuiltinFunction(BuiltinFunction::new_kind(
+                        BuiltinFunctionKind::MathTanh,
+                    )),
+                ),
+                (
+                    "expm1",
+                    Value::BuiltinFunction(BuiltinFunction::new_kind(
+                        BuiltinFunctionKind::MathExpm1,
+                    )),
+                ),
+                (
+                    "log1p",
+                    Value::BuiltinFunction(BuiltinFunction::new_kind(
+                        BuiltinFunctionKind::MathLog1p,
+                    )),
+                ),
+            ],
+        )?;
         self.mark_builtin_members_non_enumerable(math)?;
         // ES2020 20.2.1 value properties.
         const MATH_VALUE_CONSTANTS: [(&str, f64); 8] = [
@@ -10868,14 +10921,18 @@ impl InterpreterCore {
             ("SQRT1_2", std::f64::consts::FRAC_1_SQRT_2),
             ("SQRT2", std::f64::consts::SQRT_2),
         ];
-        for (name, value) in MATH_VALUE_CONSTANTS {
-            self.set_object_property(math, name.to_string(), Value::Float(Float64::new(value)))?;
-        }
+        let constant_entries: [(&str, Value); 8] =
+            MATH_VALUE_CONSTANTS.map(|(name, value)| (name, Value::Float(Float64::new(value))));
+        self.set_plain_object_properties_batch(math, &constant_entries)?;
         let constant_keys: Vec<RuntimePropertyKey> = MATH_VALUE_CONSTANTS
             .iter()
             .map(|(name, _)| RuntimePropertyKey::String(JsString::from(*name)))
             .collect();
-        self.set_own_property_attributes_batch(math, &constant_keys, READ_ONLY_VALUE_ATTRIBUTES)?;
+        self.set_own_property_attributes_batch_owned(
+            math,
+            constant_keys,
+            READ_ONLY_VALUE_ATTRIBUTES,
+        )?;
         Ok(Value::Object(math))
     }
 
@@ -10892,6 +10949,24 @@ impl InterpreterCore {
         if keys.is_empty() {
             return Ok(());
         }
+        self.set_own_property_attributes_batch_owned(object_id, keys.to_vec(), attributes)
+    }
+
+    /// Owned-key variant of [`Self::set_own_property_attributes_batch`] that
+    /// deduplicates in place (`sort_unstable` + `dedup`) and moves keys into
+    /// the attributes map without intermediate `BTreeSet` allocation or
+    /// per-key `JsString` cloning.
+    pub(super) fn set_own_property_attributes_batch_owned(
+        &mut self,
+        object_id: ObjectId,
+        mut keys: Vec<RuntimePropertyKey>,
+        attributes: PropertyAttributes,
+    ) -> Result<(), InterpreterError> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        keys.sort_unstable();
+        keys.dedup();
         let heap_index = object_id.0 as usize;
         let is_default = attributes == PropertyAttributes::DEFAULT;
         let (previous_bytes, next_bytes) = {
@@ -10899,18 +10974,12 @@ impl InterpreterCore {
                 .heap
                 .get(heap_index)
                 .ok_or(InterpreterError::ObjectNotFound { id: object_id.0 })?;
-            let mut seen = BTreeSet::new();
+            let existing_attrs = object.property_attributes();
             let mut prev_total = 0u64;
             let mut next_total = 0u64;
-            for key in keys {
-                if !seen.insert(key) {
-                    continue;
-                }
+            for key in &keys {
                 let entry_bytes = Self::estimate_property_attributes_entry_bytes(key);
-                if object
-                    .property_attributes()
-                    .is_some_and(|attrs| attrs.contains_key(key))
-                {
+                if existing_attrs.is_some_and(|attrs| attrs.contains_key(key)) {
                     prev_total = prev_total.saturating_add(entry_bytes);
                 }
                 if !is_default {
@@ -10923,22 +10992,29 @@ impl InterpreterCore {
             return Ok(());
         }
         self.apply_memory_component_delta(previous_bytes, next_bytes)?;
+        let mapped_keys = if !attributes.writable && !self.mapped_argument_bindings.is_empty() {
+            keys.iter()
+                .filter_map(|key| key.as_str().map(str::to_string))
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         self.mutate_heap(|heap| {
             let attributes_map = heap[heap_index].property_attributes_mut();
-            for key in keys {
-                if is_default {
+            if is_default {
+                for key in &keys {
                     attributes_map.remove(key);
-                } else {
-                    attributes_map.insert(key.clone(), attributes);
+                }
+            } else if attributes_map.is_empty() {
+                *attributes_map = keys.into_iter().map(|key| (key, attributes)).collect();
+            } else {
+                for key in keys {
+                    attributes_map.insert(key, attributes);
                 }
             }
         });
-        if !attributes.writable && !self.mapped_argument_bindings.is_empty() {
-            for key in keys {
-                if let Some(key_str) = key.as_str() {
-                    self.disconnect_mapped_argument(object_id, key_str);
-                }
-            }
+        for key_str in mapped_keys {
+            self.disconnect_mapped_argument(object_id, &key_str);
         }
         Ok(())
     }
@@ -10960,7 +11036,11 @@ impl InterpreterCore {
             .keys()
             .map(|key| RuntimePropertyKey::String(JsString::from(key.as_str())))
             .collect();
-        self.set_own_property_attributes_batch(object_id, &keys, NON_ENUMERABLE_DATA_ATTRIBUTES)
+        self.set_own_property_attributes_batch_owned(
+            object_id,
+            keys,
+            NON_ENUMERABLE_DATA_ATTRIBUTES,
+        )
     }
 
     /// Gives a materialized constructor's property object the standard own
@@ -11561,9 +11641,9 @@ impl InterpreterCore {
             .iter()
             .map(|member| RuntimePropertyKey::String(JsString::from(*member)))
             .collect();
-        self.set_own_property_attributes_batch(
+        self.set_own_property_attributes_batch_owned(
             reflect,
-            &reflect_keys,
+            reflect_keys,
             NON_ENUMERABLE_DATA_ATTRIBUTES,
         )?;
         Ok(reflect)
@@ -11653,18 +11733,22 @@ impl InterpreterCore {
         let wasm = self.alloc_webassembly_shell()?;
         members.push(("WebAssembly", Value::Object(wasm)));
         let global = self.alloc_object_with_properties(&members)?;
-        for name in ["globalThis", "global"] {
-            self.set_object_property(global, name.to_string(), Value::Object(global))?;
-        }
+        self.set_plain_object_properties_batch(
+            global,
+            &[
+                ("globalThis", Value::Object(global)),
+                ("global", Value::Object(global)),
+            ],
+        )?;
         let mut non_enum_keys: Vec<RuntimePropertyKey> = Vec::with_capacity(members.len() + 2);
         for (name, _) in &members {
             non_enum_keys.push(RuntimePropertyKey::String(JsString::from(*name)));
         }
         non_enum_keys.push(RuntimePropertyKey::String(JsString::from("globalThis")));
         non_enum_keys.push(RuntimePropertyKey::String(JsString::from("global")));
-        self.set_own_property_attributes_batch(
+        self.set_own_property_attributes_batch_owned(
             global,
-            &non_enum_keys,
+            non_enum_keys,
             NON_ENUMERABLE_DATA_ATTRIBUTES,
         )?;
         // A global-frame binding like `console` and `performance`, so a

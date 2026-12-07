@@ -998,17 +998,18 @@ impl InterpreterCore {
         &mut self,
         global: ObjectId,
     ) -> Result<(), InterpreterError> {
-        for name in ["undefined", "NaN", "Infinity"] {
+        let entries: [(&str, Value); 3] = ["undefined", "NaN", "Infinity"].map(|name| {
             let value = Self::read_only_global_value(name)
                 .expect("the immutable global value names are exhaustive");
-            self.set_object_property(global, name.to_string(), value)?;
-            self.set_own_property_attributes(
-                global,
-                &RuntimePropertyKey::String(JsString::from(name)),
-                READ_ONLY_VALUE_ATTRIBUTES,
-            )?;
-        }
-        Ok(())
+            (name, value)
+        });
+        self.set_plain_object_properties_batch(global, &entries)?;
+        let keys = vec![
+            RuntimePropertyKey::String(JsString::from("undefined")),
+            RuntimePropertyKey::String(JsString::from("NaN")),
+            RuntimePropertyKey::String(JsString::from("Infinity")),
+        ];
+        self.set_own_property_attributes_batch_owned(global, keys, READ_ONLY_VALUE_ATTRIBUTES)
     }
 
     /// The global object's NaN, Infinity and undefined are non-writable data

@@ -6872,6 +6872,7 @@ mod tests {
         CompactTier1Program, Float64, InterpreterConfig, InterpreterCore, LaneRouter,
         MAX_SAFE_INTEGER, MIN_SAFE_INTEGER, TraceHandoff, Value,
     };
+    use crate::ir_contract::Ir3Instruction;
     use crate::lowering_pipeline::{LoweringContext, lower_ir0_to_ir3};
     use crate::parser::{CanonicalEs2020Parser, Es2020Parser};
     use crate::security_epoch::SecurityEpoch;
@@ -9137,11 +9138,11 @@ mod tests {
             cfg.instruction_budget = budget;
             cfg.granted_capabilities = test_capabilities();
 
-            let mut tier_r = InterpreterCore::new(cfg.clone(), "wave16-ret-budget-r");
+            let mut tier_r = InterpreterCore::new(cfg.clone(), "wave16-ret-budget");
             let r_res =
                 tier_r.execute_with_trace_handoff(&module, None, TraceHandoff::RetainInCore);
 
-            let mut tier_i = InterpreterCore::new(cfg, "wave16-ret-budget-i");
+            let mut tier_i = InterpreterCore::new(cfg, "wave16-ret-budget");
             let i_res =
                 tier_i.execute_with_trace_handoff(&module, Some(&prog), TraceHandoff::RetainInCore);
 
@@ -9267,11 +9268,11 @@ mod tests {
 
         cfg.cancellation_token = Some(crate::checkpoint::CancellationToken::new());
 
-        let mut tier_r = InterpreterCore::new(cfg.clone(), "wave16b-cp-r");
+        let mut tier_r = InterpreterCore::new(cfg.clone(), "wave16b-cp");
         let r_res = tier_r
             .execute_with_trace_handoff(&module, None, TraceHandoff::RetainInCore)
             .expect("Tier-R succeeds");
-        let mut tier_i = InterpreterCore::new(cfg.clone(), "wave16b-cp-i");
+        let mut tier_i = InterpreterCore::new(cfg.clone(), "wave16b-cp");
         let i_res = tier_i
             .execute_with_trace_handoff(&module, Some(&prog), TraceHandoff::RetainInCore)
             .expect("Tier-I succeeds");
@@ -9375,16 +9376,16 @@ mod tests {
             "fixture must emit ReturnUndefined"
         );
 
-        let prog = CompactTier1Program::compile(&module);
+        let prog = CompactTier1Program::compile(&module).expect("compact tier1 program");
         let mut cfg = InterpreterConfig::quickjs_defaults();
         cfg.instruction_budget = 2_000_000;
         cfg.granted_capabilities = test_capabilities();
 
-        let mut tier_r = InterpreterCore::new(cfg.clone(), "static-ops-r");
+        let mut tier_r = InterpreterCore::new(cfg.clone(), "static-ops");
         let r_res = tier_r
             .execute_with_trace_handoff(&module, None, TraceHandoff::RetainInCore)
             .expect("Tier-R succeeds");
-        let mut tier_i = InterpreterCore::new(cfg, "static-ops-i");
+        let mut tier_i = InterpreterCore::new(cfg, "static-ops");
         let i_res = tier_i
             .execute_with_trace_handoff(&module, Some(&prog), TraceHandoff::RetainInCore)
             .expect("Tier-I succeeds");

@@ -5064,7 +5064,13 @@ mod tests {
         let dirty_exact = InterpreterCore::estimate_heap_object_bytes(
             core.heap.get(dirty_idx).expect("dirty object live"),
         );
-        core.estimated_memory_bytes = core.recompute_estimated_memory_bytes();
+        core.sync_estimated_memory_bytes()
+            .expect("sync base estimate after direct heap setup");
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes(),
+            "pre-sweep estimated_memory_bytes must match exact recomputation"
+        );
 
         let reclaimed_before = core.gc_stats().reclaimed_bytes;
         core.collect_garbage();

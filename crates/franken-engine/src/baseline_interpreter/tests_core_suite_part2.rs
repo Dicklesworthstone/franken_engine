@@ -2134,6 +2134,121 @@ fn bd_en0uq_inject_runtime_globals_is_failure_atomic_under_memory_refusal() {
 }
 
 #[test]
+fn wave17_batched_plain_properties_and_owned_attributes_preserve_semantics_and_accounting() {
+    let mut core = InterpreterCore::new(test_quickjs_config(), "wave17-batch-props");
+    core.inject_runtime_globals()
+        .expect("runtime globals injection succeeds");
+    assert_eq!(
+        core.estimated_memory_bytes(),
+        core.recompute_estimated_memory_bytes(),
+        "inject_runtime_globals accounting must match recompute"
+    );
+
+    // Math keeps its @@toStringTag symbol sidecar after batched method + constant installation.
+    let Value::Object(math_id) = core
+        .load_runtime_name("Math", false)
+        .expect("Math realm global")
+    else {
+        panic!("Math must be an object");
+    };
+    let tag_key = RuntimePropertyKey::Symbol(WellKnownSymbol::ToStringTag.id());
+    let math_obj = core.heap.get(math_id.0 as usize).expect("Math object");
+    assert_eq!(
+        math_obj.own_runtime_property_value(&tag_key),
+        Some(Value::str("Math"))
+    );
+    let pi_key = RuntimePropertyKey::String(JsString::from("PI"));
+    assert_eq!(
+        math_obj.own_property_attributes(&pi_key),
+        READ_ONLY_VALUE_ATTRIBUTES
+    );
+    let abs_key = RuntimePropertyKey::String(JsString::from("abs"));
+    assert_eq!(
+        math_obj.own_property_attributes(&abs_key),
+        NON_ENUMERABLE_DATA_ATTRIBUTES
+    );
+
+    // Duplicate keys in alloc_object_with_properties follow last-wins semantics with exact bytes.
+    let dup_obj = core
+        .alloc_object_with_properties(&[
+            ("k", Value::str("short")),
+            ("other", Value::Int(1)),
+            ("k", Value::str("a-much-longer-replacement-value")),
+        ])
+        .expect("alloc with duplicate keys succeeds");
+    assert_eq!(
+        core.heap
+            .get(dup_obj.0 as usize)
+            .and_then(|o| o.properties.get("k")),
+        Some(&Value::str("a-much-longer-replacement-value"))
+    );
+    assert_eq!(
+        core.estimated_memory_bytes(),
+        core.recompute_estimated_memory_bytes(),
+        "duplicate key batch alloc accounting must match recompute"
+    );
+
+    // Batch-setting onto an object that already holds a symbol sidecar preserves the symbol.
+    let sym_holder = core
+        .alloc_object_with_properties(&[])
+        .expect("empty object");
+    core.set_object_runtime_property(sym_holder, tag_key.clone(), Value::str("Custom"))
+        .expect("set symbol tag");
+    let many_props: Vec<(&str, Value)> = vec![
+        ("p0", Value::Int(0)),
+        ("p1", Value::Int(1)),
+        ("p2", Value::Int(2)),
+        ("p3", Value::Int(3)),
+        ("p4", Value::Int(4)),
+        ("p5", Value::Int(5)),
+        ("p6", Value::Int(6)),
+        ("p7", Value::Int(7)),
+        ("p8", Value::Int(8)),
+        ("p9", Value::Int(9)),
+        ("p2", Value::str("overwritten")),
+    ];
+    core.set_plain_object_properties_batch(sym_holder, &many_props)
+        .expect("batched properties onto symbol-tagged object");
+    let holder = core
+        .heap
+        .get(sym_holder.0 as usize)
+        .expect("sym_holder present");
+    assert_eq!(
+        holder.own_runtime_property_value(&tag_key),
+        Some(Value::str("Custom")),
+        "symbol sidecar must survive batched property install"
+    );
+    assert_eq!(
+        holder.properties.get("p2"),
+        Some(&Value::str("overwritten"))
+    );
+    assert_eq!(holder.properties.get("p9"), Some(&Value::Int(9)));
+    assert_eq!(
+        core.estimated_memory_bytes(),
+        core.recompute_estimated_memory_bytes(),
+        "symbol-tagged batch install accounting must match recompute"
+    );
+
+    // Owned attribute batch with duplicate keys deduplicates and accounts accurately.
+    let attr_keys = vec![
+        RuntimePropertyKey::String(JsString::from("p1")),
+        RuntimePropertyKey::String(JsString::from("p0")),
+        RuntimePropertyKey::String(JsString::from("p1")),
+    ];
+    core.set_own_property_attributes_batch_owned(
+        sym_holder,
+        attr_keys,
+        NON_ENUMERABLE_DATA_ATTRIBUTES,
+    )
+    .expect("owned attribute batch succeeds");
+    assert_eq!(
+        core.estimated_memory_bytes(),
+        core.recompute_estimated_memory_bytes(),
+        "owned attribute batch accounting must match recompute"
+    );
+}
+
+#[test]
 fn date_backing_object_is_visible_to_callback_property_helpers_bd_1piai() {
     let mut core = InterpreterCore::new(test_quickjs_config(), "bd-1piai-date-properties");
     core.inject_runtime_globals()

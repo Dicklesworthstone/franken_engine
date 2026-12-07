@@ -1401,7 +1401,7 @@ fn bare_return_statement_lowers_undefined_without_value_stack_underflow() {
             .ir3
             .instructions
             .iter()
-            .any(|instruction| matches!(instruction, Ir3Instruction::LoadUndefined { .. }))
+            .any(|instruction| matches!(instruction, Ir3Instruction::ReturnUndefined))
     );
 }
 

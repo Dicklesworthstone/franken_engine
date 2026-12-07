@@ -540,7 +540,7 @@ expression: actual_json
       },
       {
         "Jump": {
-          "target": 10
+          "target": 9
         }
       },
       {
@@ -551,25 +551,19 @@ expression: actual_json
         }
       },
       {
-        "Move": {
-          "dst": 6,
-          "src": 1
-        }
-      },
-      {
         "Call": {
           "callee": 5,
           "args": {
-            "start": 6,
+            "start": 1,
             "count": 1
           },
-          "dst": 7
+          "dst": 6
         }
       },
       {
         "Move": {
           "dst": 0,
-          "src": 7
+          "src": 6
         }
       },
       {
@@ -606,7 +600,7 @@ expression: actual_json
       {
         "entry": 0,
         "arity": 0,
-        "frame_size": 8,
+        "frame_size": 7,
         "name": "main",
         "is_generator": false
       }
@@ -684,7 +678,7 @@ expression: actual_json
     {
       "pass_id": "ir2_to_ir3",
       "input_hash": "sha256:f11101a96f8586c12ec3b07d57a31b8cde5b4d71b6b79158f96872e59601cdab",
-      "output_hash": "sha256:c3a183dada4728f68a541722041d2bbf802158e8f1e7d3ac881ba63e406920d5",
+      "output_hash": "sha256:a6b73b571ef3ac93b323e401fd17136576427b8f7cee3f6d5d166febb9f74c1a",
       "rollback_token": "sha256:f11101a96f8586c12ec3b07d57a31b8cde5b4d71b6b79158f96872e59601cdab",
       "invariant_checks": [
         {
@@ -728,9 +722,9 @@ expression: actual_json
     {
       "pass_id": "ir2_to_ir3",
       "input_hash": "sha256:f11101a96f8586c12ec3b07d57a31b8cde5b4d71b6b79158f96872e59601cdab",
-      "output_hash": "sha256:c3a183dada4728f68a541722041d2bbf802158e8f1e7d3ac881ba63e406920d5",
+      "output_hash": "sha256:a6b73b571ef3ac93b323e401fd17136576427b8f7cee3f6d5d166febb9f74c1a",
       "input_op_count": 22,
-      "output_op_count": 14
+      "output_op_count": 13
     }
   ],
   "events": [

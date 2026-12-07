@@ -1685,8 +1685,8 @@ fn lowering_binary_logical_operators_use_short_circuit_control_flow() {
         let ir1 = lower_ir0_to_ir1(&ir0).unwrap();
         assert!(
             ir1.module.ops.iter().any(|op| match operator {
-                BinaryOperator::LogicalAnd => matches!(op, Ir1Op::JumpIfTruthy { .. }),
-                BinaryOperator::LogicalOr => matches!(op, Ir1Op::JumpIfFalsyConsume { .. }),
+                BinaryOperator::LogicalAnd => matches!(op, Ir1Op::JumpIfFalsyConsume { .. }),
+                BinaryOperator::LogicalOr => matches!(op, Ir1Op::JumpIfTruthy { .. }),
                 BinaryOperator::NullishCoalescing => {
                     matches!(op, Ir1Op::JumpIfNullish { .. })
                 }
@@ -1694,6 +1694,18 @@ fn lowering_binary_logical_operators_use_short_circuit_control_flow() {
             }),
             "{label} should lower through explicit short-circuit control flow"
         );
+        if matches!(
+            operator,
+            BinaryOperator::LogicalAnd | BinaryOperator::LogicalOr
+        ) {
+            assert!(
+                !ir1.module
+                    .ops
+                    .iter()
+                    .any(|op| matches!(op, Ir1Op::Jump { .. })),
+                "{label} should short-circuit directly without an unconditional Jump trampoline"
+            );
+        }
         assert!(
             !ir1
                 .module
@@ -1794,10 +1806,10 @@ fn lowering_logical_compound_identifier_assignment_uses_short_circuit_ops() {
         assert!(
             ir1.module.ops.iter().any(|op| match operator {
                 AssignmentOperator::LogicalAndAssign => {
-                    matches!(op, Ir1Op::JumpIfTruthy { .. })
+                    matches!(op, Ir1Op::JumpIfFalsyConsume { .. })
                 }
                 AssignmentOperator::LogicalOrAssign => {
-                    matches!(op, Ir1Op::JumpIfFalsyConsume { .. })
+                    matches!(op, Ir1Op::JumpIfTruthy { .. })
                 }
                 AssignmentOperator::NullishCoalescingAssign => {
                     matches!(op, Ir1Op::JumpIfNullish { .. })
@@ -1806,6 +1818,18 @@ fn lowering_logical_compound_identifier_assignment_uses_short_circuit_ops() {
             }),
             "{label} should lower through short-circuit branch ops"
         );
+        if matches!(
+            operator,
+            AssignmentOperator::LogicalAndAssign | AssignmentOperator::LogicalOrAssign
+        ) {
+            assert!(
+                !ir1.module
+                    .ops
+                    .iter()
+                    .any(|op| matches!(op, Ir1Op::Jump { .. })),
+                "{label} should short-circuit directly without an unconditional Jump trampoline"
+            );
+        }
         assert!(
             !ir1.module.ops.iter().any(|op| {
                 matches!(
@@ -2072,10 +2096,10 @@ fn lowering_logical_compound_member_assignment_uses_short_circuit_ops() {
         assert!(
             ir1.module.ops.iter().any(|op| match operator {
                 AssignmentOperator::LogicalAndAssign => {
-                    matches!(op, Ir1Op::JumpIfTruthy { .. })
+                    matches!(op, Ir1Op::JumpIfFalsyConsume { .. })
                 }
                 AssignmentOperator::LogicalOrAssign => {
-                    matches!(op, Ir1Op::JumpIfFalsyConsume { .. })
+                    matches!(op, Ir1Op::JumpIfTruthy { .. })
                 }
                 AssignmentOperator::NullishCoalescingAssign => {
                     matches!(op, Ir1Op::JumpIfNullish { .. })
@@ -2084,6 +2108,18 @@ fn lowering_logical_compound_member_assignment_uses_short_circuit_ops() {
             }),
             "{label} should lower through short-circuit branch ops"
         );
+        if matches!(
+            operator,
+            AssignmentOperator::LogicalAndAssign | AssignmentOperator::LogicalOrAssign
+        ) {
+            assert!(
+                !ir1.module
+                    .ops
+                    .iter()
+                    .any(|op| matches!(op, Ir1Op::Jump { .. })),
+                "{label} should short-circuit directly without an unconditional Jump trampoline"
+            );
+        }
         let has_expected_get_property = if computed {
             ir1.module.ops.iter().any(|op| {
                 matches!(

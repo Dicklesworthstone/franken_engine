@@ -807,7 +807,7 @@ fn static_property_jump_if_not_return_undefined_and_pure_call_args_ir_shape() {
     // 1. Static property reads/writes emit GetPropertyStatic / SetPropertyStatic /
     //    SetPropertySloppyStatic with zero LoadStr instructions.
     let strict_body =
-        function_bodies("function upd(o, v) { 'use strict'; const x = o.a; o.b = v; return x; }");
+        function_bodies("'use strict'; function upd(o, v) { const x = o.a; o.b = v; return x; }");
     assert!(
         strict_body
             .iter()
@@ -1019,4 +1019,163 @@ fn new_opcodes_preserve_exact_ifc_labels_and_tainted_branches() {
             "cond={cond_value}: JumpIfNot on Secret condition + ReturnUndefined must return Secret-labeled undefined"
         );
     }
+}
+
+#[test]
+fn compact_call_retarget_logical_jumps_and_unobserved_param_scopes() {
+    let source = r#"
+const outer = 10;
+function cmpJson(a, b) {
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+function logicalShortCircuit(a, b, c) {
+  const r1 = a || b;
+  const r2 = a && b;
+  let x = a;
+  x ||= b;
+  let y = b;
+  y &&= c;
+  return [r1, r2, x, y];
+}
+function emptyArr() {
+  return [];
+}
+function nestedWithReadsParam(secretParam) {
+  return function inner() {
+    with ({ delta: 2 }) {
+      return secretParam + delta + outer;
+    }
+  };
+}
+function noParams() {
+  const f = () => outer + 1;
+  return f();
+}
+function selfCallAndThrow(s) {
+  let acc = s;
+  acc = acc.slice(1);
+  const boom = () => { throw new Error('stop'); };
+  try { acc = boom(); } catch (_) {}
+  return acc;
+}
+function forOfSum(xs) {
+  let total = 0;
+  for (const x of xs) total += x;
+  return total;
+}
+console.log([
+  cmpJson([1, 2], [1, 2]),
+  cmpJson([1], [2]),
+  logicalShortCircuit(0, 7, 9).join('/'),
+  logicalShortCircuit(3, 0, 9).join('/'),
+  emptyArr().length,
+  nestedWithReadsParam(30)(),
+  noParams(),
+  selfCallAndThrow('abcd'),
+  forOfSum([2, 3, 5])
+].join('|'));
+"#;
+
+    let tree = CanonicalEs2020Parser
+        .parse(source, ParseGoal::Script)
+        .expect("track 7bc regression fixture parses");
+    let ir1 = lower_ir0_to_ir1(&Ir0Module::from_syntax_tree(tree, "track_7bc.js"))
+        .expect("ir1")
+        .module;
+    let ir2 = lower_ir1_to_ir2(&ir1).expect("ir2").module;
+    let ir3 = lower_ir2_to_ir3(&ir2).expect("ir3").module;
+
+    let fn_slice = |name: &str| -> &[Ir3Instruction] {
+        let idx = ir3
+            .function_table
+            .iter()
+            .position(|f| f.name.as_deref() == Some(name))
+            .unwrap_or_else(|| panic!("missing function {name}"));
+        let start = ir3.function_table[idx].entry as usize;
+        let end = ir3
+            .function_table
+            .get(idx + 1)
+            .map_or(ir3.instructions.len(), |f| f.entry as usize);
+        &ir3.instructions[start..end]
+    };
+
+    // 1. No self-Moves (`Move { dst == src }`) anywhere in the compiled module.
+    assert!(
+        !ir3.instructions
+            .iter()
+            .any(|ins| matches!(ins, Ir3Instruction::Move { dst, src } if dst == src)),
+        "self-Moves must never be emitted"
+    );
+
+    // 2. `cmpJson`: global `JSON` LoadName must not force a named parameter scope,
+    //    and `CallMethod` compaction must retarget dst without trailing Move.
+    let cmp_ops = fn_slice("cmpJson");
+    assert!(
+        !cmp_ops.iter().any(|ins| matches!(
+            ins,
+            Ir3Instruction::PushScope
+                | Ir3Instruction::DeclareBinding { .. }
+                | Ir3Instruction::InitBinding { .. }
+                | Ir3Instruction::Move { .. }
+        )),
+        "cmpJson should emit no PushScope/DeclareBinding/InitBinding/Move: {cmp_ops:?}"
+    );
+
+    // 3. `logicalShortCircuit`: `&&`, `||`, `&&=`, `||=` short-circuit directly
+    //    without unconditional `Jump` trampolines.
+    let logic_ops = fn_slice("logicalShortCircuit");
+    assert!(
+        !logic_ops
+            .iter()
+            .any(|ins| matches!(ins, Ir3Instruction::Jump { .. })),
+        "logicalShortCircuit should emit no unconditional Jump: {logic_ops:?}"
+    );
+
+    // 4. `emptyArr`: uses SetPropertyStatic for `length = 0`, no LoadStr "length".
+    let empty_ops = fn_slice("emptyArr");
+    assert!(
+        empty_ops
+            .iter()
+            .any(|ins| matches!(ins, Ir3Instruction::SetPropertyStatic { .. })),
+        "emptyArr should use SetPropertyStatic for length = 0: {empty_ops:?}"
+    );
+    assert!(
+        !empty_ops
+            .iter()
+            .any(|ins| matches!(ins, Ir3Instruction::LoadStr { .. })),
+        "emptyArr should emit no LoadStr: {empty_ops:?}"
+    );
+
+    // 5. `noParams`: zero-parameter function must not emit an empty PushScope.
+    let no_params_ops = fn_slice("noParams");
+    assert!(
+        !no_params_ops
+            .iter()
+            .any(|ins| matches!(ins, Ir3Instruction::PushScope)),
+        "noParams must not emit an empty PushScope: {no_params_ops:?}"
+    );
+
+    // 6. `nestedWithReadsParam`: child closure with `with` must preserve named
+    //    parameter scope so dynamic lookup inside `with` observes `secretParam`.
+    let with_ops = fn_slice("nestedWithReadsParam");
+    assert!(
+        with_ops
+            .iter()
+            .any(|ins| matches!(ins, Ir3Instruction::PushScope))
+            && with_ops
+                .iter()
+                .any(|ins| matches!(ins, Ir3Instruction::DeclareBinding { .. })),
+        "nestedWithReadsParam must preserve named parameter scope: {with_ops:?}"
+    );
+
+    // 7. Live execution matches Node semantics across the HybridRouter lane.
+    let outcome = HybridRouter::default()
+        .eval(source)
+        .unwrap_or_else(|error| panic!("track 7bc eval failed: {error}"));
+    let lines: Vec<&str> = outcome
+        .console_output
+        .iter()
+        .map(|entry| entry.message.as_str())
+        .collect();
+    assert_eq!(lines, ["true|false|7/0/7/9|3/0/3/0|0|42|11|bcd|10"]);
 }

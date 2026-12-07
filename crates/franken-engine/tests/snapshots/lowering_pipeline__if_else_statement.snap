@@ -368,14 +368,9 @@ expression: actual_json
         }
       },
       {
-        "JumpIf": {
+        "JumpIfNot": {
           "cond": 1,
-          "target": 5
-        }
-      },
-      {
-        "Jump": {
-          "target": 8
+          "target": 7
         }
       },
       {
@@ -392,7 +387,7 @@ expression: actual_json
       },
       {
         "Jump": {
-          "target": 10
+          "target": 9
         }
       },
       {
@@ -501,7 +496,7 @@ expression: actual_json
     {
       "pass_id": "ir2_to_ir3",
       "input_hash": "sha256:d87211f2252779cee167c98f4a06afddda2f29662f4a02245255a8279440c92a",
-      "output_hash": "sha256:462ba3e026af9409775146ab9ee9dbe7a502e3de85fc1eb35f85f79f2d1848ca",
+      "output_hash": "sha256:a5a137545a349286121bc9dfef58cee1250193869211c2ca1e8c2e18953db367",
       "rollback_token": "sha256:d87211f2252779cee167c98f4a06afddda2f29662f4a02245255a8279440c92a",
       "invariant_checks": [
         {
@@ -545,9 +540,9 @@ expression: actual_json
     {
       "pass_id": "ir2_to_ir3",
       "input_hash": "sha256:d87211f2252779cee167c98f4a06afddda2f29662f4a02245255a8279440c92a",
-      "output_hash": "sha256:462ba3e026af9409775146ab9ee9dbe7a502e3de85fc1eb35f85f79f2d1848ca",
+      "output_hash": "sha256:a5a137545a349286121bc9dfef58cee1250193869211c2ca1e8c2e18953db367",
       "input_op_count": 13,
-      "output_op_count": 12
+      "output_op_count": 11
     }
   ],
   "events": [

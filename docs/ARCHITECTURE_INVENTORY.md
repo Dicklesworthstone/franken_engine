@@ -8,8 +8,8 @@ This file is an exact golden artifact. Update it only by regenerating the invent
 
 | Metric | Count |
 | --- | ---: |
-| Source module files | 908 |
-| lib.rs public module exports | 630 |
+| Source module files | 909 |
+| lib.rs public module exports | 631 |
 | Disabled lib.rs exports | 0 |
 | Gate module files | 62 |
 | Release binary targets | 74 |
@@ -851,6 +851,7 @@ This file is an exact golden artifact. Update it only by regenerating the invent
 - `third_party_verifier` — `crates/franken-engine/src/third_party_verifier.rs`
 - `threshold_signing` — `crates/franken-engine/src/threshold_signing.rs`
 - `throughput_disruptive_floor_metric_gate` — `crates/franken-engine/src/throughput_disruptive_floor_metric_gate.rs`
+- `tier_b_s1_lowering` — `crates/franken-engine/src/tier_b_s1_lowering.rs`
 - `tier_eligibility_substrate` — `crates/franken-engine/src/tier_eligibility_substrate.rs`
 - `tier_telemetry_contract` — `crates/franken-engine/src/tier_telemetry_contract.rs`
 - `tier_up_profiler` — `crates/franken-engine/src/tier_up_profiler.rs`
@@ -1518,53 +1519,54 @@ This file is an exact golden artifact. Update it only by regenerating the invent
 - `third_party_verifier` — line 964
 - `threshold_signing` — line 966
 - `throughput_disruptive_floor_metric_gate` — line 968
-- `tier_eligibility_substrate` — line 970
-- `tier_telemetry_contract` — line 972
-- `tier_up_profiler` — line 974
-- `time_travel_debugger` — line 975
-- `timescale_separation_certificate` — line 977
-- `tls_x509_metadata` — line 978
-- `trace` — line 979
-- `trace_fusion` — line 981
-- `trace_fusion_superinstruction` — line 983
-- `trace_independence` — line 984
-- `transfer_governance_gate` — line 986
-- `translation_validation` — line 988
-- `translation_validation_proof_carrier` — line 989
-- `translation_validation_receipt` — line 991
-- `transparency_log` — line 993
-- `transport_certificate_ledger` — line 994
-- `tropical_semiring` — line 995
-- `trust_card` — line 997
-- `trust_economics` — line 998
-- `ts_module_resolution` — line 1007
-- `ts_normalization` — line 1008
-- `ts_normalization_evidence` — line 1010
-- `ts_resolution_manifest` — line 1012
-- `ts_shipped_path_evidence` — line 1014
-- `typed_array_fast_lane` — line 1016
-- `typed_persistence_models` — line 1017
-- `unified_authority_algebra` — line 1018
-- `unit_test_taxonomy` — line 1020
-- `universal_dominance_ratchet` — line 1022
-- `vectorized_builtin_governance` — line 1024
-- `vectorized_lane_contract` — line 1026
-- `vectorized_lane_governance_gate` — line 1028
-- `verification_coverage_contract` — line 1000
-- `version_matrix_lane` — line 1030
-- `versioned_rewrite_pack` — line 1032
-- `wasm_runtime_lane` — line 1033
-- `wave_handoff_contract` — line 1034
-- `windows_x64_worker` — line 1002
-- `worker_env_capture` — line 1004
-- `workload_corpus_gate` — line 1036
-- `workload_embedding` — line 1038
-- `workload_manifold_transfer` — line 1040
-- `workload_policy_manifold` — line 1042
-- `workload_preflight_doctor` — line 1044
-- `workload_transfer_prior` — line 1046
-- `zero_placeholder_gate` — line 1047
-- `zero_placeholder_scan` — line 1048
+- `tier_b_s1_lowering` — line 969
+- `tier_eligibility_substrate` — line 971
+- `tier_telemetry_contract` — line 973
+- `tier_up_profiler` — line 975
+- `time_travel_debugger` — line 976
+- `timescale_separation_certificate` — line 978
+- `tls_x509_metadata` — line 979
+- `trace` — line 980
+- `trace_fusion` — line 982
+- `trace_fusion_superinstruction` — line 984
+- `trace_independence` — line 985
+- `transfer_governance_gate` — line 987
+- `translation_validation` — line 989
+- `translation_validation_proof_carrier` — line 990
+- `translation_validation_receipt` — line 992
+- `transparency_log` — line 994
+- `transport_certificate_ledger` — line 995
+- `tropical_semiring` — line 996
+- `trust_card` — line 998
+- `trust_economics` — line 999
+- `ts_module_resolution` — line 1008
+- `ts_normalization` — line 1009
+- `ts_normalization_evidence` — line 1011
+- `ts_resolution_manifest` — line 1013
+- `ts_shipped_path_evidence` — line 1015
+- `typed_array_fast_lane` — line 1017
+- `typed_persistence_models` — line 1018
+- `unified_authority_algebra` — line 1019
+- `unit_test_taxonomy` — line 1021
+- `universal_dominance_ratchet` — line 1023
+- `vectorized_builtin_governance` — line 1025
+- `vectorized_lane_contract` — line 1027
+- `vectorized_lane_governance_gate` — line 1029
+- `verification_coverage_contract` — line 1001
+- `version_matrix_lane` — line 1031
+- `versioned_rewrite_pack` — line 1033
+- `wasm_runtime_lane` — line 1034
+- `wave_handoff_contract` — line 1035
+- `windows_x64_worker` — line 1003
+- `worker_env_capture` — line 1005
+- `workload_corpus_gate` — line 1037
+- `workload_embedding` — line 1039
+- `workload_manifold_transfer` — line 1041
+- `workload_policy_manifold` — line 1043
+- `workload_preflight_doctor` — line 1045
+- `workload_transfer_prior` — line 1047
+- `zero_placeholder_gate` — line 1048
+- `zero_placeholder_scan` — line 1049
 
 ## Disabled lib.rs Exports
 

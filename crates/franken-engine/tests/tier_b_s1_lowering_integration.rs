@@ -3,9 +3,9 @@
 use std::collections::BTreeMap;
 
 use frankenengine_engine::ast::ParseGoal;
-use frankenengine_engine::baseline_interpreter::{MAX_SAFE_INTEGER, Value};
+use frankenengine_engine::baseline_interpreter::{LaneChoice, MAX_SAFE_INTEGER, Value};
 use frankenengine_engine::execution_orchestrator::{
-    AdaptiveRoutingReason, ExecutionOrchestrator, ExtensionPackage, LaneChoice, OrchestratorConfig,
+    AdaptiveRoutingReason, ExecutionOrchestrator, ExtensionPackage, OrchestratorConfig,
 };
 use frankenengine_engine::ifc_artifacts::Label;
 use frankenengine_engine::ir_contract::{CapabilityTag, Ir0Module, Ir3Module};
@@ -35,9 +35,11 @@ fn run_orchestrator(
 ) -> (String, u64, LaneChoice, AdaptiveRoutingReason) {
     let mut rt_cfg = RuntimeConfig::default();
     rt_cfg.orchestrator.adaptive_routing_enabled = adaptive;
-    let mut orchestrator =
-        ExecutionOrchestrator::try_new_with_runtime_config(OrchestratorConfig::default(), rt_cfg)
-            .expect("construct orchestrator");
+    let mut orchestrator = ExecutionOrchestrator::try_new_lab_with_runtime_config(
+        OrchestratorConfig::default(),
+        rt_cfg,
+    )
+    .expect("construct orchestrator");
     orchestrator.set_safe_mode(safe_mode);
     assert_eq!(orchestrator.safe_mode_enabled(), safe_mode);
     let package = ExtensionPackage {
@@ -182,7 +184,7 @@ fn s1_scalar_loops_match_tier_r_and_safe_mode_bit_for_bit() {
         rt_cfg.orchestrator.adaptive_routing_enabled = adaptive;
         let mut orch_cfg = OrchestratorConfig::default();
         orch_cfg.force_lane = Some(LaneChoice::V8);
-        let mut orch = ExecutionOrchestrator::try_new_with_runtime_config(orch_cfg, rt_cfg)
+        let mut orch = ExecutionOrchestrator::try_new_lab_with_runtime_config(orch_cfg, rt_cfg)
             .expect("construct orchestrator");
         orch.set_safe_mode(true);
         let safe_res = orch
@@ -282,17 +284,18 @@ fn mid_loop_deopt_injection_and_resume_preserve_exact_state_and_instruction_coun
 
 #[test]
 fn scalar_loop_inside_non_s1_script_still_admits_osr_loop_plan() {
-    let source = "let s = 0; for (let i = 0; i < 50; i++) { s = s + i; } console.log(s);";
+    let source =
+        "let s = 0; for (let i = 0; i < 50; i++) { s = s + i; } let out = { s: s }; out.s;";
     let ir3 = lower_script(source);
     let report = lower_ir3_to_s1_region_plans(&ir3, &TierBS1Config::default());
     assert!(report.module_refusal.is_none());
-    // Whole script is rejected because of `console.log` (`HostCall` / `LoadName`).
+    // Whole script is rejected because of object allocation/property access (`NewObject` / `SetPropertyStatic`).
     assert!(
         report
             .rejected
             .iter()
             .any(|r| r.region_kind == S1RegionKind::ScalarFunction),
-        "whole script with console.log must be rejected from ScalarFunction"
+        "whole script with object allocation must be rejected from ScalarFunction"
     );
     // Inner scalar loop is admitted with an OSR entry map and fixed-probe recognition!
     let loop_plan = report
@@ -392,8 +395,9 @@ fn arithmetic_edge_cases_taint_and_budget_fail_closed_at_safepoints() {
     }
 
     // 4. Tainted live-in register on an OSR loop deopts immediately at pc=0 with 0 insns.
-    let loop_ir3 =
-        lower_script("let s = 0; for (let i = 0; i < 20; i++) { s = s + i; } console.log(s);");
+    let loop_ir3 = lower_script(
+        "let s = 0; for (let i = 0; i < 20; i++) { s = s + i; } let out = { s: s }; out.s;",
+    );
     let loop_report = lower_ir3_to_s1_region_plans(&loop_ir3, &TierBS1Config::default());
     let loop_plan = loop_report
         .plans
@@ -457,6 +461,20 @@ fn capability_bearing_module_and_tampered_plan_fail_closed() {
         })
     );
     assert!(report.plans.is_empty());
+
+    // Real JS capability-bearing script (`console.log`) also fails closed at module admission.
+    let console_ir3 =
+        lower_script("let s = 0; for (let i = 0; i < 50; i++) { s = s + i; } console.log(s);");
+    let console_report = lower_ir3_to_s1_region_plans(&console_ir3, &TierBS1Config::default());
+    assert!(
+        matches!(
+            console_report.module_refusal,
+            Some(S1RefusalReason::CapabilityEffectPresent { capability_count }) if capability_count >= 1
+        ),
+        "console.log module must fail closed on CapabilityEffectPresent, got {:?}",
+        console_report.module_refusal
+    );
+    assert!(console_report.plans.is_empty());
 
     // Tampering with plan ops or deopt safepoints fails integrity verification.
     let clean_ir3 = lower_script("let s = 0; for (let i = 0; i < 10; i++) { s = s + i; } s;");

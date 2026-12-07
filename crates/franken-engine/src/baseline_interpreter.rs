@@ -141,6 +141,7 @@ use reflect_invocation::ReflectPropertyOperation;
 
 use frankenengine_core::object_model::{
     BaselineSymbolProperty, OrderedStringMap, SymbolId as CoreSymbolId, canonical_array_index,
+    static_length_key,
 };
 use frankenengine_extension_host::host_effect_journal::InMemoryHostEffectJournal;
 use frankenengine_extension_host::host_io::{
@@ -9648,6 +9649,50 @@ impl Heap {
         Ok((old_bytes, new_bytes))
     }
 
+    /// Overwrite an existing dense array element in place in a single heap
+    /// lookup when `slot.shape_id` is verified and satisfies `shape_ok`.
+    #[inline(always)]
+    pub(super) fn overwrite_plain_dense_index_ref_if_shape(
+        &mut self,
+        index: usize,
+        elem_index: u32,
+        value: &Value,
+        shape_ok: impl FnOnce(u32) -> bool,
+    ) -> DenseIndexOverwrite {
+        let Some(slot) = self
+            .chunks
+            .get_mut(index / HEAP_CHUNK_SLOTS)
+            .and_then(Option::as_mut)
+            .and_then(|chunk| chunk.slots.get_mut(index % HEAP_CHUNK_SLOTS))
+            .and_then(Option::as_deref_mut)
+        else {
+            return DenseIndexOverwrite::Rejected;
+        };
+        let shape_id = slot.shape_id.get();
+        if shape_id == shape_ic::SHAPE_ID_UNVERIFIED {
+            return DenseIndexOverwrite::UnverifiedShape;
+        }
+        if !shape_ok(shape_id) {
+            return DenseIndexOverwrite::Rejected;
+        }
+        if slot.object.is_array
+            && !slot.object.is_frozen
+            && slot
+                .object
+                .cached_dense_length
+                .is_some_and(|len| elem_index < len)
+            && !slot.object.properties.has_exact_only_keys()
+            && slot.object.property_labels_exact_empty()
+            && let Some(existing) = slot.object.properties.get_index_mut(elem_index)
+            && overwrite_static_slot_from_ref(existing, value)
+        {
+            return DenseIndexOverwrite::Written;
+        }
+        DenseIndexOverwrite::NeedsFallback {
+            cached_dense_length: slot.object.cached_dense_length,
+        }
+    }
+
     /// Overwrite an existing dense array element in place from a borrowed static
     /// `&Value` (excluding `Value::Symbol`) when both old and new values carry
     /// zero dynamic memory bytes. Preserves `measured_bytes`, `dirty`, and
@@ -9739,6 +9784,55 @@ impl Heap {
             }
         } else {
             slot.object.properties.insert(key.to_string(), value);
+            shape_ic::SHAPE_ID_UNVERIFIED
+        };
+        if !slot.dirty.get() {
+            let slot_bytes = slot.measured_bytes.get().saturating_add(new_entry_bytes);
+            slot.measured_bytes.set(slot_bytes);
+            let total_bytes = self.measured_bytes.get().saturating_add(new_entry_bytes);
+            self.measured_bytes.set(total_bytes);
+        }
+        slot.dense_moves_plain.set(None);
+        slot.shape_id.set(next_shape);
+        true
+    }
+
+    /// Insert a brand-new well-formed own data property onto an existing plain
+    /// object using an IC-shared `Arc<String>` key, avoiding per-object heap
+    /// `String` allocation while staying in `KeyedValues::Small`.
+    #[inline]
+    pub(super) fn insert_plain_property_shared_with_delta(
+        &mut self,
+        index: usize,
+        key: Arc<String>,
+        value: Value,
+        new_entry_bytes: u64,
+        expected_slot: usize,
+        to_shape_id: u32,
+    ) -> bool {
+        let Some(slot) = self
+            .chunks
+            .get_mut(index / HEAP_CHUNK_SLOTS)
+            .and_then(Option::as_mut)
+            .and_then(|chunk| chunk.slots.get_mut(index % HEAP_CHUNK_SLOTS))
+            .and_then(Option::as_deref_mut)
+        else {
+            return false;
+        };
+        let next_shape = if to_shape_id != shape_ic::SHAPE_ID_UNVERIFIED {
+            let inserted_slot = slot
+                .object
+                .properties
+                .insert_new_ordinary_shared_unchecked(key, value);
+            if inserted_slot == expected_slot {
+                to_shape_id
+            } else {
+                shape_ic::SHAPE_ID_UNVERIFIED
+            }
+        } else {
+            slot.object
+                .properties
+                .insert(Arc::unwrap_or_clone(key), value);
             shape_ic::SHAPE_ID_UNVERIFIED
         };
         if !slot.dirty.get() {
@@ -9878,8 +9972,8 @@ impl Heap {
         slot.object.properties.insert_index(elem_index, value);
         let added_bytes = if needs_length_init {
             let prev_shape = slot.shape_id.get();
-            let inserted_slot = slot.object.properties.insert_new_ordinary_unchecked(
-                "length".to_string(),
+            let inserted_slot = slot.object.properties.insert_new_ordinary_static_unchecked(
+                static_length_key(),
                 Value::Int(i64::from(next_len)),
             );
             let next_shape = if prev_shape != shape_ic::SHAPE_ID_UNVERIFIED
@@ -10121,7 +10215,7 @@ impl Heap {
         }
         slot.object
             .properties
-            .insert("length".to_string(), Value::Int(i64::from(len)));
+            .insert_new_ordinary_static_unchecked(static_length_key(), Value::Int(i64::from(len)));
         slot.object.cached_dense_length = Some(len);
         slot.shape_id.set(shape_ic::SHAPE_ID_UNVERIFIED);
         if !slot.dirty.get() {
@@ -10390,12 +10484,14 @@ impl Heap {
     }
 
     /// Empty the slot of every live object `keep` rejects, handing each object
-    /// to `reclaimed`. Only resident chunks are visited, and a full chunk left
-    /// with no live object is released.
+    /// and its exact byte estimate to `reclaimed`. Non-dirty slots already carry
+    /// exact incremental `measured_bytes`, avoiding redundant property-map
+    /// traversal during GC sweep. Only resident chunks are visited, and a full
+    /// chunk left with no live object is released.
     fn sweep(
         &mut self,
         mut keep: impl FnMut(usize) -> bool,
-        mut reclaimed: impl FnMut(&HeapObject),
+        mut reclaimed: impl FnMut(&HeapObject, u64),
     ) {
         let total = self.measured_bytes.get_mut();
         for (chunk_index, entry) in self.chunks.iter_mut().enumerate() {
@@ -10406,8 +10502,18 @@ impl Heap {
             for (offset, slot) in chunk.slots.iter_mut().enumerate() {
                 if slot.is_some() && !keep(base + offset) {
                     let slot = slot.take().expect("slot was checked live");
-                    *total = total.saturating_sub(slot.measured_bytes.get());
-                    reclaimed(&slot.object);
+                    let cached_bytes = slot.measured_bytes.get();
+                    let exact_bytes = if slot.dirty.get() {
+                        InterpreterCore::estimate_heap_object_bytes(&slot.object)
+                    } else {
+                        debug_assert_eq!(
+                            cached_bytes,
+                            InterpreterCore::estimate_heap_object_bytes(&slot.object)
+                        );
+                        cached_bytes
+                    };
+                    *total = total.saturating_sub(cached_bytes);
+                    reclaimed(&slot.object, exact_bytes);
                     chunk.live -= 1;
                     self.live -= 1;
                 }
@@ -10417,6 +10523,19 @@ impl Heap {
             }
         }
     }
+}
+
+/// Outcome of single-lookup shape-guarded dense array index overwrite.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DenseIndexOverwrite {
+    /// Verified shape passed `shape_ok` and the element was overwritten in place.
+    Written,
+    /// Verified shape passed `shape_ok`, but write needs append/non-static fallback.
+    NeedsFallback { cached_dense_length: Option<u32> },
+    /// Slot had `SHAPE_ID_UNVERIFIED`; caller should intern shape once and retry.
+    UnverifiedShape,
+    /// Slot absent or verified shape failed `shape_ok`; bail to canonical Tier-R.
+    Rejected,
 }
 
 /// Heaps are equal when they hold the same objects under the same ids,

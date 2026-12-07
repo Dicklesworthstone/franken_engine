@@ -329,7 +329,7 @@ impl InterpreterCore {
                         && object.typed_array.is_none()
                         && object.data_view.is_none()
                         && object.brand() != Some(PROXY_TYPE_TAG)
-                        && object.properties.exact_len() == object.properties.len()
+                        && !object.properties.has_exact_only_keys()
                         && object.properties.contains_key(name)
                 })
             })
@@ -393,7 +393,7 @@ impl InterpreterCore {
             && object.typed_array.is_none()
             && object.data_view.is_none()
             && object.brand() != Some(PROXY_TYPE_TAG)
-            && object.properties.exact_len() == object.properties.len()
+            && !object.properties.has_exact_only_keys()
             && let Some(value) = object.properties.get(name)
             && !matches!(value, Value::Accessor { .. })
         {

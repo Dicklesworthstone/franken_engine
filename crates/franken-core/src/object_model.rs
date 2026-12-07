@@ -302,6 +302,8 @@ enum SmallKey {
     Static(&'static String),
 }
 
+const _: () = assert!(std::mem::size_of::<SmallKey>() == std::mem::size_of::<String>());
+
 impl SmallKey {
     #[inline(always)]
     fn as_string(&self) -> &String {
@@ -822,9 +824,7 @@ impl<V> KeyedValues<V> {
 
     fn retain(&mut self, mut keep: impl FnMut(&String, &mut V) -> bool) {
         match self {
-            Self::Small(entries) => {
-                entries.retain_mut(|(key, value)| keep(key.as_string(), value))
-            }
+            Self::Small(entries) => entries.retain_mut(|(key, value)| keep(key.as_string(), value)),
             Self::Large(large) => large.retain(keep),
         }
     }
@@ -1921,10 +1921,9 @@ impl<V> OrderedStringMap<V> {
     #[cfg(test)]
     fn named_string_order_slots(&self) -> Vec<String> {
         match &self.by_key {
-            KeyedValues::Small(entries) => entries
-                .iter()
-                .map(|(k, _)| k.as_string().clone())
-                .collect(),
+            KeyedValues::Small(entries) => {
+                entries.iter().map(|(k, _)| k.as_string().clone()).collect()
+            }
             KeyedValues::Large(large) => large.string_insertion_order.clone(),
         }
     }
@@ -11042,5 +11041,92 @@ mod tests {
             Some(post_compact_slot)
         );
         assert_eq!(fast, canonical);
+    }
+
+    #[test]
+    fn wave16_small_key_shared_static_layout_equality_and_promotion() {
+        // SmallKey must fit in the exact same 24-byte footprint as String.
+        assert_eq!(
+            std::mem::size_of::<SmallKey>(),
+            std::mem::size_of::<String>()
+        );
+        assert_eq!(static_length_key().as_str(), "length");
+
+        // Static key insertion reserves exact capacity 1 for single-property arrays.
+        let mut arr_props: OrderedStringMap<u32> = OrderedStringMap::new();
+        assert_eq!(
+            arr_props.insert_new_ordinary_static_unchecked(static_length_key(), 3),
+            0
+        );
+        let KeyedValues::Small(ref entries) = arr_props.by_key else {
+            panic!("1-prop static-key map must stay Small");
+        };
+        assert_eq!(entries.capacity(), 1);
+        assert_eq!(arr_props.get("length"), Some(&3));
+        assert_eq!(arr_props.ordinary_key_at_slot(0), Some("length"));
+        assert_eq!(
+            arr_props.insertion_key_at(0).map(String::as_str),
+            Some("length")
+        );
+
+        let mut owned_arr: OrderedStringMap<u32> = OrderedStringMap::new();
+        owned_arr.insert("length".to_string(), 3);
+        assert_eq!(arr_props, owned_arr);
+
+        // Shared Arc<String> keys match Owned keys under equality, iteration,
+        // retain, into_iter, serde roundtrip, and Small -> Large promotion.
+        let mut shared_map: OrderedStringMap<u32> = OrderedStringMap::with_ordinary_capacity(3);
+        let mut owned_map: OrderedStringMap<u32> = OrderedStringMap::new();
+        let keys: Vec<Arc<String>> = (0..12).map(|i| Arc::new(format!("field_{i}"))).collect();
+        for (i, key) in keys.iter().enumerate() {
+            let slot = shared_map.insert_new_ordinary_shared_unchecked(Arc::clone(key), i as u32);
+            owned_map.insert((**key).clone(), i as u32);
+            assert_eq!(shared_map.get_ordinary_slot(slot), Some(&(i as u32)));
+            assert_eq!(shared_map.ordinary_key_at_slot(slot), Some(key.as_str()));
+            assert_eq!(shared_map.ordinary_slot_of(key.as_str()), Some(slot));
+            assert_eq!(shared_map, owned_map);
+            // Verify Small->Large transition at SMALL_KEYED_VALUES preserves all entries.
+            if i < SMALL_KEYED_VALUES {
+                assert!(matches!(shared_map.by_key, KeyedValues::Small(_)));
+            } else {
+                assert!(matches!(shared_map.by_key, KeyedValues::Large(_)));
+            }
+        }
+
+        // Small-mode retain, serde roundtrip, and into_iter with mixed Owned/Shared/Static keys.
+        let mut mixed: OrderedStringMap<u32> = OrderedStringMap::new();
+        mixed.insert_new_ordinary_static_unchecked(static_length_key(), 10);
+        mixed.insert_new_ordinary_shared_unchecked(Arc::new("alpha".to_string()), 20);
+        mixed.insert_new_ordinary_unchecked("beta".to_string(), 30);
+        mixed.insert_new_ordinary_shared_unchecked(Arc::new("gamma".to_string()), 40);
+        assert!(matches!(mixed.by_key, KeyedValues::Small(_)));
+
+        let json = serde_json::to_string(&mixed).expect("serialize mixed SmallKey map");
+        let roundtrip: OrderedStringMap<u32> =
+            serde_json::from_str(&json).expect("deserialize mixed SmallKey map");
+        assert_eq!(mixed, roundtrip);
+
+        mixed.retain(|k, v| k.as_str() != "beta" && *v >= 10);
+        let collected: Vec<(String, u32)> = mixed.into_iter().collect();
+        assert_eq!(
+            collected,
+            vec![
+                ("length".to_string(), 10),
+                ("alpha".to_string(), 20),
+                ("gamma".to_string(), 40),
+            ]
+        );
+
+        // Sidecar fallback with exact-only lone-surrogate key works for both Shared and Static.
+        let mut sidecar_map: OrderedStringMap<u32> = OrderedStringMap::new();
+        sidecar_map.insert_exact(JsString::from_code_units(&[0xD800]), 1);
+        let mut sidecar_ref = sidecar_map.clone();
+        let s0 = sidecar_map.insert_new_ordinary_static_unchecked(static_length_key(), 2);
+        let s1 = sidecar_map.insert_new_ordinary_shared_unchecked(Arc::new("k".to_string()), 3);
+        sidecar_ref.insert("length".to_string(), 2);
+        sidecar_ref.insert("k".to_string(), 3);
+        assert_eq!(sidecar_map.get_ordinary_slot(s0), Some(&2));
+        assert_eq!(sidecar_map.get_ordinary_slot(s1), Some(&3));
+        assert_eq!(sidecar_map, sidecar_ref);
     }
 }

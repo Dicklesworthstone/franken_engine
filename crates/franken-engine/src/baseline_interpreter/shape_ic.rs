@@ -15,6 +15,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Weak;
+use std::sync::Arc;
 
 use crate::deterministic_replay::{DeterministicEventWitness, NondeterminismSource};
 use crate::js_string::JsString;
@@ -502,7 +503,7 @@ impl ShapeTable {
             slots.push(((*name).to_string(), slot_u32, writable, is_accessor));
         }
         let all_indices_writable = !object.is_frozen
-            && object.properties.exact_len() == object.properties.len()
+            && !object.properties.has_exact_only_keys()
             && object.property_attributes().is_none_or(|attributes| {
                 attributes
                     .iter()
@@ -633,7 +634,7 @@ pub(super) enum IpIcSlot {
         proto_shape_id: u32,
         object_proto_id: Option<ObjectId>,
         object_proto_shape_id: u32,
-        key: JsString,
+        key: Arc<String>,
         steps: u32,
         to_shape_id: u32,
         to_slot: usize,
@@ -642,7 +643,7 @@ pub(super) enum IpIcSlot {
     /// on a plain extensible object literal (e.g. `{ a: i, b: i + 1 }`).
     CreateProp {
         from_shape_id: u32,
-        key: JsString,
+        key: Arc<String>,
         to_shape_id: u32,
         to_slot: usize,
     },

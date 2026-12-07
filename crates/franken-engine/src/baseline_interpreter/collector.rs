@@ -1453,10 +1453,9 @@ impl InterpreterCore {
         self.mutate_heap(|heap| {
             heap.sweep(
                 |index| marker.objects.is_marked(index),
-                |object| {
+                |_object, exact_bytes| {
                     reclaimed_objects += 1;
-                    swept_heap_bytes =
-                        swept_heap_bytes.saturating_add(Self::estimate_heap_object_bytes(object));
+                    swept_heap_bytes = swept_heap_bytes.saturating_add(exact_bytes);
                 },
             );
         });
@@ -5003,6 +5002,84 @@ mod tests {
         assert_eq!(
             core.estimated_memory_bytes(),
             core.recompute_estimated_memory_bytes()
+        );
+    }
+
+    #[test]
+    fn wave16_gc_sweep_uses_exact_cached_and_dirty_remeasured_bytes() {
+        let mut core = carrier_core();
+        // Execute a loop that creates shaped shared-key objects and static-length
+        // arrays (clean / non-dirty slots) as well as JSON-parsed arrays, then
+        // explicitly dirty one extra unreachable object via `heap.get_mut` so
+        // GC sweep exercises BOTH the O(1) non-dirty cached path and the dirty
+        // re-measurement path in the same collection.
+        let module = carrier_module(
+            "(() => { \
+               let sum = 0; \
+               for (let i = 0; i < 64; i++) { \
+                 const o = { a: i, b: 's' + i, c: i + 2 }; \
+                 const a = [i, i + 1]; \
+                 sum += o.a + o.c + a[0] + a.length; \
+               } \
+               const parsed = JSON.parse('[10,20,30]'); \
+               return sum + parsed.length; \
+             })()",
+        );
+        let res = core.execute(&module).expect("loop + json succeeds");
+        assert!(matches!(res.value, Value::Int(v) if v > 0));
+
+        // Add one unreachable clean shaped object and one unreachable dirty object
+        // whose size grew after `heap.get_mut`, keeping `estimated_memory_bytes`
+        // synchronized so we prove exact reclamation across both paths.
+        let clean_idx = core.heap.len();
+        core.heap
+            .value
+            .push_plain_empty_with_cap(None, None, false, 0, 2);
+        let key_arc = std::sync::Arc::new("shared_k".to_string());
+        let val = Value::str("payload_clean");
+        let clean_prop_bytes = InterpreterCore::estimate_property_entry_bytes(&key_arc, &val);
+        assert!(core.heap.value.insert_plain_property_shared_with_delta(
+            clean_idx,
+            key_arc,
+            val,
+            clean_prop_bytes,
+            0,
+            1,
+        ));
+        let clean_exact = InterpreterCore::estimate_heap_object_bytes(
+            core.heap.get(clean_idx).expect("clean object live"),
+        );
+
+        let dirty_idx = core.heap.len();
+        core.heap.value.push_plain_empty(None, None, false, 0);
+        {
+            let obj = core
+                .heap
+                .value
+                .get_mut(dirty_idx)
+                .expect("dirty object live");
+            obj.properties
+                .insert("dirty_big".to_string(), Value::str("d".repeat(256)));
+        }
+        let dirty_exact = InterpreterCore::estimate_heap_object_bytes(
+            core.heap.get(dirty_idx).expect("dirty object live"),
+        );
+        core.estimated_memory_bytes = core.recompute_estimated_memory_bytes();
+
+        let stats = core.collect_garbage();
+        assert!(core.heap.is_reclaimed(clean_idx));
+        assert!(core.heap.is_reclaimed(dirty_idx));
+        assert!(
+            stats.reclaimed_bytes >= clean_exact.saturating_add(dirty_exact),
+            "reclaimed_bytes={} must cover clean={} + dirty={}",
+            stats.reclaimed_bytes,
+            clean_exact,
+            dirty_exact
+        );
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes(),
+            "post-sweep estimated_memory_bytes must match exact recomputation"
         );
     }
 }

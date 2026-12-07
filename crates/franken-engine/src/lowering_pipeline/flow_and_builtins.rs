@@ -16632,7 +16632,7 @@ pub(super) fn plan_loop_constant_hoists(ops: &[Ir2Op]) -> Vec<LoopConstantHoist>
     };
     let mut loop_ends = BTreeMap::<usize, usize>::new();
     for (index, op) in ops.iter().enumerate() {
-        if let Ir1Op::JumpIfTruthy { label_id } = &op.inner
+        if let Ir1Op::JumpIfTruthy { label_id } | Ir1Op::Jump { label_id } = &op.inner
             && let Some(&body) = label_at.get(label_id)
             && body < index
         {
@@ -17294,6 +17294,16 @@ pub(super) fn function_local_register(
     })
 }
 
+/// Whether a store-retarget runs in top-level code (where registers may carry
+/// pre-seeded `set_register_label` entries) or in a deferred function body
+/// (where `register_base >= module_frame_size`, strictly above any top-level
+/// seeds, so `write_reg` and `GetProperty` never inherit a seeded label).
+#[derive(Debug, Clone, Copy)]
+pub(super) enum StoreRetargetScope {
+    TopLevel,
+    FunctionBody { first_index: usize },
+}
+
 /// bd-9vouw.494: `x = <expr>` and `let x = <expr>` for a register-resident
 /// binding computed the value into a temporary and copied it, `Add t, a, b;
 /// Move x, t`. When the instruction just emitted wrote that temporary, it
@@ -17307,36 +17317,50 @@ pub(super) fn function_local_register(
 /// - no label is bound at the end of the stream (`label_at_end`), so no jump
 ///   lands between the producer and the copy (a conditional expression's
 ///   arms each write the temporary and join there);
-/// - the producer sits in the current function (`first_index`).
+/// - the producer sits in the current function (`scope`).
 ///
 /// The producer kinds read every operand before they write their destination
 /// (a call writes it when it returns, a throwing producer never), and each
 /// writes a label computed from its operands with `write_reg_with_label`,
 /// which the copy reproduced exactly (`Move` writes the source's label the
-/// same way). Kinds whose destination label depends on the destination's
-/// previous label are excluded: literal loads (`write_reg` keeps the previous
-/// label unless the context label dominates it) and `GetProperty` (joins the
-/// prior destination label). One call path writes that way too: a call that
-/// creates a generator or async-generator object (`write_reg`), so for
-/// `g = gen()` the binding keeps its own previous label where the copy gave
-/// it the temporary's; both are at least the context label.
+/// same way). At top level, kinds whose destination label consults
+/// `seeded_register_labels` (`write_reg` literal loads/allocations and
+/// `GetProperty`) are excluded; in a deferred function body
+/// (`StoreRetargetScope::FunctionBody`), physical registers sit above all
+/// top-level seeds so those producers are exact too.
 pub(super) fn retarget_store_producer(
     instructions: &mut [Ir3Instruction],
-    first_index: usize,
+    scope: StoreRetargetScope,
     src: Reg,
     dst: Reg,
     src_is_dead_temporary: bool,
     label_at_end: bool,
 ) -> bool {
-    if !src_is_dead_temporary || label_at_end || src == dst || instructions.len() <= first_index {
+    let (first_index, allow_unseeded_producers) = match scope {
+        StoreRetargetScope::TopLevel => (0, false),
+        StoreRetargetScope::FunctionBody { first_index } => (first_index, true),
+    };
+    if label_at_end || instructions.len() <= first_index {
         return false;
     }
     let Some(last) = instructions.last_mut() else {
         return false;
     };
+    if src == dst {
+        return matches!(
+            last,
+            Ir3Instruction::ForOfNext { value_dst, .. }
+                | Ir3Instruction::ForInNext { value_dst, .. }
+                if *value_dst == dst
+        );
+    }
+    if !src_is_dead_temporary {
+        return false;
+    }
     // A producer that can run guest code (a callee, a builtin's callbacks, a
-    // part's toString) does not get the binding's register when it also
-    // reads that register as an operand: `a = a.concat(b)` keeps its copy.
+    // part's toString, a getter/Proxy) does not get the binding's register
+    // when it also reads that register as an operand: `a = a.concat(b)` and
+    // `o = o.next` keep their copy.
     let in_range = |range: &RegRange| dst >= range.start && dst - range.start < range.count;
     let reads_dst = match &*last {
         Ir3Instruction::Call { callee, args, .. }
@@ -17347,6 +17371,7 @@ pub(super) fn retarget_store_producer(
             args,
             ..
         } => *receiver == dst || *callee == dst || in_range(args),
+        Ir3Instruction::GetProperty { obj, key, .. } => *obj == dst || *key == dst,
         Ir3Instruction::TemplateLiteral { parts, .. } => in_range(parts),
         _ => false,
     };
@@ -17384,7 +17409,23 @@ pub(super) fn retarget_store_producer(
         | Ir3Instruction::CallMethod { dst, .. }
         | Ir3Instruction::Construct { dst, .. }
         | Ir3Instruction::LoadScoped { dst, .. }
+        | Ir3Instruction::LoadThis { dst }
+        | Ir3Instruction::LoadNewTarget { dst }
         | Ir3Instruction::TemplateLiteral { dst, .. } => dst,
+        Ir3Instruction::LoadInt { dst, .. }
+        | Ir3Instruction::LoadFloat { dst, .. }
+        | Ir3Instruction::LoadBool { dst, .. }
+        | Ir3Instruction::LoadNull { dst }
+        | Ir3Instruction::LoadUndefined { dst }
+        | Ir3Instruction::LoadStr { dst, .. }
+        | Ir3Instruction::LoadBigInt { dst, .. }
+        | Ir3Instruction::NewObject { dst }
+        | Ir3Instruction::NewArray { dst }
+        | Ir3Instruction::GetProperty { dst, .. }
+            if allow_unseeded_producers =>
+        {
+            dst
+        }
         _ => return false,
     };
     if *written != src {
@@ -17392,6 +17433,45 @@ pub(super) fn retarget_store_producer(
     }
     *written = dst;
     true
+}
+
+/// Thread branch targets through unconditional `Jump` trampolines without
+/// deleting or shifting instructions (preserving all PC, source-location,
+/// exception-table, and function-entry indices).
+pub(super) fn thread_ir3_jumps(instructions: &mut [Ir3Instruction]) {
+    let jump_targets: Vec<Option<u32>> = instructions
+        .iter()
+        .map(|instruction| match instruction {
+            Ir3Instruction::Jump { target } => Some(*target),
+            _ => None,
+        })
+        .collect();
+    let resolve = |mut target: u32| -> u32 {
+        for _ in 0..16 {
+            let Some(Some(next)) = jump_targets.get(target as usize) else {
+                break;
+            };
+            if *next == target {
+                break;
+            }
+            target = *next;
+        }
+        target
+    };
+    for instruction in instructions.iter_mut() {
+        match instruction {
+            Ir3Instruction::Jump { target }
+            | Ir3Instruction::JumpIf { target, .. }
+            | Ir3Instruction::JumpIfNullish { target, .. } => {
+                *target = resolve(*target);
+            }
+            Ir3Instruction::ForOfNext { done_target, .. }
+            | Ir3Instruction::ForInNext { done_target, .. } => {
+                *done_target = resolve(*done_target);
+            }
+            _ => {}
+        }
+    }
 }
 
 /// bd-9vouw.23: once a batch array or object literal is built, its element

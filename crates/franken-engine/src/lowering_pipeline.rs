@@ -10209,7 +10209,16 @@ fn lower_ir2_to_ir3_with_input_hash(
             && hoist.insert_at == op_index
         {
             next_loop_hoist += 1;
-            if value_stack.is_empty() {
+            let hoist_at_iter_loop = value_stack.len() == 1
+                && matches!(
+                    ir2.ops.get(op_index + 1).map(|next| &next.inner),
+                    Some(Ir1Op::ForOfNext { .. } | Ir1Op::ForInNext { .. })
+                );
+            let hoist_fits = register_cursor
+                .max(register_high_water)
+                .saturating_add(u32::try_from(hoist.constants.len()).unwrap_or(u32::MAX))
+                < 200;
+            if (value_stack.is_empty() || hoist_at_iter_loop) && hoist_fits {
                 hoisted_constants = hoist
                     .constants
                     .iter()
@@ -10229,7 +10238,7 @@ fn lower_ir2_to_ir3_with_input_hash(
                     })
                     .collect();
                 hoisted_until = hoist.end;
-                if live_status_registers.is_empty() {
+                if value_stack.is_empty() && live_status_registers.is_empty() {
                     statement_register_floor = register_cursor;
                 }
             }
@@ -10529,7 +10538,7 @@ fn lower_ir2_to_ir3_with_input_hash(
                         last_label_target == u32::try_from(ir3.instructions.len()).ok();
                     if !retarget_store_producer(
                         &mut ir3.instructions,
-                        0,
+                        StoreRetargetScope::TopLevel,
                         src,
                         dst,
                         src_is_dead_temporary,
@@ -10594,7 +10603,7 @@ fn lower_ir2_to_ir3_with_input_hash(
                         last_label_target == u32::try_from(ir3.instructions.len()).ok();
                     if !retarget_store_producer(
                         &mut ir3.instructions,
-                        0,
+                        StoreRetargetScope::TopLevel,
                         src,
                         dst,
                         src_is_dead_temporary,
@@ -10718,17 +10727,24 @@ fn lower_ir2_to_ir3_with_input_hash(
                     .max(pinned_register_high)
                     .max(live_status_register_ceiling(&live_status_registers));
                 args.push(callee);
-                let dst = compact_call_result(
-                    &mut ir3.instructions,
-                    dst,
-                    &args,
-                    copies,
-                    compaction_value_stack(&value_stack, &compound_reads_in_place),
-                    reserved_below,
-                    &mut register_cursor,
-                    &mut register_high_water,
-                    &straight_line_reads_in_place,
-                );
+                let dst = if matches!(
+                    ir2.ops.get(op_index + 1).map(|next| &next.inner),
+                    Some(Ir1Op::Pop | Ir1Op::Discard)
+                ) {
+                    dst
+                } else {
+                    compact_call_result(
+                        &mut ir3.instructions,
+                        dst,
+                        &args,
+                        copies,
+                        compaction_value_stack(&value_stack, &compound_reads_in_place),
+                        reserved_below,
+                        &mut register_cursor,
+                        &mut register_high_water,
+                        &straight_line_reads_in_place,
+                    )
+                };
                 value_stack.push(dst);
             }
             Ir1Op::CallMethod { arg_count } => {
@@ -10765,17 +10781,24 @@ fn lower_ir2_to_ir3_with_input_hash(
                     .max(pinned_register_high)
                     .max(live_status_register_ceiling(&live_status_registers));
                 args.extend([receiver, callee]);
-                let dst = compact_call_result(
-                    &mut ir3.instructions,
-                    dst,
-                    &args,
-                    copies,
-                    compaction_value_stack(&value_stack, &compound_reads_in_place),
-                    reserved_below,
-                    &mut register_cursor,
-                    &mut register_high_water,
-                    &straight_line_reads_in_place,
-                );
+                let dst = if matches!(
+                    ir2.ops.get(op_index + 1).map(|next| &next.inner),
+                    Some(Ir1Op::Pop | Ir1Op::Discard)
+                ) {
+                    dst
+                } else {
+                    compact_call_result(
+                        &mut ir3.instructions,
+                        dst,
+                        &args,
+                        copies,
+                        compaction_value_stack(&value_stack, &compound_reads_in_place),
+                        reserved_below,
+                        &mut register_cursor,
+                        &mut register_high_water,
+                        &straight_line_reads_in_place,
+                    )
+                };
                 value_stack.push(dst);
             }
             Ir1Op::ImportModule {
@@ -11171,7 +11194,7 @@ fn lower_ir2_to_ir3_with_input_hash(
                             last_label_target == u32::try_from(ir3.instructions.len()).ok();
                         if !retarget_store_producer(
                             &mut ir3.instructions,
-                            0,
+                            StoreRetargetScope::TopLevel,
                             src,
                             dst,
                             src_is_dead_temporary,
@@ -12205,17 +12228,24 @@ fn lower_ir2_to_ir3_with_input_hash(
                 ir3.instructions
                     .push(Ir3Instruction::Construct { callee, args, dst });
                 arg_regs.push(callee);
-                let dst = compact_call_result(
-                    &mut ir3.instructions,
-                    dst,
-                    &arg_regs,
-                    args,
-                    compaction_value_stack(&value_stack, &compound_reads_in_place),
-                    reserved_below,
-                    &mut register_cursor,
-                    &mut register_high_water,
-                    &straight_line_reads_in_place,
-                );
+                let dst = if matches!(
+                    ir2.ops.get(op_index + 1).map(|next| &next.inner),
+                    Some(Ir1Op::Pop | Ir1Op::Discard)
+                ) {
+                    dst
+                } else {
+                    compact_call_result(
+                        &mut ir3.instructions,
+                        dst,
+                        &arg_regs,
+                        args,
+                        compaction_value_stack(&value_stack, &compound_reads_in_place),
+                        reserved_below,
+                        &mut register_cursor,
+                        &mut register_high_water,
+                        &straight_line_reads_in_place,
+                    )
+                };
                 value_stack.push(dst);
             }
             Ir1Op::TemplateLiteral { quasi_count } => {
@@ -13036,7 +13066,16 @@ fn lower_ir2_to_ir3_with_input_hash(
                 && hoist.insert_at == op_index
             {
                 fn_next_loop_hoist += 1;
-                if fn_value_stack.is_empty() {
+                let hoist_at_iter_loop = fn_value_stack.len() == 1
+                    && matches!(
+                        annotated_body_ops.get(op_index + 1).map(|next| &next.inner),
+                        Some(Ir1Op::ForOfNext { .. } | Ir1Op::ForInNext { .. })
+                    );
+                let hoist_fits = fn_reg
+                    .max(fn_register_high_water)
+                    .saturating_add(u32::try_from(hoist.constants.len()).unwrap_or(u32::MAX))
+                    < 200;
+                if (fn_value_stack.is_empty() || hoist_at_iter_loop) && hoist_fits {
                     fn_hoisted_constants = hoist
                         .constants
                         .iter()
@@ -13056,7 +13095,7 @@ fn lower_ir2_to_ir3_with_input_hash(
                         })
                         .collect();
                     fn_hoisted_until = hoist.end;
-                    if fn_live_status_registers.is_empty() {
+                    if fn_value_stack.is_empty() && fn_live_status_registers.is_empty() {
                         fn_statement_register_floor = fn_reg;
                     }
                 }
@@ -13317,7 +13356,9 @@ fn lower_ir2_to_ir3_with_input_hash(
                         fn_last_label_target == u32::try_from(ir3.instructions.len()).ok();
                     if !retarget_store_producer(
                         &mut ir3.instructions,
-                        entry as usize,
+                        StoreRetargetScope::FunctionBody {
+                            first_index: entry as usize,
+                        },
                         src,
                         dst,
                         src_is_dead_temporary,
@@ -13426,7 +13467,9 @@ fn lower_ir2_to_ir3_with_input_hash(
                         fn_last_label_target == u32::try_from(ir3.instructions.len()).ok();
                     if !retarget_store_producer(
                         &mut ir3.instructions,
-                        entry as usize,
+                        StoreRetargetScope::FunctionBody {
+                            first_index: entry as usize,
+                        },
                         src,
                         dst,
                         src_is_dead_temporary,
@@ -13598,17 +13641,24 @@ fn lower_ir2_to_ir3_with_input_hash(
                         .max(fn_pinned_register_high)
                         .max(live_status_register_ceiling(&fn_live_status_registers));
                     args.push(callee);
-                    let dst = compact_call_result(
-                        &mut ir3.instructions,
-                        dst,
-                        &args,
-                        copies,
-                        &fn_value_stack,
-                        reserved_below,
-                        &mut fn_reg,
-                        &mut fn_register_high_water,
-                        &fn_straight_line_reads_in_place,
-                    );
+                    let dst = if matches!(
+                        annotated_body_ops.get(op_index + 1).map(|next| &next.inner),
+                        Some(Ir1Op::Pop | Ir1Op::Discard)
+                    ) {
+                        dst
+                    } else {
+                        compact_call_result(
+                            &mut ir3.instructions,
+                            dst,
+                            &args,
+                            copies,
+                            &fn_value_stack,
+                            reserved_below,
+                            &mut fn_reg,
+                            &mut fn_register_high_water,
+                            &fn_straight_line_reads_in_place,
+                        )
+                    };
                     fn_value_stack.push(dst);
                 }
                 Ir1Op::CallMethod { arg_count } => {
@@ -13642,17 +13692,24 @@ fn lower_ir2_to_ir3_with_input_hash(
                         .max(fn_pinned_register_high)
                         .max(live_status_register_ceiling(&fn_live_status_registers));
                     args.extend([receiver, callee]);
-                    let dst = compact_call_result(
-                        &mut ir3.instructions,
-                        dst,
-                        &args,
-                        copies,
-                        &fn_value_stack,
-                        reserved_below,
-                        &mut fn_reg,
-                        &mut fn_register_high_water,
-                        &fn_straight_line_reads_in_place,
-                    );
+                    let dst = if matches!(
+                        annotated_body_ops.get(op_index + 1).map(|next| &next.inner),
+                        Some(Ir1Op::Pop | Ir1Op::Discard)
+                    ) {
+                        dst
+                    } else {
+                        compact_call_result(
+                            &mut ir3.instructions,
+                            dst,
+                            &args,
+                            copies,
+                            &fn_value_stack,
+                            reserved_below,
+                            &mut fn_reg,
+                            &mut fn_register_high_water,
+                            &fn_straight_line_reads_in_place,
+                        )
+                    };
                     fn_value_stack.push(dst);
                 }
                 Ir1Op::Label { id } => {
@@ -13909,7 +13966,9 @@ fn lower_ir2_to_ir3_with_input_hash(
                             fn_last_label_target == u32::try_from(ir3.instructions.len()).ok();
                         if !retarget_store_producer(
                             &mut ir3.instructions,
-                            entry as usize,
+                            StoreRetargetScope::FunctionBody {
+                                first_index: entry as usize,
+                            },
                             src,
                             dst,
                             src_is_dead_temporary,
@@ -14780,17 +14839,24 @@ fn lower_ir2_to_ir3_with_input_hash(
                     ir3.instructions
                         .push(Ir3Instruction::Construct { callee, args, dst });
                     arg_regs.push(callee);
-                    let dst = compact_call_result(
-                        &mut ir3.instructions,
-                        dst,
-                        &arg_regs,
-                        args,
-                        &fn_value_stack,
-                        reserved_below,
-                        &mut fn_reg,
-                        &mut fn_register_high_water,
-                        &fn_straight_line_reads_in_place,
-                    );
+                    let dst = if matches!(
+                        annotated_body_ops.get(op_index + 1).map(|next| &next.inner),
+                        Some(Ir1Op::Pop | Ir1Op::Discard)
+                    ) {
+                        dst
+                    } else {
+                        compact_call_result(
+                            &mut ir3.instructions,
+                            dst,
+                            &arg_regs,
+                            args,
+                            &fn_value_stack,
+                            reserved_below,
+                            &mut fn_reg,
+                            &mut fn_register_high_water,
+                            &fn_straight_line_reads_in_place,
+                        )
+                    };
                     fn_value_stack.push(dst);
                 }
                 Ir1Op::BeginTry {
@@ -15122,6 +15188,10 @@ fn lower_ir2_to_ir3_with_input_hash(
             rest_param_index: fn_rest_param_index,
         });
     }
+
+    // Thread branch targets through unconditional Jump trampolines across
+    // top-level and deferred function bodies without changing instruction indices.
+    thread_ir3_jumps(&mut ir3.instructions);
 
     // Publish the optimized names before the capability scan reads them.
     // Keeping the pool local until afterward hides every LoadName capability.

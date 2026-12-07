@@ -18,7 +18,7 @@
     "scope": "security",
     "state": "observed"
   },
-  "generated_at_utc": "2026-12-07T00:39:36.610479+00:00",
+  "generated_at_utc": "2026-12-07T12:23:00.613816+00:00",
   "inputs": {
     "dependencies": [
       "scripts/run_rgc_capability_typed_compile_time.sh",
@@ -53,7 +53,7 @@
     "exit_code": 0,
     "verification_command": "./scripts/run_rgc_capability_typed_compile_time.sh ci",
     "verification_result": "passed",
-    "verified_at_utc": "2026-12-07T00:39:36.610479+00:00"
+    "verified_at_utc": "2026-12-07T12:23:00.613816+00:00"
   },
   "provenance": {
     "audit_source": "bd-cixqu.3.5",
@@ -71,11 +71,11 @@
     "immutable": true,
     "policy": "permanent"
   },
-  "schema_hash": "sha256:b83f3206d360b340b97e897808f6fd3a3d82cc4c3ef313a20cec139835c83c85",
+  "schema_hash": "sha256:2356f20e6ad397cca562fc07ab2db3a9157e3f995517c0b3a3a41636eee3f068",
   "schema_version": "frankenengine.reproducibility.manifest.v1",
   "source_revision": {
     "branch": "main",
-    "commit": "59b2fe7f8e4c1e75fd08c42bcf8ae92dc6f6223c",
+    "commit": "d233b4586d4aeda883bf1a6905cff92b76a12564",
     "repository": "franken_engine",
     "worktree_dirty": false
   },

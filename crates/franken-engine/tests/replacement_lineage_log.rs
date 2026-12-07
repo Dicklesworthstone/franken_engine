@@ -17,7 +17,7 @@ use frankenengine_engine::engine_object_id::{self, ObjectDomain};
 use frankenengine_engine::promotion_gate_runner::{
     AdversarialTestResult, CandidateCapabilityRequest, EquivalenceTestCase, GateKind,
     GateRunnerConfig, GateRunnerInput, GateRunnerOutput, PerformanceMeasurement,
-    run_promotion_gates,
+    RollbackVerificationEvidence, run_promotion_gates,
 };
 use frankenengine_engine::replacement_lineage_log::{
     DemotionReceiptInput, EvidenceCategory, EvidencePointerInput, LineageLogConfig,
@@ -641,9 +641,26 @@ fn e2e_delegate_to_native_promotion_then_rollback_updates_lineage_and_logs() {
         )
         .expect("begin candidacy");
 
-    let gate_config =
+    let mut gate_config =
         GateRunnerConfig::standard(slot.clone(), "sha256:native-candidate-v1".to_string(), 42);
-    let gate_output = run_promotion_gates(&gate_config, &passing_gate_input(&slot, &authority));
+    let gate_input = passing_gate_input(&slot, &authority);
+    let unverified_output = run_promotion_gates(&gate_config, &gate_input);
+    assert!(
+        !unverified_output.rollback_verified,
+        "rollback_verified must remain false without explicit RollbackVerificationEvidence"
+    );
+
+    gate_config.rollback_verification = Some(RollbackVerificationEvidence {
+        slot_id: slot.clone(),
+        candidate_digest: "sha256:native-candidate-v1".to_string(),
+        rollback_target_digest: "sha256:delegate-v1".to_string(),
+        rollback_token: "rollback-token-slot-e2e-v1".to_string(),
+        delegate_fallback_reachable: true,
+        lineage_verified: true,
+        rollback_drill_passed: true,
+        evidence_refs: vec!["artifacts/rollback-drill/slot-e2e.json".to_string()],
+    });
+    let gate_output = run_promotion_gates(&gate_config, &gate_input);
     assert_eq!(gate_output.slot_id, slot);
     assert!(
         gate_output

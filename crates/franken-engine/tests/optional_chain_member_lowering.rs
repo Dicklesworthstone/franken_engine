@@ -87,11 +87,10 @@ fn library_lowering_emits_typed_nullish_guards_for_optional_member_paths() {
             "unexpected JumpIfNullish count for specimen `{source_label}`"
         );
         assert!(
-            lowering
-                .ir3
-                .instructions
-                .iter()
-                .any(|instr| matches!(instr, Ir3Instruction::GetProperty { .. })),
+            lowering.ir3.instructions.iter().any(|instr| matches!(
+                instr,
+                Ir3Instruction::GetProperty { .. } | Ir3Instruction::GetPropertyStatic { .. }
+            )),
             "specimen `{source_label}` should still lower into real property reads"
         );
     }

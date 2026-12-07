@@ -8110,6 +8110,7 @@ impl InterpreterCore {
                 }
                 Ir3Instruction::Halt
                 | Ir3Instruction::Return { .. }
+                | Ir3Instruction::ReturnUndefined
                 | Ir3Instruction::AsyncReturn { .. }
                 | Ir3Instruction::AsyncThrow { .. }
                 | Ir3Instruction::EndFinally => {
@@ -8123,6 +8124,7 @@ impl InterpreterCore {
                     add_edge(i, *target as usize, &mut succs, &mut rev_succs);
                 }
                 Ir3Instruction::JumpIf { target, .. }
+                | Ir3Instruction::JumpIfNot { target, .. }
                 | Ir3Instruction::JumpIfNullish { target, .. }
                 | Ir3Instruction::ForInNext {
                     done_target: target,
@@ -8237,6 +8239,11 @@ impl InterpreterCore {
                     hasher.update((ip as u64).to_le_bytes());
                     hasher.update(target.to_le_bytes());
                 }
+                Ir3Instruction::JumpIfNot { target, .. } => {
+                    hasher.update([11u8]);
+                    hasher.update((ip as u64).to_le_bytes());
+                    hasher.update(target.to_le_bytes());
+                }
                 Ir3Instruction::JumpIfNullish { target, .. } => {
                     hasher.update([3u8]);
                     hasher.update((ip as u64).to_le_bytes());
@@ -8257,6 +8264,7 @@ impl InterpreterCore {
                     hasher.update((ip as u64).to_le_bytes());
                 }
                 Ir3Instruction::Return { .. }
+                | Ir3Instruction::ReturnUndefined
                 | Ir3Instruction::AsyncReturn { .. }
                 | Ir3Instruction::AsyncThrow { .. }
                 | Ir3Instruction::EndFinally => {

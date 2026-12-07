@@ -725,6 +725,18 @@ impl InterpreterCore {
                     self.ip += 1;
                 }
             }
+            Op::JumpIfNot => {
+                self.push_branch_pc_label_if_tainted(module, lhs)?;
+                let branch_taken = !self
+                    .compact_borrowed_reg(lhs)?
+                    .is_some_and(Value::is_truthy);
+                self.record_tier_i_specialization();
+                if branch_taken {
+                    self.compact_tier1_jump(instruction.payload as u32);
+                } else {
+                    self.ip += 1;
+                }
+            }
             Op::JumpIfNullish => {
                 self.push_branch_pc_label_if_tainted(module, lhs)?;
                 let branch_taken = self

@@ -16762,6 +16762,7 @@ enum CompactTier1Opcode {
     Ushr,
     Jump,
     JumpIf,
+    JumpIfNot,
     JumpIfNullish,
     Halt,
 }
@@ -16896,6 +16897,7 @@ impl CompactTier1Program {
                 CompactTier1Opcode::Baseline => 0,
                 CompactTier1Opcode::Jump
                 | CompactTier1Opcode::JumpIf
+                | CompactTier1Opcode::JumpIfNot
                 | CompactTier1Opcode::JumpIfNullish
                 | CompactTier1Opcode::Halt => 1,
                 _ => cells
@@ -16968,7 +16970,9 @@ impl CompactTier1Program {
                     let t = usize::try_from(cell.payload).ok().filter(|&t| t < n);
                     [t, None]
                 }
-                CompactTier1Opcode::JumpIf | CompactTier1Opcode::JumpIfNullish => {
+                CompactTier1Opcode::JumpIf
+                | CompactTier1Opcode::JumpIfNot
+                | CompactTier1Opcode::JumpIfNullish => {
                     let t = usize::try_from(cell.payload).ok().filter(|&t| t < n);
                     let f = u.checked_add(1).filter(|&f| f < n);
                     if t == f { [t, None] } else { [t, f] }
@@ -17236,8 +17240,10 @@ impl CompactTier1Program {
                 | Ir3Instruction::Ushr { .. }
                 | Ir3Instruction::Jump { .. }
                 | Ir3Instruction::JumpIf { .. }
+                | Ir3Instruction::JumpIfNot { .. }
                 | Ir3Instruction::JumpIfNullish { .. }
                 | Ir3Instruction::Return { .. }
+                | Ir3Instruction::ReturnUndefined
         )
     }
 
@@ -17432,9 +17438,9 @@ impl CompactTier1Program {
             | Ir3Instruction::ModuleAwaitValue {
                 promise_reg: iterator,
             } => requirement(&[*iterator], &[]),
-            Ir3Instruction::JumpIf { cond, .. } | Ir3Instruction::JumpIfNullish { cond, .. } => {
-                requirement(&[*cond], &[])
-            }
+            Ir3Instruction::JumpIf { cond, .. }
+            | Ir3Instruction::JumpIfNot { cond, .. }
+            | Ir3Instruction::JumpIfNullish { cond, .. } => requirement(&[*cond], &[]),
             Ir3Instruction::CallMethod {
                 receiver,
                 callee,
@@ -17445,10 +17451,15 @@ impl CompactTier1Program {
             | Ir3Instruction::DeleteProperty { obj, key, dst } => {
                 requirement(&[*obj, *key, *dst], &[])
             }
+            Ir3Instruction::GetPropertyStatic { obj, dst, .. } => requirement(&[*obj, *dst], &[]),
             Ir3Instruction::SetProperty { obj, key, val }
             | Ir3Instruction::SetPropertySloppy { obj, key, val }
             | Ir3Instruction::CreateDataProperty { obj, key, val } => {
                 requirement(&[*obj, *key, *val], &[])
+            }
+            Ir3Instruction::SetPropertyStatic { obj, val, .. }
+            | Ir3Instruction::SetPropertySloppyStatic { obj, val, .. } => {
+                requirement(&[*obj, *val], &[])
             }
             Ir3Instruction::DefineAccessor { obj, key, func, .. }
             | Ir3Instruction::DefineMethod { obj, key, func } => {
@@ -17476,6 +17487,7 @@ impl CompactTier1Program {
                 value, resume_dst, ..
             } => requirement(&[*value, *resume_dst], &[]),
             Ir3Instruction::Jump { .. }
+            | Ir3Instruction::ReturnUndefined
             | Ir3Instruction::Halt
             | Ir3Instruction::BeginTry { .. }
             | Ir3Instruction::EndTry
@@ -17499,6 +17511,7 @@ impl CompactTier1Program {
         match instruction {
             Ir3Instruction::Jump { target }
             | Ir3Instruction::JumpIf { target, .. }
+            | Ir3Instruction::JumpIfNot { target, .. }
             | Ir3Instruction::JumpIfNullish { target, .. }
             | Ir3Instruction::ForInNext {
                 done_target: target,
@@ -17521,6 +17534,7 @@ impl CompactTier1Program {
             instruction,
             Ir3Instruction::Jump { .. }
                 | Ir3Instruction::Return { .. }
+                | Ir3Instruction::ReturnUndefined
                 | Ir3Instruction::Throw { .. }
                 | Ir3Instruction::AsyncReturn { .. }
                 | Ir3Instruction::AsyncThrow { .. }
@@ -17669,6 +17683,13 @@ impl CompactTier1Program {
             )),
             Ir3Instruction::JumpIf { cond, target } => Some(CompactTier1Instruction::new(
                 Op::JumpIf,
+                0,
+                u16::try_from(*cond).ok()?,
+                0,
+                u64::from(*target),
+            )),
+            Ir3Instruction::JumpIfNot { cond, target } => Some(CompactTier1Instruction::new(
+                Op::JumpIfNot,
                 0,
                 u16::try_from(*cond).ok()?,
                 0,

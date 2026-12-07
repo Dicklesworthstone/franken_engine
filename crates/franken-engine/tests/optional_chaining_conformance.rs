@@ -137,9 +137,10 @@ fn optional_member_emits_get_property_on_non_nullish_path() {
         span: None,
     });
     assert!(
-        instructions
-            .iter()
-            .any(|i| matches!(i, Ir3Instruction::GetProperty { .. })),
+        instructions.iter().any(|i| matches!(
+            i,
+            Ir3Instruction::GetProperty { .. } | Ir3Instruction::GetPropertyStatic { .. }
+        )),
         "non-nullish path must access the property"
     );
 }

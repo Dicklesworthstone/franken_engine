@@ -1823,6 +1823,8 @@ pub enum Ir3Instruction {
     Jump { target: InstrIndex },
     /// Conditional jump (jump if register is truthy).
     JumpIf { cond: Reg, target: InstrIndex },
+    /// Conditional jump (jump if register is falsy).
+    JumpIfNot { cond: Reg, target: InstrIndex },
     /// Conditional jump (jump if register is null or undefined).
     JumpIfNullish { cond: Reg, target: InstrIndex },
     /// Call a function value with args.
@@ -1841,6 +1843,8 @@ pub enum Ir3Instruction {
     },
     /// Return a value from the current frame.
     Return { value: Reg },
+    /// Return `undefined` from the current frame without materializing it in a register.
+    ReturnUndefined,
     /// Capability-checked hostcall.
     HostCall {
         capability: CapabilityTag,
@@ -1849,14 +1853,32 @@ pub enum Ir3Instruction {
     },
     /// Object property read: dst = obj[key].
     GetProperty { obj: Reg, key: Reg, dst: Reg },
+    /// Object property read with static constant-pool key: dst = obj[pool[key_pool_index]].
+    GetPropertyStatic {
+        obj: Reg,
+        key_pool_index: u32,
+        dst: Reg,
+    },
     /// Object property write: obj[key] = val. A write that [[Set]] rejects
     /// throws a TypeError, as PutValue does in strict code.
     SetProperty { obj: Reg, key: Reg, val: Reg },
+    /// Strict object property write with static constant-pool key: obj[pool[key_pool_index]] = val.
+    SetPropertyStatic {
+        obj: Reg,
+        key_pool_index: u32,
+        val: Reg,
+    },
     /// Non-strict object property write (bd-9vouw.146): obj[key] = val, where
     /// a write that [[Set]] rejects (a non-writable or setter-less property, a
     /// frozen or non-extensible receiver, a primitive base) is ignored, as
     /// PutValue (ES2020 6.2.4.9) does in sloppy code.
     SetPropertySloppy { obj: Reg, key: Reg, val: Reg },
+    /// Non-strict object property write with static constant-pool key.
+    SetPropertySloppyStatic {
+        obj: Reg,
+        key_pool_index: u32,
+        val: Reg,
+    },
     /// Create an own writable, enumerable, configurable data property on an
     /// ordinary object or array produced by literal allocation.
     /// Literal initialization uses [[DefineOwnProperty]], never [[Set]], so
@@ -2200,6 +2222,11 @@ impl Ir3Instruction {
                 ("cond", CanonicalValue::U64(u64::from(*cond))),
                 ("target", CanonicalValue::U64(u64::from(*target))),
             ]),
+            Self::JumpIfNot { cond, target } => CanonicalValue::map_from_entries([
+                ("op", CanonicalValue::str("jump_if_not")),
+                ("cond", CanonicalValue::U64(u64::from(*cond))),
+                ("target", CanonicalValue::U64(u64::from(*target))),
+            ]),
             Self::JumpIfNullish { cond, target } => CanonicalValue::map_from_entries([
                 ("op", CanonicalValue::str("jump_if_nullish")),
                 ("cond", CanonicalValue::U64(u64::from(*cond))),
@@ -2227,6 +2254,9 @@ impl Ir3Instruction {
                 ("op", CanonicalValue::str("return")),
                 ("value", CanonicalValue::U64(u64::from(*value))),
             ]),
+            Self::ReturnUndefined => {
+                CanonicalValue::map_from_entries([("op", CanonicalValue::str("return_undefined"))])
+            }
             Self::HostCall {
                 capability,
                 args,
@@ -2243,15 +2273,54 @@ impl Ir3Instruction {
                 ("key", CanonicalValue::U64(u64::from(*key))),
                 ("obj", CanonicalValue::U64(u64::from(*obj))),
             ]),
+            Self::GetPropertyStatic {
+                obj,
+                key_pool_index,
+                dst,
+            } => CanonicalValue::map_from_entries([
+                ("op", CanonicalValue::str("get_property_static")),
+                ("dst", CanonicalValue::U64(u64::from(*dst))),
+                (
+                    "key_pool_index",
+                    CanonicalValue::U64(u64::from(*key_pool_index)),
+                ),
+                ("obj", CanonicalValue::U64(u64::from(*obj))),
+            ]),
             Self::SetProperty { obj, key, val } => CanonicalValue::map_from_entries([
                 ("op", CanonicalValue::str("set_property")),
                 ("key", CanonicalValue::U64(u64::from(*key))),
                 ("obj", CanonicalValue::U64(u64::from(*obj))),
                 ("val", CanonicalValue::U64(u64::from(*val))),
             ]),
+            Self::SetPropertyStatic {
+                obj,
+                key_pool_index,
+                val,
+            } => CanonicalValue::map_from_entries([
+                ("op", CanonicalValue::str("set_property_static")),
+                (
+                    "key_pool_index",
+                    CanonicalValue::U64(u64::from(*key_pool_index)),
+                ),
+                ("obj", CanonicalValue::U64(u64::from(*obj))),
+                ("val", CanonicalValue::U64(u64::from(*val))),
+            ]),
             Self::SetPropertySloppy { obj, key, val } => CanonicalValue::map_from_entries([
                 ("op", CanonicalValue::str("set_property_sloppy")),
                 ("key", CanonicalValue::U64(u64::from(*key))),
+                ("obj", CanonicalValue::U64(u64::from(*obj))),
+                ("val", CanonicalValue::U64(u64::from(*val))),
+            ]),
+            Self::SetPropertySloppyStatic {
+                obj,
+                key_pool_index,
+                val,
+            } => CanonicalValue::map_from_entries([
+                ("op", CanonicalValue::str("set_property_sloppy_static")),
+                (
+                    "key_pool_index",
+                    CanonicalValue::U64(u64::from(*key_pool_index)),
+                ),
                 ("obj", CanonicalValue::U64(u64::from(*obj))),
                 ("val", CanonicalValue::U64(u64::from(*val))),
             ]),
@@ -4996,6 +5065,7 @@ mod tests {
             Ir3Instruction::Move { dst: 0, src: 1 },
             Ir3Instruction::Jump { target: 0 },
             Ir3Instruction::JumpIf { cond: 0, target: 1 },
+            Ir3Instruction::JumpIfNot { cond: 0, target: 1 },
             Ir3Instruction::JumpIfNullish { cond: 0, target: 1 },
             Ir3Instruction::Call {
                 callee: 0,
@@ -5003,6 +5073,7 @@ mod tests {
                 dst: 3,
             },
             Ir3Instruction::Return { value: 0 },
+            Ir3Instruction::ReturnUndefined,
             Ir3Instruction::HostCall {
                 capability: CapabilityTag("net:connect".to_string()),
                 args: RegRange { start: 0, count: 1 },
@@ -5013,9 +5084,24 @@ mod tests {
                 key: 1,
                 dst: 2,
             },
+            Ir3Instruction::GetPropertyStatic {
+                obj: 0,
+                key_pool_index: 1,
+                dst: 2,
+            },
             Ir3Instruction::SetProperty {
                 obj: 0,
                 key: 1,
+                val: 2,
+            },
+            Ir3Instruction::SetPropertyStatic {
+                obj: 0,
+                key_pool_index: 1,
+                val: 2,
+            },
+            Ir3Instruction::SetPropertySloppyStatic {
+                obj: 0,
+                key_pool_index: 1,
                 val: 2,
             },
             Ir3Instruction::CreateDataProperty {
@@ -6881,6 +6967,10 @@ mod tests {
             (Ir3Instruction::Jump { target: 0 }, "jump"),
             (Ir3Instruction::JumpIf { cond: 0, target: 1 }, "jump_if"),
             (
+                Ir3Instruction::JumpIfNot { cond: 0, target: 1 },
+                "jump_if_not",
+            ),
+            (
                 Ir3Instruction::JumpIfNullish { cond: 0, target: 1 },
                 "jump_if_nullish",
             ),
@@ -6893,6 +6983,7 @@ mod tests {
                 "call",
             ),
             (Ir3Instruction::Return { value: 0 }, "return"),
+            (Ir3Instruction::ReturnUndefined, "return_undefined"),
             (
                 Ir3Instruction::HostCall {
                     capability: CapabilityTag("x".to_string()),
@@ -6910,12 +7001,36 @@ mod tests {
                 "get_property",
             ),
             (
+                Ir3Instruction::GetPropertyStatic {
+                    obj: 0,
+                    key_pool_index: 1,
+                    dst: 2,
+                },
+                "get_property_static",
+            ),
+            (
                 Ir3Instruction::SetProperty {
                     obj: 0,
                     key: 1,
                     val: 2,
                 },
                 "set_property",
+            ),
+            (
+                Ir3Instruction::SetPropertyStatic {
+                    obj: 0,
+                    key_pool_index: 1,
+                    val: 2,
+                },
+                "set_property_static",
+            ),
+            (
+                Ir3Instruction::SetPropertySloppyStatic {
+                    obj: 0,
+                    key_pool_index: 1,
+                    val: 2,
+                },
+                "set_property_sloppy_static",
             ),
             (
                 Ir3Instruction::DefineAccessor {

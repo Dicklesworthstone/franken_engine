@@ -28,11 +28,28 @@ fn instructions() -> Vec<Ir3Instruction> {
             dst: 5,
             value: "9".repeat(4096),
         },
+        Ir3Instruction::GetPropertyStatic {
+            obj: 0,
+            key_pool_index: 1,
+            dst: 2,
+        },
+        Ir3Instruction::SetPropertyStatic {
+            obj: 0,
+            key_pool_index: 1,
+            val: 2,
+        },
         Ir3Instruction::SetPropertySloppy {
             obj: 0,
             key: 1,
             val: 2,
         },
+        Ir3Instruction::SetPropertySloppyStatic {
+            obj: 0,
+            key_pool_index: 1,
+            val: 2,
+        },
+        Ir3Instruction::JumpIfNot { cond: 0, target: 1 },
+        Ir3Instruction::ReturnUndefined,
         Ir3Instruction::CreateDataProperty {
             obj: 0,
             key: 1,

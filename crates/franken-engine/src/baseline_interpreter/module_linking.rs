@@ -218,6 +218,23 @@ impl InterpreterCore {
                         registers.insert(*dst, value);
                     }
                 }
+                Ir3Instruction::GetPropertyStatic {
+                    obj,
+                    key_pool_index,
+                    dst,
+                } => {
+                    let value = match registers.get(obj).copied() {
+                        Some(LinkValue::Namespace(request)) => Some(LinkValue::Binding {
+                            request,
+                            name: *key_pool_index,
+                        }),
+                        _ => None,
+                    };
+                    registers.remove(dst);
+                    if let Some(value) = value {
+                        registers.insert(*dst, value);
+                    }
+                }
                 Ir3Instruction::ExportBinding {
                     local_name_pool_index: Some(local),
                     namespace_reexport: true,

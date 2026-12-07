@@ -241,10 +241,11 @@ fn test_constructor_chain_with_property_access() {
         "Should contain Construct instruction"
     );
     assert!(
-        instructions
-            .iter()
-            .any(|instr| matches!(instr, Ir3Instruction::GetProperty { .. })),
-        "Should contain GetProperty instructions for property access"
+        instructions.iter().any(|instr| matches!(
+            instr,
+            Ir3Instruction::GetProperty { .. } | Ir3Instruction::GetPropertyStatic { .. }
+        )),
+        "Should contain GetProperty/GetPropertyStatic instructions for property access"
     );
 }
 

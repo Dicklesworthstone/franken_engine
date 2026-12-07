@@ -82,9 +82,13 @@ fn an_array_literal_runs_no_set_property() {
         "{body:?}"
     );
     assert!(
-        !body
-            .iter()
-            .any(|instruction| matches!(instruction, Ir3Instruction::SetProperty { .. })),
+        !body.iter().any(|instruction| matches!(
+            instruction,
+            Ir3Instruction::SetProperty { .. }
+                | Ir3Instruction::SetPropertyStatic { .. }
+                | Ir3Instruction::SetPropertySloppy { .. }
+                | Ir3Instruction::SetPropertySloppyStatic { .. }
+        )),
         "no length store: {body:?}"
     );
 }

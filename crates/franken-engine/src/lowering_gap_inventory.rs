@@ -407,7 +407,10 @@ pub fn verify_lowering_gap_site_live(site: LoweringGapSiteId) -> LoweringGapLive
         LoweringGapSiteId::NonIdentifierAssignmentNopPlaceholder => insts.iter().any(|inst| {
             matches!(
                 inst,
-                Ir3Instruction::SetProperty { .. } | Ir3Instruction::SetPropertySloppy { .. }
+                Ir3Instruction::SetProperty { .. }
+                    | Ir3Instruction::SetPropertySloppy { .. }
+                    | Ir3Instruction::SetPropertyStatic { .. }
+                    | Ir3Instruction::SetPropertySloppyStatic { .. }
             )
         }),
         LoweringGapSiteId::TemplateLiteralRawPlaceholder => insts

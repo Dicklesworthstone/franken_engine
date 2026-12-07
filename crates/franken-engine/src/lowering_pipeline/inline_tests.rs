@@ -549,17 +549,12 @@ fn lower_ir2_to_ir3_resolves_jump_if_falsy_targets() {
 
     // The condition value (`LoadBool false`) lands in register 1, not 0:
     // module-level binding/temporary allocation starts at register 1 because
-    // r0 is reserved for the script completion value (bd-fqlfw.2.11.1). The
-    // jump TARGETS (instruction indices 3 and 5) are unaffected by register
-    // numbering. (bd-8zvfi: this assertion's `cond: 0` was the stale engine
-    // twin of bd-7duxc after the register-0 reservation landed.)
+    // r0 is reserved for the script completion value (bd-fqlfw.2.11.1).
+    // `JumpIfFalsy` lowers directly to a single `JumpIfNot` targeting the
+    // falsy branch at instruction index 4.
     assert!(matches!(
         ir3.instructions.get(1),
-        Some(Ir3Instruction::JumpIf { cond: 1, target: 3 })
-    ));
-    assert!(matches!(
-        ir3.instructions.get(2),
-        Some(Ir3Instruction::Jump { target: 5 })
+        Some(Ir3Instruction::JumpIfNot { cond: 1, target: 4 })
     ));
     assert!(
         ir3.instructions
@@ -567,6 +562,7 @@ fn lower_ir2_to_ir3_resolves_jump_if_falsy_targets() {
             .all(|instruction| match instruction {
                 Ir3Instruction::Jump { target }
                 | Ir3Instruction::JumpIf { target, .. }
+                | Ir3Instruction::JumpIfNot { target, .. }
                 | Ir3Instruction::JumpIfNullish { target, .. } => {
                     *target != 0
                 }
@@ -15139,13 +15135,13 @@ fn optional_member_lowers_through_full_pipeline() {
             .any(|i| matches!(i, Ir3Instruction::JumpIfNullish { .. })),
         "IR3 must contain JumpIfNullish for optional member"
     );
-    // IR3 should contain GetProperty.
+    // IR3 should contain GetProperty or GetPropertyStatic.
     assert!(
-        ir3.module
-            .instructions
-            .iter()
-            .any(|i| matches!(i, Ir3Instruction::GetProperty { .. })),
-        "IR3 must contain GetProperty for optional member"
+        ir3.module.instructions.iter().any(|i| matches!(
+            i,
+            Ir3Instruction::GetProperty { .. } | Ir3Instruction::GetPropertyStatic { .. }
+        )),
+        "IR3 must contain GetProperty or GetPropertyStatic for optional member"
     );
     // IR3 should contain LoadUndefined.
     assert!(

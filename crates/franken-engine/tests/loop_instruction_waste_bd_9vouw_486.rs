@@ -369,13 +369,17 @@ fn equality_and_not_tests_branch_in_one_jump() {
         "{not:?}"
     );
 
-    // A relational test keeps JumpIfFalsy's JumpIf over a Jump: `a < b` and
-    // `a >= b` are both false when either is NaN.
+    // A relational test keeps `Lt` (since `a < b` and `a >= b` are both false
+    // when either operand is NaN), and lowers `JumpIfFalsy` directly to a
+    // single `JumpIfNot` without a trailing `Jump`.
     let lt = function_bodies("function h(a, b) { let n = 0; if (a < b) n++; return n; }");
     assert!(
         lt.iter()
             .any(|instruction| matches!(instruction, Ir3Instruction::Lt { .. }))
             && lt
+                .iter()
+                .any(|instruction| matches!(instruction, Ir3Instruction::JumpIfNot { .. }))
+            && !lt
                 .iter()
                 .any(|instruction| matches!(instruction, Ir3Instruction::Jump { .. })),
         "{lt:?}"
@@ -794,6 +798,225 @@ sum;";
         assert_eq!(
             outcome.value, expected,
             "control `{name}` completion value mismatch"
+        );
+    }
+}
+
+#[test]
+fn static_property_jump_if_not_return_undefined_and_pure_call_args_ir_shape() {
+    // 1. Static property reads/writes emit GetPropertyStatic / SetPropertyStatic /
+    //    SetPropertySloppyStatic with zero LoadStr instructions.
+    let strict_body =
+        function_bodies("function upd(o, v) { 'use strict'; const x = o.a; o.b = v; return x; }");
+    assert!(
+        strict_body
+            .iter()
+            .any(|i| matches!(i, Ir3Instruction::GetPropertyStatic { .. })),
+        "expected GetPropertyStatic: {strict_body:?}"
+    );
+    assert!(
+        strict_body
+            .iter()
+            .any(|i| matches!(i, Ir3Instruction::SetPropertyStatic { .. })),
+        "expected SetPropertyStatic: {strict_body:?}"
+    );
+    assert!(
+        !strict_body
+            .iter()
+            .any(|i| matches!(i, Ir3Instruction::LoadStr { .. })),
+        "static property ops must not emit LoadStr: {strict_body:?}"
+    );
+
+    let sloppy_body = function_bodies("function slop(o, v) { o.b = v; }");
+    assert!(
+        sloppy_body
+            .iter()
+            .any(|i| matches!(i, Ir3Instruction::SetPropertySloppyStatic { .. })),
+        "expected SetPropertySloppyStatic: {sloppy_body:?}"
+    );
+    assert!(
+        sloppy_body
+            .iter()
+            .any(|i| matches!(i, Ir3Instruction::ReturnUndefined)),
+        "implicit void function end must emit ReturnUndefined: {sloppy_body:?}"
+    );
+    assert!(
+        !sloppy_body.iter().any(|i| matches!(
+            i,
+            Ir3Instruction::LoadStr { .. } | Ir3Instruction::LoadUndefined { .. }
+        )),
+        "sloppy static set + implicit return must not emit LoadStr/LoadUndefined: {sloppy_body:?}"
+    );
+
+    // 2. Explicit `return;` and `o = o.next` inside a function body emit
+    //    ReturnUndefined and in-place GetPropertyStatic with zero Move/LoadUndefined.
+    let walk_body =
+        function_bodies("function walk(o) { if (o < 1) return; o = o.next; return o; }");
+    assert!(
+        walk_body
+            .iter()
+            .any(|i| matches!(i, Ir3Instruction::JumpIfNot { .. })),
+        "relational if must emit JumpIfNot: {walk_body:?}"
+    );
+    assert!(
+        walk_body
+            .iter()
+            .any(|i| matches!(i, Ir3Instruction::ReturnUndefined)),
+        "explicit `return;` must emit ReturnUndefined: {walk_body:?}"
+    );
+    assert!(
+        walk_body
+            .iter()
+            .any(|i| matches!(i, Ir3Instruction::GetPropertyStatic { obj: 0, dst: 0, .. })),
+        "`o = o.next` should retarget GetPropertyStatic directly into o: {walk_body:?}"
+    );
+    assert!(
+        !walk_body.iter().any(|i| matches!(
+            i,
+            Ir3Instruction::Move { .. } | Ir3Instruction::LoadUndefined { .. }
+        )),
+        "walk must emit zero Move/LoadUndefined: {walk_body:?}"
+    );
+
+    // 3. Contiguous pure register arguments pass straight to Call with zero Moves.
+    let call_body =
+        function_bodies("function cut(sl, text, start, end) { return sl(text, start, end); }");
+    assert!(
+        !call_body
+            .iter()
+            .any(|i| matches!(i, Ir3Instruction::Move { .. })),
+        "contiguous pure call args must emit zero Moves: {call_body:?}"
+    );
+}
+
+#[test]
+fn new_opcodes_preserve_exact_ifc_labels_and_tainted_branches() {
+    use frankenengine_engine::baseline_interpreter::{InterpreterConfig, InterpreterCore, Value};
+    use frankenengine_engine::capability::RuntimeCapability;
+    use frankenengine_engine::ifc_artifacts::Label;
+    use frankenengine_engine::ir_contract::{Ir3FunctionDesc, Ir3Module};
+
+    let make_cfg = || {
+        let mut cfg = InterpreterConfig::quickjs_defaults();
+        cfg.granted_capabilities = [
+            RuntimeCapability::VmDispatch,
+            RuntimeCapability::HeapAllocate,
+            RuntimeCapability::Builtin,
+        ]
+        .into_iter()
+        .collect();
+        cfg
+    };
+
+    // (a) SetPropertyStatic + GetPropertyStatic preserve Secret labels across
+    //     both strict and sloppy static writes/reads.
+    for strict in [true, false] {
+        let mut module = Ir3Module::new(
+            frankenengine_engine::hash_tiers::ContentHash::compute(b"static-prop-ifc"),
+            "static_prop_ifc.js",
+        );
+        module.constant_pool.push("secretField".into());
+        let set_op = if strict {
+            Ir3Instruction::SetPropertyStatic {
+                obj: 1,
+                key_pool_index: 0,
+                val: 2,
+            }
+        } else {
+            Ir3Instruction::SetPropertySloppyStatic {
+                obj: 1,
+                key_pool_index: 0,
+                val: 2,
+            }
+        };
+        module.instructions = vec![
+            Ir3Instruction::NewObject { dst: 1 },
+            set_op,
+            Ir3Instruction::GetPropertyStatic {
+                obj: 1,
+                key_pool_index: 0,
+                dst: 0,
+            },
+            Ir3Instruction::Return { value: 0 },
+            Ir3Instruction::Halt,
+        ];
+        module.function_table = vec![Ir3FunctionDesc {
+            entry: 0,
+            arity: 0,
+            frame_size: 4,
+            name: None,
+            is_generator: false,
+            rest_param_index: None,
+        }];
+        let mut core = InterpreterCore::new(make_cfg(), "static-prop-ifc");
+        core.seed_register(2, Value::Int(77)).unwrap();
+        core.set_register_label(2, Label::Secret).unwrap();
+        let res = core.execute(&module).expect("static prop IFC run");
+        assert_eq!(res.value, Value::Int(77));
+        assert_eq!(
+            res.completion_label,
+            Label::Secret,
+            "strict={strict} static property write/read must preserve Secret label"
+        );
+    }
+
+    // (b) JumpIfNot on a Secret condition taints the taken/fallthrough branch
+    //     so ReturnUndefined inside the branch returns a Secret-labeled undefined.
+    for cond_value in [false, true] {
+        let mut module = Ir3Module::new(
+            frankenengine_engine::hash_tiers::ContentHash::compute(b"jump-if-not-ret-undef-ifc"),
+            "jump_if_not_ret_undef_ifc.js",
+        );
+        // main: calls fn1(r1) -> r0; Return r0; Halt
+        // fn1(cond=r0): JumpIfNot r0 -> 4; ReturnUndefined; ReturnUndefined
+        module.instructions = vec![
+            Ir3Instruction::LoadInt { dst: 2, value: 0 }, // placeholder overwritten below
+            Ir3Instruction::Call {
+                callee: 2,
+                args: frankenengine_engine::ir_contract::RegRange { start: 1, count: 1 },
+                dst: 0,
+            },
+            Ir3Instruction::Return { value: 0 },
+            Ir3Instruction::Halt,
+            // fn1 @ ip=4:
+            Ir3Instruction::JumpIfNot { cond: 0, target: 6 },
+            Ir3Instruction::ReturnUndefined,
+            Ir3Instruction::ReturnUndefined,
+        ];
+        module.instructions[0] = Ir3Instruction::CreateClosure {
+            dst: 2,
+            function_index: 1,
+            capture_count: 0,
+        };
+        module.function_table = vec![
+            Ir3FunctionDesc {
+                entry: 0,
+                arity: 0,
+                frame_size: 4,
+                name: None,
+                is_generator: false,
+                rest_param_index: None,
+            },
+            Ir3FunctionDesc {
+                entry: 4,
+                arity: 1,
+                frame_size: 2,
+                name: Some("branchVoid".to_string()),
+                is_generator: false,
+                rest_param_index: None,
+            },
+        ];
+        let mut core = InterpreterCore::new(make_cfg(), "jump-if-not-ret-undef-ifc");
+        core.seed_register(1, Value::Bool(cond_value)).unwrap();
+        core.set_register_label(1, Label::Secret).unwrap();
+        let res = core
+            .execute(&module)
+            .expect("JumpIfNot + ReturnUndefined IFC");
+        assert_eq!(res.value, Value::Undefined);
+        assert_eq!(
+            res.completion_label,
+            Label::Secret,
+            "cond={cond_value}: JumpIfNot on Secret condition + ReturnUndefined must return Secret-labeled undefined"
         );
     }
 }

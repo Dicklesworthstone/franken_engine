@@ -16683,17 +16683,14 @@ pub(super) fn plan_loop_constant_hoists(ops: &[Ir2Op]) -> Vec<LoopConstantHoist>
                     Ir1Op::LoadLiteral { value }
                         if !update_assignment_ignores_operand(
                             ops.get(index + 1).map(|next| &next.inner),
-                        ) =>
+                        ) && !(matches!(value, Ir1Literal::Undefined)
+                            && matches!(
+                                ops.get(index + 1).map(|next| &next.inner),
+                                Some(Ir1Op::Return)
+                            )) =>
                     {
                         Some(value.clone())
                     }
-                    Ir1Op::GetProperty {
-                        key: Ir1PropertyKey::Static(key),
-                    }
-                    | Ir1Op::SetProperty {
-                        key: Ir1PropertyKey::Static(key),
-                        ..
-                    } => Some(Ir1Literal::String(key.clone())),
                     _ => None,
                 };
                 if let Some(literal) = literal
@@ -16711,20 +16708,6 @@ pub(super) fn plan_loop_constant_hoists(ops: &[Ir2Op]) -> Vec<LoopConstantHoist>
             })
         })
         .collect()
-}
-
-/// bd-9vouw.496: the pinned register a hoisted string constant was loaded
-/// into, for a static property key inside its loop.
-pub(super) fn hoisted_string_constant(
-    hoisted: &[(Ir1Literal, Reg)],
-    key: &JsString,
-) -> Option<Reg> {
-    hoisted
-        .iter()
-        .find_map(|(literal, register)| match literal {
-            Ir1Literal::String(text) if text == key => Some(*register),
-            _ => None,
-        })
 }
 
 pub(super) fn lower_literal_to_ir3_optimized(
@@ -17358,9 +17341,11 @@ pub(super) fn retarget_store_producer(
         return false;
     }
     // A producer that can run guest code (a callee, a builtin's callbacks, a
-    // part's toString, a getter/Proxy) does not get the binding's register
-    // when it also reads that register as an operand: `a = a.concat(b)` and
-    // `o = o.next` keep their copy.
+    // part's toString) does not get the binding's register when it also reads
+    // that register as an operand: `a = a.concat(b)` keeps its copy.
+    // `GetProperty` / `GetPropertyStatic` read `obj` (and `key`) up front and
+    // write `dst` only after any getter/Proxy succeeds, so `o = o.next` is
+    // exact in place (leaving `o` unchanged if the getter throws).
     let in_range = |range: &RegRange| dst >= range.start && dst - range.start < range.count;
     let reads_dst = match &*last {
         Ir3Instruction::Call { callee, args, .. }
@@ -17371,7 +17356,6 @@ pub(super) fn retarget_store_producer(
             args,
             ..
         } => *receiver == dst || *callee == dst || in_range(args),
-        Ir3Instruction::GetProperty { obj, key, .. } => *obj == dst || *key == dst,
         Ir3Instruction::TemplateLiteral { parts, .. } => in_range(parts),
         _ => false,
     };
@@ -17422,6 +17406,7 @@ pub(super) fn retarget_store_producer(
         | Ir3Instruction::NewObject { dst }
         | Ir3Instruction::NewArray { dst }
         | Ir3Instruction::GetProperty { dst, .. }
+        | Ir3Instruction::GetPropertyStatic { dst, .. }
             if allow_unseeded_producers =>
         {
             dst
@@ -17462,6 +17447,7 @@ pub(super) fn thread_ir3_jumps(instructions: &mut [Ir3Instruction]) {
         match instruction {
             Ir3Instruction::Jump { target }
             | Ir3Instruction::JumpIf { target, .. }
+            | Ir3Instruction::JumpIfNot { target, .. }
             | Ir3Instruction::JumpIfNullish { target, .. } => {
                 *target = resolve(*target);
             }
@@ -17565,20 +17551,16 @@ pub(super) fn compaction_value_stack<'a>(
 /// overflowed the 256-register frame. A call that leaves the value stack
 /// empty is left as it is: nothing accumulates above it, and the statement
 /// boundary rewind reclaims its registers without an extra Move.
-/// bd-9vouw.375: the argument window of a Call or CallMethod. When the
-/// arguments already sit in contiguous temporaries that end at the register
-/// cursor (each argument expression's own result, in order), at or above
-/// `reserved_below`, and none of them is still on the value stack or another
-/// operand of the call, the call reads them in place; otherwise each is
-/// copied into a fresh contiguous window above the cursor, as before. A call
-/// reads its arguments' values and labels from the window when it runs and
-/// writes only its result, which is allocated above the window, so reading
-/// in place observes the same values: `arg_count` fewer Moves per call.
+/// bd-9vouw.375: the argument window of a Call, CallMethod, or Construct. When
+/// the arguments already sit in a contiguous range of allocated registers
+/// (`first..=last`, `last < *cursor`), the call reads them directly in place;
+/// otherwise each is copied into a fresh contiguous window above the cursor.
+/// A call reads its arguments' values and labels from the window when it runs
+/// and writes only its result (allocated at `*cursor`, strictly above `last`),
+/// while `compact_call_result` protects `reserved_below`, `value_stack`, and
+/// `bindings_read_in_place`.
 pub(super) fn call_argument_window(
     args: &[Reg],
-    other_operands: &[Reg],
-    value_stack: &[Reg],
-    reserved_below: Reg,
     cursor: &mut Reg,
     instructions: &mut Vec<Ir3Instruction>,
 ) -> RegRange {
@@ -17588,13 +17570,7 @@ pub(super) fn call_argument_window(
             .iter()
             .zip(first..)
             .all(|(&arg, expected)| arg == expected)
-        && (last < reserved_below
-            || (first >= reserved_below
-                && last.checked_add(1) == Some(*cursor)
-                && !value_stack
-                    .iter()
-                    .chain(other_operands)
-                    .any(|register| (first..=last).contains(register))))
+        && last < *cursor
     {
         return RegRange {
             start: first,
@@ -17994,6 +17970,53 @@ pub(super) fn straight_line_consumer_reads_in_place(
         above = above - pops + pushes;
     }
     false
+}
+
+/// Whether `ops[index]` is an argument of an immediately following `Call`,
+/// `CallMethod`, or `Construct` whose every argument is a single-op
+/// register-resident `LoadBinding` or hoisted `LoadLiteral`.
+///
+/// Reading every argument in place avoids redundant `Move`s whenever the
+/// argument registers are contiguous (e.g. `sl(text, start, lf)` -> 0 Moves)
+/// or mixed with hoisted loop constants (e.g. `idx(text, '\n', start)` -> `N`
+/// Moves instead of `P + N`), and is never worse than copying each binding.
+pub(super) fn call_arg_all_in_place(
+    ops: &[Ir2Op],
+    index: usize,
+    is_register_binding: impl Fn(BindingId) -> bool,
+    hoisted: &[(Ir1Literal, Reg)],
+) -> bool {
+    let is_pure_arg = |op: &Ir1Op| -> bool {
+        match op {
+            Ir1Op::LoadBinding { binding_id } => is_register_binding(*binding_id),
+            Ir1Op::LoadLiteral { value } => hoisted.iter().any(|(lit, _)| lit == value),
+            _ => false,
+        }
+    };
+    if !is_pure_arg(&ops[index].inner) {
+        return false;
+    }
+    let mut call_index = index + 1;
+    while call_index < ops.len()
+        && call_index - index <= STRAIGHT_LINE_SCAN_LIMIT
+        && is_pure_arg(&ops[call_index].inner)
+    {
+        call_index += 1;
+    }
+    let Some(call_op) = ops.get(call_index).map(|op| &op.inner) else {
+        return false;
+    };
+    let arg_count = match call_op {
+        Ir1Op::Call { arg_count }
+        | Ir1Op::CallMethod { arg_count }
+        | Ir1Op::Construct { arg_count } => *arg_count as usize,
+        _ => return false,
+    };
+    if arg_count == 0 || call_index < arg_count {
+        return false;
+    }
+    let first_arg = call_index - arg_count;
+    index >= first_arg && (first_arg..index).all(|i| is_pure_arg(&ops[i].inner))
 }
 
 /// Whether the read of register binding `binding_id` at `ops[index]` is the

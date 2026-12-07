@@ -76,9 +76,11 @@ fn operators_and_property_reads_use_parameter_registers() {
         "`i < limit` reads limit's register: {instructions:?}"
     );
     assert!(
-        instructions
-            .iter()
-            .any(|instruction| matches!(instruction, Ir3Instruction::GetProperty { obj: 0, .. })),
+        instructions.iter().any(|instruction| matches!(
+            instruction,
+            Ir3Instruction::GetProperty { obj: 0, .. }
+                | Ir3Instruction::GetPropertyStatic { obj: 0, .. }
+        )),
         "`o.a` reads o's register: {instructions:?}"
     );
     assert!(

@@ -2632,12 +2632,16 @@ fn ir3_if_else_produces_jump_if() {
         )],
     );
     let output = run_full(&ir0);
-    let has_jump_if = output
-        .ir3
-        .instructions
-        .iter()
-        .any(|i| matches!(i, Ir3Instruction::JumpIf { .. }));
-    assert!(has_jump_if, "if-else should lower to IR3 JumpIf");
+    let has_jump_if = output.ir3.instructions.iter().any(|i| {
+        matches!(
+            i,
+            Ir3Instruction::JumpIf { .. } | Ir3Instruction::JumpIfNot { .. }
+        )
+    });
+    assert!(
+        has_jump_if,
+        "if-else should lower to IR3 JumpIf or JumpIfNot"
+    );
 }
 
 #[test]
@@ -2670,14 +2674,15 @@ fn ir3_member_expression_produces_get_property() {
         })],
     );
     let output = run_full(&ir0);
-    let has_get_prop = output
-        .ir3
-        .instructions
-        .iter()
-        .any(|i| matches!(i, Ir3Instruction::GetProperty { .. }));
+    let has_get_prop = output.ir3.instructions.iter().any(|i| {
+        matches!(
+            i,
+            Ir3Instruction::GetProperty { .. } | Ir3Instruction::GetPropertyStatic { .. }
+        )
+    });
     assert!(
         has_get_prop,
-        "member expression should lower to IR3 GetProperty"
+        "member expression should lower to IR3 GetProperty or GetPropertyStatic"
     );
 }
 

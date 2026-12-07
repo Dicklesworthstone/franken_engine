@@ -113,14 +113,14 @@
     return dispose;
   }
   function append(q, value) {
-    const node = create(null); node.value = value; node.next = undefined;
+    const node = create(null); node.value = value;
     if (q.tail === undefined) q.head = node; else q.tail.next = node;
     q.tail = node;
   }
   function take(q) {
     const node = q.head; q.head = node.next;
     if (q.head === undefined) q.tail = undefined;
-    node.next = undefined;
+    if (node.next !== undefined) node.next = undefined;
     return node.value;
   }
   function fragmentParts() {
@@ -246,15 +246,17 @@
       if (lf !== -1) {
         lines = fragmentParts();
         do {
-          lines[lineCount++] = lf === start ? '' : sl(text, start, lf);
+          lines[lineCount] = lf === start ? '' : sl(text, start, lf);
+          lineCount++;
           start = lf + 1;
           lf = idx(text, '\n', start);
         } while (lf !== -1);
       }
     } else {
       while (lf !== -1 || cr !== -1) {
-        let at = lf === -1 || (cr !== -1 && cr < lf) ? cr : lf;
-        const carriage = at === cr;
+        let at, carriage;
+        if (cr !== -1 && (lf === -1 || cr < lf)) { at = cr; carriage = true; }
+        else { at = lf; carriage = false; }
         let line;
         if (!hasFragments) {
           // A complete line in this chunk needs no fragment node, batch join
@@ -268,7 +270,8 @@
         if (firstLine === undefined) firstLine = line;
         else {
           if (lines === undefined) lines = fragmentParts();
-          lines[lineCount++] = line;
+          lines[lineCount] = line;
+          lineCount++;
         }
         if (carriage) {
           if (lf === at + 1) at++;
@@ -307,14 +310,15 @@
   function Interface(inputArg, output, completer, terminal) {
     if (!(this instanceof Interface)) return new Interface(inputArg, output, completer, terminal);
     let inp = inputArg, opts;
-    if (inp !== null && typeof inp === 'object' && typeof inp.on !== 'function') {
+    const fnType = 'function';
+    if (inp !== null && typeof inp === 'object' && typeof inp.on !== fnType) {
       opts = inp;
       inp = opts.input; output = opts.output; terminal = opts.terminal;
     }
-    if (inp === null || inp === undefined || typeof inp.on !== 'function' ||
-        typeof inp.removeListener !== 'function' || typeof inp.resume !== 'function' ||
-        typeof inp.pause !== 'function') throw invalid('input');
-    if (output !== undefined && output !== null && typeof output.write !== 'function') throw invalid('output');
+    if (inp === null || inp === undefined || typeof inp.on !== fnType ||
+        typeof inp.removeListener !== fnType || typeof inp.resume !== fnType ||
+        typeof inp.pause !== fnType) throw invalid('input');
+    if (output !== undefined && output !== null && typeof output.write !== fnType) throw invalid('output');
     if (terminal === undefined) terminal = output && output.isTTY;
     // Do not silently provide line splitting when the caller requested TTY
     // key handling, cursor state, raw mode and history ownership.

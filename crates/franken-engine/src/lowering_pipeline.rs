@@ -9516,11 +9516,6 @@ fn lower_ir2_to_ir3_with_input_hash(
             instruction_index: usize,
             label_id: u32,
         },
-        JumpIfFalsy {
-            truthy_skip_index: usize,
-            falsy_jump_index: usize,
-            label_id: u32,
-        },
         IteratorDoneTarget {
             instruction_index: usize,
             label_id: u32,
@@ -10444,11 +10439,20 @@ fn lower_ir2_to_ir3_with_input_hash(
                     {
                         value_stack.push(source_reg);
                     } else if !compound_reads_in_place.contains(&source_reg)
-                        && straight_line_consumer_reads_in_place(&ir2.ops, op_index, *binding_id)
+                        && (straight_line_consumer_reads_in_place(&ir2.ops, op_index, *binding_id)
+                            || call_arg_all_in_place(
+                                &ir2.ops,
+                                op_index,
+                                |bid| {
+                                    !script_global_bindings.contains_key(&bid)
+                                        && !scoped_runtime_binding_ids.contains(&bid)
+                                },
+                                &hoisted_constants,
+                            ))
                     {
-                        // A call's callee, a method call's receiver local or
-                        // a literal's element (bd-9vouw.494). Compaction
-                        // must not take the binding's register for a
+                        // A call's callee/pure args, a method call's receiver
+                        // local or a literal's element (bd-9vouw.494).
+                        // Compaction must not take the binding's register for a
                         // temporary of the consuming call or literal.
                         straight_line_reads_in_place.insert(source_reg);
                         value_stack.push(source_reg);
@@ -10707,16 +10711,8 @@ fn lower_ir2_to_ir3_with_input_hash(
                 args.reverse();
                 let callee = pop_lowering_value(&mut value_stack)?;
 
-                let copies = call_argument_window(
-                    &args,
-                    &[callee],
-                    &value_stack,
-                    statement_register_floor
-                        .max(pinned_register_high)
-                        .max(live_status_register_ceiling(&live_status_registers)),
-                    &mut register_cursor,
-                    &mut ir3.instructions,
-                );
+                let copies =
+                    call_argument_window(&args, &mut register_cursor, &mut ir3.instructions);
                 let dst = alloc_register(&mut register_cursor);
                 ir3.instructions.push(Ir3Instruction::Call {
                     callee,
@@ -10760,16 +10756,8 @@ fn lower_ir2_to_ir3_with_input_hash(
                 let receiver = pop_lowering_value(&mut value_stack)?;
                 let callee = pop_lowering_value(&mut value_stack)?;
 
-                let copies = call_argument_window(
-                    &args,
-                    &[receiver, callee],
-                    &value_stack,
-                    statement_register_floor
-                        .max(pinned_register_high)
-                        .max(live_status_register_ceiling(&live_status_registers)),
-                    &mut register_cursor,
-                    &mut ir3.instructions,
-                );
+                let copies =
+                    call_argument_window(&args, &mut register_cursor, &mut ir3.instructions);
                 let dst = alloc_register(&mut register_cursor);
                 ir3.instructions.push(Ir3Instruction::CallMethod {
                     receiver,
@@ -11363,28 +11351,22 @@ fn lower_ir2_to_ir3_with_input_hash(
             }
             Ir1Op::JumpIfFalsy { label_id } => {
                 let cond = pop_lowering_value(&mut value_stack)?;
-                let truthy_skip_index = ir3.instructions.len();
+                let instruction_index = ir3.instructions.len();
                 ir3.instructions
-                    .push(Ir3Instruction::JumpIf { cond, target: 0 });
-                let falsy_jump_index = ir3.instructions.len();
-                ir3.instructions.push(Ir3Instruction::Jump { target: 0 });
-                pending_jumps.push(PendingJump::JumpIfFalsy {
-                    truthy_skip_index,
-                    falsy_jump_index,
+                    .push(Ir3Instruction::JumpIfNot { cond, target: 0 });
+                pending_jumps.push(PendingJump::Conditional {
+                    instruction_index,
                     label_id: *label_id,
                 });
                 value_stack.push(cond);
             }
             Ir1Op::JumpIfFalsyConsume { label_id } => {
                 let cond = pop_lowering_value(&mut value_stack)?;
-                let truthy_skip_index = ir3.instructions.len();
+                let instruction_index = ir3.instructions.len();
                 ir3.instructions
-                    .push(Ir3Instruction::JumpIf { cond, target: 0 });
-                let falsy_jump_index = ir3.instructions.len();
-                ir3.instructions.push(Ir3Instruction::Jump { target: 0 });
-                pending_jumps.push(PendingJump::JumpIfFalsy {
-                    truthy_skip_index,
-                    falsy_jump_index,
+                    .push(Ir3Instruction::JumpIfNot { cond, target: 0 });
+                pending_jumps.push(PendingJump::Conditional {
+                    instruction_index,
                     label_id: *label_id,
                 });
                 if let Some(target) = statement_rewind_target(
@@ -11449,77 +11431,72 @@ fn lower_ir2_to_ir3_with_input_hash(
                 });
             }
             Ir1Op::GetProperty { key } => {
-                let (obj, key_reg) = match key {
+                let dst = match key {
                     Ir1PropertyKey::Static(key) => {
                         let obj = pop_lowering_value(&mut value_stack)?;
-                        let key_reg = match hoisted_string_constant(&hoisted_constants, key) {
-                            Some(register) => register,
-                            None => {
-                                let key_reg = alloc_register(&mut register_cursor);
-                                let pool_index =
-                                    push_constant_optimized(&mut constant_pool, key.clone());
-                                ir3.instructions.push(Ir3Instruction::LoadStr {
-                                    dst: key_reg,
-                                    pool_index,
-                                });
-                                key_reg
-                            }
-                        };
-                        (obj, key_reg)
+                        let key_pool_index =
+                            push_constant_optimized(&mut constant_pool, key.clone());
+                        let dst = alloc_register(&mut register_cursor);
+                        ir3.instructions.push(Ir3Instruction::GetPropertyStatic {
+                            obj,
+                            key_pool_index,
+                            dst,
+                        });
+                        dst
                     }
                     Ir1PropertyKey::Dynamic => {
                         let key_reg = pop_lowering_value(&mut value_stack)?;
                         let obj = pop_lowering_value(&mut value_stack)?;
-                        (obj, key_reg)
+                        let dst = alloc_register(&mut register_cursor);
+                        ir3.instructions.push(Ir3Instruction::GetProperty {
+                            obj,
+                            key: key_reg,
+                            dst,
+                        });
+                        dst
                     }
                 };
-                let dst = alloc_register(&mut register_cursor);
-                ir3.instructions.push(Ir3Instruction::GetProperty {
-                    obj,
-                    key: key_reg,
-                    dst,
-                });
                 value_stack.push(dst);
             }
             Ir1Op::SetProperty { key, strict } => {
                 let val = pop_lowering_value(&mut value_stack)?;
-                let (obj, key_reg) = match key {
+                match key {
                     Ir1PropertyKey::Static(key) => {
                         let obj = pop_lowering_value(&mut value_stack)?;
-                        let key_reg = match hoisted_string_constant(&hoisted_constants, key) {
-                            Some(register) => register,
-                            None => {
-                                let key_reg = alloc_register(&mut register_cursor);
-                                let pool_index =
-                                    push_constant_optimized(&mut constant_pool, key.clone());
-                                ir3.instructions.push(Ir3Instruction::LoadStr {
-                                    dst: key_reg,
-                                    pool_index,
-                                });
-                                key_reg
+                        let key_pool_index =
+                            push_constant_optimized(&mut constant_pool, key.clone());
+                        ir3.instructions.push(if *strict {
+                            Ir3Instruction::SetPropertyStatic {
+                                obj,
+                                key_pool_index,
+                                val,
                             }
-                        };
-                        (obj, key_reg)
+                        } else {
+                            Ir3Instruction::SetPropertySloppyStatic {
+                                obj,
+                                key_pool_index,
+                                val,
+                            }
+                        });
                     }
                     Ir1PropertyKey::Dynamic => {
                         let key_reg = pop_lowering_value(&mut value_stack)?;
                         let obj = pop_lowering_value(&mut value_stack)?;
-                        (obj, key_reg)
+                        ir3.instructions.push(if *strict {
+                            Ir3Instruction::SetProperty {
+                                obj,
+                                key: key_reg,
+                                val,
+                            }
+                        } else {
+                            Ir3Instruction::SetPropertySloppy {
+                                obj,
+                                key: key_reg,
+                                val,
+                            }
+                        });
                     }
-                };
-                ir3.instructions.push(if *strict {
-                    Ir3Instruction::SetProperty {
-                        obj,
-                        key: key_reg,
-                        val,
-                    }
-                } else {
-                    Ir3Instruction::SetPropertySloppy {
-                        obj,
-                        key: key_reg,
-                        val,
-                    }
-                });
+                }
                 value_stack.push(val);
             }
             Ir1Op::DefineAccessor { key, kind } => {
@@ -12216,14 +12193,8 @@ fn lower_ir2_to_ir3_with_input_hash(
                 let reserved_below = statement_register_floor
                     .max(pinned_register_high)
                     .max(live_status_register_ceiling(&live_status_registers));
-                let args = call_argument_window(
-                    &arg_regs,
-                    &[callee],
-                    &value_stack,
-                    reserved_below,
-                    &mut register_cursor,
-                    &mut ir3.instructions,
-                );
+                let args =
+                    call_argument_window(&arg_regs, &mut register_cursor, &mut ir3.instructions);
                 let dst = alloc_register(&mut register_cursor);
                 ir3.instructions
                     .push(Ir3Instruction::Construct { callee, args, dst });
@@ -12373,6 +12344,10 @@ fn lower_ir2_to_ir3_with_input_hash(
                         target: jump_target,
                         ..
                     }
+                    | Ir3Instruction::JumpIfNot {
+                        target: jump_target,
+                        ..
+                    }
                     | Ir3Instruction::JumpIfNullish {
                         target: jump_target,
                         ..
@@ -12385,37 +12360,6 @@ fn lower_ir2_to_ir3_with_input_hash(
                         });
                     }
                 }
-            }
-            PendingJump::JumpIfFalsy {
-                truthy_skip_index,
-                falsy_jump_index,
-                label_id,
-            } => {
-                let falsy_target = *label_targets.get(&label_id).ok_or(
-                    LoweringPipelineError::InvariantViolation {
-                        detail: "lowered control-flow references missing label",
-                    },
-                )?;
-                let truthy_target = u32::try_from(falsy_jump_index + 1).map_err(|_| {
-                    LoweringPipelineError::InvariantViolation {
-                        detail: "IR3 instruction stream exceeds addressable size",
-                    }
-                })?;
-                let cond = match ir3.instructions[truthy_skip_index] {
-                    Ir3Instruction::JumpIf { cond, .. } => cond,
-                    _ => {
-                        return Err(LoweringPipelineError::InvariantViolation {
-                            detail: "conditional lowering emitted unexpected instruction shape",
-                        });
-                    }
-                };
-                ir3.instructions[truthy_skip_index] = Ir3Instruction::JumpIf {
-                    cond,
-                    target: truthy_target,
-                };
-                ir3.instructions[falsy_jump_index] = Ir3Instruction::Jump {
-                    target: falsy_target,
-                };
             }
             PendingJump::IteratorDoneTarget {
                 instruction_index,
@@ -13032,6 +12976,7 @@ fn lower_ir2_to_ir3_with_input_hash(
             .map(|locs| locs.resolve_ops(body_ops.len()))
             .unwrap_or_default();
         let mut pending_fn_location: Option<(usize, u32, u32)> = None;
+        let mut fn_pending_return_undefined = false;
         for (op_index, ir2_op) in annotated_body_ops.iter().enumerate() {
             if let Some((start, line, col)) = pending_fn_location.take() {
                 ir3.record_instruction_location(start, ir3.instructions.len(), line, col);
@@ -13101,6 +13046,11 @@ fn lower_ir2_to_ir3_with_input_hash(
                 }
             }
             if let Ir1Op::LoadLiteral { value } = &ir2_op.inner
+                && !(matches!(value, Ir1Literal::Undefined)
+                    && matches!(
+                        annotated_body_ops.get(op_index + 1).map(|next| &next.inner),
+                        Some(Ir1Op::Return)
+                    ))
                 && let Some(&(_, register)) = fn_hoisted_constants
                     .iter()
                     .find(|(literal, _)| literal == value)
@@ -13117,6 +13067,17 @@ fn lower_ir2_to_ir3_with_input_hash(
             // `deferred_functions` outlive the per-body `annotated_body_ops`
             // flow-annotation carrier.
             match &body_ops[op_index] {
+                Ir1Op::LoadLiteral {
+                    value: Ir1Literal::Undefined,
+                } if matches!(
+                    annotated_body_ops.get(op_index + 1).map(|next| &next.inner),
+                    Some(Ir1Op::Return)
+                ) =>
+                {
+                    // `return;` / `return undefined;` / implicit function-end
+                    // return lowers directly to `ReturnUndefined`.
+                    fn_pending_return_undefined = true;
+                }
                 Ir1Op::LoadLiteral { .. }
                     if update_assignment_ignores_operand(
                         annotated_body_ops.get(op_index + 1).map(|next| &next.inner),
@@ -13233,6 +13194,15 @@ fn lower_ir2_to_ir3_with_input_hash(
                             &annotated_body_ops,
                             op_index,
                             *binding_id,
+                        ) || call_arg_all_in_place(
+                            &annotated_body_ops,
+                            op_index,
+                            |bid| {
+                                !fv_id_to_name.contains_key(&bid)
+                                    && !runtime_local_id_to_name.contains_key(&bid)
+                                    && !runtime_global_id_to_name.contains_key(&bid)
+                            },
+                            &fn_hoisted_constants,
                         );
                         if straight_line {
                             fn_straight_line_reads_in_place.insert(src);
@@ -13591,14 +13561,18 @@ fn lower_ir2_to_ir3_with_input_hash(
                     fn_value_stack.push(dst);
                 }
                 Ir1Op::Return => {
-                    let value = pop_lowering_value(&mut fn_value_stack)?;
                     // An async generator's `return expr` already awaits its
                     // operand in the body: the parser writes it as
                     // `return await expr`, so a rejection still enters this
                     // frame's catch/finally. `return;` and the implicit
                     // return do not await (bd-9vouw.351); they were awaited
                     // here, with every other return.
-                    ir3.instructions.push(Ir3Instruction::Return { value });
+                    if std::mem::take(&mut fn_pending_return_undefined) {
+                        ir3.instructions.push(Ir3Instruction::ReturnUndefined);
+                    } else {
+                        let value = pop_lowering_value(&mut fn_value_stack)?;
+                        ir3.instructions.push(Ir3Instruction::Return { value });
+                    }
                     // A return or throw ends its statement as a Pop does: its
                     // operand and temporaries are dead.
                     if let Some(target) = statement_rewind_target(
@@ -13621,16 +13595,7 @@ fn lower_ir2_to_ir3_with_input_hash(
                     }
                     args.reverse();
                     let callee = pop_lowering_value(&mut fn_value_stack)?;
-                    let copies = call_argument_window(
-                        &args,
-                        &[callee],
-                        &fn_value_stack,
-                        fn_statement_register_floor
-                            .max(fn_pinned_register_high)
-                            .max(live_status_register_ceiling(&fn_live_status_registers)),
-                        &mut fn_reg,
-                        &mut ir3.instructions,
-                    );
+                    let copies = call_argument_window(&args, &mut fn_reg, &mut ir3.instructions);
                     let dst = alloc_register(&mut fn_reg);
                     ir3.instructions.push(Ir3Instruction::Call {
                         callee,
@@ -13671,16 +13636,7 @@ fn lower_ir2_to_ir3_with_input_hash(
                     args.reverse();
                     let receiver = pop_lowering_value(&mut fn_value_stack)?;
                     let callee = pop_lowering_value(&mut fn_value_stack)?;
-                    let copies = call_argument_window(
-                        &args,
-                        &[receiver, callee],
-                        &fn_value_stack,
-                        fn_statement_register_floor
-                            .max(fn_pinned_register_high)
-                            .max(live_status_register_ceiling(&fn_live_status_registers)),
-                        &mut fn_reg,
-                        &mut ir3.instructions,
-                    );
+                    let copies = call_argument_window(&args, &mut fn_reg, &mut ir3.instructions);
                     let dst = alloc_register(&mut fn_reg);
                     ir3.instructions.push(Ir3Instruction::CallMethod {
                         receiver,
@@ -13738,14 +13694,11 @@ fn lower_ir2_to_ir3_with_input_hash(
                 }
                 Ir1Op::JumpIfFalsy { label_id } | Ir1Op::JumpIfFalsyConsume { label_id } => {
                     let cond = pop_lowering_value(&mut fn_value_stack)?;
-                    let truthy_skip_index = ir3.instructions.len();
+                    let idx = ir3.instructions.len();
                     ir3.instructions
-                        .push(Ir3Instruction::JumpIf { cond, target: 0 });
-                    let falsy_jump_index = ir3.instructions.len();
-                    ir3.instructions.push(Ir3Instruction::Jump { target: 0 });
-                    fn_pending_jumps.push(PendingJump::JumpIfFalsy {
-                        truthy_skip_index,
-                        falsy_jump_index,
+                        .push(Ir3Instruction::JumpIfNot { cond, target: 0 });
+                    fn_pending_jumps.push(PendingJump::Conditional {
+                        instruction_index: idx,
                         label_id: *label_id,
                     });
                     if matches!(ir2_op.inner, Ir1Op::JumpIfFalsy { .. }) {
@@ -14014,77 +13967,72 @@ fn lower_ir2_to_ir3_with_input_hash(
                     }
                 }
                 Ir1Op::GetProperty { key } => {
-                    let (obj, key_reg) = match key {
+                    let dst = match key {
                         Ir1PropertyKey::Static(k) => {
                             let obj = pop_lowering_value(&mut fn_value_stack)?;
-                            let kr = match hoisted_string_constant(&fn_hoisted_constants, k) {
-                                Some(register) => register,
-                                None => {
-                                    let kr = alloc_register(&mut fn_reg);
-                                    let pool_index =
-                                        push_constant_optimized(&mut constant_pool, k.clone());
-                                    ir3.instructions.push(Ir3Instruction::LoadStr {
-                                        dst: kr,
-                                        pool_index,
-                                    });
-                                    kr
-                                }
-                            };
-                            (obj, kr)
+                            let key_pool_index =
+                                push_constant_optimized(&mut constant_pool, k.clone());
+                            let dst = alloc_register(&mut fn_reg);
+                            ir3.instructions.push(Ir3Instruction::GetPropertyStatic {
+                                obj,
+                                key_pool_index,
+                                dst,
+                            });
+                            dst
                         }
                         Ir1PropertyKey::Dynamic => {
                             let kr = pop_lowering_value(&mut fn_value_stack)?;
                             let obj = pop_lowering_value(&mut fn_value_stack)?;
-                            (obj, kr)
+                            let dst = alloc_register(&mut fn_reg);
+                            ir3.instructions.push(Ir3Instruction::GetProperty {
+                                obj,
+                                key: kr,
+                                dst,
+                            });
+                            dst
                         }
                     };
-                    let dst = alloc_register(&mut fn_reg);
-                    ir3.instructions.push(Ir3Instruction::GetProperty {
-                        obj,
-                        key: key_reg,
-                        dst,
-                    });
                     fn_value_stack.push(dst);
                 }
                 Ir1Op::SetProperty { key, strict } => {
                     let value = pop_lowering_value(&mut fn_value_stack)?;
-                    let (obj, key_reg) = match key {
+                    match key {
                         Ir1PropertyKey::Static(k) => {
                             let obj = pop_lowering_value(&mut fn_value_stack)?;
-                            let kr = match hoisted_string_constant(&fn_hoisted_constants, k) {
-                                Some(register) => register,
-                                None => {
-                                    let kr = alloc_register(&mut fn_reg);
-                                    let pool_index =
-                                        push_constant_optimized(&mut constant_pool, k.clone());
-                                    ir3.instructions.push(Ir3Instruction::LoadStr {
-                                        dst: kr,
-                                        pool_index,
-                                    });
-                                    kr
+                            let key_pool_index =
+                                push_constant_optimized(&mut constant_pool, k.clone());
+                            ir3.instructions.push(if *strict {
+                                Ir3Instruction::SetPropertyStatic {
+                                    obj,
+                                    key_pool_index,
+                                    val: value,
                                 }
-                            };
-                            (obj, kr)
+                            } else {
+                                Ir3Instruction::SetPropertySloppyStatic {
+                                    obj,
+                                    key_pool_index,
+                                    val: value,
+                                }
+                            });
                         }
                         Ir1PropertyKey::Dynamic => {
                             let kr = pop_lowering_value(&mut fn_value_stack)?;
                             let obj = pop_lowering_value(&mut fn_value_stack)?;
-                            (obj, kr)
+                            ir3.instructions.push(if *strict {
+                                Ir3Instruction::SetProperty {
+                                    obj,
+                                    key: kr,
+                                    val: value,
+                                }
+                            } else {
+                                Ir3Instruction::SetPropertySloppy {
+                                    obj,
+                                    key: kr,
+                                    val: value,
+                                }
+                            });
                         }
-                    };
-                    ir3.instructions.push(if *strict {
-                        Ir3Instruction::SetProperty {
-                            obj,
-                            key: key_reg,
-                            val: value,
-                        }
-                    } else {
-                        Ir3Instruction::SetPropertySloppy {
-                            obj,
-                            key: key_reg,
-                            val: value,
-                        }
-                    });
+                    }
                     fn_value_stack.push(value);
                 }
                 Ir1Op::DefineAccessor { key, kind } => {
@@ -14827,14 +14775,7 @@ fn lower_ir2_to_ir3_with_input_hash(
                     let reserved_below = fn_statement_register_floor
                         .max(fn_pinned_register_high)
                         .max(live_status_register_ceiling(&fn_live_status_registers));
-                    let args = call_argument_window(
-                        &arg_regs,
-                        &[callee],
-                        &fn_value_stack,
-                        reserved_below,
-                        &mut fn_reg,
-                        &mut ir3.instructions,
-                    );
+                    let args = call_argument_window(&arg_regs, &mut fn_reg, &mut ir3.instructions);
                     let dst = alloc_register(&mut fn_reg);
                     ir3.instructions
                         .push(Ir3Instruction::Construct { callee, args, dst });
@@ -15041,9 +14982,12 @@ fn lower_ir2_to_ir3_with_input_hash(
             ir3.record_instruction_location(start, ir3.instructions.len(), line, col);
         }
 
-        // Ensure function body ends with Return.
-        if !matches!(ir3.instructions.last(), Some(Ir3Instruction::Return { .. })) {
-            ir3.instructions.push(Ir3Instruction::Return { value: 0 });
+        // Ensure function body ends with Return / ReturnUndefined.
+        if !matches!(
+            ir3.instructions.last(),
+            Some(Ir3Instruction::Return { .. } | Ir3Instruction::ReturnUndefined)
+        ) {
+            ir3.instructions.push(Ir3Instruction::ReturnUndefined);
         }
 
         // Resolve pending jumps within this function body.
@@ -15061,52 +15005,32 @@ fn lower_ir2_to_ir3_with_input_hash(
                     instruction_index,
                     label_id,
                 } => {
-                    if let Some(&target) = fn_label_targets.get(&label_id) {
-                        match &mut ir3.instructions[instruction_index] {
-                            Ir3Instruction::JumpIf {
-                                target: jump_target,
-                                ..
-                            }
-                            | Ir3Instruction::JumpIfNullish {
-                                target: jump_target,
-                                ..
-                            } => {
-                                *jump_target = target;
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                PendingJump::JumpIfFalsy {
-                    truthy_skip_index,
-                    falsy_jump_index,
-                    label_id,
-                } => {
-                    let Some(&falsy_target) = fn_label_targets.get(&label_id) else {
+                    let Some(&target) = fn_label_targets.get(&label_id) else {
                         return Err(LoweringPipelineError::InvariantViolation {
                             detail: "lowered function control-flow references missing label",
                         });
                     };
-                    let truthy_target = u32::try_from(falsy_jump_index + 1).map_err(|_| {
-                        LoweringPipelineError::InvariantViolation {
-                            detail: "IR3 instruction stream exceeds addressable size",
+                    match &mut ir3.instructions[instruction_index] {
+                        Ir3Instruction::JumpIf {
+                            target: jump_target,
+                            ..
                         }
-                    })?;
-                    let cond = match ir3.instructions[truthy_skip_index] {
-                        Ir3Instruction::JumpIf { cond, .. } => cond,
+                        | Ir3Instruction::JumpIfNot {
+                            target: jump_target,
+                            ..
+                        }
+                        | Ir3Instruction::JumpIfNullish {
+                            target: jump_target,
+                            ..
+                        } => {
+                            *jump_target = target;
+                        }
                         _ => {
                             return Err(LoweringPipelineError::InvariantViolation {
                                 detail: "function conditional lowering emitted unexpected instruction shape",
                             });
                         }
-                    };
-                    ir3.instructions[truthy_skip_index] = Ir3Instruction::JumpIf {
-                        cond,
-                        target: truthy_target,
-                    };
-                    ir3.instructions[falsy_jump_index] = Ir3Instruction::Jump {
-                        target: falsy_target,
-                    };
+                    }
                 }
                 PendingJump::TryCatch {
                     instruction_index,
@@ -15262,6 +15186,7 @@ fn lower_ir2_to_ir3_with_input_hash(
             .all(|instruction| match instruction {
                 Ir3Instruction::Jump { target }
                 | Ir3Instruction::JumpIf { target, .. }
+                | Ir3Instruction::JumpIfNot { target, .. }
                 | Ir3Instruction::JumpIfNullish { target, .. }
                 | Ir3Instruction::ForInNext {
                     done_target: target,

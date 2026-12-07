@@ -15184,7 +15184,9 @@ impl InterpreterCore {
                 | Ir3Instruction::Sub { lhs, rhs, .. }
                 | Ir3Instruction::Mul { lhs, rhs, .. }
                 | Ir3Instruction::Div { lhs, rhs, .. } => *lhs == 3 || *rhs == 3,
-                Ir3Instruction::JumpIf { cond, .. } => *cond == 3,
+                Ir3Instruction::JumpIf { cond, .. } | Ir3Instruction::JumpIfNot { cond, .. } => {
+                    *cond == 3
+                }
                 Ir3Instruction::Return { value } | Ir3Instruction::Throw { value } => *value == 3,
                 _ => false,
             };
@@ -15193,10 +15195,12 @@ impl InterpreterCore {
             }
             match instruction {
                 Ir3Instruction::Return { .. }
+                | Ir3Instruction::ReturnUndefined
                 | Ir3Instruction::Halt
                 | Ir3Instruction::Throw { .. } => {}
                 Ir3Instruction::Jump { target } => pending.push(*target as usize),
-                Ir3Instruction::JumpIf { target, .. } => {
+                Ir3Instruction::JumpIf { target, .. }
+                | Ir3Instruction::JumpIfNot { target, .. } => {
                     pending.push(*target as usize);
                     pending.push(ip + 1);
                 }
@@ -15507,6 +15511,29 @@ impl InterpreterCore {
                         Self::write_local_register(&mut local_registers, dst, value)?;
                         instruction_pointer += 1;
                     }
+                    Ir3Instruction::GetPropertyStatic {
+                        obj,
+                        key_pool_index,
+                        dst,
+                    } => {
+                        let object_value = Self::read_local_register(&local_registers, obj)?;
+                        let key_str = module
+                            .constant_pool
+                            .get(key_pool_index as usize)
+                            .cloned()
+                            .ok_or(InterpreterError::StringPoolOutOfBounds {
+                                index: key_pool_index,
+                                pool_size: module.constant_pool.len() as u32,
+                            })?;
+                        let key_value = Value::str(key_str);
+                        let value = self.simple_callback_get_property(
+                            Some(module),
+                            object_value,
+                            &key_value,
+                        )?;
+                        Self::write_local_register(&mut local_registers, dst, value)?;
+                        instruction_pointer += 1;
+                    }
                     Ir3Instruction::Jump { target } => {
                         instruction_pointer = target as usize;
                     }
@@ -15518,8 +15545,19 @@ impl InterpreterCore {
                             instruction_pointer += 1;
                         }
                     }
+                    Ir3Instruction::JumpIfNot { cond, target } => {
+                        let value = Self::read_local_register(&local_registers, cond)?;
+                        if !value.is_truthy() {
+                            instruction_pointer = target as usize;
+                        } else {
+                            instruction_pointer += 1;
+                        }
+                    }
                     Ir3Instruction::Return { value } => {
                         return Self::read_local_register(&local_registers, value);
+                    }
+                    Ir3Instruction::ReturnUndefined => {
+                        return Ok(Value::Undefined);
                     }
                     Ir3Instruction::Halt => {
                         return Ok(Value::Undefined);

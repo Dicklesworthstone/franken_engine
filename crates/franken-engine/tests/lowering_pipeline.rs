@@ -1470,11 +1470,12 @@ fn enrichment_member_access_lowering() {
     let tree = parser.parse("obj.prop;", ParseGoal::Script).expect("parse");
     let ir0 = Ir0Module::from_syntax_tree(tree, "enr_member.js");
     let output = lower_ir0_to_ir3(&ir0, &default_ctx()).expect("pipeline");
-    let has_get = output
-        .ir3
-        .instructions
-        .iter()
-        .any(|i| matches!(i, Ir3Instruction::GetProperty { .. }));
+    let has_get = output.ir3.instructions.iter().any(|i| {
+        matches!(
+            i,
+            Ir3Instruction::GetProperty { .. } | Ir3Instruction::GetPropertyStatic { .. }
+        )
+    });
     assert!(has_get, "member access should produce GetProperty");
 }
 
@@ -1642,14 +1643,15 @@ fn enrichment_logical_and_short_circuit() {
         .expect("parse");
     let ir0 = Ir0Module::from_syntax_tree(tree, "enr_logand.js");
     let output = lower_ir0_to_ir3(&ir0, &default_ctx()).expect("pipeline");
-    let has_jump_if = output
-        .ir3
-        .instructions
-        .iter()
-        .any(|i| matches!(i, Ir3Instruction::JumpIf { .. }));
+    let has_jump_if = output.ir3.instructions.iter().any(|i| {
+        matches!(
+            i,
+            Ir3Instruction::JumpIf { .. } | Ir3Instruction::JumpIfNot { .. }
+        )
+    });
     assert!(
         has_jump_if,
-        "logical AND should produce JumpIf for short-circuit"
+        "logical AND should produce JumpIf or JumpIfNot for short-circuit"
     );
 }
 
@@ -2381,12 +2383,15 @@ fn enrichment_property_set_lowering() {
         .expect("parse");
     let ir0 = Ir0Module::from_syntax_tree(tree, "enr_setprop.js");
     let output = lower_ir0_to_ir3(&ir0, &default_ctx()).expect("pipeline");
-    // A script is sloppy code: its write is a SetPropertySloppy, which
-    // fails silently where a strict SetProperty throws (bd-9vouw.146).
+    // A script is sloppy code: its write is a SetPropertySloppy / SetPropertySloppyStatic,
+    // which fails silently where a strict SetProperty throws (bd-9vouw.146).
     let has_set = output.ir3.instructions.iter().any(|i| {
         matches!(
             i,
-            Ir3Instruction::SetProperty { .. } | Ir3Instruction::SetPropertySloppy { .. }
+            Ir3Instruction::SetProperty { .. }
+                | Ir3Instruction::SetPropertySloppy { .. }
+                | Ir3Instruction::SetPropertyStatic { .. }
+                | Ir3Instruction::SetPropertySloppyStatic { .. }
         )
     });
     assert!(has_set, "property assignment should produce a property set");
@@ -2404,11 +2409,16 @@ fn enrichment_chained_member_access() {
         .ir3
         .instructions
         .iter()
-        .filter(|i| matches!(i, Ir3Instruction::GetProperty { .. }))
+        .filter(|i| {
+            matches!(
+                i,
+                Ir3Instruction::GetProperty { .. } | Ir3Instruction::GetPropertyStatic { .. }
+            )
+        })
         .count();
     assert!(
         get_count >= 2,
-        "a.b.c should produce at least 2 GetProperty"
+        "a.b.c should produce at least 2 GetProperty/GetPropertyStatic"
     );
 }
 

@@ -67,6 +67,7 @@ fn opcode_corpus(seed: u32) -> Vec<Ir3Instruction> {
         },
         Jump { target: a },
         JumpIf { cond: a, target: b },
+        JumpIfNot { cond: a, target: b },
         JumpIfNullish { cond: a, target: b },
         Call {
             callee: a,
@@ -80,6 +81,7 @@ fn opcode_corpus(seed: u32) -> Vec<Ir3Instruction> {
             dst: c,
         },
         Return { value: a },
+        ReturnUndefined,
         HostCall {
             capability: CapabilityTag("builtin:\0é🚀".into()),
             args,
@@ -90,14 +92,29 @@ fn opcode_corpus(seed: u32) -> Vec<Ir3Instruction> {
             key: b,
             dst: c,
         },
+        GetPropertyStatic {
+            obj: a,
+            key_pool_index: b,
+            dst: c,
+        },
         SetProperty {
             obj: a,
             key: b,
             val: c,
         },
+        SetPropertyStatic {
+            obj: a,
+            key_pool_index: b,
+            val: c,
+        },
         SetPropertySloppy {
             obj: a,
             key: b,
+            val: c,
+        },
+        SetPropertySloppyStatic {
+            obj: a,
+            key_pool_index: b,
             val: c,
         },
         CreateDataProperty {

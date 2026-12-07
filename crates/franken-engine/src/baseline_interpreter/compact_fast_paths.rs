@@ -66,8 +66,11 @@ pub(super) enum FastOpcode {
     LoadScoped,
     StoreScoped,
     GetProperty,
+    GetPropertyStatic,
     SetProperty,
+    SetPropertyStatic,
     SetPropertySloppy,
+    SetPropertySloppyStatic,
     NewObject,
     NewArray,
     CreateDataProperty,
@@ -77,6 +80,7 @@ pub(super) enum FastOpcode {
     LoadThis,
     LoadNewTarget,
     Return,
+    ReturnUndefined,
     BeginTry,
     EndTry,
     EnterCatch,
@@ -108,6 +112,7 @@ pub(super) enum FastOpcode {
     Ushr,
     Jump,
     JumpIf,
+    JumpIfNot,
     JumpIfNullish,
     Halt,
 }
@@ -190,7 +195,10 @@ const fn fast_op_budget_weight(opcode: FastOpcode) -> u32 {
     match opcode {
         FastOpcode::LoadName => 3,
         // Plain own-property store = 5; dense array append walks <= 3 prototypes + 3 admits + 1 = 7.
-        FastOpcode::SetProperty | FastOpcode::SetPropertySloppy => 8,
+        FastOpcode::SetProperty
+        | FastOpcode::SetPropertySloppy
+        | FastOpcode::SetPropertyStatic
+        | FastOpcode::SetPropertySloppyStatic => 8,
         _ => 1,
     }
 }
@@ -254,12 +262,48 @@ fn compile_fast_instruction(instruction: &Ir3Instruction) -> Option<FastOp> {
         Ir3Instruction::GetProperty { obj, key, dst } => {
             FastOp::with_binary(Op::GetProperty, *dst, *obj, *key)
         }
+        Ir3Instruction::GetPropertyStatic {
+            obj,
+            key_pool_index,
+            dst,
+        } => Some(FastOp::new(
+            Op::GetPropertyStatic,
+            0,
+            u16::try_from(*dst).ok()?,
+            u16::try_from(*obj).ok()?,
+            0,
+            u64::from(*key_pool_index),
+        )),
         Ir3Instruction::SetProperty { obj, key, val } => {
             FastOp::with_binary(Op::SetProperty, *obj, *key, *val)
         }
+        Ir3Instruction::SetPropertyStatic {
+            obj,
+            key_pool_index,
+            val,
+        } => Some(FastOp::new(
+            Op::SetPropertyStatic,
+            0,
+            u16::try_from(*obj).ok()?,
+            0,
+            u16::try_from(*val).ok()?,
+            u64::from(*key_pool_index),
+        )),
         Ir3Instruction::SetPropertySloppy { obj, key, val } => {
             FastOp::with_binary(Op::SetPropertySloppy, *obj, *key, *val)
         }
+        Ir3Instruction::SetPropertySloppyStatic {
+            obj,
+            key_pool_index,
+            val,
+        } => Some(FastOp::new(
+            Op::SetPropertySloppyStatic,
+            0,
+            u16::try_from(*obj).ok()?,
+            0,
+            u16::try_from(*val).ok()?,
+            u64::from(*key_pool_index),
+        )),
         Ir3Instruction::NewObject { dst } => FastOp::with_dst(Op::NewObject, *dst, 0),
         Ir3Instruction::NewArray { dst } => FastOp::with_dst(Op::NewArray, *dst, 0),
         Ir3Instruction::CreateDataProperty { obj, key, val } => {
@@ -304,6 +348,7 @@ fn compile_fast_instruction(instruction: &Ir3Instruction) -> Option<FastOp> {
             0,
             0,
         )),
+        Ir3Instruction::ReturnUndefined => Some(FastOp::new(Op::ReturnUndefined, 0, 0, 0, 0, 0)),
         Ir3Instruction::BeginTry {
             catch_target,
             finally_target,
@@ -356,6 +401,14 @@ fn compile_fast_instruction(instruction: &Ir3Instruction) -> Option<FastOp> {
         }
         Ir3Instruction::JumpIf { cond, target } => Some(FastOp::new(
             Op::JumpIf,
+            0,
+            0,
+            u16::try_from(*cond).ok()?,
+            0,
+            u64::from(*target),
+        )),
+        Ir3Instruction::JumpIfNot { cond, target } => Some(FastOp::new(
+            Op::JumpIfNot,
             0,
             0,
             u16::try_from(*cond).ok()?,
@@ -419,11 +472,13 @@ pub(super) fn compile_fast_program(
                 }
                 Ir3Instruction::Jump { .. }
                 | Ir3Instruction::JumpIf { .. }
+                | Ir3Instruction::JumpIfNot { .. }
                 | Ir3Instruction::JumpIfNullish { .. }
                 | Ir3Instruction::Call { .. }
                 | Ir3Instruction::CallMethod { .. }
                 | Ir3Instruction::Construct { .. }
                 | Ir3Instruction::Return { .. }
+                | Ir3Instruction::ReturnUndefined
                 | Ir3Instruction::Throw { .. }
                 | Ir3Instruction::Halt
                 | Ir3Instruction::BeginTry { .. }
@@ -445,6 +500,7 @@ pub(super) fn compile_fast_program(
                 | Ir3Instruction::LoadName { dst: d, .. }
                 | Ir3Instruction::LoadScoped { dst: d, .. }
                 | Ir3Instruction::GetProperty { dst: d, .. }
+                | Ir3Instruction::GetPropertyStatic { dst: d, .. }
                 | Ir3Instruction::Add { dst: d, .. }
                 | Ir3Instruction::Sub { dst: d, .. }
                 | Ir3Instruction::Mul { dst: d, .. }
@@ -612,6 +668,7 @@ fn compute_reachable_instructions(module: &Ir3Module) -> Vec<bool> {
         match &module.instructions[u] {
             Ir3Instruction::Jump { target } => push_edge(*target as usize),
             Ir3Instruction::JumpIf { target, .. }
+            | Ir3Instruction::JumpIfNot { target, .. }
             | Ir3Instruction::JumpIfNullish { target, .. } => {
                 push_edge(*target as usize);
                 if let Some(next) = u.checked_add(1) {
@@ -639,6 +696,7 @@ fn compute_reachable_instructions(module: &Ir3Module) -> Vec<bool> {
             }
             Ir3Instruction::Halt
             | Ir3Instruction::Return { .. }
+            | Ir3Instruction::ReturnUndefined
             | Ir3Instruction::Throw { .. }
             | Ir3Instruction::AsyncReturn { .. }
             | Ir3Instruction::AsyncThrow { .. } => {}
@@ -681,12 +739,15 @@ fn compute_fast_tarjan_loop_quanta(
             continue;
         }
         let edges = match op.opcode {
-            FastOpcode::Baseline | FastOpcode::Halt | FastOpcode::Return => [None, None],
+            FastOpcode::Baseline
+            | FastOpcode::Halt
+            | FastOpcode::Return
+            | FastOpcode::ReturnUndefined => [None, None],
             FastOpcode::Jump => {
                 let t = usize::try_from(op.payload).ok().filter(|&t| t < n);
                 [t, None]
             }
-            FastOpcode::JumpIf | FastOpcode::JumpIfNullish => {
+            FastOpcode::JumpIf | FastOpcode::JumpIfNot | FastOpcode::JumpIfNullish => {
                 let t = usize::try_from(op.payload).ok().filter(|&t| t < n);
                 let f = u.checked_add(1).filter(|&f| f < n);
                 if t == f { [t, None] } else { [t, f] }
@@ -797,7 +858,10 @@ fn compute_fast_tarjan_loop_quanta(
             if comp.iter().any(|&v| {
                 matches!(
                     ops[v].opcode,
-                    FastOpcode::Baseline | FastOpcode::Halt | FastOpcode::Return
+                    FastOpcode::Baseline
+                        | FastOpcode::Halt
+                        | FastOpcode::Return
+                        | FastOpcode::ReturnUndefined
                 )
             }) {
                 if comp.len() > 1 {
@@ -3630,17 +3694,21 @@ impl InterpreterCore {
                     specialized_ops += 1;
                     ip += 1;
                 }
-                Op::Return => {
+                Op::Return | Op::ReturnUndefined => {
                     if fast_frames.is_empty() {
                         break;
                     }
+                    let is_undef = op.opcode == Op::ReturnUndefined;
                     let val_reg = usize::from(op.lhs);
-                    if val_reg >= frame_limit {
+                    if !is_undef && val_reg >= frame_limit {
                         break;
                     }
-                    if let Some(raw_sc) =
+                    let fast_scalar = if is_undef {
+                        Some(FastScalar::Undefined)
+                    } else {
                         FastScalar::from_value(&self.registers.value[base + val_reg])
-                    {
+                    };
+                    if let Some(raw_sc) = fast_scalar {
                         let frame = fast_frames.pop().expect("fast_frames checked non-empty");
                         let ret_sc = match frame.construct_this {
                             Some(this_id) if !raw_sc.is_object_like() => {
@@ -3723,11 +3791,15 @@ impl InterpreterCore {
                         }
                     }
                 }
-                Op::GetProperty => {
+                Op::GetProperty | Op::GetPropertyStatic => {
+                    let is_static = op.opcode == Op::GetPropertyStatic;
                     let dst = usize::from(op.dst);
                     let obj_reg = usize::from(op.lhs);
                     let key_reg = usize::from(op.rhs);
-                    if dst >= frame_limit || obj_reg >= frame_limit || key_reg >= frame_limit {
+                    if dst >= frame_limit
+                        || obj_reg >= frame_limit
+                        || (!is_static && key_reg >= frame_limit)
+                    {
                         break;
                     }
                     // Commit the read's evidence only after its register write.
@@ -3740,8 +3812,22 @@ impl InterpreterCore {
                         _ => break,
                     };
                     if let Some(oid) = obj_kind {
-                        let key_val = &self.registers.value[base + key_reg];
-                        if let Value::Str(key_str) = key_val {
+                        let static_key = if is_static {
+                            let Some(s) = module.constant_pool.get(op.payload as usize) else {
+                                break;
+                            };
+                            Some(s)
+                        } else {
+                            None
+                        };
+                        let key_str_opt = match static_key {
+                            Some(s) => Some(s),
+                            None => match &self.registers.value[base + key_reg] {
+                                Value::Str(s) => Some(s),
+                                _ => None,
+                            },
+                        };
+                        if let Some(key_str) = key_str_opt {
                             let ic_slot = &mut ic_table.slots[ip];
                             let obj_and_shape = self.heap.value.get_with_shape(oid.0 as usize);
                             let closure_meta = &self.closure_method_metadata;
@@ -4063,7 +4149,10 @@ impl InterpreterCore {
                             tier_i_ops += 1;
                             specialized_ops += 1;
                             ip += 1;
-                        } else if let Some(idx) = numeric_array_index(key_val) {
+                        } else if !is_static
+                            && let Some(idx) =
+                                numeric_array_index(&self.registers.value[base + key_reg])
+                        {
                             enum IndexReadVal {
                                 Scalar(FastScalar),
                                 Any(Value),
@@ -4163,8 +4252,16 @@ impl InterpreterCore {
                         }
                     } else {
                         // Value::Str property access: `.length` and `String.prototype` methods.
-                        let Value::Str(ref key_js) = self.registers.value[base + key_reg] else {
-                            break;
+                        let key_js = if is_static {
+                            let Some(s) = module.constant_pool.get(op.payload as usize) else {
+                                break;
+                            };
+                            s
+                        } else {
+                            let Value::Str(ref s) = self.registers.value[base + key_reg] else {
+                                break;
+                            };
+                            s
                         };
                         if key_js.as_str() == Some("length") {
                             let Value::Str(ref s) = self.registers.value[base + obj_reg] else {
@@ -4282,18 +4379,42 @@ impl InterpreterCore {
                     }
                     self.nondeterminism_trace.deterministic_witness = read_witness;
                 }
-                Op::SetProperty | Op::SetPropertySloppy => {
+                Op::SetProperty
+                | Op::SetPropertySloppy
+                | Op::SetPropertyStatic
+                | Op::SetPropertySloppyStatic => {
+                    let is_static = matches!(
+                        op.opcode,
+                        Op::SetPropertyStatic | Op::SetPropertySloppyStatic
+                    );
                     let obj_reg = usize::from(op.dst);
                     let key_reg = usize::from(op.lhs);
                     let val_reg = usize::from(op.rhs);
-                    if obj_reg >= frame_limit || key_reg >= frame_limit || val_reg >= frame_limit {
+                    if obj_reg >= frame_limit
+                        || val_reg >= frame_limit
+                        || (!is_static && key_reg >= frame_limit)
+                    {
                         break;
                     }
                     let Value::Object(oid) = self.registers.value[base + obj_reg] else {
                         break;
                     };
-                    let key_val = &self.registers.value[base + key_reg];
-                    if let Value::Str(key_str) = key_val {
+                    let static_key = if is_static {
+                        let Some(s) = module.constant_pool.get(op.payload as usize) else {
+                            break;
+                        };
+                        Some(s)
+                    } else {
+                        None
+                    };
+                    let key_str_opt = match static_key {
+                        Some(s) => Some(s),
+                        None => match &self.registers.value[base + key_reg] {
+                            Value::Str(s) => Some(s),
+                            _ => None,
+                        },
+                    };
+                    if let Some(key_str) = key_str_opt {
                         let ic_slot = &mut ic_table.slots[ip];
                         enum PropStoreFastHit {
                             Write(usize),
@@ -4546,7 +4667,10 @@ impl InterpreterCore {
                                 }
                             }
                         }
-                    } else if let Some(idx) = numeric_array_index(key_val) {
+                    } else if !is_static
+                        && let Some(idx) =
+                            numeric_array_index(&self.registers.value[base + key_reg])
+                    {
                         let outcome =
                             match self.heap.value.overwrite_plain_dense_index_ref_if_shape(
                                 oid.0 as usize,
@@ -5746,6 +5870,21 @@ impl InterpreterCore {
                         ip += 1;
                     }
                 }
+                Op::JumpIfNot => {
+                    let cond = usize::from(op.lhs);
+                    if cond >= frame_limit {
+                        break;
+                    }
+                    let taken = !self.registers.value[base + cond].is_truthy();
+                    exec_ticks += 1;
+                    tier_i_ops += 1;
+                    specialized_ops += 1;
+                    if taken {
+                        handle_jump!(op.payload as usize);
+                    } else {
+                        ip += 1;
+                    }
+                }
                 Op::JumpIfNullish => {
                     let cond = usize::from(op.lhs);
                     if cond >= frame_limit {
@@ -5930,11 +6069,12 @@ impl InterpreterCore {
                         && usize::from(op.rhs) < frame_size
                 }
                 Op::Return => usize::from(op.lhs) < frame_size,
+                Op::ReturnUndefined => true,
                 Op::Jump => {
                     let target = op.payload as usize;
                     target >= start && target < end
                 }
-                Op::JumpIf | Op::JumpIfNullish => {
+                Op::JumpIf | Op::JumpIfNot | Op::JumpIfNullish => {
                     let target = op.payload as usize;
                     target >= start && target < end && usize::from(op.lhs) < frame_size
                 }
@@ -6072,11 +6212,12 @@ impl InterpreterCore {
                         && usize::from(op.rhs) < frame_size
                 }
                 Op::Return => usize::from(op.lhs) < frame_size,
+                Op::ReturnUndefined => true,
                 Op::Jump => {
                     let target = op.payload as usize;
                     target >= start && target < end
                 }
-                Op::JumpIf | Op::JumpIfNullish => {
+                Op::JumpIf | Op::JumpIfNot | Op::JumpIfNullish => {
                     let target = op.payload as usize;
                     target >= start && target < end && usize::from(op.lhs) < frame_size
                 }
@@ -6626,6 +6767,17 @@ impl InterpreterCore {
                                             rel_ip += 1;
                                         }
                                     }
+                                    Op::JumpIfNot => {
+                                        if !local_regs[usize::from(op.lhs)].is_truthy() {
+                                            let target = (op.payload as usize) - start;
+                                            if target < rel_ip {
+                                                break;
+                                            }
+                                            rel_ip = target;
+                                        } else {
+                                            rel_ip += 1;
+                                        }
+                                    }
                                     Op::JumpIfNullish => {
                                         if local_regs[usize::from(op.lhs)].is_nullish() {
                                             let target = (op.payload as usize) - start;
@@ -6639,6 +6791,10 @@ impl InterpreterCore {
                                     }
                                     Op::Return => {
                                         ret_val = Some(local_regs[usize::from(op.lhs)]);
+                                        break;
+                                    }
+                                    Op::ReturnUndefined => {
+                                        ret_val = Some(LeafScalar::Undefined);
                                         break;
                                     }
                                     _ => break,
@@ -9102,8 +9258,14 @@ mod tests {
         let mut cfg = InterpreterConfig::quickjs_defaults();
         cfg.instruction_budget = 2_000_000;
         cfg.checkpoint_density = 500;
-        cfg.cancellation_token = Some(crate::checkpoint::CancellationToken::new());
         cfg.granted_capabilities = test_capabilities();
+
+        let mut tier_i_no_cp = InterpreterCore::new(cfg.clone(), "wave16b-no-cp-i");
+        let no_cp_res = tier_i_no_cp
+            .execute_with_trace_handoff(&module, Some(&prog), TraceHandoff::RetainInCore)
+            .expect("Tier-I without checkpoint guard succeeds");
+
+        cfg.cancellation_token = Some(crate::checkpoint::CancellationToken::new());
 
         let mut tier_r = InterpreterCore::new(cfg.clone(), "wave16b-cp-r");
         let r_res = tier_r
@@ -9115,18 +9277,20 @@ mod tests {
             .expect("Tier-I succeeds");
 
         assert_eq!(i_res.value, r_res.value);
+        assert_eq!(i_res.value, no_cp_res.value);
         assert_eq!(i_res.instructions_executed, r_res.instructions_executed);
         assert_eq!(
             tier_i.estimated_memory_bytes(),
             tier_r.estimated_memory_bytes()
         );
         assert_eq!(tier_i.nondeterminism_trace, tier_r.nondeterminism_trace);
-        // Without false checkpoint ejections, ~1,499 of 1,500 iterations (~53.9k ops)
-        // execute inside Tier-I; false ejections every 500 ticks would drop >2,000 ops.
-        assert!(
-            tier_i.tier_i_specialized_instructions_executed >= 52_500,
-            "uncancelled checkpoint guard must not eject hoisted callee loops to Tier-R (specialized={})",
-            tier_i.tier_i_specialized_instructions_executed
+        // Without false checkpoint ejections, an uncancelled checkpoint guard
+        // executes the exact same Tier-I specialized op count as no guard.
+        assert!(tier_i_no_cp.tier_i_specialized_instructions_executed > 0);
+        assert_eq!(
+            tier_i.tier_i_specialized_instructions_executed,
+            tier_i_no_cp.tier_i_specialized_instructions_executed,
+            "uncancelled checkpoint guard must not eject hoisted callee loops to Tier-R"
         );
 
         // Cancelled token still halts execution cleanly.
@@ -9139,8 +9303,108 @@ mod tests {
             .execute_with_trace_handoff(&module, Some(&prog), TraceHandoff::RetainInCore)
             .expect_err("cancelled token must halt execution");
         assert!(
-            matches!(cancel_err, InterpreterError::Cancelled),
+            matches!(cancel_err, super::InterpreterError::Cancelled),
             "expected Cancelled error, got {cancel_err:?}"
+        );
+    }
+
+    #[test]
+    fn tier_i_static_property_jump_if_not_and_return_undefined_match_tier_r() {
+        let src = r#"
+            function Box(x) {
+                this.v = x;
+                if (x < 0) return;
+            }
+            function step(box, i) {
+                'use strict';
+                if (i < 500) {
+                    box.v = box.v + 1;
+                    return;
+                }
+                box.v = box.v + 2;
+            }
+            let total = 0;
+            let i = 0;
+            while (i < 1000) {
+                let b = new Box(i);
+                step(b, i);
+                total = total + b.v;
+                i = i + 1;
+            }
+            total
+        "#;
+        let tree = CanonicalEs2020Parser
+            .parse(src, ParseGoal::Script)
+            .expect("parse");
+        let ir0 = crate::ir_contract::Ir0Module::from_syntax_tree(tree, "static_ops_tier1.js");
+        let ctx = LoweringContext::new("trace-static-t1", "dec-static-t1", "pol-static-t1");
+        let module = lower_ir0_to_ir3(&ir0, &ctx).expect("lower").ir3;
+        assert!(
+            module
+                .instructions
+                .iter()
+                .any(|i| matches!(i, Ir3Instruction::GetPropertyStatic { .. })),
+            "fixture must emit GetPropertyStatic"
+        );
+        assert!(
+            module
+                .instructions
+                .iter()
+                .any(|i| matches!(i, Ir3Instruction::SetPropertyStatic { .. })),
+            "fixture must emit SetPropertyStatic"
+        );
+        assert!(
+            module
+                .instructions
+                .iter()
+                .any(|i| matches!(i, Ir3Instruction::SetPropertySloppyStatic { .. })),
+            "fixture must emit SetPropertySloppyStatic"
+        );
+        assert!(
+            module
+                .instructions
+                .iter()
+                .any(|i| matches!(i, Ir3Instruction::JumpIfNot { .. })),
+            "fixture must emit JumpIfNot"
+        );
+        assert!(
+            module
+                .instructions
+                .iter()
+                .any(|i| matches!(i, Ir3Instruction::ReturnUndefined)),
+            "fixture must emit ReturnUndefined"
+        );
+
+        let prog = CompactTier1Program::compile(&module);
+        let mut cfg = InterpreterConfig::quickjs_defaults();
+        cfg.instruction_budget = 2_000_000;
+        cfg.granted_capabilities = test_capabilities();
+
+        let mut tier_r = InterpreterCore::new(cfg.clone(), "static-ops-r");
+        let r_res = tier_r
+            .execute_with_trace_handoff(&module, None, TraceHandoff::RetainInCore)
+            .expect("Tier-R succeeds");
+        let mut tier_i = InterpreterCore::new(cfg, "static-ops-i");
+        let i_res = tier_i
+            .execute_with_trace_handoff(&module, Some(&prog), TraceHandoff::RetainInCore)
+            .expect("Tier-I succeeds");
+
+        assert_eq!(i_res.value, Value::Int(501_000));
+        assert_eq!(i_res.value, r_res.value);
+        assert_eq!(i_res.instructions_executed, r_res.instructions_executed);
+        assert_eq!(
+            tier_i.estimated_memory_bytes(),
+            tier_r.estimated_memory_bytes()
+        );
+        assert_eq!(
+            tier_i.estimated_memory_bytes(),
+            tier_i.recompute_estimated_memory_bytes()
+        );
+        assert_eq!(tier_i.nondeterminism_trace, tier_r.nondeterminism_trace);
+        assert!(
+            tier_i.tier_i_specialized_instructions_executed >= 20_000,
+            "expected >= 20_000 Tier-I specialized ops, got {}",
+            tier_i.tier_i_specialized_instructions_executed
         );
     }
 }

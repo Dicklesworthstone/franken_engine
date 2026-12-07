@@ -96,9 +96,51 @@ fn a_loop_runs_no_constant_load() {
         body[..entry]
             .iter()
             .any(|instruction| matches!(instruction, Ir3Instruction::LoadInt { value: 2, .. }))
-            && body[..entry]
+            && body[entry..=back_edge]
+                .iter()
+                .any(|instruction| matches!(instruction, Ir3Instruction::GetPropertyStatic { .. }))
+            && !body
                 .iter()
                 .any(|instruction| matches!(instruction, Ir3Instruction::LoadStr { .. })),
-        "the `2` and the key `k` are loaded before the loop: {body:?}"
+        "the `2` is hoisted before the loop and `o.k` uses GetPropertyStatic with no LoadStr: {body:?}"
+    );
+
+    // Non-key string literals inside loops are still hoisted before the loop.
+    let str_tree = CanonicalEs2020Parser
+        .parse(
+            "function g(s, n) { let t = 0; for (let i = 0; i < n; i++) { if (s === 'k') t++; } return t; }",
+            ParseGoal::Script,
+        )
+        .expect("fixture should parse");
+    let str_ir0 = Ir0Module::from_syntax_tree(str_tree, "loop_constant_hoisting_str.js");
+    let str_ir1 = lower_ir0_to_ir1(&str_ir0).expect("IR0->IR1").module;
+    let str_ir2 = lower_ir1_to_ir2(&str_ir1).expect("IR1->IR2").module;
+    let str_body: Vec<_> = lower_ir2_to_ir3(&str_ir2)
+        .expect("IR2->IR3")
+        .module
+        .instructions
+        .into_iter()
+        .skip_while(|instruction| !matches!(instruction, Ir3Instruction::Halt))
+        .skip(1)
+        .collect();
+    let str_entry = str_body
+        .iter()
+        .position(|instruction| matches!(instruction, Ir3Instruction::Jump { .. }))
+        .expect("the string loop's entry jump");
+    let str_back_edge = str_body
+        .iter()
+        .rposition(|instruction| matches!(instruction, Ir3Instruction::JumpIf { .. }))
+        .expect("the string loop's back edge");
+    assert!(
+        !str_body[str_entry..=str_back_edge]
+            .iter()
+            .any(is_constant_load),
+        "no constant load inside string-literal loop: {str_body:?}"
+    );
+    assert!(
+        str_body[..str_entry]
+            .iter()
+            .any(|instruction| matches!(instruction, Ir3Instruction::LoadStr { .. })),
+        "the string literal `'k'` is hoisted before the loop: {str_body:?}"
     );
 }

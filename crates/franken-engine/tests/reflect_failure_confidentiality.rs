@@ -563,7 +563,12 @@ fn nested_implicit_prototype_strict_write(
     let outer_write = module
         .instructions
         .iter_mut()
-        .find(|instruction| matches!(instruction, Ir3Instruction::SetProperty { .. }))
+        .find(|instruction| {
+            matches!(
+                instruction,
+                Ir3Instruction::SetProperty { .. } | Ir3Instruction::SetPropertyStatic { .. }
+            )
+        })
         .expect("the strict fixture has one direct write");
     *outer_write = Ir3Instruction::SetProperty {
         obj: 10,

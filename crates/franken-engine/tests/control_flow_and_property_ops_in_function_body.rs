@@ -101,12 +101,13 @@ fn test_optional_chaining_in_function_body() {
         "Function body should contain JumpIfNullish instruction for optional chaining"
     );
 
-    // Should also contain GetProperty for the actual property access
+    // Should also contain GetProperty / GetPropertyStatic for the actual property access
     assert!(
-        instructions
-            .iter()
-            .any(|instr| matches!(instr, Ir3Instruction::GetProperty { .. })),
-        "Function body should contain GetProperty instruction for property access"
+        instructions.iter().any(|instr| matches!(
+            instr,
+            Ir3Instruction::GetProperty { .. } | Ir3Instruction::GetPropertyStatic { .. }
+        )),
+        "Function body should contain GetProperty/GetPropertyStatic instruction for property access"
     );
 }
 
@@ -297,12 +298,13 @@ fn test_delete_nested_property() {
         "Function body should contain DeleteProperty instruction for nested delete"
     );
 
-    // Should also contain GetProperty instruction for accessing the nested object
+    // Should also contain GetProperty / GetPropertyStatic for accessing the nested object
     assert!(
-        instructions
-            .iter()
-            .any(|instr| matches!(instr, Ir3Instruction::GetProperty { .. })),
-        "Function body should contain GetProperty instruction for nested object access"
+        instructions.iter().any(|instr| matches!(
+            instr,
+            Ir3Instruction::GetProperty { .. } | Ir3Instruction::GetPropertyStatic { .. }
+        )),
+        "Function body should contain GetProperty/GetPropertyStatic instruction for nested object access"
     );
 }
 

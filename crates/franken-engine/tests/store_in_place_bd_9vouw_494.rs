@@ -196,10 +196,18 @@ fn a_method_call_compound_writes_its_binding_in_place() {
     // copy between the store and the GetProperty.
     let get = body
         .iter()
-        .position(|instruction| matches!(instruction, Ir3Instruction::GetProperty { .. }))
+        .position(|instruction| {
+            matches!(
+                instruction,
+                Ir3Instruction::GetProperty { .. } | Ir3Instruction::GetPropertyStatic { .. }
+            )
+        })
         .expect("the method lookup");
-    let Ir3Instruction::GetProperty { obj, .. } = body[get] else {
-        unreachable!()
+    let obj = match body[get] {
+        Ir3Instruction::GetProperty { obj, .. } | Ir3Instruction::GetPropertyStatic { obj, .. } => {
+            obj
+        }
+        _ => unreachable!(),
     };
     let receiver_store = body[..get]
         .iter()

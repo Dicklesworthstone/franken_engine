@@ -210,6 +210,7 @@ fn instruction<S: CanonicalSink>(writer: &mut CanonicalWriter<S>, instruction: &
         Move { dst, src } => copied!("move", dst, src),
         Jump { target } => copied!("jump", target),
         JumpIf { cond, target } => copied!("jump_if", cond, target),
+        JumpIfNot { cond, target } => copied!("jump_if_not", cond, target),
         JumpIfNullish { cond, target } => copied!("jump_if_nullish", cond, target),
         Call { callee, args, dst } => copied!("call", callee, args, dst),
         CallMethod {
@@ -221,6 +222,7 @@ fn instruction<S: CanonicalSink>(writer: &mut CanonicalWriter<S>, instruction: &
             copied!("call_method", receiver, callee, args, dst)
         }
         Return { value } => copied!("return", value),
+        ReturnUndefined => copied!("return_undefined"),
         HostCall {
             capability,
             args,
@@ -234,8 +236,23 @@ fn instruction<S: CanonicalSink>(writer: &mut CanonicalWriter<S>, instruction: &
             )
         }
         GetProperty { obj, key, dst } => copied!("get_property", obj, key, dst),
+        GetPropertyStatic {
+            obj,
+            key_pool_index,
+            dst,
+        } => copied!("get_property_static", obj, key_pool_index, dst),
         SetProperty { obj, key, val } => copied!("set_property", obj, key, val),
+        SetPropertyStatic {
+            obj,
+            key_pool_index,
+            val,
+        } => copied!("set_property_static", obj, key_pool_index, val),
         SetPropertySloppy { obj, key, val } => copied!("set_property_sloppy", obj, key, val),
+        SetPropertySloppyStatic {
+            obj,
+            key_pool_index,
+            val,
+        } => copied!("set_property_sloppy_static", obj, key_pool_index, val),
         CreateDataProperty { obj, key, val } => copied!("create_data_property", obj, key, val),
         DefineAccessor {
             obj,

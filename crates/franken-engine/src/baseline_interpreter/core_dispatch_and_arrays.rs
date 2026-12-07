@@ -13478,13 +13478,20 @@ impl InterpreterCore {
                     // original value and label; route that completion here so
                     // every instruction observes the enclosing catch/finally.
                     if self.pending_exception.is_some()
-                        && let Ok(Ir3Instruction::GetProperty { obj, key, .. }) =
-                            Self::instruction_with_trampoline(module, trampoline, self.ip)
+                        && let Some(operands) =
+                            match Self::instruction_with_trampoline(module, trampoline, self.ip) {
+                                Ok(Ir3Instruction::GetProperty { obj, key, .. }) => {
+                                    Some(self.binary_operation_label(*obj, *key)?)
+                                }
+                                Ok(Ir3Instruction::GetPropertyStatic { obj, .. }) => {
+                                    Some(self.unary_operation_label(*obj)?)
+                                }
+                                _ => None,
+                            }
                     {
                         // A sealed Proxy invariant error also reveals the
                         // selected receiver and key. Their operand labels live
                         // in dispatch locals, outside the callback's scope.
-                        let operands = self.binary_operation_label(*obj, *key)?;
                         let bytes = Self::estimate_label_bytes(&operands);
                         self.json_reserve_temporary(bytes)?;
                         let joined = self.join_pending_exception_label(&operands);
@@ -13912,10 +13919,15 @@ impl InterpreterCore {
 
                     self.ip = target_ip;
                 }
-                Ir3Instruction::JumpIf { cond, target } => {
+                Ir3Instruction::JumpIf { cond, target }
+                | Ir3Instruction::JumpIfNot { cond, target } => {
+                    let invert = matches!(
+                        Self::instruction_with_trampoline(module, trampoline, self.ip),
+                        Ok(Ir3Instruction::JumpIfNot { .. })
+                    );
                     self.push_branch_pc_label_if_tainted(module, cond)?;
                     let val = self.read_reg(cond)?;
-                    if val.is_truthy() {
+                    if val.is_truthy() ^ invert {
                         let target_ip = target as usize;
 
                         // JIT: Record loop iteration if this is a backedge (backward jump)
@@ -15295,10 +15307,16 @@ impl InterpreterCore {
 
                     self.ip = func.entry as usize;
                 }
-                Ir3Instruction::Return { value } => {
-                    let return_val = self.read_reg(value)?;
-                    let mut return_label =
-                        self.clone_register_label_with_temporary_budget(value)?;
+                ret_instruction @ (Ir3Instruction::Return { .. }
+                | Ir3Instruction::ReturnUndefined) => {
+                    let (return_val, mut return_label) = match ret_instruction {
+                        Ir3Instruction::Return { value } => (
+                            self.read_reg(value)?,
+                            self.clone_register_label_with_temporary_budget(value)?,
+                        ),
+                        Ir3Instruction::ReturnUndefined => (Value::Undefined, Label::Public),
+                        _ => unreachable!(),
+                    };
                     if let Some(context) = self.active_execution_context_label().cloned() {
                         return_label =
                             self.join_owned_label_with_temporary_budget(return_label, &context)?;
@@ -15526,14 +15544,38 @@ impl InterpreterCore {
                     self.register_module_export_exact_labeled(export_name.clone(), value, label)?;
                     self.ip += 1;
                 }
-                Ir3Instruction::GetProperty { obj, key, dst } => {
+                get_instruction @ (Ir3Instruction::GetProperty { .. }
+                | Ir3Instruction::GetPropertyStatic { .. }) => {
+                    let (obj, key_reg, dst, key_val) = match get_instruction {
+                        Ir3Instruction::GetProperty { obj, key, dst } => {
+                            (obj, Some(key), dst, self.read_reg(key)?)
+                        }
+                        Ir3Instruction::GetPropertyStatic {
+                            obj,
+                            key_pool_index,
+                            dst,
+                        } => {
+                            let key_str = module
+                                .constant_pool
+                                .get(key_pool_index as usize)
+                                .ok_or(InterpreterError::StringPoolOutOfBounds {
+                                    index: key_pool_index,
+                                    pool_size: module.constant_pool.len() as u32,
+                                })?
+                                .clone();
+                            (obj, None, dst, Value::Str(key_str))
+                        }
+                        _ => unreachable!(),
+                    };
                     let obj_val = self.read_reg(obj)?;
-                    let key_val = self.read_reg(key)?;
                     // ES2022 `o.#x` (PrivateGet): never a property lookup, so
                     // no prototype walk, Proxy trap or property hook.
                     if let Some(name) = self.class_private_name_key(&key_val) {
                         let (value, value_label) = self.private_get(module, &obj_val, name)?;
-                        let mut label = self.binary_operation_label(obj, key)?;
+                        let mut label = match key_reg {
+                            Some(key) => self.binary_operation_label(obj, key)?,
+                            None => self.unary_operation_label(obj)?,
+                        };
                         label = self.join_owned_label_with_temporary_budget(label, &value_label)?;
                         if let Value::Closure(closure_id) = &value
                             && let Some(method) = self.closure_method_metadata.get(closure_id)
@@ -15575,7 +15617,10 @@ impl InterpreterCore {
                     }
 
                     self.legacy_regexp_read_label = None;
-                    let mut result_label = self.binary_operation_label(obj, key)?;
+                    let mut result_label = match key_reg {
+                        Some(key) => self.binary_operation_label(obj, key)?,
+                        None => self.unary_operation_label(obj)?,
+                    };
                     if property_key.as_str() == Some("prototype")
                         && let Some((_, label)) =
                             self.constructor_prototype_override(module, &obj_val)?
@@ -16184,13 +16229,45 @@ impl InterpreterCore {
                     }
                     self.ip += 1;
                 }
-                set_instruction @ (Ir3Instruction::SetProperty { obj, key, val }
-                | Ir3Instruction::SetPropertySloppy { obj, key, val }) => {
+                set_instruction @ (Ir3Instruction::SetProperty { .. }
+                | Ir3Instruction::SetPropertySloppy { .. }
+                | Ir3Instruction::SetPropertyStatic { .. }
+                | Ir3Instruction::SetPropertySloppyStatic { .. }) => {
                     // bd-9vouw.146: PutValue throws for a write that [[Set]]
                     // rejects only in strict code (ES2020 6.2.4.9 step 6.d).
-                    let strict = matches!(set_instruction, Ir3Instruction::SetProperty { .. });
+                    let strict = matches!(
+                        set_instruction,
+                        Ir3Instruction::SetProperty { .. }
+                            | Ir3Instruction::SetPropertyStatic { .. }
+                    );
+                    let (obj, key_reg, val, key_val) = match set_instruction {
+                        Ir3Instruction::SetProperty { obj, key, val }
+                        | Ir3Instruction::SetPropertySloppy { obj, key, val } => {
+                            (obj, Some(key), val, self.read_reg(key)?)
+                        }
+                        Ir3Instruction::SetPropertyStatic {
+                            obj,
+                            key_pool_index,
+                            val,
+                        }
+                        | Ir3Instruction::SetPropertySloppyStatic {
+                            obj,
+                            key_pool_index,
+                            val,
+                        } => {
+                            let key_str = module
+                                .constant_pool
+                                .get(key_pool_index as usize)
+                                .ok_or(InterpreterError::StringPoolOutOfBounds {
+                                    index: key_pool_index,
+                                    pool_size: module.constant_pool.len() as u32,
+                                })?
+                                .clone();
+                            (obj, None, val, Value::Str(key_str))
+                        }
+                        _ => unreachable!(),
+                    };
                     let obj_val = self.read_reg(obj)?;
-                    let key_val = self.read_reg(key)?;
                     // ES2022 `o.#x = v` (PrivateSet). The value keeps its own
                     // label; the write joins into the object's mutation
                     // label as an ordinary store does.
@@ -16198,17 +16275,25 @@ impl InterpreterCore {
                         let set_val = self.read_reg(val)?;
                         let value_label = self.get_register_label(val)?.clone();
                         if let Value::Object(oid) = &obj_val {
-                            let mutation_label = self
-                                .get_register_label(obj)?
-                                .join(self.get_register_label(key)?)
-                                .join(self.get_register_label(val)?);
+                            let mut mutation_label =
+                                self.get_register_label(obj)?
+                                    .join(key_reg.map_or(Ok(&Label::Public), |k| {
+                                        self.get_register_label(k)
+                                    })?)
+                                    .join(self.get_register_label(val)?);
+                            if let Some(ctx) = self.active_execution_context_label() {
+                                mutation_label = mutation_label.join(ctx);
+                            }
                             self.join_object_mutation_label(*oid, &mutation_label)?;
                         }
                         self.private_set(module, &obj_val, name, set_val, value_label)?;
                         self.ip += 1;
                         continue;
                     }
-                    let observation = self.begin_property_write_observation(obj, key, val)?;
+                    let observation = match key_reg {
+                        Some(key) => self.begin_property_write_observation(obj, key, val)?,
+                        None => self.begin_property_observation([obj, val])?,
+                    };
                     let outcome = (|| {
                         let key_val = self.member_key_primitive(module, &obj_val, key_val)?;
                         let property_key = self.executable_property_key_from_value(&key_val);
@@ -16237,7 +16322,9 @@ impl InterpreterCore {
                                 )?;
                                 let mut mutation_label = self
                                     .get_register_label(obj)?
-                                    .join(self.get_register_label(key)?)
+                                    .join(key_reg.map_or(Ok(&Label::Public), |k| {
+                                        self.get_register_label(k)
+                                    })?)
                                     .join(self.get_register_label(val)?);
                                 if let Some(ctx) = self.active_execution_context_label() {
                                     mutation_label = mutation_label.join(ctx);
@@ -16387,7 +16474,9 @@ impl InterpreterCore {
                                 if writable {
                                     let mut label = self
                                         .get_register_label(obj)?
-                                        .join(self.get_register_label(key)?)
+                                        .join(key_reg.map_or(Ok(&Label::Public), |k| {
+                                            self.get_register_label(k)
+                                        })?)
                                         .join(self.get_register_label(val)?);
                                     if let Some(ctx) = self.active_execution_context_label() {
                                         label = label.join(ctx);
@@ -16445,7 +16534,9 @@ impl InterpreterCore {
                                     })?;
                                 let mut mutation_label = self
                                     .get_register_label(obj)?
-                                    .join(self.get_register_label(key)?)
+                                    .join(key_reg.map_or(Ok(&Label::Public), |k| {
+                                        self.get_register_label(k)
+                                    })?)
                                     .join(self.get_register_label(val)?);
                                 if let Some(ctx) = self.active_execution_context_label() {
                                     mutation_label = mutation_label.join(ctx);
@@ -16509,7 +16600,9 @@ impl InterpreterCore {
                                     );
                                 let mut mutation_label = self
                                     .get_register_label(obj)?
-                                    .join(self.get_register_label(key)?)
+                                    .join(key_reg.map_or(Ok(&Label::Public), |k| {
+                                        self.get_register_label(k)
+                                    })?)
                                     .join(self.get_register_label(val)?);
                                 if let Some(ctx) = self.active_execution_context_label() {
                                     mutation_label = mutation_label.join(ctx);
@@ -16535,7 +16628,9 @@ impl InterpreterCore {
                                     );
                                 let mut mutation_label = self
                                     .get_register_label(obj)?
-                                    .join(self.get_register_label(key)?)
+                                    .join(key_reg.map_or(Ok(&Label::Public), |k| {
+                                        self.get_register_label(k)
+                                    })?)
                                     .join(self.get_register_label(val)?);
                                 if let Some(ctx) = self.active_execution_context_label() {
                                     mutation_label = mutation_label.join(ctx);
@@ -16573,10 +16668,12 @@ impl InterpreterCore {
                             }
                         }
                         if let Some(object_id) = binary_object_id {
-                            let mut mutation_label = self
-                                .get_register_label(obj)?
-                                .join(self.get_register_label(key)?)
-                                .join(self.get_register_label(val)?);
+                            let mut mutation_label =
+                                self.get_register_label(obj)?
+                                    .join(key_reg.map_or(Ok(&Label::Public), |k| {
+                                        self.get_register_label(k)
+                                    })?)
+                                    .join(self.get_register_label(val)?);
                             if let Some(ctx) = self.active_execution_context_label() {
                                 mutation_label = mutation_label.join(ctx);
                             }
@@ -19337,6 +19434,19 @@ impl InterpreterCore {
                                     _ => None,
                                 }
                             }
+                            Some(Ir3Instruction::GetPropertyStatic {
+                                obj,
+                                key_pool_index,
+                                dst,
+                            }) if *dst == src => match (
+                                self.read_reg(*obj)?,
+                                module.constant_pool.get(*key_pool_index as usize),
+                            ) {
+                                (Value::Object(namespace), Some(export_name)) => {
+                                    Some((namespace, export_name.clone()))
+                                }
+                                _ => None,
+                            },
                             _ => None,
                         };
                         if let Some((namespace, export_name)) = imported {

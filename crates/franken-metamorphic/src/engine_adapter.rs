@@ -289,7 +289,7 @@ fn patch_eval_completion_value(ir3: &mut Ir3Module) {
         match instr {
             Ir3Instruction::Move { dst, src } if dst == src => continue,
             Ir3Instruction::Halt | Ir3Instruction::Throw { .. } => continue,
-            Ir3Instruction::Return { .. } => continue,
+            Ir3Instruction::Return { .. } | Ir3Instruction::ReturnUndefined => continue,
             _ => {
                 completion_reg = ir3_destination_register(instr);
                 break;
@@ -338,6 +338,7 @@ fn ir3_destination_register(instr: &Ir3Instruction) -> Option<u32> {
         | Ir3Instruction::Void { dst, .. }
         | Ir3Instruction::Move { dst, .. }
         | Ir3Instruction::GetProperty { dst, .. }
+        | Ir3Instruction::GetPropertyStatic { dst, .. }
         | Ir3Instruction::DeleteProperty { dst, .. }
         | Ir3Instruction::ImportModule { dst, .. }
         | Ir3Instruction::NewObject { dst }

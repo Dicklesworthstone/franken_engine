@@ -7955,13 +7955,20 @@ impl ExecutionOrchestrator {
             crate::ir_contract::Ir3Instruction::Move { .. } => "move",
             crate::ir_contract::Ir3Instruction::Jump { .. } => "jump",
             crate::ir_contract::Ir3Instruction::JumpIf { .. } => "jump_if",
+            crate::ir_contract::Ir3Instruction::JumpIfNot { .. } => "jump_if_not",
             crate::ir_contract::Ir3Instruction::JumpIfNullish { .. } => "jump_if_nullish",
             crate::ir_contract::Ir3Instruction::Call { .. } => "call",
             crate::ir_contract::Ir3Instruction::Return { .. } => "return",
+            crate::ir_contract::Ir3Instruction::ReturnUndefined => "return_undefined",
             crate::ir_contract::Ir3Instruction::HostCall { .. } => "host_call",
             crate::ir_contract::Ir3Instruction::GetProperty { .. } => "get_property",
+            crate::ir_contract::Ir3Instruction::GetPropertyStatic { .. } => "get_property_static",
             crate::ir_contract::Ir3Instruction::SetProperty { .. } => "set_property",
+            crate::ir_contract::Ir3Instruction::SetPropertyStatic { .. } => "set_property_static",
             crate::ir_contract::Ir3Instruction::SetPropertySloppy { .. } => "set_property_sloppy",
+            crate::ir_contract::Ir3Instruction::SetPropertySloppyStatic { .. } => {
+                "set_property_sloppy_static"
+            }
             crate::ir_contract::Ir3Instruction::CreateDataProperty { .. } => "create_data_property",
             crate::ir_contract::Ir3Instruction::DefineAccessor { .. } => "define_accessor",
             crate::ir_contract::Ir3Instruction::DefineMethod { .. } => "define_method",
@@ -8078,6 +8085,7 @@ impl ExecutionOrchestrator {
                 }
             }
             crate::ir_contract::Ir3Instruction::JumpIf { target, .. }
+            | crate::ir_contract::Ir3Instruction::JumpIfNot { target, .. }
             | crate::ir_contract::Ir3Instruction::JumpIfNullish { target, .. } => {
                 let target = *target as usize;
                 if next < instruction_count {
@@ -8098,6 +8106,7 @@ impl ExecutionOrchestrator {
                 }
             }
             crate::ir_contract::Ir3Instruction::Return { .. }
+            | crate::ir_contract::Ir3Instruction::ReturnUndefined
             | crate::ir_contract::Ir3Instruction::Halt
             | crate::ir_contract::Ir3Instruction::Throw { .. } => {}
             crate::ir_contract::Ir3Instruction::BeginTry {

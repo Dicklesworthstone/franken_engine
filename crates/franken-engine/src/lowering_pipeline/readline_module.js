@@ -240,28 +240,28 @@
     let firstLine, lines, lineCount = 0;
     let hasFragments = s.head !== undefined || s.pending.length !== 0;
     if (cr === -1 && !hasFragments) {
-      firstLine = lf === start ? '' : sl(text, start, lf);
+      if (lf === start) firstLine = ''; else firstLine = sl(text, start, lf);
       start = lf + 1;
       lf = idx(text, '\n', start);
       if (lf !== -1) {
         lines = fragmentParts();
         do {
-          lines[lineCount] = lf === start ? '' : sl(text, start, lf);
+          if (lf === start) lines[lineCount] = '';
+          else lines[lineCount] = sl(text, start, lf);
           lineCount++;
           start = lf + 1;
           lf = idx(text, '\n', start);
         } while (lf !== -1);
       }
     } else {
+      let at, carriage, line;
       while (lf !== -1 || cr !== -1) {
-        let at, carriage;
         if (cr !== -1 && (lf === -1 || cr < lf)) { at = cr; carriage = true; }
         else { at = lf; carriage = false; }
-        let line;
         if (!hasFragments) {
           // A complete line in this chunk needs no fragment node, batch join
           // or replacement scratch array. Slicing still preserves exact UTF-16.
-          line = at === start ? '' : sl(text, start, at);
+          if (at === start) line = ''; else line = sl(text, start, at);
         } else {
           if (at > start) appendFragment(s, sl(text, start, at));
           line = joinFragments(s);
@@ -323,19 +323,27 @@
     // Do not silently provide line splitting when the caller requested TTY
     // key handling, cursor state, raw mode and history ownership.
     if (terminal) throw unsupported();
-    const delayRaw = opts !== undefined ? opts.crlfDelay : undefined;
-    const delay = delayRaw === undefined ? 100 : +delayRaw;
-    const promptRaw = opts !== undefined ? opts.prompt : undefined;
-    const promptText = promptRaw === undefined ? '> ' : asString(promptRaw);
-    const sigLocal = signal(opts !== undefined ? opts.signal : undefined);
-    initEmitter(this);
-    const self = this, st = create(null);
+    let delay = 100, promptText = '> ', sigLocal;
+    if (opts !== undefined) {
+      const delayRaw = opts.crlfDelay;
+      if (delayRaw !== undefined) {
+        const d = +delayRaw;
+        if (d >= 100) delay = d;
+      }
+      const promptRaw = opts.prompt;
+      if (promptRaw !== undefined) promptText = asString(promptRaw);
+      const sigRaw = opts.signal;
+      if (sigRaw !== undefined) sigLocal = signal(sigRaw);
+    }
+    const self = this;
+    initEmitter(self);
+    const st = create(null);
     // mode: 0 = open, 1 = open after trailing CR, 2 = closed.
     st.fragments = st;
     st.pending = fragmentParts();
     st.uLeft = 16384; st.nStart = 0; st.limit = 63;
     st.mode = 0;
-    st.delay = delay >= 100 ? delay : 100; st.prompt = promptText;
+    st.delay = delay; st.prompt = promptText;
     weakSet(self, st);
     self.input = inp; self.output = output; self.terminal = false;
     self.closed = false; self.paused = false; self.line = '';
@@ -379,17 +387,18 @@
       reg = 0;
       const stream = input;
       const stateRef = s;
+      const callMember = callFn;
       let failed = false, reason;
       if (count >= 1) {
-        try { callFn(stream.removeListener, stream, 'error', onError); }
+        try { callMember(stream.removeListener, stream, 'error', onError); }
         catch (e) { failed = true; reason = e; }
       }
       if (count >= 2) {
-        try { callFn(stream.removeListener, stream, 'data', onData); }
+        try { callMember(stream.removeListener, stream, 'data', onData); }
         catch (e) { if (!failed) { failed = true; reason = e; } }
       }
       if (count >= 3) {
-        try { callFn(stream.removeListener, stream, 'end', onEnd); }
+        try { callMember(stream.removeListener, stream, 'end', onEnd); }
         catch (e) { if (!failed) { failed = true; reason = e; } }
       }
       if (stateRef.dispose !== undefined) {
@@ -399,24 +408,25 @@
       if (failed) throw reason;
     }
     st.detach = removeAll;
+    const callMember = callFn;
     try {
       reg = 1;
-      callFn(inp.on, inp, 'error', onError);
-      if (st.mode === 2) callFn(inp.removeListener, inp, 'error', onError);
+      callMember(inp.on, inp, 'error', onError);
+      if (st.mode === 2) callMember(inp.removeListener, inp, 'error', onError);
       else {
         reg = 2;
-        callFn(inp.on, inp, 'data', onData);
-        if (st.mode === 2) callFn(inp.removeListener, inp, 'data', onData);
+        callMember(inp.on, inp, 'data', onData);
+        if (st.mode === 2) callMember(inp.removeListener, inp, 'data', onData);
         else {
           reg = 3;
-          callFn(inp.on, inp, 'end', onEnd);
-          if (st.mode === 2) callFn(inp.removeListener, inp, 'end', onEnd);
+          callMember(inp.on, inp, 'end', onEnd);
+          if (st.mode === 2) callMember(inp.removeListener, inp, 'end', onEnd);
           else {
             if (sigLocal !== undefined) {
               st.dispose = watch(sigLocal, function () { closeInterfaceState(rl, s); });
               if (st.mode === 2) st.dispose();
             }
-            if (st.mode !== 2) callFn(inp.resume, inp);
+            if (st.mode !== 2) callMember(inp.resume, inp);
           }
         }
       }

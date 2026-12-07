@@ -10430,11 +10430,7 @@ fn lower_ir2_to_ir3_with_input_hash(
                     {
                         compound_reads_in_place.insert(source_reg);
                         value_stack.push(source_reg);
-                    } else if pinned
-                        // A register an in-place compound read holds is
-                        // where its operator writes the result (BinaryOp
-                        // arm), so a second read of it stays a copy.
-                        && !compound_reads_in_place.contains(&source_reg)
+                    } else if !compound_reads_in_place.contains(&source_reg)
                         && pinned_read_consumed_in_place(&ir2.ops, op_index)
                     {
                         value_stack.push(source_reg);
@@ -12555,16 +12551,22 @@ fn lower_ir2_to_ir3_with_input_hash(
         // callback merely because it reads an outer binding (bd-9vouw.503).
         // Keep the named environment for any body that can observe it, any
         // child capture, and the arguments/new.target setup below.
+        let param_captured_by_child = param_binding_ids.values().any(|param_id| {
+            fn_child_captured_locals
+                .iter()
+                .any(|(_, captured_id)| captured_id == param_id)
+        });
         let named_parameter_scope = !free_vars.is_empty()
+            && !param_names.is_empty()
             && (arguments_register.is_some()
                 || new_target_register.is_some()
-                || !fn_child_captured_locals.is_empty()
+                || param_captured_by_child
                 || fn_rest_param_index.is_some()
                 || param_binding_ids.len() != param_names.len()
                 || param_names
                     .iter()
                     .any(|name| name.starts_with(SYNTHETIC_PARAM_SLOT_PREFIX))
-                || !function_parameter_names_are_unobserved(body_ops));
+                || !function_parameter_names_are_unobserved(body_ops, param_names));
         if named_parameter_scope {
             ir3.instructions.push(Ir3Instruction::PushScope);
             for (i, pname) in param_names.iter().enumerate() {
@@ -13207,19 +13209,19 @@ fn lower_ir2_to_ir3_with_input_hash(
                         if straight_line {
                             fn_straight_line_reads_in_place.insert(src);
                         }
-                        let read_in_place = (src < fn_pinned_register_high
-                            && pinned_read_consumed_in_place(&annotated_body_ops, op_index))
-                            || (pinned
-                                && compound_left_operand_reads_in_place(
-                                    &annotated_body_ops,
-                                    op_index,
-                                    *binding_id,
-                                ))
-                            || straight_line
-                            || matches!(
-                                annotated_body_ops.get(op_index + 1).map(|next| &next.inner),
-                                Some(Ir1Op::Return)
-                            );
+                        let read_in_place =
+                            pinned_read_consumed_in_place(&annotated_body_ops, op_index)
+                                || (pinned
+                                    && compound_left_operand_reads_in_place(
+                                        &annotated_body_ops,
+                                        op_index,
+                                        *binding_id,
+                                    ))
+                                || straight_line
+                                || matches!(
+                                    annotated_body_ops.get(op_index + 1).map(|next| &next.inner),
+                                    Some(Ir1Op::Return)
+                                );
                         if read_in_place {
                             fn_value_stack.push(src);
                         } else {
@@ -16120,21 +16122,23 @@ fn lower_super_member_assignment(
             ops.push(Ir1Op::StoreBinding {
                 binding_id: value_binding,
             });
-            let eval_rhs_label = alloc_label(label_counter);
             let end = alloc_label(label_counter);
-            ops.push(match operator {
-                AssignmentOperator::LogicalAndAssign => Ir1Op::JumpIfTruthy {
-                    label_id: eval_rhs_label,
-                },
-                AssignmentOperator::LogicalOrAssign => Ir1Op::JumpIfFalsyConsume {
-                    label_id: eval_rhs_label,
-                },
-                _ => Ir1Op::JumpIfNullish {
-                    label_id: eval_rhs_label,
-                },
-            });
-            ops.push(Ir1Op::Jump { label_id: end });
-            ops.push(Ir1Op::Label { id: eval_rhs_label });
+            match operator {
+                AssignmentOperator::LogicalAndAssign => {
+                    ops.push(Ir1Op::JumpIfFalsyConsume { label_id: end });
+                }
+                AssignmentOperator::LogicalOrAssign => {
+                    ops.push(Ir1Op::JumpIfTruthy { label_id: end });
+                }
+                _ => {
+                    let eval_rhs_label = alloc_label(label_counter);
+                    ops.push(Ir1Op::JumpIfNullish {
+                        label_id: eval_rhs_label,
+                    });
+                    ops.push(Ir1Op::Jump { label_id: end });
+                    ops.push(Ir1Op::Label { id: eval_rhs_label });
+                }
+            }
             lower_expression_to_ir1(
                 right,
                 ops,
@@ -19317,7 +19321,6 @@ fn lower_expression_to_ir1_inner(
                     AssignmentOperator::LogicalAndAssign
                     | AssignmentOperator::LogicalOrAssign
                     | AssignmentOperator::NullishCoalescingAssign => {
-                        let eval_rhs_label = alloc_label(label_counter);
                         let end_label = alloc_label(label_counter);
                         // A global accessor may return a different value on
                         // each Get, and its setter need not store the RHS.
@@ -19352,19 +19355,24 @@ fn lower_expression_to_ir1_inner(
                         }
                         match operator {
                             AssignmentOperator::LogicalAndAssign => {
-                                ops.push(Ir1Op::JumpIfTruthy {
-                                    label_id: eval_rhs_label,
+                                ops.push(Ir1Op::JumpIfFalsyConsume {
+                                    label_id: end_label,
                                 });
                             }
                             AssignmentOperator::LogicalOrAssign => {
-                                ops.push(Ir1Op::JumpIfFalsyConsume {
-                                    label_id: eval_rhs_label,
+                                ops.push(Ir1Op::JumpIfTruthy {
+                                    label_id: end_label,
                                 });
                             }
                             AssignmentOperator::NullishCoalescingAssign => {
+                                let eval_rhs_label = alloc_label(label_counter);
                                 ops.push(Ir1Op::JumpIfNullish {
                                     label_id: eval_rhs_label,
                                 });
+                                ops.push(Ir1Op::Jump {
+                                    label_id: end_label,
+                                });
+                                ops.push(Ir1Op::Label { id: eval_rhs_label });
                             }
                             _ => {
                                 return Err(LoweringPipelineError::InvariantViolation {
@@ -19372,10 +19380,6 @@ fn lower_expression_to_ir1_inner(
                                 });
                             }
                         }
-                        ops.push(Ir1Op::Jump {
-                            label_id: end_label,
-                        });
-                        ops.push(Ir1Op::Label { id: eval_rhs_label });
                         let start = ops.len();
                         lower_expression_to_ir1(
                             right,
@@ -19661,7 +19665,6 @@ fn lower_expression_to_ir1_inner(
                     });
                     ops.push(Ir1Op::Pop);
 
-                    let eval_rhs_label = alloc_label(label_counter);
                     let end_label = alloc_label(label_counter);
 
                     // Both paths reach `end_label` with nothing pushed and the
@@ -19676,19 +19679,24 @@ fn lower_expression_to_ir1_inner(
                     });
                     match operator {
                         AssignmentOperator::LogicalAndAssign => {
-                            ops.push(Ir1Op::JumpIfTruthy {
-                                label_id: eval_rhs_label,
+                            ops.push(Ir1Op::JumpIfFalsyConsume {
+                                label_id: end_label,
                             });
                         }
                         AssignmentOperator::LogicalOrAssign => {
-                            ops.push(Ir1Op::JumpIfFalsyConsume {
-                                label_id: eval_rhs_label,
+                            ops.push(Ir1Op::JumpIfTruthy {
+                                label_id: end_label,
                             });
                         }
                         AssignmentOperator::NullishCoalescingAssign => {
+                            let eval_rhs_label = alloc_label(label_counter);
                             ops.push(Ir1Op::JumpIfNullish {
                                 label_id: eval_rhs_label,
                             });
+                            ops.push(Ir1Op::Jump {
+                                label_id: end_label,
+                            });
+                            ops.push(Ir1Op::Label { id: eval_rhs_label });
                         }
                         _ => {
                             return Err(LoweringPipelineError::InvariantViolation {
@@ -19696,10 +19704,6 @@ fn lower_expression_to_ir1_inner(
                             });
                         }
                     }
-                    ops.push(Ir1Op::Jump {
-                        label_id: end_label,
-                    });
-                    ops.push(Ir1Op::Label { id: eval_rhs_label });
 
                     lower_expression_to_ir1(
                         right,

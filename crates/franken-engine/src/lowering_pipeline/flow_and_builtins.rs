@@ -16562,20 +16562,15 @@ pub(super) fn emit_empty_array_length_store(
     register_cursor: &mut Reg,
     array_reg: Reg,
 ) {
-    let key_reg = alloc_register(register_cursor);
     let key_pool_index = push_constant_optimized(constant_pool, "length");
-    instructions.push(Ir3Instruction::LoadStr {
-        dst: key_reg,
-        pool_index: key_pool_index,
-    });
     let length_reg = alloc_register(register_cursor);
     instructions.push(Ir3Instruction::LoadInt {
         dst: length_reg,
         value: 0,
     });
-    instructions.push(Ir3Instruction::SetProperty {
+    instructions.push(Ir3Instruction::SetPropertyStatic {
         obj: array_reg,
-        key: key_reg,
+        key_pool_index,
         val: length_reg,
     });
 }
@@ -17319,6 +17314,9 @@ pub(super) fn retarget_store_producer(
     src_is_dead_temporary: bool,
     label_at_end: bool,
 ) -> bool {
+    if src == dst {
+        return true;
+    }
     let (first_index, allow_unseeded_producers) = match scope {
         StoreRetargetScope::TopLevel => (0, false),
         StoreRetargetScope::FunctionBody { first_index } => (first_index, true),
@@ -17329,33 +17327,16 @@ pub(super) fn retarget_store_producer(
     let Some(last) = instructions.last_mut() else {
         return false;
     };
-    if src == dst {
-        return matches!(
-            last,
-            Ir3Instruction::ForOfNext { value_dst, .. }
-                | Ir3Instruction::ForInNext { value_dst, .. }
-                if *value_dst == dst
-        );
-    }
     if !src_is_dead_temporary {
         return false;
     }
-    // A producer that can run guest code (a callee, a builtin's callbacks, a
-    // part's toString) does not get the binding's register when it also reads
-    // that register as an operand: `a = a.concat(b)` keeps its copy.
-    // `GetProperty` / `GetPropertyStatic` read `obj` (and `key`) up front and
-    // write `dst` only after any getter/Proxy succeeds, so `o = o.next` is
-    // exact in place (leaving `o` unchanged if the getter throws).
+    // `Call`, `CallMethod`, `Construct`, `GetProperty`, and `GetPropertyStatic`
+    // read all operand values and IFC labels up front and write `dst` only upon
+    // normal completion (leaving the binding unchanged on throw; register-resident
+    // locals are private to the caller frame and never observable by callees).
+    // Keep `TemplateLiteral` conservative when it reads `dst` as a part.
     let in_range = |range: &RegRange| dst >= range.start && dst - range.start < range.count;
     let reads_dst = match &*last {
-        Ir3Instruction::Call { callee, args, .. }
-        | Ir3Instruction::Construct { callee, args, .. } => *callee == dst || in_range(args),
-        Ir3Instruction::CallMethod {
-            receiver,
-            callee,
-            args,
-            ..
-        } => *receiver == dst || *callee == dst || in_range(args),
         Ir3Instruction::TemplateLiteral { parts, .. } => in_range(parts),
         _ => false,
     };
@@ -17405,6 +17386,10 @@ pub(super) fn retarget_store_producer(
         | Ir3Instruction::LoadBigInt { dst, .. }
         | Ir3Instruction::NewObject { dst }
         | Ir3Instruction::NewArray { dst }
+        | Ir3Instruction::LoadName { dst, .. }
+        | Ir3Instruction::CreateClosure { dst, .. }
+        | Ir3Instruction::ForInInit { dst, .. }
+        | Ir3Instruction::ForOfInit { dst, .. }
         | Ir3Instruction::GetProperty { dst, .. }
         | Ir3Instruction::GetPropertyStatic { dst, .. }
             if allow_unseeded_producers =>
@@ -17606,16 +17591,49 @@ pub(super) fn compact_call_result(
         .chain(copies.start..copies.start.saturating_add(copies.count))
         .filter(|register| *register >= reserved_below)
         .collect::<Vec<_>>();
-    compact_batch_literal(
-        instructions,
-        result,
-        &temporaries,
-        value_stack,
-        reserved_below,
-        cursor,
-        high_water,
-        bindings_read_in_place,
-    )
+    let Some(&lowest_operand) = temporaries
+        .iter()
+        .filter(|&&operand| operand >= reserved_below && !bindings_read_in_place.contains(&operand))
+        .min()
+    else {
+        return result;
+    };
+    if lowest_operand >= result
+        || value_stack
+            .iter()
+            .any(|register| *register >= lowest_operand)
+    {
+        return result;
+    }
+    let base = value_stack
+        .iter()
+        .max()
+        .map_or(reserved_below, |top| top.saturating_add(1))
+        .max(reserved_below);
+    // Retarget the call's own destination register directly instead of emitting
+    // a trailing Move: Call, CallMethod, Construct, and HostCall read every
+    // operand and join IFC labels before writing `dst` only on normal return.
+    let retargeted = match instructions.last_mut() {
+        Some(
+            Ir3Instruction::Call { dst, .. }
+            | Ir3Instruction::CallMethod { dst, .. }
+            | Ir3Instruction::Construct { dst, .. }
+            | Ir3Instruction::HostCall { dst, .. },
+        ) if *dst == result => {
+            *dst = base;
+            true
+        }
+        _ => false,
+    };
+    if !retargeted {
+        instructions.push(Ir3Instruction::Move {
+            dst: base,
+            src: result,
+        });
+    }
+    *high_water = (*high_water).max(*cursor);
+    *cursor = base.saturating_add(1);
+    base
 }
 
 /// bd-9vouw.23: lowest register a statement-boundary rewind may return to
@@ -17793,16 +17811,31 @@ pub(super) fn pinned_read_consumed_in_place(ops: &[Ir2Op], index: usize) -> bool
                 Ir1Op::GetProperty { .. }
                     | Ir1Op::UnaryOp { .. }
                     | Ir1Op::Return
+                    | Ir1Op::Throw
                     | Ir1Op::Call { arg_count: 0 | 1 }
                     | Ir1Op::CallMethod { arg_count: 1 }
                     | Ir1Op::Construct { arg_count: 0 | 1 }
                     | Ir1Op::JumpIfTruthy { .. }
                     | Ir1Op::JumpIfFalsyConsume { .. }
                     | Ir1Op::JumpIfNullish { .. }
+                    | Ir1Op::ForInInit
+                    | Ir1Op::ForOfInit
+                    | Ir1Op::IteratorClose { .. }
             )
         )
         || (matches!(op_at(1), Some(Ir1Op::JumpIfFalsy { .. })) && stmt_drop(op_at(2)))
-        || (matches!(op_at(1), Some(Ir1Op::SetProperty { .. })) && stmt_drop(op_at(2)))
+        || (matches!(
+            op_at(1),
+            Some(
+                Ir1Op::SetProperty { .. }
+                    | Ir1Op::InitializeBinding { .. }
+                    | Ir1Op::StoreBinding { .. }
+                    | Ir1Op::AssignOp {
+                        operator: AssignmentOperator::Assign,
+                        ..
+                    }
+            )
+        ) && stmt_drop(op_at(2)))
         || compound_assignment_consumes_operand(op_at(1))
         || (matches!(
             op_at(1),
@@ -17878,7 +17911,11 @@ pub(super) fn straight_line_stack_effect(
     binding_id: BindingId,
 ) -> Option<(usize, usize)> {
     Some(match op {
-        Ir1Op::LoadLiteral { .. } | Ir1Op::LoadName { .. } | Ir1Op::LoadBinding { .. } => (0, 1),
+        Ir1Op::LoadLiteral { .. }
+        | Ir1Op::LoadName { .. }
+        | Ir1Op::LoadBinding { .. }
+        | Ir1Op::LoadThis
+        | Ir1Op::CreateFunction { .. } => (0, 1),
         Ir1Op::StoreBinding { binding_id: other }
         | Ir1Op::AssignOp {
             binding_id: other, ..
@@ -18845,32 +18882,37 @@ pub(super) fn try_lower_logical_expression_to_ir1(
     ops.push(Ir1Op::Discard);
 
     for rhs in &operands[1..] {
-        let eval_rhs_label = alloc_label(label_counter);
         ops.push(Ir1Op::LoadBinding {
             binding_id: temp_binding,
         });
 
         match chain_op {
-            BinaryOperator::LogicalAnd => ops.push(Ir1Op::JumpIfTruthy {
-                label_id: eval_rhs_label,
-            }),
-            BinaryOperator::LogicalOr => ops.push(Ir1Op::JumpIfFalsyConsume {
-                label_id: eval_rhs_label,
-            }),
-            BinaryOperator::NullishCoalescing => ops.push(Ir1Op::JumpIfNullish {
-                label_id: eval_rhs_label,
-            }),
+            BinaryOperator::LogicalAnd => {
+                ops.push(Ir1Op::JumpIfFalsyConsume {
+                    label_id: end_label,
+                });
+            }
+            BinaryOperator::LogicalOr => {
+                ops.push(Ir1Op::JumpIfTruthy {
+                    label_id: end_label,
+                });
+            }
+            BinaryOperator::NullishCoalescing => {
+                let eval_rhs_label = alloc_label(label_counter);
+                ops.push(Ir1Op::JumpIfNullish {
+                    label_id: eval_rhs_label,
+                });
+                ops.push(Ir1Op::Jump {
+                    label_id: end_label,
+                });
+                ops.push(Ir1Op::Label { id: eval_rhs_label });
+            }
             _ => {
                 return Err(LoweringPipelineError::InvariantViolation {
                     detail: "unexpected operator in logical expression helper",
                 });
             }
         }
-
-        ops.push(Ir1Op::Jump {
-            label_id: end_label,
-        });
-        ops.push(Ir1Op::Label { id: eval_rhs_label });
         lower_expression_to_ir1(
             rhs,
             ops,
@@ -19227,22 +19269,43 @@ pub(super) fn function_reads_arguments(
 /// Such bodies keep their original environment until their name-observation
 /// contract has been proved separately. In particular, an unrecognized
 /// hostcall is never assumed unable to inspect the current environment.
-pub(super) fn function_parameter_names_are_unobserved(body_ops: &[Ir1Op]) -> bool {
-    !body_ops.iter().any(|op| {
-        matches!(
-            op,
-            Ir1Op::LoadName { .. }
-                | Ir1Op::ResolveNameStatus { .. }
+pub(super) fn function_parameter_names_are_unobserved(
+    body_ops: &[Ir1Op],
+    param_names: &[String],
+) -> bool {
+    fn check(ops: &[Ir1Op], param_names: &[String], depth: usize) -> bool {
+        if depth > 32 {
+            return false;
+        }
+        for op in ops {
+            match op {
+                Ir1Op::LoadName { name, .. } => {
+                    if name == "eval"
+                        || name == "arguments"
+                        || param_names.iter().any(|param| param == name)
+                    {
+                        return false;
+                    }
+                }
+                Ir1Op::DeclareFunction { body_ops, .. }
+                | Ir1Op::CreateFunction { body_ops, .. } => {
+                    if !check(body_ops, param_names, depth + 1) {
+                        return false;
+                    }
+                }
+                Ir1Op::ResolveNameStatus { .. }
                 | Ir1Op::DeleteName { .. }
                 | Ir1Op::PutName { .. }
                 | Ir1Op::PutNameWithStatus { .. }
-                | Ir1Op::DeclareFunction { .. }
-                | Ir1Op::CreateFunction { .. }
                 | Ir1Op::HostCall { .. }
                 | Ir1Op::Await
-                | Ir1Op::Yield { .. }
-        )
-    })
+                | Ir1Op::Yield { .. } => return false,
+                _ => {}
+            }
+        }
+        true
+    }
+    check(body_ops, param_names, 0)
 }
 
 /// Positional arguments a call lowers into registers. A longer list (a

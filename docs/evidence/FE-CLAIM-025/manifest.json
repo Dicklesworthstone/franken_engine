@@ -18,7 +18,7 @@
     "scope": "evidence",
     "state": "observed"
   },
-  "generated_at_utc": "2026-08-30T13:30:30.265954+00:00",
+  "generated_at_utc": "2026-12-06T19:22:27.807807+00:00",
   "inputs": {
     "dependencies": [
       "frankenengine-engine",
@@ -36,23 +36,23 @@
   "outputs": {
     "decision_artifacts": "generated",
     "environment_fingerprint": {
-      "digest": "sha256:c2de9b2a0ad29ef480b85920f6efe67079906e77e0afcd39b891015829cd244c",
+      "digest": "sha256:1b05a8a779372b967eb086bd445013aa9141775c9f904a01435ef48f228ac3ef",
       "fields": {
         "architecture": "x86_64",
-        "cargo_version": "cargo 1.100.0-nightly (e8cb624d5 2026-08-22)",
+        "cargo_version": "cargo 1.100.0-nightly (495c385d0 2026-09-16)",
         "kernel_release": "7.0.0-30-generic",
         "platform": "linux",
         "rustc_host_triple": "x86_64-unknown-linux-gnu",
-        "rustc_version": "rustc 1.100.0-nightly (fd7ed57df 2026-08-29)"
+        "rustc_version": "rustc 1.100.0-nightly (bba531001 2026-09-20)"
       },
       "material_digest": "sha256:a452b6cb06cba17409fb6dab125704955dc93575d644a10696c7a24fd7b056db",
       "schema_version": "franken-engine.evidence-environment-fingerprint.v1"
     },
     "execution_trace": "deterministic",
     "exit_code": 0,
-    "verification_command": "cargo test -p frankenengine-engine --test claim_evidence_adversarial_corpus",
+    "verification_command": "rch exec --require-remote --clean-overlay --no-overlay --base ad3d70d8e0f1d7954b88b4f3df1fda9c95ae1192 -- env RUSTUP_TOOLCHAIN=nightly-2026-09-21 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 cargo test -p frankenengine-engine --test claim_evidence_adversarial_corpus",
     "verification_result": "passed",
-    "verified_at_utc": "2026-08-30T13:30:30.265954+00:00"
+    "verified_at_utc": "2026-12-06T19:22:27.807807+00:00"
   },
   "provenance": {
     "audit_source": "bd-sde5e.8.2",
@@ -64,11 +64,11 @@
     "immutable": true,
     "policy": "permanent"
   },
-  "schema_hash": "sha256:29312de03b4e940a821b9f57290d6ce49c72d4e1ec65c8348e683df5b30d88cf",
+  "schema_hash": "sha256:f0cc9036436b3db350847c505853beec89d78c4cd24e726e907f8f792975c370",
   "schema_version": "frankenengine.reproducibility.manifest.v1",
   "source_revision": {
     "branch": "main",
-    "commit": "5cdea2e30e917e5d5c49670e11f6f503c79f462a",
+    "commit": "ad3d70d8e0f1d7954b88b4f3df1fda9c95ae1192",
     "repository": "franken_engine",
     "worktree_dirty": false
   },

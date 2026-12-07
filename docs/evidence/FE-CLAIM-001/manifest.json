@@ -18,7 +18,7 @@
     "scope": "runtime",
     "state": "observed"
   },
-  "generated_at_utc": "2026-08-30T07:36:38.903200+00:00",
+  "generated_at_utc": "2026-12-06T19:12:11.324796+00:00",
   "inputs": {
     "dependencies": [
       "frankenengine-engine",
@@ -32,23 +32,23 @@
   "outputs": {
     "decision_artifacts": "generated",
     "environment_fingerprint": {
-      "digest": "sha256:33df98daa599ffe7f46c074f2b01548ab364dfec20f2b13e535a6aa9066169bb",
+      "digest": "sha256:1b05a8a779372b967eb086bd445013aa9141775c9f904a01435ef48f228ac3ef",
       "fields": {
         "architecture": "x86_64",
-        "cargo_version": "cargo 1.100.0-nightly (e8cb624d5 2026-08-22)",
+        "cargo_version": "cargo 1.100.0-nightly (495c385d0 2026-09-16)",
         "kernel_release": "7.0.0-30-generic",
         "platform": "linux",
         "rustc_host_triple": "x86_64-unknown-linux-gnu",
-        "rustc_version": "rustc 1.100.0-nightly (17fd5b8a3 2026-08-28)"
+        "rustc_version": "rustc 1.100.0-nightly (bba531001 2026-09-20)"
       },
       "material_digest": "sha256:a452b6cb06cba17409fb6dab125704955dc93575d644a10696c7a24fd7b056db",
       "schema_version": "franken-engine.evidence-environment-fingerprint.v1"
     },
     "execution_trace": "deterministic",
     "exit_code": 0,
-    "verification_command": "CARGO_TARGET_DIR=/data/projects/franken_engine/target_icydeer CARGO_INCREMENTAL=0 RUSTFLAGS=\"-C linker=cc -Clinker-features=-lld\" cargo check -p frankenengine-engine --tests",
+    "verification_command": "rch exec --require-remote --clean-overlay --no-overlay --base ad3d70d8e0f1d7954b88b4f3df1fda9c95ae1192 -- env RUSTUP_TOOLCHAIN=nightly-2026-09-21 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 RUSTFLAGS=\"-C linker=cc -Clinker-features=-lld\" cargo test -p frankenengine-engine --no-default-features --test execution_orchestrator --test baseline_interpreter_conformance",
     "verification_result": "passed",
-    "verified_at_utc": "2026-08-30T07:36:38.903200+00:00"
+    "verified_at_utc": "2026-12-06T19:12:11.324796+00:00"
   },
   "provenance": {
     "audit_source": "bd-cixqu.4.1",
@@ -60,11 +60,11 @@
     "immutable": true,
     "policy": "permanent"
   },
-  "schema_hash": "sha256:65d25d94df26785ebb93d674ca3b485661c509318496f85dc7a97a2e52d55cb1",
+  "schema_hash": "sha256:0cd8029d28dc6649918a493ffab5e67b2c417ecbff2b9c888602cb04e5779928",
   "schema_version": "frankenengine.reproducibility.manifest.v1",
   "source_revision": {
     "branch": "main",
-    "commit": "a7116c2fd7b8710e531505f6a8070fb59bfbf42a",
+    "commit": "ad3d70d8e0f1d7954b88b4f3df1fda9c95ae1192",
     "repository": "franken_engine",
     "worktree_dirty": false
   },

@@ -659,7 +659,7 @@ fn enrich_enforcement_stats_default() {
 #[test]
 fn enrich_revocation_check_event_serde() {
     let event = RevocationCheckEvent {
-        schema_version: SchemaVersion::V1.as_u16(),
+        schema_version: REVOCATION_CHECK_EVENT_SCHEMA_VERSION_V1,
         enforcement_point: EnforcementPoint::TokenAcceptance,
         target_id: EngineObjectId([1; 32]),
         target_type: RevocationTargetType::Token,

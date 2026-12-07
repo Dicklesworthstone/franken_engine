@@ -167,7 +167,7 @@ fn revocation_check_event_schema_snapshot() -> String {
 
 fn sample_revocation_check_event_v1_wire() -> RevocationCheckEvent {
     RevocationCheckEvent {
-        schema_version: SchemaVersion::V1.as_u16(),
+        schema_version: REVOCATION_CHECK_EVENT_SCHEMA_VERSION_V1,
         enforcement_point: EnforcementPoint::TokenAcceptance,
         target_id: EngineObjectId([1; 32]),
         target_type: RevocationTargetType::Token,
@@ -1389,7 +1389,7 @@ fn enrichment_enforcement_result_cleared_checks_performed_zero() {
 #[test]
 fn enrichment_check_event_debug() {
     let event = RevocationCheckEvent {
-        schema_version: SchemaVersion::V1.as_u16(),
+        schema_version: REVOCATION_CHECK_EVENT_SCHEMA_VERSION_V1,
         enforcement_point: EnforcementPoint::TokenAcceptance,
         target_id: EngineObjectId([1; 32]),
         target_type: RevocationTargetType::Token,
@@ -1412,7 +1412,7 @@ fn enrichment_check_event_debug() {
 #[test]
 fn enrichment_check_event_clone_eq() {
     let event = RevocationCheckEvent {
-        schema_version: SchemaVersion::V1.as_u16(),
+        schema_version: REVOCATION_CHECK_EVENT_SCHEMA_VERSION_V1,
         enforcement_point: EnforcementPoint::HighRiskOperation,
         target_id: EngineObjectId([5; 32]),
         target_type: RevocationTargetType::Attestation,
@@ -1435,7 +1435,7 @@ fn enrichment_check_event_clone_eq() {
 #[test]
 fn enrichment_check_event_ne_different_revoked() {
     let e1 = RevocationCheckEvent {
-        schema_version: SchemaVersion::V1.as_u16(),
+        schema_version: REVOCATION_CHECK_EVENT_SCHEMA_VERSION_V1,
         enforcement_point: EnforcementPoint::TokenAcceptance,
         target_id: EngineObjectId([1; 32]),
         target_type: RevocationTargetType::Token,
@@ -1452,7 +1452,7 @@ fn enrichment_check_event_ne_different_revoked() {
         checked_at: DeterministicTimestamp(100),
     };
     let e2 = RevocationCheckEvent {
-        schema_version: SchemaVersion::V1.as_u16(),
+        schema_version: REVOCATION_CHECK_EVENT_SCHEMA_VERSION_V1,
         enforcement_point: EnforcementPoint::TokenAcceptance,
         target_id: EngineObjectId([1; 32]),
         target_type: RevocationTargetType::Token,
@@ -1474,7 +1474,7 @@ fn enrichment_check_event_ne_different_revoked() {
 #[test]
 fn enrichment_check_event_serde_roundtrip() {
     let event = RevocationCheckEvent {
-        schema_version: SchemaVersion::V1.as_u16(),
+        schema_version: REVOCATION_CHECK_EVENT_SCHEMA_VERSION_V1,
         enforcement_point: EnforcementPoint::ExtensionActivation,
         target_id: EngineObjectId([15; 32]),
         target_type: RevocationTargetType::Extension,
@@ -1498,7 +1498,7 @@ fn enrichment_check_event_serde_roundtrip() {
 #[test]
 fn enrichment_check_event_json_field_names_stable() {
     let event = RevocationCheckEvent {
-        schema_version: SchemaVersion::V1.as_u16(),
+        schema_version: REVOCATION_CHECK_EVENT_SCHEMA_VERSION_V1,
         enforcement_point: EnforcementPoint::TokenAcceptance,
         target_id: EngineObjectId([1; 32]),
         target_type: RevocationTargetType::Token,

@@ -143,25 +143,21 @@ pub const REVOCATION_CHECK_EVENT_SCHEMA_VERSION_V1: u16 = 1;
 pub const REVOCATION_CHECK_EVENT_AUTHENTICITY_DOMAIN: &[u8] =
     b"FrankenEngine.RevocationCheckEvent.authenticity.v1";
 
-/// Supported revocation check audit event schema versions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(u16)]
-pub enum SchemaVersion {
-    /// Version 1 includes explicit event-level schema versioning.
-    V1 = REVOCATION_CHECK_EVENT_SCHEMA_VERSION_V1,
-}
+pub use crate::control_plane::SchemaVersion;
 
-impl SchemaVersion {
-    /// Return the canonical integer carried in serialized events.
-    pub const fn as_u16(self) -> u16 {
-        self as u16
-    }
+/// Canonical control-plane schema version for [`RevocationCheckEvent`] v1.
+pub const REVOCATION_CHECK_EVENT_SCHEMA_V1: SchemaVersion =
+    SchemaVersion::new(REVOCATION_CHECK_EVENT_SCHEMA_VERSION_V1 as u32, 0, 0);
 
-    fn try_from_u16(version: u16) -> Result<Self, SchemaVersionError> {
-        match version {
-            REVOCATION_CHECK_EVENT_SCHEMA_VERSION_V1 => Ok(Self::V1),
-            _ => Err(SchemaVersionError::SchemaVersionUnsupported { version }),
-        }
+/// Validate a wire `schema_version` integer against supported
+/// [`RevocationCheckEvent`] versions, returning the canonical control-plane
+/// [`SchemaVersion`] or failing closed with [`SchemaVersionError`].
+pub fn validate_revocation_check_event_schema_version(
+    version: u16,
+) -> Result<SchemaVersion, SchemaVersionError> {
+    match version {
+        REVOCATION_CHECK_EVENT_SCHEMA_VERSION_V1 => Ok(REVOCATION_CHECK_EVENT_SCHEMA_V1),
+        _ => Err(SchemaVersionError::SchemaVersionUnsupported { version }),
     }
 }
 
@@ -296,7 +292,8 @@ impl<'de> Deserialize<'de> for RevocationCheckEvent {
         D: Deserializer<'de>,
     {
         let wire = RevocationCheckEventWire::deserialize(deserializer)?;
-        SchemaVersion::try_from_u16(wire.schema_version).map_err(serde::de::Error::custom)?;
+        validate_revocation_check_event_schema_version(wire.schema_version)
+            .map_err(serde::de::Error::custom)?;
         Ok(Self {
             schema_version: wire.schema_version,
             enforcement_point: wire.enforcement_point,
@@ -805,7 +802,7 @@ impl RevocationEnforcer {
             .lookup_revocation(target_id)
             .map(|revocation| revocation.revocation_id.clone());
         self.audit_log.push(RevocationCheckEvent {
-            schema_version: SchemaVersion::V1.as_u16(),
+            schema_version: REVOCATION_CHECK_EVENT_SCHEMA_VERSION_V1,
             enforcement_point: point,
             target_id: target_id.clone(),
             target_type,
@@ -1613,7 +1610,7 @@ mod tests {
     #[test]
     fn check_event_serialization() {
         let event = RevocationCheckEvent {
-            schema_version: SchemaVersion::V1.as_u16(),
+            schema_version: REVOCATION_CHECK_EVENT_SCHEMA_VERSION_V1,
             enforcement_point: EnforcementPoint::HighRiskOperation,
             target_id: EngineObjectId([5; 32]),
             target_type: RevocationTargetType::Attestation,
@@ -2423,7 +2420,7 @@ mod tests {
     #[test]
     fn enrichment_revocation_check_event_json_field_names() {
         let event = RevocationCheckEvent {
-            schema_version: SchemaVersion::V1.as_u16(),
+            schema_version: REVOCATION_CHECK_EVENT_SCHEMA_VERSION_V1,
             enforcement_point: EnforcementPoint::TokenAcceptance,
             target_id: EngineObjectId([11; 32]),
             target_type: RevocationTargetType::Token,
@@ -2708,5 +2705,25 @@ mod tests {
         // Extension events
         assert_eq!(events[4].target_type, RevocationTargetType::Extension);
         assert_eq!(events[5].target_type, RevocationTargetType::Key);
+    }
+
+    #[test]
+    fn schema_version_uses_canonical_control_plane_type_and_fails_closed() {
+        let v1: crate::control_plane::SchemaVersion = REVOCATION_CHECK_EVENT_SCHEMA_V1;
+        assert_eq!(v1, SchemaVersion::new(1, 0, 0));
+        assert_eq!(
+            validate_revocation_check_event_schema_version(
+                REVOCATION_CHECK_EVENT_SCHEMA_VERSION_V1
+            ),
+            Ok(v1)
+        );
+        assert_eq!(
+            validate_revocation_check_event_schema_version(0),
+            Err(SchemaVersionError::SchemaVersionUnsupported { version: 0 })
+        );
+        assert_eq!(
+            validate_revocation_check_event_schema_version(2),
+            Err(SchemaVersionError::SchemaVersionUnsupported { version: 2 })
+        );
     }
 }

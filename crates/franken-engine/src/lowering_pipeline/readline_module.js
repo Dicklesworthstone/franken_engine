@@ -132,22 +132,22 @@
   function resetPending(q) {
     q.pending = fragmentParts();
     q.uLeft = 16384;
-    q.remStart = 64;
-    q.rem = q.mode === 0 ? 64 : 0;
+    q.nStart = 0;
+    q.limit = q.mode === 0 ? 63 : 0;
   }
-  function syncRem(q) {
-    const d = q.remStart - q.rem;
+  function syncUnits(q) {
+    const len = q.pending.length;
+    const d = len - q.nStart;
     if (d !== 0) {
       q.uLeft -= d;
-      q.remStart = q.rem;
+      q.nStart = len;
     }
   }
-  function restoreRem(q) {
-    const slots = 64 - q.pending.length;
-    const u = q.uLeft;
-    const next = slots < u ? slots : u;
-    q.remStart = next > 0 ? next : 0;
-    q.rem = q.mode === 0 ? q.remStart : 0;
+  function restoreLimit(q) {
+    const len = q.pending.length;
+    const cap = len + q.uLeft - 1;
+    const next = cap < 63 ? cap : 63;
+    q.limit = q.mode === 0 && next > len ? next : 0;
   }
   function flushFragments(q) {
     const pending = q.pending;
@@ -167,19 +167,21 @@
       append(q, text);
       return;
     }
-    syncRem(q);
+    syncUnits(q);
     const pending = q.pending;
     const n = pending.length;
     pending[n] = text;
     const uLeft = q.uLeft - tlen;
-    q.uLeft = uLeft;
     if (n >= 63 || uLeft <= 0) {
       flushFragments(q);
     } else {
-      const slots = 63 - n;
-      const next = slots < uLeft ? slots : uLeft;
-      q.remStart = next;
-      q.rem = q.mode === 0 ? next : 0;
+      const nextLen = n + 1;
+      q.uLeft = uLeft;
+      q.nStart = nextLen;
+      const cap = nextLen + uLeft - 1;
+      const lim = cap < 63 ? cap : 63;
+      const nextLim = q.mode === 0 && lim > nextLen ? lim : 0;
+      if (q.limit !== nextLim) q.limit = nextLim;
     }
   }
   function joinFragments(q) {
@@ -211,11 +213,12 @@
     let start = 0;
     if (s.mode === 1) {
       s.mode = 0;
-      restoreRem(s);
+      restoreLimit(s);
       if (codeAt(text, 0) === 10 &&
           (s.delay === Infinity || now() - s.crTime <= s.delay)) start = 1;
     }
-    if (start === text.length) return;
+    const len = text.length;
+    if (start === len) return;
     // Scan ONLY newly decoded text, using native search rather than one
     // interpreted charCodeAt call per code unit. Keep independent cursors:
     // recomputing a missing CR for every LF (or vice versa) would rescan the
@@ -223,26 +226,29 @@
     // A -1 cursor stays exhausted for this chunk. No all-matches array or
     // persistent search state is needed, and UTF-16 offsets still feed slice.
     // Finish state before publishing: callbacks may synchronously reenter.
-    let lf = indexOf(text, '\n', start);
-    let cr = indexOf(text, '\r', start);
+    const idx = indexOf;
+    let lf = idx(text, '\n', start);
+    let cr = idx(text, '\r', start);
     if (lf === -1 && cr === -1) {
-      appendFragment(s, start === 0 ? text : slice(text, start));
+      if (start === 0) appendFragment(s, text);
+      else appendFragment(s, slice(text, start));
       return;
     }
     // Keep the first completed line inline. Only multi-line chunks need a
     // publication list, and that private list has no inherited indexed hooks.
+    const sl = slice, em = emit;
     let firstLine, lines, lineCount = 0;
     let hasFragments = s.head !== undefined || s.pending.length !== 0;
     if (cr === -1 && !hasFragments) {
-      firstLine = lf === start ? '' : slice(text, start, lf);
+      firstLine = lf === start ? '' : sl(text, start, lf);
       start = lf + 1;
-      lf = indexOf(text, '\n', start);
+      lf = idx(text, '\n', start);
       if (lf !== -1) {
         lines = fragmentParts();
         do {
-          lines[lineCount++] = lf === start ? '' : slice(text, start, lf);
+          lines[lineCount++] = lf === start ? '' : sl(text, start, lf);
           start = lf + 1;
-          lf = indexOf(text, '\n', start);
+          lf = idx(text, '\n', start);
         } while (lf !== -1);
       }
     } else {
@@ -253,9 +259,9 @@
         if (!hasFragments) {
           // A complete line in this chunk needs no fragment node, batch join
           // or replacement scratch array. Slicing still preserves exact UTF-16.
-          line = at === start ? '' : slice(text, start, at);
+          line = at === start ? '' : sl(text, start, at);
         } else {
-          if (at > start) appendFragment(s, slice(text, start, at));
+          if (at > start) appendFragment(s, sl(text, start, at));
           line = joinFragments(s);
           hasFragments = false;
         }
@@ -266,25 +272,25 @@
         }
         if (carriage) {
           if (lf === at + 1) at++;
-          else if (at + 1 === text.length) {
-            syncRem(s);
+          else if (at + 1 === len) {
+            syncUnits(s);
             s.mode = 1;
-            s.remStart = 0; s.rem = 0;
+            s.limit = 0;
             if (s.delay !== Infinity) s.crTime = now();
           }
         }
         start = at + 1;
-        if (lf !== -1 && lf < start) lf = indexOf(text, '\n', start);
-        if (cr !== -1 && cr < start) cr = indexOf(text, '\r', start);
+        if (lf !== -1 && lf < start) lf = idx(text, '\n', start);
+        if (cr !== -1 && cr < start) cr = idx(text, '\r', start);
       }
     }
-    if (start < text.length) appendFragment(s, start === 0 ? text : slice(text, start));
+    if (start < len) appendFragment(s, sl(text, start));
     // close()/pause() in a line listener do not discard other complete lines
     // already received in this chunk, matching the documented Node contract.
     if (firstLine !== undefined) {
       const line = firstLine;
       firstLine = undefined;
-      if (s.question === undefined) emit(rl, 'line', line);
+      if (s.question === undefined) em(rl, 'line', line);
       else publish(rl, s, line);
     }
     if (lines !== undefined) {
@@ -293,7 +299,7 @@
         // Release each consumed string before guest code runs, as take() did.
         // Do not shift the remaining entries or keep prior lines alive on reentry.
         lines[i] = undefined;
-        if (s.question === undefined) emit(rl, 'line', line);
+        if (s.question === undefined) em(rl, 'line', line);
         else publish(rl, s, line);
       }
     }
@@ -322,12 +328,10 @@
     const self = this, st = create(null);
     // mode: 0 = open, 1 = open after trailing CR, 2 = closed.
     st.fragments = st;
-    st.head = undefined; st.tail = undefined; st.pending = fragmentParts();
-    st.uLeft = 16384; st.remStart = 64; st.rem = 64;
-    st.decoder = undefined; st.mode = 0; st.crTime = 0;
-    st.delay = delay >= 100 ? delay : 100; st.prompt = promptText; st.question = undefined;
-    st.iterator = undefined; st.dispose = noop;
-    st.signal = sigLocal;
+    st.pending = fragmentParts();
+    st.uLeft = 16384; st.nStart = 0; st.limit = 63;
+    st.mode = 0;
+    st.delay = delay >= 100 ? delay : 100; st.prompt = promptText;
     weakSet(self, st);
     self.input = inp; self.output = output; self.terminal = false;
     self.closed = false; self.paused = false; self.line = '';
@@ -336,17 +340,16 @@
     function onError(reason) { emit(rl, 'error', reason); }
     function onDataNoSig(chunk) {
       const stateRef = s;
-      const rem = stateRef.rem;
-      if (rem > 1 && typeof chunk === 'string' && chunk.length === 1 && chunk > '\r') {
-        const p = stateRef.pending;
-        p[p.length] = chunk;
-        stateRef.rem = rem - 1;
-        return;
-      }
-      if (stateRef.mode === 2) return;
       if (typeof chunk === 'string') {
+        if (chunk.length === 1 && chunk > '\r') {
+          const p = stateRef.pending;
+          const n = p.length;
+          if (n < stateRef.limit) { p[n] = chunk; return; }
+        }
+        if (stateRef.mode === 2) return;
         consume(rl, stateRef, chunk);
       } else {
+        if (stateRef.mode === 2) return;
         if (stateRef.decoder === undefined) stateRef.decoder = new Decoder('utf8');
         consume(rl, stateRef, decode(stateRef.decoder, chunk));
       }
@@ -385,7 +388,7 @@
         try { callFn(stream.removeListener, stream, 'end', onEnd); }
         catch (e) { if (!failed) { failed = true; reason = e; } }
       }
-      if (stateRef.dispose !== noop) {
+      if (stateRef.dispose !== undefined) {
         try { stateRef.dispose(); }
         catch (e) { if (!failed) { failed = true; reason = e; } }
       }
@@ -414,7 +417,7 @@
         }
       }
     } catch (e) {
-      st.mode = 2; st.remStart = 0; st.rem = 0; self.closed = true;
+      st.mode = 2; st.limit = 0; self.closed = true;
       try { removeAll(); }
       finally { try { inp.pause(); } finally { throw e; } }
     }
@@ -433,17 +436,15 @@
   }
   function closeInterfaceState(rl, s) {
     if (s.mode === 2) return;
-    s.mode = 2; s.remStart = 0; s.rem = 0; rl.closed = true;
+    s.mode = 2; s.limit = 0; rl.closed = true;
     let failed = false, reason;
     if (s.question !== undefined) {
       try { clearQuestion(s); } catch (e) { failed = true; reason = e; }
     }
     try { s.detach(); } catch (e) { if (!failed) { failed = true; reason = e; } }
-    s.head = undefined;
-    s.tail = undefined;
+    if (s.head !== undefined) { s.head = undefined; s.tail = undefined; }
     if (s.pending.length !== 0) s.pending = fragmentParts();
-    s.uLeft = 16384;
-    s.decoder = undefined;
+    if (s.decoder !== undefined) s.decoder = undefined;
     try {
       if (!rl.paused) { rl.paused = true; rl.input.pause(); emit(rl, 'pause'); }
     } catch (e) { if (!failed) { failed = true; reason = e; } }
@@ -468,19 +469,23 @@
   property(Interface.prototype, 'write', function (data, key) {
     const s = weakGet(this);
     if (s === undefined) throw invalid('Interface receiver');
-    const rem = s.rem;
-    if (rem > 1 && key === undefined && !this.paused && typeof data === 'string' && data.length === 1 && data > '\r') {
-      const p = s.pending;
-      p[p.length] = data;
-      s.rem = rem - 1;
-      return;
-    }
-    if (s.mode === 2) return;
-    if (key !== undefined && key !== null) throw unsupported();
-    if (this.paused) { this.paused = false; this.input.resume(); emit(this, 'resume'); }
     if (typeof data === 'string') {
+      if (data.length === 1 && data > '\r' && key === undefined) {
+        const lim = s.limit;
+        if (lim !== 0 && !this.paused) {
+          const p = s.pending;
+          const n = p.length;
+          if (n < lim) { p[n] = data; return; }
+        }
+      }
+      if (s.mode === 2) return;
+      if (key !== undefined && key !== null) throw unsupported();
+      if (this.paused) { this.paused = false; this.input.resume(); emit(this, 'resume'); }
       consume(this, s, data);
     } else {
+      if (s.mode === 2) return;
+      if (key !== undefined && key !== null) throw unsupported();
+      if (this.paused) { this.paused = false; this.input.resume(); emit(this, 'resume'); }
       if (s.decoder === undefined) s.decoder = new Decoder('utf8');
       consume(this, s, decode(s.decoder, data));
     }

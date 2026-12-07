@@ -1774,6 +1774,7 @@ fn parse_replay_run_command_accepts_compare_trace() {
             fleet_trace: None,
             evidence_trust: None,
             witness_trust: None,
+            tui_snapshot: None,
         })
     );
 }
@@ -4082,6 +4083,7 @@ fn check_emit_witness_and_run_witness_enforce_plas_envelope_rc_d2() {
         fleet_trace: None,
         evidence_trust: None,
         witness_trust: None,
+        tui_snapshot: None,
     };
     let missing_root =
         execute_replay(failed_replay.clone()).expect_err("failed report cannot self-authorize");
@@ -4114,6 +4116,7 @@ fn check_emit_witness_and_run_witness_enforce_plas_envelope_rc_d2() {
         fleet_trace: None,
         evidence_trust: None,
         witness_trust: None,
+        tui_snapshot: None,
     };
     let missing_root =
         execute_replay(replay_args.clone()).expect_err("report cannot self-authorize");

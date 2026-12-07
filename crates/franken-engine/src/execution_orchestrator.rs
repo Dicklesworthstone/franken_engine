@@ -8165,8 +8165,11 @@ impl ExecutionOrchestrator {
         sketch_hash: ContentHash,
     ) -> Result<EvidenceCompressionAttempt, OrchestratorError> {
         let symbol_count = symbols.len();
-        let alphabet_size = symbols.iter().copied().collect::<BTreeSet<_>>().len();
-        let compression_result = Self::build_evidence_compression_certificate_from_symbols(symbols);
+        let mut estimator = EntropyEstimator::new();
+        estimator.observe_batch(&symbols);
+        let alphabet_size = estimator.alphabet_size;
+        let compression_result =
+            Self::build_evidence_compression_certificate_with_estimator(&symbols, &estimator);
         let (certificate, status) = match compression_result {
             Ok(Some(certificate)) => (Some(certificate), EvidenceCompressionStatus::Certified),
             Ok(None) => (None, EvidenceCompressionStatus::NotApplicable),
@@ -8213,6 +8216,7 @@ impl ExecutionOrchestrator {
         });
     }
 
+    #[cfg(test)]
     fn build_evidence_compression_certificate_from_symbols(
         symbols: Vec<u32>,
     ) -> Result<Option<CompressionCertificate>, OrchestratorError> {
@@ -8221,15 +8225,24 @@ impl ExecutionOrchestrator {
         }
 
         let mut estimator = EntropyEstimator::new();
-        for &symbol in &symbols {
-            estimator.observe(symbol);
+        estimator.observe_batch(&symbols);
+        Self::build_evidence_compression_certificate_with_estimator(&symbols, &estimator)
+    }
+
+    fn build_evidence_compression_certificate_with_estimator(
+        symbols: &[u32],
+        estimator: &EntropyEstimator,
+    ) -> Result<Option<CompressionCertificate>, OrchestratorError> {
+        if symbols.is_empty() {
+            return Ok(None);
         }
-        let coder = ArithmeticCoder::from_estimator(&estimator)
+
+        let coder = ArithmeticCoder::from_estimator(estimator)
             .map_err(Self::evidence_compression_coder_error)?;
         let compressed = coder
-            .encode(&symbols)
+            .encode(symbols)
             .map_err(Self::evidence_compression_encode_error)?;
-        let certificate = CompressionCertificate::build_verified(&estimator, &coder, &compressed)
+        let certificate = CompressionCertificate::build_verified(estimator, &coder, &compressed)
             .map_err(Self::evidence_compression_certificate_error)?;
         Ok(Some(certificate))
     }

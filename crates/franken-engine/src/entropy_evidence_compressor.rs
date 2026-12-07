@@ -184,6 +184,44 @@ impl EntropyEstimator {
         }
     }
 
+    /// Return whether observing `symbols` from an empty [`EntropyEstimator`]
+    /// would produce a value equal to `self`, avoiding `BTreeMap` allocation
+    /// when `self`'s alphabet is byte-range (`< 256`).
+    pub(crate) fn matches_symbol_stream(&self, symbols: &[u32]) -> bool {
+        if self.total_count < u64::MAX
+            && self.alphabet_size == self.frequencies.len()
+            && self
+                .frequencies
+                .keys()
+                .next_back()
+                .is_some_and(|&max_sym| max_sym < 256)
+        {
+            if u64::try_from(symbols.len()).ok() != Some(self.total_count) {
+                return false;
+            }
+            let mut byte_counts = [0u64; 256];
+            for &sym in symbols {
+                if sym >= 256 {
+                    return false;
+                }
+                byte_counts[sym as usize] += 1;
+            }
+            let mut distinct = 0usize;
+            for (sym, count) in (0u32..256).zip(byte_counts) {
+                if count > 0 {
+                    distinct += 1;
+                    if self.frequencies.get(&sym).copied() != Some(count) {
+                        return false;
+                    }
+                }
+            }
+            return distinct == self.alphabet_size;
+        }
+        let mut restored = Self::new();
+        restored.observe_batch(symbols);
+        restored == *self
+    }
+
     /// Compute empirical entropy H(X) in millionths of bits.
     ///
     /// `H(X) = -Σ (count_i / n) · log₂(count_i / n)`
@@ -987,8 +1025,8 @@ impl CompressionCertificate {
         coder: &ArithmeticCoder,
         compressed: &CompressedEvidence,
     ) -> Result<Self, EntropyError> {
-        let restored_estimator = estimator_for_verified_artifact(coder, compressed)?;
-        if restored_estimator != *estimator {
+        let restored = coder.decode(compressed)?;
+        if !estimator.matches_symbol_stream(&restored) {
             return Err(decode_error(
                 "decoded symbol histogram does not match certificate estimator",
             ));

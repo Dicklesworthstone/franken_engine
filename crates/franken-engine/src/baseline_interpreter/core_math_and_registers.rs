@@ -6403,7 +6403,7 @@ impl InterpreterCore {
         u32::try_from(self.heap.live_len()).unwrap_or(u32::MAX)
     }
 
-    #[inline]
+    #[inline(always)]
     pub(super) fn memory_request_exceeds_budget(
         &self,
         requested_base_bytes: u64,
@@ -6418,6 +6418,33 @@ impl InterpreterCore {
             || requested_bytes > max_bytes
             || self.sandbox_memory_request_exceeds_budget(requested_bytes)
             || self.sandbox_forbids_memory_growth(requested_base_bytes)
+    }
+
+    /// Loop-invariant upper bound on `requested_base_bytes` for
+    /// `execute_hoisted_fast_tarjan_quantum`: `requested_base_bytes > cap` is
+    /// mathematically equivalent to [`Self::memory_request_exceeds_budget`]
+    /// throughout a quantum where temporary/sandbox/console budgets are constant.
+    ///
+    /// Returns `None` when an active sandbox has `max_memory_bytes == 0`,
+    /// because [`Self::sandbox_forbids_memory_growth`] enforces a monotonic
+    /// per-instruction ratchet against live `self.estimated_memory_bytes` that
+    /// cannot be hoisted across a quantum where registers may shrink then grow.
+    #[inline]
+    pub(super) fn fast_quantum_max_base_mem(&self, max_bytes: u64) -> Option<u64> {
+        let mut total_limit = max_bytes.min(u64::MAX - 1);
+        if let Some(sandbox) = self.active_sandbox.get() {
+            if self.config.sandbox_policy.max_memory_bytes == 0 {
+                return None;
+            }
+            if sandbox.memory_ceiling_bytes < u64::MAX {
+                let sandbox_limit = sandbox
+                    .memory_ceiling_bytes
+                    .checked_sub(self.sandbox_console_memory_bytes())?;
+                total_limit = total_limit.min(sandbox_limit);
+            }
+        }
+        let extra_bytes = self.total_memory_bytes_from_base(0);
+        total_limit.checked_sub(extra_bytes)
     }
 
     // Console retention has its own ordinary budget and is not part of the

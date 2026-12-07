@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![cfg(feature = "native-capsule-fixed-probe")]
 
 use franken_native_capsule_worker::WorkerError;

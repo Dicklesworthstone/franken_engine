@@ -1092,9 +1092,48 @@ fn copy_fast_property_value(value: &Value) -> Option<Value> {
 
 /// Format an `i64` in decimal into a stack buffer with zero heap allocation,
 /// using a 2-digit lookup table to halve integer divisions on hot `"prefix" + i`
+/// Stack-aligned byte buffer so `std::str::from_utf8` skips its unaligned head
+/// loop on short string concatenations.
+#[repr(align(16))]
+struct AlignedBytes<const N: usize>([u8; N]);
+
+const SPECIAL_CLOSURE_GENERATED: u8 = 1 << 0;
+const SPECIAL_CLOSURE_METHOD: u8 = 1 << 1;
+const SPECIAL_CLOSURE_LEXICAL_SUPER: u8 = 1 << 2;
+const SPECIAL_CLOSURE_ARROW_THIS: u8 = 1 << 3;
+const SPECIAL_CLOSURE_ARROW_DERIVED: u8 = 1 << 4;
+const SPECIAL_CLOSURE_FOREIGN_ORIGIN: u8 = 1 << 5;
+
+struct FastMemState<'a> {
+    est_mem: &'a mut u64,
+    max_base_mem: u64,
+}
+
+#[inline(always)]
+fn fast_is_truthy(value: &Value) -> bool {
+    match value {
+        Value::Bool(b) => *b,
+        Value::Int(n) => *n != 0,
+        Value::Undefined | Value::Null => false,
+        other => other.is_truthy(),
+    }
+}
+
+#[inline(always)]
+fn all_static_registers(regs: &[Value]) -> bool {
+    for value in regs {
+        if !InterpreterCore::static_register_value(value) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Format an `i64` into a stack buffer as ASCII decimal bytes with zero heap
+/// allocation and zero UTF-8 validation for hot `Str + Int` / `Int + Str`
 /// string concatenations.
 #[inline]
-fn format_i64_stack(n: i64, buf: &mut [u8; 24]) -> &str {
+fn format_i64_bytes(n: i64, buf: &mut [u8; 24]) -> &[u8] {
     const DIGITS2: &[u8; 200] = b"\
         0001020304050607080910111213141516171819\
         2021222324252627282930313233343536373839\
@@ -1129,7 +1168,12 @@ fn format_i64_stack(n: i64, buf: &mut [u8; 24]) -> &str {
         pos -= 1;
         buf[pos] = b'-';
     }
-    std::str::from_utf8(&buf[pos..]).expect("decimal ASCII digits are valid UTF-8")
+    &buf[pos..]
+}
+
+#[cfg(test)]
+fn format_i64_stack(n: i64, buf: &mut [u8; 24]) -> &str {
+    std::str::from_utf8(format_i64_bytes(n, buf)).expect("decimal ASCII digits are valid UTF-8")
 }
 
 /// Compact frame stored on the local fast call stack while executing verified
@@ -1370,20 +1414,30 @@ impl InterpreterCore {
         phys: usize,
         s: JsString,
         est_mem: u64,
-        max_mem: u64,
+        max_base_mem: u64,
     ) -> Option<(u64, u64)> {
-        let slot = &self.registers.value[phys];
-        let old_bytes = match slot {
+        let slot = &mut self.registers.value[phys];
+        let old_bytes = match &*slot {
             Value::Str(old_s) => Self::estimate_js_string_bytes(old_s),
             other if Self::static_register_value(other) => 0,
             other => Self::estimate_value_bytes(other),
         };
         let new_bytes = Self::estimate_js_string_bytes(&s);
         let next_mem = est_mem.saturating_sub(old_bytes).saturating_add(new_bytes);
-        if self.memory_request_exceeds_budget(next_mem, max_mem) {
+        if next_mem > max_base_mem {
             None
         } else {
-            self.registers.value[phys] = Value::Str(s);
+            match slot {
+                Value::Str(old_s) => {
+                    *old_s = s;
+                }
+                other if Self::static_register_value(other) => {
+                    std::mem::forget(std::mem::replace(other, Value::Str(s)));
+                }
+                other => {
+                    *other = Value::Str(s);
+                }
+            }
             Some((old_bytes, new_bytes))
         }
     }
@@ -1398,10 +1452,10 @@ impl InterpreterCore {
         phys: usize,
         b: super::BuiltinFunction,
         est_mem: u64,
-        max_mem: u64,
+        max_base_mem: u64,
     ) -> Option<(u64, u64)> {
-        let slot = &self.registers.value[phys];
-        let old_bytes = match slot {
+        let slot = &mut self.registers.value[phys];
+        let old_bytes = match &*slot {
             Value::BuiltinFunction(old_b) => Self::estimate_string_bytes(&old_b.module_specifier),
             Value::Str(old_s) => Self::estimate_js_string_bytes(old_s),
             other if Self::static_register_value(other) => 0,
@@ -1409,10 +1463,14 @@ impl InterpreterCore {
         };
         let new_bytes = Self::estimate_string_bytes(&b.module_specifier);
         let next_mem = est_mem.saturating_sub(old_bytes).saturating_add(new_bytes);
-        if self.memory_request_exceeds_budget(next_mem, max_mem) {
+        if next_mem > max_base_mem {
             None
         } else {
-            self.registers.value[phys] = Value::BuiltinFunction(b);
+            if Self::static_register_value(slot) {
+                std::mem::forget(std::mem::replace(slot, Value::BuiltinFunction(b)));
+            } else {
+                *slot = Value::BuiltinFunction(b);
+            }
             Some((old_bytes, new_bytes))
         }
     }
@@ -1424,16 +1482,148 @@ impl InterpreterCore {
         phys: usize,
         val: Value,
         est_mem: u64,
-        max_mem: u64,
+        max_base_mem: u64,
     ) -> Option<(u64, u64)> {
         let old_bytes = Self::estimate_value_bytes(&self.registers.value[phys]);
         let new_bytes = Self::estimate_value_bytes(&val);
         let next_mem = est_mem.saturating_sub(old_bytes).saturating_add(new_bytes);
-        if self.memory_request_exceeds_budget(next_mem, max_mem) {
+        if next_mem > max_base_mem {
             None
         } else {
             self.registers.value[phys] = val;
             Some((old_bytes, new_bytes))
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn closure_has_special_call_meta(&self, module: &Ir3Module, cid: u32, mask: u8) -> bool {
+        ((mask & SPECIAL_CLOSURE_GENERATED) != 0
+            && self.closure_generated_function_artifacts.contains_key(&cid))
+            || ((mask & SPECIAL_CLOSURE_METHOD) != 0
+                && self.closure_method_metadata.contains_key(&cid))
+            || ((mask & SPECIAL_CLOSURE_LEXICAL_SUPER) != 0
+                && self.closure_lexical_super_metadata.contains_key(&cid))
+            || ((mask & SPECIAL_CLOSURE_ARROW_THIS) != 0
+                && self.arrow_lexical_this.contains_key(&cid))
+            || ((mask & SPECIAL_CLOSURE_ARROW_DERIVED) != 0
+                && self.arrow_derived_this.contains_key(&cid))
+            || ((mask & SPECIAL_CLOSURE_FOREIGN_ORIGIN) != 0
+                && self
+                    .closure_module_origins
+                    .get(&cid)
+                    .is_some_and(|origin| origin != &module.header.source_label))
+    }
+
+    /// Cold resolver for `Op::CallMethod` closure metadata: returns `None` when
+    /// the call must bail to Tier-R, `Some(home_object)` when Tier-I may call.
+    #[cold]
+    #[inline(never)]
+    fn resolve_closure_method_home_cold(
+        &self,
+        module: &Ir3Module,
+        cid: u32,
+        mask: u8,
+    ) -> Option<Option<ObjectId>> {
+        if ((mask & SPECIAL_CLOSURE_GENERATED) != 0
+            && self.closure_generated_function_artifacts.contains_key(&cid))
+            || ((mask & SPECIAL_CLOSURE_LEXICAL_SUPER) != 0
+                && self.closure_lexical_super_metadata.contains_key(&cid))
+            || ((mask & SPECIAL_CLOSURE_ARROW_THIS) != 0
+                && self.arrow_lexical_this.contains_key(&cid))
+            || ((mask & SPECIAL_CLOSURE_ARROW_DERIVED) != 0
+                && self.arrow_derived_this.contains_key(&cid))
+            || ((mask & SPECIAL_CLOSURE_FOREIGN_ORIGIN) != 0
+                && self
+                    .closure_module_origins
+                    .get(&cid)
+                    .is_some_and(|origin| origin != &module.header.source_label))
+        {
+            return None;
+        }
+        if (mask & SPECIAL_CLOSURE_METHOD) != 0
+            && let Some(meta) = self.closure_method_metadata.get(&cid)
+        {
+            if meta.definition_label != Label::Public
+                || self.heap.value.get(meta.home_object.0 as usize).is_none()
+                || self.binary_storage_label_ref(meta.home_object).is_some()
+            {
+                return None;
+            }
+            return Some(Some(meta.home_object));
+        }
+        Some(None)
+    }
+
+    #[inline(never)]
+    fn concat_str_or_int_fast(&self, lval: &Value, rval: &Value) -> Option<JsString> {
+        match (lval, rval) {
+            (Value::Str(a), Value::Str(b)) => {
+                if self
+                    .check_string_limit(a.len().saturating_add(b.len()))
+                    .is_err()
+                {
+                    return None;
+                }
+                Some(a.concat(b))
+            }
+            (Value::Str(a), Value::Int(n)) => {
+                let mut buf = [0u8; 24];
+                let dec = format_i64_bytes(*n, &mut buf);
+                if self
+                    .check_string_limit(a.len().saturating_add(dec.len()))
+                    .is_err()
+                {
+                    return None;
+                }
+                if let Some(a_str) = a.as_str()
+                    && let Some(total) = a_str.len().checked_add(dec.len())
+                    && total <= 64
+                {
+                    let mut out = AlignedBytes([0u8; 64]);
+                    out.0[..a_str.len()].copy_from_slice(a_str.as_bytes());
+                    out.0[a_str.len()..total].copy_from_slice(dec);
+                    if let Ok(combined) = std::str::from_utf8(&out.0[..total]) {
+                        return if a.is_ascii() {
+                            Some(JsString::from_well_formed_ascii(combined))
+                        } else {
+                            Some(JsString::from(combined))
+                        };
+                    }
+                }
+                let dec_str =
+                    std::str::from_utf8(dec).expect("decimal ASCII digits are valid UTF-8");
+                Some(a.concat(&JsString::from_well_formed_ascii(dec_str)))
+            }
+            (Value::Int(n), Value::Str(b)) => {
+                let mut buf = [0u8; 24];
+                let dec = format_i64_bytes(*n, &mut buf);
+                if self
+                    .check_string_limit(dec.len().saturating_add(b.len()))
+                    .is_err()
+                {
+                    return None;
+                }
+                if let Some(b_str) = b.as_str()
+                    && let Some(total) = dec.len().checked_add(b_str.len())
+                    && total <= 64
+                {
+                    let mut out = AlignedBytes([0u8; 64]);
+                    out.0[..dec.len()].copy_from_slice(dec);
+                    out.0[dec.len()..total].copy_from_slice(b_str.as_bytes());
+                    if let Ok(combined) = std::str::from_utf8(&out.0[..total]) {
+                        return if b.is_ascii() {
+                            Some(JsString::from_well_formed_ascii(combined))
+                        } else {
+                            Some(JsString::from(combined))
+                        };
+                    }
+                }
+                let dec_str =
+                    std::str::from_utf8(dec).expect("decimal ASCII digits are valid UTF-8");
+                Some(JsString::from_well_formed_ascii(dec_str).concat(b))
+            }
+            _ => None,
         }
     }
 
@@ -2387,7 +2577,6 @@ impl InterpreterCore {
         Some(val)
     }
 
-    #[cold]
     #[inline(never)]
     fn fast_put_name_slow(
         &mut self,
@@ -2396,7 +2585,7 @@ impl InterpreterCore {
         key: FastGlobalNameKey,
         src_phys: usize,
         prop_slot_opt: Option<usize>,
-        est_mem: &mut u64,
+        mem: FastMemState<'_>,
     ) -> bool {
         let prop_slot = if let Some(slot) = prop_slot_opt {
             slot
@@ -2427,7 +2616,13 @@ impl InterpreterCore {
             }
             slot
         };
-        self.fast_set_prop_dynamic_write(key.gid, prop_slot, src_phys, est_mem)
+        self.fast_set_prop_dynamic_write(
+            key.gid,
+            prop_slot,
+            src_phys,
+            mem.est_mem,
+            mem.max_base_mem,
+        )
     }
 
     #[cold]
@@ -2464,7 +2659,6 @@ impl InterpreterCore {
         }
     }
 
-    #[cold]
     #[inline(never)]
     fn fast_set_prop_dynamic_write(
         &mut self,
@@ -2472,6 +2666,7 @@ impl InterpreterCore {
         prop_slot: usize,
         val_phys: usize,
         est_mem: &mut u64,
+        max_base_mem: u64,
     ) -> bool {
         let Some(val) = copy_fast_property_value(&self.registers.value[val_phys]) else {
             return false;
@@ -2486,7 +2681,7 @@ impl InterpreterCore {
         let next_mem = est_mem
             .saturating_sub(old_val_bytes)
             .saturating_add(new_val_bytes);
-        if self.memory_request_exceeds_budget(next_mem, self.config.max_total_memory_bytes) {
+        if next_mem > max_base_mem {
             return false;
         }
         let Ok((old_bytes, new_bytes)) = self.heap.value.overwrite_plain_ordinary_slot_with_delta(
@@ -2516,9 +2711,18 @@ impl InterpreterCore {
                 oid.0 as usize,
                 prop_slot,
                 &self.registers.value[val_phys],
-            ) && !self.fast_set_prop_dynamic_write(oid, prop_slot, val_phys, est_mem)
-            {
-                return None;
+            ) {
+                let max_base_mem =
+                    self.fast_quantum_max_base_mem(self.config.max_total_memory_bytes)?;
+                if !self.fast_set_prop_dynamic_write(
+                    oid,
+                    prop_slot,
+                    val_phys,
+                    est_mem,
+                    max_base_mem,
+                ) {
+                    return None;
+                }
             }
             Some(5)
         } else {
@@ -2573,11 +2777,14 @@ impl InterpreterCore {
                 .hook
                 .as_ref()
                 .is_some_and(|hook| hook.instruction_hooks_enabled())
-            || self.memory_request_exceeds_budget(
-                self.estimated_memory_bytes,
-                self.config.max_total_memory_bytes,
-            )
         {
+            return false;
+        }
+        let Some(max_base_mem) = self.fast_quantum_max_base_mem(self.config.max_total_memory_bytes)
+        else {
+            return false;
+        };
+        if self.estimated_memory_bytes > max_base_mem {
             return false;
         }
         let heap_alloc_allowed = self.ensure_heap_allocation_allowed().is_ok();
@@ -2629,7 +2836,6 @@ impl InterpreterCore {
         let dense_array_shape_id = self.shape_table.dense_array_with_length_shape_id();
         let mut regexp_fast_cache = super::core_dispatch_and_arrays::RegExpTestFastCache::default();
         let mut cached_array_proto_tail: Option<(Option<u32>, Option<u32>, u32)> = None;
-        let max_mem = self.config.max_total_memory_bytes;
         let max_heap_objects = self.config.max_heap_objects as usize;
         let jit_hot_threshold = self.jit_hot_threshold;
 
@@ -2662,15 +2868,34 @@ impl InterpreterCore {
         let mut fast_frames: Vec<FastFrame> = Vec::new();
         let mut active_closure_id: Option<u32> = None;
         let mut cur_scope_depth = base_scope_depth;
-        // Hoisted invariant: no FastOpcode inserts into any special closure
-        // metadata side table, so when all six are empty at entry we skip six
-        // per-call map lookups on every closure Op::Call / Op::Construct / Op::CallMethod.
-        let has_special_closure_meta = !self.closure_generated_function_artifacts.is_empty()
-            || !self.closure_method_metadata.is_empty()
-            || !self.closure_lexical_super_metadata.is_empty()
-            || !self.arrow_lexical_this.is_empty()
-            || !self.arrow_derived_this.is_empty()
-            || !self.closure_module_origins.is_empty();
+        // Hoisted per-table invariant bitmask: no FastOpcode inserts into any
+        // special closure metadata table, so single-module scripts with no
+        // special closures have `special_closure_meta_mask == 0` and skip all
+        // six map lookups + origin string comparisons on every closure call.
+        let mut special_closure_meta_mask = 0u8;
+        if !self.closure_generated_function_artifacts.is_empty() {
+            special_closure_meta_mask |= SPECIAL_CLOSURE_GENERATED;
+        }
+        if !self.closure_method_metadata.is_empty() {
+            special_closure_meta_mask |= SPECIAL_CLOSURE_METHOD;
+        }
+        if !self.closure_lexical_super_metadata.is_empty() {
+            special_closure_meta_mask |= SPECIAL_CLOSURE_LEXICAL_SUPER;
+        }
+        if !self.arrow_lexical_this.is_empty() {
+            special_closure_meta_mask |= SPECIAL_CLOSURE_ARROW_THIS;
+        }
+        if !self.arrow_derived_this.is_empty() {
+            special_closure_meta_mask |= SPECIAL_CLOSURE_ARROW_DERIVED;
+        }
+        if self.closure_module_origins.len() > 64
+            || self
+                .closure_module_origins
+                .values()
+                .any(|origin| origin != &module.header.source_label)
+        {
+            special_closure_meta_mask |= SPECIAL_CLOSURE_FOREIGN_ORIGIN;
+        }
 
         // Batched loop-backedge counter (single primary backedge in 99% of loops).
         let mut tracked_backedge_ip = usize::MAX;
@@ -2770,7 +2995,7 @@ impl InterpreterCore {
             ($dst_idx:expr, $s:expr) => {{
                 let phys = base + $dst_idx;
                 if let Some((old_bytes, new_bytes)) =
-                    self.replace_str_register(phys, $s, est_mem, max_mem)
+                    self.replace_str_register(phys, $s, est_mem, max_base_mem)
                 {
                     est_mem = est_mem.saturating_sub(old_bytes).saturating_add(new_bytes);
                     reg_bytes_released = reg_bytes_released.saturating_add(old_bytes);
@@ -2807,7 +3032,7 @@ impl InterpreterCore {
                     }
                     true
                 } else if let Some((old_bytes, new_bytes)) =
-                    self.replace_builtin_register(phys, b_ref.clone(), est_mem, max_mem)
+                    self.replace_builtin_register(phys, b_ref.clone(), est_mem, max_base_mem)
                 {
                     est_mem = est_mem.saturating_sub(old_bytes).saturating_add(new_bytes);
                     reg_bytes_released = reg_bytes_released.saturating_add(old_bytes);
@@ -2840,7 +3065,7 @@ impl InterpreterCore {
                     true
                 } else if let Value::Str(s) = val {
                     if let Some((old_bytes, new_bytes)) =
-                        self.replace_str_register(phys, s, est_mem, max_mem)
+                        self.replace_str_register(phys, s, est_mem, max_base_mem)
                     {
                         est_mem = est_mem.saturating_sub(old_bytes).saturating_add(new_bytes);
                         reg_bytes_released = reg_bytes_released.saturating_add(old_bytes);
@@ -2863,7 +3088,7 @@ impl InterpreterCore {
                     if same_builtin {
                         true
                     } else if let Some((old_bytes, new_bytes)) =
-                        self.replace_builtin_register(phys, b, est_mem, max_mem)
+                        self.replace_builtin_register(phys, b, est_mem, max_base_mem)
                     {
                         est_mem = est_mem.saturating_sub(old_bytes).saturating_add(new_bytes);
                         reg_bytes_released = reg_bytes_released.saturating_add(old_bytes);
@@ -2873,7 +3098,7 @@ impl InterpreterCore {
                         false
                     }
                 } else if let Some((old_bytes, new_bytes)) =
-                    self.replace_dynamic_register_cold(phys, val, est_mem, max_mem)
+                    self.replace_dynamic_register_cold(phys, val, est_mem, max_base_mem)
                 {
                     est_mem = est_mem.saturating_sub(old_bytes).saturating_add(new_bytes);
                     reg_bytes_released = reg_bytes_released.saturating_add(old_bytes);
@@ -3201,7 +3426,10 @@ impl InterpreterCore {
                         },
                         base + src,
                         prop_slot,
-                        &mut est_mem,
+                        FastMemState {
+                            est_mem: &mut est_mem,
+                            max_base_mem,
+                        },
                     ) {
                         break;
                     }
@@ -3369,15 +3597,12 @@ impl InterpreterCore {
                         match &self.registers.value[base + callee_reg] {
                             Value::Function(idx) => (*idx, None, cur_scope_depth, 0),
                             Value::Closure(cid) => {
-                                if has_special_closure_meta
-                                    && (self.closure_generated_function_artifacts.contains_key(cid)
-                                        || self.closure_method_metadata.contains_key(cid)
-                                        || self.closure_lexical_super_metadata.contains_key(cid)
-                                        || self.arrow_lexical_this.contains_key(cid)
-                                        || self.arrow_derived_this.contains_key(cid)
-                                        || self.closure_module_origins.get(cid).is_some_and(
-                                            |origin| origin != &module.header.source_label,
-                                        ))
+                                if special_closure_meta_mask != 0
+                                    && self.closure_has_special_call_meta(
+                                        module,
+                                        *cid,
+                                        special_closure_meta_mask,
+                                    )
                                 {
                                     break;
                                 }
@@ -3416,10 +3641,7 @@ impl InterpreterCore {
                                 .saturating_mul(MEMORY_ESTIMATE_SCOPE_FRAME_BASE_BYTES),
                         ),
                     );
-                    if self.memory_request_exceeds_budget(
-                        est_mem.saturating_add(virtual_stack_bytes),
-                        max_mem,
-                    ) {
+                    if est_mem.saturating_add(virtual_stack_bytes) > max_base_mem {
                         break;
                     }
                     let copy_count = args_count.min(usize::from(meta.arity));
@@ -3428,9 +3650,9 @@ impl InterpreterCore {
                     {
                         break;
                     }
-                    if !(0..copy_count).all(|i| {
-                        Self::static_register_value(&self.registers.value[base + args_start + i])
-                    }) {
+                    if !all_static_registers(
+                        &self.registers.value[base + args_start..base + args_start + copy_count],
+                    ) {
                         break;
                     }
 
@@ -3484,12 +3706,14 @@ impl InterpreterCore {
                         .min(self.registers.value.len());
                     for slot in &mut self.registers.value[next_base..clear_end] {
                         if !matches!(slot, Value::Undefined) {
-                            if !Self::static_register_value(slot) {
+                            if Self::static_register_value(slot) {
+                                std::mem::forget(std::mem::replace(slot, Value::Undefined));
+                            } else {
                                 let old_bytes = Self::estimate_value_bytes(slot);
                                 est_mem = est_mem.saturating_sub(old_bytes);
                                 reg_bytes_released = reg_bytes_released.saturating_add(old_bytes);
+                                *slot = Value::Undefined;
                             }
-                            *slot = Value::Undefined;
                         }
                     }
                     if window_end < max_reg_written_end {
@@ -3577,15 +3801,12 @@ impl InterpreterCore {
                             (*idx, None, Value::Function(*idx), cur_scope_depth, 0)
                         }
                         Value::Closure(cid) => {
-                            if has_special_closure_meta
-                                && (self.closure_generated_function_artifacts.contains_key(cid)
-                                    || self.closure_method_metadata.contains_key(cid)
-                                    || self.closure_lexical_super_metadata.contains_key(cid)
-                                    || self.arrow_lexical_this.contains_key(cid)
-                                    || self.arrow_derived_this.contains_key(cid)
-                                    || self.closure_module_origins.get(cid).is_some_and(|origin| {
-                                        origin != &module.header.source_label
-                                    }))
+                            if special_closure_meta_mask != 0
+                                && self.closure_has_special_call_meta(
+                                    module,
+                                    *cid,
+                                    special_closure_meta_mask,
+                                )
                             {
                                 break;
                             }
@@ -3621,9 +3842,9 @@ impl InterpreterCore {
                     {
                         break;
                     }
-                    if !(0..copy_count).all(|i| {
-                        Self::static_register_value(&self.registers.value[base + args_start + i])
-                    }) {
+                    if !all_static_registers(
+                        &self.registers.value[base + args_start..base + args_start + copy_count],
+                    ) {
                         break;
                     }
                     let next_base = base.saturating_add(cur_width);
@@ -3711,12 +3932,11 @@ impl InterpreterCore {
                                 .saturating_mul(MEMORY_ESTIMATE_SCOPE_FRAME_BASE_BYTES),
                         ),
                     );
-                    if self.memory_request_exceeds_budget(
-                        est_mem
-                            .saturating_add(obj_bytes)
-                            .saturating_add(virtual_stack_bytes),
-                        max_mem,
-                    ) {
+                    if est_mem
+                        .saturating_add(obj_bytes)
+                        .saturating_add(virtual_stack_bytes)
+                        > max_base_mem
+                    {
                         break;
                     }
 
@@ -3748,12 +3968,14 @@ impl InterpreterCore {
                         .min(self.registers.value.len());
                     for slot in &mut self.registers.value[next_base..clear_end] {
                         if !matches!(slot, Value::Undefined) {
-                            if !Self::static_register_value(slot) {
+                            if Self::static_register_value(slot) {
+                                std::mem::forget(std::mem::replace(slot, Value::Undefined));
+                            } else {
                                 let old_bytes = Self::estimate_value_bytes(slot);
                                 est_mem = est_mem.saturating_sub(old_bytes);
                                 reg_bytes_released = reg_bytes_released.saturating_add(old_bytes);
+                                *slot = Value::Undefined;
                             }
-                            *slot = Value::Undefined;
                         }
                     }
                     if window_end < max_reg_written_end {
@@ -3924,7 +4146,7 @@ impl InterpreterCore {
                             Self::estimate_value_bytes(&self.registers.value[caller_phys]);
                         let new_bytes = Self::estimate_value_bytes(&ret_val);
                         let next_mem = est_mem.saturating_sub(old_bytes).saturating_add(new_bytes);
-                        if self.memory_request_exceeds_budget(next_mem, max_mem) {
+                        if next_mem > max_base_mem {
                             break;
                         }
                     }
@@ -4195,7 +4417,10 @@ impl InterpreterCore {
                                                 let phys = base + dst;
                                                 let Some((old_bytes, new_bytes)) = self
                                                     .replace_builtin_register(
-                                                        phys, new_b, est_mem, max_mem,
+                                                        phys,
+                                                        new_b,
+                                                        est_mem,
+                                                        max_base_mem,
                                                     )
                                                 else {
                                                     break;
@@ -4656,7 +4881,7 @@ impl InterpreterCore {
                                     .saturating_add(key_bytes.saturating_mul(2))
                                     .saturating_add(val_bytes);
                                 let next_mem = est_mem.saturating_add(new_bytes);
-                                if self.memory_request_exceeds_budget(next_mem, max_mem)
+                                if next_mem > max_base_mem
                                     || exec_ticks.saturating_add(add_ticks) > budget_limit
                                 {
                                     break;
@@ -4684,6 +4909,7 @@ impl InterpreterCore {
                                     prop_slot,
                                     base + val_reg,
                                     &mut est_mem,
+                                    max_base_mem,
                                 ) {
                                     break;
                                 }
@@ -4779,7 +5005,7 @@ impl InterpreterCore {
                                     let entry_bytes = estimate_index_property_entry_bytes(idx, 0);
                                     let next_mem = est_mem.saturating_add(entry_bytes);
                                     let append_ticks = 1 + u64::from(proto_steps) + 3;
-                                    if self.memory_request_exceeds_budget(next_mem, max_mem)
+                                    if next_mem > max_base_mem
                                         || exec_ticks.saturating_add(append_ticks) > budget_limit
                                     {
                                         break;
@@ -4840,7 +5066,7 @@ impl InterpreterCore {
                     };
                     let obj_bytes = MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES;
                     let next_mem = est_mem.saturating_add(obj_bytes);
-                    if self.memory_request_exceeds_budget(next_mem, max_mem) {
+                    if next_mem > max_base_mem {
                         break;
                     }
                     let empty_shape_id = self.shape_table.empty_plain_shape_id();
@@ -4876,7 +5102,7 @@ impl InterpreterCore {
                     };
                     let obj_bytes = MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES;
                     let next_mem = est_mem.saturating_add(obj_bytes);
-                    if self.memory_request_exceeds_budget(next_mem, max_mem) {
+                    if next_mem > max_base_mem {
                         break;
                     }
                     self.heap
@@ -4951,36 +5177,15 @@ impl InterpreterCore {
                             ) = match &self.registers.value[base + callee_reg] {
                                 Value::Function(idx) => (*idx, None, None, cur_scope_depth, 0),
                                 Value::Closure(cid) => {
-                                    let method_home = if has_special_closure_meta {
-                                        if self
-                                            .closure_generated_function_artifacts
-                                            .contains_key(cid)
-                                            || self.closure_lexical_super_metadata.contains_key(cid)
-                                            || self.arrow_lexical_this.contains_key(cid)
-                                            || self.arrow_derived_this.contains_key(cid)
-                                            || self.closure_module_origins.get(cid).is_some_and(
-                                                |origin| origin != &module.header.source_label,
-                                            )
-                                        {
+                                    let method_home = if special_closure_meta_mask != 0 {
+                                        let Some(home) = self.resolve_closure_method_home_cold(
+                                            module,
+                                            *cid,
+                                            special_closure_meta_mask,
+                                        ) else {
                                             break;
-                                        }
-                                        if let Some(meta) = self.closure_method_metadata.get(cid) {
-                                            if meta.definition_label != Label::Public
-                                                || self
-                                                    .heap
-                                                    .value
-                                                    .get(meta.home_object.0 as usize)
-                                                    .is_none()
-                                                || self
-                                                    .binary_storage_label_ref(meta.home_object)
-                                                    .is_some()
-                                            {
-                                                break;
-                                            }
-                                            Some(meta.home_object)
-                                        } else {
-                                            None
-                                        }
+                                        };
+                                        home
                                     } else {
                                         None
                                     };
@@ -5023,10 +5228,7 @@ impl InterpreterCore {
                                             MEMORY_ESTIMATE_SCOPE_FRAME_BASE_BYTES,
                                         )),
                                 );
-                            if self.memory_request_exceeds_budget(
-                                est_mem.saturating_add(virtual_stack_bytes),
-                                max_mem,
-                            ) {
+                            if est_mem.saturating_add(virtual_stack_bytes) > max_base_mem {
                                 break;
                             }
                             let copy_count = args_count.min(usize::from(meta.arity));
@@ -5036,11 +5238,10 @@ impl InterpreterCore {
                             {
                                 break;
                             }
-                            if !(0..copy_count).all(|i| {
-                                Self::static_register_value(
-                                    &self.registers.value[base + args_start + i],
-                                )
-                            }) {
+                            if !all_static_registers(
+                                &self.registers.value
+                                    [base + args_start..base + args_start + copy_count],
+                            ) {
                                 break;
                             }
                             let next_base = base.saturating_add(cur_width);
@@ -5064,13 +5265,15 @@ impl InterpreterCore {
                                 .min(self.registers.value.len());
                             for slot in &mut self.registers.value[next_base..clear_end] {
                                 if !matches!(slot, Value::Undefined) {
-                                    if !Self::static_register_value(slot) {
+                                    if Self::static_register_value(slot) {
+                                        std::mem::forget(std::mem::replace(slot, Value::Undefined));
+                                    } else {
                                         let old_bytes = Self::estimate_value_bytes(slot);
                                         est_mem = est_mem.saturating_sub(old_bytes);
                                         reg_bytes_released =
                                             reg_bytes_released.saturating_add(old_bytes);
+                                        *slot = Value::Undefined;
                                     }
-                                    *slot = Value::Undefined;
                                 }
                             }
                             if window_end < max_reg_written_end {
@@ -5177,7 +5380,7 @@ impl InterpreterCore {
                             let worst_mem = est_mem
                                 .saturating_add(entry_bytes)
                                 .saturating_add(if len_u32 == 0 { length_entry_bytes } else { 0 });
-                            if self.memory_request_exceeds_budget(worst_mem, max_mem) {
+                            if worst_mem > max_base_mem {
                                 break;
                             }
                             let Ok(added_bytes) = self.heap.value.append_plain_dense_index_or_init(
@@ -5465,7 +5668,7 @@ impl InterpreterCore {
                             .saturating_add(key_bytes.saturating_mul(2))
                             .saturating_add(val_bytes);
                         let next_mem = est_mem.saturating_add(new_bytes);
-                        if self.memory_request_exceeds_budget(next_mem, max_mem) {
+                        if next_mem > max_base_mem {
                             break;
                         }
                         if !self.heap.value.insert_plain_property_shared_with_delta(
@@ -5514,7 +5717,7 @@ impl InterpreterCore {
                     }
                     let new_bytes = Self::estimate_property_entry_bytes(key_str, &val);
                     let next_mem = est_mem.saturating_add(new_bytes);
-                    if self.memory_request_exceeds_budget(next_mem, max_mem) {
+                    if next_mem > max_base_mem {
                         break;
                     }
                     let key_arc = Arc::new(key_str.to_string());
@@ -5594,77 +5797,7 @@ impl InterpreterCore {
                             _ => unreachable!(),
                         })
                     } else if op.opcode == Op::Add {
-                        let concat_res = match (lval, rval) {
-                            (Value::Str(a), Value::Str(b)) => {
-                                if self
-                                    .check_string_limit(a.len().saturating_add(b.len()))
-                                    .is_err()
-                                {
-                                    break;
-                                }
-                                Some(a.concat(b))
-                            }
-                            (Value::Str(a), Value::Int(n)) => {
-                                let mut buf = [0u8; 24];
-                                let dec = format_i64_stack(*n, &mut buf);
-                                if self
-                                    .check_string_limit(a.len().saturating_add(dec.len()))
-                                    .is_err()
-                                {
-                                    break;
-                                }
-                                if let Some(a_str) = a.as_str()
-                                    && let Some(total) = a_str.len().checked_add(dec.len())
-                                    && total <= 64
-                                {
-                                    let mut out = [0u8; 64];
-                                    out[..a_str.len()].copy_from_slice(a_str.as_bytes());
-                                    out[a_str.len()..total].copy_from_slice(dec.as_bytes());
-                                    if let Ok(combined) = std::str::from_utf8(&out[..total]) {
-                                        if a.is_ascii() {
-                                            Some(JsString::from_well_formed_ascii(combined))
-                                        } else {
-                                            Some(JsString::from(combined))
-                                        }
-                                    } else {
-                                        Some(a.concat(&JsString::from_well_formed_ascii(dec)))
-                                    }
-                                } else {
-                                    Some(a.concat(&JsString::from_well_formed_ascii(dec)))
-                                }
-                            }
-                            (Value::Int(n), Value::Str(b)) => {
-                                let mut buf = [0u8; 24];
-                                let dec = format_i64_stack(*n, &mut buf);
-                                if self
-                                    .check_string_limit(dec.len().saturating_add(b.len()))
-                                    .is_err()
-                                {
-                                    break;
-                                }
-                                if let Some(b_str) = b.as_str()
-                                    && let Some(total) = dec.len().checked_add(b_str.len())
-                                    && total <= 64
-                                {
-                                    let mut out = [0u8; 64];
-                                    out[..dec.len()].copy_from_slice(dec.as_bytes());
-                                    out[dec.len()..total].copy_from_slice(b_str.as_bytes());
-                                    if let Ok(combined) = std::str::from_utf8(&out[..total]) {
-                                        if b.is_ascii() {
-                                            Some(JsString::from_well_formed_ascii(combined))
-                                        } else {
-                                            Some(JsString::from(combined))
-                                        }
-                                    } else {
-                                        Some(JsString::from_well_formed_ascii(dec).concat(b))
-                                    }
-                                } else {
-                                    Some(JsString::from_well_formed_ascii(dec).concat(b))
-                                }
-                            }
-                            _ => None,
-                        };
-                        let Some(joined) = concat_res else {
+                        let Some(joined) = self.concat_str_or_int_fast(lval, rval) else {
                             break;
                         };
                         if !write_str_reg!(dst, joined) {
@@ -5754,7 +5887,7 @@ impl InterpreterCore {
                     if dst >= frame_limit || src >= frame_limit {
                         break;
                     }
-                    let truthy = self.registers.value[base + src].is_truthy();
+                    let truthy = fast_is_truthy(&self.registers.value[base + src]);
                     write_bool_reg!(dst, !truthy);
                     exec_ticks += 1;
                     tier_i_ops += 1;
@@ -5792,18 +5925,29 @@ impl InterpreterCore {
                     if dst >= frame_limit || lhs >= frame_limit || rhs >= frame_limit {
                         break;
                     }
-                    let (Some(a), Some(b)) = (
-                        number_as_f64(&self.registers.value[base + lhs]),
-                        number_as_f64(&self.registers.value[base + rhs]),
-                    ) else {
-                        break;
-                    };
-                    let cmp = match op.opcode {
-                        Op::Lt => a < b,
-                        Op::Lte => a <= b,
-                        Op::Gt => a > b,
-                        Op::Gte => a >= b,
-                        _ => unreachable!(),
+                    let lval = &self.registers.value[base + lhs];
+                    let rval = &self.registers.value[base + rhs];
+                    let cmp = if let (Value::Int(a), Value::Int(b)) = (lval, rval)
+                        && (a.unsigned_abs() | b.unsigned_abs()) <= 0x001F_FFFF_FFFF_FFFF
+                    {
+                        match op.opcode {
+                            Op::Lt => *a < *b,
+                            Op::Lte => *a <= *b,
+                            Op::Gt => *a > *b,
+                            Op::Gte => *a >= *b,
+                            _ => unreachable!(),
+                        }
+                    } else {
+                        let (Some(a), Some(b)) = (number_as_f64(lval), number_as_f64(rval)) else {
+                            break;
+                        };
+                        match op.opcode {
+                            Op::Lt => a < b,
+                            Op::Lte => a <= b,
+                            Op::Gt => a > b,
+                            Op::Gte => a >= b,
+                            _ => unreachable!(),
+                        }
                     };
                     write_bool_reg!(dst, cmp);
                     exec_ticks += 1;
@@ -5880,7 +6024,7 @@ impl InterpreterCore {
                     if cond >= frame_limit {
                         break;
                     }
-                    let taken = self.registers.value[base + cond].is_truthy();
+                    let taken = fast_is_truthy(&self.registers.value[base + cond]);
                     exec_ticks += 1;
                     tier_i_ops += 1;
                     if taken {
@@ -5894,7 +6038,7 @@ impl InterpreterCore {
                     if cond >= frame_limit {
                         break;
                     }
-                    let taken = !self.registers.value[base + cond].is_truthy();
+                    let taken = !fast_is_truthy(&self.registers.value[base + cond]);
                     exec_ticks += 1;
                     tier_i_ops += 1;
                     if taken {
@@ -9663,5 +9807,214 @@ mod tests {
             "expected >= 6_000 Tier-I specialized ops after iteration-0 bailout, got {}",
             tier_i_no_cp.tier_i_specialized_instructions_executed
         );
+    }
+
+    #[test]
+    fn wave19_hoisted_memory_ceiling_closure_mask_truthy_and_string_concat_match_tier_r() {
+        // 1. Direct boundary equivalence of `fast_quantum_max_base_mem` vs
+        //    `memory_request_exceeds_budget`, including `u64::MAX` overflow sentinel.
+        for max_mem in [0u64, 128, 65_536, u64::MAX - 1, u64::MAX] {
+            let mut cfg = InterpreterConfig::quickjs_defaults();
+            cfg.max_total_memory_bytes = max_mem;
+            let core = InterpreterCore::new(cfg, "w19-mem-bound");
+            let cap = core.fast_quantum_max_base_mem(max_mem);
+            let mut probes = vec![
+                0u64,
+                1,
+                127,
+                128,
+                129,
+                65_535,
+                65_536,
+                65_537,
+                u64::MAX - 1,
+                u64::MAX,
+            ];
+            if let Some(c) = cap {
+                probes.push(c.saturating_sub(1));
+                probes.push(c);
+                probes.push(c.saturating_add(1));
+            }
+            for req in probes {
+                let fast_exceeds = cap.is_none_or(|c| req > c);
+                let canon_exceeds = core.memory_request_exceeds_budget(req, max_mem);
+                assert_eq!(
+                    fast_exceeds, canon_exceeds,
+                    "memory ceiling mismatch for max_mem={max_mem}, req={req}, cap={cap:?}"
+                );
+            }
+        }
+        // 1b. Active sandbox boundaries:
+        //     - `max_memory_bytes == 0` must return `None` so Tier-I yields to
+        //       Tier-R's exact per-instruction monotonic memory-growth ratchet.
+        //     - `max_memory_bytes > 0` must match `memory_request_exceeds_budget`
+        //       across finite ceilings and `u64::MAX`, including console usage.
+        {
+            let mut zero_cfg = InterpreterConfig::quickjs_defaults();
+            zero_cfg.sandbox_policy.max_memory_bytes = 0;
+            let zero_core = InterpreterCore::new(zero_cfg, "w19-zero-sandbox");
+            zero_core
+                .active_sandbox
+                .set(Some(super::super::ActiveSandbox {
+                    memory_ceiling_bytes: zero_core.sandbox_memory_usage(),
+                    instruction_index: 0,
+                    timestamp_tick: 0,
+                }));
+            assert!(
+                zero_core
+                    .fast_quantum_max_base_mem(zero_core.config.max_total_memory_bytes)
+                    .is_none(),
+                "zero-growth sandbox must force bailout to Tier-R"
+            );
+        }
+        for ceiling in [0u64, 128, 65_536, u64::MAX - 1, u64::MAX] {
+            let mut sb_cfg = InterpreterConfig::quickjs_defaults();
+            sb_cfg.max_total_memory_bytes = u64::MAX;
+            sb_cfg.sandbox_policy.max_memory_bytes = 65_536;
+            let mut sb_core = InterpreterCore::new(sb_cfg, "w19-sb-bound");
+            sb_core.console_output_bytes = 64;
+            sb_core
+                .active_sandbox
+                .set(Some(super::super::ActiveSandbox {
+                    memory_ceiling_bytes: ceiling,
+                    instruction_index: 0,
+                    timestamp_tick: 0,
+                }));
+            let cap = sb_core.fast_quantum_max_base_mem(sb_core.config.max_total_memory_bytes);
+            let mut probes = vec![0u64, 1, 63, 64, 65, 128, 65_536, u64::MAX - 1, u64::MAX];
+            if let Some(c) = cap {
+                probes.push(c.saturating_sub(1));
+                probes.push(c);
+                probes.push(c.saturating_add(1));
+            }
+            for req in probes {
+                let fast_exceeds = cap.is_none_or(|c| req > c);
+                let canon_exceeds = sb_core
+                    .memory_request_exceeds_budget(req, sb_core.config.max_total_memory_bytes);
+                assert_eq!(
+                    fast_exceeds, canon_exceeds,
+                    "sandbox ceiling mismatch for ceiling={ceiling}, req={req}, cap={cap:?}"
+                );
+            }
+        }
+
+        // 2. End-to-end Tier-I vs Tier-R parity covering:
+        //    - closure-to-closure calls (`special_closure_meta_mask == 0`,
+        //      `ClosureTable::get`, `all_static_registers`, proven-static frame clear)
+        //    - `Str + Int` and `Int + Str` (negative, zero, multi-digit, non-ASCII, >64B)
+        //    - `fast_is_truthy` across Bool, Int, Float (0.0/NaN/1.5), Str, Undefined, Null, Object
+        //    - safe-int and float `Lt`/`Lte`/`Gt`/`Gte`
+        let src = r#"
+            function makeAdder(base) {
+                return function(x, y) {
+                    return base + x + y;
+                };
+            }
+            var add10 = makeAdder(10);
+            var sum = 0;
+            var last = "";
+            var longPrefix = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ012345";
+            var vals = [false, true, 0, 1, -0.0, 0.0 / 0.0, 1.5, "", "ok", undefined, null, {}];
+            for (var i = 0; i < 400; i = i + 1) {
+                var a = add10(i, i & 7);
+                var s1 = "k" + (-i) + ":" + (i % 9);
+                var s2 = (i - 10) + "π" + i;
+                var s3 = (i === 399) ? (longPrefix + i) : s1;
+                last = s2;
+                var probe = vals[i % 12];
+                var branchBonus = 0;
+                if (probe) {
+                    branchBonus = 3;
+                }
+                if (!probe) {
+                    branchBonus = branchBonus + 1;
+                }
+                var cmpBonus = (i <= 200 ? 1 : 0) + (i >= 100 ? 2 : 0) + (a > 50 ? 1 : 0);
+                sum = sum + a + s1.length + s2.length + s3.length + branchBonus + cmpBonus;
+            }
+            sum + last.length
+        "#;
+        let module = lower_script(src);
+        let prog = CompactTier1Program::compile(&module).expect("compile compact");
+        let mut cfg = InterpreterConfig::quickjs_defaults();
+        cfg.instruction_budget = 2_000_000;
+        cfg.granted_capabilities = test_capabilities();
+
+        let mut tier_r = InterpreterCore::new(cfg.clone(), "w19-parity");
+        let r_res = tier_r
+            .execute_with_trace_handoff(&module, None, TraceHandoff::RetainInCore)
+            .expect("Tier-R succeeds");
+        let mut tier_i = InterpreterCore::new(cfg, "w19-parity");
+        let i_res = tier_i
+            .execute_with_trace_handoff(&module, Some(&prog), TraceHandoff::RetainInCore)
+            .expect("Tier-I succeeds");
+
+        assert_eq!(i_res.value, r_res.value);
+        assert_eq!(i_res.instructions_executed, r_res.instructions_executed);
+        assert_eq!(
+            tier_i.estimated_memory_bytes(),
+            tier_r.estimated_memory_bytes()
+        );
+        assert_eq!(
+            tier_i.estimated_memory_bytes(),
+            tier_i.recompute_estimated_memory_bytes()
+        );
+        assert_eq!(tier_i.seed_epoch, tier_r.seed_epoch);
+        assert_eq!(tier_i.nondeterminism_trace, tier_r.nondeterminism_trace);
+        assert!(
+            tier_i.tier_i_specialized_instructions_executed >= 5_000,
+            "expected >= 5_000 Tier-I specialized ops, got {}",
+            tier_i.tier_i_specialized_instructions_executed
+        );
+
+        // 3. Synthetic IR3 >2^53 integer comparison must match Tier-R f64 rounding
+        //    (9_007_199_254_740_992 as f64 == 9_007_199_254_740_993 as f64).
+        let mut big_mod = crate::ir_contract::Ir3Module::new(
+            crate::hash_tiers::ContentHash::compute(b"w19-big-int-lt"),
+            "w19-big-int-lt.js",
+        );
+        big_mod.instructions = vec![
+            Ir3Instruction::LoadInt { dst: 0, value: 0 },
+            Ir3Instruction::LoadInt { dst: 1, value: 4 },
+            Ir3Instruction::LoadInt {
+                dst: 2,
+                value: 9_007_199_254_740_992,
+            },
+            Ir3Instruction::LoadInt {
+                dst: 3,
+                value: 9_007_199_254_740_993,
+            },
+            Ir3Instruction::LoadInt { dst: 4, value: 0 },
+            // Loop header at IP 5:
+            Ir3Instruction::Lt {
+                dst: 5,
+                lhs: 2,
+                rhs: 3,
+            },
+            Ir3Instruction::JumpIf { cond: 5, target: 8 },
+            Ir3Instruction::Inc { dst: 4, src: 4 },
+            Ir3Instruction::Inc { dst: 0, src: 0 },
+            Ir3Instruction::Lt {
+                dst: 6,
+                lhs: 0,
+                rhs: 1,
+            },
+            Ir3Instruction::JumpIf { cond: 6, target: 5 },
+            Ir3Instruction::Return { value: 4 },
+        ];
+        let big_prog = CompactTier1Program::compile(&big_mod).expect("compile big_mod");
+        let mut big_cfg = InterpreterConfig::quickjs_defaults();
+        big_cfg.instruction_budget = 10_000;
+        let mut big_r = InterpreterCore::new(big_cfg.clone(), "w19-big-lt");
+        let br = big_r
+            .execute_with_trace_handoff(&big_mod, None, TraceHandoff::RetainInCore)
+            .expect("Tier-R big_mod");
+        let mut big_i = InterpreterCore::new(big_cfg, "w19-big-lt");
+        let bi = big_i
+            .execute_with_trace_handoff(&big_mod, Some(&big_prog), TraceHandoff::RetainInCore)
+            .expect("Tier-I big_mod");
+        assert_eq!(bi.value, Value::Int(4));
+        assert_eq!(bi.value, br.value);
+        assert_eq!(bi.instructions_executed, br.instructions_executed);
     }
 }

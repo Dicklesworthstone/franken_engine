@@ -14408,6 +14408,7 @@ impl ClosureTable {
         self.len == 0
     }
 
+    #[inline(always)]
     fn get(&self, index: usize) -> Option<&ClosureValue> {
         if index >= self.len {
             return None;

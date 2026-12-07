@@ -1018,23 +1018,25 @@ impl JsString {
     /// materialize directly into one `Arc<str>`, avoiding the intermediate
     /// `String` heap allocation and second copy on every hot `+` concatenation.
     fn copied(left: &JsString, right: &JsString, utf16_len: usize) -> JsString {
+        #[repr(align(16))]
+        struct AlignedBytes<const N: usize>([u8; N]);
         const SMALL_STACK_BYTES: usize = 128;
         let left_str = left.utf8.as_str();
         let right_str = right.utf8.as_str();
         let left_len = left_str.len();
         let total_len = left_len + right_str.len();
         let arc: Arc<str> = if total_len <= SMALL_STACK_BYTES {
-            let mut buf = [0u8; SMALL_STACK_BYTES];
-            buf[..left_len].copy_from_slice(left_str.as_bytes());
-            buf[left_len..total_len].copy_from_slice(right_str.as_bytes());
-            let joined = std::str::from_utf8(&buf[..total_len])
+            let mut buf = AlignedBytes([0u8; SMALL_STACK_BYTES]);
+            buf.0[..left_len].copy_from_slice(left_str.as_bytes());
+            buf.0[left_len..total_len].copy_from_slice(right_str.as_bytes());
+            let joined = std::str::from_utf8(&buf.0[..total_len])
                 .expect("concatenation of valid UTF-8 strings is valid UTF-8");
             Arc::from(joined)
         } else if total_len <= CONCAT_COPY_MAX_BYTES {
-            let mut buf = [0u8; CONCAT_COPY_MAX_BYTES];
-            buf[..left_len].copy_from_slice(left_str.as_bytes());
-            buf[left_len..total_len].copy_from_slice(right_str.as_bytes());
-            let joined = std::str::from_utf8(&buf[..total_len])
+            let mut buf = AlignedBytes([0u8; CONCAT_COPY_MAX_BYTES]);
+            buf.0[..left_len].copy_from_slice(left_str.as_bytes());
+            buf.0[left_len..total_len].copy_from_slice(right_str.as_bytes());
+            let joined = std::str::from_utf8(&buf.0[..total_len])
                 .expect("concatenation of valid UTF-8 strings is valid UTF-8");
             Arc::from(joined)
         } else {
@@ -1044,7 +1046,11 @@ impl JsString {
             Arc::from(text)
         };
         Self {
-            utf8: Text::well_formed(arc, utf16_len),
+            utf8: if utf16_len == total_len {
+                Text::Ascii(arc)
+            } else {
+                Text::well_formed(arc, utf16_len)
+            },
         }
     }
 

@@ -274,8 +274,13 @@ run_cargo_test() {
 
     set +e
     if [[ "${use_rch}" -eq 1 ]]; then
-      "${rch_bin}" exec --require-remote -- env \
+      local -a rch_overlay_args=()
+      if [[ -n "${RCH_CLEAN_OVERLAY_BASE:-}" ]]; then
+        rch_overlay_args=(--clean-overlay --no-overlay --base "${RCH_CLEAN_OVERLAY_BASE}")
+      fi
+      "${rch_bin}" exec --require-remote ${rch_overlay_args[@]+"${rch_overlay_args[@]}"} -- env \
         "RUSTUP_TOOLCHAIN=${rustup_toolchain}" \
+        "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-2}" \
         "CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}" \
         "CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-0}" \
         "CARGO_PROFILE_TEST_DEBUG=${CARGO_PROFILE_TEST_DEBUG:-0}" \

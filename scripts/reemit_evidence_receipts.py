@@ -194,9 +194,14 @@ def substitute(command: str, use_rch: bool = False, commit: str | None = None) -
             if base_rev and base_rev != "unknown"
             else ""
         )
+        build_jobs = (
+            os.environ.get("REEMIT_CARGO_BUILD_JOBS")
+            or os.environ.get("CARGO_BUILD_JOBS")
+            or "2"
+        )
         rch_prefix = (
             f"rch exec --require-remote {overlay_args}-- env RUSTUP_TOOLCHAIN={toolchain} "
-            "CARGO_BUILD_JOBS=4 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0"
+            f"CARGO_BUILD_JOBS={build_jobs} CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0"
         )
         if "rch exec -- env " in cmd:
             cmd = cmd.replace("rch exec -- env ", f"{rch_prefix} ")
@@ -290,7 +295,11 @@ def free_gb(path: str) -> float:
 
 
 def run_command(
-    command: str, timeout: int, target_dir: str | None = None, use_rch: bool = False
+    command: str,
+    timeout: int,
+    target_dir: str | None = None,
+    use_rch: bool = False,
+    commit: str | None = None,
 ) -> tuple[int, str, float, str]:
     """Run one verification command. Returns ``(code, tail, seconds, full_output)``.
 
@@ -307,6 +316,12 @@ def run_command(
         env.pop("RCH_CARGO_WRAPPER_BYPASS", None)
         env.setdefault("RUSTUP_TOOLCHAIN", pinned_toolchain())
         env.setdefault("RCH_REQUIRE_REMOTE", "1")
+        if commit and commit != "unknown":
+            env.setdefault("RCH_CLEAN_OVERLAY_BASE", commit)
+        env.setdefault(
+            "CARGO_BUILD_JOBS",
+            os.environ.get("REEMIT_CARGO_BUILD_JOBS") or "2",
+        )
     else:
         env["RCH_CARGO_WRAPPER_BYPASS"] = "1"
     if sys.platform == "linux":
@@ -537,7 +552,7 @@ def main() -> int:
             )
         print(f"[{cid}] running: {command[:110]}")
         code, tail, duration, output = run_command(
-            command, args.timeout, use_rch=args.use_rch
+            command, args.timeout, use_rch=args.use_rch, commit=claim_commit
         )
         kind, reason = classify_failure(code, output, signatures)
 
@@ -561,7 +576,11 @@ def main() -> int:
             else:
                 print(f"[{cid}] INFRA ({reason}); retrying once in {RETRY_TARGET}")
                 r_code, r_tail, r_duration, r_output = run_command(
-                    command, args.timeout, target_dir=RETRY_TARGET, use_rch=args.use_rch
+                    command,
+                    args.timeout,
+                    target_dir=RETRY_TARGET,
+                    use_rch=args.use_rch,
+                    commit=claim_commit,
                 )
                 duration += r_duration
                 retry = {

@@ -18,6 +18,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -282,18 +283,71 @@ pub(crate) struct BaselineStringAccessor<V> {
     pub(crate) set: Option<V>,
 }
 
-/// Storage for [`OrderedStringMap`]'s well-formed keys: a vector sorted by key
-/// while it holds at most [`SMALL_KEYED_VALUES`] entries, and a slot-indexed
-/// backing with a deterministic B-tree name index beyond.
+/// Process-static `"length"` property key for zero-allocation array length
+/// initialization in [`OrderedStringMap::insert_new_ordinary_static_unchecked`].
+#[inline]
+pub fn static_length_key() -> &'static String {
+    static LENGTH_KEY: OnceLock<String> = OnceLock::new();
+    LENGTH_KEY.get_or_init(|| "length".to_string())
+}
+
+/// Property key for [`KeyedValues::Small`] supporting owned `String` (e.g.
+/// `JSON.parse`), IC-shared `Arc<String>` (literal/constructor property keys),
+/// and process-static `&'static String` (e.g. `"length"` on arrays) with zero
+/// size overhead (`size_of::<SmallKey>() == size_of::<String>()`).
+#[derive(Debug, Clone)]
+enum SmallKey {
+    Owned(String),
+    Shared(Arc<String>),
+    Static(&'static String),
+}
+
+impl SmallKey {
+    #[inline(always)]
+    fn as_string(&self) -> &String {
+        match self {
+            Self::Owned(s) => s,
+            Self::Shared(s) => s,
+            Self::Static(s) => s,
+        }
+    }
+
+    #[inline(always)]
+    fn as_str(&self) -> &str {
+        self.as_string().as_str()
+    }
+
+    #[inline]
+    fn into_string(self) -> String {
+        match self {
+            Self::Owned(s) => s,
+            Self::Shared(s) => Arc::unwrap_or_clone(s),
+            Self::Static(s) => s.clone(),
+        }
+    }
+}
+
+impl PartialEq for SmallKey {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for SmallKey {}
+
+/// Storage for [`OrderedStringMap`]'s well-formed keys: a vector in insertion
+/// order while it holds at most [`SMALL_KEYED_VALUES`] entries, and a
+/// slot-indexed backing with a deterministic B-tree name index beyond.
 ///
 /// Most objects have a handful of properties. A B-tree allocates a full leaf
 /// node (eleven key and eleven value slots) for its first entry, so a
-/// two-property object paid for eleven. Both forms iterate in key order,
-/// support O(1) direct-slot indexing for hidden-class inline caches, and
-/// equality compares entries, not the form.
+/// two-property object paid for eleven. Both forms support O(1) direct-slot
+/// indexing for hidden-class inline caches, and equality compares entries, not
+/// the form.
 #[derive(Debug, Clone)]
 enum KeyedValues<V> {
-    Small(Vec<(String, V)>),
+    Small(Vec<(SmallKey, V)>),
     Large(Box<LargeKeyedValues<V>>),
 }
 
@@ -330,11 +384,12 @@ struct LargeKeyedValues<V> {
 }
 
 impl<V> LargeKeyedValues<V> {
-    fn from_small(small: Vec<(String, V)>) -> Self {
+    fn from_small(small: Vec<(SmallKey, V)>) -> Self {
         let mut entries = Vec::with_capacity(small.len() + 1);
         let mut by_name = BTreeMap::new();
         let mut string_insertion_order = Vec::with_capacity(small.len() + 1);
         for (key, value) in small {
+            let key = key.into_string();
             let slot = entries.len();
             by_name.insert(key.clone(), slot);
             string_insertion_order.push(key.clone());
@@ -609,11 +664,12 @@ impl<V> KeyedValues<V> {
     }
 
     #[inline]
-    fn small_find(entries: &[(String, V)], key: &str) -> Option<usize> {
+    fn small_find(entries: &[(SmallKey, V)], key: &str) -> Option<usize> {
         let key_bytes = key.as_bytes();
         let key_len = key_bytes.len();
         for (index, (candidate, _)) in entries.iter().enumerate() {
-            if candidate.len() == key_len && candidate.as_bytes() == key_bytes {
+            let cand = candidate.as_str();
+            if cand.len() == key_len && cand.as_bytes() == key_bytes {
                 return Some(index);
             }
         }
@@ -707,7 +763,7 @@ impl<V> KeyedValues<V> {
             KeyedInsertPlan::Small => match self {
                 Self::Small(entries) if entries.len() < SMALL_KEYED_VALUES => {
                     let position = entries.len();
-                    entries.push((key, value));
+                    entries.push((SmallKey::Owned(key), value));
                     position
                 }
                 Self::Small(entries) => {
@@ -738,7 +794,7 @@ impl<V> KeyedValues<V> {
         match self {
             Self::Small(entries) if entries.len() < SMALL_KEYED_VALUES => {
                 let position = position.min(entries.len());
-                entries.insert(position, (key, value));
+                entries.insert(position, (SmallKey::Owned(key), value));
                 position
             }
             Self::Small(entries) => {
@@ -766,7 +822,9 @@ impl<V> KeyedValues<V> {
 
     fn retain(&mut self, mut keep: impl FnMut(&String, &mut V) -> bool) {
         match self {
-            Self::Small(entries) => entries.retain_mut(|(key, value)| keep(key, value)),
+            Self::Small(entries) => {
+                entries.retain_mut(|(key, value)| keep(key.as_string(), value))
+            }
             Self::Large(large) => large.retain(keep),
         }
     }
@@ -792,7 +850,7 @@ impl<V> KeyedValues<V> {
 
 /// Storage-ordered iterator over [`KeyedValues`].
 enum KeyedValuesIter<'a, V> {
-    Small(std::slice::Iter<'a, (String, V)>),
+    Small(std::slice::Iter<'a, (SmallKey, V)>),
     Large {
         keys: std::collections::btree_map::Iter<'a, String, usize>,
         entries: &'a [Option<(String, V)>],
@@ -804,7 +862,7 @@ impl<'a, V> Iterator for KeyedValuesIter<'a, V> {
 
     fn next(&mut self) -> Option<Self::Item> {
         match self {
-            Self::Small(entries) => entries.next().map(|(key, value)| (key, value)),
+            Self::Small(entries) => entries.next().map(|(key, value)| (key.as_string(), value)),
             Self::Large { keys, entries } => {
                 for (key, &slot) in keys.by_ref() {
                     if let Some(Some((_, value))) = entries.get(slot) {
@@ -1163,10 +1221,57 @@ impl<V> OrderedStringMap<V> {
             if entries.capacity() == 0 {
                 entries.reserve_exact(2);
             }
-            entries.push((key, value));
+            entries.push((SmallKey::Owned(key), value));
             return slot;
         }
         self.insert_new_ordinary_slow(key, value)
+    }
+
+    /// Insert a brand-new ordinary (non-index, well-formed) property using an
+    /// IC-shared `Arc<String>` key, avoiding per-object heap `String`
+    /// allocation while `self` stays in `KeyedValues::Small`.
+    #[inline]
+    pub fn insert_new_ordinary_shared_unchecked(&mut self, key: Arc<String>, value: V) -> usize {
+        debug_assert!(canonical_array_index(&key).is_none());
+        debug_assert!(!self.by_key.contains_key(&key));
+        if self.sidecars.is_none()
+            && let KeyedValues::Small(entries) = &mut self.by_key
+            && entries.len() < SMALL_KEYED_VALUES
+        {
+            let slot = entries.len();
+            if entries.capacity() == 0 {
+                entries.reserve_exact(2);
+            }
+            entries.push((SmallKey::Shared(key), value));
+            return slot;
+        }
+        self.insert_new_ordinary_slow(Arc::unwrap_or_clone(key), value)
+    }
+
+    /// Insert a brand-new ordinary (non-index, well-formed) property using a
+    /// process-static `&'static String` key (e.g. `"length"` on arrays),
+    /// requiring zero heap `String` allocation and zero atomic refcount ops
+    /// while `self` stays in `KeyedValues::Small`.
+    #[inline]
+    pub fn insert_new_ordinary_static_unchecked(
+        &mut self,
+        key: &'static String,
+        value: V,
+    ) -> usize {
+        debug_assert!(canonical_array_index(key).is_none());
+        debug_assert!(!self.by_key.contains_key(key));
+        if self.sidecars.is_none()
+            && let KeyedValues::Small(entries) = &mut self.by_key
+            && entries.len() < SMALL_KEYED_VALUES
+        {
+            let slot = entries.len();
+            if entries.capacity() == 0 {
+                entries.reserve_exact(1);
+            }
+            entries.push((SmallKey::Static(key), value));
+            return slot;
+        }
+        self.insert_new_ordinary_slow(key.clone(), value)
     }
 
     #[cold]
@@ -1760,7 +1865,7 @@ impl<V> OrderedStringMap<V> {
     /// without rescanning preceding deletions on every iterator step.
     pub fn insertion_key_at(&self, position: usize) -> Option<&String> {
         match &self.by_key {
-            KeyedValues::Small(entries) => entries.get(position).map(|(key, _)| key),
+            KeyedValues::Small(entries) => entries.get(position).map(|(key, _)| key.as_string()),
             KeyedValues::Large(large) => {
                 let tombstones = self
                     .sidecars()
@@ -1816,7 +1921,10 @@ impl<V> OrderedStringMap<V> {
     #[cfg(test)]
     fn named_string_order_slots(&self) -> Vec<String> {
         match &self.by_key {
-            KeyedValues::Small(entries) => entries.iter().map(|(k, _)| k.clone()).collect(),
+            KeyedValues::Small(entries) => entries
+                .iter()
+                .map(|(k, _)| k.as_string().clone())
+                .collect(),
             KeyedValues::Large(large) => large.string_insertion_order.clone(),
         }
     }
@@ -2052,7 +2160,7 @@ impl<'de, V: Deserialize<'de>> Deserialize<'de> for OrderedStringMap<V> {
 }
 
 enum OrderedNamedIter<'a, V> {
-    Small(std::slice::Iter<'a, (String, V)>),
+    Small(std::slice::Iter<'a, (SmallKey, V)>),
     Large {
         named: std::iter::Enumerate<std::slice::Iter<'a, String>>,
         named_tombstones: Option<&'a NamedStringTombstones>,
@@ -2065,7 +2173,7 @@ impl<'a, V> Iterator for OrderedNamedIter<'a, V> {
 
     fn next(&mut self) -> Option<Self::Item> {
         match self {
-            Self::Small(entries) => entries.next().map(|(key, value)| (key, value)),
+            Self::Small(entries) => entries.next().map(|(key, value)| (key.as_string(), value)),
             Self::Large {
                 named,
                 named_tombstones,
@@ -2112,7 +2220,7 @@ impl<'a, V> IntoIterator for &'a OrderedStringMap<V> {
 }
 
 enum OrderedNamedIntoIter<V> {
-    Small(std::vec::IntoIter<(String, V)>),
+    Small(std::vec::IntoIter<(SmallKey, V)>),
     Large {
         keys: std::vec::IntoIter<String>,
         large: Box<LargeKeyedValues<V>>,
@@ -2133,7 +2241,9 @@ impl<V> Iterator for OrderedStringMapIntoIter<V> {
             return Some(entry);
         }
         match &mut self.named {
-            OrderedNamedIntoIter::Small(entries) => entries.next(),
+            OrderedNamedIntoIter::Small(entries) => entries
+                .next()
+                .map(|(key, value)| (key.into_string(), value)),
             OrderedNamedIntoIter::Large { keys, large } => {
                 for key in keys.by_ref() {
                     if let Some(value) = large.remove(&key) {

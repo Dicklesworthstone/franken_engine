@@ -763,7 +763,13 @@ impl CounterexampleSynthesizer {
                 scx.property_violated,
                 scx.policy_ids
                     .iter()
-                    .map(|p| p.name())
+                    .map(|p| {
+                        if p.version() == 1 {
+                            p.name().to_string()
+                        } else {
+                            p.to_string()
+                        }
+                    })
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
@@ -786,6 +792,10 @@ impl CounterexampleSynthesizer {
         let schema_id = SchemaId::from_definition(SYNTH_SCHEMA_DEF);
         let mut canonical = Vec::new();
         canonical.extend_from_slice(cx.policy_id.name().as_bytes());
+        if cx.policy_id.version() != 1 {
+            canonical.push(0);
+            canonical.extend_from_slice(&cx.policy_id.version().to_be_bytes());
+        }
         canonical.extend_from_slice(&(cx.property as u32).to_be_bytes());
         let mut sorted_nodes = cx.violating_nodes.clone();
         sorted_nodes.sort();
@@ -1074,16 +1084,16 @@ impl CounterexampleSynthesizer {
         })?;
 
         // Generate a decision snapshot from the counterexample scenario.
+        let primary_policy = scx
+            .policy_ids
+            .first()
+            .expect("operation should succeed for valid inputs");
         let snapshot = DecisionSnapshot {
             decision_index: 0,
             trace_id: format!("synth-{}", scx.conflict_id),
             decision_id: format!("conflict-{}", scx.conflict_id),
-            policy_id: scx
-                .policy_ids
-                .first()
-                .map(|p| p.name().to_string())
-                .expect("operation should succeed for valid inputs"),
-            policy_version: 1,
+            policy_id: primary_policy.name().to_string(),
+            policy_version: u64::from(primary_policy.version()),
             epoch: scx.epoch,
             tick: decision_tick,
             threshold_millionths: 500_000,
@@ -1125,7 +1135,13 @@ impl CounterexampleSynthesizer {
             format!("conflict-{}", scx.conflict_id),
             scx.policy_ids
                 .first()
-                .map(|p| p.name().to_string())
+                .map(|p| {
+                    if p.version() == 1 {
+                        p.name().to_string()
+                    } else {
+                        p.to_string()
+                    }
+                })
                 .expect("operation should succeed for valid inputs"),
             scx.epoch,
             DecisionType::ContractEvaluation,
@@ -3033,5 +3049,40 @@ mod tests {
             .expect("operation should succeed for valid inputs");
 
         assert!(synth.corpus().contains(&scxs[0].conflict_id));
+    }
+
+    #[test]
+    fn non_v1_policy_ids_derive_distinct_conflict_ids_and_replay_versions() {
+        let compiler = PolicyTheoremCompiler::new();
+        let policy_v1 = make_monotonicity_violating_policy();
+        let mut policy_v2 = make_monotonicity_violating_policy();
+        policy_v2.policy_id = PolicyId::new(policy_v1.policy_id.name(), 2);
+        policy_v2.version = 2;
+
+        let res_v1 = compiler.compile(&policy_v1).expect("compile v1");
+        let res_v2 = compiler.compile(&policy_v2).expect("compile v2");
+
+        let mut synth = CounterexampleSynthesizer::new(test_config());
+        let scx_v1 = synth.synthesize(&res_v1, 1000).expect("synth v1");
+        let scx_v2 = synth.synthesize(&res_v2, 1000).expect("synth v2");
+        assert_ne!(
+            scx_v1[0].conflict_id, scx_v2[0].conflict_id,
+            "v1 and v2 of the same policy name must not collide on conflict_id"
+        );
+
+        let trace_v2 = synth
+            .to_replay_fixture(&scx_v2[0], 10)
+            .expect("replay fixture v2");
+        assert_eq!(trace_v2.decisions[0].policy_id, policy_v1.policy_id.name());
+        assert_eq!(trace_v2.decisions[0].policy_version, 2);
+
+        let diag_v2 = synth.build_diagnostic(&scx_v2[0]);
+        assert!(
+            diag_v2
+                .summary
+                .contains(&format!("{}@v2", policy_v1.policy_id.name())),
+            "diagnostic summary should preserve non-v1 version: {}",
+            diag_v2.summary
+        );
     }
 }

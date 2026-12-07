@@ -1151,7 +1151,11 @@ fn build_proof(
 
     VaccineCounterfactualProof {
         schema_version: VACCINE_PROOF_SCHEMA_VERSION.to_string(),
-        lens_policy_id: report.alternate_policy_id.name().to_string(),
+        lens_policy_id: if report.alternate_policy_id.version() == 1 {
+            report.alternate_policy_id.name().to_string()
+        } else {
+            report.alternate_policy_id.to_string()
+        },
         incident_trace_id: incident_trace.trace_id.clone(),
         motif_id_hex: motif.motif_id_hex.clone(),
         stopped_incident: stopped,

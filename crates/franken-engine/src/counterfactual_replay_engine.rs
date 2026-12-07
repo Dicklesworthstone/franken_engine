@@ -65,9 +65,22 @@ pub struct AlternatePolicy {
     pub default_action: Option<LaneAction>,
 }
 
+fn policy_id_label(id: &PolicyId) -> String {
+    if id.version() == 1 {
+        id.name().to_string()
+    } else {
+        id.to_string()
+    }
+}
+
 impl fmt::Display for AlternatePolicy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}:{}", self.policy_id.name(), self.description)
+        write!(
+            f,
+            "{}:{}",
+            policy_id_label(&self.policy_id),
+            self.description
+        )
     }
 }
 
@@ -592,7 +605,7 @@ impl fmt::Display for Recommendation {
             f,
             "#{}: {} (improvement={}, confidence={}, status={})",
             self.rank,
-            self.policy_id.name(),
+            policy_id_label(&self.policy_id),
             self.expected_improvement_millionths,
             self.confidence_millionths,
             self.safety_status,
@@ -842,11 +855,7 @@ impl CounterfactualReplayEngine {
         for ap in alternate_policies {
             if !seen_ids.insert(&ap.policy_id) {
                 return Err(ReplayEngineError::DuplicatePolicy {
-                    policy_id: if ap.policy_id.version() == 1 {
-                        ap.policy_id.name().to_string()
-                    } else {
-                        ap.policy_id.to_string()
-                    },
+                    policy_id: policy_id_label(&ap.policy_id),
                 });
             }
         }
@@ -1383,11 +1392,7 @@ impl CounterfactualReplayEngine {
     }
 
     fn build_comparison_assumptions(&self, policy_id: &PolicyId) -> Vec<AssumptionCard> {
-        let label = if policy_id.version() == 1 {
-            policy_id.name().to_string()
-        } else {
-            policy_id.to_string()
-        };
+        let label = policy_id_label(policy_id);
         vec![
             AssumptionCard {
                 assumption_id: format!("positivity-{label}"),
@@ -3470,5 +3475,45 @@ mod tests {
                 serde_json::from_str(&json).expect("deserialize known-valid JSON");
             assert_eq!(*err, back);
         }
+    }
+
+    #[test]
+    fn non_v1_policy_versions_compare_without_collision_and_report_versioned_duplicates() {
+        let mut engine = default_engine();
+        let decisions = (0..10)
+            .map(|i| make_decision(i, "native", 500_000))
+            .collect();
+        let trace = make_trace(decisions);
+
+        let v1 = make_alternate_policy("candidate", "v1 policy");
+        let mut v2 = make_alternate_policy("candidate", "v2 policy");
+        v2.policy_id = PolicyId::new("candidate", 2);
+        v2.counterfactual_config.branch_id = "branch-candidate-v2".to_string();
+
+        assert_eq!(format!("{v1}"), "candidate:v1 policy");
+        assert_eq!(format!("{v2}"), "candidate@v2:v2 policy");
+
+        let result = engine
+            .compare(&[trace.clone()], &[v1, v2.clone()], &default_scope())
+            .expect("v1 and v2 of the same policy name should both be compared");
+        assert_eq!(result.policy_reports.len(), 2);
+        assert_eq!(
+            result.policy_reports[0].assumptions[0].assumption_id,
+            "positivity-candidate"
+        );
+        assert_eq!(
+            result.policy_reports[1].assumptions[0].assumption_id,
+            "positivity-candidate@v2"
+        );
+
+        let dup_err = engine
+            .compare(&[trace], &[v2.clone(), v2], &default_scope())
+            .expect_err("duplicate v2 policy must fail closed");
+        assert_eq!(
+            dup_err,
+            ReplayEngineError::DuplicatePolicy {
+                policy_id: "candidate@v2".to_string(),
+            }
+        );
     }
 }

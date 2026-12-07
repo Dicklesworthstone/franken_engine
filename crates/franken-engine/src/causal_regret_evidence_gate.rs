@@ -547,17 +547,22 @@ impl CausalRegretEvidenceGate {
             };
 
             // Check safety status.
+            let policy_label = if eval.candidate_policy_id.version() == 1 {
+                eval.candidate_policy_id.name().to_string()
+            } else {
+                eval.candidate_policy_id.to_string()
+            };
             match eval.safety_status {
                 EnvelopeStatus::Unsafe => {
                     blocking_reasons.push(BlockingReason::UnsafeEnvelope {
-                        policy_id: eval.candidate_policy_id.name().to_string(),
+                        policy_id: policy_label,
                         estimator: eval.estimator,
                     });
                 }
                 EnvelopeStatus::Inconclusive => {
                     if thresholds.require_safe_envelope || self.config.block_on_inconclusive {
                         blocking_reasons.push(BlockingReason::InconclusiveEnvelope {
-                            policy_id: eval.candidate_policy_id.name().to_string(),
+                            policy_id: policy_label,
                             estimator: eval.estimator,
                         });
                     }
@@ -810,8 +815,9 @@ fn compute_artifact_hash(
     }
     bytes.extend_from_slice(&(evaluation_summaries.len() as u64).to_le_bytes());
     for summary in evaluation_summaries {
-        bytes.extend_from_slice(summary.policy_id.name().as_bytes());
-        bytes.push(0);
+        let name_bytes = summary.policy_id.name().as_bytes();
+        bytes.extend_from_slice(&(name_bytes.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(name_bytes);
         bytes.extend_from_slice(&summary.policy_id.version().to_le_bytes());
         bytes.extend_from_slice(format!("{:?}", summary.estimator).as_bytes());
         bytes.extend_from_slice(&summary.improvement_lower_millionths.to_le_bytes());
@@ -2304,5 +2310,29 @@ mod tests {
         let json = serde_json::to_string(&input).expect("serialize derived Serialize");
         let back: GateInput = serde_json::from_str(&json).expect("deserialize known-valid JSON");
         assert_eq!(input, back);
+    }
+
+    #[test]
+    fn non_v1_policy_versions_produce_distinct_artifact_hashes_and_blocking_labels() {
+        let mut gate = CausalRegretEvidenceGate::new();
+        let input_v1 = basic_input(MoonshotStage::Shadow);
+        let mut input_v2 = basic_input(MoonshotStage::Shadow);
+        input_v2.evaluations[0].candidate_policy_id = PolicyId::new("policy-1", 2);
+
+        let out_v1 = gate.evaluate(&input_v1).expect("evaluate v1");
+        let out_v2 = gate.evaluate(&input_v2).expect("evaluate v2");
+        assert_ne!(
+            out_v1.artifact_hash, out_v2.artifact_hash,
+            "v1 and v2 evaluations of the same policy name must yield distinct artifact hashes"
+        );
+
+        let mut unsafe_v2 = basic_input(MoonshotStage::Shadow);
+        unsafe_v2.evaluations[0].candidate_policy_id = PolicyId::new("policy-1", 2);
+        unsafe_v2.evaluations[0].safety_status = EnvelopeStatus::Unsafe;
+        let denied = gate.evaluate(&unsafe_v2).expect("evaluate unsafe v2");
+        assert!(denied.blocking_reasons.iter().any(|reason| matches!(
+            reason,
+            BlockingReason::UnsafeEnvelope { policy_id, .. } if policy_id == "policy-1@v2"
+        )));
     }
 }

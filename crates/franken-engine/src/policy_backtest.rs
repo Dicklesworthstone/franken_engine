@@ -252,6 +252,14 @@ fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
+fn policy_id_label(id: &PolicyId) -> String {
+    if id.version() == 1 {
+        id.name().to_string()
+    } else {
+        id.to_string()
+    }
+}
+
 /// Build the aggregated report from per-item outcomes (pure; no evaluator).
 pub fn build_report(
     candidate_policy_id: &PolicyId,
@@ -312,8 +320,8 @@ pub fn build_report(
 
     let mut report = PolicyBacktestReport {
         schema_version: POLICY_BACKTEST_SCHEMA_VERSION.to_string(),
-        candidate_policy_id: candidate_policy_id.name().to_string(),
-        incumbent_policy_id: incumbent_policy_id.name().to_string(),
+        candidate_policy_id: policy_id_label(candidate_policy_id),
+        incumbent_policy_id: policy_id_label(incumbent_policy_id),
         corpus_size: item_outcomes.len() as u64,
         delta_false_quarantine_millionths: negate(&benign_improvement),
         delta_missed_containment_millionths: negate(&incident_improvement),
@@ -384,8 +392,8 @@ impl PolicyBacktester {
         for item in corpus {
             if item.candidate_mapping.target_policy_id != candidate_id {
                 return Err(PolicyBacktestError::MixedCandidatePolicies {
-                    expected: candidate_id.name().to_string(),
-                    found: item.candidate_mapping.target_policy_id.name().to_string(),
+                    expected: policy_id_label(&candidate_id),
+                    found: policy_id_label(&item.candidate_mapping.target_policy_id),
                 });
             }
             if !seen_ids.insert(item.item_id.as_str()) {
@@ -1101,5 +1109,51 @@ mod tests {
     fn corpus_kind_strings_are_stable() {
         assert_eq!(CorpusItemKind::Incident.as_str(), "incident");
         assert_eq!(CorpusItemKind::Benign.as_str(), "benign");
+    }
+
+    #[test]
+    fn non_v1_policy_versions_remain_distinct_in_reports_hashes_and_errors() {
+        let mut backtester = high_threshold_backtester();
+        let mut second = corpus_item("b", CorpusItemKind::Benign);
+        second.candidate_mapping.target_policy_id = PolicyId::new("candidate", 2);
+        let err = backtester
+            .run(&[corpus_item("a", CorpusItemKind::Benign), second])
+            .expect_err("mixed versions of the same policy name must fail closed");
+        assert_eq!(
+            err,
+            PolicyBacktestError::MixedCandidatePolicies {
+                expected: "candidate".to_string(),
+                found: "candidate@v2".to_string(),
+            }
+        );
+
+        let r_v1 = build_report(
+            &PolicyId::new("policy", 1),
+            &PolicyId::new("policy", 1),
+            vec![outcome(
+                "a",
+                CorpusItemKind::Benign,
+                EnvelopeStatus::Safe,
+                envelope(10, 5, 15, 20),
+            )],
+        )
+        .expect("v1 report");
+        let r_v2 = build_report(
+            &PolicyId::new("policy", 2),
+            &PolicyId::new("policy", 1),
+            vec![outcome(
+                "a",
+                CorpusItemKind::Benign,
+                EnvelopeStatus::Safe,
+                envelope(10, 5, 15, 20),
+            )],
+        )
+        .expect("v2 report");
+        assert_eq!(r_v2.candidate_policy_id, "policy@v2");
+        assert_eq!(r_v2.incumbent_policy_id, "policy");
+        assert_ne!(
+            r_v1.artifact_hash_hex, r_v2.artifact_hash_hex,
+            "v2 vs v1 backtest reports must produce distinct artifact hashes"
+        );
     }
 }

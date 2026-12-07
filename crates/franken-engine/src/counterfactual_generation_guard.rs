@@ -152,6 +152,14 @@ fn rejection_code(err: &CounterfactualError) -> &'static str {
     }
 }
 
+fn policy_id_label(id: &PolicyId) -> String {
+    if id.version() == 1 {
+        id.name().to_string()
+    } else {
+        id.to_string()
+    }
+}
+
 /// Verify a substituted policy snapshot against the recorded generation lineage,
 /// fail-closing on any incompatibility.
 ///
@@ -184,7 +192,7 @@ pub fn verify_substituted_policy(
     //     wrong schema id is still re-interpreting bytes incorrectly.
     if claim.claimed_schema_id != lineage.baseline_schema_id {
         return Err(CounterfactualError::PolicySchemaMismatch {
-            policy_id: claim.policy_id.name().to_string(),
+            policy_id: policy_id_label(&claim.policy_id),
             expected: lineage.baseline_schema_id.to_string(),
             actual: claim.claimed_schema_id.to_string(),
         });
@@ -194,7 +202,7 @@ pub fn verify_substituted_policy(
     let actual_hash = ContentHash::compute(policy_bytes);
     if actual_hash != claim.declared_content_hash {
         return Err(CounterfactualError::PolicyContentHashMismatch {
-            policy_id: claim.policy_id.name().to_string(),
+            policy_id: policy_id_label(&claim.policy_id),
             expected: claim.declared_content_hash.to_hex(),
             actual: actual_hash.to_hex(),
         });
@@ -234,7 +242,7 @@ impl GenerationGuardEvent {
     pub fn admitted(acceptance: &GenerationAcceptance, lineage: &PolicyGenerationLineage) -> Self {
         Self {
             event: "counterfactual_policy_admitted".to_string(),
-            policy_id: acceptance.policy_id.name().to_string(),
+            policy_id: policy_id_label(&acceptance.policy_id),
             expected_generation: lineage.current_generation.value(),
             actual_generation: acceptance.generation.value(),
             admitted: true,
@@ -254,7 +262,7 @@ impl GenerationGuardEvent {
     ) -> Self {
         Self {
             event: "counterfactual_policy_rejected".to_string(),
-            policy_id: claim.policy_id.name().to_string(),
+            policy_id: policy_id_label(&claim.policy_id),
             expected_generation: lineage.current_generation.value(),
             actual_generation: claim.claimed_generation.value(),
             admitted: false,
@@ -727,5 +735,36 @@ mod tests {
         for v in &variants {
             assert!(!v.to_string().is_empty());
         }
+    }
+
+    #[test]
+    fn non_v1_policy_version_is_preserved_in_guard_events_and_errors() {
+        let lineage = lineage_gen(7);
+        let claim_v2 = SubstitutedPolicyClaim::sealed(
+            PolicyId::new("alt-policy", 2),
+            PolicyGeneration::new(7),
+            baseline_schema(),
+            BASELINE_BYTES,
+        );
+        let acceptance = verify_substituted_policy(&claim_v2, BASELINE_BYTES, &lineage)
+            .expect("v2 claim should be admitted");
+        let admitted_evt = GenerationGuardEvent::admitted(&acceptance, &lineage);
+        assert_eq!(admitted_evt.policy_id, "alt-policy@v2");
+
+        let bad_schema = SubstitutedPolicyClaim::sealed(
+            PolicyId::new("alt-policy", 2),
+            PolicyGeneration::new(7),
+            other_schema(),
+            BASELINE_BYTES,
+        );
+        let err = verify_substituted_policy(&bad_schema, BASELINE_BYTES, &lineage)
+            .expect_err("schema mismatch must fail closed");
+        assert!(matches!(
+            &err,
+            CounterfactualError::PolicySchemaMismatch { policy_id, .. }
+                if policy_id == "alt-policy@v2"
+        ));
+        let rejected_evt = GenerationGuardEvent::rejected(&bad_schema, &lineage, &err);
+        assert_eq!(rejected_evt.policy_id, "alt-policy@v2");
     }
 }

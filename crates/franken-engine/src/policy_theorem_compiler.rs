@@ -2383,4 +2383,47 @@ mod tests {
         assert_eq!(hooks.hook_history()[0].hook_name, "runtime");
         assert_eq!(hooks.hook_history()[1].hook_name, "pre-deployment");
     }
+
+    #[test]
+    fn policy_id_wire_name_roundtrips_v1_bare_and_v2_versioned_and_binds_receipt_signatures() {
+        let v1_ir = valid_policy();
+        let v1_json = serde_json::to_string(&v1_ir).expect("serialize v1 PolicyIr");
+        assert!(
+            v1_json.contains("\"policy_id\":\"test-policy-1\""),
+            "v1 wire format should stay bare name: {v1_json}"
+        );
+        let v1_back: PolicyIr = serde_json::from_str(&v1_json).expect("deserialize v1 PolicyIr");
+        assert_eq!(v1_back, v1_ir);
+
+        let mut v2_ir = valid_policy();
+        v2_ir.policy_id = PolicyId::new("test-policy-1", 2);
+        v2_ir.version = 2;
+        let v2_json = serde_json::to_string(&v2_ir).expect("serialize v2 PolicyIr");
+        assert!(
+            v2_json.contains("\"policy_id\":{\"n\":\"test-policy-1\",\"v\":2}"),
+            "non-v1 wire format should preserve version: {v2_json}"
+        );
+        let v2_back: PolicyIr = serde_json::from_str(&v2_json).expect("deserialize v2 PolicyIr");
+        assert_eq!(v2_back, v2_ir);
+
+        let compiler = PolicyTheoremCompiler::new();
+        let sk = SigningKey::from_bytes([42u8; 32]).expect("signing key");
+        let vk = sk.verification_key();
+        let res_v1 = compiler.compile(&v1_ir).expect("compile v1");
+        let mut receipt = PolicyValidationReceipt::from_compilation(
+            &res_v1,
+            [7u8; 32],
+            SecurityEpoch::from_raw(1),
+            1_000,
+            &vk,
+        );
+        receipt.sign(&sk);
+        assert!(receipt.verify());
+
+        receipt.policy_id = PolicyId::new("test-policy-1", 2);
+        assert!(
+            !receipt.verify(),
+            "mutating PolicyId version must invalidate signed PolicyValidationReceipt"
+        );
+    }
 }

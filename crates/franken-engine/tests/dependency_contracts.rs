@@ -282,6 +282,7 @@ mod canonical_type_unification_guards {
         while i < len {
             let b = bytes[i];
             if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+                out.push(' ');
                 i += 2;
                 while i < len && bytes[i] != b'\n' {
                     i += 1;
@@ -289,6 +290,7 @@ mod canonical_type_unification_guards {
                 continue;
             }
             if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                out.push(' ');
                 let mut depth = 1usize;
                 i += 2;
                 while i < len && depth > 0 {
@@ -305,12 +307,15 @@ mod canonical_type_unification_guards {
                         i += 1;
                     }
                 }
+                out.push(' ');
                 continue;
             }
             if let Some((next_i, newlines)) = try_skip_raw_string(bytes, i) {
+                out.push(' ');
                 for _ in 0..newlines {
                     out.push('\n');
                 }
+                out.push(' ');
                 i = next_i;
                 continue;
             }
@@ -328,15 +333,18 @@ mod canonical_type_unification_guards {
                         }
                     }
                     if k < len && bytes[k] == b'\'' {
+                        out.push(' ');
                         i = k + 1;
                         continue;
                     }
                 } else if start + 2 < len && bytes[start + 2] == b'\'' {
+                    out.push(' ');
                     i = start + 3;
                     continue;
                 }
             }
             if b == b'"' || ((b == b'b' || b == b'c') && i + 1 < len && bytes[i + 1] == b'"') {
+                out.push(' ');
                 if b != b'"' {
                     i += 1;
                 }
@@ -363,6 +371,7 @@ mod canonical_type_unification_guards {
                         _ => i += 1,
                     }
                 }
+                out.push(' ');
                 continue;
             }
             let ch = src[i..].chars().next().expect("valid utf8 boundary");
@@ -419,36 +428,90 @@ mod canonical_type_unification_guards {
         Some((len, newlines))
     }
 
-    fn strip_visibility_prefix(line: &str) -> &str {
-        if let Some(after_pub) = line.strip_prefix("pub") {
-            if let Some(rest) = after_pub.strip_prefix(' ') {
-                return rest.trim_start();
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum ScanToken {
+        Ident(String),
+        Punct(char),
+    }
+
+    fn tokenize_stripped(stripped: &str) -> Vec<(usize, ScanToken)> {
+        let bytes = stripped.as_bytes();
+        let len = bytes.len();
+        let mut tokens = Vec::new();
+        let mut i = 0usize;
+        let mut line = 1usize;
+
+        while i < len {
+            let b = bytes[i];
+            if b == b'\n' {
+                line += 1;
+                i += 1;
+                continue;
             }
-            if let Some(after_paren) = after_pub.strip_prefix('(')
-                && let Some((_, rest)) = after_paren.split_once(')')
+            if b.is_ascii_whitespace() {
+                i += 1;
+                continue;
+            }
+            // Keep raw identifiers (`r#type`) intact so they never masquerade
+            // as item keywords (`type`).
+            if b == b'r'
+                && i + 2 < len
+                && bytes[i + 1] == b'#'
+                && (bytes[i + 2].is_ascii_alphabetic() || bytes[i + 2] == b'_')
             {
-                return rest.trim_start();
+                let start = i;
+                i += 3;
+                while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                tokens.push((line, ScanToken::Ident(stripped[start..i].to_string())));
+                continue;
             }
+            if b.is_ascii_alphabetic() || b == b'_' {
+                let start = i;
+                i += 1;
+                while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                tokens.push((line, ScanToken::Ident(stripped[start..i].to_string())));
+                continue;
+            }
+            let ch = stripped[i..].chars().next().expect("valid utf8 boundary");
+            tokens.push((line, ScanToken::Punct(ch)));
+            i += ch.len_utf8();
         }
-        line
+        tokens
+    }
+
+    fn is_item_prefix_token(prev: Option<&ScanToken>) -> bool {
+        match prev {
+            None => true,
+            Some(ScanToken::Punct(';' | '{' | '}' | ']' | ')')) => true,
+            Some(ScanToken::Ident(ident)) => matches!(ident.as_str(), "pub" | "unsafe" | "default"),
+            _ => false,
+        }
     }
 
     fn find_forked_canonical_type_defs(rel_path: &str, src: &str) -> Vec<String> {
         let stripped = strip_comments_and_strings(src);
+        let tokens = tokenize_stripped(&stripped);
         let mut violations = Vec::new();
-        for (idx, line) in stripped.lines().enumerate() {
-            let trimmed = line.trim();
-            let decl = strip_visibility_prefix(trimmed);
-            for kw in ["struct ", "enum ", "type "] {
-                if let Some(rest) = decl.strip_prefix(kw) {
-                    let ident: String = rest
-                        .chars()
-                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                        .collect();
-                    if FORBIDDEN_CANONICAL_TYPES.contains(&ident.as_str()) {
-                        violations.push(format!("{}:{}: {}", rel_path, idx + 1, trimmed));
-                    }
-                }
+        for idx in 0..tokens.len() {
+            let (line, ref tok) = tokens[idx];
+            let ScanToken::Ident(kw) = tok else {
+                continue;
+            };
+            if !matches!(kw.as_str(), "struct" | "enum" | "type") {
+                continue;
+            }
+            let prev = idx.checked_sub(1).map(|p| &tokens[p].1);
+            if !is_item_prefix_token(prev) {
+                continue;
+            }
+            if let Some((_, ScanToken::Ident(ident))) = tokens.get(idx + 1)
+                && FORBIDDEN_CANONICAL_TYPES.contains(&ident.as_str())
+            {
+                violations.push(format!("{rel_path}:{line}: {kw} {ident}"));
             }
         }
         violations
@@ -482,18 +545,37 @@ mod canonical_type_unification_guards {
 
     #[test]
     fn check_no_forked_control_plane_types() {
-        let src_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+        let workspace_crates = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("crates parent directory")
+            .to_path_buf();
+
+        // Only the two canonical definition modules in `franken-core` may
+        // define the canonical control-plane / security-epoch types.
+        const CANONICAL_DEFINITION_FILES: &[&str] = &[
+            "franken-core/src/control_plane.rs",
+            "franken-core/src/security_epoch.rs",
+        ];
+
         let mut files = Vec::new();
-        collect_rs_files(&src_dir, &mut files);
-        assert!(files.len() > 100, "expected full franken-engine/src scan");
+        for crate_dir in ["franken-engine", "franken-core", "franken-extension-host"] {
+            collect_rs_files(&workspace_crates.join(crate_dir).join("src"), &mut files);
+        }
+        assert!(
+            files.len() > 100,
+            "expected full core/engine/extension-host src scan"
+        );
 
         let mut violations = Vec::new();
         for file in &files {
             let rel = file
-                .strip_prefix(env!("CARGO_MANIFEST_DIR"))
-                .expect("strip manifest dir")
+                .strip_prefix(&workspace_crates)
+                .expect("strip crates dir")
                 .to_string_lossy()
                 .replace('\\', "/");
+            if CANONICAL_DEFINITION_FILES.contains(&rel.as_str()) {
+                continue;
+            }
             let content = fs::read_to_string(file)
                 .unwrap_or_else(|err| panic!("failed to read {}: {err}", file.display()));
             violations.extend(find_forked_canonical_type_defs(&rel, &content));
@@ -501,7 +583,7 @@ mod canonical_type_unification_guards {
 
         assert!(
             violations.is_empty(),
-            "forbidden local redefinitions of canonical control-plane/security-epoch types in franken-engine/src:\n{}",
+            "forbidden local redefinitions of canonical control-plane/security-epoch types:\n{}",
             violations.join("\n")
         );
     }
@@ -513,13 +595,18 @@ mod canonical_type_unification_guards {
 /* pub enum SchemaVersion { V1 } */
 const FIXTURE: &str = r#"pub struct PolicyId(String);"#;
 const QUOTE: char = '"';
+fn ignore_field_and_raw_ident(x: Foo) { let _ = x.type; let _ = r#type; }
 pub struct PolicyId(String);
 pub enum SchemaVersion { V1 }
 pub(crate) struct SecurityEpoch(u64);
 struct Budget(u64);
 type DecisionId = u64;
+#[derive(Debug)] pub struct /* split */ TraceId(u64);
+pub struct
+    Cx(u64);
+mod inner { struct PolicyId(u64); }
 "###;
         let hits = find_forked_canonical_type_defs("synthetic.rs", synthetic);
-        assert_eq!(hits.len(), 5, "expected 5 real shadows, got: {hits:?}");
+        assert_eq!(hits.len(), 8, "expected 8 real shadows, got: {hits:?}");
     }
 }

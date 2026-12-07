@@ -122,8 +122,8 @@ fn dynamic_hostcall_path_inserts_runtime_ifc_guard() {
 fn pipeline_is_deterministic_for_identical_parse_tree() {
     let parser = CanonicalEs2020Parser;
     let tree = parser
-        .parse("42; await 42;", ParseGoal::Script)
-        .expect("script parse should succeed");
+        .parse("42; await 42;", ParseGoal::Module)
+        .expect("module parse should succeed");
     let ir0 = Ir0Module::from_syntax_tree(tree, "deterministic_fixture.js");
     let context = LoweringContext::new("trace-det", "decision-det", "policy-det");
 
@@ -1548,7 +1548,7 @@ fn enrichment_sub_assign_lowering() {
 #[test]
 fn enrichment_await_expression_lowering() {
     let parser = CanonicalEs2020Parser;
-    let tree = parser.parse("await 42;", ParseGoal::Script).expect("parse");
+    let tree = parser.parse("await 42;", ParseGoal::Module).expect("parse");
     let ir0 = Ir0Module::from_syntax_tree(tree, "enr_await.js");
     let output = lower_ir0_to_ir3(&ir0, &default_ctx()).expect("pipeline");
     assert!(!output.ir3.instructions.is_empty());

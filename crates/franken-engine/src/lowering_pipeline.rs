@@ -12190,29 +12190,20 @@ fn lower_ir2_to_ir3_with_input_hash(
                 }
                 arg_regs.reverse();
                 let callee = pop_lowering_value(&mut value_stack)?;
-                let dst = alloc_register(&mut register_cursor);
-                // Copy args into contiguous registers so RegRange is valid.
-                let args = if arg_regs.is_empty() {
-                    RegRange { start: 0, count: 0 }
-                } else {
-                    let start_reg = register_cursor;
-                    for &src in &arg_regs {
-                        let contiguous_dst = alloc_register(&mut register_cursor);
-                        ir3.instructions.push(Ir3Instruction::Move {
-                            dst: contiguous_dst,
-                            src,
-                        });
-                    }
-                    RegRange {
-                        start: start_reg,
-                        count: arg_regs.len() as u32,
-                    }
-                };
-                ir3.instructions
-                    .push(Ir3Instruction::Construct { callee, args, dst });
                 let reserved_below = statement_register_floor
                     .max(pinned_register_high)
                     .max(live_status_register_ceiling(&live_status_registers));
+                let args = call_argument_window(
+                    &arg_regs,
+                    &[callee],
+                    &value_stack,
+                    reserved_below,
+                    &mut register_cursor,
+                    &mut ir3.instructions,
+                );
+                let dst = alloc_register(&mut register_cursor);
+                ir3.instructions
+                    .push(Ir3Instruction::Construct { callee, args, dst });
                 arg_regs.push(callee);
                 let dst = compact_call_result(
                     &mut ir3.instructions,
@@ -14774,29 +14765,20 @@ fn lower_ir2_to_ir3_with_input_hash(
                     }
                     arg_regs.reverse();
                     let callee = pop_lowering_value(&mut fn_value_stack)?;
-                    let dst = alloc_register(&mut fn_reg);
-                    // Copy args into contiguous registers so RegRange is valid.
-                    let args = if arg_regs.is_empty() {
-                        RegRange { start: 0, count: 0 }
-                    } else {
-                        let start_reg = fn_reg;
-                        for &src in &arg_regs {
-                            let contiguous_dst = alloc_register(&mut fn_reg);
-                            ir3.instructions.push(Ir3Instruction::Move {
-                                dst: contiguous_dst,
-                                src,
-                            });
-                        }
-                        RegRange {
-                            start: start_reg,
-                            count: arg_regs.len() as u32,
-                        }
-                    };
-                    ir3.instructions
-                        .push(Ir3Instruction::Construct { callee, args, dst });
                     let reserved_below = fn_statement_register_floor
                         .max(fn_pinned_register_high)
                         .max(live_status_register_ceiling(&fn_live_status_registers));
+                    let args = call_argument_window(
+                        &arg_regs,
+                        &[callee],
+                        &fn_value_stack,
+                        reserved_below,
+                        &mut fn_reg,
+                        &mut ir3.instructions,
+                    );
+                    let dst = alloc_register(&mut fn_reg);
+                    ir3.instructions
+                        .push(Ir3Instruction::Construct { callee, args, dst });
                     arg_regs.push(callee);
                     let dst = compact_call_result(
                         &mut ir3.instructions,

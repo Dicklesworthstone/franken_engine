@@ -17339,7 +17339,8 @@ pub(super) fn retarget_store_producer(
     // reads that register as an operand: `a = a.concat(b)` keeps its copy.
     let in_range = |range: &RegRange| dst >= range.start && dst - range.start < range.count;
     let reads_dst = match &*last {
-        Ir3Instruction::Call { callee, args, .. } => *callee == dst || in_range(args),
+        Ir3Instruction::Call { callee, args, .. }
+        | Ir3Instruction::Construct { callee, args, .. } => *callee == dst || in_range(args),
         Ir3Instruction::CallMethod {
             receiver,
             callee,
@@ -17381,6 +17382,7 @@ pub(super) fn retarget_store_producer(
         | Ir3Instruction::Move { dst, .. }
         | Ir3Instruction::Call { dst, .. }
         | Ir3Instruction::CallMethod { dst, .. }
+        | Ir3Instruction::Construct { dst, .. }
         | Ir3Instruction::LoadScoped { dst, .. }
         | Ir3Instruction::TemplateLiteral { dst, .. } => dst,
         _ => return false,
@@ -17502,16 +17504,17 @@ pub(super) fn call_argument_window(
 ) -> RegRange {
     let count = u32::try_from(args.len()).unwrap_or(u32::MAX);
     if let (Some(&first), Some(&last)) = (args.first(), args.last())
-        && first >= reserved_below
-        && last.checked_add(1) == Some(*cursor)
         && args
             .iter()
             .zip(first..)
             .all(|(&arg, expected)| arg == expected)
-        && !value_stack
-            .iter()
-            .chain(other_operands)
-            .any(|register| (first..=last).contains(register))
+        && (last < reserved_below
+            || (first >= reserved_below
+                && last.checked_add(1) == Some(*cursor)
+                && !value_stack
+                    .iter()
+                    .chain(other_operands)
+                    .any(|register| (first..=last).contains(register))))
     {
         return RegRange {
             start: first,
@@ -17699,6 +17702,7 @@ pub(super) fn store_result_needs_copy(
                 | Ir1Op::JumpIfTruthy { .. }
                 | Ir1Op::JumpIfNullish { .. }
                 | Ir1Op::BinaryOp { .. }
+                | Ir1Op::UnaryOp { .. }
                 | Ir1Op::GetProperty { .. }
                 | Ir1Op::Return
         )
@@ -17709,13 +17713,14 @@ pub(super) fn store_result_needs_copy(
 
 /// Whether the read of a pinned register binding at `ops[index]` may push the
 /// binding's register itself instead of a copy: the op that consumes it comes
-/// next, or after one more literal or binding load, so nothing in between can
-/// write the binding (a register binding is written only by its own ops; a
-/// closure's binding is scoped instead), and that op reads it before it
-/// writes anything:
-/// - an operator or a static property read (bd-9vouw.330), whose result
-///   register is never a pinned one (pure_op_result_register's floor, or a
-///   fresh register);
+/// next (or after one pure literal/binding load for a binary op) and reads it
+/// before anything can write the binding:
+/// - an operator, unary op, Return, or static/dynamic property read
+///   (bd-9vouw.330), whose result register is never a pinned binding;
+/// - a statement-position `SetProperty` (followed immediately by `Pop`/`Discard`);
+/// - a 0/1-argument `Call`/`Construct` or 1-argument `CallMethod` (where
+///   `call_argument_window` passes the single pinned register directly as
+///   `RegRange { start, count: 1 }`);
 /// - the right operand of an arithmetic or bitwise compound assignment
 ///   (`s += i`), which pushes the target's value or a fresh register, never
 ///   its operand (bd-9vouw.486).
@@ -17724,20 +17729,24 @@ pub(super) fn store_result_needs_copy(
 pub(super) fn pinned_read_consumed_in_place(ops: &[Ir2Op], index: usize) -> bool {
     let op_at = |offset: usize| ops.get(index + offset).map(|op| &op.inner);
     let operator = |op: Option<&Ir1Op>| matches!(op, Some(Ir1Op::BinaryOp { .. }));
+    let stmt_drop = |op: Option<&Ir1Op>| matches!(op, Some(Ir1Op::Pop | Ir1Op::Discard));
     operator(op_at(1))
         || matches!(
             op_at(1),
             Some(
-                Ir1Op::GetProperty {
-                    key: Ir1PropertyKey::Static(_)
-                } | Ir1Op::UnaryOp { .. }
+                Ir1Op::GetProperty { .. }
+                    | Ir1Op::UnaryOp { .. }
+                    | Ir1Op::Return
+                    | Ir1Op::Call { arg_count: 0 | 1 }
+                    | Ir1Op::CallMethod { arg_count: 1 }
+                    | Ir1Op::Construct { arg_count: 0 | 1 }
                     | Ir1Op::JumpIfTruthy { .. }
                     | Ir1Op::JumpIfFalsyConsume { .. }
                     | Ir1Op::JumpIfNullish { .. }
             )
         )
-        || (matches!(op_at(1), Some(Ir1Op::JumpIfFalsy { .. }))
-            && matches!(op_at(2), Some(Ir1Op::Pop | Ir1Op::Discard)))
+        || (matches!(op_at(1), Some(Ir1Op::JumpIfFalsy { .. })) && stmt_drop(op_at(2)))
+        || (matches!(op_at(1), Some(Ir1Op::SetProperty { .. })) && stmt_drop(op_at(2)))
         || compound_assignment_consumes_operand(op_at(1))
         || (matches!(
             op_at(1),
@@ -17826,7 +17835,9 @@ pub(super) fn straight_line_stack_effect(
             key: Ir1PropertyKey::Dynamic,
         }
         | Ir1Op::BinaryOp { .. } => (2, 1),
-        Ir1Op::Call { arg_count } => ((*arg_count as usize).saturating_add(1), 1),
+        Ir1Op::Call { arg_count } | Ir1Op::Construct { arg_count } => {
+            ((*arg_count as usize).saturating_add(1), 1)
+        }
         Ir1Op::CallMethod { arg_count } => ((*arg_count as usize).saturating_add(2), 1),
         Ir1Op::NewArray { count } => (*count as usize, 1),
         Ir1Op::NewObject { count } => ((*count as usize).saturating_mul(2), 1),
@@ -17881,7 +17892,7 @@ pub(super) fn straight_line_consumer_reads_in_place(
         };
         if pops > above {
             return match op.inner {
-                Ir1Op::Call { arg_count } => {
+                Ir1Op::Call { arg_count } | Ir1Op::Construct { arg_count } => {
                     arg_count as usize == above && pops == above.saturating_add(1)
                 }
                 Ir1Op::CallMethod { arg_count } => {

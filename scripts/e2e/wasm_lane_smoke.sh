@@ -114,6 +114,11 @@ print(json.dumps({
   fi
 }
 
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "wasm_lane_smoke: python3 is required for SHA-256 digest and summary generation" >&2
+  exit 2
+fi
+
 use_rch=0
 if command -v "${RCH_BIN}" >/dev/null 2>&1; then
   use_rch=1
@@ -198,7 +203,10 @@ run_smoke_step() {
     )
   fi
 
-  printf '%s\n' "${command[*]}" >>"${commands_path}"
+  {
+    printf '%q ' "${command[@]}"
+    printf '\n'
+  } >>"${commands_path}"
   start_ms="$(now_ms)"
   set +e
   "${command[@]}" >"${stdout_path}" 2>"${stderr_path}"
@@ -215,9 +223,11 @@ run_smoke_step() {
     verdict="fail"
     observed="rch_local_fallback_detected"
     failed_steps=$((failed_steps + 1))
-  elif [[ "${exit_code}" -eq 0 ]] && grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed;' "${stdout_path}" "${stderr_path}"; then
+  elif [[ "${exit_code}" -eq 0 ]] \
+    && ! grep -Eq 'test result: FAILED' "${stdout_path}" "${stderr_path}" \
+    && grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed;' "${stdout_path}" "${stderr_path}"; then
     verdict="pass"
-    observed="$(grep -Eo 'test result: ok\. [0-9]+ passed; [0-9]+ failed;' "${stdout_path}" "${stderr_path}" | tail -n 1)"
+    observed="$(grep -hEo 'test result: ok\. [1-9][0-9]* passed; 0 failed;' "${stdout_path}" "${stderr_path}" | tail -n 1)"
     passed_steps=$((passed_steps + 1))
   elif [[ "${exit_code}" -eq 0 ]]; then
     verdict="fail"

@@ -51,7 +51,7 @@ fn make_valid_policy() -> PolicyIr {
     claims.insert(FormalProperty::Monotonicity);
 
     PolicyIr {
-        policy_id: PolicyId::new("valid-policy"),
+        policy_id: PolicyId::new("valid-policy", 1),
         version: 1,
         nodes: vec![PolicyIrNode {
             node_id: "node-1".to_string(),
@@ -85,7 +85,7 @@ fn make_monotonicity_violating_policy() -> PolicyIr {
     claims.insert(FormalProperty::Monotonicity);
 
     PolicyIr {
-        policy_id: PolicyId::new("mono-violating"),
+        policy_id: PolicyId::new("mono-violating", 1),
         version: 1,
         nodes: vec![
             PolicyIrNode {
@@ -145,7 +145,7 @@ fn make_fake_counterexample(
     SynthesizedCounterexample {
         conflict_id,
         property_violated: property,
-        policy_ids: vec![PolicyId::new("test-policy")],
+        policy_ids: vec![PolicyId::new("test-policy", 1)],
         merge_path: vec!["step-1".to_string()],
         concrete_scenario: ConcreteScenario {
             subjects: ["subject-a".to_string()].into(),
@@ -687,7 +687,7 @@ fn conflict_diagnostic_serde_roundtrip() {
         conflict_id: derive_test_id(b"diag-test"),
         summary: "test violation".to_string(),
         property: FormalProperty::PrecedenceStability,
-        policy_ids: vec![PolicyId::new("p1"), PolicyId::new("p2")],
+        policy_ids: vec![PolicyId::new("p1", 1), PolicyId::new("p2", 1)],
         conflict_points: vec!["node-1".to_string()],
         affected_subjects: ["user-a".to_string()].into(),
         affected_capabilities: ["cap-1".to_string()].into(),
@@ -1206,7 +1206,7 @@ fn diagnostic_severity_noninterference_is_critical() {
     claims.insert(FormalProperty::NonInterference);
 
     let policy = PolicyIr {
-        policy_id: PolicyId::new("ni-violating"),
+        policy_id: PolicyId::new("ni-violating", 1),
         version: 1,
         nodes: vec![PolicyIrNode {
             node_id: "node-shared".to_string(),
@@ -1288,7 +1288,7 @@ fn merge_determinism_violation_detection() {
     claims.insert(FormalProperty::MergeDeterminism);
 
     let policy = PolicyIr {
-        policy_id: PolicyId::new("merge-nondet"),
+        policy_id: PolicyId::new("merge-nondet", 1),
         version: 1,
         nodes: vec![
             PolicyIrNode {

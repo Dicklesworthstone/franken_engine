@@ -83,7 +83,7 @@ fn make_trace(decisions: Vec<DecisionSnapshot>) -> TraceRecord {
 
 fn make_alternate_policy(id: &str, desc: &str) -> AlternatePolicy {
     AlternatePolicy {
-        policy_id: PolicyId(id.to_string()),
+        policy_id: PolicyId::new(id, 1),
         description: desc.to_string(),
         counterfactual_config: CounterfactualConfig {
             branch_id: format!("branch-{id}"),
@@ -100,7 +100,7 @@ fn make_alternate_policy(id: &str, desc: &str) -> AlternatePolicy {
 
 fn make_override_policy(id: &str, action: LaneAction) -> AlternatePolicy {
     AlternatePolicy {
-        policy_id: PolicyId(id.to_string()),
+        policy_id: PolicyId::new(id, 1),
         description: format!("Force {action}"),
         counterfactual_config: CounterfactualConfig {
             branch_id: format!("branch-{id}"),
@@ -141,8 +141,8 @@ fn make_report(
 ) -> PolicyComparisonReport {
     PolicyComparisonReport {
         schema_version: REPLAY_ENGINE_SCHEMA_VERSION.to_string(),
-        baseline_policy_id: PolicyId("baseline".to_string()),
-        alternate_policy_id: PolicyId("alt".to_string()),
+        baseline_policy_id: PolicyId::new("baseline", 1),
+        alternate_policy_id: PolicyId::new("alt", 1),
         alternate_description: "test".to_string(),
         decisions_evaluated: decisions,
         divergence_count: divergences,
@@ -301,7 +301,7 @@ fn json_field_names_assumption_card() {
 fn json_field_names_recommendation() {
     let rec = Recommendation {
         rank: 1,
-        policy_id: PolicyId("p".into()),
+        policy_id: PolicyId::new("p", 1),
         expected_improvement_millionths: 50_000,
         confidence_millionths: 950_000,
         safety_status: EnvelopeStatus::Safe,
@@ -692,7 +692,7 @@ fn replay_scope_default_exact_values() {
 #[test]
 fn replay_engine_config_default_exact_values() {
     let config = ReplayEngineConfig::default();
-    assert_eq!(config.baseline_policy_id, PolicyId("baseline".to_string()));
+    assert_eq!(config.baseline_policy_id, PolicyId::new("baseline", 1));
     assert_eq!(config.baseline_action, LaneAction::FallbackSafe);
     assert_eq!(config.estimator, EstimatorKind::DoublyRobust);
     assert_eq!(config.confidence_millionths, 950_000);
@@ -719,7 +719,7 @@ fn alternate_policy_display_exact_format() {
 fn recommendation_display_exact_format() {
     let rec = Recommendation {
         rank: 2,
-        policy_id: PolicyId("opt-policy".into()),
+        policy_id: PolicyId::new("opt-policy", 1),
         expected_improvement_millionths: 75_000,
         confidence_millionths: 950_000,
         safety_status: EnvelopeStatus::Safe,
@@ -904,7 +904,7 @@ fn config_custom_confidence_level() {
 #[test]
 fn config_custom_baseline_policy_id() {
     let config = ReplayEngineConfig {
-        baseline_policy_id: PolicyId("custom-baseline".into()),
+        baseline_policy_id: PolicyId::new("custom-baseline", 1),
         ..Default::default()
     };
     let mut engine = CounterfactualReplayEngine::new_lab(config);
@@ -919,7 +919,7 @@ fn config_custom_baseline_policy_id() {
         .unwrap();
     assert_eq!(
         result.policy_reports[0].baseline_policy_id,
-        PolicyId("custom-baseline".into())
+        PolicyId::new("custom-baseline", 1)
     );
 }
 
@@ -1179,7 +1179,7 @@ fn containment_override_replaces_native() {
     containment.insert("native".to_string(), "safe-mode".to_string());
 
     let alt = AlternatePolicy {
-        policy_id: PolicyId("contain".into()),
+        policy_id: PolicyId::new("contain", 1),
         description: "containment override".into(),
         counterfactual_config: CounterfactualConfig {
             branch_id: "branch-contain".into(),
@@ -1216,7 +1216,7 @@ fn loss_matrix_override_accepted() {
     loss.insert("native".to_string(), 10_000);
 
     let alt = AlternatePolicy {
-        policy_id: PolicyId("low-loss".into()),
+        policy_id: PolicyId::new("low-loss", 1),
         description: "low loss".into(),
         counterfactual_config: CounterfactualConfig {
             branch_id: "branch-ll".into(),
@@ -1249,7 +1249,7 @@ fn evidence_weight_override_accepted() {
     weights.insert("evidence-hash".to_string(), 2_000_000);
 
     let alt = AlternatePolicy {
-        policy_id: PolicyId("high-ev".into()),
+        policy_id: PolicyId::new("high-ev", 1),
         description: "high evidence weight".into(),
         counterfactual_config: CounterfactualConfig {
             branch_id: "branch-hev".into(),
@@ -1279,7 +1279,7 @@ fn policy_version_override_accepted() {
     let trace = simple_trace();
 
     let alt = AlternatePolicy {
-        policy_id: PolicyId("versioned".into()),
+        policy_id: PolicyId::new("versioned", 1),
         description: "with version override".into(),
         counterfactual_config: CounterfactualConfig {
             branch_id: "branch-ver".into(),
@@ -1835,7 +1835,7 @@ fn replay_scope_serde_with_incident_filter() {
 #[test]
 fn config_all_nondefault_serde_roundtrip() {
     let config = ReplayEngineConfig {
-        baseline_policy_id: PolicyId("my-baseline".into()),
+        baseline_policy_id: PolicyId::new("my-baseline", 1),
         baseline_action: LaneAction::RouteTo(LaneId("custom".into())),
         estimator: EstimatorKind::Ips,
         confidence_millionths: 990_000,
@@ -1965,7 +1965,7 @@ fn recommendation_serde_all_statuses() {
     ] {
         let rec = Recommendation {
             rank: 1,
-            policy_id: PolicyId("p".into()),
+            policy_id: PolicyId::new("p", 1),
             expected_improvement_millionths: 0,
             confidence_millionths: 950_000,
             safety_status: status,
@@ -1984,7 +1984,7 @@ fn recommendation_serde_all_statuses() {
 #[test]
 fn alternate_policy_display_special_chars() {
     let ap = AlternatePolicy {
-        policy_id: PolicyId("pol/1".into()),
+        policy_id: PolicyId::new("pol/1", 1),
         description: "desc with: colon".into(),
         counterfactual_config: CounterfactualConfig {
             branch_id: "b".into(),
@@ -2269,7 +2269,7 @@ fn replay_count_increments_across_runs() {
 #[test]
 fn config_accessor() {
     let config = ReplayEngineConfig {
-        baseline_policy_id: PolicyId("custom".into()),
+        baseline_policy_id: PolicyId::new("custom", 1),
         confidence_millionths: 990_000,
         max_divergences_per_policy: 50,
         ..Default::default()
@@ -2319,7 +2319,7 @@ fn branch_from_index_nonzero_accepted() {
     let trace = make_trace(decisions);
 
     let alt = AlternatePolicy {
-        policy_id: PolicyId("branch-mid".into()),
+        policy_id: PolicyId::new("branch-mid", 1),
         description: "branch from middle".into(),
         counterfactual_config: CounterfactualConfig {
             branch_id: "branch-mid".into(),
@@ -2462,7 +2462,7 @@ fn mixed_actions_diverse_divergence() {
 fn recommendation_rationale_preserved() {
     let rec = Recommendation {
         rank: 1,
-        policy_id: PolicyId("p".into()),
+        policy_id: PolicyId::new("p", 1),
         expected_improvement_millionths: 100,
         confidence_millionths: 950_000,
         safety_status: EnvelopeStatus::Safe,

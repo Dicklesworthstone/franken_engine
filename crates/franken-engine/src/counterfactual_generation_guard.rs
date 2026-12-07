@@ -184,7 +184,7 @@ pub fn verify_substituted_policy(
     //     wrong schema id is still re-interpreting bytes incorrectly.
     if claim.claimed_schema_id != lineage.baseline_schema_id {
         return Err(CounterfactualError::PolicySchemaMismatch {
-            policy_id: claim.policy_id.0.clone(),
+            policy_id: claim.policy_id.name().to_string(),
             expected: lineage.baseline_schema_id.to_string(),
             actual: claim.claimed_schema_id.to_string(),
         });
@@ -194,7 +194,7 @@ pub fn verify_substituted_policy(
     let actual_hash = ContentHash::compute(policy_bytes);
     if actual_hash != claim.declared_content_hash {
         return Err(CounterfactualError::PolicyContentHashMismatch {
-            policy_id: claim.policy_id.0.clone(),
+            policy_id: claim.policy_id.name().to_string(),
             expected: claim.declared_content_hash.to_hex(),
             actual: actual_hash.to_hex(),
         });
@@ -234,7 +234,7 @@ impl GenerationGuardEvent {
     pub fn admitted(acceptance: &GenerationAcceptance, lineage: &PolicyGenerationLineage) -> Self {
         Self {
             event: "counterfactual_policy_admitted".to_string(),
-            policy_id: acceptance.policy_id.0.clone(),
+            policy_id: acceptance.policy_id.name().to_string(),
             expected_generation: lineage.current_generation.value(),
             actual_generation: acceptance.generation.value(),
             admitted: true,
@@ -254,7 +254,7 @@ impl GenerationGuardEvent {
     ) -> Self {
         Self {
             event: "counterfactual_policy_rejected".to_string(),
-            policy_id: claim.policy_id.0.clone(),
+            policy_id: claim.policy_id.name().to_string(),
             expected_generation: lineage.current_generation.value(),
             actual_generation: claim.claimed_generation.value(),
             admitted: false,
@@ -321,7 +321,7 @@ mod tests {
 
     fn claim_at(generation: u64, bytes: &[u8]) -> SubstitutedPolicyClaim {
         SubstitutedPolicyClaim::sealed(
-            PolicyId("alt-policy".to_string()),
+            PolicyId::new("alt-policy", 1),
             PolicyGeneration::new(generation),
             baseline_schema(),
             bytes,
@@ -337,7 +337,7 @@ mod tests {
         let acceptance = verify_substituted_policy(&claim, BASELINE_BYTES, &lineage)
             .expect("same-generation, unmutated snapshot must be admitted");
         assert_eq!(acceptance.generation, PolicyGeneration::new(7));
-        assert_eq!(acceptance.policy_id.0, "alt-policy");
+        assert_eq!(acceptance.policy_id.name(), "alt-policy");
         assert_eq!(
             acceptance.verified_content_hash,
             ContentHash::compute(BASELINE_BYTES)
@@ -460,7 +460,7 @@ mod tests {
     fn generation_guard_rejects_schema_mismatch() {
         let lineage = lineage_gen(7);
         let claim = SubstitutedPolicyClaim::sealed(
-            PolicyId("alt-policy".to_string()),
+            PolicyId::new("alt-policy", 1),
             PolicyGeneration::new(7),
             other_schema(),
             BASELINE_BYTES,
@@ -524,7 +524,7 @@ mod tests {
         // even though the presented bytes are themselves coherent.
         let lineage = lineage_gen(7);
         let claim = SubstitutedPolicyClaim::with_declared_hash(
-            PolicyId("alt-policy".to_string()),
+            PolicyId::new("alt-policy", 1),
             PolicyGeneration::new(7),
             baseline_schema(),
             ContentHash::compute(b"a-different-policy"),
@@ -542,7 +542,7 @@ mod tests {
         let lineage = lineage_gen(7);
         // Wrong schema AND mutated bytes — schema mismatch is reported first.
         let claim = SubstitutedPolicyClaim::with_declared_hash(
-            PolicyId("alt-policy".to_string()),
+            PolicyId::new("alt-policy", 1),
             PolicyGeneration::new(7),
             other_schema(),
             ContentHash::compute(b"whatever"),

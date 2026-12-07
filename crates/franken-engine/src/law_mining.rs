@@ -1285,7 +1285,7 @@ fn sample_counterexample_fixture(
     SynthesizedCounterexample {
         conflict_id: EngineObjectId([byte; 32]),
         property_violated: property,
-        policy_ids: vec![PolicyId::new(format!("policy-{byte}"))],
+        policy_ids: vec![PolicyId::new(format!("policy-{byte}"), 1)],
         merge_path: merge_path.iter().map(|item| (*item).to_string()).collect(),
         concrete_scenario: ConcreteScenario {
             subjects: BTreeSet::from([format!("subject-{byte}")]),
@@ -1459,7 +1459,7 @@ mod tests {
         SynthesizedCounterexample {
             conflict_id: EngineObjectId([byte; 32]),
             property_violated: property,
-            policy_ids: vec![PolicyId::new(format!("policy-{byte}"))],
+            policy_ids: vec![PolicyId::new(format!("policy-{byte}"), 1)],
             merge_path: merge_path.iter().map(|item| (*item).to_string()).collect(),
             concrete_scenario: ConcreteScenario {
                 subjects: BTreeSet::from([format!("subject-{byte}")]),

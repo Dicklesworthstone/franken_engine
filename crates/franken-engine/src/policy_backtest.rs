@@ -312,8 +312,8 @@ pub fn build_report(
 
     let mut report = PolicyBacktestReport {
         schema_version: POLICY_BACKTEST_SCHEMA_VERSION.to_string(),
-        candidate_policy_id: candidate_policy_id.0.clone(),
-        incumbent_policy_id: incumbent_policy_id.0.clone(),
+        candidate_policy_id: candidate_policy_id.name().to_string(),
+        incumbent_policy_id: incumbent_policy_id.name().to_string(),
         corpus_size: item_outcomes.len() as u64,
         delta_false_quarantine_millionths: negate(&benign_improvement),
         delta_missed_containment_millionths: negate(&incident_improvement),
@@ -384,8 +384,8 @@ impl PolicyBacktester {
         for item in corpus {
             if item.candidate_mapping.target_policy_id != candidate_id {
                 return Err(PolicyBacktestError::MixedCandidatePolicies {
-                    expected: candidate_id.0.clone(),
-                    found: item.candidate_mapping.target_policy_id.0.clone(),
+                    expected: candidate_id.name().to_string(),
+                    found: item.candidate_mapping.target_policy_id.name().to_string(),
                 });
             }
             if !seen_ids.insert(item.item_id.as_str()) {
@@ -545,8 +545,8 @@ mod tests {
             evaluation: EvaluationResult {
                 schema_version: "test".to_string(),
                 estimator: EstimatorKind::Ips,
-                candidate_policy_id: PolicyId("candidate".to_string()),
-                baseline_policy_id: PolicyId("incumbent".to_string()),
+                candidate_policy_id: PolicyId::new("candidate", 1),
+                baseline_policy_id: PolicyId::new("incumbent", 1),
                 candidate_envelope: envelope(0, 0, 0, improvement.effective_samples),
                 baseline_envelope: envelope(0, 0, 0, improvement.effective_samples),
                 improvement_envelope: improvement,
@@ -559,7 +559,7 @@ mod tests {
 
     fn transitions(count: usize, propensity: i64, reward: i64) -> TransitionBatch {
         TransitionBatch {
-            policy_id: PolicyId("logged".to_string()),
+            policy_id: PolicyId::new("logged", 1),
             transitions: (0..count)
                 .map(|index| LoggedTransition {
                     epoch: SecurityEpoch::from_raw(1),
@@ -577,7 +577,7 @@ mod tests {
 
     fn mapping(count: usize, propensity: i64) -> TargetPolicyMapping {
         TargetPolicyMapping {
-            target_policy_id: PolicyId("candidate".to_string()),
+            target_policy_id: PolicyId::new("candidate", 1),
             target_propensities_millionths: vec![propensity; count],
             target_model_predictions_millionths: None,
         }
@@ -721,8 +721,8 @@ mod tests {
             ),
         ];
         let report = build_report(
-            &PolicyId("candidate".to_string()),
-            &PolicyId("incumbent".to_string()),
+            &PolicyId::new("candidate", 1),
+            &PolicyId::new("incumbent", 1),
             outcomes,
         )
         .expect("report should build");
@@ -744,8 +744,8 @@ mod tests {
             envelope(5, 0, 10, 10),
         )];
         let report = build_report(
-            &PolicyId("candidate".to_string()),
-            &PolicyId("incumbent".to_string()),
+            &PolicyId::new("candidate", 1),
+            &PolicyId::new("incumbent", 1),
             outcomes,
         )
         .expect("report should build");
@@ -777,8 +777,8 @@ mod tests {
             ),
         ];
         let report = build_report(
-            &PolicyId("candidate".to_string()),
-            &PolicyId("incumbent".to_string()),
+            &PolicyId::new("candidate", 1),
+            &PolicyId::new("incumbent", 1),
             outcomes,
         )
         .expect("report should build");
@@ -814,8 +814,8 @@ mod tests {
             .regime_breakdown
             .insert("attack".to_string(), envelope(-7, -9, -5, 10));
         let report = build_report(
-            &PolicyId("candidate".to_string()),
-            &PolicyId("incumbent".to_string()),
+            &PolicyId::new("candidate", 1),
+            &PolicyId::new("incumbent", 1),
             vec![first, second],
         )
         .expect("report should build");
@@ -831,8 +831,8 @@ mod tests {
     fn report_artifact_hash_is_deterministic_and_verifiable() {
         let make = || {
             build_report(
-                &PolicyId("candidate".to_string()),
-                &PolicyId("incumbent".to_string()),
+                &PolicyId::new("candidate", 1),
+                &PolicyId::new("incumbent", 1),
                 vec![outcome(
                     "a",
                     CorpusItemKind::Benign,
@@ -877,7 +877,7 @@ mod tests {
     fn run_rejects_mixed_candidate_policies() {
         let mut backtester = high_threshold_backtester();
         let mut second = corpus_item("b", CorpusItemKind::Benign);
-        second.candidate_mapping.target_policy_id = PolicyId("other".to_string());
+        second.candidate_mapping.target_policy_id = PolicyId::new("other", 1);
         let corpus = vec![corpus_item("a", CorpusItemKind::Benign), second];
         assert!(matches!(
             backtester.run(&corpus),
@@ -935,8 +935,8 @@ mod tests {
 
     fn test_report() -> PolicyBacktestReport {
         build_report(
-            &PolicyId("candidate".to_string()),
-            &PolicyId("incumbent".to_string()),
+            &PolicyId::new("candidate", 1),
+            &PolicyId::new("incumbent", 1),
             vec![outcome(
                 "a",
                 CorpusItemKind::Benign,
@@ -997,8 +997,8 @@ mod tests {
             EnvelopeStatus::Unsafe => envelope(-10, -15, -5, 10),
         };
         build_report(
-            &PolicyId("candidate".to_string()),
-            &PolicyId("incumbent".to_string()),
+            &PolicyId::new("candidate", 1),
+            &PolicyId::new("incumbent", 1),
             vec![outcome("only", CorpusItemKind::Benign, status, improvement)],
         )
         .expect("report should build")

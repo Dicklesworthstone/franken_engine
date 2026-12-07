@@ -235,3 +235,291 @@ mod standalone_contracts {
         );
     }
 }
+
+mod canonical_type_unification_guards {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use frankenengine_engine::control_plane::{
+        PolicyId as ControlPlanePolicyId, SchemaVersion as ControlPlaneSchemaVersion,
+    };
+
+    const FORBIDDEN_CANONICAL_TYPES: &[&str] = &[
+        "TraceId",
+        "DecisionId",
+        "PolicyId",
+        "SchemaVersion",
+        "Budget",
+        "Cx",
+        "SecurityEpoch",
+    ];
+
+    fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+        let mut entries: Vec<PathBuf> = fs::read_dir(dir)
+            .unwrap_or_else(|err| panic!("failed to read {}: {err}", dir.display()))
+            .map(|entry| entry.expect("dir entry").path())
+            .collect();
+        entries.sort();
+        for path in entries {
+            if path.is_dir() {
+                collect_rs_files(&path, out);
+            } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    /// Strip line comments, nested block comments, normal string literals, and
+    /// raw string literals (`r#"..."#`) while preserving newlines so line
+    /// numbers remain accurate and test-fixture strings cannot cause false
+    /// positives.
+    fn strip_comments_and_strings(src: &str) -> String {
+        let bytes = src.as_bytes();
+        let len = bytes.len();
+        let mut out = String::with_capacity(len);
+        let mut i = 0usize;
+
+        while i < len {
+            let b = bytes[i];
+            if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+                i += 2;
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                let mut depth = 1usize;
+                i += 2;
+                while i < len && depth > 0 {
+                    if bytes[i] == b'\n' {
+                        out.push('\n');
+                        i += 1;
+                    } else if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                        depth += 1;
+                        i += 2;
+                    } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+            if let Some((next_i, newlines)) = try_skip_raw_string(bytes, i) {
+                for _ in 0..newlines {
+                    out.push('\n');
+                }
+                i = next_i;
+                continue;
+            }
+            // Skip char / byte literals (e.g. `'"'`, `'\''`, `b'"'`) without
+            // confusing Rust lifetimes (`'a`, `'static`).
+            if b == b'\'' || (b == b'b' && i + 1 < len && bytes[i + 1] == b'\'') {
+                let start = if b == b'b' { i + 1 } else { i };
+                if start + 2 < len && bytes[start + 1] == b'\\' {
+                    let mut k = start + 2;
+                    while k < len && bytes[k] != b'\'' && bytes[k] != b'\n' {
+                        if bytes[k] == b'\\' {
+                            k += 2;
+                        } else {
+                            k += 1;
+                        }
+                    }
+                    if k < len && bytes[k] == b'\'' {
+                        i = k + 1;
+                        continue;
+                    }
+                } else if start + 2 < len && bytes[start + 2] == b'\'' {
+                    i = start + 3;
+                    continue;
+                }
+            }
+            if b == b'"' || ((b == b'b' || b == b'c') && i + 1 < len && bytes[i + 1] == b'"') {
+                if b != b'"' {
+                    i += 1;
+                }
+                i += 1;
+                while i < len {
+                    match bytes[i] {
+                        b'\\' => {
+                            i += 1;
+                            if i < len {
+                                if bytes[i] == b'\n' {
+                                    out.push('\n');
+                                }
+                                i += 1;
+                            }
+                        }
+                        b'"' => {
+                            i += 1;
+                            break;
+                        }
+                        b'\n' => {
+                            out.push('\n');
+                            i += 1;
+                        }
+                        _ => i += 1,
+                    }
+                }
+                continue;
+            }
+            let ch = src[i..].chars().next().expect("valid utf8 boundary");
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        out
+    }
+
+    fn try_skip_raw_string(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
+        let len = bytes.len();
+        let r_pos = if bytes[i] == b'r' {
+            if i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_') {
+                return None;
+            }
+            i
+        } else if (bytes[i] == b'b' || bytes[i] == b'c') && i + 1 < len && bytes[i + 1] == b'r' {
+            if i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_') {
+                return None;
+            }
+            i + 1
+        } else {
+            return None;
+        };
+
+        let mut k = r_pos + 1;
+        let mut hashes = 0usize;
+        while k < len && bytes[k] == b'#' {
+            hashes += 1;
+            k += 1;
+        }
+        if k >= len || bytes[k] != b'"' {
+            return None;
+        }
+        k += 1;
+        let mut newlines = 0usize;
+        while k < len {
+            if bytes[k] == b'\n' {
+                newlines += 1;
+                k += 1;
+            } else if bytes[k] == b'"' {
+                let mut matched = 0usize;
+                while matched < hashes && k + 1 + matched < len && bytes[k + 1 + matched] == b'#' {
+                    matched += 1;
+                }
+                if matched == hashes {
+                    return Some((k + 1 + hashes, newlines));
+                }
+                k += 1;
+            } else {
+                k += 1;
+            }
+        }
+        Some((len, newlines))
+    }
+
+    fn strip_visibility_prefix(line: &str) -> &str {
+        if let Some(after_pub) = line.strip_prefix("pub") {
+            if let Some(rest) = after_pub.strip_prefix(' ') {
+                return rest.trim_start();
+            }
+            if let Some(after_paren) = after_pub.strip_prefix('(')
+                && let Some((_, rest)) = after_paren.split_once(')')
+            {
+                return rest.trim_start();
+            }
+        }
+        line
+    }
+
+    fn find_forked_canonical_type_defs(rel_path: &str, src: &str) -> Vec<String> {
+        let stripped = strip_comments_and_strings(src);
+        let mut violations = Vec::new();
+        for (idx, line) in stripped.lines().enumerate() {
+            let trimmed = line.trim();
+            let decl = strip_visibility_prefix(trimmed);
+            for kw in ["struct ", "enum ", "type "] {
+                if let Some(rest) = decl.strip_prefix(kw) {
+                    let ident: String = rest
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect();
+                    if FORBIDDEN_CANONICAL_TYPES.contains(&ident.as_str()) {
+                        violations.push(format!("{}:{}: {}", rel_path, idx + 1, trimmed));
+                    }
+                }
+            }
+        }
+        violations
+    }
+
+    #[test]
+    fn unified_engine_modules_share_exact_nominal_types_with_core() {
+        let epoch: frankenengine_core::security_epoch::SecurityEpoch =
+            frankenengine_engine::security_epoch::SecurityEpoch::from_raw(3);
+        assert_eq!(epoch.as_u64(), 3);
+
+        let sr_schema: ControlPlaneSchemaVersion =
+            frankenengine_engine::self_replacement::SELF_REPLACEMENT_SCHEMA_VERSION_V1;
+        assert_eq!(sr_schema, ControlPlaneSchemaVersion::new(1, 0, 0));
+
+        let ptc_policy: ControlPlanePolicyId =
+            frankenengine_engine::policy_theorem_compiler::PolicyId::new("ptc", 1);
+        assert_eq!(ptc_policy.name(), "ptc");
+
+        #[cfg(feature = "governance-surfaces")]
+        {
+            let rev_schema: ControlPlaneSchemaVersion =
+                frankenengine_engine::revocation_enforcement::REVOCATION_CHECK_EVENT_SCHEMA_V1;
+            assert_eq!(rev_schema, sr_schema);
+
+            let cf_policy: ControlPlanePolicyId =
+                frankenengine_engine::counterfactual_evaluator::PolicyId::new("cf", 1);
+            assert_eq!(cf_policy.name(), "cf");
+        }
+    }
+
+    #[test]
+    fn check_no_forked_control_plane_types() {
+        let src_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        collect_rs_files(&src_dir, &mut files);
+        assert!(files.len() > 100, "expected full franken-engine/src scan");
+
+        let mut violations = Vec::new();
+        for file in &files {
+            let rel = file
+                .strip_prefix(env!("CARGO_MANIFEST_DIR"))
+                .expect("strip manifest dir")
+                .to_string_lossy()
+                .replace('\\', "/");
+            let content = fs::read_to_string(file)
+                .unwrap_or_else(|err| panic!("failed to read {}: {err}", file.display()));
+            violations.extend(find_forked_canonical_type_defs(&rel, &content));
+        }
+
+        assert!(
+            violations.is_empty(),
+            "forbidden local redefinitions of canonical control-plane/security-epoch types in franken-engine/src:\n{}",
+            violations.join("\n")
+        );
+    }
+
+    #[test]
+    fn forked_control_plane_type_scanner_catches_shadows_and_skips_fixture_strings() {
+        let synthetic = r###"
+// pub struct TraceId(u64);
+/* pub enum SchemaVersion { V1 } */
+const FIXTURE: &str = r#"pub struct PolicyId(String);"#;
+const QUOTE: char = '"';
+pub struct PolicyId(String);
+pub enum SchemaVersion { V1 }
+pub(crate) struct SecurityEpoch(u64);
+struct Budget(u64);
+type DecisionId = u64;
+"###;
+        let hits = find_forked_canonical_type_defs("synthetic.rs", synthetic);
+        assert_eq!(hits.len(), 5, "expected 5 real shadows, got: {hits:?}");
+    }
+}

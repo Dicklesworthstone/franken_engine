@@ -35,8 +35,8 @@ use frankenengine_engine::replacement_lineage_log::{
 };
 use frankenengine_engine::security_epoch::SecurityEpoch;
 use frankenengine_engine::self_replacement::{
-    ReplacementReceipt, SchemaVersion, SignatureBundle, ValidationArtifactKind,
-    ValidationArtifactRef,
+    ReplacementReceipt, SELF_REPLACEMENT_SCHEMA_VERSION_V1, SignatureBundle,
+    ValidationArtifactKind, ValidationArtifactRef,
 };
 use frankenengine_engine::slot_registry::SlotId;
 use frankenengine_engine::storage_adapter::{
@@ -63,7 +63,7 @@ fn test_receipt(slot_name: &str, old: &str, new: &str, ts: u64) -> ReplacementRe
 
     ReplacementReceipt {
         receipt_id,
-        schema_version: SchemaVersion::V1,
+        schema_version: SELF_REPLACEMENT_SCHEMA_VERSION_V1,
         slot_id: slot_id.clone(),
         old_slot_id: slot_id.clone(),
         new_slot_id: slot_id.clone(),

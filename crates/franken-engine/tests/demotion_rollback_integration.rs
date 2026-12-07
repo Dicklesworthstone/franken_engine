@@ -2595,7 +2595,7 @@ fn receipt_schema_version_is_v1() {
     .expect("create");
     assert_eq!(
         receipt.schema_version,
-        frankenengine_engine::self_replacement::SchemaVersion::V1
+        frankenengine_engine::self_replacement::SELF_REPLACEMENT_SCHEMA_VERSION_V1
     );
 }
 

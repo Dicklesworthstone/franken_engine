@@ -763,7 +763,7 @@ impl CounterexampleSynthesizer {
                 scx.property_violated,
                 scx.policy_ids
                     .iter()
-                    .map(|p| p.as_str())
+                    .map(|p| p.name())
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
@@ -785,7 +785,7 @@ impl CounterexampleSynthesizer {
     ) -> Result<EngineObjectId, SynthesisError> {
         let schema_id = SchemaId::from_definition(SYNTH_SCHEMA_DEF);
         let mut canonical = Vec::new();
-        canonical.extend_from_slice(cx.policy_id.as_str().as_bytes());
+        canonical.extend_from_slice(cx.policy_id.name().as_bytes());
         canonical.extend_from_slice(&(cx.property as u32).to_be_bytes());
         let mut sorted_nodes = cx.violating_nodes.clone();
         sorted_nodes.sort();
@@ -1081,7 +1081,7 @@ impl CounterexampleSynthesizer {
             policy_id: scx
                 .policy_ids
                 .first()
-                .map(|p| p.as_str().to_string())
+                .map(|p| p.name().to_string())
                 .expect("operation should succeed for valid inputs"),
             policy_version: 1,
             epoch: scx.epoch,
@@ -1125,7 +1125,7 @@ impl CounterexampleSynthesizer {
             format!("conflict-{}", scx.conflict_id),
             scx.policy_ids
                 .first()
-                .map(|p| p.as_str().to_string())
+                .map(|p| p.name().to_string())
                 .expect("operation should succeed for valid inputs"),
             scx.epoch,
             DecisionType::ContractEvaluation,
@@ -1360,7 +1360,7 @@ mod tests {
         claims.insert(FormalProperty::Monotonicity);
 
         PolicyIr {
-            policy_id: PolicyId::new("valid-policy"),
+            policy_id: PolicyId::new("valid-policy", 1),
             version: 1,
             nodes: vec![PolicyIrNode {
                 node_id: "node-1".to_string(),
@@ -1399,7 +1399,7 @@ mod tests {
         claims.insert(FormalProperty::Monotonicity);
 
         PolicyIr {
-            policy_id: PolicyId::new("mono-violating"),
+            policy_id: PolicyId::new("mono-violating", 1),
             version: 1,
             nodes: vec![
                 PolicyIrNode {
@@ -1458,7 +1458,7 @@ mod tests {
         claims.insert(FormalProperty::MergeDeterminism);
 
         PolicyIr {
-            policy_id: PolicyId::new("merge-nondet"),
+            policy_id: PolicyId::new("merge-nondet", 1),
             version: 1,
             nodes: vec![
                 PolicyIrNode {
@@ -1508,7 +1508,7 @@ mod tests {
         claims.insert(FormalProperty::NonInterference);
 
         PolicyIr {
-            policy_id: PolicyId::new("ni-violating"),
+            policy_id: PolicyId::new("ni-violating", 1),
             version: 1,
             nodes: vec![PolicyIrNode {
                 node_id: "node-shared".to_string(),
@@ -2553,7 +2553,7 @@ mod tests {
         for prop in properties {
             let cx = Counterexample {
                 property: prop,
-                policy_id: PolicyId::new("test"),
+                policy_id: PolicyId::new("test", 1),
                 violating_nodes: vec!["n1".to_string()],
                 description: "test".to_string(),
                 merge_path: vec!["step".to_string()],
@@ -2576,7 +2576,7 @@ mod tests {
         for prop in properties {
             let cx = Counterexample {
                 property: prop,
-                policy_id: PolicyId::new("test"),
+                policy_id: PolicyId::new("test", 1),
                 violating_nodes: vec!["n1".to_string()],
                 description: "test".to_string(),
                 merge_path: vec!["step".to_string()],

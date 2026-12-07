@@ -42,7 +42,7 @@ fn make_replay_result(
         policy_reports: vec![],
         ranked_recommendations: vec![Recommendation {
             rank: 1,
-            policy_id: PolicyId("policy-A".to_string()),
+            policy_id: PolicyId::new("policy-A", 1),
             expected_improvement_millionths: improvement,
             confidence_millionths: confidence,
             safety_status: safety,

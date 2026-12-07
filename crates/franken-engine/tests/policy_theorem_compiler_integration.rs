@@ -75,7 +75,7 @@ fn simple_node(id: &str, merge_op: MergeOperator, grants: Vec<AuthorityGrant>) -
 
 fn valid_policy() -> PolicyIr {
     PolicyIr {
-        policy_id: PolicyId::new("test-policy-1"),
+        policy_id: PolicyId::new("test-policy-1", 1),
         version: 1,
         nodes: vec![
             simple_node(
@@ -169,7 +169,7 @@ fn complex_policy_with_constraints() -> PolicyIr {
     );
 
     PolicyIr {
-        policy_id: PolicyId::new("golden-complex-policy"),
+        policy_id: PolicyId::new("golden-complex-policy", 1),
         version: 7,
         nodes: vec![control_node, network_node, delegated_node],
         capability_universe: test_universe(),
@@ -210,7 +210,7 @@ fn failing_policy_with_counterexamples() -> PolicyIr {
     );
 
     PolicyIr {
-        policy_id: PolicyId::new("golden-failing-policy"),
+        policy_id: PolicyId::new("golden-failing-policy", 1),
         version: 3,
         nodes: vec![
             union_node,
@@ -261,19 +261,20 @@ fn capability_ord() {
 
 #[test]
 fn policy_id_new_and_as_str() {
-    let p = PolicyId::new("my-policy");
-    assert_eq!(p.as_str(), "my-policy");
+    let p: frankenengine_engine::control_plane::PolicyId = PolicyId::new("my-policy", 1);
+    assert_eq!(p.name(), "my-policy");
+    assert_eq!(p.version(), 1);
 }
 
 #[test]
 fn policy_id_display() {
-    let p = PolicyId::new("display-test");
-    assert_eq!(p.to_string(), "display-test");
+    let p = PolicyId::new("display-test", 1);
+    assert_eq!(p.to_string(), "display-test@v1");
 }
 
 #[test]
 fn policy_id_serde_roundtrip() {
-    let p = PolicyId::new("serde-id");
+    let p = PolicyId::new("serde-id", 1);
     let json = serde_json::to_string(&p).unwrap();
     let restored: PolicyId = serde_json::from_str(&json).unwrap();
     assert_eq!(p, restored);
@@ -548,7 +549,7 @@ fn policy_ir_empty_nodes_granted_capabilities() {
 fn pass_result_ok_variant() {
     let ok = PassResult::Ok(PropertyWitness {
         property: FormalProperty::Monotonicity,
-        policy_id: PolicyId::new("p1"),
+        policy_id: PolicyId::new("p1", 1),
         explanation: "ok".into(),
         nodes_examined: 1,
         pass_name: "test".into(),
@@ -561,7 +562,7 @@ fn pass_result_ok_variant() {
 fn pass_result_failed_variant() {
     let failed = PassResult::Failed(Counterexample {
         property: FormalProperty::Monotonicity,
-        policy_id: PolicyId::new("p1"),
+        policy_id: PolicyId::new("p1", 1),
         violating_nodes: vec!["n1".into()],
         description: "bad".into(),
         merge_path: Vec::new(),
@@ -574,7 +575,7 @@ fn pass_result_failed_variant() {
 fn pass_result_serde_roundtrip() {
     let ok = PassResult::Ok(PropertyWitness {
         property: FormalProperty::MergeDeterminism,
-        policy_id: PolicyId::new("p2"),
+        policy_id: PolicyId::new("p2", 1),
         explanation: "checked".into(),
         nodes_examined: 3,
         pass_name: "merge-det".into(),
@@ -592,7 +593,7 @@ fn pass_result_serde_roundtrip() {
 fn property_witness_serde_roundtrip() {
     let pw = PropertyWitness {
         property: FormalProperty::NonInterference,
-        policy_id: PolicyId::new("witness-p"),
+        policy_id: PolicyId::new("witness-p", 1),
         explanation: "disjoint subjects".into(),
         nodes_examined: 7,
         pass_name: "non-interference".into(),
@@ -606,7 +607,7 @@ fn property_witness_serde_roundtrip() {
 fn counterexample_serde_roundtrip() {
     let ce = Counterexample {
         property: FormalProperty::PrecedenceStability,
-        policy_id: PolicyId::new("ce-p"),
+        policy_id: PolicyId::new("ce-p", 1),
         violating_nodes: vec!["n1".into(), "n2".into()],
         description: "duplicate priorities".into(),
         merge_path: vec!["path-a".into()],
@@ -686,7 +687,7 @@ fn compile_empty_policy_error() {
     let err = compiler.compile(&ir).unwrap_err();
     match err {
         CompilerError::EmptyPolicy { policy_id } => {
-            assert_eq!(policy_id.as_str(), "test-policy-1");
+            assert_eq!(policy_id.name(), "test-policy-1");
         }
         _ => panic!("expected EmptyPolicy"),
     }
@@ -1110,7 +1111,7 @@ fn pre_merge_check_valid_policies_passes() {
     let mut hooks = MachineCheckHooks::new(compiler);
     let a = valid_policy();
     let b = PolicyIr {
-        policy_id: PolicyId::new("test-policy-2"),
+        policy_id: PolicyId::new("test-policy-2", 1),
         ..valid_policy()
     };
     let result = hooks.pre_merge_check(&a, &b).unwrap();
@@ -1125,7 +1126,7 @@ fn pre_merge_check_detects_monotonicity_violation() {
     let mut hooks = MachineCheckHooks::new(compiler);
     let a = valid_policy();
     let b = PolicyIr {
-        policy_id: PolicyId::new("bad-pol"),
+        policy_id: PolicyId::new("bad-pol", 1),
         nodes: vec![simple_node(
             "n1",
             MergeOperator::Union,
@@ -1230,7 +1231,7 @@ fn hook_history_accumulates_across_calls() {
     hooks.runtime_check(&ir).unwrap();
     assert_eq!(hooks.hook_history().len(), 2);
     let ir2 = PolicyIr {
-        policy_id: PolicyId::new("p2"),
+        policy_id: PolicyId::new("p2", 1),
         ..valid_policy()
     };
     hooks.pre_merge_check(&ir, &ir2).unwrap();
@@ -1259,12 +1260,12 @@ fn hook_diagnostic_serde_roundtrip() {
         property_violated: FormalProperty::MergeDeterminism,
         counterexample: Some(Counterexample {
             property: FormalProperty::MergeDeterminism,
-            policy_id: PolicyId::new("p1"),
+            policy_id: PolicyId::new("p1", 1),
             violating_nodes: vec!["n1".into()],
             description: "dup priority".into(),
             merge_path: Vec::new(),
         }),
-        policy_ids: vec![PolicyId::new("p1")],
+        policy_ids: vec![PolicyId::new("p1", 1)],
         severity: DiagnosticSeverity::Error,
     };
     let json = serde_json::to_string(&hd).unwrap();
@@ -1291,7 +1292,7 @@ fn receipt_from_compilation_unsigned() {
         &vk,
     );
     assert!(!receipt.properties_verified.is_empty());
-    assert_eq!(receipt.policy_id, PolicyId::new("test-policy-1"));
+    assert_eq!(receipt.policy_id, PolicyId::new("test-policy-1", 1));
     assert_eq!(receipt.compiler_version, "1.0.0");
     assert!(!receipt.verify()); // unsigned
 }
@@ -1364,7 +1365,7 @@ fn receipt_serde_roundtrip_preserves_verification() {
 #[test]
 fn compiler_error_empty_policy_display() {
     let e = CompilerError::EmptyPolicy {
-        policy_id: PolicyId::new("p1"),
+        policy_id: PolicyId::new("p1", 1),
     };
     let s = e.to_string();
     assert!(s.contains("empty policy"));
@@ -1374,7 +1375,7 @@ fn compiler_error_empty_policy_display() {
 #[test]
 fn compiler_error_policy_too_large_display() {
     let e = CompilerError::PolicyTooLarge {
-        policy_id: PolicyId::new("p2"),
+        policy_id: PolicyId::new("p2", 1),
         node_count: 500,
         max_nodes: 100,
     };
@@ -1399,7 +1400,7 @@ fn compiler_error_hook_failed_display() {
 #[test]
 fn compiler_error_is_std_error() {
     let e: Box<dyn std::error::Error> = Box::new(CompilerError::EmptyPolicy {
-        policy_id: PolicyId::new("err-test"),
+        policy_id: PolicyId::new("err-test", 1),
     });
     assert!(!e.to_string().is_empty());
 }
@@ -1408,10 +1409,10 @@ fn compiler_error_is_std_error() {
 fn compiler_error_serde_roundtrip() {
     let errors = vec![
         CompilerError::EmptyPolicy {
-            policy_id: PolicyId::new("p1"),
+            policy_id: PolicyId::new("p1", 1),
         },
         CompilerError::PolicyTooLarge {
-            policy_id: PolicyId::new("p2"),
+            policy_id: PolicyId::new("p2", 1),
             node_count: 50,
             max_nodes: 10,
         },
@@ -1610,7 +1611,7 @@ fn debug_representations_not_empty() {
     let d = format!("{c:?}");
     assert!(d.contains("fs.read"));
 
-    let p = PolicyId::new("p1");
+    let p = PolicyId::new("p1", 1);
     let d = format!("{p:?}");
     assert!(d.contains("p1"));
 
@@ -1619,7 +1620,7 @@ fn debug_representations_not_empty() {
     assert!(d.contains("PolicyTheoremCompiler"));
 
     let e = CompilerError::EmptyPolicy {
-        policy_id: PolicyId::new("dbg"),
+        policy_id: PolicyId::new("dbg", 1),
     };
     let d = format!("{e:?}");
     assert!(d.contains("EmptyPolicy"));

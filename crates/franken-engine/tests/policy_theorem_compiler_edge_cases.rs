@@ -73,7 +73,7 @@ fn simple_node(id: &str, merge_op: MergeOperator, grants: Vec<AuthorityGrant>) -
 
 fn valid_policy() -> PolicyIr {
     PolicyIr {
-        policy_id: PolicyId::new("test-policy-1"),
+        policy_id: PolicyId::new("test-policy-1", 1),
         version: 1,
         nodes: vec![
             simple_node(
@@ -149,18 +149,19 @@ fn capability_empty_string() {
 
 #[test]
 fn policy_id_new_and_as_str() {
-    let p = PolicyId::new("my-policy");
-    assert_eq!(p.as_str(), "my-policy");
+    let p: frankenengine_engine::control_plane::PolicyId = PolicyId::new("my-policy", 1);
+    assert_eq!(p.name(), "my-policy");
+    assert_eq!(p.version(), 1);
 }
 
 #[test]
 fn policy_id_display() {
-    assert_eq!(PolicyId::new("p1").to_string(), "p1");
+    assert_eq!(PolicyId::new("p1", 1).to_string(), "p1@v1");
 }
 
 #[test]
 fn policy_id_serde_roundtrip() {
-    let p = PolicyId::new("policy-42");
+    let p = PolicyId::new("policy-42", 1);
     let json = serde_json::to_string(&p).unwrap();
     let restored: PolicyId = serde_json::from_str(&json).unwrap();
     assert_eq!(p, restored);
@@ -168,8 +169,8 @@ fn policy_id_serde_roundtrip() {
 
 #[test]
 fn policy_id_ordering() {
-    let a = PolicyId::new("alpha");
-    let b = PolicyId::new("beta");
+    let a = PolicyId::new("alpha", 1);
+    let b = PolicyId::new("beta", 1);
     assert!(a < b);
 }
 
@@ -177,8 +178,8 @@ fn policy_id_ordering() {
 fn policy_id_hash_stable() {
     use std::collections::HashSet;
     let mut s = HashSet::new();
-    s.insert(PolicyId::new("x"));
-    s.insert(PolicyId::new("x"));
+    s.insert(PolicyId::new("x", 1));
+    s.insert(PolicyId::new("x", 1));
     assert_eq!(s.len(), 1);
 }
 
@@ -566,7 +567,7 @@ fn policy_ir_subjects_dedup() {
 fn pass_result_ok_is_ok() {
     let ok = PassResult::Ok(PropertyWitness {
         property: FormalProperty::Monotonicity,
-        policy_id: PolicyId::new("p"),
+        policy_id: PolicyId::new("p", 1),
         explanation: "fine".into(),
         nodes_examined: 1,
         pass_name: "test".into(),
@@ -579,7 +580,7 @@ fn pass_result_ok_is_ok() {
 fn pass_result_failed_is_failed() {
     let failed = PassResult::Failed(Counterexample {
         property: FormalProperty::Monotonicity,
-        policy_id: PolicyId::new("p"),
+        policy_id: PolicyId::new("p", 1),
         violating_nodes: vec!["n1".into()],
         description: "bad".into(),
         merge_path: Vec::new(),
@@ -592,7 +593,7 @@ fn pass_result_failed_is_failed() {
 fn pass_result_serde() {
     let ok = PassResult::Ok(PropertyWitness {
         property: FormalProperty::MergeDeterminism,
-        policy_id: PolicyId::new("p"),
+        policy_id: PolicyId::new("p", 1),
         explanation: "ok".into(),
         nodes_examined: 5,
         pass_name: "merge".into(),
@@ -610,7 +611,7 @@ fn pass_result_serde() {
 fn property_witness_serde() {
     let w = PropertyWitness {
         property: FormalProperty::NonInterference,
-        policy_id: PolicyId::new("p1"),
+        policy_id: PolicyId::new("p1", 1),
         explanation: "domains disjoint".into(),
         nodes_examined: 3,
         pass_name: "non-interference".into(),
@@ -624,7 +625,7 @@ fn property_witness_serde() {
 fn counterexample_serde() {
     let cx = Counterexample {
         property: FormalProperty::MergeDeterminism,
-        policy_id: PolicyId::new("p2"),
+        policy_id: PolicyId::new("p2", 1),
         violating_nodes: vec!["n1".into(), "n2".into()],
         description: "duplicate priorities".into(),
         merge_path: vec!["step-1".into(), "step-2".into()],
@@ -656,12 +657,12 @@ fn hook_diagnostic_serde() {
         property_violated: FormalProperty::Monotonicity,
         counterexample: Some(Counterexample {
             property: FormalProperty::Monotonicity,
-            policy_id: PolicyId::new("p"),
+            policy_id: PolicyId::new("p", 1),
             violating_nodes: vec!["n1".into()],
             description: "problem".into(),
             merge_path: Vec::new(),
         }),
-        policy_ids: vec![PolicyId::new("p")],
+        policy_ids: vec![PolicyId::new("p", 1)],
         severity: DiagnosticSeverity::Error,
     };
     let json = serde_json::to_string(&diag).unwrap();
@@ -689,7 +690,7 @@ fn hook_diagnostic_no_counterexample() {
 #[test]
 fn compiler_error_empty_policy_display() {
     let e = CompilerError::EmptyPolicy {
-        policy_id: PolicyId::new("p1"),
+        policy_id: PolicyId::new("p1", 1),
     };
     let s = e.to_string();
     assert!(s.contains("empty policy"));
@@ -699,7 +700,7 @@ fn compiler_error_empty_policy_display() {
 #[test]
 fn compiler_error_too_large_display() {
     let e = CompilerError::PolicyTooLarge {
-        policy_id: PolicyId::new("p2"),
+        policy_id: PolicyId::new("p2", 1),
         node_count: 500,
         max_nodes: 100,
     };
@@ -728,7 +729,7 @@ fn compiler_error_hook_failed_display() {
 #[test]
 fn compiler_error_std_error() {
     let e: Box<dyn std::error::Error> = Box::new(CompilerError::EmptyPolicy {
-        policy_id: PolicyId::new("p"),
+        policy_id: PolicyId::new("p", 1),
     });
     assert!(!e.to_string().is_empty());
 }
@@ -737,10 +738,10 @@ fn compiler_error_std_error() {
 fn compiler_error_serde_all() {
     let errors: Vec<CompilerError> = vec![
         CompilerError::EmptyPolicy {
-            policy_id: PolicyId::new("p1"),
+            policy_id: PolicyId::new("p1", 1),
         },
         CompilerError::PolicyTooLarge {
-            policy_id: PolicyId::new("p2"),
+            policy_id: PolicyId::new("p2", 1),
             node_count: 99,
             max_nodes: 50,
         },
@@ -790,7 +791,7 @@ fn compile_valid_policy_all_pass() {
     assert!(result.all_passed);
     assert!(result.counterexamples.is_empty());
     assert!(!result.witnesses.is_empty());
-    assert_eq!(result.policy_id, PolicyId::new("test-policy-1"));
+    assert_eq!(result.policy_id, PolicyId::new("test-policy-1", 1));
 }
 
 #[test]
@@ -1278,7 +1279,7 @@ fn pre_merge_both_valid() {
     let mut hooks = MachineCheckHooks::new(PolicyTheoremCompiler::new());
     let a = valid_policy();
     let b = PolicyIr {
-        policy_id: PolicyId::new("policy-2"),
+        policy_id: PolicyId::new("policy-2", 1),
         ..valid_policy()
     };
     let result = hooks.pre_merge_check(&a, &b).unwrap();
@@ -1292,7 +1293,7 @@ fn pre_merge_one_policy_violation() {
     let mut hooks = MachineCheckHooks::new(PolicyTheoremCompiler::new());
     let good = valid_policy();
     let bad = PolicyIr {
-        policy_id: PolicyId::new("bad"),
+        policy_id: PolicyId::new("bad", 1),
         nodes: vec![simple_node(
             "n1",
             MergeOperator::Union,
@@ -1309,7 +1310,7 @@ fn pre_merge_one_policy_violation() {
 fn pre_merge_both_policies_violation() {
     let mut hooks = MachineCheckHooks::new(PolicyTheoremCompiler::new());
     let bad1 = PolicyIr {
-        policy_id: PolicyId::new("bad1"),
+        policy_id: PolicyId::new("bad1", 1),
         nodes: vec![simple_node(
             "n1",
             MergeOperator::Union,
@@ -1318,7 +1319,7 @@ fn pre_merge_both_policies_violation() {
         ..valid_policy()
     };
     let bad2 = PolicyIr {
-        policy_id: PolicyId::new("bad2"),
+        policy_id: PolicyId::new("bad2", 1),
         nodes: vec![simple_node(
             "n1",
             MergeOperator::Union,
@@ -1498,7 +1499,7 @@ fn hook_history_includes_all_types() {
     let mut hooks = MachineCheckHooks::new(PolicyTheoremCompiler::new());
     let ir = valid_policy();
     let ir2 = PolicyIr {
-        policy_id: PolicyId::new("p2"),
+        policy_id: PolicyId::new("p2", 1),
         ..valid_policy()
     };
     hooks.pre_merge_check(&ir, &ir2).unwrap();
@@ -1525,7 +1526,7 @@ fn receipt_from_valid_compilation() {
         1_000_000_000,
         &vk,
     );
-    assert_eq!(receipt.policy_id, PolicyId::new("test-policy-1"));
+    assert_eq!(receipt.policy_id, PolicyId::new("test-policy-1", 1));
     assert!(!receipt.properties_verified.is_empty());
     assert_eq!(receipt.witness_count, result.witnesses.len() as u32);
     assert_eq!(receipt.compiler_version, "1.0.0");

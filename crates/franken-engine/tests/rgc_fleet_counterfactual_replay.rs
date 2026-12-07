@@ -144,7 +144,7 @@ fn captured_fleet() -> PathBuf {
 /// N distinct candidate policies a counterfactual sweep replays.
 fn candidate_policy(name: &str, version: u32, threshold: Option<u64>) -> SubstitutedPolicySnapshot {
     SubstitutedPolicySnapshot::new(
-        PolicyId(name.to_string()),
+        PolicyId::new(name, 1),
         format!("candidate policy {name}"),
         CounterfactualConfig {
             branch_id: format!("branch-{name}"),

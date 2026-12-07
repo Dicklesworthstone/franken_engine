@@ -35,30 +35,11 @@ use crate::slot_registry::{AuthorityEnvelope, SlotId};
 // Schema versioning
 // ---------------------------------------------------------------------------
 
-/// Schema version for self-replacement artifacts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub enum SchemaVersion {
-    /// Initial version.
-    V1,
-}
+pub use crate::control_plane::SchemaVersion;
 
-impl SchemaVersion {
-    /// Encode as canonical bytes for schema hash input.
-    #[cfg(test)]
-    fn as_bytes(self) -> &'static [u8] {
-        match self {
-            Self::V1 => b"self-replacement.v1",
-        }
-    }
-}
-
-impl fmt::Display for SchemaVersion {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::V1 => f.write_str("v1"),
-        }
-    }
-}
+/// Initial canonical control-plane schema version for self-replacement
+/// artifacts (`1.0.0`).
+pub const SELF_REPLACEMENT_SCHEMA_VERSION_V1: SchemaVersion = SchemaVersion::new(1, 0, 0);
 
 // ---------------------------------------------------------------------------
 // Schema hashes (lazy static equivalents via const fn)
@@ -301,7 +282,7 @@ impl DelegateCellManifest {
 
         let mut manifest = Self {
             manifest_id,
-            schema_version: SchemaVersion::V1,
+            schema_version: SELF_REPLACEMENT_SCHEMA_VERSION_V1,
             slot_id: input.slot_id.clone(),
             delegate_type: input.delegate_type,
             capability_envelope: input.capability_envelope.clone(),
@@ -580,7 +561,7 @@ impl ReplacementReceipt {
         Ok(Self {
             receipt_id,
             slot_id: input.slot_id.clone(),
-            schema_version: SchemaVersion::V1,
+            schema_version: SELF_REPLACEMENT_SCHEMA_VERSION_V1,
             old_slot_id: input.old_slot_id.clone(),
             new_slot_id: input.new_slot_id.clone(),
             old_cell_digest: input.old_cell_digest.to_string(),
@@ -880,7 +861,7 @@ impl PromotionDecision {
 
         Ok(Self {
             decision_id,
-            schema_version: SchemaVersion::V1,
+            schema_version: SELF_REPLACEMENT_SCHEMA_VERSION_V1,
             slot_id: input.slot_id.clone(),
             candidate_cell_digest: input.candidate_cell_digest.to_string(),
             gate_results: input.gate_results.to_vec(),
@@ -1334,15 +1315,18 @@ mod tests {
 
     #[test]
     fn schema_version_display() {
-        assert_eq!(SchemaVersion::V1.to_string(), "v1");
+        let v1: crate::control_plane::SchemaVersion = SELF_REPLACEMENT_SCHEMA_VERSION_V1;
+        assert_eq!(v1, SchemaVersion::new(1, 0, 0));
+        assert_eq!(v1.to_string(), "1.0.0");
     }
 
     #[test]
     fn schema_version_serde_roundtrip() {
-        let json = serde_json::to_string(&SchemaVersion::V1).expect("serialization should succeed");
+        let json = serde_json::to_string(&SELF_REPLACEMENT_SCHEMA_VERSION_V1)
+            .expect("serialization should succeed");
         let restored: SchemaVersion =
             serde_json::from_str(&json).expect("deserialize known-valid JSON");
-        assert_eq!(SchemaVersion::V1, restored);
+        assert_eq!(SELF_REPLACEMENT_SCHEMA_VERSION_V1, restored);
     }
 
     // -- DelegateType --
@@ -1400,7 +1384,7 @@ mod tests {
         assert_eq!(manifest.slot_id, test_slot_id());
         assert_eq!(manifest.delegate_type, DelegateType::QuickJsBacked);
         assert_eq!(manifest.zone, "test-zone");
-        assert_eq!(manifest.schema_version, SchemaVersion::V1);
+        assert_eq!(manifest.schema_version, SELF_REPLACEMENT_SCHEMA_VERSION_V1);
     }
 
     #[test]
@@ -2389,7 +2373,7 @@ mod tests {
     fn schema_version_ordering() {
         // Only one variant, but confirm Ord is implemented.
         assert_eq!(
-            SchemaVersion::V1.cmp(&SchemaVersion::V1),
+            SELF_REPLACEMENT_SCHEMA_VERSION_V1.cmp(&SELF_REPLACEMENT_SCHEMA_VERSION_V1),
             std::cmp::Ordering::Equal
         );
     }
@@ -2574,7 +2558,7 @@ mod tests {
 
     #[test]
     fn schema_version_as_bytes_not_empty() {
-        assert!(!SchemaVersion::V1.as_bytes().is_empty());
+        assert!(!SELF_REPLACEMENT_SCHEMA_VERSION_V1.to_string().is_empty());
     }
 
     #[test]

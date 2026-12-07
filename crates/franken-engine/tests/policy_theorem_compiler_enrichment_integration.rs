@@ -29,7 +29,7 @@ fn cap(name: &str) -> Capability {
 }
 
 fn pid(id: &str) -> PolicyId {
-    PolicyId::new(id)
+    PolicyId::new(id, 1)
 }
 
 fn test_universe() -> BTreeSet<Capability> {
@@ -125,8 +125,9 @@ fn capability_serde_roundtrip() {
 #[test]
 fn policy_id_display() {
     let p = pid("my-policy-42");
-    assert_eq!(p.to_string(), "my-policy-42");
-    assert_eq!(p.as_str(), "my-policy-42");
+    assert_eq!(p.to_string(), "my-policy-42@v1");
+    assert_eq!(p.name(), "my-policy-42");
+    assert_eq!(p.version(), 1);
 }
 
 #[test]

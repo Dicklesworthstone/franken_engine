@@ -52,8 +52,8 @@ fn make_eval(
     EvaluationResult {
         schema_version: "test".into(),
         estimator,
-        candidate_policy_id: PolicyId(policy.into()),
-        baseline_policy_id: PolicyId("baseline".into()),
+        candidate_policy_id: PolicyId::new(policy, 1),
+        baseline_policy_id: PolicyId::new("baseline", 1),
         candidate_envelope: envelope.clone(),
         baseline_envelope: make_envelope(0, 50_000, samples),
         improvement_envelope: envelope,
@@ -322,7 +322,7 @@ fn enrich_blocking_reason_serde_all_variants() {
 #[test]
 fn enrich_evaluation_summary_serde_roundtrip() {
     let s = EvaluationSummary {
-        policy_id: PolicyId("test-pol".to_string()),
+        policy_id: PolicyId::new("test-pol", 1),
         estimator: EstimatorKind::DoublyRobust,
         safety_status: EnvelopeStatus::Safe,
         improvement_lower_millionths: 50_000,

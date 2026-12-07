@@ -2401,7 +2401,8 @@ mod tests {
     use super::*;
     use crate::engine_object_id::{self, ObjectDomain};
     use crate::self_replacement::{
-        SchemaVersion, SignatureBundle, ValidationArtifactKind, ValidationArtifactRef,
+        SELF_REPLACEMENT_SCHEMA_VERSION_V1, SignatureBundle, ValidationArtifactKind,
+        ValidationArtifactRef,
     };
 
     fn test_slot_id(name: &str) -> SlotId {
@@ -2420,7 +2421,7 @@ mod tests {
 
         ReplacementReceipt {
             receipt_id,
-            schema_version: SchemaVersion::V1,
+            schema_version: SELF_REPLACEMENT_SCHEMA_VERSION_V1,
             slot_id,
             old_cell_digest: old.to_string(),
             new_cell_digest: new.to_string(),

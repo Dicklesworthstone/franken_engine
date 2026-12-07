@@ -35,7 +35,7 @@ fn sample_counterexample() -> SynthesizedCounterexample {
     SynthesizedCounterexample {
         conflict_id: EngineObjectId([0x41; 32]),
         property_violated: FormalProperty::MergeDeterminism,
-        policy_ids: vec![PolicyId::new("policy-a"), PolicyId::new("policy-b")],
+        policy_ids: vec![PolicyId::new("policy-a", 1), PolicyId::new("policy-b", 1)],
         merge_path: vec!["alpha".to_string(), "beta".to_string()],
         concrete_scenario: ConcreteScenario {
             subjects: BTreeSet::from(["subject-a".to_string()]),

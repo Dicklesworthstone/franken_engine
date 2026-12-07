@@ -12,8 +12,8 @@
 use frankenengine_engine::{
     security_epoch::SecurityEpoch,
     self_replacement::{
-        ReplacementReceipt, SchemaVersion, SignatureBundle, ValidationArtifactKind,
-        ValidationArtifactRef,
+        ReplacementReceipt, SELF_REPLACEMENT_SCHEMA_VERSION_V1, SignatureBundle,
+        ValidationArtifactKind, ValidationArtifactRef,
     },
     slot_registry::SlotId,
     translation_validation_proof_carrier::{
@@ -284,7 +284,7 @@ fn test_receipt_records_unproven_equivalence_honestly() {
 
     let receipt = ReplacementReceipt {
         receipt_id,
-        schema_version: SchemaVersion::V1,
+        schema_version: SELF_REPLACEMENT_SCHEMA_VERSION_V1,
         slot_id: old_slot.clone(),
         old_slot_id: old_slot,
         new_slot_id: new_slot,

@@ -22,9 +22,9 @@ use frankenengine_engine::security_epoch::SecurityEpoch;
 use frankenengine_engine::self_replacement::{
     ApproverKind, CreateDecisionInput, CreateManifestInput, CreateReceiptInput,
     DelegateCellManifest, DelegateType, GateResult, GateVerdict, MonitoringHook, PromotionDecision,
-    ReplacementLifecycle, ReplacementReceipt, ReplacementStage, RiskLevel, SandboxConfiguration,
-    SchemaVersion, SelfReplacementError, SignatureBundle, SignerEntry, ValidationArtifactKind,
-    ValidationArtifactRef,
+    ReplacementLifecycle, ReplacementReceipt, ReplacementStage, RiskLevel,
+    SELF_REPLACEMENT_SCHEMA_VERSION_V1, SandboxConfiguration, SchemaVersion, SelfReplacementError,
+    SignatureBundle, SignerEntry, ValidationArtifactKind, ValidationArtifactRef,
 };
 use frankenengine_engine::signature_preimage::{SigningKey, VerificationKey};
 use frankenengine_engine::slot_registry::{AuthorityEnvelope, SlotCapability, SlotId};
@@ -156,19 +156,18 @@ fn test_gate_results_all_pass() -> Vec<GateResult> {
 
 #[test]
 fn schema_version_display() {
-    assert_eq!(SchemaVersion::V1.to_string(), "v1");
+    assert_eq!(SELF_REPLACEMENT_SCHEMA_VERSION_V1.to_string(), "1.0.0");
 }
 
 #[test]
 fn schema_version_v1_is_current() {
-    // V1 is the only version and should be usable
-    let v = SchemaVersion::V1;
-    assert_eq!(v, SchemaVersion::V1);
+    let v: frankenengine_engine::control_plane::SchemaVersion = SELF_REPLACEMENT_SCHEMA_VERSION_V1;
+    assert_eq!(v, SchemaVersion::new(1, 0, 0));
 }
 
 #[test]
 fn schema_version_serde_round_trip() {
-    let v = SchemaVersion::V1;
+    let v = SELF_REPLACEMENT_SCHEMA_VERSION_V1;
     let json = serde_json::to_string(&v).unwrap();
     let back: SchemaVersion = serde_json::from_str(&json).unwrap();
     assert_eq!(back, v);
@@ -504,7 +503,7 @@ fn signature_bundle_verify_all_invalid() {
 #[test]
 fn manifest_create_signed() {
     let manifest = create_test_manifest();
-    assert_eq!(manifest.schema_version, SchemaVersion::V1);
+    assert_eq!(manifest.schema_version, SELF_REPLACEMENT_SCHEMA_VERSION_V1);
     assert_eq!(manifest.delegate_type, DelegateType::QuickJsBacked);
     assert_eq!(manifest.zone, "zone-a");
 }
@@ -612,7 +611,7 @@ fn receipt_create_unsigned() {
     })
     .unwrap();
 
-    assert_eq!(receipt.schema_version, SchemaVersion::V1);
+    assert_eq!(receipt.schema_version, SELF_REPLACEMENT_SCHEMA_VERSION_V1);
     assert_eq!(receipt.old_cell_digest, "old-digest-001");
     assert_eq!(receipt.new_cell_digest, "new-digest-001");
     assert_eq!(receipt.validation_artifacts.len(), 4);

@@ -29,7 +29,7 @@ use frankenengine_engine::security_epoch::SecurityEpoch;
 use frankenengine_engine::self_replacement::{
     ApproverKind, CreateDecisionInput, CreateManifestInput, CreateReceiptInput,
     DelegateCellManifest, DelegateType, MonitoringHook, PromotionDecision, ReplacementLifecycle,
-    ReplacementReceipt, SandboxConfiguration, SchemaVersion, SignatureBundle,
+    ReplacementReceipt, SELF_REPLACEMENT_SCHEMA_VERSION_V1, SandboxConfiguration, SignatureBundle,
     ValidationArtifactKind, ValidationArtifactRef,
 };
 use frankenengine_engine::signature_preimage::SigningKey;
@@ -54,7 +54,7 @@ fn receipt(slot_name: &str, old: &str, new: &str, ts: u64) -> ReplacementReceipt
 
     ReplacementReceipt {
         receipt_id,
-        schema_version: SchemaVersion::V1,
+        schema_version: SELF_REPLACEMENT_SCHEMA_VERSION_V1,
         slot_id: sid.clone(),
         old_slot_id: sid.clone(),
         new_slot_id: sid,

@@ -18,9 +18,9 @@ use frankenengine_engine::security_epoch::SecurityEpoch;
 use frankenengine_engine::self_replacement::{
     ApproverKind, CreateDecisionInput, CreateManifestInput, CreateReceiptInput,
     DelegateCellManifest, DelegateType, GateResult, GateVerdict, MonitoringHook, PromotionDecision,
-    ReplacementLifecycle, ReplacementReceipt, ReplacementStage, RiskLevel, SandboxConfiguration,
-    SchemaVersion, SelfReplacementError, SignatureBundle, SignerEntry, ValidationArtifactKind,
-    ValidationArtifactRef,
+    ReplacementLifecycle, ReplacementReceipt, ReplacementStage, RiskLevel,
+    SELF_REPLACEMENT_SCHEMA_VERSION_V1, SandboxConfiguration, SelfReplacementError,
+    SignatureBundle, SignerEntry, ValidationArtifactKind, ValidationArtifactRef,
 };
 use frankenengine_engine::signature_preimage::{Signature, SigningKey};
 use frankenengine_engine::slot_registry::{AuthorityEnvelope, SlotCapability, SlotId};
@@ -149,8 +149,8 @@ fn create_valid_receipt(slot_id: &SlotId, ts: u64, required_sigs: u32) -> Replac
 #[test]
 fn schema_version_ord_is_derived() {
     // Only one variant, but Ord is derived so it should be reflexive
-    assert!(SchemaVersion::V1 == SchemaVersion::V1);
-    assert!(SchemaVersion::V1 <= SchemaVersion::V1);
+    assert!(SELF_REPLACEMENT_SCHEMA_VERSION_V1 == SELF_REPLACEMENT_SCHEMA_VERSION_V1);
+    assert!(SELF_REPLACEMENT_SCHEMA_VERSION_V1 <= SELF_REPLACEMENT_SCHEMA_VERSION_V1);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -700,7 +700,7 @@ fn error_is_std_error() {
 
 #[test]
 fn schema_version_display_is_nonempty() {
-    let s = SchemaVersion::V1.to_string();
+    let s = SELF_REPLACEMENT_SCHEMA_VERSION_V1.to_string();
     assert!(!s.is_empty());
 }
 

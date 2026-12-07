@@ -55,7 +55,7 @@ fn valid_policy() -> PolicyIr {
     claims.insert(FormalProperty::Monotonicity);
 
     PolicyIr {
-        policy_id: PolicyId::new("valid-policy"),
+        policy_id: PolicyId::new("valid-policy", 1),
         version: 1,
         nodes: vec![PolicyIrNode {
             node_id: "node-1".to_string(),
@@ -93,7 +93,7 @@ fn violating_policy() -> PolicyIr {
     claims.insert(FormalProperty::Monotonicity);
 
     PolicyIr {
-        policy_id: PolicyId::new("bad-policy"),
+        policy_id: PolicyId::new("bad-policy", 1),
         version: 1,
         nodes: vec![
             PolicyIrNode {
@@ -153,7 +153,7 @@ fn merge_nondeterminism_policy() -> PolicyIr {
     claims.insert(FormalProperty::Monotonicity);
 
     PolicyIr {
-        policy_id: PolicyId::new("merge-nondet"),
+        policy_id: PolicyId::new("merge-nondet", 1),
         version: 1,
         nodes: vec![
             PolicyIrNode {

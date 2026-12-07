@@ -45,25 +45,45 @@ impl fmt::Display for Capability {
 }
 
 // ---------------------------------------------------------------------------
-// PolicyId — stable identifier for a policy
+// PolicyId — canonical control-plane policy identifier
 // ---------------------------------------------------------------------------
 
-/// Stable identifier for a compiled policy.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct PolicyId(String);
+pub use crate::control_plane::PolicyId;
 
-impl PolicyId {
-    pub fn new(id: impl Into<String>) -> Self {
-        Self(id.into())
-    }
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
+/// Preserve the bare-name wire representation for v1 policy IDs in serialized
+/// policy theorem compiler records while losslessly round-tripping explicit
+/// non-v1 versions.
+mod policy_id_wire_name {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-impl fmt::Display for PolicyId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+    use super::PolicyId;
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum PolicyIdWire {
+        Name(String),
+        Versioned(PolicyId),
+    }
+
+    pub fn serialize<S>(id: &PolicyId, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        if id.version() == 1 {
+            serializer.serialize_str(id.name())
+        } else {
+            id.serialize(serializer)
+        }
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<PolicyId, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        match PolicyIdWire::deserialize(deserializer)? {
+            PolicyIdWire::Name(name) => Ok(PolicyId::new(name, 1)),
+            PolicyIdWire::Versioned(id) => Ok(id),
+        }
     }
 }
 
@@ -184,6 +204,7 @@ pub struct PolicyIrNode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PolicyIr {
     /// Policy identifier.
+    #[serde(with = "policy_id_wire_name")]
     pub policy_id: PolicyId,
     /// Version of this policy.
     pub version: u64,
@@ -225,6 +246,7 @@ pub struct PropertyWitness {
     /// Which property was verified.
     pub property: FormalProperty,
     /// Policy this witness applies to.
+    #[serde(with = "policy_id_wire_name")]
     pub policy_id: PolicyId,
     /// Human-readable explanation.
     pub explanation: String,
@@ -240,6 +262,7 @@ pub struct Counterexample {
     /// Which property was violated.
     pub property: FormalProperty,
     /// Policy that failed.
+    #[serde(with = "policy_id_wire_name")]
     pub policy_id: PolicyId,
     /// Specific node(s) that caused the violation.
     pub violating_nodes: Vec<String>,
@@ -275,6 +298,7 @@ impl PassResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompilationResult {
     /// Policy that was compiled.
+    #[serde(with = "policy_id_wire_name")]
     pub policy_id: PolicyId,
     /// Results from each pass.
     pub pass_results: Vec<PassResult>,
@@ -892,6 +916,7 @@ fn lazy_static_schema_hash() -> &'static SchemaHash {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PolicyValidationReceipt {
     /// Policy this receipt covers.
+    #[serde(with = "policy_id_wire_name")]
     pub policy_id: PolicyId,
     /// Hash of the policy IR.
     pub policy_hash: [u8; 32],
@@ -1065,7 +1090,7 @@ mod tests {
 
     fn valid_policy() -> PolicyIr {
         PolicyIr {
-            policy_id: PolicyId::new("test-policy-1"),
+            policy_id: PolicyId::new("test-policy-1", 1),
             version: 1,
             nodes: vec![
                 simple_node(
@@ -1467,7 +1492,7 @@ mod tests {
         let mut hooks = MachineCheckHooks::new(compiler);
         let a = valid_policy();
         let b = PolicyIr {
-            policy_id: PolicyId::new("test-policy-2"),
+            policy_id: PolicyId::new("test-policy-2", 1),
             ..valid_policy()
         };
         // SAFETY: Test pre-merge check with two valid policies should succeed
@@ -1484,7 +1509,7 @@ mod tests {
         let mut hooks = MachineCheckHooks::new(compiler);
         let a = valid_policy();
         let b = PolicyIr {
-            policy_id: PolicyId::new("bad-policy"),
+            policy_id: PolicyId::new("bad-policy", 1),
             nodes: vec![simple_node(
                 "n1",
                 MergeOperator::Union,
@@ -1585,7 +1610,7 @@ mod tests {
             &vk,
         );
         assert!(!receipt.properties_verified.is_empty());
-        assert_eq!(receipt.policy_id, PolicyId::new("test-policy-1"));
+        assert_eq!(receipt.policy_id, PolicyId::new("test-policy-1", 1));
         assert!(!receipt.verify()); // unsigned
         receipt.sign(&sk);
         assert!(receipt.verify());
@@ -1650,7 +1675,7 @@ mod tests {
     fn pass_result_ok_and_failed() {
         let ok = PassResult::Ok(PropertyWitness {
             property: FormalProperty::Monotonicity,
-            policy_id: PolicyId::new("p1"),
+            policy_id: PolicyId::new("p1", 1),
             explanation: "ok".into(),
             nodes_examined: 1,
             pass_name: "test".into(),
@@ -1660,7 +1685,7 @@ mod tests {
 
         let failed = PassResult::Failed(Counterexample {
             property: FormalProperty::Monotonicity,
-            policy_id: PolicyId::new("p1"),
+            policy_id: PolicyId::new("p1", 1),
             violating_nodes: vec!["n1".into()],
             description: "bad".into(),
             merge_path: Vec::new(),
@@ -1695,12 +1720,12 @@ mod tests {
     #[test]
     fn compiler_error_display() {
         let e = CompilerError::EmptyPolicy {
-            policy_id: PolicyId::new("p1"),
+            policy_id: PolicyId::new("p1", 1),
         };
         assert!(e.to_string().contains("empty policy"));
 
         let e2 = CompilerError::PolicyTooLarge {
-            policy_id: PolicyId::new("p2"),
+            policy_id: PolicyId::new("p2", 1),
             node_count: 500,
             max_nodes: 100,
         };
@@ -1740,7 +1765,7 @@ mod tests {
     #[test]
     fn display_capability_and_policy_id() {
         assert_eq!(cap("fs.read").to_string(), "fs.read");
-        assert_eq!(PolicyId::new("p1").to_string(), "p1");
+        assert_eq!(PolicyId::new("p1", 1).to_string(), "p1@v1");
     }
 
     // -- IR helper methods --
@@ -1865,7 +1890,7 @@ mod tests {
     #[test]
     fn compiler_error_is_std_error() {
         let e: Box<dyn std::error::Error> = Box::new(CompilerError::EmptyPolicy {
-            policy_id: PolicyId::new("p1"),
+            policy_id: PolicyId::new("p1", 1),
         });
         assert!(!e.to_string().is_empty());
     }
@@ -1891,7 +1916,7 @@ mod tests {
     fn property_witness_serde_roundtrip() {
         let pw = PropertyWitness {
             property: FormalProperty::Monotonicity,
-            policy_id: PolicyId::new("p1"),
+            policy_id: PolicyId::new("p1", 1),
             explanation: "all intersection nodes".to_string(),
             nodes_examined: 5,
             pass_name: "monotonicity_check".to_string(),
@@ -1906,7 +1931,7 @@ mod tests {
     fn counterexample_serde_roundtrip() {
         let ce = Counterexample {
             property: FormalProperty::NonInterference,
-            policy_id: PolicyId::new("p1"),
+            policy_id: PolicyId::new("p1", 1),
             violating_nodes: vec!["n1".to_string(), "n2".to_string()],
             description: "overlap".to_string(),
             merge_path: vec!["n1".to_string()],
@@ -1922,7 +1947,7 @@ mod tests {
         let hd = HookDiagnostic {
             property_violated: FormalProperty::MergeDeterminism,
             counterexample: None,
-            policy_ids: vec![PolicyId::new("p1")],
+            policy_ids: vec![PolicyId::new("p1", 1)],
             severity: DiagnosticSeverity::Warning,
         };
         let json = serde_json::to_string(&hd).expect("serialize derived Serialize");
@@ -1981,10 +2006,10 @@ mod tests {
     fn compiler_error_std_error() {
         let variants: Vec<Box<dyn std::error::Error>> = vec![
             Box::new(CompilerError::EmptyPolicy {
-                policy_id: PolicyId::new("p1"),
+                policy_id: PolicyId::new("p1", 1),
             }),
             Box::new(CompilerError::PolicyTooLarge {
-                policy_id: PolicyId::new("p2"),
+                policy_id: PolicyId::new("p2", 1),
                 node_count: 5000,
                 max_nodes: 1000,
             }),
@@ -2011,9 +2036,10 @@ mod tests {
 
     #[test]
     fn policy_id_as_str_matches_display() {
-        let pid = PolicyId::new("policy-42");
-        assert_eq!(pid.as_str(), "policy-42");
-        assert_eq!(pid.to_string(), "policy-42");
+        let pid: crate::control_plane::PolicyId = PolicyId::new("policy-42", 1);
+        assert_eq!(pid.name(), "policy-42");
+        assert_eq!(pid.version(), 1);
+        assert_eq!(pid.to_string(), "policy-42@v1");
     }
 
     #[test]
@@ -2024,7 +2050,7 @@ mod tests {
 
     #[test]
     fn policy_id_ord_is_alphabetical() {
-        assert!(PolicyId::new("a") < PolicyId::new("b"));
+        assert!(PolicyId::new("a", 1) < PolicyId::new("b", 1));
     }
 
     #[test]
@@ -2076,10 +2102,10 @@ mod tests {
     fn compiler_error_serde_all_variants() {
         let errs = vec![
             CompilerError::EmptyPolicy {
-                policy_id: PolicyId::new("p"),
+                policy_id: PolicyId::new("p", 1),
             },
             CompilerError::PolicyTooLarge {
-                policy_id: PolicyId::new("p"),
+                policy_id: PolicyId::new("p", 1),
                 node_count: 100,
                 max_nodes: 50,
             },

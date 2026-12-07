@@ -256,7 +256,7 @@ fn captured_fleet() -> PathBuf {
 /// policy version for provenance; it does not influence outcome computation.
 fn original_policy_snapshot() -> SubstitutedPolicySnapshot {
     SubstitutedPolicySnapshot::new(
-        PolicyId("baseline".to_string()),
+        PolicyId::new("baseline", 1),
         "original policy (identity substitution)".to_string(),
         CounterfactualConfig {
             branch_id: "identity".to_string(),
@@ -288,7 +288,7 @@ fn original_policy_explicit_threshold() -> SubstitutedPolicySnapshot {
 /// changed outcome — proving the identity result is non-trivial.
 fn perturbing_policy_snapshot() -> SubstitutedPolicySnapshot {
     SubstitutedPolicySnapshot::new(
-        PolicyId("perturbed".to_string()),
+        PolicyId::new("perturbed", 1),
         "perturbing policy (forced fallback)".to_string(),
         CounterfactualConfig {
             branch_id: "perturb".to_string(),

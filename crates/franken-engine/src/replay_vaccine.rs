@@ -315,7 +315,7 @@ impl VaccineIntervention {
             &motif.motif_id_hex[..motif.motif_id_hex.len().min(16)]
         );
         AlternatePolicy {
-            policy_id: PolicyId(policy_id.clone()),
+            policy_id: PolicyId::new(policy_id.clone(), 1),
             description: format!(
                 "replay-vaccine lens: {} over motif {}",
                 self.kind_slug(),
@@ -1151,7 +1151,7 @@ fn build_proof(
 
     VaccineCounterfactualProof {
         schema_version: VACCINE_PROOF_SCHEMA_VERSION.to_string(),
-        lens_policy_id: report.alternate_policy_id.0.clone(),
+        lens_policy_id: report.alternate_policy_id.name().to_string(),
         incident_trace_id: incident_trace.trace_id.clone(),
         motif_id_hex: motif.motif_id_hex.clone(),
         stopped_incident: stopped,

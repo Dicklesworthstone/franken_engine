@@ -877,7 +877,7 @@ fn harness_from_manifest() {
 
     let manifest = DelegateCellManifest {
         manifest_id,
-        schema_version: frankenengine_engine::self_replacement::SchemaVersion::V1,
+        schema_version: frankenengine_engine::self_replacement::SELF_REPLACEMENT_SCHEMA_VERSION_V1,
         slot_id: slot_id.clone(),
         delegate_type: DelegateType::WasmBacked,
         capability_envelope: test_authority(),

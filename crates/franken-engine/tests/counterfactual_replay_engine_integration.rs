@@ -142,7 +142,7 @@ fn make_trace(decisions: Vec<DecisionSnapshot>) -> TraceRecord {
 
 fn make_alternate_policy(id: &str, desc: &str) -> AlternatePolicy {
     AlternatePolicy {
-        policy_id: PolicyId(id.to_string()),
+        policy_id: PolicyId::new(id, 1),
         description: desc.to_string(),
         counterfactual_config: CounterfactualConfig {
             branch_id: format!("branch-{id}"),
@@ -159,7 +159,7 @@ fn make_alternate_policy(id: &str, desc: &str) -> AlternatePolicy {
 
 fn make_override_policy(id: &str, action: LaneAction) -> AlternatePolicy {
     AlternatePolicy {
-        policy_id: PolicyId(id.to_string()),
+        policy_id: PolicyId::new(id, 1),
         description: format!("Force {action}"),
         counterfactual_config: CounterfactualConfig {
             branch_id: format!("branch-{id}"),
@@ -242,7 +242,7 @@ fn write_trace(root: &Path, relative_path: &str, trace: &TraceRecord) -> PathBuf
 
 fn substituted_policy_snapshot(scope: ReplayScope) -> SubstitutedPolicySnapshot {
     SubstitutedPolicySnapshot::new(
-        PolicyId("fleet-policy-v1".to_string()),
+        PolicyId::new("fleet-policy-v1", 1),
         "force deterministic safe-mode for fleet replay".to_string(),
         CounterfactualConfig {
             branch_id: "fleet-branch".to_string(),
@@ -634,7 +634,7 @@ fn replay_engine_error_serde() {
 #[test]
 fn config_default() {
     let config = ReplayEngineConfig::default();
-    assert_eq!(config.baseline_policy_id, PolicyId("baseline".to_string()));
+    assert_eq!(config.baseline_policy_id, PolicyId::new("baseline", 1));
     assert_eq!(config.estimator, EstimatorKind::DoublyRobust);
     assert!(config.regime_breakdown);
     assert!(config.record_divergences);
@@ -660,7 +660,7 @@ fn engine_new_initial_state() {
     assert_eq!(engine.replay_count(), 0);
     assert_eq!(
         engine.config().baseline_policy_id,
-        PolicyId("baseline".to_string())
+        PolicyId::new("baseline", 1)
     );
 }
 
@@ -798,8 +798,8 @@ fn policy_report_fields() {
     let report = &result.policy_reports[0];
 
     assert_eq!(report.schema_version, REPLAY_ENGINE_SCHEMA_VERSION);
-    assert_eq!(report.baseline_policy_id, PolicyId("baseline".into()));
-    assert_eq!(report.alternate_policy_id, PolicyId("alt".into()));
+    assert_eq!(report.baseline_policy_id, PolicyId::new("baseline", 1));
+    assert_eq!(report.alternate_policy_id, PolicyId::new("alt", 1));
     assert_eq!(report.decisions_evaluated, 3);
     assert!(!report.assumptions.is_empty());
 }
@@ -859,7 +859,7 @@ fn recommendation_display() {
 fn recommendation_serde() {
     let rec = Recommendation {
         rank: 1,
-        policy_id: PolicyId("alt-1".into()),
+        policy_id: PolicyId::new("alt-1", 1),
         expected_improvement_millionths: 100_000,
         confidence_millionths: 950_000,
         safety_status: EnvelopeStatus::Safe,
@@ -1114,8 +1114,8 @@ fn policy_report_divergence_rate_zero_decisions() {
     // A manually constructed report with zero decisions
     let report = PolicyComparisonReport {
         schema_version: REPLAY_ENGINE_SCHEMA_VERSION.to_string(),
-        baseline_policy_id: PolicyId("base".to_string()),
-        alternate_policy_id: PolicyId("alt".to_string()),
+        baseline_policy_id: PolicyId::new("base", 1),
+        alternate_policy_id: PolicyId::new("alt", 1),
         alternate_description: "test".to_string(),
         decisions_evaluated: 0,
         divergence_count: 0,
@@ -1249,7 +1249,7 @@ fn assumption_card_testable_failed() {
 #[test]
 fn config_non_default_settings() {
     let config = ReplayEngineConfig {
-        baseline_policy_id: PolicyId("custom-baseline".to_string()),
+        baseline_policy_id: PolicyId::new("custom-baseline", 1),
         baseline_action: LaneAction::SuspendAdaptive,
         estimator: EstimatorKind::Ips,
         confidence_millionths: 990_000,

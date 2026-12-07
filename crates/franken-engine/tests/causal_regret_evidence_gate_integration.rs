@@ -59,8 +59,8 @@ fn make_eval(
     EvaluationResult {
         schema_version: "test".into(),
         estimator,
-        candidate_policy_id: PolicyId(policy.into()),
-        baseline_policy_id: PolicyId("baseline".into()),
+        candidate_policy_id: PolicyId::new(policy, 1),
+        baseline_policy_id: PolicyId::new("baseline", 1),
         candidate_envelope: envelope.clone(),
         baseline_envelope: make_envelope(0, 50_000, samples),
         improvement_envelope: envelope,
@@ -363,7 +363,7 @@ fn approved_output_has_summaries() {
     assert_eq!(output.evaluation_summaries.len(), 1);
     assert_eq!(
         output.evaluation_summaries[0].policy_id,
-        PolicyId("policy-1".into())
+        PolicyId::new("policy-1", 1)
     );
     assert!(output.regret_summary.is_some());
 }
@@ -1251,7 +1251,7 @@ fn gate_output_serde_roundtrip() {
 #[test]
 fn evaluation_summary_serde_roundtrip() {
     let summary = EvaluationSummary {
-        policy_id: PolicyId("test".into()),
+        policy_id: PolicyId::new("test", 1),
         estimator: EstimatorKind::DoublyRobust,
         safety_status: EnvelopeStatus::Safe,
         improvement_lower_millionths: 100_000,

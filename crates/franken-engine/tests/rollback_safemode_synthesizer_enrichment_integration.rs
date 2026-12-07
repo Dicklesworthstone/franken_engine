@@ -82,7 +82,7 @@ fn basic_constraint(id: &str, category: ConstraintCategory, hard: bool) -> NonRe
 fn make_recommendation(policy_id: &str, improvement: i64, confidence: i64) -> Recommendation {
     Recommendation {
         rank: 1,
-        policy_id: PolicyId(policy_id.into()),
+        policy_id: PolicyId::new(policy_id, 1),
         expected_improvement_millionths: improvement,
         confidence_millionths: confidence,
         safety_status: EnvelopeStatus::Safe,
@@ -1322,7 +1322,7 @@ fn unsafe_recommendation_skipped() {
     let mut synth = default_synthesizer();
     let rec = Recommendation {
         rank: 1,
-        policy_id: PolicyId("alt1".into()),
+        policy_id: PolicyId::new("alt1", 1),
         expected_improvement_millionths: 200_000,
         confidence_millionths: 950_000,
         safety_status: EnvelopeStatus::Unsafe,

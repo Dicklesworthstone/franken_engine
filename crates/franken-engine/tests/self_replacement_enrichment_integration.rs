@@ -24,9 +24,9 @@ use frankenengine_engine::security_epoch::SecurityEpoch;
 use frankenengine_engine::self_replacement::{
     ApproverKind, CreateDecisionInput, CreateManifestInput, CreateReceiptInput,
     DelegateCellManifest, DelegateType, GateResult, GateVerdict, MonitoringHook, PromotionDecision,
-    ReplacementLifecycle, ReplacementReceipt, ReplacementStage, RiskLevel, SandboxConfiguration,
-    SchemaVersion, SelfReplacementError, SignatureBundle, SignerEntry, ValidationArtifactKind,
-    ValidationArtifactRef,
+    ReplacementLifecycle, ReplacementReceipt, ReplacementStage, RiskLevel,
+    SELF_REPLACEMENT_SCHEMA_VERSION_V1, SandboxConfiguration, SchemaVersion, SelfReplacementError,
+    SignatureBundle, SignerEntry, ValidationArtifactKind, ValidationArtifactRef,
 };
 use frankenengine_engine::signature_preimage::{Signature, SigningKey, sign_preimage};
 use frankenengine_engine::slot_registry::{AuthorityEnvelope, SlotCapability, SlotId};
@@ -197,23 +197,23 @@ fn make_decision(
 #[test]
 fn enrichment_schema_version_display_uniqueness() {
     let mut displays = BTreeSet::new();
-    displays.insert(SchemaVersion::V1.to_string());
+    displays.insert(SELF_REPLACEMENT_SCHEMA_VERSION_V1.to_string());
     assert_eq!(displays.len(), 1);
 }
 
 #[test]
 fn enrichment_schema_version_clone_eq() {
-    let v = SchemaVersion::V1;
+    let v = SELF_REPLACEMENT_SCHEMA_VERSION_V1;
     let v2 = v.clone();
     assert_eq!(v, v2);
 }
 
 #[test]
 fn enrichment_schema_version_serde_json_shape() {
-    let json = serde_json::to_string(&SchemaVersion::V1).unwrap();
-    assert!(json.contains("V1"));
+    let json = serde_json::to_string(&SELF_REPLACEMENT_SCHEMA_VERSION_V1).unwrap();
+    assert!(json.contains("\"major\":1"));
     let back: SchemaVersion = serde_json::from_str(&json).unwrap();
-    assert_eq!(back, SchemaVersion::V1);
+    assert_eq!(back, SELF_REPLACEMENT_SCHEMA_VERSION_V1);
 }
 
 // ===========================================================================
@@ -1628,7 +1628,7 @@ fn enrichment_same_slot_different_artifact_types_distinct_ids() {
 #[test]
 fn enrichment_all_display_enums_produce_nonempty_strings() {
     let displays: Vec<String> = vec![
-        SchemaVersion::V1.to_string(),
+        SELF_REPLACEMENT_SCHEMA_VERSION_V1.to_string(),
         DelegateType::QuickJsBacked.to_string(),
         DelegateType::WasmBacked.to_string(),
         DelegateType::ExternalProcess.to_string(),
@@ -1666,7 +1666,7 @@ fn enrichment_all_display_enum_variants_globally_unique() {
     let mut all = BTreeSet::new();
     // Collect all variant display strings that should be unique across enum types
     for s in [
-        SchemaVersion::V1.to_string(),
+        SELF_REPLACEMENT_SCHEMA_VERSION_V1.to_string(),
         DelegateType::QuickJsBacked.to_string(),
         DelegateType::WasmBacked.to_string(),
         DelegateType::ExternalProcess.to_string(),

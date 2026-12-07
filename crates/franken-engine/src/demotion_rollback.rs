@@ -27,7 +27,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::hash_tiers::ContentHash;
 use crate::security_epoch::SecurityEpoch;
-use crate::self_replacement::{ReplacementReceipt, SchemaVersion};
+use crate::self_replacement::{
+    ReplacementReceipt, SELF_REPLACEMENT_SCHEMA_VERSION_V1, SchemaVersion,
+};
 use crate::signature_preimage::{self, Signature, SigningKey, VerificationKey};
 use crate::slot_registry::SlotId;
 
@@ -331,7 +333,7 @@ impl DemotionReceipt {
         .map_err(DemotionError::IdDerivationFailed)?;
 
         let preimage_bytes = Self::compute_preimage_bytes(
-            SchemaVersion::V1,
+            SELF_REPLACEMENT_SCHEMA_VERSION_V1,
             &receipt_id,
             input.slot_id,
             input.demoted_cell_digest,
@@ -350,7 +352,7 @@ impl DemotionReceipt {
 
         Ok(Self {
             receipt_id,
-            schema_version: SchemaVersion::V1,
+            schema_version: SELF_REPLACEMENT_SCHEMA_VERSION_V1,
             slot_id: input.slot_id.clone(),
             demoted_cell_digest: input.demoted_cell_digest.to_string(),
             restored_cell_digest: input.restored_cell_digest.to_string(),
@@ -3356,7 +3358,7 @@ mod tests {
             },
         )
         .expect("create");
-        assert_eq!(receipt.schema_version, SchemaVersion::V1);
+        assert_eq!(receipt.schema_version, SELF_REPLACEMENT_SCHEMA_VERSION_V1);
     }
 
     #[test]

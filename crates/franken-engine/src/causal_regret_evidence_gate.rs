@@ -550,14 +550,14 @@ impl CausalRegretEvidenceGate {
             match eval.safety_status {
                 EnvelopeStatus::Unsafe => {
                     blocking_reasons.push(BlockingReason::UnsafeEnvelope {
-                        policy_id: eval.candidate_policy_id.0.clone(),
+                        policy_id: eval.candidate_policy_id.name().to_string(),
                         estimator: eval.estimator,
                     });
                 }
                 EnvelopeStatus::Inconclusive => {
                     if thresholds.require_safe_envelope || self.config.block_on_inconclusive {
                         blocking_reasons.push(BlockingReason::InconclusiveEnvelope {
-                            policy_id: eval.candidate_policy_id.0.clone(),
+                            policy_id: eval.candidate_policy_id.name().to_string(),
                             estimator: eval.estimator,
                         });
                     }
@@ -810,7 +810,9 @@ fn compute_artifact_hash(
     }
     bytes.extend_from_slice(&(evaluation_summaries.len() as u64).to_le_bytes());
     for summary in evaluation_summaries {
-        bytes.extend_from_slice(summary.policy_id.0.as_bytes());
+        bytes.extend_from_slice(summary.policy_id.name().as_bytes());
+        bytes.push(0);
+        bytes.extend_from_slice(&summary.policy_id.version().to_le_bytes());
         bytes.extend_from_slice(format!("{:?}", summary.estimator).as_bytes());
         bytes.extend_from_slice(&summary.improvement_lower_millionths.to_le_bytes());
         bytes.extend_from_slice(&summary.effective_samples.to_le_bytes());
@@ -863,8 +865,8 @@ mod tests {
         EvaluationResult {
             schema_version: "test".into(),
             estimator,
-            candidate_policy_id: PolicyId(policy.into()),
-            baseline_policy_id: PolicyId("baseline".into()),
+            candidate_policy_id: PolicyId::new(policy, 1),
+            baseline_policy_id: PolicyId::new("baseline", 1),
             candidate_envelope: envelope.clone(),
             baseline_envelope: make_envelope(0, 50_000, samples),
             improvement_envelope: envelope,
@@ -1150,7 +1152,7 @@ mod tests {
         assert_eq!(output.evaluation_summaries.len(), 1);
         assert_eq!(
             output.evaluation_summaries[0].policy_id,
-            PolicyId("policy-1".into())
+            PolicyId::new("policy-1", 1)
         );
         assert!(output.regret_summary.is_some());
     }
@@ -2071,7 +2073,7 @@ mod tests {
     #[test]
     fn evaluation_summary_serde_roundtrip() {
         let summary = EvaluationSummary {
-            policy_id: PolicyId("test".into()),
+            policy_id: PolicyId::new("test", 1),
             estimator: EstimatorKind::DoublyRobust,
             safety_status: EnvelopeStatus::Safe,
             improvement_lower_millionths: 100_000,

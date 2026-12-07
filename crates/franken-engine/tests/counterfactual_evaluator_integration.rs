@@ -64,7 +64,7 @@ fn make_transition(
 
 fn make_batch(n: usize, reward: i64, propensity: i64) -> TransitionBatch {
     TransitionBatch {
-        policy_id: PolicyId("logging-v1".to_string()),
+        policy_id: PolicyId::new("logging-v1", 1),
         transitions: (0..n)
             .map(|i| make_transition(1, i as u64, RegimeLabel::Normal, reward, propensity))
             .collect(),
@@ -73,7 +73,7 @@ fn make_batch(n: usize, reward: i64, propensity: i64) -> TransitionBatch {
 
 fn make_target(n: usize, propensity: i64) -> TargetPolicyMapping {
     TargetPolicyMapping {
-        target_policy_id: PolicyId("candidate-v1".to_string()),
+        target_policy_id: PolicyId::new("candidate-v1", 1),
         target_propensities_millionths: vec![propensity; n],
         target_model_predictions_millionths: None,
     }
@@ -102,8 +102,8 @@ fn make_eval_result(
     EvaluationResult {
         schema_version: COUNTERFACTUAL_EVALUATOR_SCHEMA_VERSION.to_string(),
         estimator: EstimatorKind::DoublyRobust,
-        candidate_policy_id: PolicyId(candidate_id.to_string()),
-        baseline_policy_id: PolicyId("baseline".to_string()),
+        candidate_policy_id: PolicyId::new(candidate_id, 1),
+        baseline_policy_id: PolicyId::new("baseline", 1),
         candidate_envelope: make_envelope(0, 0, 0, 10),
         baseline_envelope: make_envelope(0, 0, 0, 10),
         improvement_envelope: make_envelope(
@@ -171,13 +171,13 @@ fn estimator_kind_clone_eq() {
 
 #[test]
 fn policy_id_display() {
-    let p = PolicyId("my-policy-v3".to_string());
-    assert_eq!(p.to_string(), "my-policy-v3");
+    let p: frankenengine_engine::control_plane::PolicyId = PolicyId::new("my-policy-v3", 1);
+    assert_eq!(p.to_string(), "my-policy-v3@v1");
 }
 
 #[test]
 fn policy_id_serde_roundtrip() {
-    let p = PolicyId("policy-x".to_string());
+    let p = PolicyId::new("policy-x", 1);
     let json = serde_json::to_string(&p).unwrap();
     let back: PolicyId = serde_json::from_str(&json).unwrap();
     assert_eq!(p, back);
@@ -185,25 +185,25 @@ fn policy_id_serde_roundtrip() {
 
 #[test]
 fn policy_id_ordering() {
-    let a = PolicyId("alpha".to_string());
-    let b = PolicyId("beta".to_string());
+    let a = PolicyId::new("alpha", 1);
+    let b = PolicyId::new("beta", 1);
     assert!(a < b);
 }
 
 #[test]
 fn baseline_policy_default() {
     let bl = BaselinePolicy::default();
-    assert_eq!(bl.id, PolicyId("baseline-safe-mode".to_string()));
+    assert_eq!(bl.id, PolicyId::new("baseline-safe-mode", 1));
     assert_eq!(bl.action, LaneAction::FallbackSafe);
 }
 
 #[test]
 fn baseline_policy_custom() {
     let bl = BaselinePolicy {
-        id: PolicyId("custom-baseline".to_string()),
+        id: PolicyId::new("custom-baseline", 1),
         action: LaneAction::RouteTo(LaneId("fast-lane".to_string())),
     };
-    assert_eq!(bl.id.to_string(), "custom-baseline");
+    assert_eq!(bl.id.to_string(), "custom-baseline@v1");
 }
 
 #[test]
@@ -464,7 +464,7 @@ fn default_safe_mode_creates_evaluator() {
     let e = CounterfactualEvaluator::default_safe_mode();
     assert_eq!(e.evaluation_count(), 0);
     assert_eq!(e.config().estimator, EstimatorKind::DoublyRobust);
-    assert_eq!(e.baseline().id, PolicyId("baseline-safe-mode".to_string()));
+    assert_eq!(e.baseline().id, PolicyId::new("baseline-safe-mode", 1));
 }
 
 #[test]
@@ -551,7 +551,7 @@ fn new_accepts_edge_confidence() {
 fn evaluate_empty_batch_error() {
     let mut e = CounterfactualEvaluator::default_safe_mode();
     let batch = TransitionBatch {
-        policy_id: PolicyId("p".to_string()),
+        policy_id: PolicyId::new("p", 1),
         transitions: vec![],
     };
     let target = make_target(0, 500_000);
@@ -861,7 +861,7 @@ fn evaluation_count_increments() {
 fn evaluation_count_does_not_increment_on_error() {
     let mut e = CounterfactualEvaluator::default_safe_mode();
     let batch = TransitionBatch {
-        policy_id: PolicyId("p".to_string()),
+        policy_id: PolicyId::new("p", 1),
         transitions: vec![],
     };
     let target = make_target(0, 500_000);
@@ -965,7 +965,7 @@ fn regime_breakdown_all_five_regimes() {
         });
     }
     let batch = TransitionBatch {
-        policy_id: PolicyId("log".to_string()),
+        policy_id: PolicyId::new("log", 1),
         transitions,
     };
     let target = make_target(5, 500_000);
@@ -1000,7 +1000,7 @@ fn regime_breakdown_higher_reward_regime_has_higher_estimate() {
         });
     }
     let batch = TransitionBatch {
-        policy_id: PolicyId("log".to_string()),
+        policy_id: PolicyId::new("log", 1),
         transitions,
     };
     let target = make_target(20, 500_000);
@@ -1132,8 +1132,8 @@ fn safe_candidates_filters_correctly() {
     ];
     let safe = safe_candidates(&results);
     assert_eq!(safe.len(), 2);
-    assert_eq!(safe[0].candidate_policy_id, PolicyId("safe1".to_string()));
-    assert_eq!(safe[1].candidate_policy_id, PolicyId("safe2".to_string()));
+    assert_eq!(safe[0].candidate_policy_id, PolicyId::new("safe1", 1));
+    assert_eq!(safe[1].candidate_policy_id, PolicyId::new("safe2", 1));
 }
 
 #[test]
@@ -1296,22 +1296,19 @@ fn baseline_envelope_effective_samples_equals_batch_size() {
 #[test]
 fn result_carries_correct_policy_ids() {
     let baseline = BaselinePolicy {
-        id: PolicyId("my-baseline".to_string()),
+        id: PolicyId::new("my-baseline", 1),
         action: LaneAction::FallbackSafe,
     };
     let mut e = CounterfactualEvaluator::new(EvaluatorConfig::default(), baseline).unwrap();
     let batch = make_batch(5, 500_000, 500_000);
     let mut target = make_target(5, 500_000);
-    target.target_policy_id = PolicyId("candidate-xyz".to_string());
+    target.target_policy_id = PolicyId::new("candidate-xyz", 1);
     let result = e.evaluate(&batch, &target).unwrap();
     assert_eq!(
         result.candidate_policy_id,
-        PolicyId("candidate-xyz".to_string())
+        PolicyId::new("candidate-xyz", 1)
     );
-    assert_eq!(
-        result.baseline_policy_id,
-        PolicyId("my-baseline".to_string())
-    );
+    assert_eq!(result.baseline_policy_id, PolicyId::new("my-baseline", 1));
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -1332,10 +1329,10 @@ fn config_accessor_returns_correct_estimator() {
 #[test]
 fn baseline_accessor_returns_custom_baseline() {
     let bl = BaselinePolicy {
-        id: PolicyId("custom".to_string()),
+        id: PolicyId::new("custom", 1),
         action: LaneAction::SuspendAdaptive,
     };
     let e = CounterfactualEvaluator::new(EvaluatorConfig::default(), bl.clone()).unwrap();
-    assert_eq!(e.baseline().id, PolicyId("custom".to_string()));
+    assert_eq!(e.baseline().id, PolicyId::new("custom", 1));
     assert_eq!(e.baseline().action, LaneAction::SuspendAdaptive);
 }

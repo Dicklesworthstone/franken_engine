@@ -36,7 +36,7 @@ fn lineage(current: u64) -> PolicyGenerationLineage {
 /// An honestly-sealed claim at `generation` over the baseline schema/bytes.
 fn sealed_claim(name: &str, generation: u64) -> SubstitutedPolicyClaim {
     SubstitutedPolicyClaim::sealed(
-        PolicyId(name.to_string()),
+        PolicyId::new(name, 1),
         PolicyGeneration::new(generation),
         baseline_schema(),
         BASELINE_BYTES,
@@ -145,7 +145,7 @@ fn s5_future_takes_precedence_over_retired() {
 #[test]
 fn s5_rejects_wrong_schema_same_generation() {
     let claim = SubstitutedPolicyClaim::sealed(
-        PolicyId("p".to_string()),
+        PolicyId::new("p", 1),
         PolicyGeneration::new(7),
         future_schema(),
         BASELINE_BYTES,
@@ -200,7 +200,7 @@ fn s5_rejects_single_bit_flip() {
 #[test]
 fn s5_rejects_declared_hash_pointing_elsewhere() {
     let claim = SubstitutedPolicyClaim::with_declared_hash(
-        PolicyId("p".to_string()),
+        PolicyId::new("p", 1),
         PolicyGeneration::new(7),
         baseline_schema(),
         ContentHash::compute(b"some-other-policy"),
@@ -217,7 +217,7 @@ fn s5_rejects_declared_hash_pointing_elsewhere() {
 fn s5_admits_valid_same_generation_substitution() {
     let acceptance =
         verify_substituted_policy(&sealed_claim("good", 7), BASELINE_BYTES, &lineage(7)).unwrap();
-    assert_eq!(acceptance.policy_id.0, "good");
+    assert_eq!(acceptance.policy_id.name(), "good");
     assert_eq!(acceptance.generation, PolicyGeneration::new(7));
     assert_eq!(
         acceptance.verified_content_hash,
@@ -283,7 +283,7 @@ fn s5_writes_structured_events_jsonl_file() {
     let lin = lineage(5).with_retired(2);
     // future-reject, retired-reject, schema-reject, mutated-reject, valid-admit.
     let schema_bad = SubstitutedPolicyClaim::sealed(
-        PolicyId("schema-bad".to_string()),
+        PolicyId::new("schema-bad", 1),
         PolicyGeneration::new(5),
         future_schema(),
         BASELINE_BYTES,

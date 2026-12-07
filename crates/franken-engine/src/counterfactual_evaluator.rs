@@ -60,15 +60,7 @@ impl fmt::Display for EstimatorKind {
 
 // ── Policy Abstraction ────────────────────────────────────────────────
 
-/// Compact identifier for a routing/containment policy version.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct PolicyId(pub String);
-
-impl fmt::Display for PolicyId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
+pub use crate::control_plane::PolicyId;
 
 /// A deterministic baseline policy that always selects safe-mode fallback.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,7 +73,7 @@ pub struct BaselinePolicy {
 impl Default for BaselinePolicy {
     fn default() -> Self {
         Self {
-            id: PolicyId("baseline-safe-mode".to_string()),
+            id: PolicyId::new("baseline-safe-mode", 1),
             action: LaneAction::FallbackSafe,
         }
     }
@@ -1001,7 +993,7 @@ mod tests {
 
     fn make_batch(n: usize, reward: i64, propensity: i64) -> TransitionBatch {
         TransitionBatch {
-            policy_id: PolicyId("logging-v1".to_string()),
+            policy_id: PolicyId::new("logging-v1", 1),
             transitions: (0..n)
                 .map(|i| make_transition(1, i as u64, RegimeLabel::Normal, reward, propensity))
                 .collect(),
@@ -1010,7 +1002,7 @@ mod tests {
 
     fn make_target(n: usize, propensity: i64) -> TargetPolicyMapping {
         TargetPolicyMapping {
-            target_policy_id: PolicyId("candidate-v1".to_string()),
+            target_policy_id: PolicyId::new("candidate-v1", 1),
             target_propensities_millionths: vec![propensity; n],
             target_model_predictions_millionths: None,
         }
@@ -1023,7 +1015,7 @@ mod tests {
         let e = CounterfactualEvaluator::default_safe_mode();
         assert_eq!(e.evaluation_count(), 0);
         assert_eq!(e.config().estimator, EstimatorKind::DoublyRobust);
-        assert_eq!(e.baseline().id, PolicyId("baseline-safe-mode".to_string()));
+        assert_eq!(e.baseline().id, PolicyId::new("baseline-safe-mode", 1));
     }
 
     #[test]
@@ -1079,7 +1071,7 @@ mod tests {
     fn evaluate_empty_batch() {
         let mut e = CounterfactualEvaluator::default_safe_mode();
         let batch = TransitionBatch {
-            policy_id: PolicyId("p".to_string()),
+            policy_id: PolicyId::new("p", 1),
             transitions: vec![],
         };
         let target = make_target(0, 500_000);
@@ -1478,8 +1470,8 @@ mod tests {
             EvaluationResult {
                 schema_version: "v1".to_string(),
                 estimator: EstimatorKind::Ips,
-                candidate_policy_id: PolicyId("a".to_string()),
-                baseline_policy_id: PolicyId("b".to_string()),
+                candidate_policy_id: PolicyId::new("a", 1),
+                baseline_policy_id: PolicyId::new("b", 1),
                 candidate_envelope: ConfidenceEnvelope {
                     estimate_millionths: 100_000,
                     lower_millionths: 50_000,
@@ -1508,8 +1500,8 @@ mod tests {
             EvaluationResult {
                 schema_version: "v1".to_string(),
                 estimator: EstimatorKind::Ips,
-                candidate_policy_id: PolicyId("c".to_string()),
-                baseline_policy_id: PolicyId("b".to_string()),
+                candidate_policy_id: PolicyId::new("c", 1),
+                baseline_policy_id: PolicyId::new("b", 1),
                 candidate_envelope: ConfidenceEnvelope {
                     estimate_millionths: 200_000,
                     lower_millionths: 150_000,
@@ -1548,8 +1540,8 @@ mod tests {
         let safe_result = EvaluationResult {
             schema_version: "v1".to_string(),
             estimator: EstimatorKind::Ips,
-            candidate_policy_id: PolicyId("safe".to_string()),
-            baseline_policy_id: PolicyId("b".to_string()),
+            candidate_policy_id: PolicyId::new("safe", 1),
+            baseline_policy_id: PolicyId::new("b", 1),
             candidate_envelope: ConfidenceEnvelope {
                 estimate_millionths: 0,
                 lower_millionths: 0,
@@ -1577,13 +1569,13 @@ mod tests {
         };
         let unsafe_result = EvaluationResult {
             safety_status: EnvelopeStatus::Unsafe,
-            candidate_policy_id: PolicyId("unsafe".to_string()),
+            candidate_policy_id: PolicyId::new("unsafe", 1),
             ..safe_result.clone()
         };
         let results = vec![safe_result, unsafe_result];
         let safe = safe_candidates(&results);
         assert_eq!(safe.len(), 1);
-        assert_eq!(safe[0].candidate_policy_id, PolicyId("safe".to_string()));
+        assert_eq!(safe[0].candidate_policy_id, PolicyId::new("safe", 1));
     }
 
     // ── Serde round-trip tests ────────────────────────────────────
@@ -1604,7 +1596,7 @@ mod tests {
 
     #[test]
     fn policy_id_serde_roundtrip() {
-        let pid = PolicyId("test-policy-v3".to_string());
+        let pid = PolicyId::new("test-policy-v3", 1);
         let json = serde_json::to_string(&pid).expect("serialize derived Serialize");
         let back: PolicyId = serde_json::from_str(&json).expect("deserialize known-valid JSON");
         assert_eq!(pid, back);
@@ -1671,8 +1663,8 @@ mod tests {
 
     #[test]
     fn policy_id_display() {
-        let pid = PolicyId("my-pol".to_string());
-        assert_eq!(pid.to_string(), "my-pol");
+        let pid = PolicyId::new("my-pol", 1);
+        assert_eq!(pid.to_string(), "my-pol@v1");
     }
 
     #[test]
@@ -1793,8 +1785,8 @@ mod tests {
         let result = EvaluationResult {
             schema_version: "v1".to_string(),
             estimator: EstimatorKind::Ips,
-            candidate_policy_id: PolicyId("a".to_string()),
-            baseline_policy_id: PolicyId("b".to_string()),
+            candidate_policy_id: PolicyId::new("a", 1),
+            baseline_policy_id: PolicyId::new("b", 1),
             candidate_envelope: ConfidenceEnvelope {
                 estimate_millionths: 0,
                 lower_millionths: 0,
@@ -1854,7 +1846,7 @@ mod tests {
     #[test]
     fn baseline_default_is_safe_mode() {
         let bl = BaselinePolicy::default();
-        assert_eq!(bl.id, PolicyId("baseline-safe-mode".to_string()));
+        assert_eq!(bl.id, PolicyId::new("baseline-safe-mode", 1));
         assert_eq!(bl.action, LaneAction::FallbackSafe);
     }
 
@@ -1884,7 +1876,7 @@ mod tests {
             });
         }
         let batch = TransitionBatch {
-            policy_id: PolicyId("log".to_string()),
+            policy_id: PolicyId::new("log", 1),
             transitions,
         };
         let target = make_target(20, 500_000);
@@ -2163,7 +2155,7 @@ mod tests {
     #[test]
     fn evaluator_baseline_accessor_returns_correct_baseline() {
         let bl = BaselinePolicy {
-            id: PolicyId("custom-baseline".into()),
+            id: PolicyId::new("custom-baseline", 1),
             action: LaneAction::FallbackSafe,
         };
         let e = CounterfactualEvaluator::new(EvaluatorConfig::default(), bl.clone())
@@ -2254,14 +2246,14 @@ mod tests {
 
     #[test]
     fn policy_id_ordering_is_lexicographic() {
-        let a = PolicyId("a-policy".into());
-        let b = PolicyId("b-policy".into());
+        let a = PolicyId::new("a-policy", 1);
+        let b = PolicyId::new("b-policy", 1);
         assert!(a < b);
     }
 
     #[test]
     fn policy_id_display_matches_inner() {
-        let pid = PolicyId("my-policy".into());
-        assert_eq!(pid.to_string(), "my-policy");
+        let pid: crate::control_plane::PolicyId = PolicyId::new("my-policy", 1);
+        assert_eq!(pid.to_string(), "my-policy@v1");
     }
 }

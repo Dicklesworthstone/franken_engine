@@ -42,7 +42,7 @@ fn make_transition(tick: u64, propensity: i64, reward: i64) -> LoggedTransition 
 
 fn make_batch(n: usize, propensity: i64, reward: i64) -> TransitionBatch {
     TransitionBatch {
-        policy_id: PolicyId("test-policy".to_string()),
+        policy_id: PolicyId::new("test-policy", 1),
         transitions: (0..n)
             .map(|i| make_transition(i as u64, propensity, reward))
             .collect(),
@@ -51,7 +51,7 @@ fn make_batch(n: usize, propensity: i64, reward: i64) -> TransitionBatch {
 
 fn make_target(n: usize, propensity: i64) -> TargetPolicyMapping {
     TargetPolicyMapping {
-        target_policy_id: PolicyId("candidate-policy".to_string()),
+        target_policy_id: PolicyId::new("candidate-policy", 1),
         target_propensities_millionths: vec![propensity; n],
         target_model_predictions_millionths: Some(vec![500_000; n]),
     }
@@ -83,20 +83,20 @@ fn estimator_kind_display_all_distinct() {
 
 #[test]
 fn policy_id_display() {
-    let pid = PolicyId("my-policy-v2".to_string());
-    assert_eq!(format!("{pid}"), "my-policy-v2");
+    let pid: frankenengine_engine::control_plane::PolicyId = PolicyId::new("my-policy-v2", 1);
+    assert_eq!(format!("{pid}"), "my-policy-v2@v1");
 }
 
 #[test]
 fn policy_id_ordering() {
-    let a = PolicyId("alpha".to_string());
-    let b = PolicyId("beta".to_string());
+    let a = PolicyId::new("alpha", 1);
+    let b = PolicyId::new("beta", 1);
     assert!(a < b);
 }
 
 #[test]
 fn policy_id_serde_roundtrip() {
-    let pid = PolicyId("serde-test".to_string());
+    let pid = PolicyId::new("serde-test", 1);
     let json = serde_json::to_string(&pid).unwrap();
     let restored: PolicyId = serde_json::from_str(&json).unwrap();
     assert_eq!(pid, restored);
@@ -110,7 +110,8 @@ fn policy_id_serde_roundtrip() {
 fn baseline_policy_default_safe_mode() {
     let bp = BaselinePolicy::default();
     assert_eq!(bp.action, LaneAction::FallbackSafe);
-    assert_eq!(format!("{}", bp.id), "baseline-safe-mode");
+    assert_eq!(bp.id.name(), "baseline-safe-mode");
+    assert_eq!(format!("{}", bp.id), "baseline-safe-mode@v1");
 }
 
 #[test]
@@ -297,11 +298,11 @@ fn evaluate_basic_batch() {
 fn evaluate_empty_batch_error() {
     let mut eval = default_evaluator();
     let batch = TransitionBatch {
-        policy_id: PolicyId("empty".to_string()),
+        policy_id: PolicyId::new("empty", 1),
         transitions: vec![],
     };
     let target = TargetPolicyMapping {
-        target_policy_id: PolicyId("target".to_string()),
+        target_policy_id: PolicyId::new("target", 1),
         target_propensities_millionths: vec![],
         target_model_predictions_millionths: None,
     };

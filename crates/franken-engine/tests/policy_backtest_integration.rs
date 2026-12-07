@@ -20,7 +20,7 @@ use frankenengine_engine::signature_preimage::generate_keypair_from_seed;
 
 fn batch(count: usize, propensity: i64, reward: i64, regime: RegimeLabel) -> TransitionBatch {
     TransitionBatch {
-        policy_id: PolicyId("incumbent-logged".to_string()),
+        policy_id: PolicyId::new("incumbent-logged", 1),
         transitions: (0..count)
             .map(|index| LoggedTransition {
                 epoch: SecurityEpoch::from_raw(7),
@@ -38,7 +38,7 @@ fn batch(count: usize, propensity: i64, reward: i64, regime: RegimeLabel) -> Tra
 
 fn candidate_mapping(count: usize, propensity: i64) -> TargetPolicyMapping {
     TargetPolicyMapping {
-        target_policy_id: PolicyId("candidate-v2".to_string()),
+        target_policy_id: PolicyId::new("candidate-v2", 1),
         target_propensities_millionths: vec![propensity; count],
         target_model_predictions_millionths: None,
     }
@@ -193,7 +193,7 @@ fn corpus_hygiene_is_fail_closed() {
         item("a", CorpusItemKind::Benign, RegimeLabel::Normal, 1_000),
         item("b", CorpusItemKind::Benign, RegimeLabel::Normal, 1_000),
     ];
-    mixed[1].candidate_mapping.target_policy_id = PolicyId("someone-else".to_string());
+    mixed[1].candidate_mapping.target_policy_id = PolicyId::new("someone-else", 1);
     assert!(matches!(
         backtester.run(&mixed),
         Err(PolicyBacktestError::MixedCandidatePolicies { .. })

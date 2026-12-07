@@ -687,7 +687,7 @@ fn harness_replay_emits_verification_event() {
 fn harness_from_manifest_has_correct_initial_state() {
     let manifest = DelegateCellManifest {
         manifest_id: frankenengine_engine::engine_object_id::EngineObjectId([0; 32]),
-        schema_version: frankenengine_engine::self_replacement::SchemaVersion::V1,
+        schema_version: frankenengine_engine::self_replacement::SELF_REPLACEMENT_SCHEMA_VERSION_V1,
         slot_id: test_slot_id(),
         delegate_type: DelegateType::QuickJsBacked,
         sandbox: test_sandbox(),

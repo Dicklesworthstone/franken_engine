@@ -67,7 +67,7 @@ pub struct AlternatePolicy {
 
 impl fmt::Display for AlternatePolicy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}:{}", self.policy_id.0, self.description)
+        write!(f, "{}:{}", self.policy_id.name(), self.description)
     }
 }
 
@@ -592,7 +592,7 @@ impl fmt::Display for Recommendation {
             f,
             "#{}: {} (improvement={}, confidence={}, status={})",
             self.rank,
-            self.policy_id.0,
+            self.policy_id.name(),
             self.expected_improvement_millionths,
             self.confidence_millionths,
             self.safety_status,
@@ -721,7 +721,7 @@ pub struct ReplayEngineConfig {
 impl Default for ReplayEngineConfig {
     fn default() -> Self {
         Self {
-            baseline_policy_id: PolicyId("baseline".to_string()),
+            baseline_policy_id: PolicyId::new("baseline", 1),
             baseline_action: LaneAction::FallbackSafe,
             estimator: EstimatorKind::DoublyRobust,
             confidence_millionths: DEFAULT_CONFIDENCE_MILLIONTHS,
@@ -828,9 +828,13 @@ impl CounterfactualReplayEngine {
         // Check for duplicate policy IDs
         let mut seen_ids = BTreeSet::new();
         for ap in alternate_policies {
-            if !seen_ids.insert(&ap.policy_id.0) {
+            if !seen_ids.insert(&ap.policy_id) {
                 return Err(ReplayEngineError::DuplicatePolicy {
-                    policy_id: ap.policy_id.0.clone(),
+                    policy_id: if ap.policy_id.version() == 1 {
+                        ap.policy_id.name().to_string()
+                    } else {
+                        ap.policy_id.to_string()
+                    },
                 });
             }
         }
@@ -1368,25 +1372,26 @@ impl CounterfactualReplayEngine {
     }
 
     fn build_comparison_assumptions(&self, policy_id: &PolicyId) -> Vec<AssumptionCard> {
+        let label = if policy_id.version() == 1 {
+            policy_id.name().to_string()
+        } else {
+            policy_id.to_string()
+        };
         vec![
             AssumptionCard {
-                assumption_id: format!("positivity-{}", policy_id.0),
+                assumption_id: format!("positivity-{label}"),
                 category: AssumptionCategory::Positivity,
                 description: format!(
-                    "All decision contexts observed under baseline could also occur under {}",
-                    policy_id.0
+                    "All decision contexts observed under baseline could also occur under {label}"
                 ),
                 testable: true,
                 test_passed: Some(true),
                 sensitivity_bound_millionths: MILLION / 20,
             },
             AssumptionCard {
-                assumption_id: format!("model-spec-{}", policy_id.0),
+                assumption_id: format!("model-spec-{label}"),
                 category: AssumptionCategory::ModelSpecification,
-                description: format!(
-                    "Outcome model correctly specified for policy {}",
-                    policy_id.0
-                ),
+                description: format!("Outcome model correctly specified for policy {label}"),
                 testable: false,
                 test_passed: None,
                 sensitivity_bound_millionths: MILLION / 5, // 20%
@@ -1604,7 +1609,7 @@ mod tests {
 
     fn make_alternate_policy(id: &str, desc: &str) -> AlternatePolicy {
         AlternatePolicy {
-            policy_id: PolicyId(id.to_string()),
+            policy_id: PolicyId::new(id, 1),
             description: desc.to_string(),
             counterfactual_config: CounterfactualConfig {
                 branch_id: format!("branch-{id}"),
@@ -1621,7 +1626,7 @@ mod tests {
 
     fn make_override_policy(id: &str, action: LaneAction) -> AlternatePolicy {
         AlternatePolicy {
-            policy_id: PolicyId(id.to_string()),
+            policy_id: PolicyId::new(id, 1),
             description: format!("Force {action}"),
             counterfactual_config: CounterfactualConfig {
                 branch_id: format!("branch-{id}"),
@@ -1652,7 +1657,7 @@ mod tests {
         assert_eq!(engine.replay_count(), 0);
         assert_eq!(
             engine.config().baseline_policy_id,
-            PolicyId("baseline".to_string())
+            PolicyId::new("baseline", 1)
         );
     }
 
@@ -1679,11 +1684,11 @@ mod tests {
     #[test]
     fn config_accessible() {
         let config = ReplayEngineConfig {
-            baseline_policy_id: PolicyId("custom".to_string()),
+            baseline_policy_id: PolicyId::new("custom", 1),
             ..Default::default()
         };
         let engine = CounterfactualReplayEngine::new_lab(config.clone());
-        assert_eq!(engine.config().baseline_policy_id.0, "custom");
+        assert_eq!(engine.config().baseline_policy_id.name(), "custom");
         assert_eq!(
             engine.config().confidence_millionths,
             DEFAULT_CONFIDENCE_MILLIONTHS
@@ -2240,7 +2245,7 @@ mod tests {
         let alts = vec![
             make_alternate_policy("modest", "small change"),
             AlternatePolicy {
-                policy_id: PolicyId("aggressive".to_string()),
+                policy_id: PolicyId::new("aggressive", 1),
                 description: "big change".to_string(),
                 counterfactual_config: CounterfactualConfig {
                     branch_id: "branch-aggressive".to_string(),
@@ -2273,7 +2278,7 @@ mod tests {
     fn recommendation_display() {
         let rec = Recommendation {
             rank: 1,
-            policy_id: PolicyId("best-policy".to_string()),
+            policy_id: PolicyId::new("best-policy", 1),
             expected_improvement_millionths: 50_000,
             confidence_millionths: 950_000,
             safety_status: EnvelopeStatus::Safe,
@@ -2507,8 +2512,8 @@ mod tests {
     fn divergence_rate_zero_decisions() {
         let report = PolicyComparisonReport {
             schema_version: REPLAY_ENGINE_SCHEMA_VERSION.to_string(),
-            baseline_policy_id: PolicyId("b".to_string()),
-            alternate_policy_id: PolicyId("a".to_string()),
+            baseline_policy_id: PolicyId::new("b", 1),
+            alternate_policy_id: PolicyId::new("a", 1),
             alternate_description: String::new(),
             decisions_evaluated: 0,
             divergence_count: 0,
@@ -2696,7 +2701,7 @@ mod tests {
         containment.insert("native".to_string(), "safe-mode".to_string());
 
         let alt = AlternatePolicy {
-            policy_id: PolicyId("containment".to_string()),
+            policy_id: PolicyId::new("containment", 1),
             description: "containment override".to_string(),
             counterfactual_config: CounterfactualConfig {
                 branch_id: "branch-containment".to_string(),
@@ -2732,7 +2737,7 @@ mod tests {
         loss_overrides.insert("native".to_string(), 50_000); // much lower loss
 
         let alt = AlternatePolicy {
-            policy_id: PolicyId("low-loss".to_string()),
+            policy_id: PolicyId::new("low-loss", 1),
             description: "low loss override".to_string(),
             counterfactual_config: CounterfactualConfig {
                 branch_id: "branch-low-loss".to_string(),
@@ -2760,8 +2765,8 @@ mod tests {
     fn is_confident_improvement_safe_and_positive() {
         let report = PolicyComparisonReport {
             schema_version: REPLAY_ENGINE_SCHEMA_VERSION.to_string(),
-            baseline_policy_id: PolicyId("b".to_string()),
-            alternate_policy_id: PolicyId("a".to_string()),
+            baseline_policy_id: PolicyId::new("b", 1),
+            alternate_policy_id: PolicyId::new("a", 1),
             alternate_description: "test".to_string(),
             decisions_evaluated: 100,
             divergence_count: 50,
@@ -2788,8 +2793,8 @@ mod tests {
     fn is_confident_improvement_inconclusive() {
         let report = PolicyComparisonReport {
             schema_version: REPLAY_ENGINE_SCHEMA_VERSION.to_string(),
-            baseline_policy_id: PolicyId("b".to_string()),
-            alternate_policy_id: PolicyId("a".to_string()),
+            baseline_policy_id: PolicyId::new("b", 1),
+            alternate_policy_id: PolicyId::new("a", 1),
             alternate_description: "test".to_string(),
             decisions_evaluated: 100,
             divergence_count: 50,
@@ -2893,7 +2898,7 @@ mod tests {
     fn recommendation_serde_roundtrip() {
         let rec = Recommendation {
             rank: 1,
-            policy_id: PolicyId("best".to_string()),
+            policy_id: PolicyId::new("best", 1),
             expected_improvement_millionths: 50_000,
             confidence_millionths: 950_000,
             safety_status: EnvelopeStatus::Safe,
@@ -2924,8 +2929,8 @@ mod tests {
     fn is_confident_improvement_safe_but_net_zero_is_false() {
         let report = PolicyComparisonReport {
             schema_version: REPLAY_ENGINE_SCHEMA_VERSION.to_string(),
-            baseline_policy_id: PolicyId("b".to_string()),
-            alternate_policy_id: PolicyId("a".to_string()),
+            baseline_policy_id: PolicyId::new("b", 1),
+            alternate_policy_id: PolicyId::new("a", 1),
             alternate_description: "test".to_string(),
             decisions_evaluated: 100,
             divergence_count: 0,
@@ -2952,8 +2957,8 @@ mod tests {
     fn divergence_rate_partial() {
         let report = PolicyComparisonReport {
             schema_version: REPLAY_ENGINE_SCHEMA_VERSION.to_string(),
-            baseline_policy_id: PolicyId("b".to_string()),
-            alternate_policy_id: PolicyId("a".to_string()),
+            baseline_policy_id: PolicyId::new("b", 1),
+            alternate_policy_id: PolicyId::new("a", 1),
             alternate_description: String::new(),
             decisions_evaluated: 10,
             divergence_count: 3,
@@ -3140,8 +3145,8 @@ mod tests {
     fn policy_comparison_report_serde_roundtrip() {
         let report = PolicyComparisonReport {
             schema_version: REPLAY_ENGINE_SCHEMA_VERSION.to_string(),
-            baseline_policy_id: PolicyId("baseline".to_string()),
-            alternate_policy_id: PolicyId("alt".to_string()),
+            baseline_policy_id: PolicyId::new("baseline", 1),
+            alternate_policy_id: PolicyId::new("alt", 1),
             alternate_description: "test alt".to_string(),
             decisions_evaluated: 50,
             divergence_count: 10,
@@ -3205,8 +3210,8 @@ mod tests {
     fn is_confident_improvement_unsafe_status() {
         let report = PolicyComparisonReport {
             schema_version: REPLAY_ENGINE_SCHEMA_VERSION.to_string(),
-            baseline_policy_id: PolicyId("b".to_string()),
-            alternate_policy_id: PolicyId("a".to_string()),
+            baseline_policy_id: PolicyId::new("b", 1),
+            alternate_policy_id: PolicyId::new("a", 1),
             alternate_description: "test".to_string(),
             decisions_evaluated: 100,
             divergence_count: 50,
@@ -3383,7 +3388,7 @@ mod tests {
     #[test]
     fn alternate_policy_display_format() {
         let ap = AlternatePolicy {
-            policy_id: PolicyId("my-policy".to_string()),
+            policy_id: PolicyId::new("my-policy", 1),
             description: "a test policy".to_string(),
             counterfactual_config: CounterfactualConfig {
                 branch_id: "b".to_string(),
@@ -3406,7 +3411,7 @@ mod tests {
     fn recommendation_display_includes_status() {
         let rec = Recommendation {
             rank: 2,
-            policy_id: PolicyId("pol-x".to_string()),
+            policy_id: PolicyId::new("pol-x", 1),
             expected_improvement_millionths: -10_000,
             confidence_millionths: 990_000,
             safety_status: EnvelopeStatus::Unsafe,

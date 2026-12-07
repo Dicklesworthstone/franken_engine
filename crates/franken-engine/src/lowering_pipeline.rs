@@ -9596,6 +9596,7 @@ fn lower_ir2_to_ir3_with_input_hash(
             _ => None,
         })
         .collect::<BTreeSet<_>>();
+    let completion_r0_live_after = compute_completion_register_liveness(&ir2.ops);
     // Deferred function bodies retain their own binding-id namespace and exact
     // local lexical metadata. A named carrier keeps nested enqueue sites from
     // silently swapping fields as this execution contract evolves.
@@ -10900,15 +10901,13 @@ fn lower_ir2_to_ir3_with_input_hash(
                     // value into register 0 so the interpreter returns it as
                     // the script completion value when execution falls off
                     // the end of the instruction stream. A value JumpIfFalsy
-                    // just tested (an if or loop test, the left side of a
-                    // short-circuit) is never a completion value.
-                    let tested_value = op_index
-                        .checked_sub(1)
-                        .and_then(|previous| ir2.ops.get(previous))
-                        .is_some_and(|previous| {
-                            matches!(previous.inner, Ir1Op::JumpIfFalsy { .. })
-                        });
-                    if register != 0 && !tested_value {
+                    // just tested is never a completion value, and any Pop
+                    // whose r0 write is unconditionally overwritten before
+                    // script exit (or any try/abrupt boundary) is dead.
+                    if register != 0
+                        && is_completion_value_pop(&ir2.ops, op_index)
+                        && completion_r0_live_after[op_index]
+                    {
                         ir3.instructions.push(Ir3Instruction::Move {
                             dst: 0,
                             src: register,

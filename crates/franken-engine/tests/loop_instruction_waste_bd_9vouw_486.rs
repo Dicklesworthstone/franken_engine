@@ -686,3 +686,114 @@ fn short_circuit_control_flow_and_bound_builtin_unwrap_preserve_ifc_labels() {
         }
     }
 }
+
+#[test]
+fn dead_top_level_completion_moves_are_elided_without_changing_es2020_values() {
+    use frankenengine_engine::baseline_interpreter::{InterpreterConfig, QuickJsLane, Value};
+    use frankenengine_engine::capability::RuntimeCapability;
+    use frankenengine_engine::lowering_pipeline::{LoweringContext, lower_ir0_to_ir3};
+
+    // A loop followed by a final expression overwrites r0 unconditionally at
+    // script exit, so the loop body must not emit dead `Move { dst: 0, .. }`
+    // instructions on every iteration (keeps `numeric_loop` well under the
+    // default 100,000 QuickJS instruction budget).
+    let numeric_loop_src = "\
+var i = 0;
+var sum = 0;
+while (i < 5000) {
+  sum = sum + i;
+  i = i + 1;
+}
+sum;";
+    let code = script_code(numeric_loop_src);
+    let completion_moves = code
+        .iter()
+        .filter(|instruction| matches!(instruction, Ir3Instruction::Move { dst: 0, .. }))
+        .count();
+    assert_eq!(
+        completion_moves, 1,
+        "only the final `sum;` should write completion register r0: {code:?}"
+    );
+    let mut quickjs_cfg = InterpreterConfig::quickjs_defaults();
+    quickjs_cfg.granted_capabilities = [
+        RuntimeCapability::VmDispatch,
+        RuntimeCapability::HeapAllocate,
+        RuntimeCapability::Builtin,
+    ]
+    .into_iter()
+    .collect();
+    let parser = CanonicalEs2020Parser;
+    let tree = parser
+        .parse(numeric_loop_src, ParseGoal::Script)
+        .expect("parse numeric_loop");
+    let ir0 = Ir0Module::from_syntax_tree(tree, "numeric_loop_completion_test.js");
+    let ctx = LoweringContext::new("trace-nl", "dec-nl", "pol-nl");
+    let ir3 = lower_ir0_to_ir3(&ir0, &ctx)
+        .expect("lower numeric_loop")
+        .ir3;
+    let res = QuickJsLane::with_config(quickjs_cfg)
+        .execute(&ir3, "numeric-loop-default-budget")
+        .expect("numeric_loop must complete within unchanged default 100k QuickJS budget");
+    assert_eq!(res.value, Value::Int(12_497_500));
+    assert!(
+        res.instructions_executed <= 92_000,
+        "expected dead r0 Move elision to drop numeric_loop under 92k instructions, got {}",
+        res.instructions_executed
+    );
+
+    // ES2020 completion-value controls: every case where an earlier Pop can
+    // reach script exit MUST preserve its completion value and label.
+    for (name, source, expected) in [
+        (
+            "discard_preserves_prior_pop",
+            "41; var x = 99;",
+            Value::Int(41),
+        ),
+        (
+            "if_false_preserves_prior_pop",
+            "7; if (false) { 8; }",
+            Value::Int(7),
+        ),
+        (
+            "if_true_updates_completion",
+            "7; if (true) { 8; }",
+            Value::Int(8),
+        ),
+        (
+            "while_zero_iters_preserves_prior_pop",
+            "11; while (false) { 22; }",
+            Value::Int(11),
+        ),
+        (
+            "while_without_trailing_expr_keeps_last_body_value",
+            "let k = 0; while (k < 3) { k = k + 1; }",
+            Value::Int(3),
+        ),
+        (
+            "try_throw_empty_catch_preserves_behavior",
+            "let r = 0; try { r = 5; throw 1; } catch (e) { r; }",
+            Value::Int(5),
+        ),
+    ] {
+        let tree = parser
+            .parse(source, ParseGoal::Script)
+            .expect("parse control");
+        let ir0 = Ir0Module::from_syntax_tree(tree, name);
+        let ir3 = lower_ir0_to_ir3(&ir0, &ctx).expect("lower control").ir3;
+        let mut cfg = InterpreterConfig::quickjs_defaults();
+        cfg.granted_capabilities = [
+            RuntimeCapability::VmDispatch,
+            RuntimeCapability::HeapAllocate,
+            RuntimeCapability::Builtin,
+        ]
+        .into_iter()
+        .collect();
+        let outcome = QuickJsLane::with_config(cfg)
+            .execute(&ir3, name)
+            .unwrap_or_else(|err| panic!("control `{name}` failed: {err:?}"));
+        assert_eq!(
+            outcome.value, expected,
+            "control `{name}` completion value mismatch"
+        );
+    }
+}

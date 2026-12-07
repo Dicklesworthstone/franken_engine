@@ -19955,3 +19955,109 @@ pub(super) fn expr_contains_matching_call<F: Fn(&Expression) -> bool>(
         _ => false,
     }
 }
+
+/// Return `true` when `ops[op_index]` is a top-level expression-statement `Pop`
+/// that records a script completion value into register 0 (i.e. not a condition
+/// cleanup immediately after `JumpIfFalsy`).
+pub(super) fn is_completion_value_pop(ops: &[crate::ir_contract::Ir2Op], op_index: usize) -> bool {
+    if !matches!(ops.get(op_index).map(|op| &op.inner), Some(Ir1Op::Pop)) {
+        return false;
+    }
+    !op_index
+        .checked_sub(1)
+        .and_then(|previous| ops.get(previous))
+        .is_some_and(|previous| matches!(previous.inner, Ir1Op::JumpIfFalsy { .. }))
+}
+
+/// Backward 1-bit liveness for the top-level script completion register (`r0`).
+///
+/// `live_out[i]` is `true` iff some path after `ops[i]` can reach script exit
+/// (`Halt`/`Return`) or a try/catch/finally/abrupt boundary before another
+/// completion-value `Pop` overwrites `r0`. When `live_out[i]` is `false` at a
+/// completion-value `Pop`, emitting `Move { dst: 0, src }` is a dead store and
+/// can be omitted without changing ES2020 completion values or IFC labels.
+pub(super) fn compute_completion_register_liveness(ops: &[crate::ir_contract::Ir2Op]) -> Vec<bool> {
+    let n = ops.len();
+    if n == 0 {
+        return Vec::new();
+    }
+
+    let mut label_positions = BTreeMap::<u32, usize>::new();
+    let mut try_depth = vec![0usize; n];
+    let mut current_try_depth = 0usize;
+    for (idx, op) in ops.iter().enumerate() {
+        match op.inner {
+            Ir1Op::Label { id } => {
+                label_positions.insert(id, idx);
+            }
+            Ir1Op::BeginTry { .. } => {
+                current_try_depth = current_try_depth.saturating_add(1);
+            }
+            Ir1Op::EndTry => {
+                current_try_depth = current_try_depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+        try_depth[idx] = current_try_depth;
+    }
+
+    let mut live_in = vec![false; n];
+    let mut live_out = vec![false; n];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for idx in (0..n).rev() {
+            let fallthrough_live = if idx + 1 < n { live_in[idx + 1] } else { true };
+            let target_live = |label_id: u32, live_in: &[bool]| -> bool {
+                label_positions
+                    .get(&label_id)
+                    .is_none_or(|&pos| live_in[pos])
+            };
+
+            let out = if try_depth[idx] > 0 {
+                true
+            } else {
+                match &ops[idx].inner {
+                    Ir1Op::Jump { label_id } => target_live(*label_id, &live_in),
+                    Ir1Op::JumpIfFalsy { label_id }
+                    | Ir1Op::JumpIfFalsyConsume { label_id }
+                    | Ir1Op::JumpIfTruthy { label_id }
+                    | Ir1Op::JumpIfNullish { label_id }
+                    | Ir1Op::ForInNext {
+                        done_label: label_id,
+                    }
+                    | Ir1Op::ForOfNext {
+                        done_label: label_id,
+                    } => fallthrough_live || target_live(*label_id, &live_in),
+                    Ir1Op::Return
+                    | Ir1Op::Throw
+                    | Ir1Op::Yield { .. }
+                    | Ir1Op::Await
+                    | Ir1Op::BeginTry { .. }
+                    | Ir1Op::EndTry
+                    | Ir1Op::EnterFinally
+                    | Ir1Op::EndFinally
+                    | Ir1Op::DiscardAbruptCompletion
+                    | Ir1Op::IteratorClose { .. } => true,
+                    _ => fallthrough_live,
+                }
+            };
+
+            let in_val = if try_depth[idx] > 0 {
+                true
+            } else if is_completion_value_pop(ops, idx) {
+                false
+            } else {
+                out
+            };
+
+            if out != live_out[idx] || in_val != live_in[idx] {
+                live_out[idx] = out;
+                live_in[idx] = in_val;
+                changed = true;
+            }
+        }
+    }
+
+    live_out
+}

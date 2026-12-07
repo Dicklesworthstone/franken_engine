@@ -2074,7 +2074,7 @@ fn conservative_allowed_anomaly_preserves_selector_containment_rc_c2() {
     );
     let pkg = simple_package(
         "ext-conservative-anomaly",
-        "let acc = 0; for (let i = 0; i < 14; i++) { acc += i; } acc;",
+        "let acc = 0; for (let i = 0; i < 18; i++) { acc += i; } acc;",
     );
     let result = orch.execute(&pkg).expect("execute within budget");
     assert!(

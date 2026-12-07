@@ -807,6 +807,18 @@ impl CounterfactualReplayEngine {
         scope: &ReplayScope,
         causal_model: Option<&StructuralCausalModel>,
     ) -> Result<ReplayComparisonResult, ReplayEngineError> {
+        let result = self.compare_inner(traces, alternate_policies, scope, causal_model)?;
+        self.replay_count = self.replay_count.saturating_add(1);
+        Ok(result)
+    }
+
+    fn compare_inner(
+        &self,
+        traces: &[TraceRecord],
+        alternate_policies: &[AlternatePolicy],
+        scope: &ReplayScope,
+        causal_model: Option<&StructuralCausalModel>,
+    ) -> Result<ReplayComparisonResult, ReplayEngineError> {
         // Validate inputs
         if traces.is_empty() {
             return Err(ReplayEngineError::NoTraces);
@@ -878,8 +890,6 @@ impl CounterfactualReplayEngine {
             Vec::new()
         };
 
-        self.replay_count = self.replay_count.saturating_add(1);
-
         let mut result = ReplayComparisonResult {
             schema_version: REPLAY_ENGINE_SCHEMA_VERSION.to_string(),
             trace_count,
@@ -923,7 +933,7 @@ impl CounterfactualReplayEngine {
             .iter()
             .map(|input| input.trace.clone())
             .collect();
-        let aggregate_result = self.compare(
+        let aggregate_result = self.compare_inner(
             &traces,
             &alternate_policies,
             &substituted_policy.scope,
@@ -946,7 +956,7 @@ impl CounterfactualReplayEngine {
         for (node_id, inputs) in by_node {
             let node_traces: Vec<TraceRecord> =
                 inputs.iter().map(|input| input.trace.clone()).collect();
-            let node_result = self.compare(
+            let node_result = self.compare_inner(
                 &node_traces,
                 &alternate_policies,
                 &substituted_policy.scope,
@@ -1006,6 +1016,7 @@ impl CounterfactualReplayEngine {
             artifact_hash: ContentHash::compute(b""),
         };
         fleet_report.artifact_hash = compute_fleet_report_artifact_hash(&fleet_report);
+        self.replay_count = self.replay_count.saturating_add(1);
 
         Ok(fleet_report)
     }

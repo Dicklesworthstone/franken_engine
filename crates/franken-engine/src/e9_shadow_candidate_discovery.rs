@@ -415,6 +415,7 @@ fn loop_regions_in_window(
         let target = match instr {
             Ir3Instruction::Jump { target } => Some(*target),
             Ir3Instruction::JumpIf { target, .. } => Some(*target),
+            Ir3Instruction::JumpIfNot { target, .. } => Some(*target),
             Ir3Instruction::JumpIfNullish { target, .. } => Some(*target),
             _ => None,
         };

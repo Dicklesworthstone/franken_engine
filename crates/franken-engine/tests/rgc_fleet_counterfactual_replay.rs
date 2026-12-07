@@ -238,8 +238,10 @@ fn s1_empty_fleet_dir_fails_closed() {
 #[test]
 fn s1_policy_snapshot_round_trips_through_file_intake() {
     let root = captured_fleet();
+    let policy_dir = unique_dir("policy-file");
+    fs::create_dir_all(&policy_dir).unwrap();
     let policy = candidate_policy("cand-file", 2, Some(620_000));
-    let policy_path = root.join("substituted-policy.json");
+    let policy_path = policy_dir.join("substituted-policy.json");
     fs::write(&policy_path, serde_json::to_vec(&policy).unwrap()).unwrap();
     let loaded = SubstitutedPolicySnapshot::load_from_file(&policy_path).expect("load snapshot");
     assert_eq!(loaded, policy);
@@ -247,6 +249,17 @@ fn s1_policy_snapshot_round_trips_through_file_intake() {
         .compare_fleet_trace_dir(&root, &loaded, None)
         .expect("report from file-loaded policy");
     assert_eq!(report.substituted_policy, policy);
+
+    // Placing a non-trace JSON file inside the fleet trace directory must fail closed.
+    let rogue_path = root.join("substituted-policy.json");
+    fs::write(&rogue_path, serde_json::to_vec(&policy).unwrap()).unwrap();
+    let err = engine()
+        .compare_fleet_trace_dir(&root, &loaded, None)
+        .expect_err("non-trace JSON inside fleet trace directory must fail closed");
+    assert!(
+        err.to_string().contains("trace_id"),
+        "expected missing trace_id decode failure, got: {err}"
+    );
 }
 
 // ---------------------------------------------------------------------------

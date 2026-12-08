@@ -15621,6 +15621,7 @@ fn test262_async_completion_tracks_the_original_callable_across_jobs() {
             Pending,
         ),
         ("$DONE(0);", Complete),
+        ("process.exitCode = 0; $DONE();", Complete),
         (
             "Promise.reject({ toString() { throw 'coercion'; } }).catch($DONE);",
             Failed,
@@ -15633,6 +15634,15 @@ fn test262_async_completion_tracks_the_original_callable_across_jobs() {
         core.execute(&module).expect(source);
         assert_eq!(core.test262_async_completion(), Some(expected), "{source}");
     }
+
+    let early_exit = lower_module_graph_entry_bd_yn3lv(
+        entry,
+        "$DONE(); Promise.resolve().then(() => $DONE('late failure')); process.exit(0);",
+    );
+    assert!(matches!(
+        core.execute(&early_exit),
+        Err(InterpreterError::ProcessExit { code: 0 })
+    ));
 }
 
 #[test]
@@ -15679,5 +15689,58 @@ fn test262_async_completion_requires_an_opted_in_realm_and_a_callable() {
     assert_eq!(
         core.test262_async_completion(),
         Some(Test262AsyncCompletion::Pending)
+    );
+}
+
+#[test]
+fn unhandled_rejection_preserves_the_thrown_value_for_exception_diagnostics() {
+    let entry = Path::new("unhandled-reason.mjs");
+    for (expression, expected_name) in [
+        ("new TypeError('unrelated message')", Some("TypeError")),
+        ("({name: 'TypeError', message: 'forged'})", None),
+        ("'TypeError'", None),
+    ] {
+        let module = lower_module_graph_entry_bd_yn3lv(
+            entry,
+            &format!("globalThis.reason = {expression}; Promise.reject(globalThis.reason);"),
+        );
+        let mut core = test_interpreter();
+        core.config
+            .granted_capabilities
+            .insert(RuntimeCapability::Builtin);
+        assert!(matches!(
+            core.execute(&module),
+            Err(InterpreterError::UncaughtException { .. })
+        ));
+        let thrown = core.pending_exception.as_ref().expect("rejection reason");
+        assert_eq!(
+            core.global_object_data_property("reason").as_ref(),
+            Some(thrown)
+        );
+        assert_eq!(core.thrown_builtin_error_name(thrown), expected_name);
+    }
+}
+
+#[test]
+fn unhandled_rejection_replaces_stale_exception_with_settlement_provenance() {
+    let mut core = test_interpreter();
+    let promise = core.create_promise().expect("pending promise");
+    core.reject_promise(
+        promise,
+        crate::object_model::JsValue::Str("actual rejection".to_string()),
+        Label::Secret,
+    )
+    .expect("reject promise");
+    core.replace_pending_abrupt_slots(Some((Value::str("earlier throw"), Label::Public)), None)
+        .expect("preceding exception");
+    assert!(matches!(
+        core.raise_unhandled_rejection(),
+        Err(InterpreterError::UncaughtException { .. })
+    ));
+    assert_eq!(core.pending_exception, Some(Value::str("actual rejection")));
+    assert_eq!(core.pending_exception_label, Label::Secret);
+    assert_eq!(
+        core.estimated_memory_bytes(),
+        core.recompute_estimated_memory_bytes()
     );
 }

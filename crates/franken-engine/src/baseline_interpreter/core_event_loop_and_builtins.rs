@@ -623,17 +623,19 @@ impl InterpreterCore {
         else {
             return Ok(());
         };
-        let Ok(crate::promise_model::PromiseState::Rejected(reason)) = self
-            .promise_store
-            .get(handle)
-            .map(|record| record.state.clone())
+        let Ok(crate::promise_model::PromiseRecord {
+            state: crate::promise_model::PromiseState::Rejected(reason),
+            label,
+            ..
+        }) = self.promise_store.get(handle)
         else {
             return Ok(());
         };
-        let reason = self.js_value_to_value(&reason);
-        Err(InterpreterError::UncaughtException {
-            value: self.uncaught_exception_description(&reason),
-        })
+        let label = label.clone();
+        let reason = self.js_value_to_value(reason);
+        let value = self.uncaught_exception_description(&reason);
+        self.replace_pending_abrupt_slots(Some((reason, label)), None)?;
+        Err(InterpreterError::UncaughtException { value })
     }
 
     /// Drain engine-internal stream lifecycle work before the ordinary

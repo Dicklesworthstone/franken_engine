@@ -1,6 +1,6 @@
 pub(super) mod brotli_codec;
 
-use super::core_math_and_registers::PreparedDataView;
+use super::core_math_and_registers::{NumberFormat, PreparedDataView};
 use super::*;
 
 impl InterpreterCore {
@@ -15264,25 +15264,12 @@ impl InterpreterCore {
                 }
             }
 
-            "builtin:NumberPrototypeToString" => {
-                // Number.prototype.toString(radix) implementation - unified spec-consistent version
-                let this_val = self.read_reg(args.start)?;
-
-                let number_val = Self::number_receiver_to_f64(&this_val);
-
-                let radix = self
-                    .optional_number_hostcall_integer_arg(args, 1)?
-                    .unwrap_or(10);
-
-                if !(2..=36).contains(&radix) {
-                    return Err(InterpreterError::RangeError {
-                        message: format!("toString() radix must be between 2 and 36 (got {radix})"),
-                    });
-                }
-
-                self.number_to_string_impl(number_val, radix as i32)
-                    .map(Value::str)
-            }
+            "builtin:NumberPrototypeToString" => self.format_number_prototype(
+                module,
+                NumberFormat::Radix,
+                self.arg_or_undefined(args, 0)?,
+                self.arg_or_undefined(args, 1)?,
+            ),
 
             "builtin:PromiseAll" => {
                 self.dispatch_promise_combinator(PromiseCombinatorKind::All, args, module)
@@ -17207,24 +17194,12 @@ impl InterpreterCore {
             }
 
             // Removed duplicate StringPrototypeSubstr - implementation at line ~11150 is identical
-            "builtin:NumberPrototypeToFixed" => {
-                // Number.prototype.toFixed(digits) implementation
-                let this_val = self.read_reg(args.start)?;
-                let num = Self::number_receiver_to_f64(&this_val);
-
-                let digits = self
-                    .optional_number_hostcall_integer_arg(args, 1)?
-                    .unwrap_or_default();
-                if !(0..=100).contains(&digits) {
-                    return Err(InterpreterError::RangeError {
-                        message: format!(
-                            "toFixed() digits must be between 0 and 100 (got {digits})"
-                        ),
-                    });
-                }
-
-                Ok(Value::str(number_to_fixed_string(num, digits as usize)))
-            }
+            "builtin:NumberPrototypeToFixed" => self.format_number_prototype(
+                module,
+                NumberFormat::Fixed,
+                self.arg_or_undefined(args, 0)?,
+                self.arg_or_undefined(args, 1)?,
+            ),
 
             "builtin:ArrayPrototypeCopyWithin" => {
                 // Array.prototype.copyWithin(target, start[, end]) implementation (ES2015)
@@ -17359,39 +17334,12 @@ impl InterpreterCore {
                 Ok(Value::str(result))
             }
 
-            "builtin:NumberPrototypeToExponential" => {
-                // Number.prototype.toExponential(fractionDigits) implementation
-                let this_val = self.read_reg(args.start)?;
-                let num = Self::number_receiver_to_f64(&this_val);
-
-                let fraction_digits = self.optional_number_hostcall_integer_arg(args, 1)?;
-                if let Some(digits) = fraction_digits
-                    && !(0..=100).contains(&digits)
-                {
-                    return Err(InterpreterError::RangeError {
-                        message: format!(
-                            "toExponential() fractionDigits must be between 0 and 100 (got {digits})"
-                        ),
-                    });
-                }
-
-                if num.is_nan() {
-                    Ok(Value::str("NaN"))
-                } else if num.is_infinite() {
-                    if num.is_sign_positive() {
-                        Ok(Value::str("Infinity"))
-                    } else {
-                        Ok(Value::str("-Infinity"))
-                    }
-                } else {
-                    let formatted = if let Some(digits) = fraction_digits {
-                        format!("{:.precision$e}", num, precision = digits as usize)
-                    } else {
-                        format!("{:e}", num)
-                    };
-                    Ok(Value::str(formatted))
-                }
-            }
+            "builtin:NumberPrototypeToExponential" => self.format_number_prototype(
+                module,
+                NumberFormat::Exponential,
+                self.arg_or_undefined(args, 0)?,
+                self.arg_or_undefined(args, 1)?,
+            ),
 
             // Removed duplicate ArrayPrototypeValues - implementation at line ~11973 uses proper iterator semantics
             "builtin:ObjectIsSealed" => {
@@ -17417,46 +17365,12 @@ impl InterpreterCore {
                 Ok(Value::str(result))
             }
 
-            "builtin:NumberPrototypeToPrecision" => {
-                // Number.prototype.toPrecision(precision) implementation
-                let this_val = self.read_reg(args.start)?;
-                let num = Self::number_receiver_to_f64(&this_val);
-
-                let precision = self.optional_number_hostcall_integer_arg(args, 1)?;
-                if let Some(precision) = precision
-                    && !(1..=100).contains(&precision)
-                {
-                    return Err(InterpreterError::RangeError {
-                        message: format!(
-                            "toPrecision() precision must be between 1 and 100 (got {precision})"
-                        ),
-                    });
-                }
-
-                if num.is_nan() {
-                    Ok(Value::str("NaN"))
-                } else if num.is_infinite() {
-                    if num.is_sign_positive() {
-                        Ok(Value::str("Infinity"))
-                    } else {
-                        Ok(Value::str("-Infinity"))
-                    }
-                } else {
-                    let formatted = if let Some(prec) = precision {
-                        let prec = prec as usize;
-                        // Use exponential notation if number is too large/small for fixed precision
-                        if num.abs() >= 10_f64.powi(prec as i32) || (num.abs() < 1.0 && num != 0.0)
-                        {
-                            format!("{:.precision$e}", num, precision = prec.saturating_sub(1))
-                        } else {
-                            format!("{:.precision$}", num, precision = prec.saturating_sub(1))
-                        }
-                    } else {
-                        num.to_string()
-                    };
-                    Ok(Value::str(formatted))
-                }
-            }
+            "builtin:NumberPrototypeToPrecision" => self.format_number_prototype(
+                module,
+                NumberFormat::Precision,
+                self.arg_or_undefined(args, 0)?,
+                self.arg_or_undefined(args, 1)?,
+            ),
 
             // Removed duplicate ArrayPrototypeKeys - implementation at line ~11907 uses proper iterator semantics
             "builtin:WeakMapPrototypeHas" => {
@@ -17505,32 +17419,8 @@ impl InterpreterCore {
             }
 
             "builtin:NumberPrototypeValueOf" => {
-                // Number.prototype.valueOf() implementation
-                let this_val = self.read_reg(args.start)?;
-
-                match this_val {
-                    Value::Int(n) => Ok(Value::Int(n)),
-                    Value::Float(f) => Ok(Value::Float(f)),
-                    Value::Object(obj_id) => {
-                        // A Number wrapper's [[NumberData]] (bd-9vouw.73).
-                        if let Some(number @ (Value::Int(_) | Value::Float(_))) =
-                            self.primitive_wrapper_value(obj_id).cloned()
-                        {
-                            if let Some(label) = self.object_mutation_labels.get(&obj_id).cloned()
-                                && label != Label::Public
-                            {
-                                self.join_into_pending_hostcall_result_label(Some(label))?;
-                            }
-                            return Ok(number);
-                        }
-                        // Not a Number object, return NaN
-                        Ok(Value::Float(Float64::new(f64::NAN)))
-                    }
-                    _ => {
-                        // Primitive numbers return themselves, others return NaN
-                        Ok(Value::Float(Float64::new(f64::NAN)))
-                    }
-                }
+                let receiver = self.arg_or_undefined(args, 0)?;
+                self.number_primitive_value(&receiver)
             }
 
             // Removed duplicate ArrayPrototypeEntries - implementation at line ~11841 uses proper iterator semantics

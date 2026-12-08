@@ -1945,6 +1945,7 @@ impl InterpreterCore {
                     primitive_value,
                     // A brand name: no references.
                     brand: _,
+                    error_data: _,
                     private_elements,
                     // String keys and well-known Symbols: no references.
                     deleted_virtual_keys: _,

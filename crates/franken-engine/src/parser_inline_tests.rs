@@ -1046,6 +1046,52 @@ fn const_declaration_without_initializer_is_rejected() {
 }
 
 #[test]
+fn variable_declarators_preserve_initializers_after_nested_literals() {
+    let parser = CanonicalEs2020Parser;
+    for source in [
+        "const {[`{`]: x} = input, tail = 1;",
+        "var [x = `[`] = input, tail = 1;",
+    ] {
+        let tree = parser.parse(source, ParseGoal::Script).expect(source);
+        let Statement::VariableDeclaration(decl) = &tree.body[0] else {
+            panic!("expected a declaration");
+        };
+        assert_eq!(decl.declarations.len(), 2);
+        assert!(matches!(
+            &decl.declarations[0].initializer,
+            Some(Expression::Identifier(name)) if name == "input"
+        ));
+        assert_eq!(decl.declarations[1].name(), Some("tail"));
+    }
+}
+
+#[test]
+fn declarations_require_complete_bindings_and_pattern_initializers() {
+    let parser = CanonicalEs2020Parser;
+    for source in [
+        "var ,x;",
+        "var x,;",
+        "let x = 1,, y = 2;",
+        "const x = 1,;",
+        "var ...x = source;",
+        "var {x};",
+        "let [x];",
+        "for (var [x]; test; step) {}",
+    ] {
+        let err = parser.parse(source, ParseGoal::Script).expect_err(source);
+        assert_eq!(err.code, ParseErrorCode::InvalidSyntax, "{source}: {err}");
+    }
+    for source in [
+        "var x, y; let a, b;",
+        "for (let [head] of items) {}",
+        "for (var {length} in items) {}",
+        "for (let [head] = items; head; head--) {}",
+    ] {
+        parser.parse(source, ParseGoal::Script).expect(source);
+    }
+}
+
+#[test]
 fn var_declaration_missing_binding_is_rejected() {
     let parser = CanonicalEs2020Parser;
     let err = parser
@@ -1667,6 +1713,62 @@ fn object_destructuring_with_rest_accepted() {
         }
     } else {
         panic!("expected variable declaration");
+    }
+}
+
+#[test]
+fn computed_binding_keys_preserve_nested_expressions() {
+    let parser = CanonicalEs2020Parser;
+    let tree = parser
+        .parse(
+            "const {[keys[i++]]: value, [']']: bracket, ...rest} = input;",
+            ParseGoal::Script,
+        )
+        .expect("computed object binding keys");
+    let Statement::VariableDeclaration(decl) = &tree.body[0] else {
+        panic!("expected a declaration");
+    };
+    let BindingPattern::ObjectPattern(props) = &decl.declarations[0].pattern else {
+        panic!("expected an object binding pattern");
+    };
+    assert_eq!(props.len(), 3);
+    assert!(props[0].computed);
+    assert!(matches!(
+        &props[0].key,
+        Expression::Member { object, property, computed: true, .. }
+            if matches!(object.as_ref(), Expression::Identifier(name) if name == "keys")
+                && matches!(property.as_ref(), Expression::Assignment {
+                    operator: AssignmentOperator::PostIncrementAssign, ..
+                })
+    ));
+    assert!(props[1].computed);
+    assert_eq!(props[1].key, Expression::StringLiteral("]".into()));
+    assert!(matches!(&props[2].value, BindingPattern::Rest(_)));
+}
+
+#[test]
+fn object_binding_requires_named_properties_and_a_final_rest_identifier() {
+    let parser = CanonicalEs2020Parser;
+    for source in [
+        "let {,x} = input;",
+        "let {x,,y} = input;",
+        "const {...rest,} = input;",
+        "const {...{x}} = input;",
+        "const {...rest = fallback} = input;",
+        "function f({x: ...rest}) {}",
+        "function f({[x]}) {}",
+        "for (const {[key]: ...rest} of items) {}",
+    ] {
+        let err = parser.parse(source, ParseGoal::Script).expect_err(source);
+        assert_eq!(err.code, ParseErrorCode::InvalidSyntax, "{source}: {err}");
+    }
+    for source in [
+        "const {x,} = input;",
+        "let {x = 1, y: [first, , ...others], ...rest} = input;",
+        "function f({[keys[i]]: {x}, ...rest}) {}",
+        "for (const {[keys[i]]: value} of items) {}",
+    ] {
+        parser.parse(source, ParseGoal::Script).expect(source);
     }
 }
 
@@ -6832,6 +6934,62 @@ fn try_catch_statement() {
 }
 
 #[test]
+fn catch_parameters_use_decoded_names_and_a_private_destructuring_temporary() {
+    let tree = parse_script(r"try {} catch (\u0065) { e; }");
+    let Statement::TryCatch(stmt) = &tree.body[0] else {
+        panic!("expected a try statement");
+    };
+    assert_eq!(
+        stmt.handler.as_ref().unwrap().parameter.as_deref(),
+        Some("e")
+    );
+
+    let tree = parse_script("try {} catch ({x}) { let __catch_parameter = x; }");
+    let Statement::TryCatch(stmt) = &tree.body[0] else {
+        panic!("expected a try statement");
+    };
+    let handler = stmt.handler.as_ref().unwrap();
+    let temporary = handler.parameter.as_deref().unwrap();
+    let declaration = format!("var {temporary} = 1;");
+    assert!(
+        CanonicalEs2020Parser
+            .parse(declaration.as_str(), ParseGoal::Script)
+            .is_err()
+    );
+    let Statement::VariableDeclaration(decl) = &handler.body.body[0] else {
+        panic!("expected the catch pattern initializer");
+    };
+    assert_eq!(decl.declarations[0].pattern.binding_names(), ["x"]);
+    assert_eq!(
+        decl.declarations[0].initializer,
+        Some(Expression::Identifier(temporary.to_string()))
+    );
+}
+
+#[test]
+fn catch_binding_early_errors_cover_the_pattern_and_block_declarations() {
+    let parser = CanonicalEs2020Parser;
+    for source in [
+        "try {} catch (...x) {}",
+        "try {} catch (x = 1) {}",
+        "try {} catch ({x, y: x}) {}",
+        "try {} catch ([x]) { let x; }",
+        "try {} catch ({x}) { if (true) { var x; } }",
+        r"try {} catch (\u0065) { let e; }",
+    ] {
+        let err = parser.parse(source, ParseGoal::Script).expect_err(source);
+        assert_eq!(err.code, ParseErrorCode::InvalidSyntax, "{source}: {err}");
+    }
+    for source in [
+        "try {} catch (__catch_parameter) { var __catch_parameter; }",
+        "try {} catch ({x}) { { let x; } }",
+        "try {} catch ([x = 1]) { var y; }",
+    ] {
+        parser.parse(source, ParseGoal::Script).expect(source);
+    }
+}
+
+#[test]
 fn try_catch_without_binding() {
     let tree = parse_script("try { x } catch { y }");
     match &tree.body[0] {
@@ -7628,6 +7786,11 @@ fn for_in_of_destructuring_heads_take_member_targets_only_when_valid() {
             .unwrap_or_else(|error| panic!("{source}: {error}"));
     }
     for source in [
+        "for (...x of []) ;",
+        "for (var ...x in {}) ;",
+        "for (const ...x of []) ;",
+        "for (flag ? a : b of []) ;",
+        "for (a => a.x of []) ;",
         "for ([...x = 1] of []) ;",
         "var o = {}; for ([...o.x = 1] of []) ;",
         "var o = {}; for ([o.a, ...o.b,] of []) ;",
@@ -7639,6 +7802,32 @@ fn for_in_of_destructuring_heads_take_member_targets_only_when_valid() {
             "{source} must be rejected"
         );
     }
+}
+
+#[test]
+fn member_loop_head_uses_an_unspellable_binding_for_the_iteration_value() {
+    let tree = parse_script("for (out.value of __franken_for_target) { use(__franken_for_target); }");
+    let Statement::ForOf(stmt) = &tree.body[0] else {
+        panic!("expected for-of");
+    };
+    let name = stmt.binding.as_identifier().unwrap();
+    assert_ne!(name, "__franken_for_target");
+    assert!(
+        CanonicalEs2020Parser
+            .parse(format!("var {name};").as_str(), ParseGoal::Script)
+            .is_err()
+    );
+    assert_eq!(stmt.iterable, Expression::Identifier("__franken_for_target".into()));
+    let Statement::Block(block) = stmt.body.as_ref() else {
+        panic!("expected iteration body");
+    };
+    let Statement::Expression(statement) = &block.body[0] else {
+        panic!("expected target assignment");
+    };
+    let Expression::Assignment { right, .. } = &statement.expression else {
+        panic!("expected assignment");
+    };
+    assert_eq!(right.as_ref(), &Expression::Identifier(name.into()));
 }
 
 #[test]

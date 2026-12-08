@@ -2719,7 +2719,7 @@ fn previous_line_ends_expression(text: &str) -> bool {
         return true;
     }
     if let Some(kind) = parse_variable_declaration_kind(body) {
-        return split_var_declarator_segments(&body[kind.as_str().len()..])
+        return split_top_level_commas(&body[kind.as_str().len()..])
             .last()
             .is_some_and(|last| split_var_declarator_assignment(last).1.is_some());
     }
@@ -6727,95 +6727,98 @@ fn parse_object_binding_pattern(
 
     let segments = split_pattern_elements(inner);
     let mut properties = Vec::with_capacity(segments.len());
-    let mut seen_rest = false;
-
-    for segment in &segments {
+    for (index, segment) in segments.iter().enumerate() {
         let seg = segment.trim();
-
-        if seen_rest {
-            return Err(ParseError::new(
-                ParseErrorCode::InvalidSyntax,
-                "rest element must be the absolute last property in object pattern (no trailing commas allowed)",
-                context.source_label.to_string(),
-                Some(span.clone()),
+        if seg.is_empty() {
+            return Err(invalid_syntax_error(
+                "object binding patterns cannot contain an elision",
+                span,
+                context,
             ));
         }
 
-        if seg.is_empty() {
-            continue;
-        }
-
-        // Rest element in object pattern: `...rest`
         if let Some(rest_src) = seg.strip_prefix("...") {
-            seen_rest = true;
-            let inner_pat = parse_binding_pattern(rest_src.trim(), span, context)?;
-            properties.push(ObjectPatternProperty {
-                key: Expression::Identifier(rest_src.trim().to_string()),
-                value: BindingPattern::Rest(Box::new(inner_pat)),
-                computed: false,
-                shorthand: false,
-            });
-            continue;
-        }
-
-        // Computed key: `[expr]: pattern`
-        if seg.starts_with('[')
-            && let Some(bracket_end) = seg.find(']')
-        {
-            let key_src = &seg[1..bracket_end];
-            let after_bracket = seg[bracket_end + 1..].trim();
-            if let Some(value_src) = after_bracket.strip_prefix(':') {
-                let key = parse_expression(key_src.trim(), span, context, 1)?;
-                let value = parse_binding_pattern(value_src.trim(), span, context)?;
-                properties.push(ObjectPatternProperty {
-                    key,
-                    value,
-                    computed: true,
-                    shorthand: false,
-                });
-                continue;
-            }
-        }
-
-        // Key-value: `key: pattern` or shorthand: `key` or `key = default`
-        if let Some(colon_pos) = find_top_level_colon_in_pattern(seg) {
-            let key_src = seg[..colon_pos].trim();
-            let value_src = seg[colon_pos + 1..].trim();
-            // A property name is never a private name: `{ #x: x } = this`
-            // is a SyntaxError (bd-9vouw.398).
-            if key_src.starts_with('#') {
+            if index + 1 != segments.len() || inner.ends_with(',') {
                 return Err(invalid_syntax_error(
-                    "a private name cannot be a destructuring key",
+                    "rest element must be the absolute last property in object pattern (no trailing commas allowed)",
                     span,
                     context,
                 ));
             }
-            let key = parse_contextual_static_property_key(
-                key_src,
-                span,
-                context,
-                legacy_decimal_escape_mode(context),
-                "object-binding",
-            )?;
+            let rest = parse_binding_pattern(rest_src.trim(), span, context)?;
+            let BindingPattern::Identifier(name) = &rest else {
+                return Err(invalid_syntax_error(
+                    "an object binding rest property requires a binding identifier",
+                    span,
+                    context,
+                ));
+            };
+            properties.push(ObjectPatternProperty {
+                key: Expression::Identifier(name.clone()),
+                value: BindingPattern::Rest(Box::new(rest)),
+                computed: false,
+                shorthand: false,
+            });
+            continue;
+        }
+
+        if let Some(colon_pos) = find_top_level_colon_in_pattern(seg) {
+            let key_src = seg[..colon_pos].trim();
+            let value_src = seg[colon_pos + 1..].trim();
+            let computed = key_src.starts_with('[');
+            let key = if computed {
+                // Nested subscripts and quoted ']' belong to the key expression.
+                let Some((expression, "")) = extract_balanced(key_src, '[', ']') else {
+                    return Err(invalid_syntax_error(
+                        "invalid computed binding key",
+                        span,
+                        context,
+                    ));
+                };
+                parse_expression(expression.trim(), span, context, 1)?
+            } else {
+                // A property name is never a private name (bd-9vouw.398).
+                if key_src.starts_with('#') {
+                    return Err(invalid_syntax_error(
+                        "a private name cannot be a destructuring key",
+                        span,
+                        context,
+                    ));
+                }
+                parse_contextual_static_property_key(
+                    key_src,
+                    span,
+                    context,
+                    legacy_decimal_escape_mode(context),
+                    "object-binding",
+                )?
+            };
+            if value_src.starts_with("...") {
+                return Err(invalid_syntax_error(
+                    "a named binding property cannot have a rest target",
+                    span,
+                    context,
+                ));
+            }
             let value = parse_binding_pattern(value_src, span, context)?;
             properties.push(ObjectPatternProperty {
                 key,
                 value,
-                computed: false,
+                computed,
                 shorthand: false,
             });
         } else {
-            // Shorthand: `x` or `x = default`
+            // A shorthand property binds a single name, with an optional default.
             let value = parse_binding_pattern(seg, span, context)?;
-            let key_name = match &value {
-                BindingPattern::Identifier(n) => n.clone(),
-                BindingPattern::AssignmentPattern { left, .. } => {
-                    left.as_identifier().unwrap_or("").to_string()
-                }
-                _ => seg.to_string(),
-            };
+            let name = match &value {
+                BindingPattern::AssignmentPattern { left, .. } => left.as_identifier(),
+                other => other.as_identifier(),
+            }
+            .ok_or_else(|| {
+                invalid_syntax_error("expected a shorthand binding identifier", span, context)
+            })?;
             properties.push(ObjectPatternProperty {
-                key: Expression::Identifier(key_name),
+                key: Expression::Identifier(name.to_string()),
                 value,
                 computed: false,
                 shorthand: true,
@@ -7062,20 +7065,18 @@ fn parse_variable_declaration(
         ));
     }
 
-    let declarator_segments = split_var_declarator_segments(body);
-    if declarator_segments.is_empty() {
-        return Err(ParseError::new(
-            ParseErrorCode::InvalidSyntax,
-            format!("{keyword} declaration must include at least one binding"),
-            context.source_label.to_string(),
-            Some(span),
-        ));
-    }
-
+    let declarator_segments = split_top_level_commas(body);
     let mut declarations = Vec::with_capacity(declarator_segments.len());
     for declarator in declarator_segments {
         let (name_raw, initializer_raw) = split_var_declarator_assignment(declarator);
         let name = name_raw.trim();
+        if name.starts_with("...") {
+            return Err(invalid_syntax_error(
+                "a variable declarator cannot be a rest element",
+                &span,
+                context,
+            ));
+        }
         let pattern = parse_binding_pattern(name, &span, context)?;
         reject_let_lexical_binding(&pattern, kind, &span, context)?;
 
@@ -7095,9 +7096,16 @@ fn parse_variable_declaration(
             None if kind == VariableDeclarationKind::Const => {
                 return Err(ParseError::new(
                     ParseErrorCode::InvalidSyntax,
-                    "const declarations must include an initializer in parser scaffold",
+                    "const declarations must include an initializer",
                     context.source_label.to_string(),
                     Some(span.clone()),
+                ));
+            }
+            None if !matches!(pattern, BindingPattern::Identifier(_)) => {
+                return Err(invalid_syntax_error(
+                    "a destructuring declaration requires an initializer",
+                    &span,
+                    context,
                 ));
             }
             None => None,
@@ -7117,66 +7125,14 @@ fn parse_variable_declaration(
     })
 }
 
-fn split_var_declarator_segments(source: &str) -> Vec<&str> {
-    // Shares the top-level comma splitter, so string and regex literals
-    // (`var r = /,/, n = 2;`) never split a declarator.
-    split_top_level_commas(source)
-        .into_iter()
-        .map(str::trim)
-        .filter(|segment| !segment.is_empty())
-        .collect()
-}
-
 fn split_var_declarator_assignment(segment: &str) -> (&str, Option<&str>) {
-    let mut in_quote: Option<char> = None;
-    let mut escaped = false;
-    let mut paren_depth = 0usize;
-    let mut bracket_depth = 0usize;
-    let mut brace_depth = 0usize;
-
-    for (index, ch) in segment.char_indices() {
-        if let Some(quote) = in_quote {
-            if escaped {
-                escaped = false;
-                continue;
-            }
-            if ch == '\\' {
-                escaped = true;
-                continue;
-            }
-            if ch == quote {
-                in_quote = None;
-            }
-            continue;
-        }
-
-        match ch {
-            '\'' | '"' => in_quote = Some(ch),
-            '(' => paren_depth = paren_depth.saturating_add(1),
-            ')' => paren_depth = paren_depth.saturating_sub(1),
-            '[' => bracket_depth = bracket_depth.saturating_add(1),
-            ']' => bracket_depth = bracket_depth.saturating_sub(1),
-            '{' => brace_depth = brace_depth.saturating_add(1),
-            '}' => brace_depth = brace_depth.saturating_sub(1),
-            '=' if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 => {
-                let prev = segment[..index].chars().next_back();
-                let next = segment[index.saturating_add(ch.len_utf8())..]
-                    .chars()
-                    .next();
-                let part_of_comparison =
-                    matches!(prev, Some('=') | Some('!') | Some('<') | Some('>'))
-                        || matches!(next, Some('='));
-                if part_of_comparison {
-                    continue;
-                }
-                let rhs_start = index.saturating_add(ch.len_utf8());
-                return (&segment[..index], Some(&segment[rhs_start..]));
-            }
-            _ => {}
-        }
+    // A pattern can contain nested defaults, regexes, and template literals.
+    // Only the assignment after the complete binding starts its initializer.
+    if let Some(index) = find_top_level_eq(segment) {
+        (&segment[..index], Some(&segment[index + 1..]))
+    } else {
+        (segment, None)
     }
-
-    (segment, None)
 }
 
 fn parse_expression(
@@ -15714,8 +15670,8 @@ fn try_parse_for_in_of(
         // has none keeps its own binding error (an early error such as
         // `[...x = 1]`).
         Err(error) if binding_kind.is_none() && split_for_header(header).is_none() => {
-            let target = format!("{lhs} = {FOR_IN_OF_TARGET_BINDING}");
-            let assign = if lhs.starts_with(['[', '{']) {
+            let target = format!("{lhs} = 0");
+            let mut assign = if lhs.starts_with(['[', '{']) {
                 match parse_expression(&target, span, context, 1) {
                     Ok(assign) if destructuring_assignment_has_member_target(&assign) => assign,
                     // A member of a literal (`for ([let][1] in o)`, sloppy):
@@ -15742,6 +15698,16 @@ fn try_parse_for_in_of(
             } else {
                 parse_expression(&target, span, context, 1)?
             };
+            let Expression::Assignment {
+                operator: AssignmentOperator::Assign,
+                right,
+                ..
+            } = &mut assign
+            else {
+                return Err(invalid_syntax_error("invalid loop assignment target", span, context));
+            };
+            // Only the parser can name the cell holding this iteration's value.
+            **right = Expression::Identifier(FOR_IN_OF_TARGET_BINDING.to_string());
             let binding = BindingPattern::Identifier(FOR_IN_OF_TARGET_BINDING.to_string());
             let body_src = rest.trim();
             reject_declaration_in_statement_position(
@@ -15778,6 +15744,13 @@ fn try_parse_for_in_of(
         Err(error) if split_for_header(header).is_none() => return Err(error),
         Err(_) => return Ok(None),
     };
+    if matches!(binding, BindingPattern::Rest(_)) {
+        return Err(invalid_syntax_error(
+            "a loop head cannot be a rest element",
+            span,
+            context,
+        ));
+    }
     if let Some(kind) = binding_kind {
         reject_let_lexical_binding(&binding, kind, span, context)?;
         // ES2020 13.7.5.1: a for-in/of declaration has no initializer, save
@@ -15827,7 +15800,7 @@ fn try_parse_for_in_of(
 
 /// The per-iteration binding of a for-in/of loop whose head is a member
 /// target; see `try_parse_for_in_of`.
-const FOR_IN_OF_TARGET_BINDING: &str = "__franken_for_target";
+const FOR_IN_OF_TARGET_BINDING: &str = "<for-in-of-target>";
 
 fn for_in_of_statement(
     keyword: &str,
@@ -16402,11 +16375,9 @@ fn parse_throw_statement(
     Ok(Statement::Throw(ThrowStatement { argument, span }))
 }
 
-/// Synthetic parameter of a catch clause whose parameter is a destructuring
-/// pattern; the block's first statement destructures it. Like the `__seq_*`
-/// parameters it shadows a same-named outer binding inside the block only.
-/// The lowering keeps it lexical (bd-9vouw.253).
-pub(crate) const CATCH_PATTERN_PARAMETER: &str = "__catch_parameter";
+/// Holds the thrown value until the catch pattern is initialized. The name
+/// cannot be spelled as a source BindingIdentifier or IdentifierReference.
+pub(crate) const CATCH_PATTERN_PARAMETER: &str = "<catch-pattern>";
 
 fn parse_try_catch_statement(
     statement: &str,
@@ -16462,16 +16433,23 @@ fn parse_try_catch_statement(
                 ));
             }
             match parse_binding_pattern(parameter, &span, context)? {
-                BindingPattern::Identifier(_) => (Some(parameter.to_string()), r),
-                // ES2020 13.15.7: `catch ({ m })` / `catch ([a, b])` bind the
-                // pattern's names from the thrown value (a TypeError for null
-                // or undefined). The clause binds a synthetic parameter and the
-                // block starts with `let <pattern> = <parameter>;`, which has
-                // the same scoping: a pattern name redeclared in the block is
-                // an early error either way (13.15.1).
-                _ => {
-                    destructured_parameter = Some(parameter);
+                BindingPattern::Identifier(name) => (Some(name), r),
+                pattern @ (BindingPattern::ObjectPattern(_) | BindingPattern::ArrayPattern(_)) => {
+                    reject_let_lexical_binding(
+                        &pattern,
+                        VariableDeclarationKind::Let,
+                        &span,
+                        context,
+                    )?;
+                    destructured_parameter = Some(pattern);
                     (Some(CATCH_PATTERN_PARAMETER.to_string()), r)
+                }
+                _ => {
+                    return Err(invalid_syntax_error(
+                        "catch requires a binding identifier or a destructuring pattern",
+                        &span,
+                        context,
+                    ));
                 }
             }
         } else {
@@ -16487,16 +16465,34 @@ fn parse_try_catch_statement(
             )
         })?;
         let mut catch_body = parse_body_statements(catch_inner, goal, &span, context)?;
-        if let Some(name) =
-            block_lexical_redeclaration(catch_body.iter(), context.strict_mode, param.as_deref())
-        {
+        let pattern_binding = destructured_parameter.map(|pattern| {
+            Statement::VariableDeclaration(VariableDeclaration {
+                kind: VariableDeclarationKind::Let,
+                declarations: vec![VariableDeclarator {
+                    pattern,
+                    initializer: Some(Expression::Identifier(CATCH_PATTERN_PARAMETER.to_string())),
+                    span: span.clone(),
+                }],
+                span: span.clone(),
+            })
+        });
+        if let Some(name) = block_lexical_redeclaration(
+            pattern_binding.iter().chain(catch_body.iter()),
+            context.strict_mode,
+            param.as_deref(),
+        ) {
             return Err(block_redeclaration_error(&name, &span, context));
         }
-        if let Some(pattern) = destructured_parameter {
-            let binding = format!("let {pattern} = {CATCH_PATTERN_PARAMETER};");
-            let mut prologue = parse_body_statements(&binding, goal, &span, context)?;
-            prologue.append(&mut catch_body);
-            catch_body = prologue;
+        if let Some(binding) = pattern_binding {
+            // The parameter is initialized before the catch block creates its
+            // own lexical environment. Its keys and defaults see outer names.
+            catch_body = vec![
+                binding,
+                Statement::Block(BlockStatement {
+                    body: catch_body,
+                    span: span.clone(),
+                }),
+            ];
         }
         (
             Some(CatchClause {

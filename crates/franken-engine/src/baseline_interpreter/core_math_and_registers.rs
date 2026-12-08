@@ -1,5 +1,13 @@
 use super::*;
 
+#[derive(Clone, Copy)]
+pub(super) enum NumberFormat {
+    Radix,
+    Fixed,
+    Precision,
+    Exponential,
+}
+
 /// Generalize Number::toString's shortest representation to a non-decimal
 /// radix (ES2020 20.1.3.6). Work with the exact binary64 rounding interval:
 /// floating-point digit extraction loses the low digits of large integers,
@@ -519,14 +527,74 @@ impl InterpreterCore {
         Ok(Value::Float(Float64::new(normalized)))
     }
 
-    pub(super) fn optional_number_hostcall_integer_arg(
-        &self,
-        args: RegRange,
-        index: u32,
-    ) -> Result<Option<i64>, InterpreterError> {
-        match self.builtin_arg(args, index)? {
-            Some(Value::Undefined) | None => Ok(None),
-            Some(value) => Ok(Some(Self::value_as_integer(&value))),
+    /// Both native calls and serialized hostcalls use the same receiver brand,
+    /// observable argument conversion and decimal rounding rules (ES 20.1.3).
+    pub(super) fn format_number_prototype(
+        &mut self,
+        module: Option<&Ir3Module>,
+        method: NumberFormat,
+        receiver: Value,
+        argument: Value,
+    ) -> Result<Value, InterpreterError> {
+        let number = self.this_number_value(&receiver)?;
+        let digits = if matches!(argument, Value::Undefined) {
+            None
+        } else {
+            let mut label = None;
+            let converted = self.builtin_argument_to_number(module, argument, &mut label)?;
+            self.join_into_pending_hostcall_result_label(label)?;
+            Some(Self::f64_as_integer(converted))
+        };
+
+        match method {
+            NumberFormat::Radix => {
+                let radix = digits.unwrap_or(10);
+                if !(2..=36).contains(&radix) {
+                    return Err(InterpreterError::RangeError {
+                        message: format!("toString() radix must be between 2 and 36 (got {radix})"),
+                    });
+                }
+                self.number_to_string_impl(number, radix as i32)
+                    .map(Value::str)
+            }
+            NumberFormat::Fixed => {
+                let digits = digits.unwrap_or(0);
+                if !(0..=100).contains(&digits) {
+                    return Err(InterpreterError::RangeError {
+                        message: format!(
+                            "toFixed() digits must be between 0 and 100 (got {digits})"
+                        ),
+                    });
+                }
+                Ok(Value::str(number_to_fixed_string(number, digits as usize)))
+            }
+            NumberFormat::Precision | NumberFormat::Exponential => {
+                let exponential = matches!(method, NumberFormat::Exponential);
+                // ToIntegerOrInfinity can throw even for a non-finite receiver,
+                // but these two methods check the numeric range only for finite x.
+                if !number.is_finite() || (!exponential && digits.is_none()) {
+                    return Ok(Value::str(Float64::new(number).to_string()));
+                }
+                let min = i64::from(!exponential);
+                if let Some(count) = digits
+                    && !(min..=100).contains(&count)
+                {
+                    let name = if exponential {
+                        "toExponential"
+                    } else {
+                        "toPrecision"
+                    };
+                    return Err(InterpreterError::RangeError {
+                        message: format!("{name}() argument must be between {min} and 100"),
+                    });
+                }
+                let significant = digits.map(|count| count as usize + usize::from(exponential));
+                Ok(Value::str(Self::format_number_significant(
+                    number,
+                    significant,
+                    exponential,
+                )))
+            }
         }
     }
 
@@ -1240,7 +1308,7 @@ impl InterpreterCore {
             // Both zero signs have the same public string representation.
             "0".to_string()
         } else if radix == 10 {
-            self.value_to_string(&js_number_to_value(number_val))
+            Float64::new(number_val).to_string()
         } else {
             // The exact interval uses at most 1083-bit intermediates and
             // returns at most 1077 ASCII bytes. Account a conservative bound
@@ -9457,8 +9525,14 @@ impl InterpreterCore {
                         expected: "function with property storage".to_string(),
                         got: "function without property storage".to_string(),
                     })?;
+                let custom_error_constructor = standard_name
+                    .is_some_and(|name| ERROR_PROTOTYPE_NAMES.contains(&name))
+                    && !matches!(new_target, Value::BuiltinFunction(target) if target == builtin);
                 self.mutate_heap(|heap| {
                     if let Some(object) = heap.get_mut(backing.0 as usize) {
+                        if custom_error_constructor && object.error_data().is_some() {
+                            object.rare_mut().error_data = Some(NativeErrorKind::Other);
+                        }
                         object.prototype = Some(prototype);
                     }
                 });
@@ -11761,6 +11835,11 @@ impl InterpreterCore {
 
         while let Some(object_id) = current {
             if let Some(name) = prototype_names.get(&object_id) {
+                // Inheriting Error.prototype through an ordinary constructor does
+                // not execute Error(). Only an actual super() creates [[ErrorData]].
+                if ERROR_PROTOTYPE_NAMES.contains(&name.as_str()) {
+                    return Ok(None);
+                }
                 return Ok(Some(name.clone()));
             }
             if depth >= MAX_PROTOTYPE_CHAIN_DEPTH || !visited.insert(object_id) {
@@ -11816,11 +11895,18 @@ impl InterpreterCore {
         args: RegRange,
     ) -> Result<(), InterpreterError> {
         match builtin_name {
-            "AggregateError" => self.initialize_aggregate_error(module, object_id, args)?,
+            "AggregateError" => {
+                self.initialize_aggregate_error(module, object_id, args, NativeErrorKind::Other)?
+            }
             "Error" | "TypeError" | "RangeError" | "ReferenceError" | "SyntaxError"
             | "EvalError" | "URIError" => {
                 let (message, msg_label) = self.error_message_with_label_from_args(module, args)?;
-                self.initialize_error_object_with_label(object_id, message, &msg_label)?;
+                self.initialize_error_object_with_label(
+                    object_id,
+                    NativeErrorKind::Other,
+                    message,
+                    &msg_label,
+                )?;
                 self.install_error_cause(module, object_id, args)?;
                 if msg_label != Label::Public {
                     self.join_into_pending_hostcall_result_label(Some(msg_label))?;
@@ -14395,6 +14481,16 @@ impl InterpreterCore {
             depth += 1;
         }
         false
+    }
+
+    /// The intrinsic constructor that allocated a thrown Error, when known.
+    /// A guest's name, constructor property and mutable prototype are not
+    /// evidence of construction.
+    pub(super) fn thrown_builtin_error_name(&self, value: &Value) -> Option<&'static str> {
+        let Value::Object(id) = value else {
+            return None;
+        };
+        self.heap.get(id.0 as usize)?.error_data()?.intrinsic_name()
     }
 
     pub(super) fn chain_has_error_prototype(&self, object_id: ObjectId) -> bool {

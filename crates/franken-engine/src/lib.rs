@@ -1808,7 +1808,7 @@ impl JsEngine for QuickJsInspiredNativeEngine {
     }
 
     fn eval(&mut self, source: &str) -> EvalResult<EvalOutcome> {
-        let prepared = prepare_eval_source(source, "quickjs")?;
+        let prepared = prepare_eval_source(source, "quickjs", None)?;
         self.eval_prepared(prepared, RouteReason::DirectEngineInvocation)
     }
 }
@@ -1819,12 +1819,19 @@ impl JsEngine for V8InspiredNativeEngine {
     }
 
     fn eval(&mut self, source: &str) -> EvalResult<EvalOutcome> {
-        let prepared = prepare_eval_source(source, "v8")?;
+        let prepared = prepare_eval_source(source, "v8", None)?;
         self.eval_prepared(prepared, RouteReason::DirectEngineInvocation)
     }
 }
 
 impl QuickJsInspiredNativeEngine {
+    /// Evaluate a source whose script or module goal is supplied by its host.
+    #[allow(clippy::result_large_err)]
+    pub fn eval_with_goal(&mut self, source: &str, goal: ParseGoal) -> EvalResult<EvalOutcome> {
+        let prepared = prepare_eval_source(source, "quickjs", Some(goal))?;
+        self.eval_prepared(prepared, RouteReason::DirectEngineInvocation)
+    }
+
     #[allow(clippy::result_large_err)]
     fn eval_prepared(
         &mut self,
@@ -1861,6 +1868,13 @@ impl QuickJsInspiredNativeEngine {
 }
 
 impl V8InspiredNativeEngine {
+    /// Evaluate a source whose script or module goal is supplied by its host.
+    #[allow(clippy::result_large_err)]
+    pub fn eval_with_goal(&mut self, source: &str, goal: ParseGoal) -> EvalResult<EvalOutcome> {
+        let prepared = prepare_eval_source(source, "v8", Some(goal))?;
+        self.eval_prepared(prepared, RouteReason::DirectEngineInvocation)
+    }
+
     #[allow(clippy::result_large_err)]
     fn eval_prepared(
         &mut self,
@@ -2027,7 +2041,28 @@ impl HybridRouter {
     /// routed execution methods below.
     #[allow(clippy::result_large_err)]
     pub fn prepare_eval(source: &str) -> EvalResult<PreparedHybridEval> {
-        let prepared = prepare_eval_source(source, "hybrid")?;
+        Self::prepare_source_with_goal(source, None)
+    }
+
+    /// Prepare a script or module using the goal supplied by the embedding host.
+    #[allow(clippy::result_large_err)]
+    pub fn prepare_eval_with_goal(source: &str, goal: ParseGoal) -> EvalResult<PreparedHybridEval> {
+        Self::prepare_source_with_goal(source, Some(goal))
+    }
+
+    /// Evaluate a script or module using the host's goal and normal lane routing.
+    #[allow(clippy::result_large_err)]
+    pub fn eval_with_goal(&mut self, source: &str, goal: ParseGoal) -> EvalResult<EvalOutcome> {
+        let prepared = Self::prepare_eval_with_goal(source, goal)?;
+        self.eval_prepared(&prepared)
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn prepare_source_with_goal(
+        source: &str,
+        goal: Option<ParseGoal>,
+    ) -> EvalResult<PreparedHybridEval> {
+        let prepared = prepare_eval_source(source, "hybrid", goal)?;
         let route_reason = Self::classify_source_route(prepared.prepared_source.as_str());
         compile_prepared_eval_source(prepared, route_reason)
     }
@@ -2490,7 +2525,11 @@ pub struct PreparedHybridEval {
 }
 
 #[allow(clippy::result_large_err)]
-fn prepare_eval_source(source: &str, trace_scope: &str) -> EvalResult<PreparedEvalSource> {
+fn prepare_eval_source(
+    source: &str,
+    trace_scope: &str,
+    goal: Option<ParseGoal>,
+) -> EvalResult<PreparedEvalSource> {
     if source.trim().is_empty() {
         return Err(EvalError::empty_source());
     }
@@ -2520,8 +2559,10 @@ fn prepare_eval_source(source: &str, trace_scope: &str) -> EvalResult<PreparedEv
             policy_id.as_str(),
         )
     })?;
-    let (parse_goal, preparsed_syntax_tree) =
-        infer_parse_goal_with_tree(prepared.prepared_source.as_str());
+    let (parse_goal, preparsed_syntax_tree) = match goal {
+        Some(goal) => (goal, None),
+        None => infer_parse_goal_with_tree(&prepared.prepared_source),
+    };
     let typed_hostcall_annotations = prepared
         .normalization_output
         .as_ref()
@@ -2560,7 +2601,7 @@ fn eval_prepared_with_lane_and_dispatch_policy(
     budgets: EngineEvalBudgets,
     dispatch_policy: PreparedTierDispatchPolicy,
 ) -> EvalResult<EvalOutcome> {
-    let output = execute_prepared_eval(prepared, lane, budgets, dispatch_policy, false)?;
+    let output = execute_prepared_eval(prepared, lane, budgets, dispatch_policy, false, None)?;
     Ok(eval_outcome_from_native_output(prepared, lane, output))
 }
 
@@ -2571,7 +2612,7 @@ fn eval_prepared_with_lane_and_dispatch_policy_observation(
     budgets: EngineEvalBudgets,
     dispatch_policy: PreparedTierDispatchPolicy,
 ) -> EvalResult<PreparedTierDispatchObservation> {
-    let output = execute_prepared_eval(prepared, lane, budgets, dispatch_policy, true)?;
+    let output = execute_prepared_eval(prepared, lane, budgets, dispatch_policy, true, None)?;
     let tier_neutral_execution_artifact_sha256 = output
         .tier_neutral_execution_artifact_sha256
         .clone()
@@ -2634,31 +2675,121 @@ struct NativeEvalOutput {
     execution_duration_ns: Option<u64>,
 }
 
-#[allow(clippy::result_large_err)]
-fn compile_prepared_eval_source(
-    prepared: PreparedEvalSource,
-    route_reason: RouteReason,
-) -> EvalResult<PreparedHybridEval> {
-    let syntax_tree = match prepared.preparsed_syntax_tree {
-        Some(syntax_tree) => syntax_tree,
-        None => {
-            let parser = CanonicalEs2020Parser;
-            parser
-                .parse_with_options(
-                    prepared.prepared_source.as_str(),
-                    prepared.parse_goal,
-                    &ParserOptions::default(),
+/// An eval failure together with the ECMAScript exception kind, when the
+/// engine can establish it independently of guest-controlled diagnostic text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvalDiagnostic {
+    pub error: EvalError,
+    pub exception_name: Option<&'static str>,
+}
+
+impl From<EvalError> for Box<EvalDiagnostic> {
+    fn from(error: EvalError) -> Self {
+        Box::new(EvalDiagnostic {
+            error,
+            exception_name: None,
+        })
+    }
+}
+
+type EvalExceptionSink = std::sync::Arc<std::sync::OnceLock<&'static str>>;
+
+/// Evaluate through the trusted frontend and retain the identity of a known
+/// guest exception on failure. An omitted lane uses the usual hybrid routing.
+pub fn eval_with_diagnostics(
+    source: &str,
+    goal: Option<ParseGoal>,
+    lane: Option<LaneChoice>,
+) -> Result<EvalOutcome, Box<EvalDiagnostic>> {
+    let scope = match lane {
+        Some(LaneChoice::QuickJs) => "quickjs",
+        Some(LaneChoice::V8) => "v8",
+        None => "hybrid",
+    };
+    let source = prepare_eval_source(source, scope, goal)?;
+    let (lane, reason) = if let Some(lane) = lane {
+        (lane, RouteReason::DirectEngineInvocation)
+    } else {
+        let reason = HybridRouter::classify_source_route(&source.prepared_source);
+        let lane = match reason {
+            RouteReason::ContainsImportKeyword | RouteReason::ContainsAwaitKeyword => LaneChoice::V8,
+            RouteReason::DefaultQuickJsPath => LaneChoice::QuickJs,
+            RouteReason::DirectEngineInvocation => {
+                return Err(EvalError::new(
+                    EvalErrorCode::InvariantViolation,
+                    "router never emits direct route",
                 )
-                .map_err(map_parse_error)
-                .map_err(|error| {
-                    attach_eval_correlation(
-                        error,
-                        prepared.trace_id.as_str(),
-                        prepared.decision_id.as_str(),
-                        prepared.policy_id.as_str(),
-                    )
-                })?
-        }
+                .into());
+            }
+        };
+        (lane, reason)
+    };
+    let prepared = compile_prepared_eval_detailed(source, reason)?;
+    let captured = EvalExceptionSink::default();
+    let output = execute_prepared_eval(
+        &prepared,
+        lane,
+        EngineEvalBudgets::default(),
+        PreparedTierDispatchPolicy::Production,
+        false,
+        Some(captured.clone()),
+    )
+    .map_err(|error| {
+        Box::new(EvalDiagnostic {
+            error,
+            exception_name: captured.get().copied(),
+        })
+    })?;
+    Ok(eval_outcome_from_native_output(&prepared, lane, output))
+}
+
+/// Check ECMAScript grammar and static semantics without lowering or running
+/// the program. Supplying a goal avoids inference for host-selected modules.
+pub fn validate_javascript(
+    source: &str,
+    goal: Option<ParseGoal>,
+) -> Result<(), Box<EvalDiagnostic>> {
+    let (source, _) = ts_normalization::normalize_hashbang_for_es2020_parser(source);
+    // Empty and whitespace-only programs are valid ECMAScript. The eval
+    // interface separately rejects empty requests as an API-level error.
+    if source.len() as u64 <= ParserOptions::default().budget.max_source_bytes
+        && source.chars().all(|ch| {
+            (ch.is_whitespace() && ch != '\u{0085}') || ch == '\u{feff}'
+        })
+    {
+        return Ok(());
+    }
+    let (goal, tree) = match goal {
+        Some(goal) => (goal, None),
+        None => infer_parse_goal_with_tree(&source),
+    };
+    checked_syntax_tree(&source, goal, tree).map(|_| ())
+}
+
+fn checked_syntax_tree(
+    source: &str,
+    goal: ParseGoal,
+    tree: Option<ast::SyntaxTree>,
+) -> Result<ast::SyntaxTree, Box<EvalDiagnostic>> {
+    let syntax_tree = match tree {
+        Some(tree) => tree,
+        None => CanonicalEs2020Parser
+            .parse_with_options(source, goal, &ParserOptions::default())
+            .map_err(|error| {
+                let exception_name = matches!(
+                    error.code,
+                    ParseErrorCode::InvalidGoal
+                        | ParseErrorCode::StrictModeWithStatement
+                        | ParseErrorCode::AwaitOutsideAsync
+                        | ParseErrorCode::InvalidClassElementName
+                        | ParseErrorCode::InvalidSyntax
+                )
+                .then_some("SyntaxError");
+                Box::new(EvalDiagnostic {
+                    error: map_parse_error(error),
+                    exception_name,
+                })
+            })?,
     };
 
     // Static-semantics early errors (ES2020 §13.x-15.x EarlyErrors): enforce
@@ -2668,7 +2799,7 @@ fn compile_prepared_eval_source(
     // ReferenceError and `AssignmentToConst` -> TypeError) stay deferred to
     // runtime evaluation so unreachable/deferred branches do not fail early.
     let script_strict = syntax_tree.goal == ParseGoal::Module
-        || parser::source_has_use_strict_directive(&prepared.prepared_source, syntax_tree.goal);
+        || parser::source_has_use_strict_directive(source, syntax_tree.goal);
     if let Some(static_error) =
         static_semantics::analyze_with_strict_mode(&syntax_tree, script_strict)
             .errors
@@ -2686,13 +2817,40 @@ fn compile_prepared_eval_source(
             static_error.message,
             static_error.kind.diagnostic_code()
         ));
-        return Err(attach_eval_correlation(
-            eval_error,
-            prepared.trace_id.as_str(),
-            prepared.decision_id.as_str(),
-            prepared.policy_id.as_str(),
-        ));
+        return Err(Box::new(EvalDiagnostic {
+            error: eval_error,
+            exception_name: Some("SyntaxError"),
+        }));
     }
+    Ok(syntax_tree)
+}
+
+#[allow(clippy::result_large_err)]
+fn compile_prepared_eval_source(
+    prepared: PreparedEvalSource,
+    route_reason: RouteReason,
+) -> EvalResult<PreparedHybridEval> {
+    compile_prepared_eval_detailed(prepared, route_reason).map_err(|failure| failure.error)
+}
+
+fn compile_prepared_eval_detailed(
+    prepared: PreparedEvalSource,
+    route_reason: RouteReason,
+) -> Result<PreparedHybridEval, Box<EvalDiagnostic>> {
+    let syntax_tree = checked_syntax_tree(
+        &prepared.prepared_source,
+        prepared.parse_goal,
+        prepared.preparsed_syntax_tree,
+    )
+    .map_err(|mut failure| {
+        failure.error = attach_eval_correlation(
+            failure.error,
+            &prepared.trace_id,
+            &prepared.decision_id,
+            &prepared.policy_id,
+        );
+        failure
+    })?;
 
     // bd-xewby: a direct `QuickJsInspiredNativeEngine::eval` is a TRUSTED
     // top-level eval context, so it is granted the benign process-shape ambient
@@ -2758,9 +2916,10 @@ fn execute_prepared_eval(
     budgets: EngineEvalBudgets,
     dispatch_policy: PreparedTierDispatchPolicy,
     capture_tier_control_evidence: bool,
+    failure_sink: Option<EvalExceptionSink>,
 ) -> EvalResult<NativeEvalOutput> {
     let execution_started = capture_tier_control_evidence.then(std::time::Instant::now);
-    let lane_router = eval_lane_router_for_ir3(&prepared.ir3, budgets, lane)
+    let mut lane_router = eval_lane_router_for_ir3(&prepared.ir3, budgets, lane)
         .map_err(map_interpreter_error)
         .map_err(|error| {
             attach_eval_correlation(
@@ -2770,6 +2929,9 @@ fn execute_prepared_eval(
                 prepared.policy_id.as_str(),
             )
         })?;
+    if let Some(sink) = failure_sink {
+        lane_router.set_exception_name_sink(sink);
+    }
     let routed = match (dispatch_policy, prepared.compact_tier1.as_ref()) {
         (PreparedTierDispatchPolicy::Production, Some(compact_tier1)) => {
             debug_assert!(compact_tier1.compact_instruction_count() > 0);
@@ -3696,10 +3858,25 @@ mod tests {
     }
 
     #[test]
+    fn frontend_validation_distinguishes_syntax_errors_from_execution_and_resource_failures() {
+        let script = Some(ParseGoal::Script);
+        for source in ["throw new Error();", "while (true) {}", "0; x;", " \t\n"] {
+            validate_javascript(source, script).unwrap();
+        }
+        for source in ["let x; let x;", "export default 1;", "break;"] {
+            let failure = validate_javascript(source, script).unwrap_err();
+            assert_eq!(failure.exception_name, Some("SyntaxError"), "{source}");
+        }
+        validate_javascript("export default 1;", Some(ParseGoal::Module)).unwrap();
+        let oversized = "0;".repeat(600_000);
+        assert_eq!(validate_javascript(&oversized, script).unwrap_err().exception_name, None);
+    }
+
+    #[test]
     fn eval_ingestion_preserves_outer_whitespace_and_hashbang_position() {
-        let compact = prepare_eval_source("42;", "test").unwrap();
+        let compact = prepare_eval_source("42;", "test", None).unwrap();
         let source = "\n\t42; \r\n";
-        let padded = prepare_eval_source(source, "test").unwrap();
+        let padded = prepare_eval_source(source, "test", None).unwrap();
         assert_eq!(padded.prepared_source, source);
         assert_ne!(compact.trace_id, padded.trace_id);
         assert_ne!(
@@ -3712,12 +3889,12 @@ mod tests {
         );
 
         let hashbang = "#!/usr/bin/env node\n42;\n";
-        let prepared = prepare_eval_source(hashbang, "test").unwrap();
+        let prepared = prepare_eval_source(hashbang, "test", None).unwrap();
         assert!(prepared.source_ingestion.normalization_applied);
         assert_eq!(prepared.prepared_source.len(), hashbang.len());
         assert!(prepared.prepared_source.ends_with("\n42;\n"));
         let displaced = format!("\n{hashbang}");
-        let prepared = prepare_eval_source(&displaced, "test").unwrap();
+        let prepared = prepare_eval_source(&displaced, "test", None).unwrap();
         assert!(!prepared.source_ingestion.normalization_applied);
         assert_eq!(prepared.prepared_source, displaced);
     }

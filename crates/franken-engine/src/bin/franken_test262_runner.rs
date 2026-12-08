@@ -8,13 +8,15 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use chrono::{NaiveDate, Utc};
+use frankenengine_engine::ast::ParseGoal;
+use frankenengine_engine::baseline_interpreter::LaneChoice;
 use frankenengine_engine::test262_harness::Test262Harness;
 use frankenengine_engine::test262_release_gate::{
     Test262EvidenceCollector, Test262GateRunner, Test262HighWaterMark, Test262ObservedResult,
     Test262PinSet, Test262Profile, Test262RunnerConfig, Test262WaiverSet, next_high_water_mark,
 };
 use frankenengine_engine::{
-    EvalErrorClass, HybridRouter, JsEngine, QuickJsInspiredNativeEngine, V8InspiredNativeEngine,
+    EvalDiagnostic, EvalErrorClass, eval_with_diagnostics, validate_javascript,
 };
 use serde::{Deserialize, Serialize};
 
@@ -304,6 +306,8 @@ struct Test262CaseVector {
     source: String,
     expected_value: String,
     #[serde(default)]
+    parse_goal: Option<ParseGoal>,
+    #[serde(default)]
     runtime_lane: RuntimeLane,
     #[serde(default)]
     deterministic_seed: u64,
@@ -541,83 +545,33 @@ fn rerun_command_for_case(args: &CliArgs, test_id: &str) -> String {
     )
 }
 
-fn evaluate_case_vector(
-    case: &Test262CaseVector,
-) -> Result<String, Box<frankenengine_engine::EvalError>> {
-    match case.runtime_lane {
-        RuntimeLane::Hybrid => {
-            let mut router = HybridRouter::default();
-            router
-                .eval(case.source.as_str())
-                .map(|outcome| outcome.value)
-                .map_err(Box::new)
-        }
-        RuntimeLane::QuickJs => {
-            let mut engine = QuickJsInspiredNativeEngine;
-            engine
-                .eval(case.source.as_str())
-                .map(|outcome| outcome.value)
-                .map_err(Box::new)
-        }
-        RuntimeLane::V8 => {
-            let mut engine = V8InspiredNativeEngine;
-            engine
-                .eval(case.source.as_str())
-                .map(|outcome| outcome.value)
-                .map_err(Box::new)
-        }
-    }
+fn evaluate_case_vector(case: &Test262CaseVector) -> Result<String, Box<EvalDiagnostic>> {
+    let lane = match case.runtime_lane {
+        RuntimeLane::Hybrid => None,
+        RuntimeLane::QuickJs => Some(LaneChoice::QuickJs),
+        RuntimeLane::V8 => Some(LaneChoice::V8),
+    };
+    eval_with_diagnostics(&case.source, case.parse_goal, lane).map(|outcome| outcome.value)
 }
 
 fn negative_error_matches(
-    err: &frankenengine_engine::EvalError,
+    diagnostic: &EvalDiagnostic,
     expected_phase: Option<&str>,
     expected_error_type: &str,
 ) -> bool {
-    let class = err.class();
-    let phase_matches = match expected_phase {
+    if expected_error_type.is_empty() || diagnostic.exception_name != Some(expected_error_type) {
+        return false;
+    }
+    let class = diagnostic.error.class();
+    match expected_phase {
         Some("parse" | "early") => class == EvalErrorClass::Parse,
         Some("resolution") => class == EvalErrorClass::Resolution,
         Some("runtime") => class == EvalErrorClass::Runtime,
-        Some(_) => false,
         None => matches!(
             class,
             EvalErrorClass::Parse | EvalErrorClass::Resolution | EvalErrorClass::Runtime
         ),
-    };
-    if !phase_matches {
-        return false;
-    }
-    if expected_error_type.is_empty() {
-        return false;
-    }
-    if expected_error_type == "Error" {
-        return true;
-    }
-    let summary = &err.message;
-    if expected_error_type == "SyntaxError"
-        && (class == EvalErrorClass::Parse || summary.contains("SyntaxError"))
-    {
-        return true;
-    }
-    if summary.contains(expected_error_type) {
-        return true;
-    }
-    match expected_error_type {
-        "TypeError" => {
-            summary.contains("type error:") || summary.contains("assignment to constant variable")
-        }
-        "ReferenceError" => {
-            summary.contains("reference error:")
-                || summary.contains("before initialization (temporal dead zone)")
-                || summary.contains(" is not defined")
-        }
-        "RangeError" => {
-            summary.contains("range error:") || summary.contains("call stack overflow:")
-        }
-        "URIError" => summary.contains("uri error:"),
-        "EvalError" => summary.contains("eval error:"),
-        _ => false,
+        Some(_) => false,
     }
 }
 
@@ -626,17 +580,36 @@ fn execute_case_vector(
     rerun_command: String,
 ) -> (Test262ObservedResult, Test262CaseExecutionArtifact) {
     let start = Instant::now();
-    let eval_result = evaluate_case_vector(case);
-    let elapsed_us = start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
     let expected = case.expected_value.trim();
+    let negative = if expected == "PARSE_ERROR" {
+        Some((Some("parse"), "SyntaxError"))
+    } else if let Some(rest) = expected.strip_prefix("NEGATIVE:") {
+        // A malformed negative stays a negative and can never match a throw.
+        let (phase, name) = rest.split_once(':').unwrap_or((rest, ""));
+        Some((Some(phase), name))
+    } else {
+        expected.strip_prefix("THROW:").map(|name| (None, name))
+    };
+    let eval_result = if matches!(negative, Some((Some("parse" | "early"), _))) {
+        validate_javascript(&case.source, case.parse_goal).map(|()| None)
+    } else {
+        evaluate_case_vector(case).map(Some)
+    };
+    let elapsed_us = start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
 
     let (outcome, observed_value, error_class, error_code, error_detail) = match eval_result {
-        Ok(value) => {
+        Ok(None) => (
+            frankenengine_engine::test262_release_gate::Test262ObservedOutcome::Fail,
+            None,
+            Some("unexpected_completion".to_string()),
+            Some(FE_T262_UNEXPECTED_PASS.to_string()),
+            Some(format!(
+                "{FE_T262_UNEXPECTED_PASS}: expected negative `{expected}`, source passed frontend validation"
+            )),
+        ),
+        Ok(Some(value)) => {
             let trimmed_observed = value.trim().to_string();
-            if expected == "PARSE_ERROR"
-                || expected.starts_with("NEGATIVE:")
-                || expected.starts_with("THROW:")
-            {
+            if negative.is_some() {
                 (
                     frankenengine_engine::test262_release_gate::Test262ObservedOutcome::Fail,
                     Some(trimmed_observed.clone()),
@@ -667,21 +640,7 @@ fn execute_case_vector(
             }
         }
         Err(err) => {
-            let matched_negative = if expected == "PARSE_ERROR" {
-                negative_error_matches(&err, Some("parse"), "SyntaxError")
-            } else if let Some(rest) = expected.strip_prefix("NEGATIVE:") {
-                if let Some((phase, error_type)) = rest.split_once(':') {
-                    negative_error_matches(&err, Some(phase), error_type)
-                } else {
-                    false
-                }
-            } else if let Some(error_type) = expected.strip_prefix("THROW:") {
-                negative_error_matches(&err, None, error_type)
-            } else {
-                false
-            };
-
-            if matched_negative {
+            if negative.is_some_and(|(phase, name)| negative_error_matches(&err, phase, name)) {
                 (
                     frankenengine_engine::test262_release_gate::Test262ObservedOutcome::Pass,
                     Some(expected.to_string()),
@@ -693,9 +652,19 @@ fn execute_case_vector(
                 (
                     frankenengine_engine::test262_release_gate::Test262ObservedOutcome::Fail,
                     None,
-                    Some(err.class().stable_label().to_string()),
-                    Some(err.stable_namespace().to_string()),
-                    Some(err.diagnostic_summary()),
+                    Some(err.error.class().stable_label().to_string()),
+                    Some(err.error.stable_namespace().to_string()),
+                    Some(if negative.is_some() {
+                        format!(
+                            "expected {expected}, observed {} / {}: {}",
+                            err.error.class().stable_label(),
+                            err.exception_name
+                                .unwrap_or("no identified JavaScript error"),
+                            err.error.diagnostic_summary()
+                        )
+                    } else {
+                        err.error.diagnostic_summary()
+                    }),
                 )
             }
         }
@@ -763,6 +732,7 @@ fn vectors_from_suite(suite: &Path, args: &CliArgs) -> io::Result<Vec<Test262Cas
             es2020_clause: v.es2020_clause,
             source: v.source,
             expected_value: v.expected_value,
+            parse_goal: v.parse_goal,
             // The harness emits a free-form lane string; the runner picks the lane
             // by its own default (hybrid) and the gate records it per case.
             runtime_lane: RuntimeLane::default(),
@@ -1221,12 +1191,39 @@ mod tests {
     }
 
     #[test]
+    fn declared_goal_controls_all_lanes_and_legacy_vectors_keep_inference() {
+        let mut case: Test262CaseVector = serde_json::from_str(
+            r#"{"test_id":"goal","es2020_clause":"test","source":"with ({}) {} 42;","expected_value":"42"}"#,
+        ).unwrap();
+        assert_eq!(case.parse_goal, None);
+        for lane in [RuntimeLane::Hybrid, RuntimeLane::QuickJs, RuntimeLane::V8] {
+            case.runtime_lane = lane;
+            for goal in [None, Some(ParseGoal::Script)] {
+                case.parse_goal = goal;
+                assert_eq!(evaluate_case_vector(&case).unwrap(), "42");
+            }
+            case.parse_goal = Some(ParseGoal::Module);
+            assert_eq!(
+                evaluate_case_vector(&case).unwrap_err().error.class(),
+                EvalErrorClass::Parse
+            );
+        }
+        case.source = "export default 42;".into();
+        case.parse_goal = Some(ParseGoal::Script);
+        assert_eq!(
+            evaluate_case_vector(&case).unwrap_err().error.class(),
+            EvalErrorClass::Parse
+        );
+    }
+
+    #[test]
     fn execute_case_vector_passes_when_expected_value_matches() {
         let case = Test262CaseVector {
             test_id: "language/pass.js".to_string(),
             es2020_clause: "13.1".to_string(),
             source: "1 + 1;".to_string(),
             expected_value: "2".to_string(),
+            parse_goal: None,
             runtime_lane: RuntimeLane::Hybrid,
             deterministic_seed: 7,
             origin_commit: None,
@@ -1245,6 +1242,7 @@ mod tests {
             es2020_clause: "13.1".to_string(),
             source: "1 + 1;".to_string(),
             expected_value: "5".to_string(),
+            parse_goal: None,
             runtime_lane: RuntimeLane::Hybrid,
             deterministic_seed: 7,
             origin_commit: None,
@@ -1266,6 +1264,7 @@ mod tests {
             es2020_clause: "test".into(),
             source: "'NEGATIVE:runtime:TypeError';".into(),
             expected_value: "NEGATIVE:runtime:TypeError".into(),
+            parse_goal: None,
             runtime_lane: RuntimeLane::Hybrid,
             deterministic_seed: 1,
             origin_commit: None,
@@ -1280,55 +1279,124 @@ mod tests {
     }
 
     #[test]
-    fn negative_expectations_require_matching_language_phases() {
+    fn negative_expectations_require_exact_phase_and_exception_identity() {
         use frankenengine_engine::EvalError;
 
-        let parse = EvalError::parse_failure("SyntaxError");
-        let resolution = EvalError::resolution_failure("SyntaxError");
-        assert!(!negative_error_matches(
-            &parse,
-            Some("resolution"),
-            "SyntaxError"
-        ));
-        assert!(!negative_error_matches(
-            &resolution,
-            Some("runtime"),
-            "SyntaxError"
-        ));
-        assert!(negative_error_matches(
-            &resolution,
-            Some("resolution"),
-            "SyntaxError"
-        ));
-        assert!(!negative_error_matches(
-            &parse,
-            Some("unknown"),
-            "SyntaxError"
-        ));
-        assert!(!negative_error_matches(&parse, Some("parse"), ""));
-        for error in [
-            EvalError::policy_denied("TypeError"),
-            EvalError::capability_denied("TypeError"),
-            EvalError::invariant_violation("TypeError"),
-            EvalError::hostcall_fault("TypeError"),
-        ] {
-            assert!(!negative_error_matches(
-                &error,
+        let errors = [
+            (
+                EvalError::parse_failure("TypeError"),
+                Some("SyntaxError"),
+                Some("parse"),
+            ),
+            (
+                EvalError::resolution_failure("TypeError"),
+                Some("SyntaxError"),
+                Some("resolution"),
+            ),
+            (
+                EvalError::runtime_fault("TypeError"),
+                Some("Error"),
                 Some("runtime"),
-                "TypeError"
-            ));
-            assert!(!negative_error_matches(&error, None, "TypeError"));
+            ),
+            (
+                EvalError::runtime_fault("TypeError"),
+                Some("TypeError"),
+                Some("runtime"),
+            ),
+            (EvalError::runtime_fault("TypeError"), None, None),
+            (EvalError::parse_failure("SyntaxError"), None, None),
+            (EvalError::resolution_failure("SyntaxError"), None, None),
+            (EvalError::policy_denied("TypeError"), None, None),
+            (EvalError::capability_denied("TypeError"), None, None),
+            (EvalError::hostcall_fault("TypeError"), None, None),
+            (EvalError::invariant_violation("TypeError"), None, None),
+        ];
+        for (error, exception_name, observed_phase) in errors {
+            let diagnostic = EvalDiagnostic {
+                error,
+                exception_name,
+            };
+            for expected_type in ["SyntaxError", "TypeError", "Error", ""] {
+                for phase in [
+                    None,
+                    Some("parse"),
+                    Some("early"),
+                    Some("resolution"),
+                    Some("runtime"),
+                    Some("unknown"),
+                ] {
+                    let canonical_phase = if phase == Some("early") {
+                        Some("parse")
+                    } else {
+                        phase
+                    };
+                    let expected = Some(expected_type) == exception_name
+                        && (phase.is_none() || canonical_phase == observed_phase);
+                    assert_eq!(
+                        negative_error_matches(&diagnostic, phase, expected_type),
+                        expected,
+                        "observed {observed_phase:?}/{exception_name:?}, expected {phase:?}/{expected_type}"
+                    );
+                }
+            }
         }
-        let runtime = EvalError::runtime_fault("unrelated").with_correlation_ids(
-            "TypeError",
-            "decision",
-            "policy",
-        );
-        assert!(!negative_error_matches(
-            &runtime,
-            Some("runtime"),
-            "TypeError"
-        ));
+    }
+
+    #[test]
+    fn valid_frontend_negatives_stop_before_guest_execution() {
+        let mut case: Test262CaseVector = serde_json::from_str(
+            r#"{"test_id":"parse-negative","es2020_clause":"test","source":"throw new SyntaxError('body ran');","expected_value":"PARSE_ERROR"}"#,
+        ).unwrap();
+        for expected in [
+            "PARSE_ERROR",
+            "NEGATIVE:parse:SyntaxError",
+            "NEGATIVE:early:SyntaxError",
+        ] {
+            case.expected_value = expected.into();
+            let (observed, artifact) = execute_case_vector(&case, "rerun".into());
+            assert_eq!(observed.outcome, Test262ObservedOutcome::Fail);
+            assert_eq!(
+                artifact.error_code.as_deref(),
+                Some(FE_T262_UNEXPECTED_PASS)
+            );
+            assert!(artifact.observed_value.is_none());
+        }
+    }
+
+    #[test]
+    fn runtime_negatives_distinguish_error_objects_from_descriptions_on_all_lanes() {
+        let mut case: Test262CaseVector = serde_json::from_str(
+            r#"{"test_id":"negative","es2020_clause":"test","source":"","expected_value":"NEGATIVE:runtime:TypeError"}"#,
+        ).unwrap();
+        for lane in [RuntimeLane::Hybrid, RuntimeLane::QuickJs, RuntimeLane::V8] {
+            case.runtime_lane = lane;
+            for (source, expected) in [
+                (
+                    "throw new TypeError('ordinary message');",
+                    Test262ObservedOutcome::Pass,
+                ),
+                (
+                    "throw new Error('TypeError');",
+                    Test262ObservedOutcome::Fail,
+                ),
+                (
+                    "throw 'TypeError: ordinary message';",
+                    Test262ObservedOutcome::Fail,
+                ),
+                (
+                    "throw { name: 'TypeError', message: 'ordinary message' };",
+                    Test262ObservedOutcome::Fail,
+                ),
+                (
+                    "throw Object.create(TypeError.prototype);",
+                    Test262ObservedOutcome::Fail,
+                ),
+            ] {
+                case.source = source.into();
+                let (observed, _) = execute_case_vector(&case, "rerun".into());
+                assert_eq!(observed.outcome, expected, "{lane:?}: {source}");
+            }
+        }
     }
 
     #[test]
@@ -1338,6 +1406,7 @@ mod tests {
             es2020_clause: "12.8.3".to_string(),
             source: "const x = 40 + 2; x;".to_string(),
             expected_value: "TEST262_PASS".to_string(),
+            parse_goal: None,
             runtime_lane: RuntimeLane::Hybrid,
             deterministic_seed: 1,
             origin_commit: None,
@@ -1351,6 +1420,7 @@ mod tests {
             es2020_clause: "13.3.1.1".to_string(),
             source: "let x = 1; let x = 2;".to_string(),
             expected_value: "NEGATIVE:parse:SyntaxError".to_string(),
+            parse_goal: None,
             runtime_lane: RuntimeLane::Hybrid,
             deterministic_seed: 2,
             origin_commit: None,
@@ -1364,6 +1434,7 @@ mod tests {
             es2020_clause: "13.3.1.4".to_string(),
             source: "const c = 1; c = 2;".to_string(),
             expected_value: "NEGATIVE:runtime:TypeError".to_string(),
+            parse_goal: None,
             runtime_lane: RuntimeLane::Hybrid,
             deterministic_seed: 3,
             origin_commit: None,
@@ -1378,6 +1449,7 @@ mod tests {
             es2020_clause: "13.3.1.4".to_string(),
             source: "const c = 1; c = 2;".to_string(),
             expected_value: "NEGATIVE:runtime:Error".to_string(),
+            parse_goal: None,
             runtime_lane: RuntimeLane::Hybrid,
             deterministic_seed: 4,
             origin_commit: None,
@@ -1397,6 +1469,7 @@ mod tests {
             es2020_clause: "19.5.1".to_string(),
             source: "throw new Error('expected TypeError message');".to_string(),
             expected_value: "NEGATIVE:runtime:Error".to_string(),
+            parse_goal: None,
             runtime_lane: RuntimeLane::Hybrid,
             deterministic_seed: 5,
             origin_commit: None,

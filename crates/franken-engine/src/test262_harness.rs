@@ -20,6 +20,7 @@ use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::ast::ParseGoal;
 use crate::test262_release_gate::{ProfileDecision, Test262PinSet, Test262Profile};
 use serde::{Deserialize, Serialize};
 
@@ -81,6 +82,9 @@ pub struct Test262CaseVector {
     pub es2020_clause: String,
     pub source: String,
     pub expected_value: String,
+    /// Grammar selected by the suite. Historical vectors may omit the goal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parse_goal: Option<ParseGoal>,
     #[serde(default)]
     pub runtime_lane: String,
     #[serde(default)]
@@ -1125,7 +1129,13 @@ impl Test262Harness {
         test: &Test262TestCase,
         helpers: &mut BTreeMap<String, String>,
     ) -> Result<String, Test262HarnessError> {
-        if test.flags.iter().any(|f| f == "raw") {
+        // A parse/early negative is checked as a single source text. Helpers
+        // introduce declarations and can change whether that source parses.
+        let frontend_negative = match &test.negative {
+            Some(negative) => matches!(negative.phase.as_str(), "parse" | "early"),
+            None => test.expected_outcome == Test262ExpectedOutcome::ParseError,
+        };
+        if frontend_negative || test.flags.iter().any(|f| f == "raw") {
             return Ok(String::new());
         }
         const HOST_262_PRELUDE: &str = r#"var $262 = {
@@ -1234,6 +1244,11 @@ function $DONE(err) {
         let has_flag = |flag: &str| test.flags.iter().any(|f| f == flag);
         let is_raw = has_flag("raw");
         let is_module = has_flag("module");
+        let parse_goal = Some(if is_module {
+            ParseGoal::Module
+        } else {
+            ParseGoal::Script
+        });
         let only_strict = has_flag("onlyStrict");
         let no_strict = has_flag("noStrict");
 
@@ -1255,6 +1270,7 @@ function $DONE(err) {
                 es2020_clause: test.es_clause.clone(),
                 source: compose_source(false),
                 expected_value,
+                parse_goal,
                 runtime_lane: "hybrid".to_string(),
             }]
         } else if only_strict {
@@ -1265,6 +1281,7 @@ function $DONE(err) {
                 es2020_clause: test.es_clause.clone(),
                 source: compose_source(true),
                 expected_value,
+                parse_goal,
                 runtime_lane: "hybrid".to_string(),
             }]
         } else {
@@ -1277,6 +1294,7 @@ function $DONE(err) {
                     es2020_clause: test.es_clause.clone(),
                     source: compose_source(false),
                     expected_value: expected_value.clone(),
+                    parse_goal,
                     runtime_lane: "hybrid".to_string(),
                 },
                 Test262CaseVector {
@@ -1285,6 +1303,7 @@ function $DONE(err) {
                     es2020_clause: test.es_clause.clone(),
                     source: compose_source(true),
                     expected_value,
+                    parse_goal,
                     runtime_lane: "hybrid".to_string(),
                 },
             ]
@@ -1428,6 +1447,31 @@ mod tests {
     }
 
     #[test]
+    fn frontend_negatives_keep_the_test_source_and_strict_variant_without_loading_helpers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h = harness();
+        h.test262_path = tmp.path().to_owned();
+        let file = tmp.path().join("case.js");
+        for phase in ["parse", "early"] {
+            fs::write(
+                &file,
+                format!("/*---\nnegative:\n  phase: {phase}\n  type: SyntaxError\nincludes: [absent.js]\n---*/\nlet x; let x;"),
+            )
+            .unwrap();
+            let test = h.parse_test_file(&file, "case.js".into()).unwrap();
+            let source = test.source.clone();
+            let vectors = h.generate_case_vectors(&[test]).unwrap();
+            assert_eq!(vectors.len(), 2);
+            assert_eq!(vectors[0].source, source);
+            assert_eq!(vectors[1].source, format!("\"use strict\";\n{source}"));
+            assert_eq!(
+                vectors[0].expected_value,
+                format!("NEGATIVE:{phase}:SyntaxError")
+            );
+        }
+    }
+
+    #[test]
     fn fetches_a_historical_pin_and_preserves_existing_checkouts() {
         let tmp = tempfile::tempdir().unwrap();
         let origin = tmp.path().join("origin");
@@ -1505,6 +1549,14 @@ mod tests {
             cases.push(h.parse_test_file(&source, id.into()).unwrap());
         }
         let vectors = h.generate_case_vectors(&cases).unwrap();
+        for vector in &vectors {
+            let goal = if vector.test_id == "module.js" {
+                ParseGoal::Module
+            } else {
+                ParseGoal::Script
+            };
+            assert_eq!(vector.parse_goal, Some(goal), "{}", vector.test_id);
+        }
         let expected = vectors
             .iter()
             .map(|v| serde_json::to_string(v).unwrap())

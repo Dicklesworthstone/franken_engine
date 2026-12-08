@@ -130,14 +130,14 @@ pub(super) fn reference_binding_name(expression: &Expression) -> Option<&str> {
     }
 }
 
-/// `tree` with every `with` statement rewritten, or `None` when it has none.
-pub(super) fn rewrite_with_statements(
+/// Expand dynamic `with` scopes and one-time Annex B for-in initializers.
+pub(super) fn rewrite_with_and_for_in_initializers(
     tree: &SyntaxTree,
 ) -> Result<Option<SyntaxTree>, LoweringPipelineError> {
     if !tree
         .body
         .iter()
-        .any(|statement| WITH_SEARCH.in_statement(statement))
+        .any(|statement| EXPANSION_SEARCH.in_statement(statement))
     {
         return Ok(None);
     }
@@ -616,9 +616,14 @@ pub(super) struct Search {
     pub(super) expression: fn(&Expression) -> bool,
 }
 
-/// A `with` statement anywhere.
-const WITH_SEARCH: Search = Search {
-    statement: |statement| matches!(statement, Statement::With(_)),
+const EXPANSION_SEARCH: Search = Search {
+    statement: |statement| {
+        matches!(statement, Statement::With(_))
+            || matches!(statement, Statement::ForIn(loop_stmt)
+                if loop_stmt.binding_kind == Some(VariableDeclarationKind::Var)
+                    && matches!(&loop_stmt.binding, BindingPattern::AssignmentPattern { left, .. }
+                        if left.as_identifier().is_some()))
+    },
     expression: |_| false,
 };
 
@@ -873,8 +878,50 @@ struct Expander {
     next_id: u32,
 }
 
+/// Annex B evaluates `var x = init` before evaluating the enumerated
+/// object. Keep any loop labels on the iteration statement so a labeled
+/// continue still targets the loop after moving the initializer before it.
+fn expand_for_in_initializer(statement: &mut Statement) {
+    let span = *statement.span();
+    let mut iteration = &mut *statement;
+    while let Statement::Labeled(label) = iteration {
+        iteration = &mut label.body;
+    }
+    let Statement::ForIn(loop_stmt) = iteration else {
+        return;
+    };
+    if loop_stmt.binding_kind != Some(VariableDeclarationKind::Var) {
+        return;
+    }
+    let BindingPattern::AssignmentPattern { left, right } = &mut loop_stmt.binding else {
+        return;
+    };
+    let Some(name) = left.as_identifier() else {
+        return;
+    };
+    let initializer = std::mem::replace(right, Expression::UndefinedLiteral);
+    let declaration = declarator(name, Some(initializer), loop_stmt.span);
+    loop_stmt.binding = declaration.pattern.clone();
+    let prefix = Statement::VariableDeclaration(VariableDeclaration {
+        kind: VariableDeclarationKind::Var,
+        declarations: vec![declaration],
+        span: loop_stmt.span,
+    });
+    let labeled_loop = std::mem::replace(
+        statement,
+        Statement::Block(BlockStatement {
+            body: vec![prefix],
+            span,
+        }),
+    );
+    if let Statement::Block(block) = statement {
+        block.body.push(labeled_loop);
+    }
+}
+
 impl Walk for Expander {
     fn statement(&mut self, statement: &mut Statement) -> Outcome {
+        expand_for_in_initializer(statement);
         walk_statement(self, statement)?;
         if let Statement::With(with_statement) = statement {
             let id = self.next_id;
@@ -1357,12 +1404,9 @@ impl Rewriter<'_> {
         body: &mut Statement,
         span: SourceSpan,
     ) -> Outcome {
-        // Annex B's `for (var x = initializer in object)` evaluates its
-        // initializer once before enumeration, not as an element default.
-        // It was already refused here; keep that separate from destructuring.
         if matches!(binding, BindingPattern::AssignmentPattern { .. }) {
             return Err(unsupported(
-                "a for-in var initializer inside a with statement is not supported",
+                "invalid top-level assignment pattern in a loop head",
                 span,
             ));
         }
@@ -1728,7 +1772,7 @@ mod tests {
     fn contains_with(statements: &[Statement]) -> bool {
         statements
             .iter()
-            .any(|statement| WITH_SEARCH.in_statement(statement))
+            .any(|statement| EXPANSION_SEARCH.in_statement(statement))
     }
 
     #[test]
@@ -1779,7 +1823,7 @@ mod tests {
             expression: |expression| matches!(expression, Expression::Raw(_)),
         };
         let contains_raw = raw.in_expression(&expression);
-        let contains_with = WITH_SEARCH.in_expression(&expression);
+        let contains_with = EXPANSION_SEARCH.in_expression(&expression);
 
         // This regression exercises searching, not Rust's recursive Box drop.
         // Release the constructed chain iteratively before asserting results.
@@ -1798,9 +1842,42 @@ mod tests {
     }
 
     #[test]
+    fn a_labeled_for_in_initializer_precedes_the_entire_loop() {
+        let tree = parse("outer: inner: for (var key = init() in obj()) { continue outer; }");
+        let rewritten = rewrite_with_and_for_in_initializers(&tree)
+            .expect("rewrite")
+            .expect("has a for-in initializer");
+        let [Statement::Block(block)] = rewritten.body.as_slice() else {
+            panic!("initializer and labeled loop should share a block");
+        };
+        let [Statement::VariableDeclaration(vars), Statement::Labeled(outer)] = block.body.as_slice()
+        else {
+            panic!("initializer must precede both labels");
+        };
+        assert_eq!(vars.kind, VariableDeclarationKind::Var);
+        assert_eq!(vars.declarations[0].name(), Some("key"));
+        assert!(matches!(
+            &vars.declarations[0].initializer,
+            Some(Expression::Call { .. })
+        ));
+        let Statement::Labeled(inner) = &*outer.body else {
+            panic!("inner label");
+        };
+        let Statement::ForIn(iteration) = &*inner.body else {
+            panic!("labeled for-in");
+        };
+        assert_eq!(iteration.binding.as_identifier(), Some("key"));
+        assert!(!EXPANSION_SEARCH.in_statement(&rewritten.body[0]));
+    }
+
+    #[test]
     fn a_program_without_with_is_left_alone() {
         let tree = parse("var a = 1; function f(x) { return x + a; }");
-        assert!(rewrite_with_statements(&tree).expect("rewrite").is_none());
+        assert!(
+            rewrite_with_and_for_in_initializers(&tree)
+                .expect("rewrite")
+                .is_none()
+        );
     }
 
     #[test]
@@ -1808,7 +1885,7 @@ mod tests {
         let tree = parse(
             "var o = {a: 1}; function f() { with (o) { with ({b: 2}) { return a + b; } } } f();",
         );
-        let rewritten = rewrite_with_statements(&tree)
+        let rewritten = rewrite_with_and_for_in_initializers(&tree)
             .expect("rewrite")
             .expect("has with");
         assert!(!contains_with(&rewritten.body));
@@ -1817,7 +1894,7 @@ mod tests {
     #[test]
     fn declared_names_stay_static_and_free_names_go_through_the_object() {
         let tree = parse("with (o) { let a = 1; a + b; }");
-        let rewritten = rewrite_with_statements(&tree)
+        let rewritten = rewrite_with_and_for_in_initializers(&tree)
             .expect("rewrite")
             .expect("has with");
         let Statement::Block(block) = &rewritten.body[0] else {
@@ -1844,7 +1921,7 @@ mod tests {
     #[test]
     fn destructuring_var_hoists_every_bound_name_before_entering_the_object() {
         let tree = parse("with (o) { var {a, b: [c = 1, ...rest]} = p; }");
-        let rewritten = rewrite_with_statements(&tree)
+        let rewritten = rewrite_with_and_for_in_initializers(&tree)
             .expect("rewrite destructuring")
             .expect("has with");
         let Statement::Block(block) = &rewritten.body[0] else {

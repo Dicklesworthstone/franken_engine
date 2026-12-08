@@ -509,7 +509,7 @@ fn has_angle_assertion_syntax(source_label: &str) -> bool {
         .any(|extension| label.ends_with(extension))
 }
 
-fn normalize_hashbang_for_es2020_parser(source: &str) -> (String, bool) {
+pub(crate) fn normalize_hashbang_for_es2020_parser(source: &str) -> (String, bool) {
     let source_without_bom = source.strip_prefix('\u{feff}').unwrap_or(source);
     if !source_without_bom.starts_with("#!") {
         return (source.to_string(), false);

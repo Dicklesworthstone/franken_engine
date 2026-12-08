@@ -1,3 +1,4 @@
+use super::core_math_and_registers::NumberFormat;
 use super::*;
 
 /// A synchronous publication carries one value through a finite export graph.
@@ -731,35 +732,17 @@ impl InterpreterCore {
                 self.date_prototype_method(Some(module), &method, receiver, args)
             }
             BuiltinFunctionKind::NumberToPrecision | BuiltinFunctionKind::NumberToExponential => {
-                let exponential = builtin.kind == BuiltinFunctionKind::NumberToExponential;
-                let number = self.this_number_value(&receiver.unwrap_or(Value::Undefined))?;
-                let argument = self.builtin_number_arg(module, args, 0)?.unwrap_or(Value::Undefined);
-                // toPrecision(undefined) is ToString(x); toExponential(undefined)
-                // uses as many digits as needed to represent x uniquely.
-                let digits = (!matches!(argument, Value::Undefined))
-                    .then(|| Self::value_as_integer(&argument));
-                if !number.is_finite() || (digits.is_none() && !exponential) {
-                    return Ok(Value::str(self.value_to_string(&js_number_to_value(number))));
-                }
-                let (low, high) = if exponential { (0, 100) } else { (1, 100) };
-                if let Some(digits) = digits
-                    && !(low..=high).contains(&digits)
-                {
-                    return Err(InterpreterError::RangeError {
-                        message: format!(
-                            "{}() argument must be between {low} and {high}",
-                            if exponential { "toExponential" } else { "toPrecision" }
-                        ),
-                    });
-                }
-                let significant = digits.map(|digits| {
-                    usize::try_from(digits).unwrap_or(0) + usize::from(exponential)
-                });
-                Ok(Value::str(Self::format_number_significant(
-                    number,
-                    significant,
-                    exponential,
-                )))
+                let method = if builtin.kind == BuiltinFunctionKind::NumberToExponential {
+                    NumberFormat::Exponential
+                } else {
+                    NumberFormat::Precision
+                };
+                self.format_number_prototype(
+                    Some(module),
+                    method,
+                    receiver.unwrap_or(Value::Undefined),
+                    self.arg_or_undefined(args, 0)?,
+                )
             }
             BuiltinFunctionKind::ModuleCreateRequire => {
                 check_hostcall_capability_gate(self, "module_load", self.ip as u32)?;
@@ -1197,23 +1180,12 @@ impl InterpreterCore {
                 self.string_pad_end_impl(module, &value, args)
             }
             BuiltinFunctionKind::NumberToFixed => {
-                // ES2020 20.1.3.3: fixed-point notation with `digits` fraction
-                // digits. `ToIntegerOrInfinity(digits)` must be in 0..=100 or a
-                // RangeError is thrown. This path previously clamped instead, so
-                // `(1).toFixed(101)` produced a 100-digit string and
-                // `(1).toFixed(-1)` returned "1". (bd-i08nh, bd-cxmtb)
-                let receiver = receiver.unwrap_or(Value::Undefined);
-                let num = self.this_number_value(&receiver)?;
-                let digits = match self.builtin_number_arg(module, args, 0)? {
-                    Some(arg) => Self::value_as_integer(&arg),
-                    None => 0,
-                };
-                if !(0..=100).contains(&digits) {
-                    return Err(InterpreterError::RangeError {
-                        message: format!("toFixed() digits must be between 0 and 100 (got {digits})"),
-                    });
-                }
-                Ok(Value::str(number_to_fixed_string(num, digits as usize)))
+                self.format_number_prototype(
+                    Some(module),
+                    NumberFormat::Fixed,
+                    receiver.unwrap_or(Value::Undefined),
+                    self.arg_or_undefined(args, 0)?,
+                )
             }
             // ECMA-402 15.4.1: formatted as `new Intl.NumberFormat(locales,
             // options).format(x)`, so the two share option reading, defaults
@@ -1228,39 +1200,15 @@ impl InterpreterCore {
                 self.intl_format_number(module, num.into(), &locales, &options)
             }
             BuiltinFunctionKind::NumberToString => {
-                // ES2020 20.1.3.6: string form, optional radix, default 10.
-                // `ToIntegerOrInfinity(radix)` must be in 2..=36 or a RangeError is
-                // thrown. This path previously returned the literal string
-                // "RangeError" for an out-of-range radix and silently defaulted
-                // a non-finite radix to 10. (bd-i08nh, bd-cxmtb)
-                // thisNumberValue: a non-Number receiver is a TypeError
-                // (`Number.prototype.toString.call('x')`), not NaN.
-                let receiver = receiver.unwrap_or(Value::Undefined);
-                let num = self.this_number_value(&receiver)?;
-                let radix = match self.builtin_number_arg(module, args, 0)? {
-                    Some(Value::Undefined) | None => 10,
-                    Some(arg) => Self::value_as_integer(&arg),
-                };
-                if !(2..=36).contains(&radix) {
-                    return Err(InterpreterError::RangeError {
-                        message: format!("toString() radix must be between 2 and 36 (got {radix})"),
-                    });
-                }
-                self.number_to_string_impl(num, radix as i32).map(Value::str)
+                self.format_number_prototype(
+                    Some(module),
+                    NumberFormat::Radix,
+                    receiver.unwrap_or(Value::Undefined),
+                    self.arg_or_undefined(args, 0)?,
+                )
             }
             BuiltinFunctionKind::NumberValueOf => {
-                // ES2020 20.1.3.7 thisNumberValue: a number (a Number wrapper
-                // arrives unwrapped) is returned as it is; any other receiver,
-                // such as a Boolean wrapper borrowing the method, is a
-                // TypeError.
-                let receiver = receiver.unwrap_or(Value::Undefined);
-                match receiver {
-                    Value::Int(_) | Value::Float(_) => Ok(receiver),
-                    other => {
-                        let number = self.this_number_value(&other)?;
-                        Ok(Value::Float(number.into()))
-                    }
-                }
+                self.number_primitive_value(&receiver.unwrap_or(Value::Undefined))
             }
             BuiltinFunctionKind::BooleanPrototypeToString
             | BuiltinFunctionKind::BooleanPrototypeValueOf => {

@@ -1482,7 +1482,7 @@ impl InterpreterCore {
 
     /// The internal type `util.types` tests: the engine's tag of a native
     /// object (Map, Date, Uint8Array, ...), `Proxy`, `DataView`, `Error` for
-    /// an object on Error.prototype's chain, `Boxed<Type>` for a primitive
+    /// an object carrying [[ErrorData]], `Boxed<Type>` for a primitive
     /// wrapper, the kind of a function, promise or generator value, and
     /// otherwise `Array`, `Object` or `primitive`.
     pub(super) fn util_type_tag(&mut self, value: &Value) -> Result<String, InterpreterError> {
@@ -2498,12 +2498,9 @@ impl InterpreterCore {
     }
 
     pub(super) fn inspect_is_error(&self, id: ObjectId) -> bool {
-        self.builtin_prototypes
-            .get("Error")
-            .is_some_and(|prototype| {
-                self.prototype_chain_contains(id, *prototype)
-                    .unwrap_or(false)
-            })
+        self.heap
+            .get(id.0 as usize)
+            .is_some_and(|object| object.error_data().is_some())
     }
 
     fn inspect_object(

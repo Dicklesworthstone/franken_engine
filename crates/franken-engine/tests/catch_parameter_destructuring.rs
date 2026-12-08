@@ -71,3 +71,61 @@ fn an_empty_try_block_with_a_catch_clause_runs() {
         .value;
     assert_eq!(value, "ok1,ok2,fin,outer3");
 }
+
+#[test]
+fn catch_names_resolve_to_the_right_source_binding() {
+    let source = r"
+        const out = [];
+        let e = 17;
+        try { throw 23; } catch (\u0065) { out.push(e); }
+        out.push(e);
+        let __catch_parameter = 17;
+        try { throw {x: 9}; } catch ({x}) {
+            const readOuter = () => __catch_parameter;
+            out.push(x, readOuter());
+        }
+        function reassign() {
+            try { throw 31; } catch (__catch_parameter) {
+                var __catch_parameter = 32;
+                return __catch_parameter;
+            }
+        }
+        out.push(reassign(), __catch_parameter);
+        out.join(',');
+    ";
+    let value = HybridRouter::default()
+        .eval(source)
+        .expect("catch bindings")
+        .value;
+    assert_eq!(value, "23,17,9,17,32,17");
+}
+
+#[test]
+fn catch_pattern_initializers_run_outside_the_body_lexical_scope() {
+    let source = r"
+        const out = [];
+        var y = 1;
+        try { throw {}; } catch ({x = y}) {
+            let y = 2;
+            out.push(x, y);
+        }
+        try { throw {}; } catch ({read = () => y}) {
+            let y = 3;
+            out.push(read(), y);
+        }
+        const key = 'outer';
+        try { throw {outer: 4, inner: 5}; } catch ({[key]: value}) {
+            let key = 'inner';
+            out.push(value, key);
+        }
+        try { throw {a: 6}; } catch ({a, b = a}) {
+            out.push(a, b);
+        }
+        out.join(',');
+    ";
+    let value = HybridRouter::default()
+        .eval(source)
+        .expect("catch parameter evaluation")
+        .value;
+    assert_eq!(value, "1,2,1,3,4,inner,6,6");
+}

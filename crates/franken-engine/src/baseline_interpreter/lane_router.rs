@@ -1,5 +1,11 @@
 use super::*;
 
+#[derive(Clone, Debug)]
+pub(super) enum FailureObservation {
+    Replay(FailedExecutionCaptureSink),
+    ExceptionName(crate::EvalExceptionSink),
+}
+
 struct StackSegmentView<'a> {
     module: Option<&'a Ir3Module>,
     fallback_specifier: Option<&'a str>,
@@ -1853,7 +1859,7 @@ pub struct QuickJsLane {
     host_effect_journal: Option<Arc<InMemoryHostEffectJournal>>,
     timer_effect_authority: Option<Arc<dyn TimerEffectAuthority>>,
     failed_console_output: Option<FailedConsoleSink>,
-    failed_execution_capture: Option<FailedExecutionCaptureSink>,
+    failed_execution_capture: Option<FailureObservation>,
     entry_flow_label_ceiling: Option<Label>,
     clock_epoch_ms: Option<i64>,
     module_resolver: Option<InstalledModuleResolver>,
@@ -1950,7 +1956,7 @@ impl QuickJsLane {
     }
 
     pub(crate) fn set_failed_execution_capture_sink(&mut self, sink: FailedExecutionCaptureSink) {
-        self.failed_execution_capture = Some(sink);
+        self.failed_execution_capture = Some(FailureObservation::Replay(sink));
     }
 
     /// The entry module's flow label ceiling for the cores this lane
@@ -2049,7 +2055,7 @@ pub struct V8Lane {
     host_effect_journal: Option<Arc<InMemoryHostEffectJournal>>,
     timer_effect_authority: Option<Arc<dyn TimerEffectAuthority>>,
     failed_console_output: Option<FailedConsoleSink>,
-    failed_execution_capture: Option<FailedExecutionCaptureSink>,
+    failed_execution_capture: Option<FailureObservation>,
     entry_flow_label_ceiling: Option<Label>,
     clock_epoch_ms: Option<i64>,
     module_resolver: Option<InstalledModuleResolver>,
@@ -2173,7 +2179,7 @@ pub(super) fn execute_lane_with_provisioned_stack(
     host_effect_journal: Option<Arc<InMemoryHostEffectJournal>>,
     timer_effect_authority: Option<Arc<dyn TimerEffectAuthority>>,
     failed_console_output: Option<FailedConsoleSink>,
-    failed_execution_capture: Option<FailedExecutionCaptureSink>,
+    failed_execution_capture: Option<FailureObservation>,
     entry_flow_label_ceiling: Option<Label>,
     clock_epoch_ms: Option<i64>,
     module_resolver: Option<InstalledModuleResolver>,
@@ -2257,7 +2263,21 @@ pub(super) fn execute_lane_with_provisioned_stack(
             {
                 *captured = core.console_output().to_vec();
             }
-            if let Some(sink) = &failed_execution_capture
+            if let Some(FailureObservation::ExceptionName(sink)) = &failed_execution_capture {
+                let name = match error {
+                    InterpreterError::UncaughtException { .. } => core
+                        .pending_exception
+                        .as_ref()
+                        .and_then(|value| core.thrown_builtin_error_name(value)),
+                    InterpreterError::HostFilesystem { .. }
+                    | InterpreterError::HostProcess { .. } => None,
+                    error => InterpreterCore::js_catchable_error_name(error),
+                };
+                if let Some(name) = name {
+                    let _ = sink.set(name);
+                }
+            }
+            if let Some(FailureObservation::Replay(sink)) = &failed_execution_capture
                 && let Ok(mut captured) = sink.lock()
             {
                 core.nondeterminism_trace
@@ -2366,7 +2386,7 @@ impl V8Lane {
     }
 
     pub(crate) fn set_failed_execution_capture_sink(&mut self, sink: FailedExecutionCaptureSink) {
-        self.failed_execution_capture = Some(sink);
+        self.failed_execution_capture = Some(FailureObservation::Replay(sink));
     }
 
     /// The entry module's flow label ceiling for the cores this lane
@@ -3061,6 +3081,11 @@ impl LaneRouter {
         self.quickjs
             .set_failed_console_output_sink(Arc::clone(&sink));
         self.v8.set_failed_console_output_sink(sink);
+    }
+
+    pub(crate) fn set_exception_name_sink(&mut self, sink: crate::EvalExceptionSink) {
+        self.quickjs.failed_execution_capture = Some(FailureObservation::ExceptionName(sink.clone()));
+        self.v8.failed_execution_capture = Some(FailureObservation::ExceptionName(sink));
     }
 
     pub(crate) fn set_failed_execution_capture_sink(&mut self, sink: FailedExecutionCaptureSink) {

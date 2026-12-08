@@ -255,3 +255,55 @@ fn a_statement_after_a_with_body_on_the_same_line_runs_bd_9vouw_248() {
     let source = "var o = { a: 1 }; with (o) { var q = a; } console.log(q);\nfunction f() { with ({ b: 2 }) { var r = b; } return r; } console.log(f());\nvar withdrawn = 3; console.log(withdrawn);\n";
     assert_eq!(run(source), ["1", "2", "3"]);
 }
+
+#[test]
+fn member_loop_targets_preserve_identifiers_in_the_rhs_target_and_body() {
+    let source = r#"
+var __franken_for_target = {values: [3, 7], keys: {ab: 1}, slot: 0};
+var out = {}, seen = [];
+for (out[__franken_for_target.slot] of __franken_for_target.values) {
+    seen.push(out[0], __franken_for_target.slot);
+}
+for ([out.letter] in __franken_for_target.keys) {
+    seen.push(out.letter, __franken_for_target.values.length);
+}
+console.log(seen.join(','));
+"#;
+    assert_eq!(run(source), ["3,0,7,0,a,2"]);
+}
+
+#[test]
+fn a_sloppy_var_for_in_initializer_runs_once_before_enumeration() {
+    let source = r#"
+var events = [];
+function empty() {
+    for (var x = (events.push('init'), 12) in (events.push(x), {})) {}
+    return x;
+}
+events.push(empty());
+function labeled() {
+    first: second: for (var k = (events.push('start'), 'seed') in (events.push(k), {a: 0, b: 0})) {
+        events.push(k);
+        continue first;
+    }
+    return k;
+}
+events.push(labeled());
+function fail() { throw 'failed'; }
+try {
+    for (var k = fail() in (events.push('bad'), {})) {}
+} catch (err) {
+    events.push(err);
+}
+var x = 'outer', box = {x: 'object'};
+with (box) {
+    for (var x = 'initialized' in {}) {}
+}
+events.push(x, box.x);
+console.log(events.join(','));
+"#;
+    assert_eq!(
+        run(source),
+        ["init,12,12,start,seed,a,b,b,failed,outer,initialized"]
+    );
+}

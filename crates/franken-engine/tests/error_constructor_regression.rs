@@ -1142,3 +1142,29 @@ fn error_to_string_retains_property_labels_through_public_receiver_aliases() {
         }
     }
 }
+
+#[test]
+fn error_data_depends_on_construction_and_survives_prototype_changes() {
+    let source = r#"
+        function tag(x) { return Object.prototype.toString.call(x); }
+        const genuine = new TypeError("original");
+        Object.setPrototypeOf(genuine, null);
+        const fake = Object.create(TypeError.prototype);
+        fake.extra = 17;
+        function InheritsOnly() {}
+        InheritsOnly.prototype = Object.create(Error.prototype);
+        class Custom extends Error {}
+        const ordinary = new InheritsOnly();
+        const derived = new Custom("custom");
+        let caught;
+        try { null.x; } catch (err) { caught = err; }
+        const copiedFake = structuredClone(fake);
+        const copiedError = structuredClone(genuine);
+        [tag(genuine), tag(fake), tag(ordinary), tag(derived), tag(caught),
+         tag(copiedFake), copiedFake.extra, tag(copiedError), copiedError.message].join("|");
+    "#;
+    assert_eq!(
+        eval_value(source),
+        "[object Error]|[object Object]|[object Object]|[object Error]|[object Error]|[object Object]|17|[object Error]|original"
+    );
+}

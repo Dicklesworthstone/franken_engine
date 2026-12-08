@@ -138,12 +138,17 @@ impl Test262Harness {
     /// Per the official Test262 runner specification, non-`raw`, non-`module`
     /// tests without `onlyStrict` or `noStrict` execute in BOTH sloppy mode and
     /// `"use strict"` mode (`#strict` vector suffix).
-    pub fn generate_case_vectors(&self, test_cases: &[Test262TestCase]) -> Vec<Test262CaseVector> {
+    pub fn generate_case_vectors(
+        &self,
+        test_cases: &[Test262TestCase],
+    ) -> Result<Vec<Test262CaseVector>, Test262HarnessError> {
+        let mut helpers = BTreeMap::new();
         let mut vectors = Vec::with_capacity(test_cases.len() * 2);
         for test in test_cases {
-            vectors.extend(self.test_case_to_vectors(test));
+            let prelude = self.build_harness_prelude(test, &mut helpers)?;
+            vectors.extend(self.test_case_to_vectors(test, &prelude));
         }
-        vectors
+        Ok(vectors)
     }
 
     /// Write case vectors to JSONL file for franken_test262_runner.
@@ -1034,9 +1039,13 @@ impl Test262Harness {
         }
     }
 
-    fn build_harness_prelude(&self, test: &Test262TestCase) -> String {
+    fn build_harness_prelude(
+        &self,
+        test: &Test262TestCase,
+        helpers: &mut BTreeMap<String, String>,
+    ) -> Result<String, Test262HarnessError> {
         if test.flags.iter().any(|f| f == "raw") {
-            return String::new();
+            return Ok(String::new());
         }
         const HOST_262_PRELUDE: &str = r#"var $262 = {
   global: globalThis,
@@ -1069,97 +1078,49 @@ function $DONE(err) {
   }
 }
 "#;
-        const FALLBACK_ASSERT_STA: &str = r#"function Test262Error(message) {
-  this.name = "Test262Error";
-  this.message = message === undefined ? "" : String(message);
-}
-Test262Error.prototype.toString = function() {
-  return "Test262Error: " + this.message;
-};
-Test262Error.thrower = function(message) {
-  throw new Test262Error(message);
-};
-function $ERROR(message) {
-  throw new Test262Error(message);
-}
-function $DONOTEVALUATE() {
-  throw "Test262: This statement should not be evaluated.";
-}
-function assert(mustBeTrue, message) {
-  if (mustBeTrue === true) {
-    return;
-  }
-  throw new Test262Error(message === undefined ? "Expected true but got " + String(mustBeTrue) : message);
-}
-assert._isSameValue = function(a, b) {
-  if (a === b) {
-    return a !== 0 || 1 / a === 1 / b;
-  }
-  return a !== a && b !== b;
-};
-assert.sameValue = function(actual, expected, message) {
-  if (assert._isSameValue(actual, expected)) {
-    return;
-  }
-  throw new Test262Error((message ? message + " " : "") + "Expected SameValue(" + String(actual) + ", " + String(expected) + ") to be true");
-};
-assert.notSameValue = function(actual, unexpected, message) {
-  if (!assert._isSameValue(actual, unexpected)) {
-    return;
-  }
-  throw new Test262Error((message ? message + " " : "") + "Expected SameValue(" + String(actual) + ", " + String(unexpected) + ") to be false");
-};
-assert.throws = function(expectedErrorConstructor, func, message) {
-  if (typeof func !== "function") {
-    throw new Test262Error("assert.throws requires a function");
-  }
-  var thrown = false;
-  try {
-    func();
-  } catch (err) {
-    thrown = true;
-    if (typeof err !== "object" || err === null) {
-      throw new Test262Error((message ? message + " " : "") + "Thrown value was not an object");
-    }
-    if (err.constructor !== expectedErrorConstructor && !(err instanceof expectedErrorConstructor)) {
-      throw new Test262Error((message ? message + " " : "") + "Unexpected error constructor");
-    }
-    return;
-  }
-  if (!thrown) {
-    throw new Test262Error((message ? message + " " : "") + "Expected function to throw");
-  }
-};
-"#;
         let mut prelude = String::from(HOST_262_PRELUDE);
         if test.flags.iter().any(|f| f == "async") {
             prelude.push_str(ASYNC_DONE_PRELUDE);
         }
         let harness_dir = self.test262_path.join("harness");
-        let sta_path = harness_dir.join("sta.js");
-        let assert_path = harness_dir.join("assert.js");
-        if let (Ok(sta), Ok(assert_js)) = (
-            fs::read_to_string(&sta_path),
-            fs::read_to_string(&assert_path),
-        ) {
-            prelude.push_str(&sta);
-            prelude.push('\n');
-            prelude.push_str(&assert_js);
-            prelude.push('\n');
-        } else {
-            prelude.push_str(FALLBACK_ASSERT_STA);
-        }
-        for include in &test.includes {
-            if matches!(include.as_str(), "sta.js" | "assert.js") {
-                continue;
+        let includes = test
+            .includes
+            .iter()
+            .map(String::as_str)
+            .filter(|name| !matches!(*name, "sta.js" | "assert.js"));
+        for name in ["sta.js", "assert.js"].into_iter().chain(includes) {
+            if !helpers.contains_key(name) {
+                let path = Path::new(name);
+                let fail = |detail: &str| {
+                    Test262HarnessError::IoError(format!(
+                        "{}: cannot load harness/{name}: {detail}",
+                        test.file_path
+                    ))
+                };
+                if path
+                    .components()
+                    .any(|part| !matches!(part, std::path::Component::Normal(_)))
+                {
+                    return Err(fail("expected a relative harness path"));
+                }
+                let resolved = harness_dir
+                    .join(path)
+                    .canonicalize()
+                    .map_err(|error| fail(&error.to_string()))?;
+                let root = harness_dir
+                    .canonicalize()
+                    .map_err(|error| fail(&error.to_string()))?;
+                if !resolved.starts_with(root) {
+                    return Err(fail("helper resolves outside the harness directory"));
+                }
+                let source =
+                    fs::read_to_string(resolved).map_err(|error| fail(&error.to_string()))?;
+                helpers.insert(name.to_owned(), source);
             }
-            let include_path = harness_dir.join(include);
-            if let Ok(helper_src) = fs::read_to_string(&include_path) {
-                prelude.push_str(&helper_src);
-                prelude.push('\n');
-            }
+            prelude.push_str(&helpers[name]);
+            prelude.push('\n');
         }
-        prelude
+        Ok(prelude)
     }
 
     fn expected_value_for_case(&self, test: &Test262TestCase) -> String {
@@ -1183,9 +1144,12 @@ assert.throws = function(expectedErrorConstructor, func, message) {
     }
 
     /// Convert a `Test262TestCase` into its sloppy and/or strict `Test262CaseVector`s.
-    fn test_case_to_vectors(&self, test: &Test262TestCase) -> Vec<Test262CaseVector> {
+    fn test_case_to_vectors(
+        &self,
+        test: &Test262TestCase,
+        prelude: &str,
+    ) -> Vec<Test262CaseVector> {
         let expected_value = self.expected_value_for_case(test);
-        let prelude = self.build_harness_prelude(test);
         let has_flag = |flag: &str| test.flags.iter().any(|f| f == flag);
         let is_raw = has_flag("raw");
         let is_module = has_flag("module");
@@ -1197,7 +1161,7 @@ assert.throws = function(expectedErrorConstructor, func, message) {
             if strict_prefix {
                 out.push_str("\"use strict\";\n");
             }
-            out.push_str(&prelude);
+            out.push_str(prelude);
             out.push_str(&test.source);
             out
         };
@@ -1292,6 +1256,56 @@ mod tests {
         Test262Harness::new(PathBuf::from("/tmp/test262-placeholder"), pins, profile)
     }
 
+    fn harness_with_helpers(root: &Path) -> Test262Harness {
+        let mut h = harness();
+        h.test262_path = root.to_owned();
+        let dir = root.join("harness");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("sta.js"), "// sta helper").unwrap();
+        fs::write(dir.join("assert.js"), "// assert helper").unwrap();
+        h
+    }
+
+    #[test]
+    fn required_harness_files_are_loaded_in_order_or_reported_with_the_case() {
+        let tmp = tempfile::tempdir().unwrap();
+        let h = harness_with_helpers(tmp.path());
+        let path = tmp.path().join("case.js");
+        fs::write(
+            &path,
+            "/*---\nincludes: [first.js, second.js]\n---*/\nrunTest();",
+        )
+        .unwrap();
+        let case = h.parse_test_file(&path, "case.js".into()).unwrap();
+        let generate = || h.generate_case_vectors(std::slice::from_ref(&case));
+        let helpers = tmp.path().join("harness");
+        fs::write(helpers.join("first.js"), "// first helper").unwrap();
+        let error = generate().unwrap_err().to_string();
+        assert!(error.contains("case.js") && error.contains("harness/second.js"));
+        fs::write(helpers.join("second.js"), "// second helper").unwrap();
+        for vector in generate().unwrap() {
+            assert!(
+                vector.source.contains(
+                    "// sta helper\n// assert helper\n// first helper\n// second helper\n"
+                )
+            );
+        }
+        fs::write(helpers.join("assert.js"), [0xff]).unwrap();
+        let error = generate().unwrap_err().to_string();
+        assert!(error.contains("case.js") && error.contains("harness/assert.js"));
+    }
+
+    #[test]
+    fn harness_include_must_stay_inside_the_harness_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let h = harness_with_helpers(tmp.path());
+        let path = tmp.path().join("case.js");
+        fs::write(&path, "/*---\nincludes: [../case.js]\n---*/\nrunTest();").unwrap();
+        let case = h.parse_test_file(&path, "case.js".into()).unwrap();
+        let error = h.generate_case_vectors(&[case]).unwrap_err().to_string();
+        assert!(error.contains("expected a relative harness path"));
+    }
+
     #[test]
     fn discovery_accounts_for_every_selected_source() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1332,21 +1346,21 @@ mod tests {
     fn raw_files_execute_verbatim_and_empty_bodies_still_generate_variants() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("case.js");
-        let h = harness();
+        let h = harness_with_helpers(tmp.path());
         for source in [
             "#! /usr/bin/env js\r\n/*---\r\nflags: [raw]\r\n---*/\r\n",
             "\u{feff}/*---\nflags: [raw]\n---*/\n42;",
         ] {
             fs::write(&path, source).unwrap();
             let case = h.parse_test_file(&path, "case.js".into()).unwrap();
-            let vectors = h.generate_case_vectors(&[case]);
+            let vectors = h.generate_case_vectors(&[case]).unwrap();
             assert_eq!(vectors.len(), 1);
             assert_eq!(vectors[0].source.as_bytes(), source.as_bytes());
         }
 
         fs::write(&path, "/*---\nesid: sec-scripts\n---*/\n").unwrap();
         let case = h.parse_test_file(&path, "empty.js".into()).unwrap();
-        let vectors = h.generate_case_vectors(&[case]);
+        let vectors = h.generate_case_vectors(&[case]).unwrap();
         assert_eq!(vectors.len(), 2);
         assert_eq!(vectors[0].test_id, "empty.js");
         assert_eq!(vectors[1].test_id, "empty.js#strict");
@@ -1433,7 +1447,8 @@ mod tests {
 
     #[test]
     fn parse_frontmatter_handles_multiline_negative_lists_and_dual_strict_vectors() {
-        let h = harness();
+        let tmp = tempfile::tempdir().unwrap();
+        let h = harness_with_helpers(tmp.path());
         let front = "\
 es6id: 13.3.1.1
 description: >
@@ -1476,7 +1491,7 @@ negative:
             includes: Vec::new(),
             negative: None,
         };
-        let vectors = h.generate_case_vectors(&[pos_case]);
+        let vectors = h.generate_case_vectors(&[pos_case]).unwrap();
         assert_eq!(vectors.len(), 2);
         assert_eq!(vectors[0].test_id, "language/expressions/addition/basic.js");
         assert_eq!(vectors[0].expected_value, "TEST262_PASS");

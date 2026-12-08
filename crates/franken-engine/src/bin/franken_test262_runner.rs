@@ -753,7 +753,9 @@ fn vectors_from_suite(suite: &Path, args: &CliArgs) -> io::Result<Vec<Test262Cas
     if let Some(limit) = args.sample_count {
         cases.truncate(limit);
     }
-    let harness_vectors = harness.generate_case_vectors(&cases);
+    let harness_vectors = harness
+        .generate_case_vectors(&cases)
+        .map_err(io::Error::other)?;
     let vectors: Vec<Test262CaseVector> = harness_vectors
         .into_iter()
         .map(|v| Test262CaseVector {

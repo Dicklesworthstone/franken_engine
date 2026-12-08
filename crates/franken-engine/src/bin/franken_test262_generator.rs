@@ -186,7 +186,7 @@ fn run(args: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
 
     // Generate case vectors
     println!("⚙️  Generating case vectors...");
-    let case_vectors = harness.generate_case_vectors(&test_cases);
+    let case_vectors = harness.generate_case_vectors(&test_cases)?;
     println!("  Generated {} case vectors", case_vectors.len());
 
     // Write output

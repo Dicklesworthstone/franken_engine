@@ -9335,7 +9335,9 @@ pub(super) fn lower_member_property_key_to_ir1(
     let key = match property {
         Expression::Identifier(name) => name.clone().into(),
         Expression::StringLiteral(value) => value.clone(),
-        Expression::NumericLiteral(value) => value.to_string().into(),
+        Expression::NumericLiteral(_) | Expression::FloatLiteral(_) => {
+            canonical_static_object_property_key(property)?
+        }
         Expression::BigIntLiteral(value) => value.clone().into(),
         _ => "unknown".into(),
     };
@@ -19574,7 +19576,9 @@ pub(super) fn canonical_static_object_property_key(
         Expression::BooleanLiteral(value) => Ok(value.to_string().into()),
         Expression::NullLiteral => Ok("null".into()),
         Expression::UndefinedLiteral => Ok("undefined".into()),
-        Expression::NumericLiteral(value) => Ok(value.to_string().into()),
+        // The integer AST carrier can retain bits that a JavaScript Number
+        // rounds away. Property keys use the Number's shortest decimal form.
+        Expression::NumericLiteral(value) => Ok(ryu_js::Buffer::new().format(*value as f64).into()),
         Expression::BigIntLiteral(value) => Ok(value.clone().into()),
         Expression::FloatLiteral(bits) => {
             let mut buffer = ryu_js::Buffer::new();

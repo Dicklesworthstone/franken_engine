@@ -137,6 +137,7 @@ pub use collector::GcStats;
 use legacy_regexp::{LegacyRegExpMatch, is_legacy_regexp_static};
 use object_integrity::ObjectIntegrityOperation;
 use primitive_conversion::PrimitiveConversion;
+pub(crate) use primitive_conversion::integer_prefix;
 use reflect_invocation::ReflectPropertyOperation;
 
 use frankenengine_core::object_model::{

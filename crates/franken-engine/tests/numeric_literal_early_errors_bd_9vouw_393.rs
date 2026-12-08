@@ -12,6 +12,54 @@
 use frankenengine_engine::HybridRouter;
 
 #[test]
+fn large_radix_literals_and_numeric_property_keys_use_the_same_number_as_runtime_conversion() {
+    use frankenengine_engine::baseline_interpreter::LaneChoice;
+    use frankenengine_engine::eval_with_diagnostics;
+
+    let source = r#"
+var midpoint = 0x1000000000000080000000000000000000;
+var above = 0x1000000000000080000000000000000001;
+var legacy = 0100000000000000000200000000000000000000000001;
+var hex = +0X1000000000000000000Ee;
+var object = {9007199254740993: 1, 1000000000000000128: 2};
+var {9007199254740993: first} = object;
+class Methods { 9007199254740993() { return 3; } }
+[
+    above > midpoint,
+    above === Number("0x1000000000000080000000000000000001"),
+    legacy === above,
+    hex === Number("0x1000000000000000000ee"),
+    -0X1000000000000000000Ee === -hex,
+    object[9007199254740992], object[1000000000000000128], first,
+    new Methods()[9007199254740992](),
+    Object.keys(object).join(':')
+].join('|');
+"#;
+    let expected = "true|true|true|true|true|1|2|1|3|9007199254740992:1000000000000000100";
+    for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+        let actual = eval_with_diagnostics(source, None, Some(lane))
+            .unwrap_or_else(|error| panic!("{lane:?}: {error:?}"));
+        assert_eq!(actual.value, expected, "{lane:?}");
+    }
+}
+
+#[test]
+fn signed_and_property_literals_observe_strict_octal_and_separator_grammar() {
+    use frankenengine_engine::ast::ParseGoal;
+    use frankenengine_engine::validate_javascript;
+
+    for source in [
+        "\"use strict\"; -077777777777777777777777777;",
+        "+0x_123456789abcdef001;",
+        "class C { 077777777777777777777777777() {} }",
+        "\"use strict\"; var {077777777777777777777777777: a} = {};",
+    ] {
+        let failure = validate_javascript(source, Some(ParseGoal::Script)).unwrap_err();
+        assert_eq!(failure.exception_name, Some("SyntaxError"), "{source}");
+    }
+}
+
+#[test]
 fn invalid_numeric_literals_are_syntax_errors() {
     let source = r#"
 var r = [];

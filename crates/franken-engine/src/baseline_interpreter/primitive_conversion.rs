@@ -756,7 +756,7 @@ fn parse_integer(text: &JsString, radix: i32) -> f64 {
 
 /// Exactly accumulate at most 1024 significant bits. Larger integers always
 /// round to Infinity, so no dynamic big-integer allocation is necessary.
-fn integer_prefix(text: &str, radix: u32) -> (f64, usize) {
+pub(crate) fn integer_prefix(text: &str, radix: u32) -> (f64, usize) {
     let mut limbs = [0_u32; 32];
     let mut used = 1;
     let mut overflow = false;

@@ -902,7 +902,7 @@ impl InterpreterCore {
         let prototype = self.ensure_builtin_prototype(name)?;
         let clone = self.alloc_object_with_prototype(Some(prototype))?;
         state.memory.insert(id, clone);
-        self.initialize_error_object(clone, message)?;
+        self.initialize_error_object(clone, NativeErrorKind::from_intrinsic_name(name), message)?;
         if message_label != Label::Public {
             self.set_own_runtime_property_label(clone, &message_key, &message_label)?;
         }
@@ -998,6 +998,40 @@ mod resource_tests {
             label: Label::Public,
             charged: 0,
         }
+    }
+
+    #[test]
+    fn error_construction_kind_survives_heap_serialization_and_clone() {
+        let mut core = runtime();
+        let args = RegRange { start: 0, count: 0 };
+        let native = core
+            .construct_error_object(None, "TypeError", args)
+            .unwrap();
+        let Value::Object(id) = native else {
+            panic!("expected an error object");
+        };
+        let wire = serde_json::to_value(&core.heap[id.0 as usize]).unwrap();
+        let restored: HeapObject = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(restored.error_data(), Some(NativeErrorKind::TypeError));
+        let mut legacy = wire;
+        legacy.as_object_mut().unwrap().remove("error_data");
+        let unbranded: HeapObject = serde_json::from_value(legacy).unwrap();
+        assert_eq!(unbranded.error_data(), None);
+
+        let cloned = clone_value(&mut core, native.clone()).unwrap();
+        assert_eq!(core.thrown_builtin_error_name(&cloned), Some("TypeError"));
+        core.set_object_property(id, "name".into(), Value::str("RangeError"))
+            .unwrap();
+        assert_eq!(core.thrown_builtin_error_name(&native), Some("TypeError"));
+        let renamed_clone = clone_value(&mut core, native).unwrap();
+        assert_eq!(
+            core.thrown_builtin_error_name(&renamed_clone),
+            Some("RangeError")
+        );
+        assert_eq!(
+            core.thrown_builtin_error_name(&Value::str("TypeError")),
+            None
+        );
     }
 
     fn collection(core: &mut InterpreterCore, is_map: bool, count: i64) -> ObjectId {

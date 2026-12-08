@@ -9525,8 +9525,14 @@ impl InterpreterCore {
                         expected: "function with property storage".to_string(),
                         got: "function without property storage".to_string(),
                     })?;
+                let custom_error_constructor = standard_name
+                    .is_some_and(|name| ERROR_PROTOTYPE_NAMES.contains(&name))
+                    && !matches!(new_target, Value::BuiltinFunction(target) if target == builtin);
                 self.mutate_heap(|heap| {
                     if let Some(object) = heap.get_mut(backing.0 as usize) {
+                        if custom_error_constructor && object.error_data().is_some() {
+                            object.rare_mut().error_data = Some(NativeErrorKind::Other);
+                        }
                         object.prototype = Some(prototype);
                     }
                 });
@@ -11829,6 +11835,11 @@ impl InterpreterCore {
 
         while let Some(object_id) = current {
             if let Some(name) = prototype_names.get(&object_id) {
+                // Inheriting Error.prototype through an ordinary constructor does
+                // not execute Error(). Only an actual super() creates [[ErrorData]].
+                if ERROR_PROTOTYPE_NAMES.contains(&name.as_str()) {
+                    return Ok(None);
+                }
                 return Ok(Some(name.clone()));
             }
             if depth >= MAX_PROTOTYPE_CHAIN_DEPTH || !visited.insert(object_id) {
@@ -11884,11 +11895,18 @@ impl InterpreterCore {
         args: RegRange,
     ) -> Result<(), InterpreterError> {
         match builtin_name {
-            "AggregateError" => self.initialize_aggregate_error(module, object_id, args)?,
+            "AggregateError" => {
+                self.initialize_aggregate_error(module, object_id, args, NativeErrorKind::Other)?
+            }
             "Error" | "TypeError" | "RangeError" | "ReferenceError" | "SyntaxError"
             | "EvalError" | "URIError" => {
                 let (message, msg_label) = self.error_message_with_label_from_args(module, args)?;
-                self.initialize_error_object_with_label(object_id, message, &msg_label)?;
+                self.initialize_error_object_with_label(
+                    object_id,
+                    NativeErrorKind::Other,
+                    message,
+                    &msg_label,
+                )?;
                 self.install_error_cause(module, object_id, args)?;
                 if msg_label != Label::Public {
                     self.join_into_pending_hostcall_result_label(Some(msg_label))?;
@@ -14463,6 +14481,16 @@ impl InterpreterCore {
             depth += 1;
         }
         false
+    }
+
+    /// The intrinsic constructor that allocated a thrown Error, when known.
+    /// A guest's name, constructor property and mutable prototype are not
+    /// evidence of construction.
+    pub(super) fn thrown_builtin_error_name(&self, value: &Value) -> Option<&'static str> {
+        let Value::Object(id) = value else {
+            return None;
+        };
+        self.heap.get(id.0 as usize)?.error_data()?.intrinsic_name()
     }
 
     pub(super) fn chain_has_error_prototype(&self, object_id: ObjectId) -> bool {

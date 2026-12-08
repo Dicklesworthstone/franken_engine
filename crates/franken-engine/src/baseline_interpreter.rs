@@ -10882,6 +10882,51 @@ impl<T> std::ops::IndexMut<usize> for ReclaimableTable<T> {
     }
 }
 
+/// [[ErrorData]] and its construction provenance. Errors produced with a
+/// custom constructor or by a host API still have [[ErrorData]].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum NativeErrorKind {
+    Error,
+    TypeError,
+    RangeError,
+    ReferenceError,
+    SyntaxError,
+    EvalError,
+    URIError,
+    AggregateError,
+    Other,
+}
+
+impl NativeErrorKind {
+    fn from_intrinsic_name(name: &str) -> Self {
+        match name {
+            "Error" => Self::Error,
+            "TypeError" => Self::TypeError,
+            "RangeError" => Self::RangeError,
+            "ReferenceError" => Self::ReferenceError,
+            "SyntaxError" => Self::SyntaxError,
+            "EvalError" => Self::EvalError,
+            "URIError" => Self::URIError,
+            "AggregateError" => Self::AggregateError,
+            _ => Self::Other,
+        }
+    }
+
+    fn intrinsic_name(self) -> Option<&'static str> {
+        Some(match self {
+            Self::Error => "Error",
+            Self::TypeError => "TypeError",
+            Self::RangeError => "RangeError",
+            Self::ReferenceError => "ReferenceError",
+            Self::SyntaxError => "SyntaxError",
+            Self::EvalError => "EvalError",
+            Self::URIError => "URIError",
+            Self::AggregateError => "AggregateError",
+            Self::Other => return None,
+        })
+    }
+}
+
 /// Cold/exotic internal slots of a [`HeapObject`], allocated out-of-line on
 /// demand behind `Option<Box<HeapObjectRare>>` so ordinary JS objects and
 /// arrays stay compact (`<= 176` bytes instead of `~408` bytes).
@@ -10921,6 +10966,7 @@ struct HeapObjectRare {
     /// property, so guest code can neither see nor forge it, and a guest
     /// `__type` property is ordinary data.
     brand: Option<Box<JsString>>,
+    error_data: Option<NativeErrorKind>,
     /// ES2022 [[PrivateElements]]: private fields, methods and accessors,
     /// keyed by class private name. They are not properties: no reflection,
     /// enumeration, Proxy trap, prototype walk or integrity level
@@ -10981,6 +11027,7 @@ impl HeapObjectRare {
             && self.class_fields.is_none()
             && self.primitive_value.is_none()
             && self.brand.is_none()
+            && self.error_data.is_none()
             && self.private_elements.is_empty()
             && self.deleted_virtual_keys.is_empty()
             && self.blob.is_none()
@@ -11629,6 +11676,7 @@ impl Serialize for HeapObject {
                 + usize::from(r.class_fields.is_some())
                 + usize::from(r.primitive_value.is_some())
                 + usize::from(r.brand.is_some())
+                + usize::from(r.error_data.is_some())
                 + usize::from(!r.private_elements.is_empty())
                 + usize::from(!r.deleted_virtual_keys.is_empty())
                 + usize::from(r.blob.is_some())
@@ -11687,6 +11735,9 @@ impl Serialize for HeapObject {
             }
             if let Some(brand) = &r.brand {
                 object.serialize_field("brand", brand)?;
+            }
+            if let Some(kind) = r.error_data {
+                object.serialize_field("error_data", &kind)?;
             }
             if let Some(blob) = &r.blob {
                 object.serialize_field("blob", blob)?;
@@ -11805,6 +11856,8 @@ impl<'de> Deserialize<'de> for HeapObject {
             primitive_value: Option<Box<Value>>,
             #[serde(default)]
             brand: Option<Box<JsString>>,
+            #[serde(default)]
+            error_data: Option<NativeErrorKind>,
             #[serde(default)]
             private_elements: Vec<PrivateElementWire>,
             #[serde(default)]
@@ -12019,6 +12072,7 @@ impl<'de> Deserialize<'de> for HeapObject {
             class_fields: wire.class_fields,
             primitive_value: wire.primitive_value,
             brand: wire.brand,
+            error_data: wire.error_data,
             private_elements,
             deleted_virtual_keys,
             blob: wire.blob,
@@ -12357,6 +12411,11 @@ impl HeapObject {
             .as_deref()
             .and_then(|r| r.brand.as_deref())
             .map(|brand| &**brand)
+    }
+
+    #[inline(always)]
+    fn error_data(&self) -> Option<NativeErrorKind> {
+        self.rare.as_ref().and_then(|slots| slots.error_data)
     }
 
     #[inline(always)]

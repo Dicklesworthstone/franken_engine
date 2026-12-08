@@ -3374,7 +3374,7 @@ impl InterpreterCore {
     ) -> Result<Value, InterpreterError> {
         let prototype = self.ensure_builtin_prototype("AggregateError")?;
         let error_id = self.alloc_object_with_prototype(Some(prototype))?;
-        self.initialize_aggregate_error(module, error_id, args)?;
+        self.initialize_aggregate_error(module, error_id, args, NativeErrorKind::AggregateError)?;
         Ok(Value::Object(error_id))
     }
 
@@ -3387,13 +3387,14 @@ impl InterpreterCore {
         module: Option<&Ir3Module>,
         error_id: ObjectId,
         args: RegRange,
+        kind: NativeErrorKind,
     ) -> Result<(), InterpreterError> {
         let message_args = RegRange {
             start: args.start.saturating_add(1),
             count: args.count.saturating_sub(1),
         };
         let (message, msg_label) = self.error_message_with_label_from_args(module, message_args)?;
-        self.initialize_error_object_with_label(error_id, message, &msg_label)?;
+        self.initialize_error_object_with_label(error_id, kind, message, &msg_label)?;
         self.install_error_cause(module, error_id, message_args)?;
         let prior_pending = self
             .take_pending_hostcall_result_label()
@@ -3433,7 +3434,12 @@ impl InterpreterCore {
         let (message, msg_label) = self.error_message_with_label_from_args(module, args)?;
         let prototype = self.ensure_builtin_prototype(name)?;
         let error_id = self.alloc_object_with_prototype(Some(prototype))?;
-        self.initialize_error_object_with_label(error_id, message, &msg_label)?;
+        self.initialize_error_object_with_label(
+            error_id,
+            NativeErrorKind::from_intrinsic_name(name),
+            message,
+            &msg_label,
+        )?;
         self.install_error_cause(module, error_id, args)?;
         if msg_label != Label::Public {
             self.join_into_pending_hostcall_result_label(Some(msg_label))?;
@@ -3586,11 +3592,12 @@ impl InterpreterCore {
     pub(super) fn initialize_error_object_with_label(
         &mut self,
         object_id: ObjectId,
+        kind: NativeErrorKind,
         message: Option<String>,
         message_label: &Label,
     ) -> Result<(), InterpreterError> {
         let has_message = message.is_some();
-        self.initialize_error_object(object_id, message)?;
+        self.initialize_error_object(object_id, kind, message)?;
         let name_label = self.runtime_property_label(
             object_id,
             &RuntimePropertyKey::String(JsString::from("name")),
@@ -3634,7 +3641,11 @@ impl InterpreterCore {
                 NON_ENUMERABLE_DATA_ATTRIBUTES,
             )?;
         }
-        self.initialize_error_object(object_id, Some(message))
+        self.initialize_error_object(
+            object_id,
+            NativeErrorKind::from_intrinsic_name(name),
+            Some(message),
+        )
     }
 
     /// ES2020 19.5.1.1 steps 3-4: an own non-enumerable `message` when one was
@@ -3643,8 +3654,14 @@ impl InterpreterCore {
     pub(super) fn initialize_error_object(
         &mut self,
         object_id: ObjectId,
+        kind: NativeErrorKind,
         message: Option<String>,
     ) -> Result<(), InterpreterError> {
+        let index = object_id.0 as usize;
+        if self.heap.get(index).is_none() {
+            return Err(InterpreterError::ObjectNotFound { id: object_id.0 });
+        }
+        self.mutate_heap(|heap| heap[index].rare_mut().error_data = Some(kind));
         if let Some(message) = &message {
             self.set_object_property(
                 object_id,
@@ -8560,9 +8577,7 @@ impl InterpreterCore {
     /// DataView, typed arrays), that tag. Every object used to answer
     /// "[object Object]" (only arrays were told apart), so type checks such as
     /// `Object.prototype.toString.call(d) === '[object Date]'` failed and
-    /// isPlainObject-style checks accepted Dates and Maps. Error objects have
-    /// no [[ErrorData]] brand here, so an Error is an object whose prototype
-    /// chain reaches a built-in Error prototype. A data @@toStringTag takes
+    /// isPlainObject-style checks accepted Dates and Maps. A data @@toStringTag takes
     /// precedence ([`Self::data_to_string_tag`]). Not modelled: a guest-defined
     /// @@toStringTag getter.
     pub(super) fn object_to_string_tag(&self, object_id: ObjectId) -> &'static str {
@@ -8624,28 +8639,8 @@ impl InterpreterCore {
                 _ => {}
             }
         }
-        let error_prototypes = ERROR_PROTOTYPE_NAMES
-            .iter()
-            .filter_map(|name| self.builtin_prototypes.get(*name).copied())
-            .collect::<Vec<_>>();
-        // The NativeError prototypes are ordinary objects (ES2020
-        // 19.5.6.3), not Error instances, although their chains reach
-        // Error.prototype: `TypeError.prototype` is "[object Object]".
-        if error_prototypes.contains(&object_id) {
-            return "Object";
-        }
-        let mut current = object.prototype;
-        for _ in 0..MAX_PROTOTYPE_CHAIN_DEPTH {
-            let Some(prototype) = current else {
-                break;
-            };
-            if error_prototypes.contains(&prototype) {
-                return "Error";
-            }
-            current = self
-                .heap
-                .get(prototype.0 as usize)
-                .and_then(|next| next.prototype);
+        if object.error_data().is_some() {
+            return "Error";
         }
         "Object"
     }
@@ -12803,7 +12798,11 @@ impl InterpreterCore {
         // (ES2021 27.2.4.3.1 step 8), not a plain object named like one.
         let prototype = self.ensure_builtin_prototype("AggregateError")?;
         let error_id = self.alloc_object_with_prototype(Some(prototype))?;
-        self.initialize_error_object(error_id, Some("All promises were rejected".to_string()))?;
+        self.initialize_error_object(
+            error_id,
+            NativeErrorKind::AggregateError,
+            Some("All promises were rejected".to_string()),
+        )?;
         self.set_object_property(error_id, "errors".to_string(), Value::Object(errors_array))?;
         self.set_own_property_attributes(
             error_id,

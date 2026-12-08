@@ -15670,8 +15670,8 @@ fn try_parse_for_in_of(
         // has none keeps its own binding error (an early error such as
         // `[...x = 1]`).
         Err(error) if binding_kind.is_none() && split_for_header(header).is_none() => {
-            let target = format!("{lhs} = {FOR_IN_OF_TARGET_BINDING}");
-            let assign = if lhs.starts_with(['[', '{']) {
+            let target = format!("{lhs} = 0");
+            let mut assign = if lhs.starts_with(['[', '{']) {
                 match parse_expression(&target, span, context, 1) {
                     Ok(assign) if destructuring_assignment_has_member_target(&assign) => assign,
                     // A member of a literal (`for ([let][1] in o)`, sloppy):
@@ -15698,6 +15698,16 @@ fn try_parse_for_in_of(
             } else {
                 parse_expression(&target, span, context, 1)?
             };
+            let Expression::Assignment {
+                operator: AssignmentOperator::Assign,
+                right,
+                ..
+            } = &mut assign
+            else {
+                return Err(invalid_syntax_error("invalid loop assignment target", span, context));
+            };
+            // Only the parser can name the cell holding this iteration's value.
+            **right = Expression::Identifier(FOR_IN_OF_TARGET_BINDING.to_string());
             let binding = BindingPattern::Identifier(FOR_IN_OF_TARGET_BINDING.to_string());
             let body_src = rest.trim();
             reject_declaration_in_statement_position(
@@ -15734,6 +15744,13 @@ fn try_parse_for_in_of(
         Err(error) if split_for_header(header).is_none() => return Err(error),
         Err(_) => return Ok(None),
     };
+    if matches!(binding, BindingPattern::Rest(_)) {
+        return Err(invalid_syntax_error(
+            "a loop head cannot be a rest element",
+            span,
+            context,
+        ));
+    }
     if let Some(kind) = binding_kind {
         reject_let_lexical_binding(&binding, kind, span, context)?;
         // ES2020 13.7.5.1: a for-in/of declaration has no initializer, save
@@ -15783,7 +15800,7 @@ fn try_parse_for_in_of(
 
 /// The per-iteration binding of a for-in/of loop whose head is a member
 /// target; see `try_parse_for_in_of`.
-const FOR_IN_OF_TARGET_BINDING: &str = "__franken_for_target";
+const FOR_IN_OF_TARGET_BINDING: &str = "<for-in-of-target>";
 
 fn for_in_of_statement(
     keyword: &str,

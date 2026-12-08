@@ -255,3 +255,19 @@ fn a_statement_after_a_with_body_on_the_same_line_runs_bd_9vouw_248() {
     let source = "var o = { a: 1 }; with (o) { var q = a; } console.log(q);\nfunction f() { with ({ b: 2 }) { var r = b; } return r; } console.log(f());\nvar withdrawn = 3; console.log(withdrawn);\n";
     assert_eq!(run(source), ["1", "2", "3"]);
 }
+
+#[test]
+fn member_loop_targets_preserve_identifiers_in_the_rhs_target_and_body() {
+    let source = r#"
+var __franken_for_target = {values: [3, 7], keys: {ab: 1}, slot: 0};
+var out = {}, seen = [];
+for (out[__franken_for_target.slot] of __franken_for_target.values) {
+    seen.push(out[0], __franken_for_target.slot);
+}
+for ([out.letter] in __franken_for_target.keys) {
+    seen.push(out.letter, __franken_for_target.values.length);
+}
+console.log(seen.join(','));
+"#;
+    assert_eq!(run(source), ["3,0,7,0,a,2"]);
+}

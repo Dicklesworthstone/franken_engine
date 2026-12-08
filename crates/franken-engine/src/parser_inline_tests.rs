@@ -7786,6 +7786,11 @@ fn for_in_of_destructuring_heads_take_member_targets_only_when_valid() {
             .unwrap_or_else(|error| panic!("{source}: {error}"));
     }
     for source in [
+        "for (...x of []) ;",
+        "for (var ...x in {}) ;",
+        "for (const ...x of []) ;",
+        "for (flag ? a : b of []) ;",
+        "for (a => a.x of []) ;",
         "for ([...x = 1] of []) ;",
         "var o = {}; for ([...o.x = 1] of []) ;",
         "var o = {}; for ([o.a, ...o.b,] of []) ;",
@@ -7797,6 +7802,32 @@ fn for_in_of_destructuring_heads_take_member_targets_only_when_valid() {
             "{source} must be rejected"
         );
     }
+}
+
+#[test]
+fn member_loop_head_uses_an_unspellable_binding_for_the_iteration_value() {
+    let tree = parse_script("for (out.value of __franken_for_target) { use(__franken_for_target); }");
+    let Statement::ForOf(stmt) = &tree.body[0] else {
+        panic!("expected for-of");
+    };
+    let name = stmt.binding.as_identifier().unwrap();
+    assert_ne!(name, "__franken_for_target");
+    assert!(
+        CanonicalEs2020Parser
+            .parse(format!("var {name};").as_str(), ParseGoal::Script)
+            .is_err()
+    );
+    assert_eq!(stmt.iterable, Expression::Identifier("__franken_for_target".into()));
+    let Statement::Block(block) = stmt.body.as_ref() else {
+        panic!("expected iteration body");
+    };
+    let Statement::Expression(statement) = &block.body[0] else {
+        panic!("expected target assignment");
+    };
+    let Expression::Assignment { right, .. } = &statement.expression else {
+        panic!("expected assignment");
+    };
+    assert_eq!(right.as_ref(), &Expression::Identifier(name.into()));
 }
 
 #[test]

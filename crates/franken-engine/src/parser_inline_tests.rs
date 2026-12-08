@@ -7791,6 +7791,8 @@ fn for_in_of_destructuring_heads_take_member_targets_only_when_valid() {
         "for (const ...x of []) ;",
         "for (flag ? a : b of []) ;",
         "for (a => a.x of []) ;",
+        "for (o.x = o.y of []) ;",
+        "for (o.x = o.y in {}) ;",
         "for ([...x = 1] of []) ;",
         "var o = {}; for ([...o.x = 1] of []) ;",
         "var o = {}; for ([o.a, ...o.b,] of []) ;",
@@ -7817,7 +7819,10 @@ fn member_loop_head_uses_an_unspellable_binding_for_the_iteration_value() {
             .parse(format!("var {name};").as_str(), ParseGoal::Script)
             .is_err()
     );
-    assert_eq!(stmt.iterable, Expression::Identifier("__franken_for_target".into()));
+    assert_eq!(
+        stmt.iterable,
+        Expression::Identifier("__franken_for_target".into())
+    );
     let Statement::Block(block) = stmt.body.as_ref() else {
         panic!("expected iteration body");
     };

@@ -15698,16 +15698,23 @@ fn try_parse_for_in_of(
             } else {
                 parse_expression(&target, span, context, 1)?
             };
-            let Expression::Assignment {
-                operator: AssignmentOperator::Assign,
-                right,
-                ..
-            } = &mut assign
-            else {
-                return Err(invalid_syntax_error("invalid loop assignment target", span, context));
-            };
-            // Only the parser can name the cell holding this iteration's value.
-            **right = Expression::Identifier(FOR_IN_OF_TARGET_BINDING.to_string());
+            match &mut assign {
+                Expression::Assignment {
+                    operator: AssignmentOperator::Assign,
+                    right,
+                    ..
+                } if matches!(right.as_ref(), Expression::NumericLiteral(0)) => {
+                    // Only the parser can name the cell holding this iteration's value.
+                    **right = Expression::Identifier(FOR_IN_OF_TARGET_BINDING.to_string());
+                }
+                _ => {
+                    return Err(invalid_syntax_error(
+                        "invalid loop assignment target",
+                        span,
+                        context,
+                    ));
+                }
+            }
             let binding = BindingPattern::Identifier(FOR_IN_OF_TARGET_BINDING.to_string());
             let body_src = rest.trim();
             reject_declaration_in_statement_position(

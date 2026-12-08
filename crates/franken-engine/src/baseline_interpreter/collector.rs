@@ -2218,6 +2218,7 @@ impl InterpreterCore {
         let InterpreterCore {
             // Configuration, providers and hooks hold no heap references.
             config: _,
+            test262_async_completion: _,
             hook: _,
             pruned_hostcall_dispatch: _,
             codegen_caller_grants: _,

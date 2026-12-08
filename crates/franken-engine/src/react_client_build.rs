@@ -613,16 +613,21 @@ fn resolve_client_source(
         },
     )?;
     let path = confined_file(&target.path, root)?;
-    if path
-        .to_str()
-        .is_some_and(|name| name.ends_with(".d.ts") || name.ends_with(".d.mts"))
-    {
+    if is_typescript_declaration_path(&path) {
         return Err(ReactClientBuildError::new(
             "FE-REACT-BUILD-FORMAT",
             "package entry selects a declaration file instead of runtime code",
         ));
     }
     Ok((path, target.format))
+}
+
+fn is_typescript_declaration_path(path: &Path) -> bool {
+    let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let lower = file_name.to_ascii_lowercase();
+    lower.ends_with(".d.ts") || lower.ends_with(".d.mts") || lower.ends_with(".d.cts")
 }
 
 fn local_source_format(
@@ -3712,10 +3717,7 @@ fn resolve_local_source(referrer: &Path, specifier: &str, root: &Path) -> BuildR
             if path.is_file() {
                 let canonical = confined_file(&path, root)?;
                 // Declaration modules contain types without runtime values.
-                if !canonical
-                    .to_str()
-                    .is_some_and(|name| name.ends_with(".d.ts") || name.ends_with(".d.mts"))
-                {
+                if !is_typescript_declaration_path(&canonical) {
                     matches.insert(canonical);
                 }
             }
@@ -5218,6 +5220,8 @@ mod tests {
             ),
             ("pkg", r#"{"module":"./main.cjs"}"#, "CommonJS"),
             ("pkg", r#"{"exports":"./types.d.ts"}"#, "declaration file"),
+            ("pkg", r#"{"exports":"./types.d.cts"}"#, "declaration file"),
+            ("pkg", r#"{"exports":"./TYPES.D.TS"}"#, "declaration file"),
             ("pkg", r#"{"exports":"./%2e%2e/outside.mjs"}"#, "invalid"),
             ("pkg/x", r#"{"exports":{"./*":"./%2f*.mjs"}}"#, "invalid"),
         ] {
@@ -5235,6 +5239,14 @@ mod tests {
                 (
                     "node_modules/pkg/types.d.ts",
                     "export declare const value: number;",
+                ),
+                (
+                    "node_modules/pkg/types.d.cts",
+                    "export declare const cjsValue: number;",
+                ),
+                (
+                    "node_modules/pkg/TYPES.D.TS",
+                    "export declare const upperValue: number;",
                 ),
             ]);
             let error = build_react_client(&config).expect_err("invalid selected package");
@@ -5637,6 +5649,7 @@ export const describe = async () => `loaded:${(await import('./lazy.js')).value}
             ("card.ts", ""),
             ("card.tsx", ""),
             ("schema.d.ts", ""),
+            ("schema.D.ts", ""),
             ("nested/entry.mts", ""),
             ("logic.mts", ""),
         ]);
@@ -5658,6 +5671,10 @@ export const describe = async () => `loaded:${(await import('./lazy.js')).value}
         );
         assert_eq!(
             resolve("app.ts", "./schema.d.js").unwrap_err().code,
+            "FE-REACT-BUILD-MISSING"
+        );
+        assert_eq!(
+            resolve("app.ts", "./schema.D.js").unwrap_err().code,
             "FE-REACT-BUILD-MISSING"
         );
         assert_eq!(

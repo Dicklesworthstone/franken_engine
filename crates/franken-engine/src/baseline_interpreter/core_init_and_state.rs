@@ -3478,7 +3478,7 @@ impl InterpreterCore {
                         if length.inner().is_finite()
                             && length.inner().fract() == 0.0
                             && length.inner() >= i64::MIN as f64
-                            && length.inner() <= i64::MAX as f64 =>
+                            && length.inner() < (i64::MAX as f64) =>
                     {
                         length.inner() as i64
                     }

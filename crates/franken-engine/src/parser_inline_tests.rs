@@ -8004,6 +8004,55 @@ fn split_for_header_is_nesting_aware() {
 // -----------------------------------------------------------------------
 
 #[test]
+fn jump_targets_and_label_declarations_use_decoded_names() {
+    for (declaration, target) in [(r"\u006Fu\u0074", "out"), ("out", r"o\u0075t")] {
+        let source =
+            format!("{declaration}: while (true) {{ continue\t{target}; break {target}; }}");
+        let tree = parse_script(&source);
+        let Statement::Labeled(labelled) = &tree.body[0] else {
+            panic!("expected label");
+        };
+        assert_eq!(labelled.label, "out");
+        let Statement::While(loop_stmt) = labelled.body.as_ref() else {
+            panic!("expected while");
+        };
+        let Statement::Block(body) = loop_stmt.body.as_ref() else {
+            panic!("expected loop body");
+        };
+        assert!(
+            matches!(&body.body[0], Statement::Continue(c) if c.label.as_deref() == Some("out"))
+        );
+        assert!(matches!(&body.body[1], Statement::Break(b) if b.label.as_deref() == Some("out")));
+    }
+    let tree = parse_script(r"break\u0065 = 1; continue\u0065 = 2;");
+    assert!(
+        tree.body
+            .iter()
+            .all(|s| matches!(s, Statement::Expression(_)))
+    );
+}
+
+#[test]
+fn malformed_jump_targets_cannot_become_unlabelled_jumps() {
+    for source in [
+        "while (true) { break 123; }",
+        "while (true) { continue a+b; }",
+        "while (true) { break(1); }",
+        "while (true) { continue null; }",
+        r"while (true) { break n\u0075ll; }",
+        "'use strict'; private: while (true) { break; }",
+        "'use strict'; while (true) { continue public; }",
+        "async function f() { while (true) { break await; } }",
+        "function* f() { while (true) { continue yield; } }",
+    ] {
+        let error = CanonicalEs2020Parser
+            .parse(source, ParseGoal::Script)
+            .expect_err(source);
+        assert_eq!(error.code, ParseErrorCode::InvalidSyntax, "{source}");
+    }
+}
+
+#[test]
 fn parse_labeled_loop_and_break_label() {
     let tree = parse_script("outer: while (false) { break outer; }");
     match &tree.body[0] {

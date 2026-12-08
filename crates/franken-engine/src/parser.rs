@@ -5451,14 +5451,13 @@ fn parse_statement_inner(
     if statement.starts_with("switch ") || statement.starts_with("switch(") {
         return self::parse_switch_statement(statement, goal, span, context);
     }
-    if statement == "break" || statement.starts_with("break ") || statement.starts_with("break;") {
-        return self::parse_break_statement(statement, span);
+    if let Some(tail) = jump_keyword_tail(statement, "break") {
+        let label = jump_target(tail, goal, &span, context)?;
+        return Ok(Statement::Break(BreakStatement { label, span }));
     }
-    if statement == "continue"
-        || statement.starts_with("continue ")
-        || statement.starts_with("continue;")
-    {
-        return self::parse_continue_statement(statement, span);
+    if let Some(tail) = jump_keyword_tail(statement, "continue") {
+        let label = jump_target(tail, goal, &span, context)?;
+        return Ok(Statement::Continue(ContinueStatement { label, span }));
     }
     if statement.starts_with("function ")
         || statement.starts_with("function*")
@@ -5488,32 +5487,7 @@ fn parse_statement_inner(
             // ES2020 13.1.1: `yield` is not a label inside a generator or in
             // strict code, nor `await` inside an async function or a module,
             // however it is spelled (`yield`).
-            let name = decode_identifier_escapes(label);
-            let name = name.as_deref().unwrap_or(label);
-            // A reserved word is no label either, however it is spelled
-            // (`true: ;`, `nul\u006c: ;`); `true:` reached the runtime as an
-            // unsupported expression (bd-9vouw.427).
-            if is_unconditional_reserved_keyword(name) {
-                return Err(ParseError::new(
-                    ParseErrorCode::InvalidSyntax,
-                    format!("`{name}` is a reserved word and cannot be a label"),
-                    context.source_label.to_string(),
-                    Some(span),
-                ));
-            }
-            if (name == "yield" && (context.yield_context || context.strict_mode))
-                || (name == "await"
-                    && (context.await_context
-                        || context.static_block_await
-                        || goal == ParseGoal::Module))
-            {
-                return Err(ParseError::new(
-                    ParseErrorCode::InvalidSyntax,
-                    format!("`{name}` cannot be a label here"),
-                    context.source_label.to_string(),
-                    Some(span),
-                ));
-            }
+            let name = label_identifier(label, goal, &span, context)?;
             let body_src = statement[colon_idx + 1..].trim();
             if body_src.is_empty() {
                 return Err(ParseError::new(
@@ -5531,11 +5505,11 @@ fn parse_statement_inner(
             )?;
             let mut body = parse_statement(body_src, goal, span.clone(), context)?;
             if frankenengine_core::ts_normalization::for_await::is_for_await_statement(body_src) {
-                attach_for_await_label(&mut body, name, &span, context)?;
+                attach_for_await_label(&mut body, &name, &span, context)?;
                 return Ok(body);
             }
             return Ok(Statement::Labeled(LabeledStatement {
-                label: label.to_string(),
+                label: name,
                 body: Box::new(body),
                 span,
             }));
@@ -16772,26 +16746,53 @@ fn strip_case_keyword(text: &str) -> Option<&str> {
     }
 }
 
-fn parse_break_statement(statement: &str, span: SourceSpan) -> ParseResult<Statement> {
-    let body = statement.strip_prefix("break").unwrap_or("").trim();
-    let body = body.strip_suffix(';').unwrap_or(body).trim();
-    let label = if body.is_empty() || !is_identifier(body) {
-        None
-    } else {
-        Some(body.to_string())
-    };
-    Ok(Statement::Break(BreakStatement { label, span }))
+fn jump_keyword_tail<'a>(statement: &'a str, keyword: &str) -> Option<&'a str> {
+    let tail = statement.strip_prefix(keyword)?;
+    // An escape can continue the identifier: `break\u0065` is a name.
+    (!tail.starts_with(is_identifier_continue) && !tail.starts_with('\\')).then_some(tail)
 }
 
-fn parse_continue_statement(statement: &str, span: SourceSpan) -> ParseResult<Statement> {
-    let body = statement.strip_prefix("continue").unwrap_or("").trim();
-    let body = body.strip_suffix(';').unwrap_or(body).trim();
-    let label = if body.is_empty() || !is_identifier(body) {
-        None
-    } else {
-        Some(body.to_string())
-    };
-    Ok(Statement::Continue(ContinueStatement { label, span }))
+fn jump_target(
+    tail: &str,
+    goal: ParseGoal,
+    span: &SourceSpan,
+    context: &ParseExecutionContext<'_>,
+) -> ParseResult<Option<String>> {
+    let tail = tail.trim_end();
+    let label = tail.strip_suffix(';').unwrap_or(tail).trim();
+    if label.is_empty() {
+        return Ok(None);
+    }
+    label_identifier(label, goal, span, context).map(Some)
+}
+
+fn label_identifier(
+    raw: &str,
+    goal: ParseGoal,
+    span: &SourceSpan,
+    context: &ParseExecutionContext<'_>,
+) -> ParseResult<String> {
+    if !is_identifier(raw) {
+        return Err(invalid_syntax_error(
+            "expected a label identifier",
+            span,
+            context,
+        ));
+    }
+    let name = canonicalize_identifier(raw);
+    if is_unconditional_reserved_keyword(&name)
+        || (context.strict_mode && is_strict_mode_reserved_word(&name))
+        || (name == "yield" && context.yield_context)
+        || (name == "await"
+            && (context.await_context || context.static_block_await || goal == ParseGoal::Module))
+    {
+        return Err(invalid_syntax_error(
+            &format!("`{name}` cannot be a label here"),
+            span,
+            context,
+        ));
+    }
+    Ok(name)
 }
 
 /// Parse a function expression: `function(a, b) { ... }` or `function name(a, b) { ... }`.

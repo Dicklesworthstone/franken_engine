@@ -14,6 +14,7 @@
 //! 4. Convert to case vectors for franken_test262_runner
 //! 5. Execute via existing Test262 gate infrastructure
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, BufWriter, Write};
@@ -130,6 +131,9 @@ pub struct Test262CaseVector {
     pub test_id: String,
     pub es2020_clause: String,
     pub source: String,
+    /// Boundaries between independently evaluated Scripts in the serialized source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_layout: Option<Test262HarnessLayout>,
     pub expected_value: String,
     /// Require the host to observe one successful $DONE call after draining jobs.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -141,6 +145,92 @@ pub struct Test262CaseVector {
     pub runtime_lane: String,
     #[serde(default)]
     pub deterministic_seed: u64,
+}
+
+const STRICT_DIRECTIVE: &str = "\"use strict\";\n";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Test262HarnessScript {
+    pub name: String,
+    /// UTF-8 bytes of the original Script, excluding the generated newline separator.
+    pub byte_len: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Test262HarnessLayout {
+    pub strict_prefix: bool,
+    pub scripts: Vec<Test262HarnessScript>,
+}
+
+pub struct Test262ExecutionSources<'a> {
+    pub setup: Vec<(&'a str, &'a str)>,
+    pub test: Cow<'a, str>,
+}
+
+impl Test262HarnessLayout {
+    /// Recover exact Script sources without searching for delimiters in JavaScript.
+    pub fn split<'a>(
+        &'a self,
+        source: &'a str,
+    ) -> Result<Test262ExecutionSources<'a>, &'static str> {
+        if self.scripts.is_empty() {
+            return Err("empty harness script list");
+        }
+        let mut remaining = if self.strict_prefix {
+            source
+                .strip_prefix(STRICT_DIRECTIVE)
+                .ok_or("missing strict test directive")?
+        } else {
+            source
+        };
+        let mut setup = Vec::with_capacity(self.scripts.len());
+        for script in &self.scripts {
+            let (body, tail) = remaining
+                .split_at_checked(script.byte_len)
+                .ok_or("harness script length exceeds source or splits a UTF-8 character")?;
+            remaining = tail
+                .strip_prefix('\n')
+                .ok_or("missing harness script separator")?;
+            setup.push((script.name.as_str(), body));
+        }
+        let test = if self.strict_prefix {
+            Cow::Owned(format!("{STRICT_DIRECTIVE}{remaining}"))
+        } else {
+            Cow::Borrowed(remaining)
+        };
+        Ok(Test262ExecutionSources { setup, test })
+    }
+}
+
+pub fn has_legacy_test262_prelude(source: &str) -> bool {
+    source
+        .strip_prefix(STRICT_DIRECTIVE)
+        .unwrap_or(source)
+        .starts_with(HOST_262_PRELUDE_V1)
+}
+
+#[derive(Default)]
+struct HarnessPrelude {
+    source: String,
+    scripts: Vec<Test262HarnessScript>,
+}
+
+impl HarnessPrelude {
+    fn push(&mut self, name: &str, source: &str) {
+        self.scripts.push(Test262HarnessScript {
+            name: name.to_owned(),
+            byte_len: source.len(),
+        });
+        self.source.push_str(source);
+        self.source.push('\n');
+    }
+
+    fn layout(&self, strict_prefix: bool) -> Option<Test262HarnessLayout> {
+        (!self.scripts.is_empty()).then(|| Test262HarnessLayout {
+            strict_prefix,
+            scripts: self.scripts.clone(),
+        })
+    }
 }
 
 /// Test262 suite integration manager.
@@ -1180,7 +1270,7 @@ impl Test262Harness {
         &self,
         test: &Test262TestCase,
         helpers: &mut BTreeMap<String, String>,
-    ) -> Result<String, Test262HarnessError> {
+    ) -> Result<HarnessPrelude, Test262HarnessError> {
         // A parse/early negative is checked as a single source text. Helpers
         // introduce declarations and can change whether that source parses.
         let frontend_negative = match &test.negative {
@@ -1188,9 +1278,10 @@ impl Test262Harness {
             None => test.expected_outcome == Test262ExpectedOutcome::ParseError,
         };
         if frontend_negative || test.flags.iter().any(|f| f == "raw") {
-            return Ok(String::new());
+            return Ok(HarnessPrelude::default());
         }
-        let mut prelude = String::from(HOST_262_PRELUDE_V1);
+        let mut prelude = HarnessPrelude::default();
+        prelude.push("$262", HOST_262_PRELUDE_V1.strip_suffix('\n').unwrap());
         let is_async = test.flags.iter().any(|flag| flag == "async");
         let harness_dir = self.test262_path.join("harness");
         let includes = test
@@ -1229,8 +1320,7 @@ impl Test262Harness {
                     fs::read_to_string(resolved).map_err(|error| fail(&error.to_string()))?;
                 helpers.insert(name.to_owned(), source);
             }
-            prelude.push_str(&helpers[name]);
-            prelude.push('\n');
+            prelude.push(name, &helpers[name]);
         }
         Ok(prelude)
     }
@@ -1259,7 +1349,7 @@ impl Test262Harness {
     fn test_case_to_vectors(
         &self,
         test: &Test262TestCase,
-        prelude: &str,
+        prelude: &HarnessPrelude,
     ) -> Vec<Test262CaseVector> {
         let expected_value = self.expected_value_for_case(test);
         let has_flag = |flag: &str| test.flags.iter().any(|f| f == flag);
@@ -1275,11 +1365,11 @@ impl Test262Harness {
         let no_strict = has_flag("noStrict");
 
         let compose_source = |strict_prefix: bool| -> String {
-            let mut out = String::with_capacity(prelude.len() + test.source.len() + 20);
+            let mut out = String::with_capacity(prelude.source.len() + test.source.len() + 20);
             if strict_prefix {
-                out.push_str("\"use strict\";\n");
+                out.push_str(STRICT_DIRECTIVE);
             }
-            out.push_str(prelude);
+            out.push_str(&prelude.source);
             out.push_str(&test.source);
             out
         };
@@ -1291,6 +1381,7 @@ impl Test262Harness {
                 test_id: id,
                 es2020_clause: test.es_clause.clone(),
                 source: compose_source(false),
+                harness_layout: prelude.layout(false),
                 expected_value,
                 async_test,
                 parse_goal,
@@ -1303,6 +1394,7 @@ impl Test262Harness {
                 test_id: id,
                 es2020_clause: test.es_clause.clone(),
                 source: compose_source(true),
+                harness_layout: prelude.layout(true),
                 expected_value,
                 async_test,
                 parse_goal,
@@ -1317,6 +1409,7 @@ impl Test262Harness {
                     test_id: sloppy_id,
                     es2020_clause: test.es_clause.clone(),
                     source: compose_source(false),
+                    harness_layout: prelude.layout(false),
                     expected_value: expected_value.clone(),
                     async_test,
                     parse_goal,
@@ -1327,6 +1420,7 @@ impl Test262Harness {
                     test_id: strict_id,
                     es2020_clause: test.es_clause.clone(),
                     source: compose_source(true),
+                    harness_layout: prelude.layout(true),
                     expected_value,
                     async_test,
                     parse_goal,
@@ -1473,6 +1567,55 @@ mod tests {
     }
 
     #[test]
+    fn vector_layout_recovers_original_script_bytes_and_guest_strictness() {
+        let tmp = tempfile::tempdir().unwrap();
+        let h = harness_with_helpers(tmp.path());
+        let helper = "let café = 'end of helper';\r\n// no final newline";
+        fs::write(tmp.path().join("harness/extra.js"), helper).unwrap();
+        let file = tmp.path().join("case.js");
+        fs::write(
+            &file,
+            "/*---\nincludes: [extra.js]\n---*/\nthrow new TypeError(café);",
+        )
+        .unwrap();
+        let test = h.parse_test_file(&file, "case.js".into()).unwrap();
+        let body = test.source.clone();
+        let cases = h.generate_case_vectors(&[test]).unwrap();
+        for (index, vector) in cases.iter().enumerate() {
+            let wire = serde_json::to_string(vector).unwrap();
+            let saved: Test262CaseVector = serde_json::from_str(&wire).unwrap();
+            let layout = saved.harness_layout.as_ref().unwrap();
+            let parts = layout.split(&saved.source).unwrap();
+            assert_eq!(
+                parts
+                    .setup
+                    .iter()
+                    .map(|(name, _)| *name)
+                    .collect::<Vec<_>>(),
+                ["$262", "sta.js", "assert.js", "extra.js"]
+            );
+            assert_eq!(parts.setup[3].1, helper);
+            assert_eq!(
+                parts.test,
+                if index == 1 {
+                    format!("{STRICT_DIRECTIVE}{body}")
+                } else {
+                    body.clone()
+                }
+            );
+        }
+        let layout = Test262HarnessLayout {
+            strict_prefix: false,
+            scripts: vec![Test262HarnessScript {
+                name: "include".into(),
+                byte_len: 1,
+            }],
+        };
+        assert!(layout.split("é\n42").is_err());
+        assert!(layout.split("orphan").is_err());
+    }
+
+    #[test]
     fn async_vectors_preserve_completion_metadata_and_use_the_host_callback() {
         let tmp = tempfile::tempdir().unwrap();
         let h = harness_with_helpers(tmp.path());
@@ -1494,22 +1637,28 @@ mod tests {
             assert!(vector.async_test);
             let encoded = serde_json::to_value(&vector).unwrap();
             assert_eq!(encoded["async_test"], true);
-            assert_eq!(serde_json::from_value::<Test262CaseVector>(encoded).unwrap(), vector);
+            assert_eq!(
+                serde_json::from_value::<Test262CaseVector>(encoded).unwrap(),
+                vector
+            );
         }
 
-        fs::write(tmp.path().join("harness/doneprintHandle.js"), "// explicit helper").unwrap();
         fs::write(
-            &file,
-            "/*---\nincludes: [doneprintHandle.js]\n---*/\n42;",
+            tmp.path().join("harness/doneprintHandle.js"),
+            "// explicit helper",
         )
         .unwrap();
+        fs::write(&file, "/*---\nincludes: [doneprintHandle.js]\n---*/\n42;").unwrap();
         let sync = h.parse_test_file(&file, "case.js".into()).unwrap();
         let vector = h.generate_case_vectors(&[sync]).unwrap().remove(0);
         assert!(vector.source.contains("// explicit helper"));
         assert!(!vector.async_test);
         let encoded = serde_json::to_value(&vector).unwrap();
         assert!(encoded.get("async_test").is_none());
-        assert_eq!(serde_json::from_value::<Test262CaseVector>(encoded).unwrap(), vector);
+        assert_eq!(
+            serde_json::from_value::<Test262CaseVector>(encoded).unwrap(),
+            vector
+        );
     }
 
     #[test]

@@ -2681,6 +2681,8 @@ struct NativeEvalOutput {
 pub struct EvalDiagnostic {
     pub error: EvalError,
     pub exception_name: Option<&'static str>,
+    /// Native callback state when an opted-in async evaluation ended abruptly.
+    pub test262_async_completion: Option<baseline_interpreter::Test262AsyncCompletion>,
 }
 
 impl From<EvalError> for Box<EvalDiagnostic> {
@@ -2688,6 +2690,7 @@ impl From<EvalError> for Box<EvalDiagnostic> {
         Box::new(EvalDiagnostic {
             error,
             exception_name: None,
+            test262_async_completion: None,
         })
     }
 }
@@ -2767,13 +2770,16 @@ fn eval_observed_with_diagnostics(
         false,
         Some(EvalObservation {
             exception_name: captured.clone(),
-            async_completion,
+            async_completion: async_completion.clone(),
         }),
     )
     .map_err(|error| {
         Box::new(EvalDiagnostic {
             error,
             exception_name: captured.get().copied(),
+            test262_async_completion: async_completion
+                .as_ref()
+                .and_then(|sink| sink.get().copied()),
         })
     })?;
     Ok(eval_outcome_from_native_output(&prepared, lane, output))
@@ -2824,6 +2830,7 @@ fn checked_syntax_tree(
                 Box::new(EvalDiagnostic {
                     error: map_parse_error(error),
                     exception_name,
+                    test262_async_completion: None,
                 })
             })?,
     };
@@ -2856,6 +2863,7 @@ fn checked_syntax_tree(
         return Err(Box::new(EvalDiagnostic {
             error: eval_error,
             exception_name: Some("SyntaxError"),
+            test262_async_completion: None,
         }));
     }
     Ok(syntax_tree)

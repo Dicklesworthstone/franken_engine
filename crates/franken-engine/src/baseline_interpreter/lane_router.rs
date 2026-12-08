@@ -2237,16 +2237,6 @@ pub(super) fn execute_lane_with_provisioned_stack(
             Some(program) => core.execute_ephemeral_with_compact_tier1(&module, program),
             None => core.execute_ephemeral(&module),
         };
-        if let Ok(result) = &execution
-            && matches!(
-                &result.requested_hook_action,
-                None | Some(HookAction::Allow | HookAction::Sandbox)
-            )
-            && let Some(sink) = async_completion
-            && let Some(state) = core.test262_async_completion()
-        {
-            let _ = sink.set(state);
-        }
         // Publish before any success/error handoff drops this ephemeral core.
         // Recording stays local during execution; only this merge takes a lock.
         if let (Some(collector), Some(profiler)) =
@@ -2272,6 +2262,20 @@ pub(super) fn execute_lane_with_provisioned_stack(
             }
             Err(error) => Err(error),
         };
+        // Abrupt completion retains the callback state as well as the thrown value.
+        // A containment handoff can look successful without draining the job queue.
+        if let Some(sink) = async_completion {
+            let observed = match &outcome {
+                Ok(result) => matches!(
+                    &result.requested_hook_action,
+                    None | Some(HookAction::Allow | HookAction::Sandbox)
+                ),
+                Err(_) => true,
+            };
+            if observed && let Some(state) = core.test262_async_completion() {
+                let _ = sink.set(state);
+            }
+        }
         // A failed execution keeps its observed state in the core. Preserve
         // the console compatibility surface, then move the replay prefix out
         // before the ephemeral core is dropped. No completion witness or

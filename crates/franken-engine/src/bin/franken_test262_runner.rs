@@ -563,14 +563,30 @@ fn evaluate_case_vector(case: &Test262CaseVector) -> Result<CaseCompletion, Box<
         RuntimeLane::V8 => Some(LaneChoice::V8),
     };
     if case.async_test {
-        let (outcome, completion) =
-            eval_async_test262_with_diagnostics(&case.source, case.parse_goal, lane)?;
-        return Ok(match completion {
-            Test262AsyncCompletion::Complete => CaseCompletion::Returned(outcome.value),
-            Test262AsyncCompletion::Pending => CaseCompletion::AsyncFailure("$DONE was never called"),
-            Test262AsyncCompletion::Failed => CaseCompletion::AsyncFailure("$DONE reported a failure"),
-            Test262AsyncCompletion::Duplicate => CaseCompletion::AsyncFailure("$DONE was called more than once"),
-        });
+        let (result, completion) =
+            match eval_async_test262_with_diagnostics(&case.source, case.parse_goal, lane) {
+                Ok((outcome, completion)) => (Ok(outcome), completion),
+                Err(diagnostic) => {
+                    let completion = diagnostic
+                        .test262_async_completion
+                        .unwrap_or(Test262AsyncCompletion::Pending);
+                    (Err(diagnostic), completion)
+                }
+            };
+        return match completion {
+            Test262AsyncCompletion::Complete => {
+                result.map(|outcome| CaseCompletion::Returned(outcome.value))
+            }
+            Test262AsyncCompletion::Pending => {
+                result.map(|_| CaseCompletion::AsyncFailure("$DONE was never called"))
+            }
+            Test262AsyncCompletion::Failed => {
+                Ok(CaseCompletion::AsyncFailure("$DONE reported a failure"))
+            }
+            Test262AsyncCompletion::Duplicate => Ok(CaseCompletion::AsyncFailure(
+                "$DONE was called more than once",
+            )),
+        };
     }
     eval_with_diagnostics(&case.source, case.parse_goal, lane)
         .map(|outcome| CaseCompletion::Returned(outcome.value))
@@ -1351,6 +1367,7 @@ mod tests {
             let diagnostic = EvalDiagnostic {
                 error,
                 exception_name,
+                test262_async_completion: None,
             };
             for expected_type in ["SyntaxError", "TypeError", "Error", ""] {
                 for phase in [
@@ -1405,27 +1422,50 @@ mod tests {
             r#"{"test_id":"async","es2020_clause":"test","source":"0;","expected_value":"TEST262_PASS"}"#,
         ).unwrap();
         assert!(!case.async_test);
-        assert_eq!(execute_case_vector(&case, "rerun".into()).0.outcome, Test262ObservedOutcome::Pass);
+        assert_eq!(
+            execute_case_vector(&case, "rerun".into()).0.outcome,
+            Test262ObservedOutcome::Pass
+        );
         case.async_test = true;
         for lane in [RuntimeLane::Hybrid, RuntimeLane::QuickJs, RuntimeLane::V8] {
             case.runtime_lane = lane;
             case.expected_value = "TEST262_PASS".into();
             for (source, failure) in [
                 ("0;", Some("never called")),
-                ("var __franken_t262_done = { called: 1 };", Some("never called")),
+                (
+                    "var __franken_t262_done = { called: 1 };",
+                    Some("never called"),
+                ),
                 ("$DONE();", None),
-                ("const done = $DONE; Promise.resolve().then(() => done());", None),
+                (
+                    "const done = $DONE; Promise.resolve().then(() => done());",
+                    None,
+                ),
                 ("$DONE(new Error('failed'));", Some("reported a failure")),
-                ("$DONE(); Promise.resolve().then(() => $DONE(new Error('late')));", Some("more than once")),
+                (
+                    "$DONE(); Promise.resolve().then(() => $DONE(new Error('late')));",
+                    Some("more than once"),
+                ),
             ] {
                 case.source = source.into();
                 let (observed, artifact) = execute_case_vector(&case, "rerun".into());
                 if let Some(detail) = failure {
-                    assert_eq!(observed.outcome, Test262ObservedOutcome::Fail, "{lane:?}: {source}");
-                    assert_eq!(artifact.error_code.as_deref(), Some(FE_T262_ASYNC_COMPLETION));
+                    assert_eq!(
+                        observed.outcome,
+                        Test262ObservedOutcome::Fail,
+                        "{lane:?}: {source}"
+                    );
+                    assert_eq!(
+                        artifact.error_code.as_deref(),
+                        Some(FE_T262_ASYNC_COMPLETION)
+                    );
                     assert!(artifact.error_detail.as_deref().unwrap().contains(detail));
                 } else {
-                    assert_eq!(observed.outcome, Test262ObservedOutcome::Pass, "{lane:?}: {source}");
+                    assert_eq!(
+                        observed.outcome,
+                        Test262ObservedOutcome::Pass,
+                        "{lane:?}: {source}"
+                    );
                 }
             }
             for expected in ["NEGATIVE:runtime:TypeError", "THROW:TypeError"] {
@@ -1433,9 +1473,55 @@ mod tests {
                 case.source = "$DONE(new TypeError('failed'));".into();
                 let (observed, artifact) = execute_case_vector(&case, "rerun".into());
                 assert_eq!(observed.outcome, Test262ObservedOutcome::Fail);
-                assert_eq!(artifact.error_code.as_deref(), Some(FE_T262_ASYNC_COMPLETION));
+                assert_eq!(
+                    artifact.error_code.as_deref(),
+                    Some(FE_T262_ASYNC_COMPLETION)
+                );
                 case.source = "throw new TypeError('thrown');".into();
-                assert_eq!(execute_case_vector(&case, "rerun".into()).0.outcome, Test262ObservedOutcome::Pass);
+                assert_eq!(
+                    execute_case_vector(&case, "rerun".into()).0.outcome,
+                    Test262ObservedOutcome::Pass
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_later_expected_throw_preserves_an_async_failure() {
+        let mut case: Test262CaseVector = serde_json::from_str(
+            r#"{"test_id":"async-throw","es2020_clause":"test","source":"","expected_value":"NEGATIVE:runtime:TypeError","async_test":true}"#,
+        ).unwrap();
+        for lane in [RuntimeLane::Hybrid, RuntimeLane::QuickJs, RuntimeLane::V8] {
+            case.runtime_lane = lane;
+            for expected in ["NEGATIVE:runtime:TypeError", "THROW:TypeError"] {
+                case.expected_value = expected.into();
+                for (callback, reason) in [
+                    ("$DONE('failure');", Some("reported a failure")),
+                    ("$DONE(); $DONE();", Some("more than once")),
+                    ("$DONE();", None),
+                    ("", None),
+                ] {
+                    case.source = format!("{callback} throw new TypeError();");
+                    let (observed, artifact) = execute_case_vector(&case, "rerun".into());
+                    if let Some(reason) = reason {
+                        assert_eq!(
+                            observed.outcome,
+                            Test262ObservedOutcome::Fail,
+                            "{lane:?}: {callback}"
+                        );
+                        assert_eq!(
+                            artifact.error_code.as_deref(),
+                            Some(FE_T262_ASYNC_COMPLETION)
+                        );
+                        assert!(artifact.error_detail.as_deref().unwrap().contains(reason));
+                    } else {
+                        assert_eq!(
+                            observed.outcome,
+                            Test262ObservedOutcome::Pass,
+                            "{lane:?}: {callback}"
+                        );
+                    }
+                }
             }
         }
     }

@@ -2601,7 +2601,7 @@ fn eval_prepared_with_lane_and_dispatch_policy(
     budgets: EngineEvalBudgets,
     dispatch_policy: PreparedTierDispatchPolicy,
 ) -> EvalResult<EvalOutcome> {
-    let output = execute_prepared_eval(prepared, lane, budgets, dispatch_policy, false)?;
+    let output = execute_prepared_eval(prepared, lane, budgets, dispatch_policy, false, None)?;
     Ok(eval_outcome_from_native_output(prepared, lane, output))
 }
 
@@ -2612,7 +2612,7 @@ fn eval_prepared_with_lane_and_dispatch_policy_observation(
     budgets: EngineEvalBudgets,
     dispatch_policy: PreparedTierDispatchPolicy,
 ) -> EvalResult<PreparedTierDispatchObservation> {
-    let output = execute_prepared_eval(prepared, lane, budgets, dispatch_policy, true)?;
+    let output = execute_prepared_eval(prepared, lane, budgets, dispatch_policy, true, None)?;
     let tier_neutral_execution_artifact_sha256 = output
         .tier_neutral_execution_artifact_sha256
         .clone()
@@ -2690,6 +2690,57 @@ impl From<EvalError> for Box<EvalDiagnostic> {
             exception_name: None,
         })
     }
+}
+
+type EvalExceptionSink = std::sync::Arc<std::sync::OnceLock<&'static str>>;
+
+/// Evaluate through the trusted frontend and retain the identity of a known
+/// guest exception on failure. An omitted lane uses the usual hybrid routing.
+pub fn eval_with_diagnostics(
+    source: &str,
+    goal: Option<ParseGoal>,
+    lane: Option<LaneChoice>,
+) -> Result<EvalOutcome, Box<EvalDiagnostic>> {
+    let scope = match lane {
+        Some(LaneChoice::QuickJs) => "quickjs",
+        Some(LaneChoice::V8) => "v8",
+        None => "hybrid",
+    };
+    let source = prepare_eval_source(source, scope, goal)?;
+    let (lane, reason) = if let Some(lane) = lane {
+        (lane, RouteReason::DirectEngineInvocation)
+    } else {
+        let reason = HybridRouter::classify_source_route(&source.prepared_source);
+        let lane = match reason {
+            RouteReason::ContainsImportKeyword | RouteReason::ContainsAwaitKeyword => LaneChoice::V8,
+            RouteReason::DefaultQuickJsPath => LaneChoice::QuickJs,
+            RouteReason::DirectEngineInvocation => {
+                return Err(EvalError::new(
+                    EvalErrorCode::InvariantViolation,
+                    "router never emits direct route",
+                )
+                .into());
+            }
+        };
+        (lane, reason)
+    };
+    let prepared = compile_prepared_eval_detailed(source, reason)?;
+    let captured = EvalExceptionSink::default();
+    let output = execute_prepared_eval(
+        &prepared,
+        lane,
+        EngineEvalBudgets::default(),
+        PreparedTierDispatchPolicy::Production,
+        false,
+        Some(captured.clone()),
+    )
+    .map_err(|error| {
+        Box::new(EvalDiagnostic {
+            error,
+            exception_name: captured.get().copied(),
+        })
+    })?;
+    Ok(eval_outcome_from_native_output(&prepared, lane, output))
 }
 
 /// Check ECMAScript grammar and static semantics without lowering or running
@@ -2865,9 +2916,10 @@ fn execute_prepared_eval(
     budgets: EngineEvalBudgets,
     dispatch_policy: PreparedTierDispatchPolicy,
     capture_tier_control_evidence: bool,
+    failure_sink: Option<EvalExceptionSink>,
 ) -> EvalResult<NativeEvalOutput> {
     let execution_started = capture_tier_control_evidence.then(std::time::Instant::now);
-    let lane_router = eval_lane_router_for_ir3(&prepared.ir3, budgets, lane)
+    let mut lane_router = eval_lane_router_for_ir3(&prepared.ir3, budgets, lane)
         .map_err(map_interpreter_error)
         .map_err(|error| {
             attach_eval_correlation(
@@ -2877,6 +2929,9 @@ fn execute_prepared_eval(
                 prepared.policy_id.as_str(),
             )
         })?;
+    if let Some(sink) = failure_sink {
+        lane_router.set_exception_name_sink(sink);
+    }
     let routed = match (dispatch_policy, prepared.compact_tier1.as_ref()) {
         (PreparedTierDispatchPolicy::Production, Some(compact_tier1)) => {
             debug_assert!(compact_tier1.compact_instruction_count() > 0);

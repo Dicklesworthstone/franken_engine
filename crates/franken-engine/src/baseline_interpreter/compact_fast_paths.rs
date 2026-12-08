@@ -752,6 +752,8 @@ fn compute_fast_tarjan_loop_quanta(
         CompactLoopQuantum {
             max_iter_cost: 0,
             header_scc_id: 0,
+            scc_lo: 0,
+            scc_contiguous_len: 0,
         };
         n
     ];
@@ -986,12 +988,29 @@ fn compute_fast_tarjan_loop_quanta(
             {
                 let tag = next_scc_tag;
                 next_scc_tag += 1;
+                let mut min_v = usize::MAX;
+                let mut max_v = 0usize;
                 for &v in &comp {
                     scc_ids[v] = tag;
+                    if v < min_v {
+                        min_v = v;
+                    }
+                    if v > max_v {
+                        max_v = v;
+                    }
                 }
+                let (scc_lo, scc_contiguous_len) = if max_v - min_v + 1 == comp.len()
+                    && let (Ok(lo), Ok(len)) = (u32::try_from(min_v), u32::try_from(comp.len()))
+                {
+                    (lo, len)
+                } else {
+                    (0, 0)
+                };
                 quanta[header] = CompactLoopQuantum {
                     max_iter_cost: cost_u16,
                     header_scc_id: tag,
+                    scc_lo,
+                    scc_contiguous_len,
                 };
             }
         }
@@ -1311,8 +1330,25 @@ impl FastScalar {
     }
 }
 
+#[inline(never)]
+fn copy_other_scalar_into_static(src: &Value, dst: &mut Value) -> bool {
+    match *src {
+        Value::Bool(v) => std::mem::forget(std::mem::replace(dst, Value::Bool(v))),
+        Value::Undefined => std::mem::forget(std::mem::replace(dst, Value::Undefined)),
+        Value::Null => std::mem::forget(std::mem::replace(dst, Value::Null)),
+        Value::Function(v) => std::mem::forget(std::mem::replace(dst, Value::Function(v))),
+        Value::Closure(v) => std::mem::forget(std::mem::replace(dst, Value::Closure(v))),
+        _ => return false,
+    }
+    true
+}
+
 /// Copy a hot scalar `&Value` directly into a proven-static destination
 /// register slot without bouncing through `FastScalar` + indirect jump tables.
+///
+/// Keeping only the 3 hottest scalar arms (`Int`, `Float`, `Object`) inline
+/// prevents LLVM from synthesizing an indirect jump table (`jmp *%rax`) that
+/// mispredicts when a loop alternates global/property types.
 #[inline(always)]
 fn copy_scalar_into_static(src: &Value, dst: &mut Value) -> bool {
     if let Value::Int(v) = *src {
@@ -1327,15 +1363,7 @@ fn copy_scalar_into_static(src: &Value, dst: &mut Value) -> bool {
         std::mem::forget(std::mem::replace(dst, Value::Object(v)));
         return true;
     }
-    match *src {
-        Value::Bool(v) => std::mem::forget(std::mem::replace(dst, Value::Bool(v))),
-        Value::Undefined => std::mem::forget(std::mem::replace(dst, Value::Undefined)),
-        Value::Null => std::mem::forget(std::mem::replace(dst, Value::Null)),
-        Value::Function(v) => std::mem::forget(std::mem::replace(dst, Value::Function(v))),
-        Value::Closure(v) => std::mem::forget(std::mem::replace(dst, Value::Closure(v))),
-        _ => return false,
-    }
-    true
+    copy_other_scalar_into_static(src, dst)
 }
 
 /// Whether `value` is a scalar property value that can be copied directly into
@@ -1358,6 +1386,28 @@ fn is_public_prop_scalar(
     }
 }
 
+#[inline(never)]
+fn copy_other_public_prop_scalar_into_static(
+    src: &Value,
+    closure_meta: &ClosureSideTable<ClosureMethodMetadata>,
+    dst: &mut Value,
+) -> bool {
+    match *src {
+        Value::Bool(v) => std::mem::forget(std::mem::replace(dst, Value::Bool(v))),
+        Value::Undefined => std::mem::forget(std::mem::replace(dst, Value::Undefined)),
+        Value::Null => std::mem::forget(std::mem::replace(dst, Value::Null)),
+        Value::Function(v) => std::mem::forget(std::mem::replace(dst, Value::Function(v))),
+        Value::Closure(cid) => {
+            if !is_public_closure_prop(closure_meta, cid) {
+                return false;
+            }
+            std::mem::forget(std::mem::replace(dst, Value::Closure(cid)));
+        }
+        _ => return false,
+    }
+    true
+}
+
 /// Copy a public property scalar `&Value` directly into a proven-static
 /// destination register slot, enforcing `is_public_closure_prop` on closures.
 #[inline(always)]
@@ -1378,20 +1428,7 @@ fn copy_public_prop_scalar_into_static(
         std::mem::forget(std::mem::replace(dst, Value::Object(v)));
         return true;
     }
-    match *src {
-        Value::Bool(v) => std::mem::forget(std::mem::replace(dst, Value::Bool(v))),
-        Value::Undefined => std::mem::forget(std::mem::replace(dst, Value::Undefined)),
-        Value::Null => std::mem::forget(std::mem::replace(dst, Value::Null)),
-        Value::Function(v) => std::mem::forget(std::mem::replace(dst, Value::Function(v))),
-        Value::Closure(cid) => {
-            if !is_public_closure_prop(closure_meta, cid) {
-                return false;
-            }
-            std::mem::forget(std::mem::replace(dst, Value::Closure(cid)));
-        }
-        _ => return false,
-    }
-    true
+    copy_other_public_prop_scalar_into_static(src, closure_meta, dst)
 }
 
 /// Pure-bit IEEE-754 number normalization matching `js_number_to_value`
@@ -2945,6 +2982,8 @@ impl InterpreterCore {
         let fast_sccs = program.fast_loop_scc_ids_slice();
         let header_ip = self.ip;
         let header_scc_id = quantum.header_scc_id;
+        let scc_lo = quantum.scc_lo as usize;
+        let scc_contiguous_len = quantum.scc_contiguous_len as usize;
         let scope_stamp = self.scope_chain.structural_stamp();
         let global_id = self.name_resolving_global_object();
         // Loop-invariant builtin prototype IDs (no FastOpcode mutates `builtin_prototypes`).
@@ -2968,13 +3007,29 @@ impl InterpreterCore {
         }
 
         let mut ip = header_ip;
-        let mut exec_ticks = self.instructions_executed;
+        let initial_exec_ticks = self.instructions_executed;
+        let mut exec_ticks = initial_exec_ticks;
+        // Track only the `(delta - 1)` excess ticks of multi-tick opcodes
+        // (`Op::LoadName`, `Op::SetProperty`, dense array writes) so single-tick
+        // opcodes increment ONE scalar `exec_ticks` without triggering LLVM
+        // `<2 x i64>` XMM SLP-vectorization (`movq %xmm0, %r15` stall).
+        let mut extra_exec_ticks = 0u64;
         let mut next_checkpoint_tick = if checkpoint_guard.is_some() && checkpoint_density > 0 {
             ((exec_ticks / checkpoint_density) + 1).saturating_mul(checkpoint_density)
         } else {
             u64::MAX
         };
-        let mut tier_i_ops = 0u64;
+        let header_stop_tick = if budget_limit == u64::MAX {
+            u64::MAX
+        } else {
+            budget_limit.saturating_sub(max_iter_cost.saturating_sub(1))
+        };
+        let callee_stop_tick = if budget_limit == u64::MAX {
+            u64::MAX
+        } else {
+            budget_limit.saturating_sub(7)
+        };
+        let mut callee_effective_stop = callee_stop_tick.min(next_checkpoint_tick);
         let mut total_writes = 0u64;
         let mut max_reg_written_end = self.register_dirty_end;
         let mut reg_dirty_lowered = false;
@@ -3319,38 +3374,42 @@ impl InterpreterCore {
 
         loop {
             if !fast_frames.is_empty() {
-                if exec_ticks >= budget_limit {
-                    break;
-                }
-                if let Some(guard) = checkpoint_guard.as_ref()
-                    && exec_ticks >= next_checkpoint_tick
-                {
-                    if guard.is_cancel_pending() {
+                if exec_ticks >= callee_effective_stop {
+                    if exec_ticks >= callee_stop_tick {
                         break;
                     }
-                    next_checkpoint_tick =
-                        ((exec_ticks / checkpoint_density) + 1).saturating_mul(checkpoint_density);
-                }
-                if exec_ticks.saturating_add(8) > budget_limit {
-                    break;
+                    if let Some(guard) = checkpoint_guard.as_ref() {
+                        if guard.is_cancel_pending() {
+                            break;
+                        }
+                        next_checkpoint_tick = ((exec_ticks / checkpoint_density) + 1)
+                            .saturating_mul(checkpoint_density);
+                        callee_effective_stop = callee_stop_tick.min(next_checkpoint_tick);
+                    }
                 }
             } else {
-                if fast_sccs.get(ip).copied() != Some(header_scc_id) {
+                let in_scc = if scc_contiguous_len != 0 {
+                    ip.wrapping_sub(scc_lo) < scc_contiguous_len
+                } else {
+                    fast_sccs.get(ip).copied() == Some(header_scc_id)
+                };
+                if !in_scc {
                     break;
                 }
-                if ip == header_ip && tier_i_ops != 0 {
+                if ip == header_ip && exec_ticks != initial_exec_ticks {
                     iters_left -= 1;
-                    if let Some(guard) = checkpoint_guard.as_ref()
-                        && exec_ticks >= next_checkpoint_tick
+                    if exec_ticks >= next_checkpoint_tick
+                        && let Some(guard) = checkpoint_guard.as_ref()
                     {
                         if guard.is_cancel_pending() {
                             break;
                         }
                         next_checkpoint_tick = ((exec_ticks / checkpoint_density) + 1)
                             .saturating_mul(checkpoint_density);
+                        callee_effective_stop = callee_stop_tick.min(next_checkpoint_tick);
                     }
                     if iters_left == 0
-                        || exec_ticks.saturating_add(max_iter_cost) > budget_limit
+                        || exec_ticks >= header_stop_tick
                         || (gc_safe_at_depth
                             && (self.heap.value.live_len() >= gc_trigger_objects
                                 || est_mem >= gc_trigger_bytes))
@@ -3377,7 +3436,6 @@ impl InterpreterCore {
                         write_float_reg!(dst, Float64::new(v as f64));
                     }
                     exec_ticks += 1;
-                    tier_i_ops += 1;
                     ip += 1;
                 }
                 Op::LoadFloat => {
@@ -3387,7 +3445,6 @@ impl InterpreterCore {
                     }
                     write_float_reg!(dst, Float64::new(f64::from_bits(op.payload)));
                     exec_ticks += 1;
-                    tier_i_ops += 1;
                     ip += 1;
                 }
                 Op::LoadBool => {
@@ -3397,7 +3454,6 @@ impl InterpreterCore {
                     }
                     write_bool_reg!(dst, op.payload != 0);
                     exec_ticks += 1;
-                    tier_i_ops += 1;
                     ip += 1;
                 }
                 Op::LoadNull => {
@@ -3407,7 +3463,6 @@ impl InterpreterCore {
                     }
                     write_static_variant!(dst, Value::Null, FastScalar::Null);
                     exec_ticks += 1;
-                    tier_i_ops += 1;
                     ip += 1;
                 }
                 Op::LoadUndefined => {
@@ -3417,7 +3472,6 @@ impl InterpreterCore {
                     }
                     write_static_variant!(dst, Value::Undefined, FastScalar::Undefined);
                     exec_ticks += 1;
-                    tier_i_ops += 1;
                     ip += 1;
                 }
                 Op::LoadStr => {
@@ -3441,7 +3495,6 @@ impl InterpreterCore {
                         break;
                     }
                     exec_ticks += 1;
-                    tier_i_ops += 1;
                     ip += 1;
                 }
                 Op::Move => {
@@ -3461,7 +3514,6 @@ impl InterpreterCore {
                         }
                     }
                     exec_ticks += 1;
-                    tier_i_ops += 1;
                     ip += 1;
                 }
                 Op::LoadName => {
@@ -3499,7 +3551,7 @@ impl InterpreterCore {
                                     witness.fold_into(&mut det_witness);
                                     // Global LoadName = 1 dispatch + 2 reflect_observe_selected_property ticks.
                                     exec_ticks += 3;
-                                    tier_i_ops += 1;
+                                    extra_exec_ticks += 2;
                                     ip += 1;
                                     continue;
                                 }
@@ -3539,7 +3591,7 @@ impl InterpreterCore {
                     det_witness = read_witness;
                     // Global LoadName = 1 dispatch + 2 reflect_observe_selected_property ticks.
                     exec_ticks += 3;
-                    tier_i_ops += 1;
+                    extra_exec_ticks += 2;
                     ip += 1;
                 }
                 Op::PutName => {
@@ -3574,7 +3626,6 @@ impl InterpreterCore {
                                     note_remembered!(gid);
                                     total_writes += 1;
                                     exec_ticks += 1;
-                                    tier_i_ops += 1;
                                     ip += 1;
                                     continue;
                                 }
@@ -3605,7 +3656,6 @@ impl InterpreterCore {
                     note_remembered!(gid);
                     total_writes += 1;
                     exec_ticks += 1;
-                    tier_i_ops += 1;
                     ip += 1;
                 }
                 Op::LoadScoped => {
@@ -3669,7 +3719,6 @@ impl InterpreterCore {
                         }
                     }
                     exec_ticks += 1;
-                    tier_i_ops += 1;
                     ip += 1;
                 }
                 Op::StoreScoped => {
@@ -3746,7 +3795,6 @@ impl InterpreterCore {
                         break;
                     }
                     exec_ticks += 1;
-                    tier_i_ops += 1;
                     ip += 1;
                 }
                 Op::Call => {
@@ -3934,7 +3982,6 @@ impl InterpreterCore {
                         callee_base_scope_depth.saturating_add(1)
                     };
                     exec_ticks += 1;
-                    tier_i_ops += 1;
                     ip = meta.entry as usize;
                 }
                 Op::Construct => {
@@ -4194,7 +4241,6 @@ impl InterpreterCore {
                         callee_base_scope_depth.saturating_add(1)
                     };
                     exec_ticks += 1;
-                    tier_i_ops += 1;
                     ip = meta.entry as usize;
                 }
                 Op::LoadThis => {
@@ -4212,7 +4258,6 @@ impl InterpreterCore {
                         }
                     }
                     exec_ticks += 1;
-                    tier_i_ops += 1;
                     ip += 1;
                 }
                 Op::SloppyThisPrologue => {
@@ -4230,7 +4275,6 @@ impl InterpreterCore {
                     };
                     write_object_reg!(dst, oid);
                     exec_ticks += 1;
-                    tier_i_ops += 1;
                     ip += 1;
                 }
                 Op::LoadNewTarget => {
@@ -4248,7 +4292,6 @@ impl InterpreterCore {
                     };
                     write_fast_scalar!(dst, nt_sc);
                     exec_ticks += 1;
-                    tier_i_ops += 1;
                     ip += 1;
                 }
                 Op::Return | Op::ReturnUndefined => {
@@ -4280,7 +4323,6 @@ impl InterpreterCore {
                         cur_scope_depth = frame.caller_scope_depth;
                         write_fast_scalar!(usize::from(frame.return_reg), ret_sc);
                         exec_ticks += 1;
-                        tier_i_ops += 1;
                         ip = frame.return_ip;
                         if fast_frames.is_empty() {
                             if exec_ticks >= next_checkpoint_tick
@@ -4291,8 +4333,9 @@ impl InterpreterCore {
                                 }
                                 next_checkpoint_tick = ((exec_ticks / checkpoint_density) + 1)
                                     .saturating_mul(checkpoint_density);
+                                callee_effective_stop = callee_stop_tick.min(next_checkpoint_tick);
                             }
-                            if exec_ticks.saturating_add(max_iter_cost) > budget_limit {
+                            if exec_ticks >= header_stop_tick {
                                 break;
                             }
                         }
@@ -4329,7 +4372,6 @@ impl InterpreterCore {
                         "return OOM was preflighted before popping fast frame"
                     );
                     exec_ticks += 1;
-                    tier_i_ops += 1;
                     ip = frame.return_ip;
                     if fast_frames.is_empty() {
                         if exec_ticks >= next_checkpoint_tick
@@ -4340,8 +4382,9 @@ impl InterpreterCore {
                             }
                             next_checkpoint_tick = ((exec_ticks / checkpoint_density) + 1)
                                 .saturating_mul(checkpoint_density);
+                            callee_effective_stop = callee_stop_tick.min(next_checkpoint_tick);
                         }
-                        if exec_ticks.saturating_add(max_iter_cost) > budget_limit {
+                        if exec_ticks >= header_stop_tick {
                             break;
                         }
                     }
@@ -4410,7 +4453,6 @@ impl InterpreterCore {
                                             }
                                             let _ = write_scalar_from_ref!(dst, v);
                                             exec_ticks += 1;
-                                            tier_i_ops += 1;
                                             ip += 1;
                                             continue;
                                         }
@@ -4449,7 +4491,6 @@ impl InterpreterCore {
                                             }
                                             let _ = write_scalar_from_ref!(dst, v);
                                             exec_ticks += 1;
-                                            tier_i_ops += 1;
                                             ip += 1;
                                             continue;
                                         }
@@ -4599,7 +4640,6 @@ impl InterpreterCore {
                                             }
                                             det_witness = read_witness;
                                             exec_ticks += 1;
-                                            tier_i_ops += 1;
                                             ip += 1;
                                             continue;
                                         }
@@ -4667,7 +4707,6 @@ impl InterpreterCore {
                                 break;
                             }
                             exec_ticks += 1;
-                            tier_i_ops += 1;
                             ip += 1;
                         } else if !is_static
                             && let Some(idx) =
@@ -4728,7 +4767,6 @@ impl InterpreterCore {
                                     }
                                 }
                                 exec_ticks += 1;
-                                tier_i_ops += 1;
                                 ip += 1;
                                 continue;
                             }
@@ -4740,7 +4778,6 @@ impl InterpreterCore {
                             }
                             fold_own_index_property_found(&mut read_witness, idx, oid);
                             exec_ticks += 1;
-                            tier_i_ops += 1;
                             ip += 1;
                         } else {
                             break;
@@ -4765,7 +4802,6 @@ impl InterpreterCore {
                             let len = s.utf16_len() as i64;
                             write_int_reg!(dst, len);
                             exec_ticks += 1;
-                            tier_i_ops += 1;
                             ip += 1;
                         } else {
                             let ic_slot = &mut ic_table.slots[ip];
@@ -4805,7 +4841,6 @@ impl InterpreterCore {
                                             }
                                             det_witness = read_witness;
                                             exec_ticks += 1;
-                                            tier_i_ops += 1;
                                             ip += 1;
                                             continue;
                                         }
@@ -4867,7 +4902,6 @@ impl InterpreterCore {
                                 break;
                             }
                             exec_ticks += 1;
-                            tier_i_ops += 1;
                             ip += 1;
                         }
                     }
@@ -4939,7 +4973,7 @@ impl InterpreterCore {
                                         total_writes += 2;
                                         // Plain own-property SetProperty = 1 dispatch + 4 observation ticks.
                                         exec_ticks += 5;
-                                        tier_i_ops += 1;
+                                        extra_exec_ticks += 4;
                                         ip += 1;
                                         continue;
                                     }
@@ -5039,7 +5073,7 @@ impl InterpreterCore {
                                 note_remembered!(oid);
                                 total_writes += 2;
                                 exec_ticks += add_ticks;
-                                tier_i_ops += 1;
+                                extra_exec_ticks += add_ticks - 1;
                                 ip += 1;
                             }
                             PropStoreFastHit::Write(prop_slot) => {
@@ -5058,7 +5092,7 @@ impl InterpreterCore {
                                 total_writes += 2;
                                 // Plain own-property SetProperty = 1 dispatch + 4 observation ticks.
                                 exec_ticks += 5;
-                                tier_i_ops += 1;
+                                extra_exec_ticks += 4;
                                 ip += 1;
                             }
                             PropStoreFastHit::Miss => {
@@ -5076,7 +5110,7 @@ impl InterpreterCore {
                                 note_remembered!(oid);
                                 total_writes += 2;
                                 exec_ticks += ticks_to_add;
-                                tier_i_ops += 1;
+                                extra_exec_ticks += ticks_to_add - 1;
                                 ip += 1;
                             }
                         }
@@ -5124,7 +5158,7 @@ impl InterpreterCore {
                                 total_writes += 6;
                                 // Own dense array element overwrite = 1 dispatch + 4 observation ticks.
                                 exec_ticks += 5;
-                                tier_i_ops += 1;
+                                extra_exec_ticks += 4;
                                 ip += 1;
                             }
                             DenseIndexOverwrite::NeedsFallback {
@@ -5173,7 +5207,7 @@ impl InterpreterCore {
                                     // (`set_object_runtime_property` + length update + 2 cache updates).
                                     total_writes += 8;
                                     exec_ticks += append_ticks;
-                                    tier_i_ops += 1;
+                                    extra_exec_ticks += append_ticks - 1;
                                     ip += 1;
                                 } else {
                                     break;
@@ -5221,7 +5255,6 @@ impl InterpreterCore {
                     total_writes += 1;
                     write_object_reg!(dst, ObjectId(id_u32));
                     exec_ticks += 1;
-                    tier_i_ops += 1;
                     ip += 1;
                 }
                 Op::NewArray => {
@@ -5252,7 +5285,6 @@ impl InterpreterCore {
                     total_writes += 1;
                     write_object_reg!(dst, ObjectId(id_u32));
                     exec_ticks += 1;
-                    tier_i_ops += 1;
                     ip += 1;
                 }
                 Op::BeginTry => {
@@ -5268,7 +5300,6 @@ impl InterpreterCore {
                         finally_frame_depth: self.finally_frames.len(),
                     });
                     exec_ticks += 1;
-                    tier_i_ops += 1;
                     ip += 1;
                 }
                 Op::EndTry => {
@@ -5277,7 +5308,6 @@ impl InterpreterCore {
                     }
                     let _ = self.pop_current_try_frame();
                     exec_ticks += 1;
-                    tier_i_ops += 1;
                     ip += 1;
                 }
                 Op::EnterCatch => break,
@@ -5462,7 +5492,6 @@ impl InterpreterCore {
                                 callee_base_scope_depth.saturating_add(1)
                             };
                             exec_ticks += 1;
-                            tier_i_ops += 1;
                             ip = meta.entry as usize;
                             continue;
                         }
@@ -5543,7 +5572,6 @@ impl InterpreterCore {
                             total_writes += 2;
                             write_int_reg!(dst, i64::from(len_u32 + 1));
                             exec_ticks += 1;
-                            tier_i_ops += 1;
                             ip += 1;
                         }
                         BuiltinFunctionKind::ArrayPop if args_count == 0 => {
@@ -5587,7 +5615,6 @@ impl InterpreterCore {
                                 total_writes += 1;
                                 write_static_variant!(dst, Value::Undefined, FastScalar::Undefined);
                                 exec_ticks += 1;
-                                tier_i_ops += 1;
                                 ip += 1;
                             } else {
                                 let Some((popped, removed_bytes)) = self
@@ -5613,7 +5640,6 @@ impl InterpreterCore {
                                     );
                                 }
                                 exec_ticks += 1;
-                                tier_i_ops += 1;
                                 ip += 1;
                             }
                         }
@@ -5658,7 +5684,6 @@ impl InterpreterCore {
                                 total_writes += 1;
                                 write_static_variant!(dst, Value::Undefined, FastScalar::Undefined);
                                 exec_ticks += 1;
-                                tier_i_ops += 1;
                                 ip += 1;
                             } else {
                                 let Some((shifted, removed_bytes)) = self
@@ -5684,7 +5709,6 @@ impl InterpreterCore {
                                     );
                                 }
                                 exec_ticks += 1;
-                                tier_i_ops += 1;
                                 ip += 1;
                             }
                         }
@@ -5708,7 +5732,6 @@ impl InterpreterCore {
                             };
                             write_bool_reg!(dst, matched);
                             exec_ticks += 1;
-                            tier_i_ops += 1;
                             ip += 1;
                         }
                         BuiltinFunctionKind::StringSubstr if args_count == 2 => {
@@ -5735,7 +5758,6 @@ impl InterpreterCore {
                                 break;
                             }
                             exec_ticks += 1;
-                            tier_i_ops += 1;
                             ip += 1;
                         }
                         _ => break,
@@ -5826,7 +5848,6 @@ impl InterpreterCore {
                         // `define_own_property_value` -> `mutate_heap` (+1).
                         total_writes += 2;
                         exec_ticks += 1;
-                        tier_i_ops += 1;
                         ip += 1;
                         continue;
                     }
@@ -5905,7 +5926,6 @@ impl InterpreterCore {
                     // `define_own_property_value` -> `mutate_heap` (+1).
                     total_writes += 2;
                     exec_ticks += 1;
-                    tier_i_ops += 1;
                     ip += 1;
                 }
                 Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Mod => {
@@ -5958,7 +5978,6 @@ impl InterpreterCore {
                             break;
                         }
                         exec_ticks += 1;
-                        tier_i_ops += 1;
                         ip += 1;
                         continue;
                     } else {
@@ -5970,7 +5989,6 @@ impl InterpreterCore {
                         _ => unreachable!(),
                     }
                     exec_ticks += 1;
-                    tier_i_ops += 1;
                     ip += 1;
                 }
                 Op::Inc | Op::Dec => {
@@ -5991,7 +6009,6 @@ impl InterpreterCore {
                     };
                     write_int_reg!(dst, stepped);
                     exec_ticks += 1;
-                    tier_i_ops += 1;
                     ip += 1;
                 }
                 Op::UnaryNeg => {
@@ -6010,7 +6027,6 @@ impl InterpreterCore {
                     };
                     write_fast_scalar!(dst, result);
                     exec_ticks += 1;
-                    tier_i_ops += 1;
                     ip += 1;
                 }
                 Op::UnaryPlus => {
@@ -6027,7 +6043,6 @@ impl InterpreterCore {
                     };
                     write_fast_scalar!(dst, result);
                     exec_ticks += 1;
-                    tier_i_ops += 1;
                     ip += 1;
                 }
                 Op::LogicalNot => {
@@ -6039,7 +6054,6 @@ impl InterpreterCore {
                     let truthy = fast_is_truthy(&self.registers.value[base + src]);
                     write_bool_reg!(dst, !truthy);
                     exec_ticks += 1;
-                    tier_i_ops += 1;
                     ip += 1;
                 }
                 Op::BitNot => {
@@ -6053,7 +6067,6 @@ impl InterpreterCore {
                     };
                     write_int_reg!(dst, !(n as i32) as i64);
                     exec_ticks += 1;
-                    tier_i_ops += 1;
                     ip += 1;
                 }
                 Op::Void => {
@@ -6064,7 +6077,6 @@ impl InterpreterCore {
                     }
                     write_static_variant!(dst, Value::Undefined, FastScalar::Undefined);
                     exec_ticks += 1;
-                    tier_i_ops += 1;
                     ip += 1;
                 }
                 Op::Lt | Op::Lte | Op::Gt | Op::Gte => {
@@ -6100,7 +6112,6 @@ impl InterpreterCore {
                     };
                     write_bool_reg!(dst, cmp);
                     exec_ticks += 1;
-                    tier_i_ops += 1;
                     ip += 1;
                 }
                 Op::Eq | Op::StrictEq | Op::NotEq | Op::StrictNotEq => {
@@ -6130,7 +6141,6 @@ impl InterpreterCore {
                     };
                     write_bool_reg!(dst, if negate { !matches_eq } else { matches_eq });
                     exec_ticks += 1;
-                    tier_i_ops += 1;
                     ip += 1;
                 }
                 Op::BitAnd | Op::BitOr | Op::BitXor | Op::Shl | Op::Shr | Op::Ushr => {
@@ -6160,12 +6170,10 @@ impl InterpreterCore {
                     };
                     write_int_reg!(dst, out);
                     exec_ticks += 1;
-                    tier_i_ops += 1;
                     ip += 1;
                 }
                 Op::Jump => {
                     exec_ticks += 1;
-                    tier_i_ops += 1;
                     handle_jump!(op.payload as usize);
                 }
                 Op::JumpIf => {
@@ -6175,7 +6183,6 @@ impl InterpreterCore {
                     }
                     let taken = fast_is_truthy(&self.registers.value[base + cond]);
                     exec_ticks += 1;
-                    tier_i_ops += 1;
                     if taken {
                         handle_jump!(op.payload as usize);
                     } else {
@@ -6189,7 +6196,6 @@ impl InterpreterCore {
                     }
                     let taken = !fast_is_truthy(&self.registers.value[base + cond]);
                     exec_ticks += 1;
-                    tier_i_ops += 1;
                     if taken {
                         handle_jump!(op.payload as usize);
                     } else {
@@ -6203,7 +6209,6 @@ impl InterpreterCore {
                     }
                     let taken = self.registers.value[base + cond].is_nullish();
                     exec_ticks += 1;
-                    tier_i_ops += 1;
                     if taken {
                         handle_jump!(op.payload as usize);
                     } else {
@@ -6215,9 +6220,13 @@ impl InterpreterCore {
 
         // Record header progress vs bail cooldown to prevent bail-thrashing
         // (including when a loop bails inside a callee before completing iter 0).
-        if iters_left < initial_iters_left
-            || (fast_frames.is_empty() && fast_sccs.get(ip).copied() != Some(header_scc_id))
-        {
+        let exited_scc = fast_frames.is_empty()
+            && if scc_contiguous_len != 0 {
+                ip.wrapping_sub(scc_lo) >= scc_contiguous_len
+            } else {
+                fast_sccs.get(ip).copied() != Some(header_scc_id)
+            };
+        if iters_left < initial_iters_left || exited_scc {
             ic_table.note_header_progress(header_ip);
         } else {
             ic_table.note_header_bail(header_ip);
@@ -6226,6 +6235,7 @@ impl InterpreterCore {
         // Epilogue: restore module IC table and flush all batched state ONCE.
         self.ic_store.restore(instr_ptr, instr_len, ic_table);
 
+        let tier_i_ops = exec_ticks - initial_exec_ticks - extra_exec_ticks;
         if tier_i_ops == 0 {
             return false;
         }
@@ -10348,5 +10358,163 @@ mod tests {
         assert_eq!(i_err, r_err);
         assert_eq!(ref_i.instructions_executed, ref_r.instructions_executed);
         assert_eq!(ref_i.nondeterminism_trace, ref_r.nondeterminism_trace);
+    }
+
+    #[test]
+    fn wave21_single_tick_counter_contiguous_scc_callee_stop_and_soa_globals_match_tier_r() {
+        // 1. `Option<Value>` must use `Value`'s enum niche so `LargeKeyedValues::values`
+        //    keeps exact power-of-2 (32-byte) stride on hot global/property slots.
+        assert_eq!(
+            std::mem::size_of::<Option<Value>>(),
+            std::mem::size_of::<Value>()
+        );
+        assert!(std::mem::size_of::<Option<Value>>().is_power_of_two());
+
+        // 2. Exercise EVERY multi-tick opcode (`LoadName`, `SetProperty` overwrite/add,
+        //    dense array overwrite/append) alongside single-tick ops, `copy_other_scalar_into_static`
+        //    / `overwrite_other_static_slot_from_ref` (Bool/Null/Undefined/Function/Closure),
+        //    and nested callee frames.
+        let src = r#"
+            function helper(x, flag) {
+                if (flag) {
+                    return x + 3;
+                }
+                return x + 1;
+            }
+            function makeBump(seed) {
+                var s = seed;
+                return function(v) {
+                    s = s + 1;
+                    return v + s;
+                };
+            }
+            var fnRef = helper;
+            var cloRef = makeBump(10);
+            var flag = true;
+            var empty = null;
+            var undef = undefined;
+            var obj = { a: 1, b: 2.5, flag: false, f: helper, c: cloRef };
+            var arr = [1, 2, 3, 4];
+            var i = 0;
+            var sum = 0;
+            while (i < 200) {
+                flag = (i & 1) === 0;
+                obj.a = i;
+                obj.b = i * 0.5;
+                obj.flag = flag;
+                arr[i & 3] = i + 1;
+                if (i < 20) {
+                    arr[arr.length] = i * 2;
+                }
+                var fresh = {};
+                fresh.x = i;
+                fresh.y = flag;
+                var extra = (empty === null && undef === undefined) ? 1 : 0;
+                sum = sum + fnRef(i, flag) + cloRef(i) + obj.a + obj.b + arr[i & 3] + fresh.x + extra;
+                i = i + 1;
+            }
+            sum + arr.length
+        "#;
+        let module = lower_script(src);
+        let prog = CompactTier1Program::compile(&module).expect("compile compact");
+
+        // Verify contiguous SCC metadata matches `fast_loop_scc_ids` across every IP.
+        let fast_sccs = prog.fast_loop_scc_ids_slice();
+        let mut saw_contiguous_quantum = false;
+        for header_ip in 0..module.instructions.len() {
+            if let Some(q) = prog.fast_loop_quantum_at(header_ip)
+                && q.scc_contiguous_len > 0
+            {
+                saw_contiguous_quantum = true;
+                let lo = q.scc_lo as usize;
+                let len = q.scc_contiguous_len as usize;
+                assert!(lo + len <= fast_sccs.len());
+                for (ip, &scc) in fast_sccs.iter().enumerate() {
+                    let in_range = ip.wrapping_sub(lo) < len;
+                    assert_eq!(
+                        in_range,
+                        scc == q.header_scc_id,
+                        "contiguous SCC range mismatch at ip={ip} for header={header_ip}"
+                    );
+                }
+            }
+        }
+        assert!(
+            saw_contiguous_quantum,
+            "expected at least one contiguous Tarjan loop quantum"
+        );
+
+        let mut cfg = InterpreterConfig::quickjs_defaults();
+        cfg.instruction_budget = 2_000_000;
+        cfg.granted_capabilities = test_capabilities();
+
+        let mut tier_r = InterpreterCore::new(cfg.clone(), "w21-parity");
+        let r_res = tier_r
+            .execute_with_trace_handoff(&module, None, TraceHandoff::RetainInCore)
+            .expect("Tier-R succeeds");
+        let mut tier_i = InterpreterCore::new(cfg, "w21-parity");
+        let i_res = tier_i
+            .execute_with_trace_handoff(&module, Some(&prog), TraceHandoff::RetainInCore)
+            .expect("Tier-I succeeds");
+
+        assert_eq!(i_res.value, r_res.value);
+        assert_eq!(i_res.instructions_executed, r_res.instructions_executed);
+        assert_eq!(
+            tier_i.estimated_memory_bytes(),
+            tier_r.estimated_memory_bytes()
+        );
+        assert_eq!(
+            tier_i.estimated_memory_bytes(),
+            tier_i.recompute_estimated_memory_bytes()
+        );
+        assert_eq!(tier_i.seed_epoch, tier_r.seed_epoch);
+        assert_eq!(tier_i.nondeterminism_trace, tier_r.nondeterminism_trace);
+        assert!(
+            tier_i.tier_i_specialized_instructions_executed >= 4_000,
+            "expected >= 4_000 Tier-I ops, got {}",
+            tier_i.tier_i_specialized_instructions_executed
+        );
+
+        // 3. Exact `callee_effective_stop` & `header_stop_tick` budget-exhaustion parity
+        //    across tight budgets landing inside a callee frame.
+        let callee_src = r#"
+            function step(a, b) {
+                var c = a + b;
+                var d = c + 1;
+                return d + a;
+            }
+            var i = 0;
+            var acc = 0;
+            while (i < 50) {
+                acc = acc + step(i, 2);
+                i = i + 1;
+            }
+            acc
+        "#;
+        let callee_mod = lower_script(callee_src);
+        let callee_prog = CompactTier1Program::compile(&callee_mod).expect("compile callee");
+        for budget in [120u64, 121, 122, 125, 128, 129, 130, 135, 140, 200] {
+            let mut bcfg = InterpreterConfig::quickjs_defaults();
+            bcfg.instruction_budget = budget;
+            bcfg.granted_capabilities = test_capabilities();
+            let mut br = InterpreterCore::new(bcfg.clone(), "w21-budget");
+            let r_out =
+                br.execute_with_trace_handoff(&callee_mod, None, TraceHandoff::RetainInCore);
+            let mut bi = InterpreterCore::new(bcfg, "w21-budget");
+            let i_out = bi.execute_with_trace_handoff(
+                &callee_mod,
+                Some(&callee_prog),
+                TraceHandoff::RetainInCore,
+            );
+            assert_eq!(i_out.is_ok(), r_out.is_ok(), "budget={budget}");
+            assert_eq!(
+                bi.instructions_executed, br.instructions_executed,
+                "budget={budget} ticks"
+            );
+            assert_eq!(
+                bi.nondeterminism_trace, br.nondeterminism_trace,
+                "budget={budget} witness"
+            );
+        }
     }
 }

@@ -9364,10 +9364,29 @@ pub struct Heap {
     dirty: RefCell<Vec<usize>>,
 }
 
-#[cold]
 #[inline(never)]
-fn overwrite_rare_static_slot_from_ref_cold(existing: &mut Value, value: &Value) -> bool {
+fn overwrite_other_static_slot_from_ref(existing: &mut Value, value: &Value) -> bool {
     match *value {
+        Value::Bool(v) => {
+            std::mem::forget(std::mem::replace(existing, Value::Bool(v)));
+            true
+        }
+        Value::Undefined => {
+            std::mem::forget(std::mem::replace(existing, Value::Undefined));
+            true
+        }
+        Value::Null => {
+            std::mem::forget(std::mem::replace(existing, Value::Null));
+            true
+        }
+        Value::Function(v) => {
+            std::mem::forget(std::mem::replace(existing, Value::Function(v)));
+            true
+        }
+        Value::Closure(v) => {
+            std::mem::forget(std::mem::replace(existing, Value::Closure(v)));
+            true
+        }
         Value::Iterator(v) => {
             std::mem::forget(std::mem::replace(existing, Value::Iterator(v)));
             true
@@ -9408,15 +9427,8 @@ fn overwrite_rare_static_slot_from_ref_cold(existing: &mut Value, value: &Value)
         | Value::Str(_)
         | Value::BuiltinFunction(_)
         | Value::Accessor { .. } => false,
-        Value::Undefined
-        | Value::Null
-        | Value::Bool(_)
-        | Value::Int(_)
-        | Value::Float(_)
-        | Value::Object(_)
-        | Value::Function(_)
-        | Value::Closure(_) => {
-            unreachable!("hot variants handled in overwrite_static_slot_from_ref")
+        Value::Int(_) | Value::Float(_) | Value::Object(_) => {
+            unreachable!("hot scalar variants handled in overwrite_static_slot_from_ref")
         }
     }
 }
@@ -9425,6 +9437,10 @@ fn overwrite_rare_static_slot_from_ref_cold(existing: &mut Value, value: &Value)
 /// (excluding `Value::Symbol`), writing only tag + payload fields directly
 /// without constructing an intermediate 32-byte `Value` or `Option<Value>` on
 /// the stack and without invoking `drop_glue::<Value>`.
+///
+/// Keeping only the 3 hottest scalar arms (`Int`, `Float`, `Object`) inline
+/// prevents LLVM from synthesizing an indirect jump table (`jmp *%rax`) on
+/// every `Op::PutName` / `Op::SetProperty` store.
 #[inline(always)]
 fn overwrite_static_slot_from_ref(existing: &mut Value, value: &Value) -> bool {
     if !InterpreterCore::static_register_value(existing) {
@@ -9439,31 +9455,11 @@ fn overwrite_static_slot_from_ref(existing: &mut Value, value: &Value) -> bool {
             std::mem::forget(std::mem::replace(existing, Value::Float(v)));
             true
         }
-        Value::Bool(v) => {
-            std::mem::forget(std::mem::replace(existing, Value::Bool(v)));
-            true
-        }
         Value::Object(v) => {
             std::mem::forget(std::mem::replace(existing, Value::Object(v)));
             true
         }
-        Value::Undefined => {
-            std::mem::forget(std::mem::replace(existing, Value::Undefined));
-            true
-        }
-        Value::Null => {
-            std::mem::forget(std::mem::replace(existing, Value::Null));
-            true
-        }
-        Value::Function(v) => {
-            std::mem::forget(std::mem::replace(existing, Value::Function(v)));
-            true
-        }
-        Value::Closure(v) => {
-            std::mem::forget(std::mem::replace(existing, Value::Closure(v)));
-            true
-        }
-        _ => overwrite_rare_static_slot_from_ref_cold(existing, value),
+        _ => overwrite_other_static_slot_from_ref(existing, value),
     }
 }
 
@@ -16681,6 +16677,13 @@ impl EntryModuleIdentity {
 pub(crate) struct CompactLoopQuantum {
     pub(crate) max_iter_cost: u16,
     pub(crate) header_scc_id: u32,
+    /// Lowest IP in the SCC; valid when `scc_contiguous_len > 0`.
+    pub(crate) scc_lo: u32,
+    /// Non-zero iff the SCC is an exact contiguous IP range
+    /// `[scc_lo .. scc_lo + scc_contiguous_len)` with no holes, letting the
+    /// hot dispatch loop check membership with `ip.wrapping_sub(scc_lo) < len`
+    /// instead of loading `fast_sccs[ip]` on every opcode.
+    pub(crate) scc_contiguous_len: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -16955,6 +16958,8 @@ impl CompactTier1Program {
             CompactLoopQuantum {
                 max_iter_cost: 0,
                 header_scc_id: 0,
+                scc_lo: 0,
+                scc_contiguous_len: 0,
             };
             n
         ];
@@ -17167,12 +17172,29 @@ impl CompactTier1Program {
                 {
                     let tag = next_scc_tag;
                     next_scc_tag += 1;
+                    let mut min_v = usize::MAX;
+                    let mut max_v = 0usize;
                     for &v in &comp {
                         scc_ids[v] = tag;
+                        if v < min_v {
+                            min_v = v;
+                        }
+                        if v > max_v {
+                            max_v = v;
+                        }
                     }
+                    let (scc_lo, scc_contiguous_len) = if max_v - min_v + 1 == comp.len()
+                        && let (Ok(lo), Ok(len)) = (u32::try_from(min_v), u32::try_from(comp.len()))
+                    {
+                        (lo, len)
+                    } else {
+                        (0, 0)
+                    };
                     quanta[header] = CompactLoopQuantum {
                         max_iter_cost: cost_u16,
                         header_scc_id: tag,
+                        scc_lo,
+                        scc_contiguous_len,
                     };
                 }
             }

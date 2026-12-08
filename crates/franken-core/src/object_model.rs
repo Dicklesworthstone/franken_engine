@@ -372,15 +372,22 @@ fn hash_key(key: &str) -> u64 {
 
 #[derive(Debug, Clone)]
 struct LargeKeyedValues<V> {
-    entries: Vec<Option<(String, V)>>,
-    by_name: BTreeMap<String, usize>,
+    /// Dense value slots indexed directly by physical slot (`Option<V>` uses
+    /// `V`'s enum niche so `Option<Value>` stays 32 bytes = power-of-2 stride,
+    /// keeping hot `get_slot`/`get_slot_mut` free of `imul $0x38` and cold key
+    /// headers out of L1d cache).
+    values: Vec<Option<V>>,
+    /// Parallel key slots matching `values` (`keys[i].is_some() == values[i].is_some()`).
+    keys: Vec<Option<String>>,
+    /// Number of live (occupied) entries.
+    live_len: usize,
     /// Historical creation slots for large maps; deleted slots are tombstoned
     /// in [`Sidecars::named_string_tombstones`] until amortized compaction.
     string_insertion_order: Vec<String>,
     /// Deterministic open-addressing slot table (`slot + 1`, `0` = empty,
-    /// `u32::MAX` = tombstone). Keeps `BTreeMap` deterministic iteration order
-    /// while making `get`, `get_mut`, `contains_key`, `slot_of`, and in-place
-    /// `insert` O(1).
+    /// `u32::MAX` = tombstone). Keeps `get`, `get_mut`, `contains_key`,
+    /// `slot_of`, `remove`, and in-place `insert` O(1) without maintaining
+    /// a redundant `BTreeMap<String, usize>` on every insertion.
     buckets: Vec<u32>,
     tombstones: usize,
 }
@@ -394,8 +401,9 @@ impl<V> LargeKeyedValues<V> {
             .checked_next_power_of_two()
             .unwrap_or(0);
         Self {
-            entries: Vec::with_capacity(capacity),
-            by_name: BTreeMap::new(),
+            values: Vec::with_capacity(capacity),
+            keys: Vec::with_capacity(capacity),
+            live_len: 0,
             string_insertion_order: Vec::with_capacity(capacity),
             buckets: if bucket_cap == 0 {
                 Vec::new()
@@ -407,19 +415,21 @@ impl<V> LargeKeyedValues<V> {
     }
 
     fn from_small(small: Vec<(SmallKey, V)>) -> Self {
-        let mut entries = Vec::with_capacity(small.len() + 1);
-        let mut by_name = BTreeMap::new();
-        let mut string_insertion_order = Vec::with_capacity(small.len() + 1);
+        let cap = small.len() + 1;
+        let mut values = Vec::with_capacity(cap);
+        let mut keys = Vec::with_capacity(cap);
+        let mut string_insertion_order = Vec::with_capacity(cap);
         for (key, value) in small {
             let key = key.into_string();
-            let slot = entries.len();
-            by_name.insert(key.clone(), slot);
             string_insertion_order.push(key.clone());
-            entries.push(Some((key, value)));
+            keys.push(Some(key));
+            values.push(Some(value));
         }
+        let live_len = values.len();
         let mut large = Self {
-            entries,
-            by_name,
+            values,
+            keys,
+            live_len,
             string_insertion_order,
             buckets: Vec::new(),
             tombstones: 0,
@@ -430,22 +440,17 @@ impl<V> LargeKeyedValues<V> {
 
     fn rebuild_buckets(&mut self) {
         self.tombstones = 0;
-        if self.entries.len().saturating_sub(1) > MAX_INDEXABLE_SLOT {
+        if self.values.len().saturating_sub(1) > MAX_INDEXABLE_SLOT {
             self.buckets.clear();
             return;
         }
-        let min_cap = self
-            .by_name
-            .len()
-            .saturating_mul(2)
-            .saturating_add(1)
-            .max(16);
+        let min_cap = self.live_len.saturating_mul(2).saturating_add(1).max(16);
         let cap = min_cap.next_power_of_two();
         self.buckets.clear();
         self.buckets.resize(cap, EMPTY_BUCKET);
         let mask = cap - 1;
-        for (slot, entry) in self.entries.iter().enumerate() {
-            let Some((key, _)) = entry else {
+        for (slot, key) in self.keys.iter().enumerate() {
+            let Some(key) = key.as_deref() else {
                 continue;
             };
             let mut idx = (hash_key(key) as usize) & mask;
@@ -465,7 +470,12 @@ impl<V> LargeKeyedValues<V> {
     fn find_slot_with_hash(&self, key: &str, hash: u64) -> Option<usize> {
         let len = self.buckets.len();
         if len == 0 {
-            return self.by_name.get(key).copied();
+            return self.keys.iter().enumerate().find_map(|(slot, candidate)| {
+                candidate
+                    .as_deref()
+                    .filter(|candidate| *candidate == key)
+                    .map(|_| slot)
+            });
         }
         let mask = len - 1;
         let key_bytes = key.as_bytes();
@@ -478,7 +488,7 @@ impl<V> LargeKeyedValues<V> {
             }
             if raw != TOMBSTONE_BUCKET {
                 let slot = (raw - 1) as usize;
-                if let Some(Some((candidate, _))) = self.entries.get(slot)
+                if let Some(Some(candidate)) = self.keys.get(slot)
                     && candidate.len() == key_len
                     && candidate.as_bytes() == key_bytes
                 {
@@ -495,7 +505,7 @@ impl<V> LargeKeyedValues<V> {
             self.tombstones = 0;
             return;
         }
-        let used = self.by_name.len().saturating_add(self.tombstones);
+        let used = self.live_len.saturating_add(self.tombstones);
         if self.buckets.is_empty() || used.saturating_mul(2) >= self.buckets.len() {
             self.rebuild_buckets();
             return;
@@ -545,19 +555,13 @@ impl<V> LargeKeyedValues<V> {
     #[inline]
     fn get(&self, key: &str) -> Option<&V> {
         let slot = self.find_slot(key)?;
-        self.entries
-            .get(slot)
-            .and_then(Option::as_ref)
-            .map(|(_, value)| value)
+        self.values.get(slot).and_then(Option::as_ref)
     }
 
     #[inline]
     fn get_mut(&mut self, key: &str) -> Option<&mut V> {
         let slot = self.find_slot(key)?;
-        self.entries
-            .get_mut(slot)
-            .and_then(Option::as_mut)
-            .map(|(_, value)| value)
+        self.values.get_mut(slot).and_then(Option::as_mut)
     }
 
     #[inline]
@@ -570,36 +574,50 @@ impl<V> LargeKeyedValues<V> {
         self.find_slot(key)
     }
 
-    #[inline]
+    #[inline(always)]
     fn get_slot(&self, slot: usize) -> Option<&V> {
-        self.entries
-            .get(slot)
-            .and_then(Option::as_ref)
-            .map(|(_, value)| value)
+        self.values.get(slot).and_then(Option::as_ref)
     }
 
-    #[inline]
+    #[inline(always)]
     fn get_slot_mut(&mut self, slot: usize) -> Option<&mut V> {
-        self.entries
-            .get_mut(slot)
-            .and_then(Option::as_mut)
-            .map(|(_, value)| value)
+        self.values.get_mut(slot).and_then(Option::as_mut)
     }
 
     #[inline]
     fn key_at_slot(&self, slot: usize) -> Option<&str> {
-        self.entries
-            .get(slot)
-            .and_then(Option::as_ref)
-            .map(|(key, _)| key.as_str())
+        self.keys.get(slot).and_then(Option::as_deref)
+    }
+
+    fn sorted_entries(&self) -> Vec<(&String, &V)> {
+        let mut entries = Vec::with_capacity(self.live_len);
+        for (key, value) in self.keys.iter().zip(self.values.iter()) {
+            if let (Some(key), Some(value)) = (key.as_ref(), value.as_ref()) {
+                entries.push((key, value));
+            }
+        }
+        entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        entries
+    }
+
+    fn sorted_slot_entries(&self) -> Vec<(&str, usize, &V)> {
+        let mut entries = Vec::with_capacity(self.live_len);
+        for (slot, (key, value)) in self.keys.iter().zip(self.values.iter()).enumerate() {
+            if let (Some(key), Some(value)) = (key.as_deref(), value.as_ref()) {
+                entries.push((key, slot, value));
+            }
+        }
+        entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        entries
     }
 
     fn insert_new_with_hash(&mut self, key: String, value: V, hash: u64) -> usize {
         let position = self.string_insertion_order.len();
         self.string_insertion_order.push(key.clone());
-        let slot = self.entries.len();
-        self.by_name.insert(key.clone(), slot);
-        self.entries.push(Some((key, value)));
+        let slot = self.values.len();
+        self.keys.push(Some(key));
+        self.values.push(Some(value));
+        self.live_len += 1;
         self.insert_bucket(hash, slot);
         position
     }
@@ -608,16 +626,19 @@ impl<V> LargeKeyedValues<V> {
         let position = position.min(self.string_insertion_order.len());
         self.string_insertion_order.insert(position, key.clone());
         let hash = hash_key(&key);
-        let slot = self.entries.len();
-        self.by_name.insert(key.clone(), slot);
-        self.entries.push(Some((key, value)));
+        let slot = self.values.len();
+        self.keys.push(Some(key));
+        self.values.push(Some(value));
+        self.live_len += 1;
         self.insert_bucket(hash, slot);
         position
     }
 
     fn remove(&mut self, key: &str) -> Option<V> {
-        let slot = self.by_name.remove(key)?;
-        let removed = self.entries.get_mut(slot)?.take().map(|(_, value)| value);
+        let slot = self.find_slot(key)?;
+        self.keys[slot] = None;
+        let removed = self.values.get_mut(slot)?.take();
+        self.live_len = self.live_len.saturating_sub(1);
         if !self.maybe_compact() {
             self.tombstone_bucket(key, slot);
         }
@@ -625,35 +646,35 @@ impl<V> LargeKeyedValues<V> {
     }
 
     fn retain(&mut self, mut keep: impl FnMut(&String, &mut V) -> bool) {
-        let entries = &mut self.entries;
-        self.by_name.retain(|_, slot| {
-            let Some(Some((key, value))) = entries.get_mut(*slot) else {
-                return false;
-            };
-            if keep(key, value) {
-                true
-            } else {
-                entries[*slot] = None;
-                false
+        for (key_slot, val_slot) in self.keys.iter_mut().zip(self.values.iter_mut()) {
+            if let (Some(key), Some(value)) = (key_slot.as_ref(), val_slot.as_mut())
+                && !keep(key, value)
+            {
+                *key_slot = None;
+                *val_slot = None;
+                self.live_len = self.live_len.saturating_sub(1);
             }
-        });
+        }
         if !self.maybe_compact() {
             self.rebuild_buckets();
         }
     }
 
     fn maybe_compact(&mut self) -> bool {
-        if self.entries.len() < 64 || self.by_name.len().saturating_mul(2) >= self.entries.len() {
+        if self.values.len() < 64 || self.live_len.saturating_mul(2) >= self.values.len() {
             return false;
         }
-        let mut compacted = Vec::with_capacity(self.by_name.len());
-        self.by_name.clear();
-        for (key, value) in self.entries.drain(..).flatten() {
-            let slot = compacted.len();
-            self.by_name.insert(key.clone(), slot);
-            compacted.push(Some((key, value)));
+        let mut compacted_keys = Vec::with_capacity(self.live_len);
+        let mut compacted_values = Vec::with_capacity(self.live_len);
+        for (key, value) in self.keys.drain(..).zip(self.values.drain(..)) {
+            if let (Some(key), Some(value)) = (key, value) {
+                compacted_keys.push(Some(key));
+                compacted_values.push(Some(value));
+            }
         }
-        self.entries = compacted;
+        self.keys = compacted_keys;
+        self.values = compacted_values;
+        self.live_len = self.values.len();
         self.rebuild_buckets();
         true
     }
@@ -687,7 +708,7 @@ impl<V> KeyedValues<V> {
     fn len(&self) -> usize {
         match self {
             Self::Small(entries) => entries.len(),
-            Self::Large(large) => large.by_name.len(),
+            Self::Large(large) => large.live_len,
         }
     }
 
@@ -780,8 +801,7 @@ impl<V> KeyedValues<V> {
             Self::Large(large) => {
                 let hash = hash_key(key);
                 if let Some(slot) = large.find_slot_with_hash(key, hash)
-                    && let Some((_, existing)) =
-                        large.entries.get_mut(slot).and_then(Option::as_mut)
+                    && let Some(existing) = large.values.get_mut(slot).and_then(Option::as_mut)
                 {
                     return Ok(std::mem::replace(existing, value));
                 }
@@ -862,10 +882,7 @@ impl<V> KeyedValues<V> {
     fn iter(&self) -> KeyedValuesIter<'_, V> {
         match self {
             Self::Small(entries) => KeyedValuesIter::Small(entries.iter()),
-            Self::Large(large) => KeyedValuesIter::Large {
-                keys: large.by_name.iter(),
-                entries: &large.entries,
-            },
+            Self::Large(large) => KeyedValuesIter::Large(large.sorted_entries().into_iter()),
         }
     }
 
@@ -873,18 +890,18 @@ impl<V> KeyedValues<V> {
         self.iter().map(|(key, _)| key)
     }
 
-    fn values(&self) -> impl Iterator<Item = &V> {
-        self.iter().map(|(_, value)| value)
+    fn values(&self) -> KeyedValuesValues<'_, V> {
+        match self {
+            Self::Small(entries) => KeyedValuesValues::Small(entries.iter()),
+            Self::Large(large) => KeyedValuesValues::Large(large.values.iter()),
+        }
     }
 }
 
 /// Storage-ordered iterator over [`KeyedValues`].
 enum KeyedValuesIter<'a, V> {
     Small(std::slice::Iter<'a, (SmallKey, V)>),
-    Large {
-        keys: std::collections::btree_map::Iter<'a, String, usize>,
-        entries: &'a [Option<(String, V)>],
-    },
+    Large(std::vec::IntoIter<(&'a String, &'a V)>),
 }
 
 impl<'a, V> Iterator for KeyedValuesIter<'a, V> {
@@ -893,10 +910,27 @@ impl<'a, V> Iterator for KeyedValuesIter<'a, V> {
     fn next(&mut self) -> Option<Self::Item> {
         match self {
             Self::Small(entries) => entries.next().map(|(key, value)| (key.as_string(), value)),
-            Self::Large { keys, entries } => {
-                for (key, &slot) in keys.by_ref() {
-                    if let Some(Some((_, value))) = entries.get(slot) {
-                        return Some((key, value));
+            Self::Large(entries) => entries.next(),
+        }
+    }
+}
+
+/// Zero-allocation value iterator over [`KeyedValues`].
+enum KeyedValuesValues<'a, V> {
+    Small(std::slice::Iter<'a, (SmallKey, V)>),
+    Large(std::slice::Iter<'a, Option<V>>),
+}
+
+impl<'a, V> Iterator for KeyedValuesValues<'a, V> {
+    type Item = &'a V;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Small(entries) => entries.next().map(|(_, value)| value),
+            Self::Large(values) => {
+                for slot in values.by_ref() {
+                    if let Some(value) = slot.as_ref() {
+                        return Some(value);
                     }
                 }
                 None
@@ -1127,17 +1161,7 @@ impl<V> OrderedStringMap<V> {
                 .enumerate()
                 .map(|(slot, (key, value))| (key.as_str(), slot, value))
                 .collect(),
-            KeyedValues::Large(large) => large
-                .by_name
-                .iter()
-                .filter_map(|(key, &slot)| {
-                    large
-                        .entries
-                        .get(slot)
-                        .and_then(Option::as_ref)
-                        .map(|(_, value)| (key.as_str(), slot, value))
-                })
-                .collect(),
+            KeyedValues::Large(large) => large.sorted_slot_entries(),
         }
     }
 
@@ -1341,7 +1365,7 @@ impl<V> OrderedStringMap<V> {
         debug_assert!(prev.is_none());
         match &self.by_key {
             KeyedValues::Small(entries) => entries.len() - 1,
-            KeyedValues::Large(large) => large.entries.len() - 1,
+            KeyedValues::Large(large) => large.values.len() - 1,
         }
     }
 
@@ -1876,10 +1900,9 @@ impl<V> OrderedStringMap<V> {
         self.by_key.retain(|key, value| keep(key, value));
         self.array_entries.retain(|_, key, value| keep(key, value));
         if let KeyedValues::Large(large) = &mut self.by_key {
-            let by_name = &large.by_name;
-            large
-                .string_insertion_order
-                .retain(|key| by_name.contains_key(key));
+            let mut order = std::mem::take(&mut large.string_insertion_order);
+            order.retain(|key| large.contains_key(key));
+            large.string_insertion_order = order;
         }
         let by_key = &self.by_key;
         let array_entries = &self.array_entries;
@@ -11241,5 +11264,91 @@ mod tests {
             with_sidecar.get_exact(&JsString::from_code_units(&[0xD800])),
             Some(&99)
         );
+    }
+
+    #[test]
+    fn wave21_large_keyed_values_soa_preserves_slots_order_compaction_and_sorted_iter() {
+        let mut map: OrderedStringMap<u64> = OrderedStringMap::with_capacity(96);
+        let mut expected_order = Vec::new();
+        for i in (0u64..96).rev() {
+            let key = format!("k_{i:03}");
+            assert_eq!(map.insert(key.clone(), i * 10), None);
+            expected_order.push(key);
+        }
+        assert_eq!(map.len(), 96);
+
+        // Verify direct ordinary slot reads, writes, and sorted `ordinary_slot_entries`.
+        let slot_entries = map.ordinary_slot_entries();
+        assert_eq!(slot_entries.len(), 96);
+        for pair in slot_entries.windows(2) {
+            assert!(
+                pair[0].0 < pair[1].0,
+                "ordinary_slot_entries must stay sorted"
+            );
+        }
+        for &(key, slot, &val) in &slot_entries {
+            assert_eq!(map.ordinary_slot_of(key), Some(slot));
+            assert_eq!(map.ordinary_key_at_slot(slot), Some(key));
+            assert_eq!(map.get_ordinary_slot(slot), Some(&val));
+        }
+        let target_slot = map.ordinary_slot_of("k_042").expect("slot k_042");
+        *map.get_ordinary_slot_mut(target_slot).expect("mut k_042") = 424_242;
+        assert_eq!(map.get("k_042"), Some(&424_242));
+
+        // Verify `well_formed_data_entries` stays lexicographically sorted on Large.
+        let sorted_keys: Vec<&String> = map.well_formed_data_entries().map(|(k, _)| k).collect();
+        assert_eq!(sorted_keys.len(), 96);
+        for pair in sorted_keys.windows(2) {
+            assert!(
+                pair[0] < pair[1],
+                "well_formed_data_entries must stay sorted"
+            );
+        }
+
+        // Remove > 50% of keys to trigger `maybe_compact` in `LargeKeyedValues`,
+        // then verify slot lookups, insertion order, `all_data_values`, `retain`,
+        // and serde roundtrip remain exact.
+        for i in 0u64..60 {
+            let key = format!("k_{i:03}");
+            let expected = if i == 42 { 424_242 } else { i * 10 };
+            assert_eq!(map.remove(&key), Some(expected));
+        }
+        assert_eq!(map.len(), 36);
+        expected_order.retain(|k| {
+            let num: u64 = k[2..].parse().expect("digit suffix");
+            num >= 60
+        });
+        assert_eq!(map.keys().cloned().collect::<Vec<_>>(), expected_order);
+
+        let mut all_vals: Vec<u64> = map.all_data_values().copied().collect();
+        all_vals.sort_unstable();
+        let expected_vals: Vec<u64> = (60u64..96).map(|i| i * 10).collect();
+        assert_eq!(all_vals, expected_vals);
+
+        for k in &expected_order {
+            let slot = map.ordinary_slot_of(k).expect("compacted slot");
+            assert_eq!(map.ordinary_key_at_slot(slot), Some(k.as_str()));
+            assert_eq!(map.get_ordinary_slot(slot), map.get(k));
+        }
+
+        // Exercise `retain` across compacted Large carrier.
+        map.retain(|k, v| {
+            *v += 1;
+            let num: u64 = k[2..].parse().expect("digit suffix");
+            num % 2 == 0
+        });
+        assert_eq!(map.len(), 18);
+        expected_order.retain(|k| {
+            let num: u64 = k[2..].parse().expect("digit suffix");
+            num % 2 == 0
+        });
+        assert_eq!(map.keys().cloned().collect::<Vec<_>>(), expected_order);
+        for k in &expected_order {
+            let num: u64 = k[2..].parse().expect("digit suffix");
+            assert_eq!(map.get(k), Some(&(num * 10 + 1)));
+        }
+        let encoded = serde_json::to_string(&map).expect("serialize");
+        let decoded: OrderedStringMap<u64> = serde_json::from_str(&encoded).expect("deserialize");
+        assert_eq!(decoded, map);
     }
 }

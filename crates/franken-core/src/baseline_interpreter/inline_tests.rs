@@ -17138,4 +17138,23 @@ mod async_function_tests {
         assert!(!async_gen_func.is_nullish());
         assert!(!async_gen_obj.is_nullish());
     }
+
+    #[test]
+    fn coerce_to_number_rejects_i64_max_f64_saturation() {
+        // `i64::MAX as f64` rounds up to 2^63, which is out of range for `i64`.
+        let two_pow_63 = Value::Float(Float64::new(i64::MAX as f64));
+        assert_eq!(InterpreterCore::coerce_to_number(&two_pow_63), None);
+
+        // `i64::MIN` (-2^63) and the largest representable f64 strictly below 2^63
+        // (`2^63 - 1024`) are exact in f64 and convert without saturation.
+        let min_i64 = Value::Float(Float64::new(i64::MIN as f64));
+        assert_eq!(InterpreterCore::coerce_to_number(&min_i64), Some(i64::MIN));
+
+        let max_exact_f64_i64: i64 = (1_i64 << 62) + ((1_i64 << 62) - 1024);
+        let max_exact = Value::Float(Float64::new(max_exact_f64_i64 as f64));
+        assert_eq!(
+            InterpreterCore::coerce_to_number(&max_exact),
+            Some(max_exact_f64_i64)
+        );
+    }
 }

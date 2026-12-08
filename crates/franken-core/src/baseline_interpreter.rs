@@ -16522,7 +16522,9 @@ impl InterpreterCore {
                 let v = f.inner();
                 if v.is_nan() || v.is_infinite() {
                     None
-                } else if v.fract() == 0.0 && v >= i64::MIN as f64 && v <= i64::MAX as f64 {
+                } else if v.fract() == 0.0 && v >= i64::MIN as f64 && v < (i64::MAX as f64) {
+                    // `(i64::MAX as f64)` rounds up to `2^63`, which would saturate `as i64`
+                    // to `i64::MAX` (`2^63 - 1`), so the upper bound must be strict.
                     Some(v as i64)
                 } else {
                     None

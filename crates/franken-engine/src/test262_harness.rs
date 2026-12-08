@@ -24,6 +24,55 @@ use crate::ast::ParseGoal;
 use crate::test262_release_gate::{ProfileDecision, Test262PinSet, Test262Profile};
 use serde::{Deserialize, Serialize};
 
+// Keep the v1 host prelude byte-for-byte for reading previously generated vectors.
+const HOST_262_PRELUDE_V1: &str = r#"var $262 = {
+  global: globalThis,
+  createRealm: function() {
+    throw new Test262Error("Host $262.createRealm requires isolated realm support");
+  },
+  detachArrayBuffer: function(buf) {
+    if (buf && typeof ArrayBuffer !== "undefined" && typeof ArrayBuffer.prototype.transfer === "function") {
+      ArrayBuffer.prototype.transfer.call(buf);
+      return;
+    }
+    throw new TypeError("$262.detachArrayBuffer requires an ArrayBuffer");
+  },
+  gc: function() {},
+  evalScript: function(code) { return (0, eval)(String(code)); }
+};
+"#;
+const LEGACY_ASYNC_DONE_PRELUDE: &str = r#"var __franken_t262_done = { called: 0, error: undefined };
+function $DONE(err) {
+  __franken_t262_done.called += 1;
+  if (err) {
+    __franken_t262_done.error = err;
+    if (err instanceof Error) {
+      throw err;
+    }
+    throw new Test262Error("Async test failed: " + String(err));
+  }
+  if (__franken_t262_done.called > 1) {
+    throw new Test262Error("$DONE called more than once");
+  }
+}
+"#;
+
+/// Recover the async flag omitted by older generators. Only their exact callback
+/// immediately after the host prelude identifies an async vector. Preserve any
+/// strict directive, includes and test source, including their line endings.
+pub fn restore_legacy_async_source(source: &mut String) -> bool {
+    let body = source.strip_prefix("\"use strict\";\n").unwrap_or(source);
+    let Some(helpers_and_test) = body.strip_prefix(HOST_262_PRELUDE_V1) else {
+        return false;
+    };
+    if !helpers_and_test.starts_with(LEGACY_ASYNC_DONE_PRELUDE) {
+        return false;
+    }
+    let start = source.len() - helpers_and_test.len();
+    source.replace_range(start..start + LEGACY_ASYNC_DONE_PRELUDE.len(), "");
+    true
+}
+
 /// Test262 test metadata extracted from test file frontmatter.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Test262TestCase {
@@ -1141,23 +1190,7 @@ impl Test262Harness {
         if frontend_negative || test.flags.iter().any(|f| f == "raw") {
             return Ok(String::new());
         }
-        const HOST_262_PRELUDE: &str = r#"var $262 = {
-  global: globalThis,
-  createRealm: function() {
-    throw new Test262Error("Host $262.createRealm requires isolated realm support");
-  },
-  detachArrayBuffer: function(buf) {
-    if (buf && typeof ArrayBuffer !== "undefined" && typeof ArrayBuffer.prototype.transfer === "function") {
-      ArrayBuffer.prototype.transfer.call(buf);
-      return;
-    }
-    throw new TypeError("$262.detachArrayBuffer requires an ArrayBuffer");
-  },
-  gc: function() {},
-  evalScript: function(code) { return (0, eval)(String(code)); }
-};
-"#;
-        let mut prelude = String::from(HOST_262_PRELUDE);
+        let mut prelude = String::from(HOST_262_PRELUDE_V1);
         let is_async = test.flags.iter().any(|flag| flag == "async");
         let harness_dir = self.test262_path.join("harness");
         let includes = test

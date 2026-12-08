@@ -10,7 +10,7 @@ use std::time::Instant;
 use chrono::{NaiveDate, Utc};
 use frankenengine_engine::ast::ParseGoal;
 use frankenengine_engine::baseline_interpreter::{LaneChoice, Test262AsyncCompletion};
-use frankenengine_engine::test262_harness::Test262Harness;
+use frankenengine_engine::test262_harness::{Test262Harness, restore_legacy_async_source};
 use frankenengine_engine::test262_release_gate::{
     Test262EvidenceCollector, Test262GateRunner, Test262HighWaterMark, Test262ObservedResult,
     Test262PinSet, Test262Profile, Test262RunnerConfig, Test262WaiverSet, next_high_water_mark,
@@ -307,8 +307,12 @@ struct Test262CaseVector {
     es2020_clause: String,
     source: String,
     expected_value: String,
-    #[serde(default)]
-    async_test: bool,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_async_flag",
+        skip_serializing_if = "Option::is_none"
+    )]
+    async_test: Option<bool>,
     #[serde(default)]
     parse_goal: Option<ParseGoal>,
     #[serde(default)]
@@ -319,6 +323,15 @@ struct Test262CaseVector {
     origin_commit: Option<String>,
     #[serde(default)]
     origin_url: Option<String>,
+}
+
+// An absent flag identifies a historical wire format. An explicit flag must be
+// a boolean, including on legacy-shaped sources whose metadata says otherwise.
+fn deserialize_async_flag<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    bool::deserialize(deserializer).map(Some)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -422,7 +435,9 @@ fn parse_case_vectors(content: &str) -> io::Result<Vec<Test262CaseVector>> {
     }
 }
 
-fn validate_case_vectors(vectors: Vec<Test262CaseVector>) -> io::Result<Vec<Test262CaseVector>> {
+fn validate_case_vectors(
+    mut vectors: Vec<Test262CaseVector>,
+) -> io::Result<Vec<Test262CaseVector>> {
     if vectors.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -431,7 +446,10 @@ fn validate_case_vectors(vectors: Vec<Test262CaseVector>) -> io::Result<Vec<Test
     }
 
     let mut seen = BTreeSet::new();
-    for vector in &vectors {
+    for vector in &mut vectors {
+        if vector.async_test.is_none() {
+            vector.async_test = Some(restore_legacy_async_source(&mut vector.source));
+        }
         if vector.test_id.trim().is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -562,7 +580,7 @@ fn evaluate_case_vector(case: &Test262CaseVector) -> Result<CaseCompletion, Box<
         RuntimeLane::QuickJs => Some(LaneChoice::QuickJs),
         RuntimeLane::V8 => Some(LaneChoice::V8),
     };
-    if case.async_test {
+    if case.async_test == Some(true) {
         let (result, completion) =
             match eval_async_test262_with_diagnostics(&case.source, case.parse_goal, lane) {
                 Ok((outcome, completion)) => (Ok(outcome), completion),
@@ -777,7 +795,7 @@ fn vectors_from_suite(suite: &Path, args: &CliArgs) -> io::Result<Vec<Test262Cas
             es2020_clause: v.es2020_clause,
             source: v.source,
             expected_value: v.expected_value,
-            async_test: v.async_test,
+            async_test: Some(v.async_test),
             parse_goal: v.parse_goal,
             // The harness emits a free-form lane string; the runner picks the lane
             // by its own default (hybrid) and the gate records it per case.
@@ -1272,7 +1290,7 @@ mod tests {
             es2020_clause: "13.1".to_string(),
             source: "1 + 1;".to_string(),
             expected_value: "2".to_string(),
-            async_test: false,
+            async_test: Some(false),
             parse_goal: None,
             runtime_lane: RuntimeLane::Hybrid,
             deterministic_seed: 7,
@@ -1292,7 +1310,7 @@ mod tests {
             es2020_clause: "13.1".to_string(),
             source: "1 + 1;".to_string(),
             expected_value: "5".to_string(),
-            async_test: false,
+            async_test: Some(false),
             parse_goal: None,
             runtime_lane: RuntimeLane::Hybrid,
             deterministic_seed: 7,
@@ -1315,7 +1333,7 @@ mod tests {
             es2020_clause: "test".into(),
             source: "'NEGATIVE:runtime:TypeError';".into(),
             expected_value: "NEGATIVE:runtime:TypeError".into(),
-            async_test: false,
+            async_test: Some(false),
             parse_goal: None,
             runtime_lane: RuntimeLane::Hybrid,
             deterministic_seed: 1,
@@ -1417,16 +1435,70 @@ mod tests {
     }
 
     #[test]
+    fn loading_legacy_async_vectors_recovers_the_harness_callback() {
+        let fixture = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/test262_legacy_async_vector.jsonl"
+        ));
+        let mut record: serde_json::Value = serde_json::from_str(fixture).unwrap();
+        let original = record["source"].as_str().unwrap().to_owned();
+        let tail = &original[original.find("// legacy fixture helper").unwrap()..];
+        for (prefix, suffix, outcome) in [
+            ("", "", Test262ObservedOutcome::Fail),
+            (
+                "\"use strict\";\n",
+                "Promise.resolve().then(() => $DONE());",
+                Test262ObservedOutcome::Pass,
+            ),
+            (
+                "",
+                "function $DONE() { console.log('Test262:AsyncTestComplete'); }\n$DONE();",
+                Test262ObservedOutcome::Fail,
+            ),
+        ] {
+            record["source"] = format!("{prefix}{original}{suffix}").into();
+            let case = parse_case_vectors(&record.to_string()).unwrap().remove(0);
+            assert_eq!(case.async_test, Some(true));
+            assert!(case.source.starts_with(&format!("{prefix}var $262 = ")));
+            assert!(case.source.ends_with(&format!("{tail}{suffix}")));
+            assert!(!case.source.contains("__franken_t262_done"));
+            assert_eq!(
+                execute_case_vector(&case, "rerun".into()).0.outcome,
+                outcome
+            );
+        }
+
+        // Source that mentions the old callback in another position, or a
+        // persisted explicit flag, is authoritative and stays byte-for-byte.
+        for source in [
+            format!("// guest preface\n{original}"),
+            "/*---\nflags: [raw]\n---*/\r\nfunction $DONE() {}\r\n".into(),
+        ] {
+            record["source"] = source.clone().into();
+            let case = parse_case_vectors(&format!("[{record}]")).unwrap().remove(0);
+            assert_eq!(case.async_test, Some(false));
+            assert_eq!(case.source, source);
+        }
+        record["source"] = original.clone().into();
+        record["async_test"] = false.into();
+        let case = parse_case_vectors(&record.to_string()).unwrap().remove(0);
+        assert_eq!(case.async_test, Some(false));
+        assert_eq!(case.source, original);
+        record["async_test"] = serde_json::Value::Null;
+        assert!(parse_case_vectors(&record.to_string()).is_err());
+    }
+
+    #[test]
     fn async_cases_require_exactly_one_successful_callback_on_all_lanes() {
         let mut case: Test262CaseVector = serde_json::from_str(
             r#"{"test_id":"async","es2020_clause":"test","source":"0;","expected_value":"TEST262_PASS"}"#,
         ).unwrap();
-        assert!(!case.async_test);
+        assert!(case.async_test.is_none());
         assert_eq!(
             execute_case_vector(&case, "rerun".into()).0.outcome,
             Test262ObservedOutcome::Pass
         );
-        case.async_test = true;
+        case.async_test = Some(true);
         for lane in [RuntimeLane::Hybrid, RuntimeLane::QuickJs, RuntimeLane::V8] {
             case.runtime_lane = lane;
             case.expected_value = "TEST262_PASS".into();
@@ -1569,7 +1641,7 @@ mod tests {
             es2020_clause: "12.8.3".to_string(),
             source: "const x = 40 + 2; x;".to_string(),
             expected_value: "TEST262_PASS".to_string(),
-            async_test: false,
+            async_test: Some(false),
             parse_goal: None,
             runtime_lane: RuntimeLane::Hybrid,
             deterministic_seed: 1,
@@ -1584,7 +1656,7 @@ mod tests {
             es2020_clause: "13.3.1.1".to_string(),
             source: "let x = 1; let x = 2;".to_string(),
             expected_value: "NEGATIVE:parse:SyntaxError".to_string(),
-            async_test: false,
+            async_test: Some(false),
             parse_goal: None,
             runtime_lane: RuntimeLane::Hybrid,
             deterministic_seed: 2,
@@ -1599,7 +1671,7 @@ mod tests {
             es2020_clause: "13.3.1.4".to_string(),
             source: "const c = 1; c = 2;".to_string(),
             expected_value: "NEGATIVE:runtime:TypeError".to_string(),
-            async_test: false,
+            async_test: Some(false),
             parse_goal: None,
             runtime_lane: RuntimeLane::Hybrid,
             deterministic_seed: 3,
@@ -1615,7 +1687,7 @@ mod tests {
             es2020_clause: "13.3.1.4".to_string(),
             source: "const c = 1; c = 2;".to_string(),
             expected_value: "NEGATIVE:runtime:Error".to_string(),
-            async_test: false,
+            async_test: Some(false),
             parse_goal: None,
             runtime_lane: RuntimeLane::Hybrid,
             deterministic_seed: 4,
@@ -1636,7 +1708,7 @@ mod tests {
             es2020_clause: "19.5.1".to_string(),
             source: "throw new Error('expected TypeError message');".to_string(),
             expected_value: "NEGATIVE:runtime:Error".to_string(),
-            async_test: false,
+            async_test: Some(false),
             parse_goal: None,
             runtime_lane: RuntimeLane::Hybrid,
             deterministic_seed: 5,

@@ -1,9 +1,9 @@
 use super::*;
 
 #[derive(Clone, Debug)]
-pub(super) enum FailureObservation {
+pub(super) enum ExecutionObservation {
     Replay(FailedExecutionCaptureSink),
-    ExceptionName(crate::EvalExceptionSink),
+    Diagnostics(crate::EvalObservation),
 }
 
 struct StackSegmentView<'a> {
@@ -1859,7 +1859,7 @@ pub struct QuickJsLane {
     host_effect_journal: Option<Arc<InMemoryHostEffectJournal>>,
     timer_effect_authority: Option<Arc<dyn TimerEffectAuthority>>,
     failed_console_output: Option<FailedConsoleSink>,
-    failed_execution_capture: Option<FailureObservation>,
+    execution_observation: Option<ExecutionObservation>,
     entry_flow_label_ceiling: Option<Label>,
     clock_epoch_ms: Option<i64>,
     module_resolver: Option<InstalledModuleResolver>,
@@ -1876,7 +1876,7 @@ impl Default for QuickJsLane {
             host_effect_journal: None,
             timer_effect_authority: None,
             failed_console_output: None,
-            failed_execution_capture: None,
+            execution_observation: None,
             entry_flow_label_ceiling: None,
             clock_epoch_ms: None,
             module_resolver: None,
@@ -1899,7 +1899,7 @@ impl QuickJsLane {
             host_effect_journal: None,
             timer_effect_authority: None,
             failed_console_output: None,
-            failed_execution_capture: None,
+            execution_observation: None,
             entry_flow_label_ceiling: None,
             clock_epoch_ms: None,
             module_resolver: None,
@@ -1956,7 +1956,7 @@ impl QuickJsLane {
     }
 
     pub(crate) fn set_failed_execution_capture_sink(&mut self, sink: FailedExecutionCaptureSink) {
-        self.failed_execution_capture = Some(FailureObservation::Replay(sink));
+        self.execution_observation = Some(ExecutionObservation::Replay(sink));
     }
 
     /// The entry module's flow label ceiling for the cores this lane
@@ -2012,7 +2012,7 @@ impl QuickJsLane {
             self.host_effect_journal.clone(),
             self.timer_effect_authority.clone(),
             self.failed_console_output.clone(),
-            self.failed_execution_capture.clone(),
+            self.execution_observation.clone(),
             self.entry_flow_label_ceiling.clone(),
             self.clock_epoch_ms,
             self.module_resolver.clone(),
@@ -2055,7 +2055,7 @@ pub struct V8Lane {
     host_effect_journal: Option<Arc<InMemoryHostEffectJournal>>,
     timer_effect_authority: Option<Arc<dyn TimerEffectAuthority>>,
     failed_console_output: Option<FailedConsoleSink>,
-    failed_execution_capture: Option<FailureObservation>,
+    execution_observation: Option<ExecutionObservation>,
     entry_flow_label_ceiling: Option<Label>,
     clock_epoch_ms: Option<i64>,
     module_resolver: Option<InstalledModuleResolver>,
@@ -2072,7 +2072,7 @@ impl Default for V8Lane {
             host_effect_journal: None,
             timer_effect_authority: None,
             failed_console_output: None,
-            failed_execution_capture: None,
+            execution_observation: None,
             entry_flow_label_ceiling: None,
             clock_epoch_ms: None,
             module_resolver: None,
@@ -2179,7 +2179,7 @@ pub(super) fn execute_lane_with_provisioned_stack(
     host_effect_journal: Option<Arc<InMemoryHostEffectJournal>>,
     timer_effect_authority: Option<Arc<dyn TimerEffectAuthority>>,
     failed_console_output: Option<FailedConsoleSink>,
-    failed_execution_capture: Option<FailureObservation>,
+    execution_observation: Option<ExecutionObservation>,
     entry_flow_label_ceiling: Option<Label>,
     clock_epoch_ms: Option<i64>,
     module_resolver: Option<InstalledModuleResolver>,
@@ -2224,10 +2224,29 @@ pub(super) fn execute_lane_with_provisioned_stack(
         if let Some(collector) = &profiling_collector {
             core.profiling_data = Some(collector.start_execution());
         }
+        let async_completion = match &execution_observation {
+            Some(ExecutionObservation::Diagnostics(observation)) => {
+                observation.async_completion.as_ref()
+            }
+            _ => None,
+        };
+        if async_completion.is_some() {
+            core.enable_test262_async_completion();
+        }
         let execution = match compact_tier1.as_ref() {
             Some(program) => core.execute_ephemeral_with_compact_tier1(&module, program),
             None => core.execute_ephemeral(&module),
         };
+        if let Ok(result) = &execution
+            && matches!(
+                &result.requested_hook_action,
+                None | Some(HookAction::Allow | HookAction::Sandbox)
+            )
+            && let Some(sink) = async_completion
+            && let Some(state) = core.test262_async_completion()
+        {
+            let _ = sink.set(state);
+        }
         // Publish before any success/error handoff drops this ephemeral core.
         // Recording stays local during execution; only this merge takes a lock.
         if let (Some(collector), Some(profiler)) =
@@ -2263,7 +2282,7 @@ pub(super) fn execute_lane_with_provisioned_stack(
             {
                 *captured = core.console_output().to_vec();
             }
-            if let Some(FailureObservation::ExceptionName(sink)) = &failed_execution_capture {
+            if let Some(ExecutionObservation::Diagnostics(observation)) = &execution_observation {
                 let name = match error {
                     InterpreterError::UncaughtException { .. } => core
                         .pending_exception
@@ -2274,10 +2293,10 @@ pub(super) fn execute_lane_with_provisioned_stack(
                     error => InterpreterCore::js_catchable_error_name(error),
                 };
                 if let Some(name) = name {
-                    let _ = sink.set(name);
+                    let _ = observation.exception_name.set(name);
                 }
             }
-            if let Some(FailureObservation::Replay(sink)) = &failed_execution_capture
+            if let Some(ExecutionObservation::Replay(sink)) = &execution_observation
                 && let Ok(mut captured) = sink.lock()
             {
                 core.nondeterminism_trace
@@ -2329,7 +2348,7 @@ impl V8Lane {
             host_effect_journal: None,
             timer_effect_authority: None,
             failed_console_output: None,
-            failed_execution_capture: None,
+            execution_observation: None,
             entry_flow_label_ceiling: None,
             clock_epoch_ms: None,
             module_resolver: None,
@@ -2386,7 +2405,7 @@ impl V8Lane {
     }
 
     pub(crate) fn set_failed_execution_capture_sink(&mut self, sink: FailedExecutionCaptureSink) {
-        self.failed_execution_capture = Some(FailureObservation::Replay(sink));
+        self.execution_observation = Some(ExecutionObservation::Replay(sink));
     }
 
     /// The entry module's flow label ceiling for the cores this lane
@@ -2432,7 +2451,7 @@ impl V8Lane {
             self.host_effect_journal.clone(),
             self.timer_effect_authority.clone(),
             self.failed_console_output.clone(),
-            self.failed_execution_capture.clone(),
+            self.execution_observation.clone(),
             self.entry_flow_label_ceiling.clone(),
             self.clock_epoch_ms,
             self.module_resolver.clone(),
@@ -3083,9 +3102,10 @@ impl LaneRouter {
         self.v8.set_failed_console_output_sink(sink);
     }
 
-    pub(crate) fn set_exception_name_sink(&mut self, sink: crate::EvalExceptionSink) {
-        self.quickjs.failed_execution_capture = Some(FailureObservation::ExceptionName(sink.clone()));
-        self.v8.failed_execution_capture = Some(FailureObservation::ExceptionName(sink));
+    pub(crate) fn set_eval_observation(&mut self, observation: crate::EvalObservation) {
+        self.quickjs.execution_observation =
+            Some(ExecutionObservation::Diagnostics(observation.clone()));
+        self.v8.execution_observation = Some(ExecutionObservation::Diagnostics(observation));
     }
 
     pub(crate) fn set_failed_execution_capture_sink(&mut self, sink: FailedExecutionCaptureSink) {

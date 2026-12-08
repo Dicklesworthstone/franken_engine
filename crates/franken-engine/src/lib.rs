@@ -2693,6 +2693,14 @@ impl From<EvalError> for Box<EvalDiagnostic> {
 }
 
 type EvalExceptionSink = std::sync::Arc<std::sync::OnceLock<&'static str>>;
+type AsyncCompletionSink =
+    std::sync::Arc<std::sync::OnceLock<baseline_interpreter::Test262AsyncCompletion>>;
+
+#[derive(Clone, Debug)]
+pub(crate) struct EvalObservation {
+    exception_name: EvalExceptionSink,
+    async_completion: Option<AsyncCompletionSink>,
+}
 
 /// Evaluate through the trusted frontend and retain the identity of a known
 /// guest exception on failure. An omitted lane uses the usual hybrid routing.
@@ -2700,6 +2708,31 @@ pub fn eval_with_diagnostics(
     source: &str,
     goal: Option<ParseGoal>,
     lane: Option<LaneChoice>,
+) -> Result<EvalOutcome, Box<EvalDiagnostic>> {
+    eval_observed_with_diagnostics(source, goal, lane, None)
+}
+
+/// Evaluate a Test262 async case with the realm's native `$DONE` callback.
+/// The completion state is sampled after execution and the microtask drain.
+pub fn eval_async_test262_with_diagnostics(
+    source: &str,
+    goal: Option<ParseGoal>,
+    lane: Option<LaneChoice>,
+) -> Result<(EvalOutcome, baseline_interpreter::Test262AsyncCompletion), Box<EvalDiagnostic>> {
+    let completion = AsyncCompletionSink::default();
+    let outcome = eval_observed_with_diagnostics(source, goal, lane, Some(completion.clone()))?;
+    let state = completion
+        .get()
+        .copied()
+        .unwrap_or(baseline_interpreter::Test262AsyncCompletion::Pending);
+    Ok((outcome, state))
+}
+
+fn eval_observed_with_diagnostics(
+    source: &str,
+    goal: Option<ParseGoal>,
+    lane: Option<LaneChoice>,
+    async_completion: Option<AsyncCompletionSink>,
 ) -> Result<EvalOutcome, Box<EvalDiagnostic>> {
     let scope = match lane {
         Some(LaneChoice::QuickJs) => "quickjs",
@@ -2732,7 +2765,10 @@ pub fn eval_with_diagnostics(
         EngineEvalBudgets::default(),
         PreparedTierDispatchPolicy::Production,
         false,
-        Some(captured.clone()),
+        Some(EvalObservation {
+            exception_name: captured.clone(),
+            async_completion,
+        }),
     )
     .map_err(|error| {
         Box::new(EvalDiagnostic {
@@ -2916,7 +2952,7 @@ fn execute_prepared_eval(
     budgets: EngineEvalBudgets,
     dispatch_policy: PreparedTierDispatchPolicy,
     capture_tier_control_evidence: bool,
-    failure_sink: Option<EvalExceptionSink>,
+    observation: Option<EvalObservation>,
 ) -> EvalResult<NativeEvalOutput> {
     let execution_started = capture_tier_control_evidence.then(std::time::Instant::now);
     let mut lane_router = eval_lane_router_for_ir3(&prepared.ir3, budgets, lane)
@@ -2929,8 +2965,8 @@ fn execute_prepared_eval(
                 prepared.policy_id.as_str(),
             )
         })?;
-    if let Some(sink) = failure_sink {
-        lane_router.set_exception_name_sink(sink);
+    if let Some(observation) = observation {
+        lane_router.set_eval_observation(observation);
     }
     let routed = match (dispatch_policy, prepared.compact_tier1.as_ref()) {
         (PreparedTierDispatchPolicy::Production, Some(compact_tier1)) => {
@@ -3854,6 +3890,34 @@ mod tests {
                 expected,
                 "hybrid route classification diverged for {source:?}"
             );
+        }
+    }
+
+    #[test]
+    fn async_completion_observes_the_native_callback_after_microtasks_on_each_lane() {
+        use baseline_interpreter::Test262AsyncCompletion::{Complete, Duplicate, Failed, Pending};
+
+        for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+            for (source, expected) in [
+                ("Promise.resolve().then(() => $DONE());", Complete),
+                ("let finish = globalThis.$DONE; finish(0);", Complete),
+                ("$DONE('failure');", Failed),
+                ("$DONE(); Promise.resolve().then(() => $DONE());", Duplicate),
+                ("globalThis.$DONE = () => {}; globalThis.$DONE();", Pending),
+                ("console.log('Test262:AsyncTestComplete');", Pending),
+            ] {
+                let (_, observed) =
+                    eval_async_test262_with_diagnostics(source, Some(ParseGoal::Script), Some(lane))
+                        .unwrap();
+                assert_eq!(observed, expected, "{lane:?} {source}");
+            }
+            let diagnostic = eval_async_test262_with_diagnostics(
+                "$DONE(); throw new RangeError();",
+                Some(ParseGoal::Script),
+                Some(lane),
+            )
+            .unwrap_err();
+            assert_eq!(diagnostic.exception_name, Some("RangeError"));
         }
     }
 

@@ -6934,6 +6934,59 @@ fn try_catch_statement() {
 }
 
 #[test]
+fn catch_parameters_use_decoded_names_and_a_private_destructuring_temporary() {
+    let tree = parse_script(r"try {} catch (\u0065) { e; }");
+    let Statement::TryCatch(stmt) = &tree.body[0] else {
+        panic!("expected a try statement");
+    };
+    assert_eq!(stmt.handler.as_ref().unwrap().parameter.as_deref(), Some("e"));
+
+    let tree = parse_script("try {} catch ({x}) { let __catch_parameter = x; }");
+    let Statement::TryCatch(stmt) = &tree.body[0] else {
+        panic!("expected a try statement");
+    };
+    let handler = stmt.handler.as_ref().unwrap();
+    let temporary = handler.parameter.as_deref().unwrap();
+    let declaration = format!("var {temporary} = 1;");
+    assert!(
+        CanonicalEs2020Parser
+            .parse(&declaration, ParseGoal::Script)
+            .is_err()
+    );
+    let Statement::VariableDeclaration(decl) = &handler.body.body[0] else {
+        panic!("expected the catch pattern initializer");
+    };
+    assert_eq!(decl.declarations[0].pattern.binding_names(), ["x"]);
+    assert_eq!(
+        decl.declarations[0].initializer,
+        Some(Expression::Identifier(temporary.to_string()))
+    );
+}
+
+#[test]
+fn catch_binding_early_errors_cover_the_pattern_and_block_declarations() {
+    let parser = CanonicalEs2020Parser;
+    for source in [
+        "try {} catch (...x) {}",
+        "try {} catch (x = 1) {}",
+        "try {} catch ({x, y: x}) {}",
+        "try {} catch ([x]) { let x; }",
+        "try {} catch ({x}) { if (true) { var x; } }",
+        r"try {} catch (\u0065) { let e; }",
+    ] {
+        let err = parser.parse(source, ParseGoal::Script).expect_err(source);
+        assert_eq!(err.code, ParseErrorCode::InvalidSyntax, "{source}: {err}");
+    }
+    for source in [
+        "try {} catch (__catch_parameter) { var __catch_parameter; }",
+        "try {} catch ({x}) { { let x; } }",
+        "try {} catch ([x = 1]) { var y; }",
+    ] {
+        parser.parse(source, ParseGoal::Script).expect(source);
+    }
+}
+
+#[test]
 fn try_catch_without_binding() {
     let tree = parse_script("try { x } catch { y }");
     match &tree.body[0] {

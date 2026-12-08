@@ -71,3 +71,31 @@ fn an_empty_try_block_with_a_catch_clause_runs() {
         .value;
     assert_eq!(value, "ok1,ok2,fin,outer3");
 }
+
+#[test]
+fn catch_names_resolve_to_the_right_source_binding() {
+    let source = r"
+        const out = [];
+        let e = 17;
+        try { throw 23; } catch (\u0065) { out.push(e); }
+        out.push(e);
+        let __catch_parameter = 17;
+        try { throw {x: 9}; } catch ({x}) {
+            const readOuter = () => __catch_parameter;
+            out.push(x, readOuter());
+        }
+        function reassign() {
+            try { throw 31; } catch (__catch_parameter) {
+                var __catch_parameter = 32;
+                return __catch_parameter;
+            }
+        }
+        out.push(reassign(), __catch_parameter);
+        out.join(',');
+    ";
+    let value = HybridRouter::default()
+        .eval(source)
+        .expect("catch bindings")
+        .value;
+    assert_eq!(value, "23,17,9,17,32,17");
+}

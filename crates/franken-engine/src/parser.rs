@@ -16358,11 +16358,9 @@ fn parse_throw_statement(
     Ok(Statement::Throw(ThrowStatement { argument, span }))
 }
 
-/// Synthetic parameter of a catch clause whose parameter is a destructuring
-/// pattern; the block's first statement destructures it. Like the `__seq_*`
-/// parameters it shadows a same-named outer binding inside the block only.
-/// The lowering keeps it lexical (bd-9vouw.253).
-pub(crate) const CATCH_PATTERN_PARAMETER: &str = "__catch_parameter";
+/// Holds the thrown value until the catch pattern is initialized. The name
+/// cannot be spelled as a source BindingIdentifier or IdentifierReference.
+pub(crate) const CATCH_PATTERN_PARAMETER: &str = "<catch-pattern>";
 
 fn parse_try_catch_statement(
     statement: &str,
@@ -16418,16 +16416,23 @@ fn parse_try_catch_statement(
                 ));
             }
             match parse_binding_pattern(parameter, &span, context)? {
-                BindingPattern::Identifier(_) => (Some(parameter.to_string()), r),
-                // ES2020 13.15.7: `catch ({ m })` / `catch ([a, b])` bind the
-                // pattern's names from the thrown value (a TypeError for null
-                // or undefined). The clause binds a synthetic parameter and the
-                // block starts with `let <pattern> = <parameter>;`, which has
-                // the same scoping: a pattern name redeclared in the block is
-                // an early error either way (13.15.1).
-                _ => {
-                    destructured_parameter = Some(parameter);
+                BindingPattern::Identifier(name) => (Some(name), r),
+                pattern @ (BindingPattern::ObjectPattern(_) | BindingPattern::ArrayPattern(_)) => {
+                    reject_let_lexical_binding(
+                        &pattern,
+                        VariableDeclarationKind::Let,
+                        &span,
+                        context,
+                    )?;
+                    destructured_parameter = Some(pattern);
                     (Some(CATCH_PATTERN_PARAMETER.to_string()), r)
+                }
+                _ => {
+                    return Err(invalid_syntax_error(
+                        "catch requires a binding identifier or a destructuring pattern",
+                        &span,
+                        context,
+                    ));
                 }
             }
         } else {
@@ -16443,16 +16448,26 @@ fn parse_try_catch_statement(
             )
         })?;
         let mut catch_body = parse_body_statements(catch_inner, goal, &span, context)?;
+        if let Some(pattern) = destructured_parameter {
+            catch_body.insert(
+                0,
+                Statement::VariableDeclaration(VariableDeclaration {
+                    kind: VariableDeclarationKind::Let,
+                    declarations: vec![VariableDeclarator {
+                        pattern,
+                        initializer: Some(Expression::Identifier(
+                            CATCH_PATTERN_PARAMETER.to_string(),
+                        )),
+                        span: span.clone(),
+                    }],
+                    span: span.clone(),
+                }),
+            );
+        }
         if let Some(name) =
             block_lexical_redeclaration(catch_body.iter(), context.strict_mode, param.as_deref())
         {
             return Err(block_redeclaration_error(&name, &span, context));
-        }
-        if let Some(pattern) = destructured_parameter {
-            let binding = format!("let {pattern} = {CATCH_PATTERN_PARAMETER};");
-            let mut prologue = parse_body_statements(&binding, goal, &span, context)?;
-            prologue.append(&mut catch_body);
-            catch_body = prologue;
         }
         (
             Some(CatchClause {

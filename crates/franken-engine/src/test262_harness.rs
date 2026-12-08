@@ -82,6 +82,9 @@ pub struct Test262CaseVector {
     pub es2020_clause: String,
     pub source: String,
     pub expected_value: String,
+    /// Require the host to observe one successful $DONE call after draining jobs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub async_test: bool,
     /// Grammar selected by the suite. Historical vectors may omit the goal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parse_goal: Option<ParseGoal>,
@@ -1154,31 +1157,16 @@ impl Test262Harness {
   evalScript: function(code) { return (0, eval)(String(code)); }
 };
 "#;
-        const ASYNC_DONE_PRELUDE: &str = r#"var __franken_t262_done = { called: 0, error: undefined };
-function $DONE(err) {
-  __franken_t262_done.called += 1;
-  if (err) {
-    __franken_t262_done.error = err;
-    if (err instanceof Error) {
-      throw err;
-    }
-    throw new Test262Error("Async test failed: " + String(err));
-  }
-  if (__franken_t262_done.called > 1) {
-    throw new Test262Error("$DONE called more than once");
-  }
-}
-"#;
         let mut prelude = String::from(HOST_262_PRELUDE);
-        if test.flags.iter().any(|f| f == "async") {
-            prelude.push_str(ASYNC_DONE_PRELUDE);
-        }
+        let is_async = test.flags.iter().any(|flag| flag == "async");
         let harness_dir = self.test262_path.join("harness");
         let includes = test
             .includes
             .iter()
             .map(String::as_str)
-            .filter(|name| !matches!(*name, "sta.js" | "assert.js"));
+            .filter(|name| !matches!(*name, "sta.js" | "assert.js"))
+            // The engine provides $DONE and observes it after the last job.
+            .filter(|name| !(is_async && *name == "doneprintHandle.js"));
         for name in ["sta.js", "assert.js"].into_iter().chain(includes) {
             if !helpers.contains_key(name) {
                 let path = Path::new(name);
@@ -1242,6 +1230,7 @@ function $DONE(err) {
     ) -> Vec<Test262CaseVector> {
         let expected_value = self.expected_value_for_case(test);
         let has_flag = |flag: &str| test.flags.iter().any(|f| f == flag);
+        let async_test = has_flag("async");
         let is_raw = has_flag("raw");
         let is_module = has_flag("module");
         let parse_goal = Some(if is_module {
@@ -1270,6 +1259,7 @@ function $DONE(err) {
                 es2020_clause: test.es_clause.clone(),
                 source: compose_source(false),
                 expected_value,
+                async_test,
                 parse_goal,
                 runtime_lane: "hybrid".to_string(),
             }]
@@ -1281,6 +1271,7 @@ function $DONE(err) {
                 es2020_clause: test.es_clause.clone(),
                 source: compose_source(true),
                 expected_value,
+                async_test,
                 parse_goal,
                 runtime_lane: "hybrid".to_string(),
             }]
@@ -1294,6 +1285,7 @@ function $DONE(err) {
                     es2020_clause: test.es_clause.clone(),
                     source: compose_source(false),
                     expected_value: expected_value.clone(),
+                    async_test,
                     parse_goal,
                     runtime_lane: "hybrid".to_string(),
                 },
@@ -1303,6 +1295,7 @@ function $DONE(err) {
                     es2020_clause: test.es_clause.clone(),
                     source: compose_source(true),
                     expected_value,
+                    async_test,
                     parse_goal,
                     runtime_lane: "hybrid".to_string(),
                 },
@@ -1444,6 +1437,46 @@ mod tests {
         fs::write(dir.join("sta.js"), "// sta helper").unwrap();
         fs::write(dir.join("assert.js"), "// assert helper").unwrap();
         h
+    }
+
+    #[test]
+    fn async_vectors_preserve_completion_metadata_and_use_the_host_callback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let h = harness_with_helpers(tmp.path());
+        let file = tmp.path().join("case.js");
+        fs::write(tmp.path().join("harness/extra.js"), "// extra helper").unwrap();
+        fs::write(
+            &file,
+            "/*---\nflags: [async]\nincludes: [doneprintHandle.js, extra.js]\n---*/\n$DONE();",
+        )
+        .unwrap();
+        let test = h.parse_test_file(&file, "case.js".into()).unwrap();
+        let vectors = h.generate_case_vectors(&[test]).unwrap();
+        assert_eq!(vectors.len(), 2);
+        for vector in vectors {
+            assert!(vector.source.ends_with("$DONE();"));
+            assert!(vector.source.contains("// extra helper"));
+            assert!(!vector.source.contains("function $DONE"));
+            assert!(!vector.source.contains("__franken_t262_done"));
+            assert!(vector.async_test);
+            let encoded = serde_json::to_value(&vector).unwrap();
+            assert_eq!(encoded["async_test"], true);
+            assert_eq!(serde_json::from_value::<Test262CaseVector>(encoded).unwrap(), vector);
+        }
+
+        fs::write(tmp.path().join("harness/doneprintHandle.js"), "// explicit helper").unwrap();
+        fs::write(
+            &file,
+            "/*---\nincludes: [doneprintHandle.js]\n---*/\n42;",
+        )
+        .unwrap();
+        let sync = h.parse_test_file(&file, "case.js".into()).unwrap();
+        let vector = h.generate_case_vectors(&[sync]).unwrap().remove(0);
+        assert!(vector.source.contains("// explicit helper"));
+        assert!(!vector.async_test);
+        let encoded = serde_json::to_value(&vector).unwrap();
+        assert!(encoded.get("async_test").is_none());
+        assert_eq!(serde_json::from_value::<Test262CaseVector>(encoded).unwrap(), vector);
     }
 
     #[test]

@@ -9,14 +9,15 @@ use std::time::Instant;
 
 use chrono::{NaiveDate, Utc};
 use frankenengine_engine::ast::ParseGoal;
-use frankenengine_engine::baseline_interpreter::LaneChoice;
+use frankenengine_engine::baseline_interpreter::{LaneChoice, Test262AsyncCompletion};
 use frankenengine_engine::test262_harness::Test262Harness;
 use frankenengine_engine::test262_release_gate::{
     Test262EvidenceCollector, Test262GateRunner, Test262HighWaterMark, Test262ObservedResult,
     Test262PinSet, Test262Profile, Test262RunnerConfig, Test262WaiverSet, next_high_water_mark,
 };
 use frankenengine_engine::{
-    EvalDiagnostic, EvalErrorClass, eval_with_diagnostics, validate_javascript,
+    EvalDiagnostic, EvalErrorClass, eval_async_test262_with_diagnostics, eval_with_diagnostics,
+    validate_javascript,
 };
 use serde::{Deserialize, Serialize};
 
@@ -24,6 +25,7 @@ const LIVE_HARNESS_VERSION: &str = "franken-engine.test262-live-harness.v1";
 const FE_T262_EXPECTED_VALUE_MISMATCH: &str = "FE-T262-1011";
 const FE_T262_UNEXPECTED_PASS: &str = "FE-T262-1012";
 const FE_T262_CASE_VECTOR_INVALID: &str = "FE-T262-1013";
+const FE_T262_ASYNC_COMPLETION: &str = "FE-T262-1014";
 const TEST262_ORIGIN_URL_PREFIX: &str = "https://github.com/tc39/test262/blob/";
 const DEVELOPMENT_SAMPLE_TEST_IDS: &[&str] = &[
     "language/expressions/arithmetic/addition.js",
@@ -306,6 +308,8 @@ struct Test262CaseVector {
     source: String,
     expected_value: String,
     #[serde(default)]
+    async_test: bool,
+    #[serde(default)]
     parse_goal: Option<ParseGoal>,
     #[serde(default)]
     runtime_lane: RuntimeLane,
@@ -545,13 +549,31 @@ fn rerun_command_for_case(args: &CliArgs, test_id: &str) -> String {
     )
 }
 
-fn evaluate_case_vector(case: &Test262CaseVector) -> Result<String, Box<EvalDiagnostic>> {
+#[derive(Debug)]
+enum CaseCompletion {
+    Parsed,
+    Returned(String),
+    AsyncFailure(&'static str),
+}
+
+fn evaluate_case_vector(case: &Test262CaseVector) -> Result<CaseCompletion, Box<EvalDiagnostic>> {
     let lane = match case.runtime_lane {
         RuntimeLane::Hybrid => None,
         RuntimeLane::QuickJs => Some(LaneChoice::QuickJs),
         RuntimeLane::V8 => Some(LaneChoice::V8),
     };
-    eval_with_diagnostics(&case.source, case.parse_goal, lane).map(|outcome| outcome.value)
+    if case.async_test {
+        let (outcome, completion) =
+            eval_async_test262_with_diagnostics(&case.source, case.parse_goal, lane)?;
+        return Ok(match completion {
+            Test262AsyncCompletion::Complete => CaseCompletion::Returned(outcome.value),
+            Test262AsyncCompletion::Pending => CaseCompletion::AsyncFailure("$DONE was never called"),
+            Test262AsyncCompletion::Failed => CaseCompletion::AsyncFailure("$DONE reported a failure"),
+            Test262AsyncCompletion::Duplicate => CaseCompletion::AsyncFailure("$DONE was called more than once"),
+        });
+    }
+    eval_with_diagnostics(&case.source, case.parse_goal, lane)
+        .map(|outcome| CaseCompletion::Returned(outcome.value))
 }
 
 fn negative_error_matches(
@@ -591,14 +613,14 @@ fn execute_case_vector(
         expected.strip_prefix("THROW:").map(|name| (None, name))
     };
     let eval_result = if matches!(negative, Some((Some("parse" | "early"), _))) {
-        validate_javascript(&case.source, case.parse_goal).map(|()| None)
+        validate_javascript(&case.source, case.parse_goal).map(|()| CaseCompletion::Parsed)
     } else {
-        evaluate_case_vector(case).map(Some)
+        evaluate_case_vector(case)
     };
     let elapsed_us = start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
 
     let (outcome, observed_value, error_class, error_code, error_detail) = match eval_result {
-        Ok(None) => (
+        Ok(CaseCompletion::Parsed) => (
             frankenengine_engine::test262_release_gate::Test262ObservedOutcome::Fail,
             None,
             Some("unexpected_completion".to_string()),
@@ -607,7 +629,14 @@ fn execute_case_vector(
                 "{FE_T262_UNEXPECTED_PASS}: expected negative `{expected}`, source passed frontend validation"
             )),
         ),
-        Ok(Some(value)) => {
+        Ok(CaseCompletion::AsyncFailure(reason)) => (
+            frankenengine_engine::test262_release_gate::Test262ObservedOutcome::Fail,
+            None,
+            Some("async_completion".to_string()),
+            Some(FE_T262_ASYNC_COMPLETION.to_string()),
+            Some(format!("{FE_T262_ASYNC_COMPLETION}: {reason}")),
+        ),
+        Ok(CaseCompletion::Returned(value)) => {
             let trimmed_observed = value.trim().to_string();
             if negative.is_some() {
                 (
@@ -732,6 +761,7 @@ fn vectors_from_suite(suite: &Path, args: &CliArgs) -> io::Result<Vec<Test262Cas
             es2020_clause: v.es2020_clause,
             source: v.source,
             expected_value: v.expected_value,
+            async_test: v.async_test,
             parse_goal: v.parse_goal,
             // The harness emits a free-form lane string; the runner picks the lane
             // by its own default (hybrid) and the gate records it per case.
@@ -1200,7 +1230,10 @@ mod tests {
             case.runtime_lane = lane;
             for goal in [None, Some(ParseGoal::Script)] {
                 case.parse_goal = goal;
-                assert_eq!(evaluate_case_vector(&case).unwrap(), "42");
+                assert!(matches!(
+                    evaluate_case_vector(&case).unwrap(),
+                    CaseCompletion::Returned(value) if value == "42"
+                ));
             }
             case.parse_goal = Some(ParseGoal::Module);
             assert_eq!(
@@ -1223,6 +1256,7 @@ mod tests {
             es2020_clause: "13.1".to_string(),
             source: "1 + 1;".to_string(),
             expected_value: "2".to_string(),
+            async_test: false,
             parse_goal: None,
             runtime_lane: RuntimeLane::Hybrid,
             deterministic_seed: 7,
@@ -1242,6 +1276,7 @@ mod tests {
             es2020_clause: "13.1".to_string(),
             source: "1 + 1;".to_string(),
             expected_value: "5".to_string(),
+            async_test: false,
             parse_goal: None,
             runtime_lane: RuntimeLane::Hybrid,
             deterministic_seed: 7,
@@ -1264,6 +1299,7 @@ mod tests {
             es2020_clause: "test".into(),
             source: "'NEGATIVE:runtime:TypeError';".into(),
             expected_value: "NEGATIVE:runtime:TypeError".into(),
+            async_test: false,
             parse_goal: None,
             runtime_lane: RuntimeLane::Hybrid,
             deterministic_seed: 1,
@@ -1364,6 +1400,47 @@ mod tests {
     }
 
     #[test]
+    fn async_cases_require_exactly_one_successful_callback_on_all_lanes() {
+        let mut case: Test262CaseVector = serde_json::from_str(
+            r#"{"test_id":"async","es2020_clause":"test","source":"0;","expected_value":"TEST262_PASS"}"#,
+        ).unwrap();
+        assert!(!case.async_test);
+        assert_eq!(execute_case_vector(&case, "rerun".into()).0.outcome, Test262ObservedOutcome::Pass);
+        case.async_test = true;
+        for lane in [RuntimeLane::Hybrid, RuntimeLane::QuickJs, RuntimeLane::V8] {
+            case.runtime_lane = lane;
+            case.expected_value = "TEST262_PASS".into();
+            for (source, failure) in [
+                ("0;", Some("never called")),
+                ("var __franken_t262_done = { called: 1 };", Some("never called")),
+                ("$DONE();", None),
+                ("const done = $DONE; Promise.resolve().then(() => done());", None),
+                ("$DONE(new Error('failed'));", Some("reported a failure")),
+                ("$DONE(); Promise.resolve().then(() => $DONE(new Error('late')));", Some("more than once")),
+            ] {
+                case.source = source.into();
+                let (observed, artifact) = execute_case_vector(&case, "rerun".into());
+                if let Some(detail) = failure {
+                    assert_eq!(observed.outcome, Test262ObservedOutcome::Fail, "{lane:?}: {source}");
+                    assert_eq!(artifact.error_code.as_deref(), Some(FE_T262_ASYNC_COMPLETION));
+                    assert!(artifact.error_detail.as_deref().unwrap().contains(detail));
+                } else {
+                    assert_eq!(observed.outcome, Test262ObservedOutcome::Pass, "{lane:?}: {source}");
+                }
+            }
+            for expected in ["NEGATIVE:runtime:TypeError", "THROW:TypeError"] {
+                case.expected_value = expected.into();
+                case.source = "$DONE(new TypeError('failed'));".into();
+                let (observed, artifact) = execute_case_vector(&case, "rerun".into());
+                assert_eq!(observed.outcome, Test262ObservedOutcome::Fail);
+                assert_eq!(artifact.error_code.as_deref(), Some(FE_T262_ASYNC_COMPLETION));
+                case.source = "throw new TypeError('thrown');".into();
+                assert_eq!(execute_case_vector(&case, "rerun".into()).0.outcome, Test262ObservedOutcome::Pass);
+            }
+        }
+    }
+
+    #[test]
     fn runtime_negatives_distinguish_error_objects_from_descriptions_on_all_lanes() {
         let mut case: Test262CaseVector = serde_json::from_str(
             r#"{"test_id":"negative","es2020_clause":"test","source":"","expected_value":"NEGATIVE:runtime:TypeError"}"#,
@@ -1406,6 +1483,7 @@ mod tests {
             es2020_clause: "12.8.3".to_string(),
             source: "const x = 40 + 2; x;".to_string(),
             expected_value: "TEST262_PASS".to_string(),
+            async_test: false,
             parse_goal: None,
             runtime_lane: RuntimeLane::Hybrid,
             deterministic_seed: 1,
@@ -1420,6 +1498,7 @@ mod tests {
             es2020_clause: "13.3.1.1".to_string(),
             source: "let x = 1; let x = 2;".to_string(),
             expected_value: "NEGATIVE:parse:SyntaxError".to_string(),
+            async_test: false,
             parse_goal: None,
             runtime_lane: RuntimeLane::Hybrid,
             deterministic_seed: 2,
@@ -1434,6 +1513,7 @@ mod tests {
             es2020_clause: "13.3.1.4".to_string(),
             source: "const c = 1; c = 2;".to_string(),
             expected_value: "NEGATIVE:runtime:TypeError".to_string(),
+            async_test: false,
             parse_goal: None,
             runtime_lane: RuntimeLane::Hybrid,
             deterministic_seed: 3,
@@ -1449,6 +1529,7 @@ mod tests {
             es2020_clause: "13.3.1.4".to_string(),
             source: "const c = 1; c = 2;".to_string(),
             expected_value: "NEGATIVE:runtime:Error".to_string(),
+            async_test: false,
             parse_goal: None,
             runtime_lane: RuntimeLane::Hybrid,
             deterministic_seed: 4,
@@ -1469,6 +1550,7 @@ mod tests {
             es2020_clause: "19.5.1".to_string(),
             source: "throw new Error('expected TypeError message');".to_string(),
             expected_value: "NEGATIVE:runtime:Error".to_string(),
+            async_test: false,
             parse_goal: None,
             runtime_lane: RuntimeLane::Hybrid,
             deterministic_seed: 5,

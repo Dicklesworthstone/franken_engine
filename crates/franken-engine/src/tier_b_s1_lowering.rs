@@ -777,6 +777,7 @@ pub fn lower_ir3_to_s1_region_plans(ir3: &Ir3Module, config: &TierBS1Config) -> 
                 start: *start,
                 end: *end,
                 preheader_start: *start,
+                enclosing_fn_end: *end,
             },
             config,
         ) {
@@ -825,6 +826,7 @@ pub fn lower_ir3_to_s1_region_plans(ir3: &Ir3Module, config: &TierBS1Config) -> 
                     start: loop_start,
                     end: loop_end,
                     preheader_start: *fn_start,
+                    enclosing_fn_end: *fn_end,
                 },
                 config,
             ) {
@@ -895,6 +897,7 @@ struct RegionSliceSpec {
     start: usize,
     end: usize,
     preheader_start: usize,
+    enclosing_fn_end: usize,
 }
 
 fn lower_closed_slice(
@@ -911,6 +914,7 @@ fn lower_closed_slice(
         start,
         end,
         preheader_start,
+        enclosing_fn_end,
     } = *spec;
     let op_count = end.saturating_sub(start);
     if op_count == 0 || op_count > config.max_region_ops {
@@ -928,11 +932,18 @@ fn lower_closed_slice(
 
     let mut ops = Vec::with_capacity(op_count);
     let mut exit_ips: BTreeSet<InstrIndex> = BTreeSet::new();
+    let bounds = SliceBounds {
+        region_kind,
+        start,
+        end,
+        max_valid_exit: enclosing_fn_end.min(ir3.instructions.len()),
+        frame_size,
+    };
 
     for (offset, instr) in ir3.instructions[start..end].iter().enumerate() {
         let ip = start + offset;
         let ir3_ip = u32::try_from(ip).unwrap_or(u32::MAX);
-        let s1_op = lower_ir3_instruction(instr, ir3_ip, start, end, frame_size, &mut exit_ips)?;
+        let s1_op = lower_ir3_instruction(instr, ir3_ip, bounds, &mut exit_ips)?;
         ops.push(S1Instruction { ir3_ip, op: s1_op });
     }
 
@@ -1001,11 +1012,19 @@ fn lower_closed_slice(
             None
         }
     });
-    let preheader_constants = collect_preheader_int_constants(
-        &ir3.instructions[preheader_start..start],
-        expected_cond_ir3_ip,
+    let preheader_slice = &ir3.instructions[preheader_start..start];
+    let preheader_jumped_to_cond = matches!(
+        preheader_slice.last(),
+        Some(Ir3Instruction::Jump { target }) if expected_cond_ir3_ip == Some(*target)
     );
-    let fixed_probe_match = detect_sum_to_exclusive_pattern(&ops, &preheader_constants);
+    let preheader_constants =
+        collect_preheader_int_constants(preheader_slice, expected_cond_ir3_ip);
+    let fixed_probe_match = detect_sum_to_exclusive_pattern(
+        &ops,
+        region_kind,
+        preheader_jumped_to_cond,
+        &preheader_constants,
+    );
 
     let entry_ir3_ip = u32::try_from(start).unwrap_or(u32::MAX);
     let mut plan = S1NativeRegionPlan {
@@ -1049,24 +1068,37 @@ fn check_reg(reg: Reg, ir3_ip: InstrIndex, frame_size: u32) -> Result<u16, S1Ref
     })
 }
 
+#[derive(Clone, Copy)]
+struct SliceBounds {
+    region_kind: S1RegionKind,
+    start: usize,
+    end: usize,
+    max_valid_exit: usize,
+    frame_size: u32,
+}
+
 fn resolve_branch_target(
     target: InstrIndex,
     ir3_ip: InstrIndex,
-    start: usize,
-    end: usize,
+    bounds: SliceBounds,
     exit_ips: &mut BTreeSet<InstrIndex>,
 ) -> Result<S1BranchTarget, S1RefusalReason> {
     let target_usize = target as usize;
-    if target_usize >= start && target_usize < end {
-        let local_pc = u32::try_from(target_usize - start)
+    if target_usize >= bounds.start && target_usize < bounds.end {
+        let local_pc = u32::try_from(target_usize - bounds.start)
             .map_err(|_| S1RefusalReason::InvalidBranchTarget { ir3_ip, target })?;
         Ok(S1BranchTarget::LocalPc(local_pc))
-    } else if target_usize >= end {
-        // Forward exit out of a loop/region is an explicit Tier-R resume edge.
+    } else if bounds.region_kind == S1RegionKind::ScalarLoop
+        && target_usize >= bounds.end
+        && target_usize <= bounds.max_valid_exit
+    {
+        // Forward exit out of a natural loop within the enclosing function is
+        // an explicit Tier-R resume edge.
         exit_ips.insert(target);
         Ok(S1BranchTarget::ExitIr3Ip(target))
     } else {
-        // Backward branch before the region entry cannot be closed inside this plan.
+        // Backward jumps before entry, cross-function jumps, and out-of-bounds
+        // targets cannot be closed inside this plan.
         Err(S1RefusalReason::InvalidBranchTarget { ir3_ip, target })
     }
 }
@@ -1074,12 +1106,10 @@ fn resolve_branch_target(
 fn lower_ir3_instruction(
     instr: &Ir3Instruction,
     ir3_ip: InstrIndex,
-    start: usize,
-    end: usize,
-    frame_size: u32,
+    bounds: SliceBounds,
     exit_ips: &mut BTreeSet<InstrIndex>,
 ) -> Result<S1Op, S1RefusalReason> {
-    let r = |reg: Reg| check_reg(reg, ir3_ip, frame_size);
+    let r = |reg: Reg| check_reg(reg, ir3_ip, bounds.frame_size);
     match *instr {
         Ir3Instruction::LoadInt { dst, value } => Ok(S1Op::LoadInt {
             dst: r(dst)?,
@@ -1219,19 +1249,19 @@ fn lower_ir3_instruction(
             rhs: r(rhs)?,
         }),
         Ir3Instruction::Jump { target } => Ok(S1Op::Jump {
-            target: resolve_branch_target(target, ir3_ip, start, end, exit_ips)?,
+            target: resolve_branch_target(target, ir3_ip, bounds, exit_ips)?,
         }),
         Ir3Instruction::JumpIf { cond, target } => Ok(S1Op::JumpIf {
             cond: r(cond)?,
-            target: resolve_branch_target(target, ir3_ip, start, end, exit_ips)?,
+            target: resolve_branch_target(target, ir3_ip, bounds, exit_ips)?,
         }),
         Ir3Instruction::JumpIfNot { cond, target } => Ok(S1Op::JumpIfNot {
             cond: r(cond)?,
-            target: resolve_branch_target(target, ir3_ip, start, end, exit_ips)?,
+            target: resolve_branch_target(target, ir3_ip, bounds, exit_ips)?,
         }),
         Ir3Instruction::JumpIfNullish { cond, target } => Ok(S1Op::JumpIfNullish {
             cond: r(cond)?,
-            target: resolve_branch_target(target, ir3_ip, start, end, exit_ips)?,
+            target: resolve_branch_target(target, ir3_ip, bounds, exit_ips)?,
         }),
         Ir3Instruction::Return { value } => Ok(S1Op::Return { value: r(value)? }),
         Ir3Instruction::ReturnUndefined => Ok(S1Op::ReturnUndefined),
@@ -1385,7 +1415,11 @@ fn s1_op_reads_and_def(op: S1Op) -> (Vec<u16>, Option<u16>) {
         | S1Op::JumpIfNot { cond, .. }
         | S1Op::JumpIfNullish { cond, .. } => (vec![cond], None),
         S1Op::Return { value } => (vec![value], None),
-        S1Op::Jump { .. } | S1Op::ReturnUndefined | S1Op::Halt => (Vec::new(), None),
+        // `Halt` yields the script completion value in `r0`; tracking `0` as an
+        // implicit read keeps `r0` in `live_in_registers` and enforces IFC
+        // non-interference when `r0` carries a pre-existing non-Public label.
+        S1Op::Halt => (vec![0], None),
+        S1Op::Jump { .. } | S1Op::ReturnUndefined => (Vec::new(), None),
     }
 }
 
@@ -1655,6 +1689,8 @@ fn ir3_def_reg(instr: &Ir3Instruction) -> Option<Reg> {
 /// or non-unit step is present.
 fn detect_sum_to_exclusive_pattern(
     ops: &[S1Instruction],
+    region_kind: S1RegionKind,
+    preheader_jumped_to_cond: bool,
     preheader_consts: &BTreeMap<u16, i64>,
 ) -> Option<S1FixedProbeMatch> {
     // Collect in-region constants before the first backedge target.
@@ -1672,13 +1708,32 @@ fn detect_sum_to_exclusive_pattern(
     }
     let (body_start, latch_pc) = backedge_range?;
 
+    // Require an entry guard jump to the loop condition (`latch_pc - 1`) so
+    // unguarded `do { ... } while (i < n)` loops (which run once even when
+    // `n == 0`) never falsely match `SumToExclusiveU64`.
+    let cond_pc = u32::try_from(latch_pc.saturating_sub(1)).ok()?;
+    let has_entry_guard_jump = match region_kind {
+        S1RegionKind::ScalarFunction => {
+            body_start >= 1
+                && matches!(
+                    ops[body_start - 1].op,
+                    S1Op::Jump {
+                        target: S1BranchTarget::LocalPc(t)
+                    } if t == cond_pc
+                )
+        }
+        S1RegionKind::ScalarLoop => preheader_jumped_to_cond,
+    };
+    if !has_entry_guard_jump {
+        return None;
+    }
+
     // Track constants defined before `body_start` (plus preheader constants).
     // Any non-trivial branch inside `0..body_start` (other than the final
     // bottom-test jump `Jump { target: LocalPc(latch_pc - 1) }`) clears
     // constants conservatively so non-straight-line initialization cannot
     // falsely claim `acc == 0 && idx == 0`.
     let mut consts = preheader_consts.clone();
-    let cond_pc = u32::try_from(latch_pc.saturating_sub(1)).ok();
     for (pc, instr) in ops[..body_start].iter().enumerate() {
         match instr.op {
             S1Op::LoadInt { dst, value } => {
@@ -1693,7 +1748,7 @@ fn detect_sum_to_exclusive_pattern(
             }
             S1Op::Jump {
                 target: S1BranchTarget::LocalPc(t),
-            } if pc + 1 == body_start && Some(t) == cond_pc => {}
+            } if pc + 1 == body_start && t == cond_pc => {}
             S1Op::Jump { .. }
             | S1Op::JumpIf { .. }
             | S1Op::JumpIfNot { .. }
@@ -1732,20 +1787,27 @@ fn detect_sum_to_exclusive_pattern(
     }
 
     // Scan loop body `[body_start .. latch_pc - 1]` for exact accumulator update
-    // `acc = acc + idx` and unit step `idx = idx + 1`, with zero other writes
-    // to `idx_reg`, `limit_reg`, or any constant step register. A dead
-    // completion-value `Move { dst: comp_reg, src: acc }` (emitted for JS
-    // top-level script expression statements) is permitted when `comp_reg` is
-    // never read inside `[body_start..latch_pc]`.
+    // `acc = acc + idx` (strictly BEFORE `idx` is incremented) and unit step
+    // `idx = idx + 1`, with zero other writes to `idx_reg`, `limit_reg`, or
+    // any constant step register. A dead completion-value `Move { dst: comp_reg, src: acc }`
+    // (emitted for JS top-level script expression statements) is permitted when
+    // `comp_reg` is never read inside `[body_start..latch_pc]`.
     let body = &ops[body_start..(latch_pc - 1)];
     let mut loop_reads: BTreeSet<u16> = BTreeSet::new();
+    let mut body_writes: BTreeSet<u16> = BTreeSet::new();
     for instr in &ops[body_start..=latch_pc] {
         let (reads, _) = s1_op_reads_and_def(instr.op);
         loop_reads.extend(reads);
     }
+    for instr in body {
+        if let (_, Some(d)) = s1_op_reads_and_def(instr.op) {
+            body_writes.insert(d);
+        }
+    }
 
     let mut acc_reg: Option<u16> = None;
     let mut saw_idx_inc = false;
+    let mut step_one_reg: Option<u16> = None;
     let mut acc_writes = 0usize;
     let mut idx_writes = 0usize;
     let mut pending_acc_temp: Option<(u16, u16)> = None; // (temp_reg, source_acc_reg)
@@ -1753,24 +1815,48 @@ fn detect_sum_to_exclusive_pattern(
     for instr in body {
         match instr.op {
             S1Op::Add { dst, lhs, rhs } => {
-                let is_step_one = (lhs == idx_reg && consts.get(&rhs) == Some(&1))
-                    || (rhs == idx_reg && consts.get(&lhs) == Some(&1));
-                if is_step_one && dst == idx_reg {
+                let step_reg = if lhs == idx_reg && consts.get(&rhs) == Some(&1) {
+                    Some(rhs)
+                } else if rhs == idx_reg && consts.get(&lhs) == Some(&1) {
+                    Some(lhs)
+                } else {
+                    None
+                };
+                if let Some(sr) = step_reg
+                    && dst == idx_reg
+                {
                     saw_idx_inc = true;
+                    step_one_reg = Some(sr);
                     idx_writes += 1;
-                } else if lhs == idx_reg && rhs != idx_reg && rhs != limit_reg {
+                } else if !saw_idx_inc
+                    && acc_writes == 0
+                    && pending_acc_temp.is_none()
+                    && lhs == idx_reg
+                    && rhs != idx_reg
+                    && rhs != limit_reg
+                {
                     if dst == rhs {
                         acc_reg = Some(rhs);
                         acc_writes += 1;
-                    } else {
+                    } else if dst != idx_reg && dst != limit_reg {
                         pending_acc_temp = Some((dst, rhs));
+                    } else {
+                        return None;
                     }
-                } else if rhs == idx_reg && lhs != idx_reg && lhs != limit_reg {
+                } else if !saw_idx_inc
+                    && acc_writes == 0
+                    && pending_acc_temp.is_none()
+                    && rhs == idx_reg
+                    && lhs != idx_reg
+                    && lhs != limit_reg
+                {
                     if dst == lhs {
                         acc_reg = Some(lhs);
                         acc_writes += 1;
-                    } else {
+                    } else if dst != idx_reg && dst != limit_reg {
                         pending_acc_temp = Some((dst, lhs));
+                    } else {
+                        return None;
                     }
                 } else {
                     return None;
@@ -1805,6 +1891,9 @@ fn detect_sum_to_exclusive_pattern(
     if !saw_idx_inc || idx_writes != 1 || acc_writes != 1 || pending_acc_temp.is_some() {
         return None;
     }
+    if step_one_reg.is_some_and(|sr| body_writes.contains(&sr)) {
+        return None;
+    }
     let acc = acc_reg?;
     if acc == idx_reg || acc == limit_reg {
         return None;
@@ -1813,6 +1902,14 @@ fn detect_sum_to_exclusive_pattern(
     // `acc == 0` and `idx == 0` before the loop so non-zero seeds/starts never
     // match falsely.
     if consts.get(&acc) != Some(&0) || consts.get(&idx_reg) != Some(&0) {
+        return None;
+    }
+    // For a whole-function plan (`ScalarFunction`), verify the post-loop tail
+    // returns or halts with `acc` unmodified (no extra post-loop arithmetic,
+    // second loop, or unrelated return value).
+    if region_kind == S1RegionKind::ScalarFunction
+        && !post_latch_tail_returns_acc_unmodified(&ops[(latch_pc + 1)..], acc)
+    {
         return None;
     }
 
@@ -1830,6 +1927,26 @@ fn detect_sum_to_exclusive_pattern(
         known_constant_limit,
         ir3_ops_per_iteration,
     })
+}
+
+fn post_latch_tail_returns_acc_unmodified(tail: &[S1Instruction], acc: u16) -> bool {
+    let mut holds_acc = BTreeSet::new();
+    holds_acc.insert(acc);
+    for instr in tail {
+        match instr.op {
+            S1Op::Move { dst, src } => {
+                if holds_acc.contains(&src) {
+                    holds_acc.insert(dst);
+                } else {
+                    holds_acc.remove(&dst);
+                }
+            }
+            S1Op::Return { value } => return holds_acc.contains(&value),
+            S1Op::Halt => return holds_acc.contains(&0),
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// Execute an integrity-checked `S1NativeRegionPlan` over initial IR3 register
@@ -2893,6 +3010,134 @@ mod tests {
                 }
             ),
             "0 * -1 must deopt on NegativeZeroTransition, got {outcome:?}"
+        );
+    }
+
+    #[test]
+    fn sum_probe_rejects_increment_before_add_and_post_loop_mutation_and_do_while() {
+        // 1. Increment before add computes sum(1..=n), NOT sum(0..n).
+        let inc_before_add =
+            lower_js_to_ir3("let s = 0; for (let i = 0; i < 10; ) { i++; s = s + i; } s;");
+        let rep1 = lower_ir3_to_s1_region_plans(&inc_before_add, &TierBS1Config::default());
+        assert!(
+            rep1.plans.iter().all(|p| p.fixed_probe_match.is_none()),
+            "increment-before-add must never match SumToExclusiveU64"
+        );
+
+        // 2. Post-loop arithmetic disqualifies whole-function SumToExclusiveU64,
+        // while still allowing the inner ScalarLoop to match.
+        let post_mul =
+            lower_js_to_ir3("let s = 0; for (let i = 0; i < 10; i++) { s = s + i; } s * 2;");
+        let rep2 = lower_ir3_to_s1_region_plans(&post_mul, &TierBS1Config::default());
+        let fn_plan = rep2
+            .plans
+            .iter()
+            .find(|p| p.region_kind == S1RegionKind::ScalarFunction)
+            .expect("expected admitted ScalarFunction");
+        assert!(
+            fn_plan.fixed_probe_match.is_none(),
+            "whole function with post-loop `s * 2` must not match SumToExclusiveU64"
+        );
+        let outcome = execute_s1_plan(fn_plan, &BTreeMap::new(), &BTreeMap::new(), 10_000, None)
+            .expect("execute post-mul function");
+        match outcome {
+            S1ExecutionOutcome::Returned { value, .. }
+            | S1ExecutionOutcome::Halted {
+                completion_value: value,
+                ..
+            } => assert_eq!(value, Value::Int(90)),
+            other => panic!("expected 90, got {other:?}"),
+        }
+
+        // 3. Unguarded do..while runs once when limit == 0, so it must not match.
+        let do_while =
+            lower_js_to_ir3("let s = 0; let i = 0; do { s = s + i; i++; } while (i < 10); s;");
+        let rep3 = lower_ir3_to_s1_region_plans(&do_while, &TierBS1Config::default());
+        assert!(
+            rep3.plans.iter().all(|p| p.fixed_probe_match.is_none()),
+            "do..while must never match SumToExclusiveU64"
+        );
+    }
+
+    #[test]
+    fn halt_tracks_completion_register_r0_for_ifc_and_rejects_cross_function_jumps() {
+        let mut ir3 = lower_js_to_ir3("let x = 1; x;");
+        // Replace function 0 with a minimal region that Halts directly without
+        // writing r0, verifying r0 is live-in and IFC-checked on entry.
+        ir3.instructions = vec![Ir3Instruction::Halt];
+        ir3.function_table = vec![Ir3FunctionDesc {
+            entry: 0,
+            arity: 0,
+            frame_size: 2,
+            name: Some("halt_only".to_string()),
+            is_generator: false,
+            rest_param_index: None,
+        }];
+        let report = lower_ir3_to_s1_region_plans(&ir3, &TierBS1Config::default());
+        let plan = report
+            .plans
+            .iter()
+            .find(|p| p.region_kind == S1RegionKind::ScalarFunction)
+            .expect("halt_only plan");
+        assert!(
+            plan.osr_entry
+                .live_in_registers
+                .iter()
+                .any(|m| m.ir3_reg == 0),
+            "Halt must mark r0 as live-in"
+        );
+        let mut init_regs = BTreeMap::new();
+        init_regs.insert(0, Value::Int(77));
+        let mut secret_labels = BTreeMap::new();
+        secret_labels.insert(0, Label::Secret);
+        let outcome = execute_s1_plan(plan, &init_regs, &secret_labels, 100, None)
+            .expect("execute halt_only with secret r0");
+        assert!(
+            matches!(
+                outcome,
+                S1ExecutionOutcome::Deopted {
+                    reason: S1DeoptReason::NonPublicLabelGuardFailed,
+                    ..
+                }
+            ),
+            "pre-existing Secret r0 must fail closed on Halt, got {outcome:?}"
+        );
+
+        // Cross-function / out-of-bounds Jump in a ScalarFunction must be rejected.
+        ir3.instructions = vec![
+            Ir3Instruction::Jump { target: 2 },
+            Ir3Instruction::Halt,
+            Ir3Instruction::Halt,
+        ];
+        ir3.function_table = vec![
+            Ir3FunctionDesc {
+                entry: 0,
+                arity: 0,
+                frame_size: 2,
+                name: Some("fn_a".to_string()),
+                is_generator: false,
+                rest_param_index: None,
+            },
+            Ir3FunctionDesc {
+                entry: 2,
+                arity: 0,
+                frame_size: 2,
+                name: Some("fn_b".to_string()),
+                is_generator: false,
+                rest_param_index: None,
+            },
+        ];
+        let oob_report = lower_ir3_to_s1_region_plans(&ir3, &TierBS1Config::default());
+        assert!(
+            oob_report.rejected.iter().any(|r| {
+                r.function_index == Some(0)
+                    && matches!(
+                        r.reason,
+                        S1RefusalReason::InvalidBranchTarget { target: 2, .. }
+                    )
+            }),
+            "cross-function jump from fn_a into fn_b must be rejected: {:?}",
+            oob_report.rejected
         );
     }
 }

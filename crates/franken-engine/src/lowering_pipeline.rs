@@ -23524,7 +23524,6 @@ fn lower_expression_to_ir1_inner(
             quasis,
             expressions,
         } => {
-            // Interleave quasis and expressions: quasi[0], expr[0], quasi[1], ..., quasi[N-1]
             for (i, quasi) in quasis.iter().enumerate() {
                 // The parser keeps quasis raw; the string is the cooked
                 // template value (`\n` is a newline, `\\` one backslash).
@@ -23536,6 +23535,12 @@ fn lower_expression_to_ir1_inner(
                 ops.push(Ir1Op::LoadLiteral {
                     value: Ir1Literal::String(cooked),
                 });
+                // The stack now holds the accumulated prefix, the preceding
+                // substitution and this literal suffix. Finish ToString before
+                // evaluating the next substitution: it can run guest code or throw.
+                if i > 0 {
+                    ops.push(Ir1Op::TemplateLiteral { quasi_count: 2 });
+                }
                 if i < expressions.len() {
                     lower_expression_to_ir1(
                         &expressions[i],
@@ -23549,9 +23554,11 @@ fn lower_expression_to_ir1_inner(
                     )?;
                 }
             }
-            ops.push(Ir1Op::TemplateLiteral {
-                quasi_count: quasis.len() as u32,
-            });
+            if quasis.len() <= 1 {
+                ops.push(Ir1Op::TemplateLiteral {
+                    quasi_count: quasis.len() as u32,
+                });
+            }
         }
         Expression::ClassExpression {
             name,

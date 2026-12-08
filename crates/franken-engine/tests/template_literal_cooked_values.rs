@@ -92,3 +92,53 @@ fn comments_inside_substitutions_are_comments() {
         "axb|axb|axb|axb|inx|p // not a comment 1",
     );
 }
+
+#[test]
+fn each_substitution_is_converted_before_the_next_expression() {
+    use frankenengine_engine::baseline_interpreter::LaneChoice;
+    use frankenengine_engine::eval_with_diagnostics;
+
+    let cases = [
+        (
+            r#"var trace = [];
+               var n = 1;
+               var item = { [Symbol.toPrimitive](hint) { trace.push(hint + n); return n; } };
+               function read() { trace.push('read' + n); return item; }
+               function bump() { n++; return read(); }
+               var text = `a${read()}b${bump()}c${bump()}d`;
+               text + '|' + trace.join(',');"#,
+            "a1b2c3d|read1,string1,read2,string2,read3,string3",
+        ),
+        (
+            r#"var n = 0, sentinel = {}, caught;
+               var item = { toString() { throw sentinel; } };
+               try { `${item}${++n}`; } catch (err) { caught = err === sentinel; }
+               try { `${Symbol()}${++n}`; } catch (err) { caught = caught && err instanceof TypeError; }
+               [caught, n].join(',');"#,
+            "true,0",
+        ),
+        (
+            r#"var trace = [];
+               var item = { toString() { trace.push('convert'); return 'A'; } };
+               function* values() { return `${item}:${yield 'paused'}`; }
+               var it = values();
+               trace.push(it.next().value);
+               trace.push(it.next('B').value);
+               trace.join(',');"#,
+            "convert,paused,A:B",
+        ),
+        (
+            r#"var item = { toString() { throw new Error('unexpected conversion'); } };
+               function tag(parts, x, y) { return x === item && y === item; }
+               tag`${item}${item}`;"#,
+            "true",
+        ),
+    ];
+    for (source, expected) in cases {
+        for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+            let actual = eval_with_diagnostics(source, None, Some(lane))
+                .unwrap_or_else(|error| panic!("{lane:?}: {error:?}\n{source}"));
+            assert_eq!(actual.value, expected, "{lane:?}: {source}");
+        }
+    }
+}

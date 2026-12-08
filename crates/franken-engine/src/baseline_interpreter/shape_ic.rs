@@ -127,28 +127,61 @@ pub(super) fn fold_own_string_property_found(
     fold_string_property_found_at_depth(witness, key, object_id, 0);
 }
 
+/// Constant first 16 bytes of `"property_found:key=..."` pre-packed as two
+/// little-endian `u64` witness words so `fold_own_index_property_found` skips
+/// copying and re-reading the static prefix on every dynamic array read.
+const PROP_FOUND_PREFIX_WORD0: u64 = u64::from_le_bytes(*b"property");
+const PROP_FOUND_PREFIX_WORD1: u64 = u64::from_le_bytes(*b"_found:k");
+
 /// Fold a found own canonical array index resolution (`depth == 0`) entirely
-/// on the stack (max 48 bytes -> zero allocations).
+/// on the stack (zero allocations), pre-mixing the constant 16-byte prefix and
+/// unrolling the 3..=6 tail words without loop/tail-copy overhead.
 #[inline]
 pub(super) fn fold_own_index_property_found(
     witness: &mut DeterministicEventWitness,
     index: u32,
     object_id: ObjectId,
 ) {
-    let mut buf = [0u8; 64];
-    let mut pos = 0usize;
-    let prefix = b"property_found:key=";
-    buf[pos..pos + prefix.len()].copy_from_slice(prefix);
-    pos += prefix.len();
-    pos = write_u32_decimal(&mut buf, pos, index);
+    let mut tail = [0u8; 48];
+    tail[0] = b'e';
+    tail[1] = b'y';
+    tail[2] = b'=';
+    let mut pos = write_u32_decimal(&mut tail, 3, index);
     let mid = b",object_id=";
-    buf[pos..pos + mid.len()].copy_from_slice(mid);
+    tail[pos..pos + mid.len()].copy_from_slice(mid);
     pos += mid.len();
-    pos = write_u32_decimal(&mut buf, pos, object_id.0);
+    pos = write_u32_decimal(&mut tail, pos, object_id.0);
     let suffix = b",depth=0";
-    buf[pos..pos + suffix.len()].copy_from_slice(suffix);
+    tail[pos..pos + suffix.len()].copy_from_slice(suffix);
     pos += suffix.len();
-    fold_property_resolution_bytes_into(witness, &buf[..pos]);
+
+    let total_len = (16 + pos) as u64;
+    let mut digest = witness.digest;
+    digest = witness_mix(digest, PROP_RES_SOURCE_WORDS[0]);
+    digest = witness_mix(digest, PROP_RES_SOURCE_WORDS[1]);
+    digest = witness_mix(digest, PROP_RES_SOURCE_WORDS[2]);
+    digest = witness_mix(digest, PROP_RES_SOURCE_WORDS[3]);
+    digest = witness_mix(digest, u64::from_le_bytes(total_len.to_be_bytes()));
+    digest = witness_mix(digest, PROP_FOUND_PREFIX_WORD0);
+    digest = witness_mix(digest, PROP_FOUND_PREFIX_WORD1);
+    // Shortest tail ("ey=0,object_id=0,depth=0") is 24 bytes (3 full words);
+    // longest ("ey=4294967295,object_id=4294967295,depth=0") is 42 bytes (6 words).
+    // Trailing bytes past `pos` in `tail` are already zero-padded.
+    let (words, _) = tail.as_chunks::<8>();
+    digest = witness_mix(digest, u64::from_le_bytes(words[0]));
+    digest = witness_mix(digest, u64::from_le_bytes(words[1]));
+    digest = witness_mix(digest, u64::from_le_bytes(words[2]));
+    if pos > 24 {
+        digest = witness_mix(digest, u64::from_le_bytes(words[3]));
+        if pos > 32 {
+            digest = witness_mix(digest, u64::from_le_bytes(words[4]));
+            if pos > 40 {
+                digest = witness_mix(digest, u64::from_le_bytes(words[5]));
+            }
+        }
+    }
+    witness.digest = digest;
+    witness.event_count = witness.event_count.saturating_add(1);
 }
 
 const DEC_DIGITS_LUT: &[u8; 200] = b"00010203040506070809\
@@ -1527,6 +1560,62 @@ mod tests {
             core.ensure_plain_object_shape_id(obj_id),
             expected_plain,
             "removed prototype must re-intern back to plain empty shape"
+        );
+    }
+
+    #[test]
+    fn wave20_prefix_hoisted_index_witness_matches_canonical_across_word_boundaries() {
+        // Cover every tail-word boundary (24, 25..32, 33..40, 41..42 bytes)
+        // plus cumulative multi-event chaining from a non-zero seed witness.
+        let indices = [
+            0u32,
+            9,
+            10,
+            39,
+            99,
+            100,
+            999,
+            1_000,
+            99_999,
+            1_000_000,
+            999_999_999,
+            u32::MAX - 1,
+            u32::MAX,
+        ];
+        let oids = [
+            0u32,
+            9,
+            10,
+            99,
+            100,
+            999,
+            1_000,
+            100_000,
+            999_999_999,
+            u32::MAX,
+        ];
+        let mut chained_fast = DeterministicEventWitness::default();
+        let mut chained_canon = DeterministicEventWitness::default();
+        for &idx in &indices {
+            for &oid_raw in &oids {
+                let oid = ObjectId(oid_raw);
+                let payload = format!("property_found:key={idx},object_id={oid_raw},depth=0");
+                let mut single_fast = DeterministicEventWitness::default();
+                let mut single_canon = DeterministicEventWitness::default();
+                fold_own_index_property_found(&mut single_fast, idx, oid);
+                single_canon.fold(NondeterminismSource::PropertyResolution, payload.as_bytes());
+                assert_eq!(
+                    single_fast, single_canon,
+                    "single index witness mismatch for idx={idx}, oid={oid_raw}"
+                );
+                fold_own_index_property_found(&mut chained_fast, idx, oid);
+                chained_canon.fold(NondeterminismSource::PropertyResolution, payload.as_bytes());
+            }
+        }
+        assert_eq!(chained_fast, chained_canon);
+        assert_eq!(
+            chained_fast.event_count,
+            (indices.len() * oids.len()) as u64
         );
     }
 }

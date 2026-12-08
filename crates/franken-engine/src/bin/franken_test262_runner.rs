@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use chrono::{NaiveDate, Utc};
+use frankenengine_engine::ast::ParseGoal;
 use frankenengine_engine::test262_harness::Test262Harness;
 use frankenengine_engine::test262_release_gate::{
     Test262EvidenceCollector, Test262GateRunner, Test262HighWaterMark, Test262ObservedResult,
@@ -304,6 +305,8 @@ struct Test262CaseVector {
     source: String,
     expected_value: String,
     #[serde(default)]
+    parse_goal: Option<ParseGoal>,
+    #[serde(default)]
     runtime_lane: RuntimeLane,
     #[serde(default)]
     deterministic_seed: u64,
@@ -544,29 +547,19 @@ fn rerun_command_for_case(args: &CliArgs, test_id: &str) -> String {
 fn evaluate_case_vector(
     case: &Test262CaseVector,
 ) -> Result<String, Box<frankenengine_engine::EvalError>> {
-    match case.runtime_lane {
-        RuntimeLane::Hybrid => {
-            let mut router = HybridRouter::default();
-            router
-                .eval(case.source.as_str())
-                .map(|outcome| outcome.value)
-                .map_err(Box::new)
+    let source = case.source.as_str();
+    match (case.runtime_lane, case.parse_goal) {
+        (RuntimeLane::Hybrid, Some(goal)) => HybridRouter::default().eval_with_goal(source, goal),
+        (RuntimeLane::QuickJs, Some(goal)) => {
+            QuickJsInspiredNativeEngine.eval_with_goal(source, goal)
         }
-        RuntimeLane::QuickJs => {
-            let mut engine = QuickJsInspiredNativeEngine;
-            engine
-                .eval(case.source.as_str())
-                .map(|outcome| outcome.value)
-                .map_err(Box::new)
-        }
-        RuntimeLane::V8 => {
-            let mut engine = V8InspiredNativeEngine;
-            engine
-                .eval(case.source.as_str())
-                .map(|outcome| outcome.value)
-                .map_err(Box::new)
-        }
+        (RuntimeLane::V8, Some(goal)) => V8InspiredNativeEngine.eval_with_goal(source, goal),
+        (RuntimeLane::Hybrid, None) => HybridRouter::default().eval(source),
+        (RuntimeLane::QuickJs, None) => QuickJsInspiredNativeEngine.eval(source),
+        (RuntimeLane::V8, None) => V8InspiredNativeEngine.eval(source),
     }
+    .map(|outcome| outcome.value)
+    .map_err(Box::new)
 }
 
 fn negative_error_matches(
@@ -763,6 +756,7 @@ fn vectors_from_suite(suite: &Path, args: &CliArgs) -> io::Result<Vec<Test262Cas
             es2020_clause: v.es2020_clause,
             source: v.source,
             expected_value: v.expected_value,
+            parse_goal: v.parse_goal,
             // The harness emits a free-form lane string; the runner picks the lane
             // by its own default (hybrid) and the gate records it per case.
             runtime_lane: RuntimeLane::default(),
@@ -1221,12 +1215,40 @@ mod tests {
     }
 
     #[test]
+    fn declared_goal_controls_all_lanes_and_legacy_vectors_keep_inference() {
+        let mut case: Test262CaseVector = serde_json::from_str(
+            r#"{"test_id":"goal","es2020_clause":"test","source":"with ({}) {} 42;","expected_value":"42"}"#,
+        )
+        .unwrap();
+        assert_eq!(case.parse_goal, None);
+        for lane in [RuntimeLane::Hybrid, RuntimeLane::QuickJs, RuntimeLane::V8] {
+            case.runtime_lane = lane;
+            for goal in [None, Some(ParseGoal::Script)] {
+                case.parse_goal = goal;
+                assert_eq!(evaluate_case_vector(&case).unwrap(), "42");
+            }
+            case.parse_goal = Some(ParseGoal::Module);
+            assert_eq!(
+                evaluate_case_vector(&case).unwrap_err().class(),
+                EvalErrorClass::Parse
+            );
+        }
+        case.source = "export default 42;".into();
+        case.parse_goal = Some(ParseGoal::Script);
+        assert_eq!(
+            evaluate_case_vector(&case).unwrap_err().class(),
+            EvalErrorClass::Parse
+        );
+    }
+
+    #[test]
     fn execute_case_vector_passes_when_expected_value_matches() {
         let case = Test262CaseVector {
             test_id: "language/pass.js".to_string(),
             es2020_clause: "13.1".to_string(),
             source: "1 + 1;".to_string(),
             expected_value: "2".to_string(),
+            parse_goal: None,
             runtime_lane: RuntimeLane::Hybrid,
             deterministic_seed: 7,
             origin_commit: None,
@@ -1245,6 +1267,7 @@ mod tests {
             es2020_clause: "13.1".to_string(),
             source: "1 + 1;".to_string(),
             expected_value: "5".to_string(),
+            parse_goal: None,
             runtime_lane: RuntimeLane::Hybrid,
             deterministic_seed: 7,
             origin_commit: None,
@@ -1266,6 +1289,7 @@ mod tests {
             es2020_clause: "test".into(),
             source: "'NEGATIVE:runtime:TypeError';".into(),
             expected_value: "NEGATIVE:runtime:TypeError".into(),
+            parse_goal: None,
             runtime_lane: RuntimeLane::Hybrid,
             deterministic_seed: 1,
             origin_commit: None,
@@ -1338,6 +1362,7 @@ mod tests {
             es2020_clause: "12.8.3".to_string(),
             source: "const x = 40 + 2; x;".to_string(),
             expected_value: "TEST262_PASS".to_string(),
+            parse_goal: None,
             runtime_lane: RuntimeLane::Hybrid,
             deterministic_seed: 1,
             origin_commit: None,
@@ -1351,6 +1376,7 @@ mod tests {
             es2020_clause: "13.3.1.1".to_string(),
             source: "let x = 1; let x = 2;".to_string(),
             expected_value: "NEGATIVE:parse:SyntaxError".to_string(),
+            parse_goal: None,
             runtime_lane: RuntimeLane::Hybrid,
             deterministic_seed: 2,
             origin_commit: None,
@@ -1364,6 +1390,7 @@ mod tests {
             es2020_clause: "13.3.1.4".to_string(),
             source: "const c = 1; c = 2;".to_string(),
             expected_value: "NEGATIVE:runtime:TypeError".to_string(),
+            parse_goal: None,
             runtime_lane: RuntimeLane::Hybrid,
             deterministic_seed: 3,
             origin_commit: None,
@@ -1378,6 +1405,7 @@ mod tests {
             es2020_clause: "13.3.1.4".to_string(),
             source: "const c = 1; c = 2;".to_string(),
             expected_value: "NEGATIVE:runtime:Error".to_string(),
+            parse_goal: None,
             runtime_lane: RuntimeLane::Hybrid,
             deterministic_seed: 4,
             origin_commit: None,
@@ -1397,6 +1425,7 @@ mod tests {
             es2020_clause: "19.5.1".to_string(),
             source: "throw new Error('expected TypeError message');".to_string(),
             expected_value: "NEGATIVE:runtime:Error".to_string(),
+            parse_goal: None,
             runtime_lane: RuntimeLane::Hybrid,
             deterministic_seed: 5,
             origin_commit: None,

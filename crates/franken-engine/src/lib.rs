@@ -1808,7 +1808,7 @@ impl JsEngine for QuickJsInspiredNativeEngine {
     }
 
     fn eval(&mut self, source: &str) -> EvalResult<EvalOutcome> {
-        let prepared = prepare_eval_source(source, "quickjs")?;
+        let prepared = prepare_eval_source(source, "quickjs", None)?;
         self.eval_prepared(prepared, RouteReason::DirectEngineInvocation)
     }
 }
@@ -1819,12 +1819,19 @@ impl JsEngine for V8InspiredNativeEngine {
     }
 
     fn eval(&mut self, source: &str) -> EvalResult<EvalOutcome> {
-        let prepared = prepare_eval_source(source, "v8")?;
+        let prepared = prepare_eval_source(source, "v8", None)?;
         self.eval_prepared(prepared, RouteReason::DirectEngineInvocation)
     }
 }
 
 impl QuickJsInspiredNativeEngine {
+    /// Evaluate a source whose script or module goal is supplied by its host.
+    #[allow(clippy::result_large_err)]
+    pub fn eval_with_goal(&mut self, source: &str, goal: ParseGoal) -> EvalResult<EvalOutcome> {
+        let prepared = prepare_eval_source(source, "quickjs", Some(goal))?;
+        self.eval_prepared(prepared, RouteReason::DirectEngineInvocation)
+    }
+
     #[allow(clippy::result_large_err)]
     fn eval_prepared(
         &mut self,
@@ -1861,6 +1868,13 @@ impl QuickJsInspiredNativeEngine {
 }
 
 impl V8InspiredNativeEngine {
+    /// Evaluate a source whose script or module goal is supplied by its host.
+    #[allow(clippy::result_large_err)]
+    pub fn eval_with_goal(&mut self, source: &str, goal: ParseGoal) -> EvalResult<EvalOutcome> {
+        let prepared = prepare_eval_source(source, "v8", Some(goal))?;
+        self.eval_prepared(prepared, RouteReason::DirectEngineInvocation)
+    }
+
     #[allow(clippy::result_large_err)]
     fn eval_prepared(
         &mut self,
@@ -2027,7 +2041,28 @@ impl HybridRouter {
     /// routed execution methods below.
     #[allow(clippy::result_large_err)]
     pub fn prepare_eval(source: &str) -> EvalResult<PreparedHybridEval> {
-        let prepared = prepare_eval_source(source, "hybrid")?;
+        Self::prepare_source_with_goal(source, None)
+    }
+
+    /// Prepare a script or module using the goal supplied by the embedding host.
+    #[allow(clippy::result_large_err)]
+    pub fn prepare_eval_with_goal(source: &str, goal: ParseGoal) -> EvalResult<PreparedHybridEval> {
+        Self::prepare_source_with_goal(source, Some(goal))
+    }
+
+    /// Evaluate a script or module using the host's goal and normal lane routing.
+    #[allow(clippy::result_large_err)]
+    pub fn eval_with_goal(&mut self, source: &str, goal: ParseGoal) -> EvalResult<EvalOutcome> {
+        let prepared = Self::prepare_eval_with_goal(source, goal)?;
+        self.eval_prepared(&prepared)
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn prepare_source_with_goal(
+        source: &str,
+        goal: Option<ParseGoal>,
+    ) -> EvalResult<PreparedHybridEval> {
+        let prepared = prepare_eval_source(source, "hybrid", goal)?;
         let route_reason = Self::classify_source_route(prepared.prepared_source.as_str());
         compile_prepared_eval_source(prepared, route_reason)
     }
@@ -2490,7 +2525,11 @@ pub struct PreparedHybridEval {
 }
 
 #[allow(clippy::result_large_err)]
-fn prepare_eval_source(source: &str, trace_scope: &str) -> EvalResult<PreparedEvalSource> {
+fn prepare_eval_source(
+    source: &str,
+    trace_scope: &str,
+    goal: Option<ParseGoal>,
+) -> EvalResult<PreparedEvalSource> {
     if source.trim().is_empty() {
         return Err(EvalError::empty_source());
     }
@@ -2520,8 +2559,10 @@ fn prepare_eval_source(source: &str, trace_scope: &str) -> EvalResult<PreparedEv
             policy_id.as_str(),
         )
     })?;
-    let (parse_goal, preparsed_syntax_tree) =
-        infer_parse_goal_with_tree(prepared.prepared_source.as_str());
+    let (parse_goal, preparsed_syntax_tree) = match goal {
+        Some(goal) => (goal, None),
+        None => infer_parse_goal_with_tree(&prepared.prepared_source),
+    };
     let typed_hostcall_annotations = prepared
         .normalization_output
         .as_ref()
@@ -3697,9 +3738,9 @@ mod tests {
 
     #[test]
     fn eval_ingestion_preserves_outer_whitespace_and_hashbang_position() {
-        let compact = prepare_eval_source("42;", "test").unwrap();
+        let compact = prepare_eval_source("42;", "test", None).unwrap();
         let source = "\n\t42; \r\n";
-        let padded = prepare_eval_source(source, "test").unwrap();
+        let padded = prepare_eval_source(source, "test", None).unwrap();
         assert_eq!(padded.prepared_source, source);
         assert_ne!(compact.trace_id, padded.trace_id);
         assert_ne!(
@@ -3712,12 +3753,12 @@ mod tests {
         );
 
         let hashbang = "#!/usr/bin/env node\n42;\n";
-        let prepared = prepare_eval_source(hashbang, "test").unwrap();
+        let prepared = prepare_eval_source(hashbang, "test", None).unwrap();
         assert!(prepared.source_ingestion.normalization_applied);
         assert_eq!(prepared.prepared_source.len(), hashbang.len());
         assert!(prepared.prepared_source.ends_with("\n42;\n"));
         let displaced = format!("\n{hashbang}");
-        let prepared = prepare_eval_source(&displaced, "test").unwrap();
+        let prepared = prepare_eval_source(&displaced, "test", None).unwrap();
         assert!(!prepared.source_ingestion.normalization_applied);
         assert_eq!(prepared.prepared_source, displaced);
     }

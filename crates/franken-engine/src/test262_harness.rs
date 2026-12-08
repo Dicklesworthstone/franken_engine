@@ -20,6 +20,7 @@ use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::ast::ParseGoal;
 use crate::test262_release_gate::{ProfileDecision, Test262PinSet, Test262Profile};
 use serde::{Deserialize, Serialize};
 
@@ -81,6 +82,9 @@ pub struct Test262CaseVector {
     pub es2020_clause: String,
     pub source: String,
     pub expected_value: String,
+    /// Grammar selected by the suite. Historical vectors may omit the goal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parse_goal: Option<ParseGoal>,
     #[serde(default)]
     pub runtime_lane: String,
     #[serde(default)]
@@ -1234,6 +1238,11 @@ function $DONE(err) {
         let has_flag = |flag: &str| test.flags.iter().any(|f| f == flag);
         let is_raw = has_flag("raw");
         let is_module = has_flag("module");
+        let parse_goal = Some(if is_module {
+            ParseGoal::Module
+        } else {
+            ParseGoal::Script
+        });
         let only_strict = has_flag("onlyStrict");
         let no_strict = has_flag("noStrict");
 
@@ -1255,6 +1264,7 @@ function $DONE(err) {
                 es2020_clause: test.es_clause.clone(),
                 source: compose_source(false),
                 expected_value,
+                parse_goal,
                 runtime_lane: "hybrid".to_string(),
             }]
         } else if only_strict {
@@ -1265,6 +1275,7 @@ function $DONE(err) {
                 es2020_clause: test.es_clause.clone(),
                 source: compose_source(true),
                 expected_value,
+                parse_goal,
                 runtime_lane: "hybrid".to_string(),
             }]
         } else {
@@ -1277,6 +1288,7 @@ function $DONE(err) {
                     es2020_clause: test.es_clause.clone(),
                     source: compose_source(false),
                     expected_value: expected_value.clone(),
+                    parse_goal,
                     runtime_lane: "hybrid".to_string(),
                 },
                 Test262CaseVector {
@@ -1285,6 +1297,7 @@ function $DONE(err) {
                     es2020_clause: test.es_clause.clone(),
                     source: compose_source(true),
                     expected_value,
+                    parse_goal,
                     runtime_lane: "hybrid".to_string(),
                 },
             ]
@@ -1505,6 +1518,14 @@ mod tests {
             cases.push(h.parse_test_file(&source, id.into()).unwrap());
         }
         let vectors = h.generate_case_vectors(&cases).unwrap();
+        for vector in &vectors {
+            let goal = if vector.test_id == "module.js" {
+                ParseGoal::Module
+            } else {
+                ParseGoal::Script
+            };
+            assert_eq!(vector.parse_goal, Some(goal), "{}", vector.test_id);
+        }
         let expected = vectors
             .iter()
             .map(|v| serde_json::to_string(v).unwrap())

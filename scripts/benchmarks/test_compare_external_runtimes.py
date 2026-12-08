@@ -177,6 +177,113 @@ class ComparisonTests(unittest.TestCase):
                 bench.main(self.arguments(manifest, output))
             self.assertEqual(marker.read_text(), "retain evidence")
 
+    def test_optional_bun_flag_requires_paired_sha256_and_checks_identity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest = self.manifest(root)
+            base_args = self.arguments(manifest, root / "out")
+            with contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    bench.parse_args(base_args + ["--bun", sys.executable])
+                with self.assertRaises(SystemExit):
+                    bench.parse_args(base_args + ["--bun-sha256", "0" * 64])
+        with patch.object(bench, "execute", side_effect=AssertionError("must not execute")):
+            self.assertEqual(bench.runtime("bun", sys.executable, "bad")["status"], "invalid_checksum")
+            self.assertEqual(bench.runtime("bun", sys.executable, "0" * 64)["status"], "checksum_mismatch")
+            self.assertEqual(bench.runtime("bun", "/not/a/real/bun", "0" * 64)["status"], "unavailable")
+        binary = str(Path(sys.executable).resolve())
+        digest = bench.digest_file(Path(binary))
+        spoofed_node = {
+            "status": "ok",
+            "elapsed_ns": 100,
+            "exit_code": 0,
+            "stdout": json.dumps({"isBun": False, "version": None, "versions": {"node": "26.3.0"}}).encode(),
+            "stderr": b"",
+        }
+        with patch.object(bench, "execute", return_value=spoofed_node):
+            self.assertEqual(bench.runtime("bun", binary, digest)["status"], "wrong_runtime")
+
+    def test_four_runtime_mode_includes_bun_ratios_geomean_and_parity_gate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest = self.manifest(root)
+            binary = str(Path(sys.executable).resolve())
+            digest = bench.digest_file(Path(binary))
+            args = self.arguments(manifest, root / "ok") + ["--bun", binary, "--bun-sha256", digest]
+            elapsed_by_runtime = {
+                "frankenengine": 12_000_000,
+                "node": 6_000_000,
+                "quickjs": 3_000_000,
+                "bun": 4_000_000,
+            }
+            seen_order = []
+
+            def fake_command(name, spec, source, options):
+                return [name, source]
+
+            def fake_execute(command, timeout):
+                name = command[0]
+                seen_order.append(name)
+                return {
+                    "status": "ok",
+                    "elapsed_ns": elapsed_by_runtime[name],
+                    "observable_sha256": "same-digest",
+                }
+
+            with patch.object(bench, "runtime", side_effect=lambda name, *_: {
+                "name": name, "status": "ready", "binary": binary, "sha256": digest}), \
+                patch.object(bench, "command_for", side_effect=fake_command), \
+                patch.object(bench, "execute", side_effect=fake_execute), \
+                patch.object(bench, "decode_observable", side_effect=lambda _, raw: raw), \
+                patch.object(bench, "environment", return_value={}), contextlib.redirect_stdout(io.StringIO()):
+                code = bench.main(args)
+            self.assertEqual(code, 0)
+            self.assertEqual(len(seen_order), 12)  # 1 preflight + 2 measured rounds x 4 runtimes
+            report = json.loads((root / "ok/report.json").read_text())
+            self.assertEqual(report["protocol"]["runtimes"], ["frankenengine", "node", "quickjs", "bun"])
+            row = report["cases"][0]
+            self.assertEqual(row["status"], "comparable")
+            self.assertAlmostEqual(row["frankenengine_elapsed_ratio"]["node"], 2.0)
+            self.assertAlmostEqual(row["frankenengine_elapsed_ratio"]["quickjs"], 4.0)
+            self.assertAlmostEqual(row["frankenengine_elapsed_ratio"]["bun"], 3.0)
+            geomean = report["summary"]["geomean_frankenengine_elapsed_ratio"]
+            self.assertAlmostEqual(geomean["bun"], 3.0)
+
+            # A Bun output mismatch must mark the case not_comparable and fail closed.
+            mismatch_args = self.arguments(manifest, root / "mismatch") + [
+                "--bun", binary, "--bun-sha256", digest
+            ]
+            with patch.object(bench, "runtime", side_effect=lambda name, *_: {
+                "name": name, "status": "ready", "binary": binary, "sha256": digest}), \
+                patch.object(bench, "command_for", side_effect=fake_command), \
+                patch.object(bench, "execute", side_effect=lambda cmd, _: {
+                    "status": "ok",
+                    "elapsed_ns": elapsed_by_runtime[cmd[0]],
+                    "observable_sha256": "bun-diff" if cmd[0] == "bun" else "same-digest",
+                }), \
+                patch.object(bench, "decode_observable", side_effect=lambda _, raw: raw), \
+                patch.object(bench, "environment", return_value={}), contextlib.redirect_stdout(io.StringIO()):
+                mismatch_code = bench.main(mismatch_args)
+            self.assertEqual(mismatch_code, 2)
+            mismatch_report = json.loads((root / "mismatch/report.json").read_text())
+            self.assertEqual(mismatch_report["cases"][0]["status"], "not_comparable")
+            self.assertNotIn("summary", mismatch_report)
+
+    def test_live_bun_and_node_runtime_probes_reject_cross_spoofing(self):
+        bun_path = shutil.which("bun")
+        node_path = shutil.which("node")
+        if not bun_path or not node_path:
+            self.skipTest("live bun and node required")
+        bun_real = str(Path(bun_path).resolve())
+        node_real = str(Path(node_path).resolve())
+        bun_sha = bench.digest_file(Path(bun_real))
+        node_sha = bench.digest_file(Path(node_real))
+        bun_spec = bench.runtime("bun", bun_real, bun_sha)
+        self.assertEqual(bun_spec["status"], "ready")
+        self.assertTrue(bun_spec["bun_version"])
+        self.assertEqual(bench.runtime("bun", node_real, node_sha)["status"], "wrong_runtime")
+        self.assertEqual(bench.runtime("node", bun_real, bun_sha)["status"], "wrong_runtime")
+
 
 @unittest.skipUnless(shutil.which("node"), "macro algorithm regressions require Node")
 class MacroWorkloadTests(unittest.TestCase):

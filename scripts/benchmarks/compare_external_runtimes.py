@@ -26,6 +26,8 @@ from pathlib import Path
 from typing import Any
 
 NAMES = ("frankenengine", "node", "quickjs")
+OPTIONAL_NAMES = ("bun",)
+ALL_NAMES = NAMES + OPTIONAL_NAMES
 MAX_OUTPUT = 16 * 1024 * 1024
 
 
@@ -131,8 +133,15 @@ def runtime(name: str, binary: str, expected_sha256: str) -> dict[str, Any]:
     result["sha256"] = actual
     if actual != expected_sha256.lower():
         return dict(result, status="checksum_mismatch")
-    version_args = {"frankenengine": ["version"], "node": ["-p", "JSON.stringify({release:process.release.name,versions:process.versions})"],
-                    "quickjs": ["--help"]}[name]
+    version_args = {
+        "frankenengine": ["version"],
+        "node": ["-p", "JSON.stringify({release:process.release.name,versions:process.versions})"],
+        "quickjs": ["--help"],
+        "bun": [
+            "-e",
+            "console.log(JSON.stringify({isBun:typeof Bun!=='undefined',version:typeof Bun!=='undefined'?Bun.version:null,versions:process.versions}))",
+        ],
+    }[name]
     # QuickJS's help intentionally exits 1. This exception applies ONLY to
     # the version probe; every measured guest must still exit successfully.
     version_codes = (0, 1) if name == "quickjs" else (0,)
@@ -148,6 +157,23 @@ def runtime(name: str, binary: str, expected_sha256: str) -> dict[str, Any]:
             if info["release"] != "node" or not info["versions"].get("v8") or info["versions"].get("bun"):
                 raise ValueError("not a genuine Node/V8 runtime")
             result["versions"] = info["versions"]
+        except (ValueError, TypeError, KeyError):
+            return dict(result, status="wrong_runtime")
+    elif name == "bun":
+        try:
+            info = json.loads(text)
+            versions = info.get("versions") if isinstance(info, dict) else None
+            if (
+                not isinstance(info, dict)
+                or info.get("isBun") is not True
+                or not isinstance(info.get("version"), str)
+                or not info["version"]
+                or not isinstance(versions, dict)
+                or not versions.get("bun")
+            ):
+                raise ValueError("not a genuine Bun runtime")
+            result["bun_version"] = info["version"]
+            result["versions"] = versions
         except (ValueError, TypeError, KeyError):
             return dict(result, status="wrong_runtime")
     elif name == "quickjs" and not text.startswith("QuickJS version "):
@@ -241,6 +267,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     for name in NAMES:
         parser.add_argument("--" + name, required=True)
         parser.add_argument("--" + name + "-sha256", required=True)
+    for name in OPTIONAL_NAMES:
+        parser.add_argument("--" + name)
+        parser.add_argument("--" + name + "-sha256")
     parser.add_argument("--case", action="append", default=[])
     parser.add_argument("--category", action="append", default=[])
     parser.add_argument("--warmups", type=int, default=2)
@@ -251,6 +280,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--max-heap-bytes", type=int)
     parser.add_argument("--cpu", type=int)
     args = parser.parse_args(argv)
+    for name in OPTIONAL_NAMES:
+        if bool(getattr(args, name)) != bool(getattr(args, name + "_sha256")):
+            parser.error(f"--{name} and --{name}-sha256 must be provided together")
     if args.warmups < 0 or args.samples < 2 or not math.isfinite(args.timeout) or args.timeout <= 0:
         parser.error("warmups must be nonnegative, samples >= 2 and timeout finite and positive")
     for name in ("instruction_budget", "max_heap_objects", "max_heap_bytes"):
@@ -258,6 +290,30 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         if value is not None and value <= 0:
             parser.error(name + " must be positive")
     return args
+
+
+def active_names(args: argparse.Namespace) -> tuple[str, ...]:
+    extra = tuple(name for name in OPTIONAL_NAMES if getattr(args, name, None))
+    return NAMES + extra
+
+
+def summarize_geomeans(comparable: list[dict[str, Any]], names: tuple[str, ...]) -> dict[str, float]:
+    geomeans: dict[str, float] = {}
+    if not comparable:
+        return geomeans
+    for name in names:
+        if name == "frankenengine":
+            continue
+        ratios = [
+            row["frankenengine_elapsed_ratio"][name]
+            for row in comparable
+            if isinstance(row.get("frankenengine_elapsed_ratio"), dict)
+            and name in row["frankenengine_elapsed_ratio"]
+            and row["frankenengine_elapsed_ratio"][name] > 0.0
+        ]
+        if len(ratios) == len(comparable):
+            geomeans[name] = math.exp(sum(math.log(ratio) for ratio in ratios) / len(ratios))
+    return geomeans
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -270,7 +326,8 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError("requested CPU affinity is unavailable")
         os.sched_setaffinity(0, {args.cpu})
     args.out.mkdir(parents=True)
-    specs = {name: runtime(name, getattr(args, name), getattr(args, name + "_sha256")) for name in NAMES}
+    names = active_names(args)
+    specs = {name: runtime(name, getattr(args, name), getattr(args, name + "_sha256")) for name in names}
     report: dict[str, Any] = {
         "schema_version": "franken-engine.external-cli-comparison.v1",
         "started_at": datetime.now(timezone.utc).isoformat(),
@@ -285,6 +342,7 @@ def main(argv: list[str] | None = None) -> int:
                      "instruction_budget": args.instruction_budget,
                      "frankenengine_max_heap_objects": args.max_heap_objects,
                      "frankenengine_max_heap_bytes": args.max_heap_bytes,
+                     "runtimes": list(names),
                      "order": "runtime order rotates each round; one fresh process per sample"},
         "manifest_sha256": digest_file(args.manifest), "runtimes": specs,
         "environment_start": environment(), "selection": [case["benchmark_id"] for case in cases], "cases": []}
@@ -310,8 +368,8 @@ def main(argv: list[str] | None = None) -> int:
             for phase, rounds in (("preflight", 1), ("warmup", args.warmups), ("measured", args.samples)):
                 for iteration in range(rounds):
                     failed = False
-                    for offset in range(len(NAMES)):
-                        name = NAMES[(offset + iteration) % len(NAMES)]
+                    for offset in range(len(names)):
+                        name = names[(offset + iteration) % len(names)]
                         spec = specs[name]
                         if spec["status"] != "ready":
                             sample = {"status": spec["status"]}
@@ -335,12 +393,15 @@ def main(argv: list[str] | None = None) -> int:
                         break
                 if row["status"] == "not_comparable":
                     break
-            row["stats"] = summarize(row["samples"])
+            row["stats"] = summarize(row["samples"], names)
             if row["status"] == "running":
                 row["status"] = "comparable"
                 elapsed = row["stats"]["frankenengine"]["median_ms"]
-                row["frankenengine_elapsed_ratio"] = {name: elapsed / row["stats"][name]["median_ms"]
-                                                       for name in ("node", "quickjs")}
+                row["frankenengine_elapsed_ratio"] = {
+                    name: elapsed / row["stats"][name]["median_ms"]
+                    for name in names
+                    if name != "frankenengine" and row["stats"][name]["median_ms"] > 0.0
+                }
             save()
             print(json.dumps({"case": case["benchmark_id"], "status": row["status"],
                               "stats": row["stats"], "ratios": row.get("frankenengine_elapsed_ratio")}), flush=True)
@@ -363,6 +424,10 @@ def main(argv: list[str] | None = None) -> int:
             row["status"] = "invalid_runtime"
             row.pop("frankenengine_elapsed_ratio", None)
         report["coverage"] = {"selected": len(cases), "comparable": 0, "not_comparable": len(cases)}
+    elif comparable:
+        report["summary"] = {
+            "geomean_frankenengine_elapsed_ratio": summarize_geomeans(comparable, names),
+        }
     save()
     return 0 if report["status"] == "complete" and len(comparable) == len(cases) else 2
 

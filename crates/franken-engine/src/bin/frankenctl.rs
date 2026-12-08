@@ -16258,6 +16258,15 @@ fn execute_react_doctor(args: ReactDoctorArgs) -> Result<i32, String> {
     if output.blocked { Ok(25) } else { Ok(0) }
 }
 
+fn is_typescript_declaration_file(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            let lower = name.to_ascii_lowercase();
+            lower.ends_with(".d.ts") || lower.ends_with(".d.mts") || lower.ends_with(".d.cts")
+        })
+}
+
 fn collect_react_doctor_sources(root: &Path, out: &mut BTreeSet<PathBuf>) -> Result<(), String> {
     if root.is_file() {
         out.insert(root.to_path_buf());
@@ -16287,8 +16296,12 @@ fn collect_react_doctor_sources(root: &Path, out: &mut BTreeSet<PathBuf>) -> Res
         if ft.is_dir() {
             collect_react_doctor_sources(&path, out)?;
         } else if ft.is_file()
+            && !is_typescript_declaration_file(&path)
             && matches!(
-                path.extension().and_then(|ext| ext.to_str()),
+                path.extension()
+                    .and_then(|ext| ext.to_str())
+                    .map(str::to_ascii_lowercase)
+                    .as_deref(),
                 Some("jsx" | "tsx" | "js" | "ts" | "mjs" | "mts" | "cjs" | "cts")
             )
         {
@@ -16321,8 +16334,9 @@ fn analyze_react_doctor_input_path(
         let ext = file_path
             .extension()
             .and_then(|e| e.to_str())
-            .unwrap_or("jsx");
-        let (source_form, language) = match ext {
+            .unwrap_or("jsx")
+            .to_ascii_lowercase();
+        let (source_form, language) = match ext.as_str() {
             "tsx" | "ts" | "mts" | "cts" => (ReactSourceForm::Tsx, ReactPipelineInputLanguage::Tsx),
             _ => (ReactSourceForm::Jsx, ReactPipelineInputLanguage::Jsx),
         };
@@ -16484,7 +16498,7 @@ fn analyze_react_doctor_input_path(
             });
         }
 
-        if matches!(ext, "cjs" | "cts") || hazards.common_js {
+        if matches!(ext.as_str(), "cjs" | "cts") || hazards.common_js {
             let entry_id = format!("ast-cjs-module-graph-{idx}");
             let _ = catalog.add_entry(MismatchEntry {
                 entry_id: entry_id.clone(),

@@ -2577,6 +2577,108 @@ fn execute_react_doctor_input_scans_jsx_ssr_and_hydration_hazards_rc_b3() {
     );
 }
 
+#[test]
+fn execute_react_doctor_directory_skips_dts_and_handles_uppercase_extensions() {
+    let base_dir = std::env::temp_dir().join(format!(
+        "frankenctl-react-doctor-dts-case-{}",
+        current_unix_ns()
+    ));
+    let clean_dir = base_dir.join("clean_project");
+    fs::create_dir_all(&clean_dir).expect("clean project dir should be created");
+    // Ambient TypeScript declaration files must be skipped during directory walks
+    // rather than fed to JSX/TSX runtime compilation.
+    fs::write(
+        clean_dir.join("vite-env.d.ts"),
+        "declare module '*.svg' { const src: string; export default src; }\n",
+    )
+    .expect("d.ts fixture should write");
+    fs::write(
+        clean_dir.join("ambient.D.MTS"),
+        "export declare const VERSION: string;\n",
+    )
+    .expect("d.mts fixture should write");
+    fs::write(
+        clean_dir.join("legacy.d.cts"),
+        "declare namespace Legacy { const x: number; }\n",
+    )
+    .expect("d.cts fixture should write");
+    // Uppercase .TSX must still be classified as Tsx so TypeScript annotations strip cleanly.
+    fs::write(
+        clean_dir.join("CleanWidget.TSX"),
+        "interface Props { label: string }\nexport function CleanWidget(props: Props) { return <div>{props.label}</div>; }\n",
+    )
+    .expect("uppercase TSX fixture should write");
+
+    let clean_out = base_dir.join("clean_dir_doctor.json");
+    let clean_exit = execute_react_doctor(ReactDoctorArgs {
+        catalog: None,
+        input: Some(clean_dir),
+        out: Some(clean_out.clone()),
+        summary: false,
+        current_epoch: Some(4),
+        min_severity: ReactMismatchSeverity::Info,
+        include_resolved: false,
+        targets: vec![],
+        trace_id: "trace-react-doctor-dts-clean".to_string(),
+        decision_id: "decision-react-doctor-dts-clean".to_string(),
+        policy_id: "policy-react-doctor-dts-clean".to_string(),
+    })
+    .expect("clean directory doctor scan should succeed");
+    assert_eq!(clean_exit, 0);
+    let clean_json: serde_json::Value =
+        load_json_file(&clean_out).expect("clean directory doctor output should parse");
+    assert_eq!(clean_json["blocked"].as_bool(), Some(false));
+    assert_eq!(clean_json["entries_analyzed"].as_u64(), Some(0));
+
+    let hazard_dir = base_dir.join("uppercase_hazards");
+    fs::create_dir_all(&hazard_dir).expect("hazard project dir should be created");
+    fs::write(
+        hazard_dir.join("LegacyHelper.CJS"),
+        "export const helper = () => 1;\n",
+    )
+    .expect("uppercase CJS fixture should write");
+    fs::write(
+        hazard_dir.join("BrowserHazard.JSX"),
+        "export function Bad() { return <div>{window.location.href}</div>; }\n",
+    )
+    .expect("uppercase JSX fixture should write");
+
+    let hazard_out = base_dir.join("hazard_dir_doctor.json");
+    let hazard_exit = execute_react_doctor(ReactDoctorArgs {
+        catalog: None,
+        input: Some(hazard_dir),
+        out: Some(hazard_out.clone()),
+        summary: false,
+        current_epoch: Some(4),
+        min_severity: ReactMismatchSeverity::Info,
+        include_resolved: false,
+        targets: vec![],
+        trace_id: "trace-react-doctor-dts-hazard".to_string(),
+        decision_id: "decision-react-doctor-dts-hazard".to_string(),
+        policy_id: "policy-react-doctor-dts-hazard".to_string(),
+    })
+    .expect("uppercase hazard directory doctor scan should succeed");
+    assert_eq!(hazard_exit, 25);
+    let hazard_json: serde_json::Value =
+        load_json_file(&hazard_out).expect("hazard directory doctor output should parse");
+    assert_eq!(hazard_json["blocked"].as_bool(), Some(true));
+    let repro_entries = hazard_json["support_repro_index"]["entries"]
+        .as_array()
+        .expect("repro entries array");
+    assert!(
+        repro_entries
+            .iter()
+            .any(|entry| entry["domain"].as_str() == Some("module_graph")),
+        "uppercase .CJS must emit a module_graph warning: {repro_entries:?}"
+    );
+    assert!(
+        repro_entries
+            .iter()
+            .any(|entry| entry["domain"].as_str() == Some("server_side_render")),
+        "uppercase .JSX must emit a server_side_render error: {repro_entries:?}"
+    );
+}
+
 fn react_doctor_source_hazards(
     source: &str,
     language: ReactPipelineInputLanguage,

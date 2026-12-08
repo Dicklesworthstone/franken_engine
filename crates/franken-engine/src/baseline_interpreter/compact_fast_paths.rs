@@ -4702,7 +4702,16 @@ impl InterpreterCore {
                             let val = if let Some(val) = fast_val {
                                 val
                             } else {
-                                let key_owned = key_str.clone();
+                                // The destination can alias the dynamic key register. A cache
+                                // hit commits its write and continues above. On a miss the
+                                // register is still intact, so borrow it afresh only here.
+                                let key_owned = match static_key {
+                                    Some(key) => key.clone(),
+                                    None => match &self.registers.value[base + key_reg] {
+                                        Value::Str(key) => key.clone(),
+                                        _ => break,
+                                    },
+                                };
                                 let Some(val) = self.fast_get_prop_ic_miss(
                                     ic_slot,
                                     oid,

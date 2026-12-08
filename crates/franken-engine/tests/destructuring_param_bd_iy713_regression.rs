@@ -83,3 +83,20 @@ fn object_destructuring_parameter_sums_fields() {
         "g({{a:3,b:4}}) with destructured {{a,b}} params must compute 3+4=7",
     );
 }
+
+#[test]
+fn computed_parameter_keys_are_evaluated_once_and_excluded_from_rest() {
+    let outcome = eval(
+        r#"
+        var keys = ["selected"];
+        var index = 0;
+        function pick({[keys[index++]]: value, ["]"]: bracket, ...rest}) {
+            return [value, bracket, rest.other, "selected" in rest, "]" in rest].join(",");
+        }
+        var result = pick({selected: 42, "]": "bracket", other: 8});
+        [result, index].join(",");
+        "#,
+    )
+    .expect("computed destructuring parameter");
+    assert_eq!(outcome.value, "42,bracket,8,false,false,1");
+}

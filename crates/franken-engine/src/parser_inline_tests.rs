@@ -6950,7 +6950,7 @@ fn catch_parameters_use_decoded_names_and_a_private_destructuring_temporary() {
     let declaration = format!("var {temporary} = 1;");
     assert!(
         CanonicalEs2020Parser
-            .parse(&declaration, ParseGoal::Script)
+            .parse(declaration.as_str(), ParseGoal::Script)
             .is_err()
     );
     let Statement::VariableDeclaration(decl) = &handler.body.body[0] else {

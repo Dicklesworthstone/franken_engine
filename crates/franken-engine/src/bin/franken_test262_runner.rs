@@ -1218,8 +1218,7 @@ mod tests {
     fn declared_goal_controls_all_lanes_and_legacy_vectors_keep_inference() {
         let mut case: Test262CaseVector = serde_json::from_str(
             r#"{"test_id":"goal","es2020_clause":"test","source":"with ({}) {} 42;","expected_value":"42"}"#,
-        )
-        .unwrap();
+        ).unwrap();
         assert_eq!(case.parse_goal, None);
         for lane in [RuntimeLane::Hybrid, RuntimeLane::QuickJs, RuntimeLane::V8] {
             case.runtime_lane = lane;

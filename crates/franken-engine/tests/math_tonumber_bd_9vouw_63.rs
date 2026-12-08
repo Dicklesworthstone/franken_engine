@@ -36,6 +36,26 @@ const CASES: &[(&str, &str, &str)] = &[
         "9 0.7854 12 5 NaN",
     ),
     (
+        "missing_second_operand",
+        "let calls = 0; const x = {valueOf() { calls++; return 2 }}; console.log(Math.pow(x), Math.atan2(x), Math.imul(x), calls);",
+        "NaN NaN 0 3",
+    ),
+    (
+        "abrupt_conversion",
+        "const log = []; for (const f of [Math.pow, Math.atan2, Math.imul]) { try { f(Symbol()); log.push('returned') } catch (e) { log.push(e.name) } } try { Math.hypot(Infinity, {valueOf(){ throw 42 }}) } catch (e) { log.push(e) } console.log(log.join(' '));",
+        "TypeError TypeError TypeError 42",
+    ),
+    (
+        "hypot_scales",
+        "console.log(Math.hypot(3e200, 4e200).toPrecision(4), Math.hypot(4e-200, 3e-200).toPrecision(4), Math.hypot(4e-324, 4e-324, 4e-324, 4e-324) / Number.MIN_VALUE, Math.hypot(NaN, -Infinity), Object.is(Math.hypot(-0, 0), 0));",
+        "5.000e+200 5.000e-200 2 Infinity true",
+    ),
+    (
+        "rounding_past_safe_integers",
+        "const x = 2 ** 63; console.log(String(Math.floor(x)) === String(x), String(Math.ceil(x)) === String(x), String(Math.round(x)) === String(x));",
+        "true true true",
+    ),
+    (
         "objects",
         "const o = { valueOf(){ return 9 } }; console.log(Math.sqrt(o), Math.floor({ valueOf(){ return 2.5 } }), Math.floor([7]), Math.floor([]), Math.floor({}));",
         "3 2 7 0 NaN",

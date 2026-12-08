@@ -830,6 +830,22 @@ impl InterpreterCore {
         }
     }
 
+    /// ToNumber in argument order, including the implicit undefined value
+    /// of an omitted operand. A later missing operand cannot suppress an
+    /// earlier valueOf call or TypeError.
+    fn math_number_at(
+        &mut self,
+        args: RegRange,
+        index: u32,
+        module: Option<&Ir3Module>,
+    ) -> Result<f64, InterpreterError> {
+        if index >= args.count {
+            return Ok(f64::NAN);
+        }
+        let number = self.math_argument_value(args.start + index, module)?;
+        Ok(Self::coerce_to_float(&number).unwrap_or(f64::NAN))
+    }
+
     /// ES2020 7.2.10 SameValue.
     pub(super) fn same_value(a: &Value, b: &Value) -> bool {
         match (a, b) {
@@ -12874,16 +12890,7 @@ impl InterpreterCore {
                         Value::Float(f) => {
                             let val = f.inner().ceil();
                             // ES2020 20.2.2.10: ceil of -0 or of -1 < x < 0 is -0 (an Int would lose the sign).
-                            if val == 0.0 && val.is_sign_negative() {
-                                Ok(Value::Float(Float64::new(-0.0)))
-                            } else if val.is_finite()
-                                && val >= i64::MIN as f64
-                                && val <= i64::MAX as f64
-                            {
-                                Ok(Value::Int(val as i64))
-                            } else {
-                                Ok(Value::Float(Float64::new(val)))
-                            }
+                            Ok(js_number_to_value(val))
                         }
                         _ => Ok(Value::Float(Float64::new(f64::NAN))),
                     }
@@ -12900,16 +12907,7 @@ impl InterpreterCore {
                         Value::Float(f) => {
                             let val = f.inner().floor();
                             // ES2020 20.2.2.16: floor of -0 is -0 (an Int would lose the sign).
-                            if val == 0.0 && val.is_sign_negative() {
-                                Ok(Value::Float(Float64::new(-0.0)))
-                            } else if val.is_finite()
-                                && val >= i64::MIN as f64
-                                && val <= i64::MAX as f64
-                            {
-                                Ok(Value::Int(val as i64))
-                            } else {
-                                Ok(Value::Float(Float64::new(val)))
-                            }
+                            Ok(js_number_to_value(val))
                         }
                         _ => Ok(Value::Float(Float64::new(f64::NAN))),
                     }
@@ -12944,13 +12942,8 @@ impl InterpreterCore {
                             // ES2020 20.2.2.28: a zero result from -0.5 <= x < 0 or from -0 is -0.
                             if val == 0.0 && input.is_sign_negative() {
                                 Ok(Value::Float(Float64::new(-0.0)))
-                            } else if val.is_finite()
-                                && val >= i64::MIN as f64
-                                && val <= i64::MAX as f64
-                            {
-                                Ok(Value::Int(val as i64))
                             } else {
-                                Ok(Value::Float(Float64::new(val)))
+                                Ok(js_number_to_value(val))
                             }
                         }
                     }
@@ -13092,37 +13085,9 @@ impl InterpreterCore {
                 self.buffer_object_hostcall(cap, args)
             }
             "builtin:MathPow" => {
-                // Math.pow(base, exponent) implementation
-                if args.count < 2 {
-                    return Ok(Value::Float(Float64::new(f64::NAN)));
-                }
-
-                let base = self.math_argument_value(args.start, module)?;
-                let exponent = self.math_argument_value(args.start + 1, module)?;
-
-                let base_num = match base {
-                    Value::Int(i) => i as f64,
-                    Value::Float(f) => f.inner(),
-                    Value::Bool(true) => 1.0,
-                    Value::Bool(false) => 0.0,
-                    Value::Null => 0.0,
-                    Value::Undefined => f64::NAN,
-                    _ => f64::NAN,
-                };
-
-                let exp_num = match exponent {
-                    Value::Int(i) => i as f64,
-                    Value::Float(f) => f.inner(),
-                    Value::Bool(true) => 1.0,
-                    Value::Bool(false) => 0.0,
-                    Value::Null => 0.0,
-                    Value::Undefined => f64::NAN,
-                    _ => f64::NAN,
-                };
-
-                // A -0 result (`Math.pow(-0, 3)`) stays -0, and a whole
-                // result past 2^53 stays a double, as `**` gives them.
-                Ok(js_number_to_value(js_exponentiate(base_num, exp_num)))
+                let base = self.math_number_at(args, 0, module)?;
+                let exponent = self.math_number_at(args, 1, module)?;
+                Ok(js_number_to_value(js_exponentiate(base, exponent)))
             }
             "builtin:StringPrototypeIncludes" => {
                 // String.prototype.includes(searchString[, position]) implementation
@@ -15168,28 +15133,9 @@ impl InterpreterCore {
             }
 
             "builtin:MathAtan2" => {
-                // Math.atan2(y, x) implementation
-                if args.count < 2 {
-                    return Ok(Value::Float(f64::NAN.into()));
-                }
-
-                let y_val = self.math_argument_value(args.start, module)?;
-                let x_val = self.math_argument_value(args.start + 1, module)?;
-
-                let y = match y_val {
-                    Value::Int(n) => n as f64,
-                    Value::Float(f) => f.inner(),
-                    _ => f64::NAN,
-                };
-
-                let x = match x_val {
-                    Value::Int(n) => n as f64,
-                    Value::Float(f) => f.inner(),
-                    _ => f64::NAN,
-                };
-
-                let result = y.atan2(x);
-                Ok(Value::Float(result.into()))
+                let y = self.math_number_at(args, 0, module)?;
+                let x = self.math_number_at(args, 1, module)?;
+                Ok(Value::Float(y.atan2(x).into()))
             }
 
             "builtin:FunctionPrototypeCall" => {
@@ -15507,30 +15453,31 @@ impl InterpreterCore {
 
             // Removed duplicate ArrayPrototypeFlatMap - implementation at line ~13119 is more complete
             "builtin:MathHypot" => {
-                // Math.hypot(...values) implementation - Euclidean distance
-                if args.count == 0 {
-                    return Ok(Value::Float(0.0.into()));
-                }
-
-                let mut sum_of_squares = 0.0;
+                // Sum normalized squares so a representable norm survives
+                // even when squaring the inputs would overflow or underflow.
+                let mut scale = 0.0;
+                let mut sum = 0.0;
+                let mut correction = 0.0;
                 let mut has_infinity = false;
                 let mut has_nan = false;
-
-                // Process all arguments
                 for i in 0..args.count {
-                    let arg_val = self.math_argument_value(args.start + i, module)?;
-                    let num_val = match arg_val {
-                        Value::Int(n) => n as f64,
-                        Value::Float(f) => f.inner(),
-                        _ => f64::NAN,
-                    };
-
-                    if num_val.is_nan() {
+                    let magnitude = self.math_number_at(args, i, module)?.abs();
+                    if magnitude.is_nan() {
                         has_nan = true;
-                    } else if num_val.is_infinite() {
+                    } else if magnitude.is_infinite() {
                         has_infinity = true;
-                    } else {
-                        sum_of_squares += num_val * num_val;
+                    } else if magnitude > 0.0 {
+                        if magnitude > scale {
+                            let ratio = scale / magnitude;
+                            sum *= ratio * ratio;
+                            correction *= ratio * ratio;
+                            scale = magnitude;
+                        }
+                        let ratio = magnitude / scale;
+                        let term = ratio * ratio - correction;
+                        let next = sum + term;
+                        correction = (next - sum) - term;
+                        sum = next;
                     }
                 }
 
@@ -15541,7 +15488,7 @@ impl InterpreterCore {
                 } else if has_nan {
                     f64::NAN
                 } else {
-                    sum_of_squares.sqrt()
+                    scale * sum.sqrt()
                 };
 
                 Ok(Value::Float(result.into()))
@@ -15652,33 +15599,20 @@ impl InterpreterCore {
             }
 
             "builtin:MathImul" => {
-                // Math.imul(x, y) implementation - 32-bit integer multiplication
-                if args.count < 2 {
-                    return Ok(Value::Int(0));
-                }
-
-                let x_val = self.math_argument_value(args.start, module)?;
-                let y_val = self.math_argument_value(args.start + 1, module)?;
-
-                // ECMA `Math.imul` is ToUint32 on both operands, then a
-                // wrapping 32-bit signed multiply. `f64 as i32` saturates, so
-                // float operands >= 2^31 must route through `js_to_int32`
-                // (modular) — e.g. `Math.imul(2**31, 2)` is `0`, not `-2`.
-                let x = match x_val {
-                    Value::Int(n) => n as i32,
-                    Value::Float(f) => Self::js_to_int32(f.inner()),
-                    _ => 0,
+                let mut int32_at = |index: u32| -> Result<i32, InterpreterError> {
+                    if index >= args.count {
+                        return Ok(0);
+                    }
+                    let number = self.math_argument_value(args.start + index, module)?;
+                    Ok(match number {
+                        Value::Int(n) => n as i32,
+                        Value::Float(f) => Self::js_to_int32(f.inner()),
+                        _ => 0,
+                    })
                 };
-
-                let y = match y_val {
-                    Value::Int(n) => n as i32,
-                    Value::Float(f) => Self::js_to_int32(f.inner()),
-                    _ => 0,
-                };
-
-                // Perform 32-bit integer multiplication
-                let result = x.wrapping_mul(y) as i64;
-                Ok(Value::Int(result))
+                let x = int32_at(0)?;
+                let y = int32_at(1)?;
+                Ok(Value::Int(i64::from(x.wrapping_mul(y))))
             }
 
             // Removed duplicate ArrayPrototypeAt - implementation at line ~13242 is more concise

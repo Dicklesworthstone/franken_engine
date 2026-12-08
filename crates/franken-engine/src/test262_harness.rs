@@ -381,10 +381,17 @@ impl Test262Harness {
             min_indent: Option<usize>,
         }
 
-        fn strip_unquoted_comment(input: &str) -> Result<&str, Test262HarnessError> {
+        fn strip_unquoted_comment(
+            input: &str,
+            flow_continuation: bool,
+            plain_continuation: bool,
+        ) -> Result<&str, Test262HarnessError> {
             let mut in_single = false;
             let mut in_double = false;
             let mut escaped = false;
+            let mut scalar_start = !plain_continuation;
+            let mut flow_depth = usize::from(flow_continuation);
+            let mut saw_block_key = plain_continuation;
             let bytes = input.as_bytes();
             let mut idx = 0usize;
             while idx < bytes.len() {
@@ -412,12 +419,29 @@ impl Test262Harness {
                     continue;
                 }
                 match b {
-                    b'"' => in_double = true,
-                    b'\'' => in_single = true,
+                    b'"' | b'\'' if scalar_start => {
+                        in_double = b == b'"';
+                        in_single = b == b'\'';
+                        scalar_start = false;
+                    }
+                    b'[' | b'{' if scalar_start => flow_depth += 1,
+                    b']' | b'}' if flow_depth > 0 => {
+                        flow_depth -= 1;
+                        scalar_start = false;
+                    }
+                    b',' if flow_depth > 0 => scalar_start = true,
+                    b':' if (flow_depth > 0 || !saw_block_key)
+                        && bytes.get(idx + 1).is_none_or(u8::is_ascii_whitespace) =>
+                    {
+                        scalar_start = true;
+                        saw_block_key = true;
+                    }
+                    b'-' if idx == 0 && bytes.get(1).is_some_and(u8::is_ascii_whitespace) => {}
                     b'#' if idx == 0 || bytes[idx - 1].is_ascii_whitespace() => {
                         return Ok(input[..idx].trim_end());
                     }
-                    _ => {}
+                    b if b.is_ascii_whitespace() => {}
+                    _ => scalar_start = false,
                 }
                 idx += 1;
             }
@@ -524,8 +548,8 @@ impl Test262Harness {
                     continue;
                 }
                 match b {
-                    b'"' => in_double = true,
-                    b'\'' => in_single = true,
+                    b'"' if idx == 0 => in_double = true,
+                    b'\'' if idx == 0 => in_single = true,
                     b':' if idx + 1 == bytes.len() || bytes[idx + 1].is_ascii_whitespace() => {
                         return Ok(Some((line[..idx].trim(), line[idx + 1..].trim())));
                     }
@@ -548,6 +572,7 @@ impl Test262Harness {
             let mut in_double = false;
             let mut escaped = false;
             let mut depth = 0usize;
+            let mut scalar_start = true;
             let mut chars = inner.chars().peekable();
             while let Some(ch) = chars.next() {
                 if in_double {
@@ -575,16 +600,19 @@ impl Test262Harness {
                     continue;
                 }
                 match ch {
-                    '"' => {
+                    '"' if scalar_start => {
                         in_double = true;
+                        scalar_start = false;
                         current.push(ch);
                     }
-                    '\'' => {
+                    '\'' if scalar_start => {
                         in_single = true;
+                        scalar_start = false;
                         current.push(ch);
                     }
                     '[' | '{' => {
                         depth += 1;
+                        scalar_start = true;
                         if depth > 8 {
                             return Err(Test262HarnessError::ParseError(
                                 "excessive YAML flow nesting in Test262 frontmatter".to_string(),
@@ -599,6 +627,7 @@ impl Test262Harness {
                             ));
                         }
                         depth -= 1;
+                        scalar_start = false;
                         current.push(ch);
                     }
                     ',' if depth == 0 => {
@@ -607,8 +636,18 @@ impl Test262Harness {
                             items.push(trimmed.to_string());
                         }
                         current.clear();
+                        scalar_start = true;
                     }
-                    _ => current.push(ch),
+                    ',' | ':' if ch == ',' || chars.peek().is_some_and(|c| c.is_whitespace()) => {
+                        current.push(ch);
+                        scalar_start = true;
+                    }
+                    _ => {
+                        if !ch.is_whitespace() {
+                            scalar_start = false;
+                        }
+                        current.push(ch);
+                    }
                 }
             }
             if in_single || in_double || depth != 0 {
@@ -633,6 +672,7 @@ impl Test262Harness {
         let mut block_scalar: Option<BlockScalarState> = None;
         let mut block_lines: Vec<String> = Vec::new();
         let mut line_count = 0usize;
+        let mut root_indent = None;
 
         let flush_block_scalar =
             |section: &Option<String>,
@@ -688,8 +728,18 @@ impl Test262Harness {
                     "tabs are forbidden for YAML indentation in Test262 frontmatter".to_string(),
                 ));
             }
-            let indent = raw_line.len() - raw_line.trim_start_matches(' ').len();
+            let leading_spaces = raw_line.len() - raw_line.trim_start_matches(' ').len();
             let trimmed = raw_line.trim();
+            if root_indent.is_none() && !trimmed.is_empty() && !trimmed.starts_with('#') {
+                root_indent = Some(leading_spaces);
+            }
+            let base = root_indent.unwrap_or(0);
+            if leading_spaces < base && !trimmed.is_empty() && !trimmed.starts_with('#') {
+                return Err(Test262HarnessError::ParseError(
+                    "unexpected dedent outside Test262 frontmatter mapping".to_string(),
+                ));
+            }
+            let indent = leading_spaces.saturating_sub(base);
 
             if let Some(ref mut bs) = block_scalar {
                 if trimmed.is_empty() {
@@ -697,9 +747,9 @@ impl Test262Harness {
                     continue;
                 }
                 if indent > 0 {
-                    let base = *bs.min_indent.get_or_insert(indent);
-                    let content = if indent >= base {
-                        &raw_line[base..]
+                    let block_indent = *bs.min_indent.get_or_insert(leading_spaces);
+                    let content = if leading_spaces >= block_indent {
+                        &raw_line[block_indent..]
                     } else {
                         trimmed
                     };
@@ -718,13 +768,19 @@ impl Test262Harness {
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;
             }
-            if indent > MAX_INDENT_SPACES {
+            if leading_spaces > MAX_INDENT_SPACES {
                 return Err(Test262HarnessError::ParseError(format!(
-                    "Test262 frontmatter indentation depth {indent} exceeds bound {MAX_INDENT_SPACES}"
+                    "Test262 frontmatter indentation depth {leading_spaces} exceeds bound {MAX_INDENT_SPACES}"
                 )));
             }
 
-            let cleaned = strip_unquoted_comment(raw_line.trim_start())?;
+            let plain_continuation =
+                indent > 0 && matches!(current_section.as_deref(), Some("description" | "info"));
+            let cleaned = strip_unquoted_comment(
+                raw_line.trim_start(),
+                open_flow_seq.is_some(),
+                plain_continuation,
+            )?;
             if cleaned.is_empty() {
                 continue;
             }
@@ -1563,6 +1619,39 @@ negative:
             "language/expressions/addition/basic.js#strict"
         );
         assert!(vectors[1].source.starts_with("\"use strict\";\n"));
+    }
+
+    #[test]
+    fn quotes_in_plain_scalars_are_content_and_root_indent_is_relative() {
+        let meta = harness()
+            .parse_frontmatter(
+                r#" description: Function argument that isn't provided # comment
+   has the value "undefined".
+ info: 'a # literal and a doubled '' quote' # comment
+ features: [TC39's-feature, "hash # inside quotes"] # comment
+ negative:
+   phase: parse
+   type: SyntaxError
+"#,
+            )
+            .unwrap();
+        assert_eq!(
+            meta["description"],
+            "Function argument that isn't provided has the value \"undefined\"."
+        );
+        assert_eq!(meta["info"], "a # literal and a doubled ' quote");
+        assert_eq!(meta["features"], "TC39's-feature, hash # inside quotes");
+        assert_eq!(meta["negative.type"], "SyntaxError");
+        for malformed in [
+            "description: 'unfinished",
+            "includes: [first.js, \"unfinished]",
+            "   description: text\n flags: [async]",
+        ] {
+            assert!(
+                harness().parse_frontmatter(malformed).is_err(),
+                "{malformed}"
+            );
+        }
     }
 
     #[test]

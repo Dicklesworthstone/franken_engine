@@ -4928,6 +4928,7 @@ base64 = "0.23"
 mimalloc = { version = "0.1", default-features = false }
 chrono = { version = "0.4", features = ["serde"] }
 thiserror.workspace = true
+tempfile = "3.0"
 syn = { version = "2.0", features = ["full", "visit"], optional = true }
 toml = "1"
 clap = { version = "4.5", features = ["derive"] }
@@ -4975,7 +4976,6 @@ proptest = "1.6"
 syn = { version = "2.0", features = ["full", "visit"] }
 proc-macro2 = { version = "1.0", features = ["span-locations"] }
 criterion = { version = "0.8", features = ["html_reports"] }
-tempfile = "3.0"
 tracing = "0.1"
 # insta snapshot-testing crate — adoption spike for bd-ub6x8.11. One demo
 # test (`tests/insta_spike_demo.rs`) exercises `assert_snapshot!`,

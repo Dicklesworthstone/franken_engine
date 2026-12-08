@@ -108,17 +108,59 @@ impl Test262Harness {
 
     /// Download Test262 suite to specified path if not already present.
     pub fn ensure_test262_suite(&self) -> Result<(), Test262HarnessError> {
+        self.ensure_suite_from("https://github.com/tc39/test262.git")
+    }
+
+    fn ensure_suite_from(&self, remote: &str) -> Result<(), Test262HarnessError> {
         if self.test262_path.exists() {
-            // Verify it's at the right commit
-            self.verify_commit()?;
-            return Ok(());
+            return self.verify_commit(&self.test262_path);
         }
-
-        // Clone Test262 repository
-        self.clone_test262()?;
-        self.checkout_pinned_commit()?;
-
-        Ok(())
+        // Fetch the pin itself: a shallow clone of the default branch normally
+        // does not contain the historical commit that the harness needs.
+        let pin = &self.pins.test262_commit;
+        if pin.len() != 40 || !pin.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return Err(Test262HarnessError::GitError(
+                "expected a full commit SHA".into(),
+            ));
+        }
+        let parent = self
+            .test262_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let io_error = |e: std::io::Error| Test262HarnessError::IoError(e.to_string());
+        fs::create_dir_all(parent).map_err(io_error)?;
+        let stage = tempfile::Builder::new()
+            .prefix(".test262-")
+            .tempdir_in(parent)
+            .map_err(io_error)?;
+        for args in [
+            &["init", "--quiet"][..],
+            &["remote", "add", "origin", remote],
+            &["fetch", "--no-tags", "--depth=1", "origin", pin],
+            &["checkout", "--quiet", "--detach", pin],
+        ] {
+            let result = Command::new("git")
+                .args(args)
+                .current_dir(stage.path())
+                .output()
+                .map_err(|error| Test262HarnessError::GitError(error.to_string()))?;
+            if !result.status.success() {
+                return Err(Test262HarnessError::GitError(format!(
+                    "git {} failed: {}",
+                    args[0],
+                    String::from_utf8_lossy(&result.stderr)
+                )));
+            }
+        }
+        self.verify_commit(stage.path())?;
+        // Publish only a complete checkout. Concurrent initializers can reuse
+        // a winning checkout after verifying it against this caller's pin.
+        match fs::rename(stage.path(), &self.test262_path) {
+            Ok(()) => Ok(()),
+            Err(_) if self.test262_path.exists() => self.verify_commit(&self.test262_path),
+            Err(error) => Err(io_error(error)),
+        }
     }
 
     /// Extract all Test262 test cases matching the profile.
@@ -171,52 +213,11 @@ impl Test262Harness {
         Ok(())
     }
 
-    /// Clone Test262 repository from GitHub.
-    fn clone_test262(&self) -> Result<(), Test262HarnessError> {
-        let output = Command::new("git")
-            .args([
-                "clone",
-                "--depth=1", // Shallow clone for speed
-                "https://github.com/tc39/test262.git",
-                &self.test262_path.to_string_lossy(),
-            ])
-            .output()
-            .map_err(|e| Test262HarnessError::GitError(e.to_string()))?;
-
-        if !output.status.success() {
-            return Err(Test262HarnessError::GitError(format!(
-                "git clone failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            )));
-        }
-
-        Ok(())
-    }
-
-    /// Checkout pinned commit specified in pins configuration.
-    fn checkout_pinned_commit(&self) -> Result<(), Test262HarnessError> {
-        let output = Command::new("git")
-            .args(["checkout", &self.pins.test262_commit])
-            .current_dir(&self.test262_path)
-            .output()
-            .map_err(|e| Test262HarnessError::GitError(e.to_string()))?;
-
-        if !output.status.success() {
-            return Err(Test262HarnessError::GitError(format!(
-                "git checkout {} failed: {}",
-                self.pins.test262_commit,
-                String::from_utf8_lossy(&output.stderr)
-            )));
-        }
-
-        Ok(())
-    }
-
     /// Verify repository is at the correct pinned commit.
-    fn verify_commit(&self) -> Result<(), Test262HarnessError> {
+    fn verify_commit(&self, checkout: &Path) -> Result<(), Test262HarnessError> {
         let output = Command::new("git")
-            .args(["rev-parse", "HEAD"])
-            .current_dir(&self.test262_path)
+            .args(["--git-dir=.git", "rev-parse", "--verify", "HEAD^{commit}"])
+            .current_dir(checkout)
             .output()
             .map_err(|e| Test262HarnessError::GitError(e.to_string()))?;
 
@@ -1264,6 +1265,66 @@ mod tests {
         fs::write(dir.join("sta.js"), "// sta helper").unwrap();
         fs::write(dir.join("assert.js"), "// assert helper").unwrap();
         h
+    }
+
+    #[test]
+    fn fetches_a_historical_pin_and_preserves_existing_checkouts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let origin = tmp.path().join("origin");
+        fs::create_dir(&origin).unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=Test262",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .current_dir(&origin)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "--quiet"]);
+        fs::write(origin.join("marker"), "pinned").unwrap();
+        git(&["add", "marker"]);
+        git(&["commit", "-qm", "pinned suite"]);
+        let pin = git(&["rev-parse", "HEAD"]);
+        fs::write(origin.join("marker"), "latest").unwrap();
+        git(&["commit", "-qam", "new suite"]);
+        let latest = git(&["rev-parse", "HEAD"]);
+        let mut h = harness();
+        h.test262_path = tmp.path().join("nested").join("suite");
+        // A failed fetch leaves the destination available for a retry.
+        assert!(h.ensure_suite_from(origin.to_str().unwrap()).is_err());
+        assert!(!h.test262_path.exists());
+        h.pins.test262_commit = pin.clone();
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    start.wait();
+                    h.ensure_suite_from(origin.to_str().unwrap()).unwrap();
+                });
+            }
+        });
+        let marker = h.test262_path.join("marker");
+        assert_eq!(fs::read_to_string(&marker).unwrap(), "pinned");
+        fs::write(&marker, "local edit").unwrap();
+        h.ensure_suite_from("unused").unwrap();
+        h.pins.test262_commit = latest.clone();
+        assert!(matches!(h.ensure_suite_from("unused"),
+            Err(Test262HarnessError::CommitMismatch { expected, actual })
+            if expected == latest && actual == pin));
+        assert_eq!(fs::read_to_string(marker).unwrap(), "local edit");
     }
 
     #[test]

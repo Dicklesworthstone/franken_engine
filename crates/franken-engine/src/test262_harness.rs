@@ -1129,7 +1129,13 @@ impl Test262Harness {
         test: &Test262TestCase,
         helpers: &mut BTreeMap<String, String>,
     ) -> Result<String, Test262HarnessError> {
-        if test.flags.iter().any(|f| f == "raw") {
+        // A parse/early negative is checked as a single source text. Helpers
+        // introduce declarations and can change whether that source parses.
+        let frontend_negative = match &test.negative {
+            Some(negative) => matches!(negative.phase.as_str(), "parse" | "early"),
+            None => test.expected_outcome == Test262ExpectedOutcome::ParseError,
+        };
+        if frontend_negative || test.flags.iter().any(|f| f == "raw") {
             return Ok(String::new());
         }
         const HOST_262_PRELUDE: &str = r#"var $262 = {
@@ -1438,6 +1444,31 @@ mod tests {
         fs::write(dir.join("sta.js"), "// sta helper").unwrap();
         fs::write(dir.join("assert.js"), "// assert helper").unwrap();
         h
+    }
+
+    #[test]
+    fn frontend_negatives_keep_the_test_source_and_strict_variant_without_loading_helpers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h = harness();
+        h.test262_path = tmp.path().to_owned();
+        let file = tmp.path().join("case.js");
+        for phase in ["parse", "early"] {
+            fs::write(
+                &file,
+                format!("/*---\nnegative:\n  phase: {phase}\n  type: SyntaxError\nincludes: [absent.js]\n---*/\nlet x; let x;"),
+            )
+            .unwrap();
+            let test = h.parse_test_file(&file, "case.js".into()).unwrap();
+            let source = test.source.clone();
+            let vectors = h.generate_case_vectors(&[test]).unwrap();
+            assert_eq!(vectors.len(), 2);
+            assert_eq!(vectors[0].source, source);
+            assert_eq!(vectors[1].source, format!("\"use strict\";\n{source}"));
+            assert_eq!(
+                vectors[0].expected_value,
+                format!("NEGATIVE:{phase}:SyntaxError")
+            );
+        }
     }
 
     #[test]

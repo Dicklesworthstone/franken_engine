@@ -2719,7 +2719,7 @@ fn previous_line_ends_expression(text: &str) -> bool {
         return true;
     }
     if let Some(kind) = parse_variable_declaration_kind(body) {
-        return split_var_declarator_segments(&body[kind.as_str().len()..])
+        return split_top_level_commas(&body[kind.as_str().len()..])
             .last()
             .is_some_and(|last| split_var_declarator_assignment(last).1.is_some());
     }
@@ -7065,20 +7065,18 @@ fn parse_variable_declaration(
         ));
     }
 
-    let declarator_segments = split_var_declarator_segments(body);
-    if declarator_segments.is_empty() {
-        return Err(ParseError::new(
-            ParseErrorCode::InvalidSyntax,
-            format!("{keyword} declaration must include at least one binding"),
-            context.source_label.to_string(),
-            Some(span),
-        ));
-    }
-
+    let declarator_segments = split_top_level_commas(body);
     let mut declarations = Vec::with_capacity(declarator_segments.len());
     for declarator in declarator_segments {
         let (name_raw, initializer_raw) = split_var_declarator_assignment(declarator);
         let name = name_raw.trim();
+        if name.starts_with("...") {
+            return Err(invalid_syntax_error(
+                "a variable declarator cannot be a rest element",
+                &span,
+                context,
+            ));
+        }
         let pattern = parse_binding_pattern(name, &span, context)?;
         reject_let_lexical_binding(&pattern, kind, &span, context)?;
 
@@ -7098,9 +7096,16 @@ fn parse_variable_declaration(
             None if kind == VariableDeclarationKind::Const => {
                 return Err(ParseError::new(
                     ParseErrorCode::InvalidSyntax,
-                    "const declarations must include an initializer in parser scaffold",
+                    "const declarations must include an initializer",
                     context.source_label.to_string(),
                     Some(span.clone()),
+                ));
+            }
+            None if !matches!(pattern, BindingPattern::Identifier(_)) => {
+                return Err(invalid_syntax_error(
+                    "a destructuring declaration requires an initializer",
+                    &span,
+                    context,
                 ));
             }
             None => None,
@@ -7120,66 +7125,14 @@ fn parse_variable_declaration(
     })
 }
 
-fn split_var_declarator_segments(source: &str) -> Vec<&str> {
-    // Shares the top-level comma splitter, so string and regex literals
-    // (`var r = /,/, n = 2;`) never split a declarator.
-    split_top_level_commas(source)
-        .into_iter()
-        .map(str::trim)
-        .filter(|segment| !segment.is_empty())
-        .collect()
-}
-
 fn split_var_declarator_assignment(segment: &str) -> (&str, Option<&str>) {
-    let mut in_quote: Option<char> = None;
-    let mut escaped = false;
-    let mut paren_depth = 0usize;
-    let mut bracket_depth = 0usize;
-    let mut brace_depth = 0usize;
-
-    for (index, ch) in segment.char_indices() {
-        if let Some(quote) = in_quote {
-            if escaped {
-                escaped = false;
-                continue;
-            }
-            if ch == '\\' {
-                escaped = true;
-                continue;
-            }
-            if ch == quote {
-                in_quote = None;
-            }
-            continue;
-        }
-
-        match ch {
-            '\'' | '"' => in_quote = Some(ch),
-            '(' => paren_depth = paren_depth.saturating_add(1),
-            ')' => paren_depth = paren_depth.saturating_sub(1),
-            '[' => bracket_depth = bracket_depth.saturating_add(1),
-            ']' => bracket_depth = bracket_depth.saturating_sub(1),
-            '{' => brace_depth = brace_depth.saturating_add(1),
-            '}' => brace_depth = brace_depth.saturating_sub(1),
-            '=' if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 => {
-                let prev = segment[..index].chars().next_back();
-                let next = segment[index.saturating_add(ch.len_utf8())..]
-                    .chars()
-                    .next();
-                let part_of_comparison =
-                    matches!(prev, Some('=') | Some('!') | Some('<') | Some('>'))
-                        || matches!(next, Some('='));
-                if part_of_comparison {
-                    continue;
-                }
-                let rhs_start = index.saturating_add(ch.len_utf8());
-                return (&segment[..index], Some(&segment[rhs_start..]));
-            }
-            _ => {}
-        }
+    // A pattern can contain nested defaults, regexes, and template literals.
+    // Only the assignment after the complete binding starts its initializer.
+    if let Some(index) = find_top_level_eq(segment) {
+        (&segment[..index], Some(&segment[index + 1..]))
+    } else {
+        (segment, None)
     }
-
-    (segment, None)
 }
 
 fn parse_expression(

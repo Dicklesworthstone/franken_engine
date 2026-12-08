@@ -1046,6 +1046,52 @@ fn const_declaration_without_initializer_is_rejected() {
 }
 
 #[test]
+fn variable_declarators_preserve_initializers_after_nested_literals() {
+    let parser = CanonicalEs2020Parser;
+    for source in [
+        "const {[`{`]: x} = input, tail = 1;",
+        "var [x = `[`] = input, tail = 1;",
+    ] {
+        let tree = parser.parse(source, ParseGoal::Script).expect(source);
+        let Statement::VariableDeclaration(decl) = &tree.body[0] else {
+            panic!("expected a declaration");
+        };
+        assert_eq!(decl.declarations.len(), 2);
+        assert!(matches!(
+            &decl.declarations[0].initializer,
+            Some(Expression::Identifier(name)) if name == "input"
+        ));
+        assert_eq!(decl.declarations[1].name(), Some("tail"));
+    }
+}
+
+#[test]
+fn declarations_require_complete_bindings_and_pattern_initializers() {
+    let parser = CanonicalEs2020Parser;
+    for source in [
+        "var ,x;",
+        "var x,;",
+        "let x = 1,, y = 2;",
+        "const x = 1,;",
+        "var ...x = source;",
+        "var {x};",
+        "let [x];",
+        "for (var [x]; test; step) {}",
+    ] {
+        let err = parser.parse(source, ParseGoal::Script).expect_err(source);
+        assert_eq!(err.code, ParseErrorCode::InvalidSyntax, "{source}: {err}");
+    }
+    for source in [
+        "var x, y; let a, b;",
+        "for (let [head] of items) {}",
+        "for (var {length} in items) {}",
+        "for (let [head] = items; head; head--) {}",
+    ] {
+        parser.parse(source, ParseGoal::Script).expect(source);
+    }
+}
+
+#[test]
 fn var_declaration_missing_binding_is_rejected() {
     let parser = CanonicalEs2020Parser;
     let err = parser

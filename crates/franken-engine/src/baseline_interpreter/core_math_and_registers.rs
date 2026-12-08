@@ -554,13 +554,16 @@ impl InterpreterCore {
                         message: format!("toString() radix must be between 2 and 36 (got {radix})"),
                     });
                 }
-                self.number_to_string_impl(number, radix as i32).map(Value::str)
+                self.number_to_string_impl(number, radix as i32)
+                    .map(Value::str)
             }
             NumberFormat::Fixed => {
                 let digits = digits.unwrap_or(0);
                 if !(0..=100).contains(&digits) {
                     return Err(InterpreterError::RangeError {
-                        message: format!("toFixed() digits must be between 0 and 100 (got {digits})"),
+                        message: format!(
+                            "toFixed() digits must be between 0 and 100 (got {digits})"
+                        ),
                     });
                 }
                 Ok(Value::str(number_to_fixed_string(number, digits as usize)))
@@ -576,13 +579,21 @@ impl InterpreterCore {
                 if let Some(count) = digits
                     && !(min..=100).contains(&count)
                 {
-                    let name = if exponential { "toExponential" } else { "toPrecision" };
+                    let name = if exponential {
+                        "toExponential"
+                    } else {
+                        "toPrecision"
+                    };
                     return Err(InterpreterError::RangeError {
                         message: format!("{name}() argument must be between {min} and 100"),
                     });
                 }
                 let significant = digits.map(|count| count as usize + usize::from(exponential));
-                Ok(Value::str(Self::format_number_significant(number, significant, exponential)))
+                Ok(Value::str(Self::format_number_significant(
+                    number,
+                    significant,
+                    exponential,
+                )))
             }
         }
     }

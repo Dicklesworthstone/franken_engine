@@ -71,6 +71,25 @@ fn string_concat_and_locale_case() {
 }
 
 #[test]
+fn number_formatting_propagates_the_original_thrown_value_after_checking_the_receiver() {
+    check(
+        r#"
+        var marker = {}, calls = 0, out = [];
+        var digits = { valueOf() { calls++; throw marker; } };
+        for (var name of ['toFixed', 'toPrecision', 'toExponential', 'toString']) {
+            try { Number.prototype[name].call(Infinity, digits); }
+            catch (e) { out.push(e === marker); }
+            try { Number.prototype[name].call({}, digits); }
+            catch (e) { out.push(e.name); }
+        }
+        out.push(calls, Number.prototype.valueOf.call(new Number(7), digits));
+        out.join(',');
+        "#,
+        "true,TypeError,true,TypeError,true,TypeError,true,TypeError,4,7",
+    );
+}
+
+#[test]
 fn number_to_precision_and_exponential() {
     check(
         "[(1000000000000000.25).toExponential(), (1000000000000000.25).toExponential(16)].join();",

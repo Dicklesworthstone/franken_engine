@@ -6939,7 +6939,10 @@ fn catch_parameters_use_decoded_names_and_a_private_destructuring_temporary() {
     let Statement::TryCatch(stmt) = &tree.body[0] else {
         panic!("expected a try statement");
     };
-    assert_eq!(stmt.handler.as_ref().unwrap().parameter.as_deref(), Some("e"));
+    assert_eq!(
+        stmt.handler.as_ref().unwrap().parameter.as_deref(),
+        Some("e")
+    );
 
     let tree = parse_script("try {} catch ({x}) { let __catch_parameter = x; }");
     let Statement::TryCatch(stmt) = &tree.body[0] else {

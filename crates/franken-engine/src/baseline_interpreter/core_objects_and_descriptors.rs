@@ -15264,14 +15264,12 @@ impl InterpreterCore {
                 }
             }
 
-            "builtin:NumberPrototypeToString" => {
-                self.format_number_prototype(
-                    module,
-                    NumberFormat::Radix,
-                    self.arg_or_undefined(args, 0)?,
-                    self.arg_or_undefined(args, 1)?,
-                )
-            }
+            "builtin:NumberPrototypeToString" => self.format_number_prototype(
+                module,
+                NumberFormat::Radix,
+                self.arg_or_undefined(args, 0)?,
+                self.arg_or_undefined(args, 1)?,
+            ),
 
             "builtin:PromiseAll" => {
                 self.dispatch_promise_combinator(PromiseCombinatorKind::All, args, module)
@@ -17196,14 +17194,12 @@ impl InterpreterCore {
             }
 
             // Removed duplicate StringPrototypeSubstr - implementation at line ~11150 is identical
-            "builtin:NumberPrototypeToFixed" => {
-                self.format_number_prototype(
-                    module,
-                    NumberFormat::Fixed,
-                    self.arg_or_undefined(args, 0)?,
-                    self.arg_or_undefined(args, 1)?,
-                )
-            }
+            "builtin:NumberPrototypeToFixed" => self.format_number_prototype(
+                module,
+                NumberFormat::Fixed,
+                self.arg_or_undefined(args, 0)?,
+                self.arg_or_undefined(args, 1)?,
+            ),
 
             "builtin:ArrayPrototypeCopyWithin" => {
                 // Array.prototype.copyWithin(target, start[, end]) implementation (ES2015)
@@ -17338,14 +17334,12 @@ impl InterpreterCore {
                 Ok(Value::str(result))
             }
 
-            "builtin:NumberPrototypeToExponential" => {
-                self.format_number_prototype(
-                    module,
-                    NumberFormat::Exponential,
-                    self.arg_or_undefined(args, 0)?,
-                    self.arg_or_undefined(args, 1)?,
-                )
-            }
+            "builtin:NumberPrototypeToExponential" => self.format_number_prototype(
+                module,
+                NumberFormat::Exponential,
+                self.arg_or_undefined(args, 0)?,
+                self.arg_or_undefined(args, 1)?,
+            ),
 
             // Removed duplicate ArrayPrototypeValues - implementation at line ~11973 uses proper iterator semantics
             "builtin:ObjectIsSealed" => {
@@ -17371,14 +17365,12 @@ impl InterpreterCore {
                 Ok(Value::str(result))
             }
 
-            "builtin:NumberPrototypeToPrecision" => {
-                self.format_number_prototype(
-                    module,
-                    NumberFormat::Precision,
-                    self.arg_or_undefined(args, 0)?,
-                    self.arg_or_undefined(args, 1)?,
-                )
-            }
+            "builtin:NumberPrototypeToPrecision" => self.format_number_prototype(
+                module,
+                NumberFormat::Precision,
+                self.arg_or_undefined(args, 0)?,
+                self.arg_or_undefined(args, 1)?,
+            ),
 
             // Removed duplicate ArrayPrototypeKeys - implementation at line ~11907 uses proper iterator semantics
             "builtin:WeakMapPrototypeHas" => {

@@ -12082,9 +12082,18 @@ fn serialized_number_formatting_matches_ecmascript_on_both_lanes() {
 
 #[test]
 fn serialized_number_methods_enforce_receiver_brand_and_argument_conversion() {
-    for method in ["ToFixed", "ToString", "ToPrecision", "ToExponential", "ValueOf"] {
+    for method in [
+        "ToFixed",
+        "ToString",
+        "ToPrecision",
+        "ToExponential",
+        "ValueOf",
+    ] {
         let module = test_module(vec![
-            Ir3Instruction::LoadBool { dst: 0, value: true },
+            Ir3Instruction::LoadBool {
+                dst: 0,
+                value: true,
+            },
             Ir3Instruction::LoadInt { dst: 1, value: 101 },
             Ir3Instruction::HostCall {
                 capability: CapabilityTag(format!("builtin:NumberPrototype{method}")),
@@ -12094,7 +12103,10 @@ fn serialized_number_methods_enforce_receiver_brand_and_argument_conversion() {
             Ir3Instruction::Return { value: 2 },
         ]);
         for result in [qjs_run_with_builtin(&module), v8_run_with_builtin(&module)] {
-            assert!(matches!(result, Err(InterpreterError::TypeError { .. })), "{method}");
+            assert!(
+                matches!(result, Err(InterpreterError::TypeError { .. })),
+                "{method}"
+            );
         }
     }
     for method in ["ToFixed", "ToString", "ToPrecision", "ToExponential"] {
@@ -12103,7 +12115,10 @@ fn serialized_number_methods_enforce_receiver_brand_and_argument_conversion() {
                 dst: 0,
                 bits: f64::INFINITY.to_bits(),
             },
-            Ir3Instruction::LoadBigInt { dst: 1, value: "2".to_string() },
+            Ir3Instruction::LoadBigInt {
+                dst: 1,
+                value: "2".to_string(),
+            },
             Ir3Instruction::HostCall {
                 capability: CapabilityTag(format!("builtin:NumberPrototype{method}")),
                 args: RegRange { start: 0, count: 2 },
@@ -12112,7 +12127,10 @@ fn serialized_number_methods_enforce_receiver_brand_and_argument_conversion() {
             Ir3Instruction::Return { value: 2 },
         ]);
         for result in [qjs_run_with_builtin(&module), v8_run_with_builtin(&module)] {
-            assert!(matches!(result, Err(InterpreterError::TypeError { .. })), "{method}");
+            assert!(
+                matches!(result, Err(InterpreterError::TypeError { .. })),
+                "{method}"
+            );
         }
     }
 }

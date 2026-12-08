@@ -1885,7 +1885,7 @@ impl InterpreterCore {
                     let existing = PolyPropEntry {
                         shape_id: *prev_shape,
                         key: prev_key.clone(),
-                        slot: usize::from(*prev_slot),
+                        slot: *prev_slot as usize,
                     };
                     let new_entry = PolyPropEntry {
                         shape_id,
@@ -4449,7 +4449,7 @@ impl InterpreterCore {
                                     if let Some((cur_shape, o)) = obj_and_shape
                                         && cur_shape == *shape_id
                                         && let Some(v) =
-                                            o.properties.get_ordinary_slot(usize::from(*slot))
+                                            o.properties.get_ordinary_slot(*slot as usize)
                                     {
                                         if write_public_prop_scalar_from_ref!(dst, v, closure_meta)
                                         {

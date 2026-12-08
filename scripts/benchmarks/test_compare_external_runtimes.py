@@ -66,11 +66,22 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(bench.decode_observable("frankenengine", malformed)["status"], "invalid_report")
 
     def test_containment_and_invalid_console_entries_are_refused(self):
-        for raw in [self.report(containment_action="terminate"),
+        for raw in [self.report(containment_action="sandbox"),
+                    self.report(containment_action="suspend"),
+                    self.report(containment_action="terminate"),
+                    self.report(containment_action="quarantine"),
+                    self.report(containment_action="unknown"),
                     self.report(console_output="not an array"),
                     self.report([{"level": "Unknown", "message": "x"}]),
                     self.report([{"level": "Log", "message": 3}])]:
             self.assertEqual(bench.decode_observable("frankenengine", raw)["status"], "invalid_report")
+        for non_containing in ("allow", "challenge"):
+            decoded = bench.decode_observable(
+                "frankenengine",
+                self.report([{"level": "Log", "message": "ok"}], containment_action=non_containing),
+            )
+            self.assertEqual(decoded["status"], "ok")
+            self.assertEqual(decoded["containment_action"], non_containing)
         failure = {"status": "exit_error", "exit_code": 2, "stderr": "failed"}
         self.assertEqual(bench.decode_observable("frankenengine", failure), failure)
 

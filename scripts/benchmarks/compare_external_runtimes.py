@@ -87,7 +87,14 @@ def decode_observable(name: str, raw: dict[str, Any]) -> dict[str, Any]:
                 raise ValueError("frankenctl run report is not an object")
             if report.get("schema_version") != "franken-engine.frankenctl.run.v2":
                 raise ValueError("unsupported frankenctl run report schema")
-            if report.get("containment_action") != "allow":
+            # Default `frankenctl run` (without `--witness`) grants the 7-capability
+            # `engine_core` profile (>= ELEVATED_CAPABILITY_BREADTH_FLOOR=6), so
+            # benign completions report non-containing `challenge` alongside `allow`
+            # (pinned in perf_h2/perf_h6 run_output.golden.json). Restrictive or
+            # terminating actions (`sandbox`, `suspend`, `terminate`, `quarantine`)
+            # remain fail-closed.
+            containment_action = report.get("containment_action")
+            if containment_action not in ("allow", "challenge"):
                 raise ValueError("execution was not allowed to complete normally")
             entries = report["console_output"]
             if not isinstance(entries, list):
@@ -105,6 +112,7 @@ def decode_observable(name: str, raw: dict[str, Any]) -> dict[str, Any]:
                     raise ValueError("unknown console level")
             stdout = "".join(out).encode("utf-8")
             stderr = "".join(err).encode("utf-8") + stderr
+            result["containment_action"] = containment_action
             result["lane"] = report.get("lane")
             result["instructions_executed"] = report.get("instructions_executed")
         except (ValueError, TypeError, KeyError, UnicodeError) as error:

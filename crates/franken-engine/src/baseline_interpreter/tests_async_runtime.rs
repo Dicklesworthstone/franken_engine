@@ -15645,6 +15645,119 @@ fn test262_async_completion_tracks_the_original_callable_across_jobs() {
     ));
 }
 
+fn test262_script(label: &str, source: &str, goal: ParseGoal) -> Ir3Module {
+    let tree = CanonicalEs2020Parser
+        .parse_with_options(
+            ParserSource {
+                label: label.into(),
+                text: source.into(),
+            },
+            goal,
+            &ParserOptions::default(),
+        )
+        .expect(label);
+    lower_ir0_to_ir3(
+        &Ir0Module::from_syntax_tree(tree, label),
+        &LoweringContext::new("test262", "script-setup", label).with_script_realm_lexicals(),
+    )
+    .expect(label)
+    .ir3
+}
+
+#[test]
+fn test262_scripts_share_global_cells_and_keep_separate_declaration_instantiation() {
+    let setup = [
+        test262_script(
+            "sta.js",
+            r#"
+            let value = 1; const stable = 4;
+            function advance() { value += stable; return value; }
+            function readLater() { return later; }
+            var sawGuest = typeof guest;
+        "#,
+            ParseGoal::Script,
+        ),
+        test262_script(
+            "assert.js",
+            "let later = advance(); var api = advance;",
+            ParseGoal::Script,
+        ),
+    ];
+    for goal in [ParseGoal::Script, ParseGoal::Module] {
+        let body = test262_script(
+            "test.js",
+            r#"
+            function guest() {}
+            if (sawGuest !== "undefined") throw "guest declaration was hoisted into setup";
+            if (readLater() !== 5 || api() !== 9 || value !== 9) throw "wrong lexical cell";
+            if ("value" in globalThis || "stable" in globalThis) throw "lexical became a property";
+            var immutable = false; try { stable = 3; } catch (e) { immutable = e instanceof TypeError; }
+            if (!immutable) throw "constant binding was writable";
+        "#,
+            goal,
+        );
+        let mut core = test_interpreter();
+        core.execute_ephemeral_with_test262_setup(&body, None, &setup, |i| {
+            panic!("helper {i} failed")
+        })
+        .expect("Script globals and live closure cells survive into the guest");
+    }
+    let body = test262_script(
+        "module.mjs",
+        "let value = 77; if (advance() !== 9 || value !== 77) throw 'shadow';",
+        ParseGoal::Module,
+    );
+    test_interpreter()
+        .execute_ephemeral_with_test262_setup(&body, None, &setup, |i| panic!("helper {i} failed"))
+        .expect("module lexical can shadow realm lexical");
+}
+
+#[test]
+fn test262_setup_failure_precedes_guest_and_cannot_complete_its_async_callback() {
+    let body = test262_script(
+        "guest.js",
+        "globalThis.guestRan = true; throw new TypeError();",
+        ParseGoal::Script,
+    );
+    for source in [
+        "throw new TypeError();",
+        "Promise.reject(new TypeError());",
+        "$DONE();",
+        "let existing;",
+    ] {
+        let helpers = [
+            test262_script("sta.js", "let existing = 1;", ParseGoal::Script),
+            test262_script("helper.js", source, ParseGoal::Script),
+        ];
+        let mut core = test_interpreter();
+        core.enable_test262_async_completion();
+        let mut failed = None;
+        core.execute_ephemeral_with_test262_setup(&body, None, &helpers, |i| failed = Some(i))
+            .expect_err(source);
+        assert_eq!(failed, Some(1), "{source}");
+        assert_eq!(
+            core.load_runtime_name("guestRan", true).unwrap(),
+            Value::Undefined
+        );
+    }
+    let helpers = [test262_script(
+        "sta.js",
+        "let shared = 1;",
+        ParseGoal::Script,
+    )];
+    let guest = test262_script("guest.js", "var shared;", ParseGoal::Script);
+    let mut core = test_interpreter();
+    core.execute_ephemeral_with_test262_setup(&guest, None, &helpers, |i| {
+        panic!("helper {i} failed")
+    })
+    .expect_err("guest var conflicts with a setup lexical");
+    assert!(
+        core.pending_exception
+            .as_ref()
+            .is_some_and(|v| core.thrown_builtin_error_name(v) == Some("SyntaxError"))
+    );
+}
+
 #[test]
 fn test262_async_completion_requires_an_opted_in_realm_and_a_callable() {
     let mut core = test_interpreter();

@@ -1677,6 +1677,17 @@ pub type InstrIndex = u32;
 pub const GLOBAL_VAR_BINDING_KIND: u8 = 6;
 pub const GLOBAL_FUNCTION_BINDING_KIND: u8 = 7;
 pub const GLOBAL_LEXICAL_BINDING_KIND: u8 = 8;
+/// Persistent Script lexicals carry their private capture-cell key. The realm
+/// environment also resolves the source identifier to that very same cell.
+pub const REALM_LET_BINDING_KIND: u8 = 9;
+pub const REALM_CONST_BINDING_KIND: u8 = 10;
+pub(crate) const CAPTURE_CELL_NAME_PREFIX: &str = "\0capture-cell\0";
+
+pub(crate) fn parse_capture_cell_name(name: &str) -> Option<(BindingId, &str)> {
+    let encoded = name.strip_prefix(CAPTURE_CELL_NAME_PREFIX)?;
+    let (origin, source_name) = encoded.split_once('\0')?;
+    Some((origin.parse().ok()?, source_name))
+}
 
 /// Register range [start, start+count).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -3619,15 +3630,19 @@ pub fn verify_ir3_specialization(module: &Ir3Module) -> Result<(), IrError> {
                 GLOBAL_VAR_BINDING_KIND
                     | GLOBAL_FUNCTION_BINDING_KIND
                     | GLOBAL_LEXICAL_BINDING_KIND
+                    | REALM_LET_BINDING_KIND
+                    | REALM_CONST_BINDING_KIND
             )
         {
             require_script_global_schema(&module.header)?;
-            let name = module.constant_pool.get(*name_pool_index as usize);
+            let name = module.constant_pool.get(*name_pool_index as usize).and_then(|n| n.as_str());
+            let name = if matches!(*kind, REALM_LET_BINDING_KIND | REALM_CONST_BINDING_KIND) {
+                name.and_then(parse_capture_cell_name).map(|(_, source)| source)
+            } else {
+                name
+            };
             if !global_prelude
-                || name.is_none_or(|name| {
-                    name.as_str()
-                        .is_none_or(|name| name.is_empty() || name.contains('\0'))
-                })
+                || name.is_none_or(|name| name.is_empty() || name.contains('\0'))
                 || !global_names.insert(name)
             {
                 return Err(IrError::new(

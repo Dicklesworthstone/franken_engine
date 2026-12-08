@@ -99,7 +99,10 @@ const IFC_FLOW_PROOF_ERROR_CODE: &str = "FE-LOWER-IFC-0001";
 const IFC_FLOW_PROOF_SCHEMA_VERSION: &str = "frankenengine.ir2_flow_proof_witness.v1";
 const LEXICAL_BINDING_SENTINEL_PREFIX: &str = "\0lexical\0";
 const CAPTURE_ORIGIN_SENTINEL_PREFIX: &str = "\0capture-origin\0";
-const CAPTURE_CELL_NAME_PREFIX: &str = "\0capture-cell\0";
+use crate::ir_contract::{
+    CAPTURE_CELL_NAME_PREFIX, REALM_CONST_BINDING_KIND, REALM_LET_BINDING_KIND,
+    parse_capture_cell_name,
+};
 const GLOBAL_OBJECT_CAPTURE_PREFIX: &str = "\0global-object-binding\0";
 const STRICT_ASSIGNMENT_CONTEXT_SENTINEL: &str = "\0strict-assignment-context";
 const CLASS_EXPRESSION_SELF_CAPTURE_PREFIX: &str = "\0class-expression-self\0";
@@ -373,12 +376,6 @@ fn capture_cell_name(name: &str, origin_id: BindingId) -> String {
     format!("{CAPTURE_CELL_NAME_PREFIX}{origin_id}\0{name}")
 }
 
-fn parse_capture_cell_name(name: &str) -> Option<(BindingId, &str)> {
-    let encoded = name.strip_prefix(CAPTURE_CELL_NAME_PREFIX)?;
-    let (origin_id, source_name) = encoded.split_once('\0')?;
-    Some((origin_id.parse().ok()?, source_name))
-}
-
 fn script_global_binding_sentinel(name: &str) -> String {
     format!("{LEXICAL_BINDING_SENTINEL_PREFIX}\0script-global-binding\0{name}")
 }
@@ -644,6 +641,9 @@ pub struct LoweringContext {
     /// in explicitly so arbitrary scripts retain deny-all ambient authority.
     #[serde(default)]
     pub authenticated_commonjs_runtime_bindings: bool,
+    /// Preserve top-level Script lexical cells for subsequent Scripts in this realm.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub script_realm_lexicals: bool,
     /// Keep every source import and require on the runtime module boundary.
     /// An installed resolver must authorize these requests before a native
     /// builtin provider or cached module can be used. This does not grant
@@ -683,6 +683,7 @@ impl LoweringContext {
             ambient_authority_grant: AmbientAuthorityGrant::DenyAll,
             host_io_exception_provenance: HostIoExceptionProvenance::Unknown,
             authenticated_commonjs_runtime_bindings: false,
+            script_realm_lexicals: false,
             preserve_runtime_module_loads: false,
             preserve_runtime_esm_core_imports: false,
             forbid_dynamic_codegen: false,
@@ -699,7 +700,12 @@ impl LoweringContext {
         self
     }
 
-    /// Bind lowering to the effective host-I/O source's authenticated
+    pub fn with_script_realm_lexicals(mut self) -> Self {
+        self.script_realm_lexicals = true;
+        self
+    }
+
+/// Bind lowering to the effective host-I/O source's authenticated
     /// filesystem exception provenance contract.
     pub fn with_host_io_exception_provenance(
         mut self,
@@ -1205,6 +1211,7 @@ fn lower_ir0_to_ir3_unit(
         context.authenticated_commonjs_runtime_bindings,
         ir2_hash,
         allow_legacy_string_hostcall_markers,
+        context.script_realm_lexicals,
     ) {
         Ok(result) => {
             events.push(success_event(context, "ir2_to_ir3_lowered"));
@@ -9539,6 +9546,7 @@ fn lower_ir2_to_ir3_with_host_io_exception_provenance(
         authenticated_commonjs_runtime_bindings,
         None,
         true,
+        false,
     )
 }
 
@@ -9551,6 +9559,7 @@ fn lower_ir2_to_ir3_with_input_hash(
     authenticated_commonjs_runtime_bindings: bool,
     input_hash: Option<ContentHash>,
     allow_legacy_string_hostcall_markers: bool,
+    script_realm_lexicals: bool,
 ) -> Result<LoweringPassResult<Ir3Module>, LoweringPipelineError> {
     verify_schema_version(&ir2.header).map_err(lowering_error_from_ir_error)?;
     // Nested function bodies are re-annotated below for their runtime flow
@@ -9807,6 +9816,22 @@ fn lower_ir2_to_ir3_with_input_hash(
             _ => None,
         })
         .collect();
+    let realm_lexicals: BTreeMap<BindingId, &str> = script_scope
+        .filter(|_| script_realm_lexicals)
+        .into_iter()
+        .flat_map(|scope| {
+            scope
+                .bindings
+                .iter()
+                .filter(move |binding| binding.scope == scope.scope_id)
+        })
+        .filter(|binding| {
+            !is_internal_lowering_binding(&binding.name)
+                && declared_binding_ids.contains(&binding.binding_id)
+                && matches!(binding.kind, BindingKind::Let | BindingKind::Const)
+        })
+        .map(|binding| (binding.binding_id, binding.name.as_str()))
+        .collect();
     for &global_name in PREDECLARED_RUNTIME_GLOBALS {
         let Some(binding_id) = name_to_binding_id.get(global_name) else {
             continue;
@@ -9826,7 +9851,7 @@ fn lower_ir2_to_ir3_with_input_hash(
         }
     }
 
-    let shared_top_level_capture_names_by_id: BTreeMap<BindingId, String> =
+    let mut shared_top_level_capture_names_by_id: BTreeMap<BindingId, String> =
         ir2.ops
             .iter()
             .flat_map(|op| match &op.inner {
@@ -9847,6 +9872,10 @@ fn lower_ir2_to_ir3_with_input_hash(
                     .then_some((binding_id, runtime_name))
             })
             .collect();
+    for (&binding_id, &name) in &realm_lexicals {
+        shared_top_level_capture_names_by_id
+            .insert(binding_id, capture_cell_name(name, binding_id));
+    }
     let shared_top_level_capture_names: BTreeSet<String> = shared_top_level_capture_names_by_id
         .values()
         .cloned()
@@ -10039,6 +10068,7 @@ fn lower_ir2_to_ir3_with_input_hash(
         .chain(captured_lexical_binding_ids)
         .chain(import_binding_ids)
         .chain(exported_binding_ids)
+        .chain(realm_lexicals.keys().copied())
         .filter(|id| !script_global_bindings.contains_key(id))
         .collect::<BTreeSet<_>>();
     for id in &runtime_lexical_binding_ids {
@@ -10090,8 +10120,21 @@ fn lower_ir2_to_ir3_with_input_hash(
     // replace it with undefined). The runtime validates the entire prelude
     // before creating any property.
     let mut declared_global_names = BTreeSet::new();
+    for (&binding_id, &name) in &realm_lexicals {
+        let encoded = &shared_top_level_capture_names_by_id[&binding_id];
+        let name_pool_index = push_constant_optimized(&mut constant_pool, encoded);
+        ir3.instructions.push(Ir3Instruction::DeclareBinding {
+            name_pool_index,
+            kind: if binding_kind_by_id.get(&binding_id) == Some(&BindingKind::Const) {
+                REALM_CONST_BINDING_KIND
+            } else {
+                REALM_LET_BINDING_KIND
+            },
+        });
+        declared_global_names.insert(name);
+    }
     for name in &script_restricted_global_lexicals {
-        if declared_global_names.insert(name) {
+        if declared_global_names.insert(name.as_str()) {
             let name_pool_index = push_constant_optimized(&mut constant_pool, name);
             ir3.instructions.push(Ir3Instruction::DeclareBinding {
                 name_pool_index,
@@ -10126,6 +10169,9 @@ fn lower_ir2_to_ir3_with_input_hash(
     if main_scope_pushed {
         ir3.instructions.push(Ir3Instruction::PushScope);
         for (binding_id, name) in &shared_top_level_capture_names_by_id {
+            if realm_lexicals.contains_key(binding_id) {
+                continue;
+            }
             let pool_idx = push_constant_optimized(&mut constant_pool, name);
             ir3.instructions.push(Ir3Instruction::DeclareBinding {
                 name_pool_index: pool_idx,

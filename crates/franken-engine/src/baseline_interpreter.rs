@@ -19467,6 +19467,8 @@ pub struct InterpreterCore {
     /// environment for the duration of one top-level realm. Realm rotation
     /// clears the map before seed-backed heap ObjectIds can be reused.
     realm_dynamic_globals: BTreeMap<String, ScopeBinding>,
+    /// Declarative global environment retained across separately evaluated Scripts.
+    script_realm_lexicals: BTreeMap<String, ScopeBinding>,
     /// The realm's global object (`globalThis`, bd-9vouw.17): seeded once per
     /// realm and bound in every module's scope chain. A free identifier that
     /// no binding resolves reads and writes its properties, own or inherited,

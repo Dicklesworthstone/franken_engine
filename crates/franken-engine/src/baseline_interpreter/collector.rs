@@ -2330,6 +2330,7 @@ impl InterpreterCore {
             last_post_run_epoch: _,
             scope_chain,
             realm_dynamic_globals,
+            script_realm_lexicals,
             realm_global_object,
             process_global_object,
             generated_function_realm_globals,
@@ -2547,6 +2548,7 @@ impl InterpreterCore {
             m.scope_frames(&scope_chain.frames);
             realm_dynamic_globals
                 .values()
+                .chain(script_realm_lexicals.values())
                 .for_each(|binding| m.binding(binding));
             if let Some(global) = realm_global_object {
                 m.object(*global);

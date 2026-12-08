@@ -19043,11 +19043,15 @@ impl InterpreterCore {
                         GLOBAL_VAR_BINDING_KIND
                             | GLOBAL_FUNCTION_BINDING_KIND
                             | crate::ir_contract::GLOBAL_LEXICAL_BINDING_KIND
+                            | crate::ir_contract::REALM_LET_BINDING_KIND
+                            | crate::ir_contract::REALM_CONST_BINDING_KIND
                     ) {
                         if self.ip == 0 {
                             self.validate_script_global_declarations(module)?;
                         }
-                        if kind != crate::ir_contract::GLOBAL_LEXICAL_BINDING_KIND {
+                        if matches!(kind, crate::ir_contract::REALM_LET_BINDING_KIND | crate::ir_contract::REALM_CONST_BINDING_KIND) {
+                            self.instantiate_script_realm_lexical(name.as_ref(), kind)?;
+                        } else if kind != crate::ir_contract::GLOBAL_LEXICAL_BINDING_KIND {
                             self.instantiate_script_global_binding(name.as_ref(), kind)?;
                         }
                         self.ip += 1;

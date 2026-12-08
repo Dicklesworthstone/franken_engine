@@ -6082,7 +6082,9 @@ impl InterpreterCore {
     }
 
     pub(super) fn realm_dynamic_globals_memory_bytes(&self) -> u64 {
-        Self::estimate_scope_bindings_bytes(&self.realm_dynamic_globals)
+        Self::estimate_scope_bindings_bytes(&self.realm_dynamic_globals).saturating_add(
+            Self::estimate_scope_bindings_bytes(&self.script_realm_lexicals),
+        )
     }
 
     pub(super) fn estimate_generated_function_realm_globals_bytes(

@@ -9185,6 +9185,35 @@ impl InterpreterCore {
         compact_tier1: Option<&CompactTier1Program>,
         trace_handoff: TraceHandoff,
     ) -> Result<ExecutionResult, InterpreterError> {
+        self.execute_with_setup_scripts(module, compact_tier1, trace_handoff, &[], |_| {})
+    }
+
+    /// Execute the Test262 harness Scripts in the entry realm before linking
+    /// or executing the guest. Every Script owns its program and register frame.
+    pub(super) fn execute_ephemeral_with_test262_setup(
+        &mut self,
+        module: &Ir3Module,
+        compact_tier1: Option<&CompactTier1Program>,
+        setup: &[Ir3Module],
+        on_setup_failure: impl FnOnce(usize),
+    ) -> Result<ExecutionResult, InterpreterError> {
+        self.execute_with_setup_scripts(
+            module,
+            compact_tier1,
+            TraceHandoff::DrainEphemeralCore,
+            setup,
+            on_setup_failure,
+        )
+    }
+
+    fn execute_with_setup_scripts(
+        &mut self,
+        module: &Ir3Module,
+        compact_tier1: Option<&CompactTier1Program>,
+        trace_handoff: TraceHandoff,
+        setup: &[Ir3Module],
+        on_setup_failure: impl FnOnce(usize),
+    ) -> Result<ExecutionResult, InterpreterError> {
         if let Some(state) = &mut self.test262_async_completion {
             *state = Test262AsyncCompletion::Pending;
         }
@@ -9200,6 +9229,15 @@ impl InterpreterCore {
         self.ensure_vm_dispatch_capability()?;
         let entry_specifier = self.prepare_execution(module)?;
         self.process_exit_code = None;
+        for (index, helper) in setup.iter().enumerate() {
+            if let Err(error) = self.run_test262_setup_script(helper) {
+                on_setup_failure(index);
+                return Err(error);
+            }
+        }
+        if !setup.is_empty() {
+            self.prepare_script_frame(&entry_specifier, true)?;
+        }
         let entry_frame_widths = match compact_tier1 {
             Some(program) => Some(program.verified_function_frame_clear_widths.clone())
                 .filter(|widths| !widths.is_empty()),
@@ -9243,7 +9281,39 @@ impl InterpreterCore {
         self.finish_execution_result_with_trace_handoff(result, trace_handoff)
     }
 
-    /// Arm a deterministic interpreter-state capture at the given
+    fn run_test262_setup_script(&mut self, script: &Ir3Module) -> Result<(), InterpreterError> {
+        crate::ir_contract::verify_ir3_specialization(script).map_err(|error| {
+            InterpreterError::TypeError {
+                expected: "a structurally valid Test262 harness Script".to_string(),
+                got: error.to_string(),
+            }
+        })?;
+        let specifier = &script.header.source_label;
+        if self.module_state.modules.contains_key(specifier) {
+            return Err(InterpreterError::InternalError {
+                details: format!("duplicate Test262 source identity {specifier}"),
+            });
+        }
+        self.ensure_module_record(script, specifier)?;
+        self.prepare_script_frame(specifier, true)?;
+        let result = self.run_top_level_execution(script, None);
+        self.record_execution_outcome(specifier, &result);
+        match result {
+            Ok(_) | Err(InterpreterError::Halted)
+                if self
+                    .test262_async_completion
+                    .is_some_and(|state| state != Test262AsyncCompletion::Pending) =>
+            {
+                Err(InterpreterError::InternalError {
+                    details: "Test262 setup called $DONE before the test body".to_string(),
+                })
+            }
+            Ok(_) | Err(InterpreterError::Halted) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+/// Arm a deterministic interpreter-state capture at the given
     /// nondeterminism tick (trace event count) for the next `execute` run
     /// (bd-fqlfw.3.5.5 / E3.T5d). The capture fires at the first
     /// instruction boundary (or end of execution) where the trace's event
@@ -10568,6 +10638,14 @@ impl InterpreterCore {
         &mut self,
         module_specifier: &str,
     ) -> Result<(), InterpreterError> {
+        self.prepare_script_frame(module_specifier, false)
+    }
+
+    fn prepare_script_frame(
+        &mut self,
+        module_specifier: &str,
+        keep_global_environment: bool,
+    ) -> Result<(), InterpreterError> {
         let max_regs = self.config.max_registers as usize;
         let previous_register_bytes = self.registers_memory_bytes();
         let previous_register_context_label_bytes = self.register_context_labels_memory_bytes();
@@ -10590,7 +10668,12 @@ impl InterpreterCore {
         self.suspended_abrupt_completions.clear();
         self.finally_frames.clear();
         self.pending_finally_entry = None;
-        self.scope_chain = ScopeChain::new();
+        if keep_global_environment {
+            self.scope_chain.frames.truncate(1);
+            self.scope_chain.push(self.config.max_scope_depth)?;
+        } else {
+            self.scope_chain = ScopeChain::new();
+        }
         self.pending_captures.clear();
         self.current_module_specifier = Some(module_specifier.to_string());
         self.active_generated_function_artifact = None;
@@ -10600,7 +10683,9 @@ impl InterpreterCore {
             previous_scope_bytes,
             previous_call_stack_bytes,
         )?;
-        self.inject_runtime_globals()?;
+        if !keep_global_environment {
+            self.inject_runtime_globals()?;
+        }
         Ok(())
     }
 
@@ -11299,6 +11384,7 @@ impl InterpreterCore {
         // Heap-backed realm values are recreated after the authoritative seed
         // reset. Keeping their binding cells here would retain stale ObjectIds.
         self.realm_dynamic_globals.clear();
+        self.script_realm_lexicals.clear();
         self.realm_global_object = None;
         self.process_global_object = None;
         self.generated_function_realm_generation = next_generation;

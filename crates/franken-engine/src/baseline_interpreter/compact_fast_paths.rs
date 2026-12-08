@@ -1815,7 +1815,9 @@ impl InterpreterCore {
         } else if self.scope_chain.binds(name) {
             return None;
         }
-        if self.realm_dynamic_globals.contains_key(name) {
+        if self.realm_dynamic_globals.contains_key(name)
+            || self.script_realm_lexicals.contains_key(name)
+        {
             return None;
         }
         let global_id = self.name_resolving_global_object()?;

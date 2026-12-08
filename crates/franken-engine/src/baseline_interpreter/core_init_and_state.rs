@@ -24,11 +24,8 @@ impl InterpreterCore {
     /// shared map, while ordinary lexical resolution always retains priority.
     #[inline]
     pub(super) fn resolve_runtime_name_binding(&self, name: &str) -> Option<ScopeBinding> {
-        self.scope_chain
-            .resolve(name)
-            .map(|(_, binding)| binding.clone())
-            .or_else(|| {
-                if self.active_generated_function_artifact.is_some() {
+        self.runtime_declarative_name_binding(name).or_else(|| {
+            if self.active_generated_function_artifact.is_some() {
                     self.generated_function_realm_globals
                         .as_ref()
                         .and_then(|globals| globals.get(name))
@@ -37,8 +34,21 @@ impl InterpreterCore {
                     self.realm_dynamic_globals.get(name).cloned()
                 } else {
                     None
-                }
-            })
+                })
+    }
+
+    fn runtime_declarative_name_binding(&self, name: &str) -> Option<ScopeBinding> {
+        let scoped = self.scope_chain.resolve(name);
+        // An old closure can retain a snapshot of the original global frame.
+        // Later Scripts can install a lexical binding that shadows an injected
+        // global. Local/function lexical environments retain first priority.
+        if scoped.as_ref().is_none_or(|(depth, _)| *depth == 0)
+            && self.active_generated_function_artifact.is_none()
+            && let Some(binding) = self.script_realm_lexicals.get(name)
+        {
+            return Some(binding.clone());
+        }
+        scoped.map(|(_, binding)| binding.clone())
     }
 
     /// Validate the complete Script declaration list before mutating the global
@@ -66,16 +76,28 @@ impl InterpreterCore {
                 GLOBAL_VAR_BINDING_KIND
                     | GLOBAL_FUNCTION_BINDING_KIND
                     | crate::ir_contract::GLOBAL_LEXICAL_BINDING_KIND
+                    | crate::ir_contract::REALM_LET_BINDING_KIND
+                    | crate::ir_contract::REALM_CONST_BINDING_KIND
             ) {
                 break;
             }
             let name = Self::scoped_constant_name(module, *name_pool_index);
-            let key = RuntimePropertyKey::String(name.as_ref().into());
+            let realm_lexical = matches!(*kind, crate::ir_contract::REALM_LET_BINDING_KIND | crate::ir_contract::REALM_CONST_BINDING_KIND);
+            let name = if realm_lexical {
+                crate::ir_contract::parse_capture_cell_name(name.as_ref())
+                    .ok_or_else(|| InterpreterError::InternalError { details: "malformed Script lexical key".into() })?.1
+            } else {
+                name.as_ref()
+            };
+            if self.script_realm_lexicals.contains_key(name) {
+                return Err(self.throw_js_error("SyntaxError", format!("Identifier '{name}' has already been declared")));
+            }
+            let key = RuntimePropertyKey::String(name.into());
             let object = self
                 .heap
                 .get(object_id.0 as usize)
                 .ok_or(InterpreterError::ObjectNotFound { id: object_id.0 })?;
-            if *kind == crate::ir_contract::GLOBAL_LEXICAL_BINDING_KIND {
+            if *kind == crate::ir_contract::GLOBAL_LEXICAL_BINDING_KIND || realm_lexical {
                 if object.own_runtime_property_descriptor(&key).is_some()
                     && !object.own_property_attributes(&key).configurable
                 {
@@ -110,6 +132,57 @@ impl InterpreterCore {
                     ),
                 ));
             }
+        }
+        Ok(())
+    }
+
+    /// Publish one TDZ cell both to the Script's private capture key and to
+    /// the realm's declarative environment. The public name is never an own
+    /// property of `globalThis`. Captured closures keep the same Rc cell.
+    pub(super) fn instantiate_script_realm_lexical(
+        &mut self,
+        encoded: &str,
+        kind: u8,
+    ) -> Result<(), InterpreterError> {
+        let (_, source) =
+            crate::ir_contract::parse_capture_cell_name(encoded).ok_or_else(|| {
+                InterpreterError::InternalError {
+                    details: "malformed Script lexical key".into(),
+                }
+            })?;
+        let kind = if kind == crate::ir_contract::REALM_CONST_BINDING_KIND {
+            BindingKind::Const
+        } else {
+            BindingKind::Let
+        };
+        let binding = ScopeBinding::with_state(kind, Value::Undefined, false);
+        let old_bytes = self
+            .scope_chain_memory_bytes()
+            .saturating_add(self.realm_dynamic_globals_memory_bytes());
+        let old_local = self
+            .scope_chain
+            .current_mut()?
+            .insert_binding(encoded.to_owned(), binding.clone());
+        let old_global = self
+            .script_realm_lexicals
+            .insert(source.to_owned(), binding);
+        if let Err(error) = self.apply_memory_component_delta(
+            old_bytes,
+            self.scope_chain_memory_bytes()
+                .saturating_add(self.realm_dynamic_globals_memory_bytes()),
+        ) {
+            let frame = self.scope_chain.current_mut()?;
+            if let Some(old) = old_local {
+                frame.insert_binding(encoded.to_owned(), old);
+            } else {
+                frame.remove_binding(encoded);
+            }
+            if let Some(old) = old_global {
+                self.script_realm_lexicals.insert(source.to_owned(), old);
+            } else {
+                self.script_realm_lexicals.remove(source);
+            }
+            return Err(error);
         }
         Ok(())
     }
@@ -162,7 +235,9 @@ impl InterpreterCore {
         let previous_realm_global_bytes = self.realm_dynamic_globals_memory_bytes();
         let previous_generated_realm_global_bytes =
             self.generated_function_realm_globals_memory_bytes();
-        self.scope_chain.current_mut()?.remove_binding(name);
+        if let Some(global) = self.scope_chain.frames.first_mut() {
+            global.remove_binding(name);
+        }
         self.realm_dynamic_globals.remove(name);
         self.apply_scope_closure_call_stack_realm_memory_delta(
             previous_scope_bytes,
@@ -178,8 +253,8 @@ impl InterpreterCore {
         &mut self,
         name: &str,
     ) -> Result<u32, InterpreterError> {
-        let reference = if let Some((_, binding)) = self.scope_chain.resolve(name) {
-            RuntimeNameReference::Resolved(binding.clone())
+        let reference = if let Some(binding) = self.runtime_declarative_name_binding(name) {
+            RuntimeNameReference::Resolved(binding)
         } else if self.active_generated_function_artifact.is_some() {
             self.generated_function_realm_globals
                 .as_ref()
@@ -757,7 +832,7 @@ impl InterpreterCore {
     /// (scope-chain) binding is not a deletable property, so it returns
     /// `false`, matching `delete` of an environment Reference.
     pub(super) fn delete_runtime_name(&mut self, name: &str) -> Result<bool, InterpreterError> {
-        if self.scope_chain.resolve(name).is_some() {
+        if self.runtime_declarative_name_binding(name).is_some() {
             return Ok(false);
         }
         // The global object's NaN, Infinity and undefined are
@@ -1199,6 +1274,7 @@ impl InterpreterCore {
             last_post_run_epoch: None,
             scope_chain,
             realm_dynamic_globals: BTreeMap::new(),
+            script_realm_lexicals: BTreeMap::new(),
             realm_global_object: None,
             process_global_object: None,
             generated_function_realm_globals: None,

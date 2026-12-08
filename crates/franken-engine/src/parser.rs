@@ -9033,9 +9033,9 @@ fn is_conditional_question_at(bytes: &[u8], i: usize) -> bool {
         return false;
     }
     match bytes.get(i + 1) {
-        None | Some(b'?') => false,
+        Some(b'?') => false,
         Some(b'.') => bytes.get(i + 2).is_some_and(u8::is_ascii_digit),
-        Some(_) => true,
+        _ => true,
     }
 }
 
@@ -9176,8 +9176,11 @@ fn try_parse_conditional(
                 let consequent_src = rest[..colon_idx].trim();
                 let alternate_src = rest[colon_idx + 1..].trim();
                 if test_src.is_empty() || consequent_src.is_empty() || alternate_src.is_empty() {
-                    i += 1;
-                    continue;
+                    return Some(Err(invalid_syntax_error(
+                        "conditional expression requires a test and both branches",
+                        span,
+                        context,
+                    )));
                 }
                 let test = match parse_expression(test_src, span, context, recursion_depth + 1) {
                     Ok(e) => e,
@@ -9222,6 +9225,11 @@ fn try_parse_conditional(
                     alternate: Box::new(alternate),
                 }));
             }
+            return Some(Err(invalid_syntax_error(
+                "conditional expression is missing its matching `:`",
+                span,
+                context,
+            )));
         }
         i += 1;
     }
@@ -9335,17 +9343,8 @@ fn find_ternary_colon(s: &str) -> Option<usize> {
             _ => {}
         }
         if depth_paren == 0 && depth_bracket == 0 && depth_brace == 0 {
-            if b == b'?' {
-                match bytes.get(i + 1).copied() {
-                    // Nullish `??` — skip both bytes, not a ternary `?`.
-                    Some(b'?') => {
-                        i += 2;
-                        continue;
-                    }
-                    // Optional chaining `?.` — not a ternary `?`.
-                    Some(b'.') => {}
-                    _ => question_depth += 1,
-                }
+            if is_conditional_question_at(bytes, i) {
+                question_depth += 1;
             } else if b == b':' {
                 if question_depth == 0 {
                     return Some(i);
@@ -15462,12 +15461,7 @@ fn has_top_level_in_operator(text: &str) -> bool {
             b'(' | b'[' | b'{' => depth += 1,
             b')' | b']' | b'}' => depth -= 1,
             // A conditional's `?`, not `??` or `?.` (`a?.5:b` is one).
-            b'?' if depth == 0
-                && bytes.get(i + 1) != Some(&b'?')
-                && (i == 0 || bytes[i - 1] != b'?')
-                && !(bytes.get(i + 1) == Some(&b'.')
-                    && !bytes.get(i + 2).is_some_and(u8::is_ascii_digit)) =>
-            {
+            b'?' if depth == 0 && is_conditional_question_at(bytes, i) => {
                 open_conditionals += 1;
             }
             b':' if depth == 0 && open_conditionals > 0 => open_conditionals -= 1,

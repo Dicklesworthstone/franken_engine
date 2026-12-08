@@ -6298,6 +6298,65 @@ fn ternary_conditional() {
 }
 
 #[test]
+fn conditional_decimal_branches_keep_their_matching_colon() {
+    let tree = parse_script("outer ? inner?.5 : .25 : fallback;");
+    let Expression::Conditional {
+        consequent,
+        alternate,
+        ..
+    } = first_expr(&tree)
+    else {
+        panic!("expected an outer conditional");
+    };
+    assert!(matches!(alternate.as_ref(), Expression::Identifier(n) if n == "fallback"));
+    let Expression::Conditional {
+        test,
+        consequent,
+        alternate,
+    } = consequent.as_ref()
+    else {
+        panic!("expected an inner conditional");
+    };
+    assert!(matches!(test.as_ref(), Expression::Identifier(n) if n == "inner"));
+    assert!(
+        matches!(consequent.as_ref(), Expression::FloatLiteral(bits) if f64::from_bits(*bits) == 0.5)
+    );
+    assert!(
+        matches!(alternate.as_ref(), Expression::FloatLiteral(bits) if f64::from_bits(*bits) == 0.25)
+    );
+
+    let tree =
+        parse_script("switch (n) { case obj?.key ?? flag?.5:0: hit(); break; default: miss(); }");
+    let Statement::Switch(switch) = &tree.body[0] else {
+        panic!("expected a switch");
+    };
+    assert_eq!(switch.cases.len(), 2);
+    assert!(matches!(
+        &switch.cases[0].test,
+        Some(Expression::Conditional { .. })
+    ));
+    assert_eq!(switch.cases[0].consequent.len(), 2);
+    assert!(switch.cases[1].test.is_none());
+}
+
+#[test]
+fn incomplete_conditional_is_a_syntax_error() {
+    for source in [
+        "a ?",
+        "a ? b",
+        "a ? : c",
+        "a ? b :",
+        "? b : c",
+        "a ? b ? c : d",
+    ] {
+        let error = CanonicalEs2020Parser
+            .parse(source, ParseGoal::Script)
+            .expect_err(source);
+        assert_eq!(error.code, ParseErrorCode::InvalidSyntax, "{source}");
+    }
+}
+
+#[test]
 fn call_expression_no_args() {
     let tree = parse_script("foo()");
     match first_expr(&tree) {

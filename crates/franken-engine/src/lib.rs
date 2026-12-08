@@ -2147,15 +2147,6 @@ impl HybridRouter {
     }
 }
 
-#[allow(clippy::result_large_err)]
-fn normalize_source(source: &str) -> EvalResult<&str> {
-    let normalized = source.trim();
-    if normalized.is_empty() {
-        return Err(EvalError::empty_source());
-    }
-    Ok(normalized)
-}
-
 fn route_reason_for_source(source: &str) -> RouteReason {
     let mut scanner = EvalRouteKeywordScanner::new(source);
     scanner.classify_route()
@@ -2484,18 +2475,20 @@ pub struct PreparedHybridEval {
 
 #[allow(clippy::result_large_err)]
 fn prepare_eval_source(source: &str, trace_scope: &str) -> EvalResult<PreparedEvalSource> {
-    let normalized = normalize_source(source)?;
-    let source_hash = ContentHash::compute(normalized.as_bytes()).to_hex();
+    if source.trim().is_empty() {
+        return Err(EvalError::empty_source());
+    }
+    let source_hash = ContentHash::compute(source.as_bytes()).to_hex();
     let trace_suffix = &source_hash[..16];
     let trace_id = format!("eval-{trace_scope}-{trace_suffix}");
     let decision_id = format!("eval-decision-{trace_suffix}");
     let policy_id = format!("eval-policy-{trace_scope}");
-    let source_label = match classify_source_language(None, normalized) {
+    let source_label = match classify_source_language(None, source) {
         crate::ts_normalization::SourceLanguage::JavaScript => "<eval>",
         crate::ts_normalization::SourceLanguage::TypeScript => "<eval.ts>",
     };
     let prepared = prepare_source_entry_for_public_entrypoints(
-        normalized,
+        source,
         source_label,
         trace_id.as_str(),
         decision_id.as_str(),
@@ -3661,6 +3654,33 @@ mod tests {
                 "hybrid route classification diverged for {source:?}"
             );
         }
+    }
+
+    #[test]
+    fn eval_ingestion_preserves_outer_whitespace_and_hashbang_position() {
+        let compact = prepare_eval_source("42;", "test").unwrap();
+        let source = "\n\t42; \r\n";
+        let padded = prepare_eval_source(source, "test").unwrap();
+        assert_eq!(padded.prepared_source, source);
+        assert_ne!(compact.trace_id, padded.trace_id);
+        assert_ne!(
+            compact.source_ingestion.original_source_hash,
+            padded.source_ingestion.original_source_hash
+        );
+        assert_eq!(
+            padded.source_ingestion.original_source_hash,
+            padded.source_ingestion.normalized_source_hash
+        );
+
+        let hashbang = "#!/usr/bin/env node\n42;\n";
+        let prepared = prepare_eval_source(hashbang, "test").unwrap();
+        assert!(prepared.source_ingestion.normalization_applied);
+        assert_eq!(prepared.prepared_source.len(), hashbang.len());
+        assert!(prepared.prepared_source.ends_with("\n42;\n"));
+        let displaced = format!("\n{hashbang}");
+        let prepared = prepare_eval_source(&displaced, "test").unwrap();
+        assert!(!prepared.source_ingestion.normalization_applied);
+        assert_eq!(prepared.prepared_source, displaced);
     }
 
     #[test]

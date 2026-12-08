@@ -3454,11 +3454,26 @@ fn mark_pre_reserved_source_scope_bindings(
     }
 }
 
-/// `let`/`const`/`class` names declared directly in a block, with their
-/// binding kind. Block-level function declarations are excluded: they keep
-/// their hoisted initialization.
-fn direct_block_lexical_kinds(statements: &[Statement]) -> Vec<(String, BindingKind)> {
-    let mut kinds = Vec::new();
+/// Re-entering a lexical environment in a loop creates new cells before any
+/// statement (or switch selector) can read or capture them.
+fn emit_fresh_block_bindings(
+    statements: &[Statement],
+    ops: &mut Vec<Ir1Op>,
+    binding_lookup: &BTreeMap<String, BindingId>,
+    control_flow: ControlFlowTargets,
+) {
+    if control_flow.continue_label.is_none() {
+        return;
+    }
+    let mut emit = |name: &str, kind| {
+        if let Some(&binding_id) = binding_lookup.get(name) {
+            ops.push(Ir1Op::CreatePerIterationBinding {
+                binding_id,
+                kind,
+                preserve_state: false,
+            });
+        }
+    };
     for statement in statements {
         match statement {
             Statement::VariableDeclaration(declaration)
@@ -3470,19 +3485,18 @@ fn direct_block_lexical_kinds(statements: &[Statement]) -> Vec<(String, BindingK
                 let kind = binding_kind_for_variable_declaration(declaration.kind);
                 for declarator in &declaration.declarations {
                     for name in declarator.pattern.binding_names() {
-                        kinds.push((name.to_string(), kind));
+                        emit(name, kind);
                     }
                 }
             }
             Statement::ClassDeclaration(class) => {
                 if let Some(name) = &class.name {
-                    kinds.push((name.clone(), BindingKind::Let));
+                    emit(name, BindingKind::Let);
                 }
             }
             _ => {}
         }
     }
-    kinds
 }
 
 fn direct_lexical_binding_names(statements: &[Statement]) -> BTreeSet<String> {
@@ -6002,6 +6016,7 @@ fn lower_finalizer_body_isolated(
     collect_finalizer_lexical_names(&finalizer.body, &mut lexical_names);
     let saved = binding_entry_snapshot(binding_lookup, &lexical_names);
     reserve_and_mark_source_scope_bindings(&finalizer.body, binding_lookup, binding_index);
+    emit_fresh_block_bindings(&finalizer.body, ops, binding_lookup, control_flow);
     let inner_scope = nested_statement_scope(scope_id);
     for inner in hoisted_statement_order(&finalizer.body) {
         lower_statement_to_ir1_with_flow(
@@ -6503,23 +6518,7 @@ fn lower_statement_to_ir1_with_flow(
             let lexical_names = direct_lexical_binding_names(&block.body);
             let lexical_binding_snapshot = binding_entry_snapshot(binding_lookup, &lexical_names);
             reserve_and_mark_source_scope_bindings(&block.body, binding_lookup, binding_index);
-            // ES2020 13.2.13 BlockDeclarationInstantiation: every entry to a
-            // block creates fresh let/const/class bindings. Inside a loop, a
-            // closure made in one iteration must keep that iteration's value
-            // (`while (..) { const v = i; fs.push(() => v); }`). All such
-            // closures used to share one cell and saw the last value. Only
-            // captured (scope-routed) bindings lower to a runtime operation.
-            if control_flow.continue_label.is_some() {
-                for (name, kind) in direct_block_lexical_kinds(&block.body) {
-                    if let Some(&binding_id) = binding_lookup.get(name.as_str()) {
-                        ops.push(Ir1Op::CreatePerIterationBinding {
-                            binding_id,
-                            kind,
-                            preserve_state: false,
-                        });
-                    }
-                }
-            }
+            emit_fresh_block_bindings(&block.body, ops, binding_lookup, control_flow);
             // ES2020 13.2.14 BlockDeclarationInstantiation creates a block's
             // function objects on entry, so a call that precedes the
             // declaration in the block works (bd-9vouw.242).
@@ -7576,6 +7575,7 @@ fn lower_statement_to_ir1_with_flow(
                 catch_label,
                 finally_label,
             });
+            emit_fresh_block_bindings(&tc.block.body, ops, binding_lookup, control_flow);
             let try_scope = nested_statement_scope(scope_id);
             for inner in hoisted_statement_order(&tc.block.body) {
                 lower_statement_to_ir1_with_flow(
@@ -7694,25 +7694,12 @@ fn lower_statement_to_ir1_with_flow(
                         binding_lookup,
                         binding_index,
                     );
-                    // ES2020 13.15.7: each entry to a catch clause creates a
-                    // fresh environment for its parameter and body
-                    // declarations. Inside a loop, a closure made in one
-                    // iteration keeps that iteration's catch bindings, as it
-                    // does a block's (`Statement::Block`); they all shared one
-                    // cell and saw the last value. Only captured bindings lower
-                    // to a runtime operation.
-                    let fresh_per_entry = control_flow.continue_label.is_some();
-                    if fresh_per_entry {
-                        for (name, kind) in direct_block_lexical_kinds(&handler.body.body) {
-                            if let Some(&binding_id) = binding_lookup.get(name.as_str()) {
-                                ops.push(Ir1Op::CreatePerIterationBinding {
-                                    binding_id,
-                                    kind,
-                                    preserve_state: false,
-                                });
-                            }
-                        }
-                    }
+                    emit_fresh_block_bindings(
+                        &handler.body.body,
+                        ops,
+                        binding_lookup,
+                        control_flow,
+                    );
                     if let Some(param) = &handler.parameter {
                         binding_lookup.insert(lexical_binding_sentinel(param), 0);
                         // ES2020 B.3.5: a `var` of a simple catch parameter's
@@ -7738,7 +7725,7 @@ fn lower_statement_to_ir1_with_flow(
                             kind,
                         );
                         binding_lookup.insert(capture_origin_sentinel(param), bid);
-                        if fresh_per_entry {
+                        if control_flow.continue_label.is_some() {
                             // The fresh cell copies the current state, so the
                             // store below behaves as before, into a new cell.
                             ops.push(Ir1Op::CreatePerIterationBinding {
@@ -8895,6 +8882,9 @@ fn lower_switch_to_ir1(
     };
     let switch_scope = nested_statement_scope(scope_id);
 
+    for case in &switch_stmt.cases {
+        emit_fresh_block_bindings(&case.consequent, ops, binding_lookup, switch_flow);
+    }
     // ES2020 13.12.11 / 13.2.14: every clause shares one CaseBlock
     // environment. Instantiate all its functions after the discriminant,
     // before evaluating any case selector, even for clauses never entered.

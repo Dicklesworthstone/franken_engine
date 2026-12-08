@@ -16448,26 +16448,34 @@ fn parse_try_catch_statement(
             )
         })?;
         let mut catch_body = parse_body_statements(catch_inner, goal, &span, context)?;
-        if let Some(pattern) = destructured_parameter {
-            catch_body.insert(
-                0,
-                Statement::VariableDeclaration(VariableDeclaration {
-                    kind: VariableDeclarationKind::Let,
-                    declarations: vec![VariableDeclarator {
-                        pattern,
-                        initializer: Some(Expression::Identifier(
-                            CATCH_PATTERN_PARAMETER.to_string(),
-                        )),
-                        span: span.clone(),
-                    }],
+        let pattern_binding = destructured_parameter.map(|pattern| {
+            Statement::VariableDeclaration(VariableDeclaration {
+                kind: VariableDeclarationKind::Let,
+                declarations: vec![VariableDeclarator {
+                    pattern,
+                    initializer: Some(Expression::Identifier(CATCH_PATTERN_PARAMETER.to_string())),
+                    span: span.clone(),
+                }],
+                span: span.clone(),
+            })
+        });
+        if let Some(name) = block_lexical_redeclaration(
+            pattern_binding.iter().chain(catch_body.iter()),
+            context.strict_mode,
+            param.as_deref(),
+        ) {
+            return Err(block_redeclaration_error(&name, &span, context));
+        }
+        if let Some(binding) = pattern_binding {
+            // The parameter is initialized before the catch block creates its
+            // own lexical environment. Its keys and defaults see outer names.
+            catch_body = vec![
+                binding,
+                Statement::Block(BlockStatement {
+                    body: catch_body,
                     span: span.clone(),
                 }),
-            );
-        }
-        if let Some(name) =
-            block_lexical_redeclaration(catch_body.iter(), context.strict_mode, param.as_deref())
-        {
-            return Err(block_redeclaration_error(&name, &span, context));
+            ];
         }
         (
             Some(CatchClause {

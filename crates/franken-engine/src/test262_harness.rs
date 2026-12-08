@@ -16,6 +16,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -184,13 +185,42 @@ impl Test262Harness {
         &self,
         test_cases: &[Test262TestCase],
     ) -> Result<Vec<Test262CaseVector>, Test262HarnessError> {
-        let mut helpers = BTreeMap::new();
         let mut vectors = Vec::with_capacity(test_cases.len() * 2);
+        self.visit_case_vectors(test_cases, |_, vector| {
+            vectors.push(vector);
+            Ok(())
+        })?;
+        Ok(vectors)
+    }
+
+    fn visit_case_vectors(
+        &self,
+        test_cases: &[Test262TestCase],
+        mut visit: impl FnMut(usize, Test262CaseVector) -> Result<(), Test262HarnessError>,
+    ) -> Result<usize, Test262HarnessError> {
+        let mut helpers = BTreeMap::new();
+        let mut count = 0;
         for test in test_cases {
             let prelude = self.build_harness_prelude(test, &mut helpers)?;
-            vectors.extend(self.test_case_to_vectors(test, &prelude));
+            for vector in self.test_case_to_vectors(test, &prelude) {
+                visit(count, vector)?;
+                count += 1;
+            }
         }
-        Ok(vectors)
+        Ok(count)
+    }
+
+    /// Generate JSONL without retaining the expanded sources of earlier cases.
+    pub fn generate_case_vectors_file(
+        &self,
+        test_cases: &[Test262TestCase],
+        output_path: &Path,
+    ) -> Result<usize, Test262HarnessError> {
+        write_vector_file(output_path, |writer| {
+            self.visit_case_vectors(test_cases, |index, vector| {
+                write_vector(writer, index, &vector)
+            })
+        })
     }
 
     /// Write case vectors to JSONL file for franken_test262_runner.
@@ -199,18 +229,12 @@ impl Test262Harness {
         case_vectors: &[Test262CaseVector],
         output_path: &Path,
     ) -> Result<(), Test262HarnessError> {
-        let mut jsonl_lines = Vec::new();
-
-        for vector in case_vectors {
-            let json = serde_json::to_string(vector)
-                .map_err(|e| Test262HarnessError::SerializationError(e.to_string()))?;
-            jsonl_lines.push(json);
-        }
-
-        fs::write(output_path, jsonl_lines.join("\n"))
-            .map_err(|e| Test262HarnessError::IoError(e.to_string()))?;
-
-        Ok(())
+        write_vector_file(output_path, |writer| {
+            for (index, vector) in case_vectors.iter().enumerate() {
+                write_vector(writer, index, vector)?;
+            }
+            Ok(())
+        })
     }
 
     /// Verify repository is at the correct pinned commit.
@@ -1268,6 +1292,86 @@ function $DONE(err) {
     }
 }
 
+fn write_vector(
+    writer: &mut impl Write,
+    index: usize,
+    vector: &Test262CaseVector,
+) -> Result<(), Test262HarnessError> {
+    if index > 0 {
+        writer.write_all(b"\n")?;
+    }
+    serde_json::to_writer(writer, vector).map_err(|error| {
+        if error.is_io() {
+            Test262HarnessError::IoError(error.to_string())
+        } else {
+            Test262HarnessError::SerializationError(error.to_string())
+        }
+    })
+}
+
+/// Stage ordinary files beside the destination so a later case or flush
+/// failure leaves the previous file intact. Pipes and devices receive the
+/// stream directly, preserving their existing filesystem identity.
+fn write_vector_file<T>(
+    output_path: &Path,
+    emit: impl FnOnce(&mut BufWriter<&mut fs::File>) -> Result<T, Test262HarnessError>,
+) -> Result<T, Test262HarnessError> {
+    let write_buffered = |file: &mut fs::File| {
+        let mut writer = BufWriter::new(file);
+        let result = emit(&mut writer)?;
+        writer.flush()?;
+        Ok::<_, Test262HarnessError>(result)
+    };
+    let mut target = output_path.to_owned();
+    let permissions = loop {
+        match fs::metadata(&target) {
+            Ok(metadata) => {
+                let mut file = fs::File::options().write(true).open(&target)?;
+                if !metadata.is_file() {
+                    return write_buffered(&mut file);
+                }
+                // Follow an output symlink as fs::write does. Publishing must
+                // replace its referent, not the link the user supplied.
+                target = target.canonicalize()?;
+                break Some(metadata.permissions());
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => match fs::read_link(&target) {
+                Ok(link) => {
+                    target.pop();
+                    target.push(link);
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => break None,
+                Err(error) => return Err(error.into()),
+            },
+            Err(error) => return Err(error.into()),
+        }
+    };
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    if permissions.is_none() {
+        use std::os::unix::fs::PermissionsExt;
+        // Match File::create, including the process umask.
+        builder.permissions(fs::Permissions::from_mode(0o666));
+    }
+    let mut stage = builder.prefix(".test262-vectors-").tempfile_in(parent)?;
+    let result = write_buffered(stage.as_file_mut())?;
+    if let Some(permissions) = permissions {
+        stage.as_file().set_permissions(permissions)?;
+    }
+    stage.persist(target).map_err(|error| error.error)?;
+    Ok(result)
+}
+
+impl From<io::Error> for Test262HarnessError {
+    fn from(error: io::Error) -> Self {
+        Self::IoError(error.to_string())
+    }
+}
+
 /// Error types for Test262 harness operations.
 #[derive(Debug, thiserror::Error)]
 pub enum Test262HarnessError {
@@ -1381,6 +1485,78 @@ mod tests {
             Err(Test262HarnessError::CommitMismatch { expected, actual })
             if expected == latest && actual == pin));
         assert_eq!(fs::read_to_string(marker).unwrap(), "local edit");
+    }
+
+    #[test]
+    fn streamed_jsonl_matches_all_in_memory_variants_and_preserves_prior_output_on_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let h = harness_with_helpers(tmp.path());
+        let source = tmp.path().join("case.js");
+        let output = tmp.path().join("vectors.jsonl");
+        let mut cases = Vec::new();
+        for (id, flags) in [
+            ("ordinary.js", "[]"),
+            ("strict.js", "[onlyStrict]"),
+            ("module.js", "[module]"),
+            ("sloppy.js", "[noStrict]"),
+            ("raw.js", "[raw]"),
+        ] {
+            fs::write(&source, format!("/*---\nflags: {flags}\n---*/\n'é';\r\n")).unwrap();
+            cases.push(h.parse_test_file(&source, id.into()).unwrap());
+        }
+        let vectors = h.generate_case_vectors(&cases).unwrap();
+        let expected = vectors
+            .iter()
+            .map(|v| serde_json::to_string(v).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(h.generate_case_vectors_file(&cases, &output).unwrap(), 6);
+        assert_eq!(fs::read_to_string(&output).unwrap(), expected);
+        h.write_case_vectors(&vectors, &output).unwrap();
+        assert_eq!(fs::read_to_string(&output).unwrap(), expected);
+
+        cases[3].includes.push("absent.js".into());
+        let error = h.generate_case_vectors_file(&cases, &output).unwrap_err();
+        assert!(error.to_string().contains("sloppy.js"));
+        assert_eq!(fs::read_to_string(&output).unwrap(), expected);
+        assert_eq!(h.generate_case_vectors_file(&[], &output).unwrap(), 0);
+        assert!(fs::read(&output).unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn streaming_replaces_the_output_referent_and_preserves_permissions() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("generated.jsonl");
+        let link = tmp.path().join("latest.jsonl");
+        symlink("generated.jsonl", &link).unwrap();
+        harness().generate_case_vectors_file(&[], &link).unwrap();
+        assert!(target.is_file());
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+        fs::write(&target, "previous").unwrap();
+        harness().generate_case_vectors_file(&[], &link).unwrap();
+        assert!(link.is_symlink());
+        assert!(fs::read(&target).unwrap().is_empty());
+        assert_eq!(
+            target.metadata().unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn streaming_reports_buffered_device_write_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let h = harness_with_helpers(tmp.path());
+        let path = tmp.path().join("case.js");
+        fs::write(&path, "/*---\nflags: [raw]\n---*/\n1;").unwrap();
+        let case = h.parse_test_file(&path, "case.js".into()).unwrap();
+        assert!(matches!(
+            h.generate_case_vectors_file(&[case], Path::new("/dev/full")),
+            Err(Test262HarnessError::IoError(_))
+        ));
     }
 
     #[test]

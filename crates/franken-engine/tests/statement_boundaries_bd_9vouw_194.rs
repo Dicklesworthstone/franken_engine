@@ -271,3 +271,39 @@ console.log(seen.join(','));
 "#;
     assert_eq!(run(source), ["3,0,7,0,a,2"]);
 }
+
+#[test]
+fn a_sloppy_var_for_in_initializer_runs_once_before_enumeration() {
+    let source = r#"
+var events = [];
+function empty() {
+    for (var x = (events.push('init'), 12) in (events.push(x), {})) {}
+    return x;
+}
+events.push(empty());
+function labeled() {
+    first: second: for (var k = (events.push('start'), 'seed') in (events.push(k), {a: 0, b: 0})) {
+        events.push(k);
+        continue first;
+    }
+    return k;
+}
+events.push(labeled());
+function fail() { throw 'failed'; }
+try {
+    for (var k = fail() in (events.push('bad'), {})) {}
+} catch (err) {
+    events.push(err);
+}
+var x = 'outer', box = {x: 'object'};
+with (box) {
+    for (var x = 'initialized' in {}) {}
+}
+events.push(x, box.x);
+console.log(events.join(','));
+"#;
+    assert_eq!(
+        run(source),
+        ["init,12,12,start,seed,a,b,b,failed,outer,initialized"]
+    );
+}

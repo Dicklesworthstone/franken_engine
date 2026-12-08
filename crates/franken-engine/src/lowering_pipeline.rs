@@ -1546,10 +1546,10 @@ fn lower_ir0_to_ir1_on_current_stack(
     let ir0_hash = ir0.content_hash();
     let typed_hostcall_guard =
         ActiveTypedHostcallGuard::install(&ir0.tree.body, typed_hostcall_annotations)?;
-    // `with` statements become blocks the rest of lowering handles; the IR1
-    // module stays bound to the source tree's hash.
+    // Expand dynamic scopes and Annex B initializers before lowering. IR1 stays
+    // bound to the original tree's hash.
     let rewritten;
-    let ir0 = match with_statement::rewrite_with_statements(&ir0.tree)? {
+    let ir0 = match with_statement::rewrite_with_and_for_in_initializers(&ir0.tree)? {
         Some(tree) => {
             rewritten = Ir0Module {
                 header: ir0.header.clone(),

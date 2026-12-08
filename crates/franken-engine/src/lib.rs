@@ -2675,31 +2675,70 @@ struct NativeEvalOutput {
     execution_duration_ns: Option<u64>,
 }
 
-#[allow(clippy::result_large_err)]
-fn compile_prepared_eval_source(
-    prepared: PreparedEvalSource,
-    route_reason: RouteReason,
-) -> EvalResult<PreparedHybridEval> {
-    let syntax_tree = match prepared.preparsed_syntax_tree {
-        Some(syntax_tree) => syntax_tree,
-        None => {
-            let parser = CanonicalEs2020Parser;
-            parser
-                .parse_with_options(
-                    prepared.prepared_source.as_str(),
-                    prepared.parse_goal,
-                    &ParserOptions::default(),
+/// An eval failure together with the ECMAScript exception kind, when the
+/// engine can establish it independently of guest-controlled diagnostic text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvalDiagnostic {
+    pub error: EvalError,
+    pub exception_name: Option<&'static str>,
+}
+
+impl From<EvalError> for Box<EvalDiagnostic> {
+    fn from(error: EvalError) -> Self {
+        Box::new(EvalDiagnostic {
+            error,
+            exception_name: None,
+        })
+    }
+}
+
+/// Check ECMAScript grammar and static semantics without lowering or running
+/// the program. Supplying a goal avoids inference for host-selected modules.
+pub fn validate_javascript(
+    source: &str,
+    goal: Option<ParseGoal>,
+) -> Result<(), Box<EvalDiagnostic>> {
+    let (source, _) = ts_normalization::normalize_hashbang_for_es2020_parser(source);
+    // Empty and whitespace-only programs are valid ECMAScript. The eval
+    // interface separately rejects empty requests as an API-level error.
+    if source.len() as u64 <= ParserOptions::default().budget.max_source_bytes
+        && source.chars().all(|ch| {
+            (ch.is_whitespace() && ch != '\u{0085}') || ch == '\u{feff}'
+        })
+    {
+        return Ok(());
+    }
+    let (goal, tree) = match goal {
+        Some(goal) => (goal, None),
+        None => infer_parse_goal_with_tree(&source),
+    };
+    checked_syntax_tree(&source, goal, tree).map(|_| ())
+}
+
+fn checked_syntax_tree(
+    source: &str,
+    goal: ParseGoal,
+    tree: Option<ast::SyntaxTree>,
+) -> Result<ast::SyntaxTree, Box<EvalDiagnostic>> {
+    let syntax_tree = match tree {
+        Some(tree) => tree,
+        None => CanonicalEs2020Parser
+            .parse_with_options(source, goal, &ParserOptions::default())
+            .map_err(|error| {
+                let exception_name = matches!(
+                    error.code,
+                    ParseErrorCode::InvalidGoal
+                        | ParseErrorCode::StrictModeWithStatement
+                        | ParseErrorCode::AwaitOutsideAsync
+                        | ParseErrorCode::InvalidClassElementName
+                        | ParseErrorCode::InvalidSyntax
                 )
-                .map_err(map_parse_error)
-                .map_err(|error| {
-                    attach_eval_correlation(
-                        error,
-                        prepared.trace_id.as_str(),
-                        prepared.decision_id.as_str(),
-                        prepared.policy_id.as_str(),
-                    )
-                })?
-        }
+                .then_some("SyntaxError");
+                Box::new(EvalDiagnostic {
+                    error: map_parse_error(error),
+                    exception_name,
+                })
+            })?,
     };
 
     // Static-semantics early errors (ES2020 §13.x-15.x EarlyErrors): enforce
@@ -2709,7 +2748,7 @@ fn compile_prepared_eval_source(
     // ReferenceError and `AssignmentToConst` -> TypeError) stay deferred to
     // runtime evaluation so unreachable/deferred branches do not fail early.
     let script_strict = syntax_tree.goal == ParseGoal::Module
-        || parser::source_has_use_strict_directive(&prepared.prepared_source, syntax_tree.goal);
+        || parser::source_has_use_strict_directive(source, syntax_tree.goal);
     if let Some(static_error) =
         static_semantics::analyze_with_strict_mode(&syntax_tree, script_strict)
             .errors
@@ -2727,13 +2766,40 @@ fn compile_prepared_eval_source(
             static_error.message,
             static_error.kind.diagnostic_code()
         ));
-        return Err(attach_eval_correlation(
-            eval_error,
-            prepared.trace_id.as_str(),
-            prepared.decision_id.as_str(),
-            prepared.policy_id.as_str(),
-        ));
+        return Err(Box::new(EvalDiagnostic {
+            error: eval_error,
+            exception_name: Some("SyntaxError"),
+        }));
     }
+    Ok(syntax_tree)
+}
+
+#[allow(clippy::result_large_err)]
+fn compile_prepared_eval_source(
+    prepared: PreparedEvalSource,
+    route_reason: RouteReason,
+) -> EvalResult<PreparedHybridEval> {
+    compile_prepared_eval_detailed(prepared, route_reason).map_err(|failure| failure.error)
+}
+
+fn compile_prepared_eval_detailed(
+    prepared: PreparedEvalSource,
+    route_reason: RouteReason,
+) -> Result<PreparedHybridEval, Box<EvalDiagnostic>> {
+    let syntax_tree = checked_syntax_tree(
+        &prepared.prepared_source,
+        prepared.parse_goal,
+        prepared.preparsed_syntax_tree,
+    )
+    .map_err(|mut failure| {
+        failure.error = attach_eval_correlation(
+            failure.error,
+            &prepared.trace_id,
+            &prepared.decision_id,
+            &prepared.policy_id,
+        );
+        failure
+    })?;
 
     // bd-xewby: a direct `QuickJsInspiredNativeEngine::eval` is a TRUSTED
     // top-level eval context, so it is granted the benign process-shape ambient
@@ -3734,6 +3800,21 @@ mod tests {
                 "hybrid route classification diverged for {source:?}"
             );
         }
+    }
+
+    #[test]
+    fn frontend_validation_distinguishes_syntax_errors_from_execution_and_resource_failures() {
+        let script = Some(ParseGoal::Script);
+        for source in ["throw new Error();", "while (true) {}", "0; x;", " \t\n"] {
+            validate_javascript(source, script).unwrap();
+        }
+        for source in ["let x; let x;", "export default 1;", "break;"] {
+            let failure = validate_javascript(source, script).unwrap_err();
+            assert_eq!(failure.exception_name, Some("SyntaxError"), "{source}");
+        }
+        validate_javascript("export default 1;", Some(ParseGoal::Module)).unwrap();
+        let oversized = "0;".repeat(600_000);
+        assert_eq!(validate_javascript(&oversized, script).unwrap_err().exception_name, None);
     }
 
     #[test]

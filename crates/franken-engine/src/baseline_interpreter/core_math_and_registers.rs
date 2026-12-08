@@ -1,5 +1,13 @@
 use super::*;
 
+#[derive(Clone, Copy)]
+pub(super) enum NumberFormat {
+    Radix,
+    Fixed,
+    Precision,
+    Exponential,
+}
+
 /// Generalize Number::toString's shortest representation to a non-decimal
 /// radix (ES2020 20.1.3.6). Work with the exact binary64 rounding interval:
 /// floating-point digit extraction loses the low digits of large integers,
@@ -519,14 +527,63 @@ impl InterpreterCore {
         Ok(Value::Float(Float64::new(normalized)))
     }
 
-    pub(super) fn optional_number_hostcall_integer_arg(
-        &self,
-        args: RegRange,
-        index: u32,
-    ) -> Result<Option<i64>, InterpreterError> {
-        match self.builtin_arg(args, index)? {
-            Some(Value::Undefined) | None => Ok(None),
-            Some(value) => Ok(Some(Self::value_as_integer(&value))),
+    /// Both native calls and serialized hostcalls use the same receiver brand,
+    /// observable argument conversion and decimal rounding rules (ES 20.1.3).
+    pub(super) fn format_number_prototype(
+        &mut self,
+        module: Option<&Ir3Module>,
+        method: NumberFormat,
+        receiver: Value,
+        argument: Value,
+    ) -> Result<Value, InterpreterError> {
+        let number = self.this_number_value(&receiver)?;
+        let digits = if matches!(argument, Value::Undefined) {
+            None
+        } else {
+            let mut label = None;
+            let converted = self.builtin_argument_to_number(module, argument, &mut label)?;
+            self.join_into_pending_hostcall_result_label(label)?;
+            Some(Self::f64_as_integer(converted))
+        };
+
+        match method {
+            NumberFormat::Radix => {
+                let radix = digits.unwrap_or(10);
+                if !(2..=36).contains(&radix) {
+                    return Err(InterpreterError::RangeError {
+                        message: format!("toString() radix must be between 2 and 36 (got {radix})"),
+                    });
+                }
+                self.number_to_string_impl(number, radix as i32).map(Value::str)
+            }
+            NumberFormat::Fixed => {
+                let digits = digits.unwrap_or(0);
+                if !(0..=100).contains(&digits) {
+                    return Err(InterpreterError::RangeError {
+                        message: format!("toFixed() digits must be between 0 and 100 (got {digits})"),
+                    });
+                }
+                Ok(Value::str(number_to_fixed_string(number, digits as usize)))
+            }
+            NumberFormat::Precision | NumberFormat::Exponential => {
+                let exponential = matches!(method, NumberFormat::Exponential);
+                // ToIntegerOrInfinity can throw even for a non-finite receiver,
+                // but these two methods check the numeric range only for finite x.
+                if !number.is_finite() || (!exponential && digits.is_none()) {
+                    return Ok(Value::str(Float64::new(number).to_string()));
+                }
+                let min = i64::from(!exponential);
+                if let Some(count) = digits
+                    && !(min..=100).contains(&count)
+                {
+                    let name = if exponential { "toExponential" } else { "toPrecision" };
+                    return Err(InterpreterError::RangeError {
+                        message: format!("{name}() argument must be between {min} and 100"),
+                    });
+                }
+                let significant = digits.map(|count| count as usize + usize::from(exponential));
+                Ok(Value::str(Self::format_number_significant(number, significant, exponential)))
+            }
         }
     }
 
@@ -1240,7 +1297,7 @@ impl InterpreterCore {
             // Both zero signs have the same public string representation.
             "0".to_string()
         } else if radix == 10 {
-            self.value_to_string(&js_number_to_value(number_val))
+            Float64::new(number_val).to_string()
         } else {
             // The exact interval uses at most 1083-bit intermediates and
             // returns at most 1077 ASCII bytes. Account a conservative bound

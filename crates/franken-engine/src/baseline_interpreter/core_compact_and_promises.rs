@@ -6162,19 +6162,6 @@ impl InterpreterCore {
         Ok(())
     }
 
-    /// Coerce a `Number.prototype` receiver to an `f64`, mirroring the
-    /// receiver-less `builtin:NumberPrototype*` handlers (bd-i08nh).
-    pub(super) fn number_receiver_to_f64(receiver: &Value) -> f64 {
-        match receiver {
-            Value::Int(n) => *n as f64,
-            Value::Float(f) => f.inner(),
-            Value::Bool(true) => 1.0,
-            Value::Bool(false) | Value::Null => 0.0,
-            Value::Str(s) => s.trim().parse::<f64>().unwrap_or(f64::NAN),
-            _ => f64::NAN,
-        }
-    }
-
     /// Receiver-aware `Number.prototype` method seam (bd-i08nh): resolve a
     /// member access on a number PRIMITIVE (e.g. `(3.14).toFixed(2)`) to the
     /// corresponding builtin. Mirrors `string_property_value` /

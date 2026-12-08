@@ -73,6 +73,18 @@ fn string_concat_and_locale_case() {
 #[test]
 fn number_to_precision_and_exponential() {
     check(
+        "[(1000000000000000.25).toExponential(), (1000000000000000.25).toExponential(16)].join();",
+        "1.0000000000000002e+15,1.0000000000000003e+15",
+    );
+    check(
+        "var seen = ''; var digits = {valueOf() { seen += 'd'; return 2; }}; \
+         var first = (new Number(12.5)).toPrecision(digits); \
+         var second = Infinity.toExponential(digits); \
+         try { Number.prototype.toFixed.call(true, digits); } catch (e) { seen += e.name; } \
+         [first, second, seen].join();",
+        "13,Infinity,ddTypeError",
+    );
+    check(
         "[(123.456).toPrecision(4), (0.000123).toPrecision(2), (123456).toPrecision(2), \
          (2.5).toPrecision(1), (1.25).toPrecision(2), (0).toPrecision(3), \
          (-1.5).toPrecision(1)].join();",

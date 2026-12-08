@@ -10783,24 +10783,40 @@ impl InterpreterCore {
     }
 
     /// ES2020 20.1.3 thisNumberValue: a Number or a Number wrapper object.
-    pub(super) fn this_number_value(&self, receiver: &Value) -> Result<f64, InterpreterError> {
+    pub(super) fn number_primitive_value(
+        &mut self,
+        receiver: &Value,
+    ) -> Result<Value, InterpreterError> {
         match receiver {
-            Value::Int(value) => Ok(*value as f64),
-            Value::Float(value) => Ok(value.inner()),
-            // A Number wrapper's [[NumberData]] (bd-9vouw.73); a guest
-            // object is never one, whatever its properties (bd-9vouw.150).
-            Value::Object(id) => match self.primitive_wrapper_value(*id) {
-                Some(Value::Int(value)) => Ok(*value as f64),
-                Some(Value::Float(value)) => Ok(value.inner()),
-                _ => Err(InterpreterError::TypeError {
+            value @ (Value::Int(_) | Value::Float(_)) => Ok(value.clone()),
+            Value::Object(id) => {
+                if let Some(number @ (Value::Int(_) | Value::Float(_))) =
+                    self.primitive_wrapper_value(*id).cloned()
+                {
+                    if let Some(label) = self.object_mutation_labels.get(id).cloned()
+                        && label != Label::Public
+                    {
+                        self.join_into_pending_hostcall_result_label(Some(label))?;
+                    }
+                    return Ok(number);
+                }
+                Err(InterpreterError::TypeError {
                     expected: "Number receiver".to_string(),
                     got: "object".to_string(),
-                }),
-            },
+                })
+            }
             other => Err(InterpreterError::TypeError {
                 expected: "Number receiver".to_string(),
                 got: other.type_name().to_string(),
             }),
+        }
+    }
+
+    pub(super) fn this_number_value(&mut self, receiver: &Value) -> Result<f64, InterpreterError> {
+        match self.number_primitive_value(receiver)? {
+            Value::Int(number) => Ok(number as f64),
+            Value::Float(number) => Ok(number.inner()),
+            _ => unreachable!("number_primitive_value checked the Number brand"),
         }
     }
 
@@ -13659,13 +13675,20 @@ impl InterpreterCore {
         } else {
             match significant {
                 None => {
-                    let shortest = format!("{magnitude:e}");
-                    let (mantissa, exponent) =
-                        shortest.split_once('e').unwrap_or((shortest.as_str(), "0"));
-                    (
-                        mantissa.replace('.', ""),
-                        exponent.parse::<i32>().unwrap_or(0),
-                    )
+                    // Use the same shortest, ties-to-even significand as
+                    // Number::toString. Only the decimal point position changes.
+                    let mut buffer = ryu_js::Buffer::new();
+                    let shortest = buffer.format(magnitude);
+                    let (mantissa, offset) = match shortest.split_once('e') {
+                        Some((mantissa, exp)) => (mantissa, exp.parse::<i32>().unwrap_or(0)),
+                        None => (shortest, 0),
+                    };
+                    let point = mantissa.find('.').unwrap_or(mantissa.len());
+                    let digits = mantissa.replace('.', "");
+                    let significant = digits.trim_start_matches('0');
+                    let leading_zeros = digits.len() - significant.len();
+                    let exponent = offset + point as i32 - leading_zeros as i32 - 1;
+                    (significant.trim_end_matches('0').to_owned(), exponent)
                 }
                 Some(count) => {
                     // The exact expansion of any finite double has at most

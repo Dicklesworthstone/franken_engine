@@ -12048,6 +12048,76 @@ fn math_random_builtin_ids_produce_deterministic_results() {
 }
 
 #[test]
+fn serialized_number_formatting_matches_ecmascript_on_both_lanes() {
+    for (method, number, digits, expected) in [
+        ("ToPrecision", 123.456_f64, Some(4), "123.5"),
+        ("ToPrecision", 0.000123, Some(2), "0.00012"),
+        ("ToPrecision", 9.99, Some(2), "10"),
+        ("ToPrecision", 1e21, None, "1e+21"),
+        ("ToExponential", 2.5, Some(0), "3e+0"),
+        ("ToExponential", -0.0, Some(2), "0.00e+0"),
+        ("ToExponential", 0.000123, None, "1.23e-4"),
+        ("ToExponential", f64::INFINITY, Some(101), "Infinity"),
+        ("ToPrecision", f64::NAN, Some(0), "NaN"),
+    ] {
+        let module = test_module(vec![
+            Ir3Instruction::LoadFloat {
+                dst: 0,
+                bits: number.to_bits(),
+            },
+            match digits {
+                Some(value) => Ir3Instruction::LoadInt { dst: 1, value },
+                None => Ir3Instruction::LoadUndefined { dst: 1 },
+            },
+            Ir3Instruction::HostCall {
+                capability: CapabilityTag(format!("builtin:NumberPrototype{method}")),
+                args: RegRange { start: 0, count: 2 },
+                dst: 2,
+            },
+            Ir3Instruction::Return { value: 2 },
+        ]);
+        assert_both_builtin_lanes_value(&module, Value::str(expected), method);
+    }
+}
+
+#[test]
+fn serialized_number_methods_enforce_receiver_brand_and_argument_conversion() {
+    for method in ["ToFixed", "ToString", "ToPrecision", "ToExponential", "ValueOf"] {
+        let module = test_module(vec![
+            Ir3Instruction::LoadBool { dst: 0, value: true },
+            Ir3Instruction::LoadInt { dst: 1, value: 101 },
+            Ir3Instruction::HostCall {
+                capability: CapabilityTag(format!("builtin:NumberPrototype{method}")),
+                args: RegRange { start: 0, count: 2 },
+                dst: 2,
+            },
+            Ir3Instruction::Return { value: 2 },
+        ]);
+        for result in [qjs_run_with_builtin(&module), v8_run_with_builtin(&module)] {
+            assert!(matches!(result, Err(InterpreterError::TypeError { .. })), "{method}");
+        }
+    }
+    for method in ["ToFixed", "ToString", "ToPrecision", "ToExponential"] {
+        let module = test_module(vec![
+            Ir3Instruction::LoadFloat {
+                dst: 0,
+                bits: f64::INFINITY.to_bits(),
+            },
+            Ir3Instruction::LoadBigInt { dst: 1, value: "2".to_string() },
+            Ir3Instruction::HostCall {
+                capability: CapabilityTag(format!("builtin:NumberPrototype{method}")),
+                args: RegRange { start: 0, count: 2 },
+                dst: 2,
+            },
+            Ir3Instruction::Return { value: 2 },
+        ]);
+        for result in [qjs_run_with_builtin(&module), v8_run_with_builtin(&module)] {
+            assert!(matches!(result, Err(InterpreterError::TypeError { .. })), "{method}");
+        }
+    }
+}
+
+#[test]
 fn number_to_string_builtin_ids_consistent_radix_handling() {
     for (number, radix, expected) in [
         (42, 2, "101010"),

@@ -147,7 +147,11 @@ macro_rules! label_contract {
     };
 }
 
-label_contract!(core_labels, frankenengine_core);
+label_contract!(
+    core_labels,
+    frankenengine_core,
+    enforcement_mode: frankenengine_core::ifc_artifacts::FlowPolicyEnforcement::AllowlistOnly,
+);
 label_contract!(
     engine_labels,
     frankenengine_engine,

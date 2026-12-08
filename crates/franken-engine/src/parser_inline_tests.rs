@@ -1671,6 +1671,62 @@ fn object_destructuring_with_rest_accepted() {
 }
 
 #[test]
+fn computed_binding_keys_preserve_nested_expressions() {
+    let parser = CanonicalEs2020Parser;
+    let tree = parser
+        .parse(
+            "const {[keys[i++]]: value, [']']: bracket, ...rest} = input;",
+            ParseGoal::Script,
+        )
+        .expect("computed object binding keys");
+    let Statement::VariableDeclaration(decl) = &tree.body[0] else {
+        panic!("expected a declaration");
+    };
+    let BindingPattern::ObjectPattern(props) = &decl.declarations[0].pattern else {
+        panic!("expected an object binding pattern");
+    };
+    assert_eq!(props.len(), 3);
+    assert!(props[0].computed);
+    assert!(matches!(
+        &props[0].key,
+        Expression::Member { object, property, computed: true, .. }
+            if matches!(object.as_ref(), Expression::Identifier(name) if name == "keys")
+                && matches!(property.as_ref(), Expression::Assignment {
+                    operator: AssignmentOperator::PostIncrementAssign, ..
+                })
+    ));
+    assert!(props[1].computed);
+    assert_eq!(props[1].key, Expression::StringLiteral("]".into()));
+    assert!(matches!(&props[2].value, BindingPattern::Rest(_)));
+}
+
+#[test]
+fn object_binding_requires_named_properties_and_a_final_rest_identifier() {
+    let parser = CanonicalEs2020Parser;
+    for source in [
+        "let {,x} = input;",
+        "let {x,,y} = input;",
+        "const {...rest,} = input;",
+        "const {...{x}} = input;",
+        "const {...rest = fallback} = input;",
+        "function f({x: ...rest}) {}",
+        "function f({[x]}) {}",
+        "for (const {[key]: ...rest} of items) {}",
+    ] {
+        let err = parser.parse(source, ParseGoal::Script).expect_err(source);
+        assert_eq!(err.code, ParseErrorCode::InvalidSyntax, "{source}: {err}");
+    }
+    for source in [
+        "const {x,} = input;",
+        "let {x = 1, y: [first, , ...others], ...rest} = input;",
+        "function f({[keys[i]]: {x}, ...rest}) {}",
+        "for (const {[keys[i]]: value} of items) {}",
+    ] {
+        parser.parse(source, ParseGoal::Script).expect(source);
+    }
+}
+
+#[test]
 fn array_destructuring_with_rest_accepted() {
     let parser = CanonicalEs2020Parser;
     let tree = parser

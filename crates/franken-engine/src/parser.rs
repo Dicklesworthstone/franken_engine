@@ -6727,95 +6727,98 @@ fn parse_object_binding_pattern(
 
     let segments = split_pattern_elements(inner);
     let mut properties = Vec::with_capacity(segments.len());
-    let mut seen_rest = false;
-
-    for segment in &segments {
+    for (index, segment) in segments.iter().enumerate() {
         let seg = segment.trim();
-
-        if seen_rest {
-            return Err(ParseError::new(
-                ParseErrorCode::InvalidSyntax,
-                "rest element must be the absolute last property in object pattern (no trailing commas allowed)",
-                context.source_label.to_string(),
-                Some(span.clone()),
+        if seg.is_empty() {
+            return Err(invalid_syntax_error(
+                "object binding patterns cannot contain an elision",
+                span,
+                context,
             ));
         }
 
-        if seg.is_empty() {
-            continue;
-        }
-
-        // Rest element in object pattern: `...rest`
         if let Some(rest_src) = seg.strip_prefix("...") {
-            seen_rest = true;
-            let inner_pat = parse_binding_pattern(rest_src.trim(), span, context)?;
-            properties.push(ObjectPatternProperty {
-                key: Expression::Identifier(rest_src.trim().to_string()),
-                value: BindingPattern::Rest(Box::new(inner_pat)),
-                computed: false,
-                shorthand: false,
-            });
-            continue;
-        }
-
-        // Computed key: `[expr]: pattern`
-        if seg.starts_with('[')
-            && let Some(bracket_end) = seg.find(']')
-        {
-            let key_src = &seg[1..bracket_end];
-            let after_bracket = seg[bracket_end + 1..].trim();
-            if let Some(value_src) = after_bracket.strip_prefix(':') {
-                let key = parse_expression(key_src.trim(), span, context, 1)?;
-                let value = parse_binding_pattern(value_src.trim(), span, context)?;
-                properties.push(ObjectPatternProperty {
-                    key,
-                    value,
-                    computed: true,
-                    shorthand: false,
-                });
-                continue;
-            }
-        }
-
-        // Key-value: `key: pattern` or shorthand: `key` or `key = default`
-        if let Some(colon_pos) = find_top_level_colon_in_pattern(seg) {
-            let key_src = seg[..colon_pos].trim();
-            let value_src = seg[colon_pos + 1..].trim();
-            // A property name is never a private name: `{ #x: x } = this`
-            // is a SyntaxError (bd-9vouw.398).
-            if key_src.starts_with('#') {
+            if index + 1 != segments.len() || inner.ends_with(',') {
                 return Err(invalid_syntax_error(
-                    "a private name cannot be a destructuring key",
+                    "rest element must be the absolute last property in object pattern (no trailing commas allowed)",
                     span,
                     context,
                 ));
             }
-            let key = parse_contextual_static_property_key(
-                key_src,
-                span,
-                context,
-                legacy_decimal_escape_mode(context),
-                "object-binding",
-            )?;
+            let rest = parse_binding_pattern(rest_src.trim(), span, context)?;
+            let BindingPattern::Identifier(name) = &rest else {
+                return Err(invalid_syntax_error(
+                    "an object binding rest property requires a binding identifier",
+                    span,
+                    context,
+                ));
+            };
+            properties.push(ObjectPatternProperty {
+                key: Expression::Identifier(name.clone()),
+                value: BindingPattern::Rest(Box::new(rest)),
+                computed: false,
+                shorthand: false,
+            });
+            continue;
+        }
+
+        if let Some(colon_pos) = find_top_level_colon_in_pattern(seg) {
+            let key_src = seg[..colon_pos].trim();
+            let value_src = seg[colon_pos + 1..].trim();
+            let computed = key_src.starts_with('[');
+            let key = if computed {
+                // Nested subscripts and quoted ']' belong to the key expression.
+                let Some((expression, "")) = extract_balanced(key_src, '[', ']') else {
+                    return Err(invalid_syntax_error(
+                        "invalid computed binding key",
+                        span,
+                        context,
+                    ));
+                };
+                parse_expression(expression.trim(), span, context, 1)?
+            } else {
+                // A property name is never a private name (bd-9vouw.398).
+                if key_src.starts_with('#') {
+                    return Err(invalid_syntax_error(
+                        "a private name cannot be a destructuring key",
+                        span,
+                        context,
+                    ));
+                }
+                parse_contextual_static_property_key(
+                    key_src,
+                    span,
+                    context,
+                    legacy_decimal_escape_mode(context),
+                    "object-binding",
+                )?
+            };
+            if value_src.starts_with("...") {
+                return Err(invalid_syntax_error(
+                    "a named binding property cannot have a rest target",
+                    span,
+                    context,
+                ));
+            }
             let value = parse_binding_pattern(value_src, span, context)?;
             properties.push(ObjectPatternProperty {
                 key,
                 value,
-                computed: false,
+                computed,
                 shorthand: false,
             });
         } else {
-            // Shorthand: `x` or `x = default`
+            // A shorthand property binds a single name, with an optional default.
             let value = parse_binding_pattern(seg, span, context)?;
-            let key_name = match &value {
-                BindingPattern::Identifier(n) => n.clone(),
-                BindingPattern::AssignmentPattern { left, .. } => {
-                    left.as_identifier().unwrap_or("").to_string()
-                }
-                _ => seg.to_string(),
-            };
+            let name = match &value {
+                BindingPattern::AssignmentPattern { left, .. } => left.as_identifier(),
+                other => other.as_identifier(),
+            }
+            .ok_or_else(|| {
+                invalid_syntax_error("expected a shorthand binding identifier", span, context)
+            })?;
             properties.push(ObjectPatternProperty {
-                key: Expression::Identifier(key_name),
+                key: Expression::Identifier(name.to_string()),
                 value,
                 computed: false,
                 shorthand: true,

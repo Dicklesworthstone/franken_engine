@@ -9440,6 +9440,84 @@ fn ensure_lowering_values(stack: &[Reg], needed: usize) -> Result<(), LoweringPi
     Ok(())
 }
 
+/// Find lexical bindings that need runtime uninitialized-state checks. A case
+/// selector can jump past an initializer to a later read or assignment even
+/// when the initializer comes first in the instruction stream.
+fn lexical_tdz_bindings<'a, 'b>(
+    ops: impl Iterator<Item = &'a Ir1Op>,
+    bindings: impl Iterator<Item = &'b ResolvedBinding>,
+) -> BTreeSet<BindingId> {
+    let lexicals: BTreeMap<_, _> = bindings
+        .filter(|binding| matches!(binding.kind, BindingKind::Let | BindingKind::Const))
+        .map(|binding| (binding.binding_id, &binding.name))
+        .collect();
+    let mut needs_check = BTreeSet::new();
+    if lexicals.is_empty() {
+        return needs_check;
+    }
+
+    let mut first_jump = BTreeMap::new();
+    let mut initialized = BTreeSet::new();
+    let mut has_initializer = BTreeSet::new();
+    let mut stores = Vec::new();
+    for (index, op) in ops.enumerate() {
+        match op {
+            Ir1Op::Jump { label_id }
+            | Ir1Op::JumpIfFalsy { label_id }
+            | Ir1Op::JumpIfFalsyConsume { label_id }
+            | Ir1Op::JumpIfTruthy { label_id }
+            | Ir1Op::JumpIfNullish { label_id }
+            | Ir1Op::ForInNext {
+                done_label: label_id,
+            }
+            | Ir1Op::ForOfNext {
+                done_label: label_id,
+            } => {
+                first_jump.entry(*label_id).or_insert(index);
+            }
+            Ir1Op::BeginTry {
+                catch_label,
+                finally_label,
+            } => {
+                first_jump.entry(*catch_label).or_insert(index);
+                if let Some(label) = finally_label {
+                    first_jump.entry(*label).or_insert(index);
+                }
+            }
+            Ir1Op::Label { id } => {
+                if let Some(jump) = first_jump.remove(id) {
+                    // Stores after this incoming edge may have been skipped.
+                    // Each store is pushed and removed at most once.
+                    while stores.last().is_some_and(|&(at, _)| at > jump) {
+                        let (_, binding_id) = stores.pop().expect("checked last store");
+                        initialized.remove(&binding_id);
+                    }
+                }
+            }
+            Ir1Op::StoreBinding { binding_id } | Ir1Op::InitializeBinding { binding_id } => {
+                if let Some(name) = lexicals.get(binding_id) {
+                    has_initializer.insert(*binding_id);
+                    // Synthetic phi-like temporaries have stores on multiple
+                    // paths. Their loads keep the existing register contract.
+                    if initialized.insert(*binding_id) && !is_internal_lowering_binding(name) {
+                        stores.push((index, *binding_id));
+                    }
+                }
+            }
+            Ir1Op::LoadBinding { binding_id } | Ir1Op::AssignOp { binding_id, .. } => {
+                if lexicals.contains_key(binding_id) && !initialized.contains(binding_id) {
+                    needs_check.insert(*binding_id);
+                }
+            }
+            _ => {}
+        }
+    }
+    // Ambient and forward references without a declaration store resolve
+    // through the existing name-resolution paths.
+    needs_check.retain(|id| has_initializer.contains(id));
+    needs_check
+}
+
 pub fn lower_ir2_to_ir3(
     ir2: &Ir2Module,
 ) -> Result<LoweringPassResult<Ir3Module>, LoweringPipelineError> {
@@ -9777,41 +9855,10 @@ fn lower_ir2_to_ir3_with_input_hash(
         scoped_runtime_binding_ids.insert(*binding_id);
     }
 
-    // bd-8enww.4.3 (YTBG-D3) + bd-5p1dp: temporal-dead-zone tracking. A lexical
-    // (`let`/`const`) binding that is read OR assigned before its declaration's
-    // first initializer is in its temporal dead zone. Route such bindings
-    // through the runtime scope chain so both LoadScoped and StoreScoped observe
-    // the uninitialized binding. AssignOp must never clear the dead zone.
-    let lexical_binding_ids: BTreeSet<BindingId> = ir2
-        .scopes
-        .iter()
-        .flat_map(|scope| scope.bindings.iter())
-        .filter(|binding| matches!(binding.kind, BindingKind::Let | BindingKind::Const))
-        .map(|binding| binding.binding_id)
-        .collect();
-    let mut tdz_binding_ids = BTreeSet::<BindingId>::new();
-    if !lexical_binding_ids.is_empty() {
-        let mut first_access = BTreeMap::<BindingId, usize>::new();
-        let mut first_store = BTreeMap::<BindingId, usize>::new();
-        for (index, op) in ir2.ops.iter().enumerate() {
-            match &op.inner {
-                Ir1Op::LoadBinding { binding_id } | Ir1Op::AssignOp { binding_id, .. } => {
-                    first_access.entry(*binding_id).or_insert(index);
-                }
-                Ir1Op::StoreBinding { binding_id } | Ir1Op::InitializeBinding { binding_id } => {
-                    first_store.entry(*binding_id).or_insert(index);
-                }
-                _ => {}
-            }
-        }
-        for id in &lexical_binding_ids {
-            if let (Some(&access_at), Some(&store_at)) = (first_access.get(id), first_store.get(id))
-                && access_at < store_at
-            {
-                tdz_binding_ids.insert(*id);
-            }
-        }
-    }
+    let tdz_binding_ids = lexical_tdz_bindings(
+        ir2.ops.iter().map(|op| &op.inner),
+        ir2.scopes.iter().flat_map(|scope| scope.bindings.iter()),
+    );
 
     // A const targeted by AssignOp must retain its kind at runtime so the
     // scope-chain store rejects the assignment when that control-flow edge is
@@ -12647,32 +12694,8 @@ fn lower_ir2_to_ir3_with_input_hash(
                 .cloned()
                 .map(|binding| (binding.binding_id, binding))
                 .collect();
-        let mut first_local_access = BTreeMap::<BindingId, usize>::new();
-        let mut first_local_initializer = BTreeMap::<BindingId, usize>::new();
-        for (index, op) in body_ops.iter().enumerate() {
-            match op {
-                Ir1Op::LoadBinding { binding_id } | Ir1Op::AssignOp { binding_id, .. } => {
-                    first_local_access.entry(*binding_id).or_insert(index);
-                }
-                Ir1Op::StoreBinding { binding_id } | Ir1Op::InitializeBinding { binding_id } => {
-                    first_local_initializer.entry(*binding_id).or_insert(index);
-                }
-                _ => {}
-            }
-        }
-        let local_tdz_binding_ids = local_lexical_binding_by_id
-            .keys()
-            .filter(|binding_id| {
-                matches!(
-                    (
-                        first_local_access.get(binding_id),
-                        first_local_initializer.get(binding_id),
-                    ),
-                    (Some(access), Some(initializer)) if access < initializer
-                )
-            })
-            .copied()
-            .collect::<BTreeSet<_>>();
+        let local_tdz_binding_ids =
+            lexical_tdz_bindings(body_ops.iter(), local_lexical_binding_by_id.values());
         let local_const_assignment_ids = body_ops
             .iter()
             .filter_map(|op| match op {

@@ -55,3 +55,34 @@ console.log(run(0), run(1), run(2), run(3));
         ]
     );
 }
+
+#[test]
+fn jumps_past_lexical_initializers_stay_in_the_temporal_dead_zone() {
+    let source = r#"
+var out = [];
+for (var choice = 0; choice < 2; choice++) {
+    try {
+        switch (choice) {
+            case 0: let x = 11;
+            case 1: out.push(x); break;
+        }
+    } catch (e) { out.push(e.name); }
+}
+function choose(v) {
+    switch (v) {
+        case 0: let x = 20;
+        case 1: x += 2; return x;
+        default: x = 5; return x;
+    }
+}
+for (var v = 0; v < 3; v++) {
+    try { out.push(choose(v)); } catch (e) { out.push(e.name); }
+}
+out.join()
+"#;
+    let outcome = HybridRouter::default().eval(source).unwrap();
+    assert_eq!(
+        outcome.value,
+        "11,ReferenceError,22,ReferenceError,ReferenceError"
+    );
+}

@@ -507,50 +507,119 @@ impl ChangePointDetector {
     /// (millionths), i.e. P(run_length = 0 | data).
     pub fn update(&mut self, predictive_continuation: i64, predictive_new: i64) -> i64 {
         let n = self.run_length_probs.len();
-        let mut new_probs = vec![0i64; n];
+        if n == 0 {
+            return 0;
+        }
 
-        let scaled_product = |left: i64, right: i64| {
+        // Fast exact 64-bit scaled product: whenever `0 <= left <= 9e9` and
+        // `0 <= right <= 1e9`, `left * right <= 9e18 < i64::MAX`, avoiding
+        // software 128-bit `__divti3` while staying bit-for-bit identical to
+        // `i128` arithmetic on all inputs.
+        #[inline(always)]
+        fn scaled_product(left: i64, right: i64) -> i64 {
+            if left == 0 || right == 0 {
+                return 0;
+            }
+            if (0..=9_000_000_000).contains(&left) && (0..=1_000_000_000).contains(&right) {
+                return (left * right) / MILLION;
+            }
             let scaled = i128::from(left) * i128::from(right) / i128::from(MILLION);
             i64::try_from(scaled.max(0)).unwrap_or(i64::MAX)
-        };
-
-        // Growth: each existing run length grows by 1.
-        let survival_rate = MILLION - self.hazard_rate;
-        for r in (0..n).rev() {
-            let growth = scaled_product(self.run_length_probs[r], survival_rate);
-            let weighted = scaled_product(growth, predictive_continuation);
-            let target_idx = (r + 1).min(n - 1);
-            new_probs[target_idx] = new_probs[target_idx].saturating_add(weighted);
         }
 
-        // Change point: mass from all run lengths flowing to r=0.
+        // Single-pass in-place update (zero heap allocation, skipping zero
+        // run-length buckets which dominate startup and early execution).
+        let hazard_rate = self.hazard_rate;
+        let survival_rate = MILLION - hazard_rate;
         let mut change_mass: i64 = 0;
-        for r in 0..n {
-            let hazard_flow = scaled_product(self.run_length_probs[r], self.hazard_rate);
-            let weighted = scaled_product(hazard_flow, predictive_new);
-            change_mass = change_mass.saturating_add(weighted);
-        }
-        new_probs[0] = change_mass;
 
-        // Normalize.
-        let total: i128 = new_probs.iter().map(|&p| i128::from(p)).sum();
+        if n == 1 {
+            let p0 = self.run_length_probs[0];
+            if p0 != 0 {
+                let hazard_flow = scaled_product(p0, hazard_rate);
+                change_mass = scaled_product(hazard_flow, predictive_new);
+            }
+            self.run_length_probs[0] = change_mass;
+        } else {
+            let last = n - 1;
+            let p_last = self.run_length_probs[last];
+            if p_last != 0 {
+                let growth = scaled_product(p_last, survival_rate);
+                self.run_length_probs[last] = scaled_product(growth, predictive_continuation);
+                let hazard_flow = scaled_product(p_last, hazard_rate);
+                let hazard_weighted = scaled_product(hazard_flow, predictive_new);
+                change_mass = change_mass.saturating_add(hazard_weighted);
+            }
+
+            for r in (0..last).rev() {
+                let prob = self.run_length_probs[r];
+                self.run_length_probs[r] = 0;
+                if prob == 0 {
+                    continue;
+                }
+                let growth = scaled_product(prob, survival_rate);
+                let weighted = scaled_product(growth, predictive_continuation);
+                let target_idx = r + 1;
+                if target_idx == last {
+                    self.run_length_probs[last] =
+                        self.run_length_probs[last].saturating_add(weighted);
+                } else {
+                    self.run_length_probs[target_idx] = weighted;
+                }
+                let hazard_flow = scaled_product(prob, hazard_rate);
+                let hazard_weighted = scaled_product(hazard_flow, predictive_new);
+                change_mass = change_mass.saturating_add(hazard_weighted);
+            }
+            self.run_length_probs[0] = change_mass;
+        }
+
+        // Normalize in place.
+        let mut total: i128 = 0;
+        for &p in &self.run_length_probs {
+            if p != 0 {
+                total += i128::from(p);
+            }
+        }
         if total > 0 {
-            for p in &mut new_probs {
-                let normalized = i128::from(*p) * i128::from(MILLION) / total;
-                *p = i64::try_from(normalized).expect("normalized probability fits in i64");
+            let mut sum_normalized: i64 = 0;
+            if let Ok(total_i64) = i64::try_from(total) {
+                for p in &mut self.run_length_probs {
+                    let cur = *p;
+                    if cur == 0 {
+                        continue;
+                    }
+                    let normalized = if (0..=9_000_000_000).contains(&cur) {
+                        (cur * MILLION) / total_i64
+                    } else {
+                        i64::try_from(i128::from(cur) * i128::from(MILLION) / total)
+                            .expect("normalized probability fits in i64")
+                    };
+                    *p = normalized;
+                    sum_normalized += normalized;
+                }
+            } else {
+                for p in &mut self.run_length_probs {
+                    let cur = *p;
+                    if cur == 0 {
+                        continue;
+                    }
+                    let normalized = i64::try_from(i128::from(cur) * i128::from(MILLION) / total)
+                        .expect("normalized probability fits in i64");
+                    *p = normalized;
+                    sum_normalized += normalized;
+                }
             }
             // Integer division rounds down, so assign the remaining mass to
             // the change-point bucket and preserve an exact distribution.
-            let remainder = MILLION - new_probs.iter().sum::<i64>();
+            let remainder = MILLION - sum_normalized;
             if remainder != 0 {
-                new_probs[0] = new_probs[0].saturating_add(remainder);
+                self.run_length_probs[0] = self.run_length_probs[0].saturating_add(remainder);
             }
         } else {
             // Degenerate: reset to change point.
-            new_probs[0] = MILLION;
+            self.run_length_probs[0] = MILLION;
         }
 
-        self.run_length_probs = new_probs;
         self.run_length_probs[0]
     }
 
@@ -2844,5 +2913,86 @@ mod tests {
         // With high anomaly evidence, the posterior should shift away from benign.
         assert!(result.posterior.p_benign < 600_000);
         assert!(result.posterior.is_valid());
+    }
+
+    #[test]
+    fn wave22_change_point_detector_in_place_update_matches_i128_reference_bit_for_bit() {
+        fn ref_update(
+            probs: &mut Vec<i64>,
+            hazard_rate: i64,
+            predictive_continuation: i64,
+            predictive_new: i64,
+        ) -> i64 {
+            let n = probs.len();
+            let mut new_probs = vec![0i64; n];
+            let scaled_product = |left: i64, right: i64| {
+                let scaled = i128::from(left) * i128::from(right) / i128::from(MILLION);
+                i64::try_from(scaled.max(0)).unwrap_or(i64::MAX)
+            };
+            let survival_rate = MILLION - hazard_rate;
+            for r in (0..n).rev() {
+                let growth = scaled_product(probs[r], survival_rate);
+                let weighted = scaled_product(growth, predictive_continuation);
+                let target_idx = (r + 1).min(n - 1);
+                new_probs[target_idx] = new_probs[target_idx].saturating_add(weighted);
+            }
+            let mut change_mass: i64 = 0;
+            for &prob in probs.iter() {
+                let hazard_flow = scaled_product(prob, hazard_rate);
+                let weighted = scaled_product(hazard_flow, predictive_new);
+                change_mass = change_mass.saturating_add(weighted);
+            }
+            new_probs[0] = change_mass;
+            let total: i128 = new_probs.iter().map(|&p| i128::from(p)).sum();
+            if total > 0 {
+                for p in &mut new_probs {
+                    let normalized = i128::from(*p) * i128::from(MILLION) / total;
+                    *p = i64::try_from(normalized).expect("normalized probability fits in i64");
+                }
+                let remainder = MILLION - new_probs.iter().sum::<i64>();
+                if remainder != 0 {
+                    new_probs[0] = new_probs[0].saturating_add(remainder);
+                }
+            } else {
+                new_probs[0] = MILLION;
+            }
+            *probs = new_probs;
+            probs[0]
+        }
+
+        let test_inputs: &[(i64, i64)] = &[
+            (900_000, 100_000),
+            (500_000, 500_000),
+            (1, 999_999),
+            (0, 0),
+            (-50_000, 200_000),
+            (200_000, -10_000),
+            (10_000_000_000, 5_000_000_000),
+            (MILLION, 0),
+            (0, MILLION),
+            (734_561, 265_439),
+        ];
+
+        for &max_run_length in &[0usize, 1, 2, 16, 64, 128] {
+            for &hazard in &[0i64, 50_000, 500_000, MILLION] {
+                let mut det = ChangePointDetector::new(hazard, max_run_length);
+                let mut ref_probs = vec![0i64; max_run_length + 1];
+                ref_probs[0] = MILLION;
+                for step in 0..80usize {
+                    let (cont, new_p) = test_inputs[step % test_inputs.len()];
+                    let got = det.update(cont, new_p);
+                    let expected = ref_update(&mut ref_probs, hazard, cont, new_p);
+                    assert_eq!(
+                        got, expected,
+                        "cp prob mismatch max_rl={max_run_length} hazard={hazard} step={step}"
+                    );
+                    assert_eq!(
+                        det.run_length_probs, ref_probs,
+                        "distribution mismatch max_rl={max_run_length} hazard={hazard} step={step}"
+                    );
+                    assert_eq!(det.run_length_probs.iter().sum::<i64>(), MILLION);
+                }
+            }
+        }
     }
 }

@@ -1080,6 +1080,15 @@ impl InterpreterCore {
         }
     }
 
+    /// Arm the fresh entry realm before the conformance lane starts execution.
+    pub(super) fn enable_test262_async_completion(&mut self) {
+        self.test262_async_completion = Some(Test262AsyncCompletion::Pending);
+    }
+
+    pub(super) fn test262_async_completion(&self) -> Option<Test262AsyncCompletion> {
+        self.test262_async_completion
+    }
+
     /// Create a new interpreter core with the given configuration.
     pub fn new(config: InterpreterConfig, trace_id: impl Into<String>) -> Self {
         let max_regs = config.max_registers as usize;
@@ -1097,6 +1106,7 @@ impl InterpreterCore {
             ));
         let mut core = Self {
             config,
+            test262_async_completion: None,
             hook: None,
             pruned_hostcall_dispatch: None,
             codegen_caller_grants: Vec::new(),

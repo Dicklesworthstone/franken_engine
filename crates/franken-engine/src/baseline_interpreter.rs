@@ -4529,6 +4529,9 @@ pub enum BuiltinFunctionKind {
     /// Append only: builtin ordinals participate in deterministic state hashes.
     PromiseCapabilityFulfillReaction,
     PromiseCapabilityRejectReaction,
+    /// Harness callback installed only for an opted-in Test262 async evaluation.
+    /// Append only: builtin ordinals participate in deterministic state hashes.
+    Test262Done,
 }
 
 /// Annex B B.2.2.2-14: each String HTML method's tag and attribute name.
@@ -6481,6 +6484,7 @@ impl BuiltinFunction {
             BuiltinFunctionKind::SetImmediate => "setImmediate",
             BuiltinFunctionKind::ClearImmediate => "clearImmediate",
             BuiltinFunctionKind::QueueMicrotask => "queueMicrotask",
+            BuiltinFunctionKind::Test262Done => "$DONE",
             BuiltinFunctionKind::TimerHasRef => "hasRef",
             BuiltinFunctionKind::TimerRef => "ref",
             BuiltinFunctionKind::TimerUnref => "unref",
@@ -6996,6 +7000,7 @@ impl BuiltinFunction {
             | K::ClearInterval
             | K::ClearImmediate
             | K::QueueMicrotask
+            | K::Test262Done
             | K::StandardConstructor
             | K::FunctionConstructor
             | K::DateConstructor
@@ -7044,6 +7049,7 @@ impl BuiltinFunction {
             | K::ImportMetaResolve
             | K::RequireResolvePaths
             | K::NativeWebConstructorSetter
+            | K::Test262Done
             | K::ObjectProtoSetter => Some(1),
             K::PromiseCapabilityExecutor | K::RequireResolve => Some(2),
             K::IteratorNext
@@ -19097,8 +19103,22 @@ struct ActiveSandbox {
     timestamp_tick: u64,
 }
 
+/// Outcome reported by the host-provided Test262 `$DONE` callback for one execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Test262AsyncCompletion {
+    /// Execution has not called the harness callback.
+    Pending,
+    /// The callback was invoked once with a falsy or omitted argument.
+    Complete,
+    /// The callback was invoked once with a truthy failure argument.
+    Failed,
+    /// The callback was invoked more than once.
+    Duplicate,
+}
+
 pub struct InterpreterCore {
     config: InterpreterConfig,
+    test262_async_completion: Option<Test262AsyncCompletion>,
     hook: Option<Arc<dyn InterpreterHook>>,
     /// Precomputed capability-pruned hostcall dispatch metadata (E9.T4,
     /// bd-fqlfw.9.4). `None` = live classification on every call; installed

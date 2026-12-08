@@ -15597,3 +15597,87 @@ fn native_combinator_error_allocation_refusal_preserves_provenance() {
         );
     }
 }
+
+#[test]
+fn test262_async_completion_tracks_the_original_callable_across_jobs() {
+    use Test262AsyncCompletion::{Complete, Duplicate, Failed, Pending};
+
+    let entry = Path::new("test262-async.mjs");
+    let mut core = test_interpreter();
+    core.config
+        .granted_capabilities
+        .insert(RuntimeCapability::Builtin);
+    core.enable_test262_async_completion();
+    for (source, expected) in [
+        (
+            "if ($DONE !== globalThis.$DONE) throw 'wrong callback';\n\
+             const finish = $DONE; globalThis.$DONE = () => {};\n\
+             Promise.resolve().then(() => Promise.resolve()).then(finish);",
+            Complete,
+        ),
+        (
+            "globalThis.__franken_t262_done = {called: 1};\n\
+             globalThis.$DONE = () => {}; $DONE();",
+            Pending,
+        ),
+        ("$DONE(0);", Complete),
+        (
+            "Promise.reject({ toString() { throw 'coercion'; } }).catch($DONE);",
+            Failed,
+        ),
+        ("$DONE(); Promise.resolve().then($DONE);", Duplicate),
+        ("$DONE('failure'); $DONE();", Duplicate),
+        ("Promise.resolve(1);", Pending),
+    ] {
+        let module = lower_module_graph_entry_bd_yn3lv(entry, source);
+        core.execute(&module).expect(source);
+        assert_eq!(core.test262_async_completion(), Some(expected), "{source}");
+    }
+}
+
+#[test]
+fn test262_async_completion_requires_an_opted_in_realm_and_a_callable() {
+    let mut core = test_interpreter();
+    core.config
+        .granted_capabilities
+        .insert(RuntimeCapability::Builtin);
+    let module = lower_module_graph_entry_bd_yn3lv(
+        Path::new("ordinary.mjs"),
+        "if (typeof $DONE !== 'undefined' || '$DONE' in globalThis) throw 'ambient callback';",
+    );
+    core.execute(&module).expect("ordinary realm");
+    let args = RegRange { start: 0, count: 0 };
+    let forged = BuiltinFunction::new_kind(BuiltinFunctionKind::Test262Done);
+    assert!(matches!(
+        core.dispatch_builtin_function(&module, &forged, args, None, None),
+        Err(InterpreterError::CapabilityDenied { .. })
+    ));
+    assert_eq!(core.test262_async_completion(), None);
+
+    // An IR hostcall naming the callback cannot impersonate a function call,
+    // even when the evaluator has armed completion for the run.
+    let forged_ir = test_module_with_functions(
+        vec![
+            Ir3Instruction::HostCall {
+                capability: CapabilityTag("builtin:Test262Done".to_string()),
+                args,
+                dst: 0,
+            },
+            Ir3Instruction::Halt,
+        ],
+        vec![],
+    );
+    let mut core = test_interpreter();
+    core.config
+        .granted_capabilities
+        .insert(RuntimeCapability::Builtin);
+    core.enable_test262_async_completion();
+    assert!(matches!(
+        core.execute(&forged_ir),
+        Err(InterpreterError::CapabilityDenied { .. })
+    ));
+    assert_eq!(
+        core.test262_async_completion(),
+        Some(Test262AsyncCompletion::Pending)
+    );
+}

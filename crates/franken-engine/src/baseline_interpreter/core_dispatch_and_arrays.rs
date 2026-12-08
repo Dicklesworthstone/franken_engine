@@ -5822,6 +5822,20 @@ impl InterpreterCore {
                 let ifc_label = self.join_arg_range_label(args)?;
                 self.timer_clear_from_value(&handle, witness_tag, operation, ifc_label)
             }
+            BuiltinFunctionKind::Test262Done => {
+                let failed = self.builtin_arg(args, 0)?.is_some_and(|arg| arg.is_truthy());
+                let state = self.test262_async_completion.as_mut().ok_or_else(|| {
+                    InterpreterError::CapabilityDenied {
+                        capability: "Test262 async completion".to_string(),
+                    }
+                })?;
+                *state = match *state {
+                    Test262AsyncCompletion::Pending if failed => Test262AsyncCompletion::Failed,
+                    Test262AsyncCompletion::Pending => Test262AsyncCompletion::Complete,
+                    _ => Test262AsyncCompletion::Duplicate,
+                };
+                Ok(Value::Undefined)
+            }
             BuiltinFunctionKind::QueueMicrotask => {
                 let callback = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
                 let ifc_label = self.join_arg_range_label(args)?;

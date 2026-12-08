@@ -9185,6 +9185,9 @@ impl InterpreterCore {
         compact_tier1: Option<&CompactTier1Program>,
         trace_handoff: TraceHandoff,
     ) -> Result<ExecutionResult, InterpreterError> {
+        if let Some(state) = &mut self.test262_async_completion {
+            *state = Test262AsyncCompletion::Pending;
+        }
         if let Some(program) = compact_tier1 {
             program.validate_module(module)?;
         }
@@ -9218,9 +9221,10 @@ impl InterpreterCore {
             compact_tier1.map(|program| (entry_identity, Arc::new(program.clone()))),
         );
         let result = match self.run_top_level_execution(module, compact_tier1) {
-            // `process.exit(code)` ends the program normally (bd-my9hk): the
-            // run completes with that exit code rather than failing.
-            Err(InterpreterError::ProcessExit { code }) => {
+            // Ordinary programs publish the explicit exit code (bd-my9hk).
+            // An async Test262 run requires the checkpoint to finish; an exit
+            // can otherwise discard a queued failure after a successful $DONE.
+            Err(InterpreterError::ProcessExit { code }) if self.test262_async_completion.is_none() => {
                 self.process_exit_code = Some(code);
                 Ok(LabeledReturn {
                     value: Value::Undefined,
@@ -11720,6 +11724,12 @@ impl InterpreterCore {
                 let value = binding.state()?.value.clone();
                 members.push((*name, value));
             }
+        }
+        if self.test262_async_completion.is_some() {
+            members.push((
+                "$DONE",
+                Value::BuiltinFunction(BuiltinFunction::new_kind(BuiltinFunctionKind::Test262Done)),
+            ));
         }
         // ECMA-402's namespace is a property of the global object only; free
         // `Intl` resolves through it.

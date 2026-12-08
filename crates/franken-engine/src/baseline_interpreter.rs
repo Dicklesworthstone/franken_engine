@@ -10381,27 +10381,22 @@ impl Heap {
                 live: 0,
             }));
         }
-        let mut object = HeapObject::new();
-        if ordinary_cap > 0 {
-            object.properties = OrderedStringMap::with_ordinary_capacity(ordinary_cap);
-        }
-        object.prototype = prototype;
-        object.constructor_function = constructor_function;
-        if is_array {
-            object.is_array = true;
-            object.cached_dense_length = Some(0);
-        }
-        debug_assert_eq!(
-            InterpreterCore::estimate_heap_object_bytes(&object),
-            MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES
-        );
         let slot = Box::new(HeapSlot {
-            object,
+            object: HeapObject::new_plain_empty(
+                ordinary_cap,
+                prototype,
+                constructor_function,
+                is_array,
+            ),
             measured_bytes: Cell::new(MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES),
             dirty: Cell::new(false),
             dense_moves_plain: Cell::new(None),
             shape_id: Cell::new(shape_id),
         });
+        debug_assert_eq!(
+            InterpreterCore::estimate_heap_object_bytes(&slot.object),
+            MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES
+        );
         let total = self.measured_bytes.get_mut();
         *total = total.saturating_add(MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES);
         let chunk = self
@@ -12310,6 +12305,36 @@ fn validate_heap_symbol_references(
 }
 
 impl HeapObject {
+    #[inline(always)]
+    fn new_plain_empty(
+        ordinary_cap: usize,
+        prototype: Option<ObjectId>,
+        constructor_function: Option<u32>,
+        is_array: bool,
+    ) -> Self {
+        Self {
+            properties: if ordinary_cap > 0 {
+                OrderedStringMap::with_ordinary_capacity(ordinary_cap)
+            } else {
+                OrderedStringMap::new()
+            },
+            prototype,
+            constructor_function,
+            is_derived_constructor: false,
+            is_default_derived_constructor: false,
+            is_array,
+            cached_dense_length: is_array.then_some(0),
+            array_buffer: None,
+            typed_array: None,
+            data_view: None,
+            is_frozen: false,
+            is_non_extensible: false,
+            is_import_meta: false,
+            is_null_prototype: false,
+            rare: None,
+        }
+    }
+
     fn extensible(&self) -> bool {
         !self.is_non_extensible && !self.is_frozen
     }

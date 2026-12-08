@@ -118,12 +118,61 @@ pub(super) fn fold_string_property_found_at_depth(
 
 /// Fold a found own string property resolution (`depth == 0`) using a stack
 /// buffer when it fits (99.9% of JS keys), with zero heap allocations.
+///
+/// For short keys (`<= 12` bytes, covering the vast majority of JS property
+/// identifiers), pre-mixes the constant 16-byte `"property_found:k"` prefix
+/// and unrolls the 3..=6 tail words straight-line without 128-byte buffer
+/// zeroing or chunk-loop overhead.
 #[inline]
 pub(super) fn fold_own_string_property_found(
     witness: &mut DeterministicEventWitness,
     key: &str,
     object_id: ObjectId,
 ) {
+    if key.len() <= 12 {
+        let mut tail = [0u8; 48];
+        tail[0] = b'e';
+        tail[1] = b'y';
+        tail[2] = b'=';
+        let key_bytes = key.as_bytes();
+        let mut pos = 3 + key_bytes.len();
+        tail[3..pos].copy_from_slice(key_bytes);
+        let mid = b",object_id=";
+        tail[pos..pos + mid.len()].copy_from_slice(mid);
+        pos += mid.len();
+        pos = write_u32_decimal(&mut tail, pos, object_id.0);
+        let suffix = b",depth=0";
+        tail[pos..pos + suffix.len()].copy_from_slice(suffix);
+        pos += suffix.len();
+
+        let total_len = (16 + pos) as u64;
+        let mut digest = witness.digest;
+        digest = witness_mix(digest, PROP_RES_SOURCE_WORDS[0]);
+        digest = witness_mix(digest, PROP_RES_SOURCE_WORDS[1]);
+        digest = witness_mix(digest, PROP_RES_SOURCE_WORDS[2]);
+        digest = witness_mix(digest, PROP_RES_SOURCE_WORDS[3]);
+        digest = witness_mix(digest, u64::from_le_bytes(total_len.to_be_bytes()));
+        digest = witness_mix(digest, PROP_FOUND_PREFIX_WORD0);
+        digest = witness_mix(digest, PROP_FOUND_PREFIX_WORD1);
+        // Shortest tail ("ey=,object_id=0,depth=0") is 23 bytes (3 words);
+        // longest (12-byte key + u32::MAX) is 44 bytes (6 words).
+        let (words, _) = tail.as_chunks::<8>();
+        digest = witness_mix(digest, u64::from_le_bytes(words[0]));
+        digest = witness_mix(digest, u64::from_le_bytes(words[1]));
+        digest = witness_mix(digest, u64::from_le_bytes(words[2]));
+        if pos > 24 {
+            digest = witness_mix(digest, u64::from_le_bytes(words[3]));
+            if pos > 32 {
+                digest = witness_mix(digest, u64::from_le_bytes(words[4]));
+                if pos > 40 {
+                    digest = witness_mix(digest, u64::from_le_bytes(words[5]));
+                }
+            }
+        }
+        witness.digest = digest;
+        witness.event_count = witness.event_count.saturating_add(1);
+        return;
+    }
     fold_string_property_found_at_depth(witness, key, object_id, 0);
 }
 
@@ -230,20 +279,33 @@ fn write_u32_decimal(buf: &mut [u8], pos: usize, mut value: u32) -> usize {
     pos + len
 }
 
+#[cold]
+#[inline(never)]
+fn fold_overflow_witness_words_cold(mut digest: u64, words: &[u64]) -> u64 {
+    for &word in words {
+        digest = witness_mix(digest, word);
+    }
+    digest
+}
+
 /// Pre-encoded fixed `u64` words for a constant `(key, object_id, depth)`
 /// property-resolution witness event (used by global `LoadName` and monomorphic
-/// `GetProperty` ICs).
+/// `GetProperty` / `IndexRead` ICs).
 ///
 /// Minimum payload `"property_found:key=,object_id=0,depth=0"` is 39 bytes
-/// (5 payload words + 1 length word = 6 words). Specializing 6/7/8-word inline
-/// variants keeps `PropertyWitnessWords` at 72 bytes and lets `fold_into`
-/// execute as straight-line multiply-xorshift without a loop counter or bounds
-/// check for all keys up to 18 bytes.
+/// (5 payload words + 1 length word = 6 words). Because all property-found
+/// payloads begin with the constant 16-byte prefix `"property_found:k"`
+/// (`PROP_FOUND_PREFIX_WORD0` / `PROP_FOUND_PREFIX_WORD1`), the inline
+/// variants elide those 2 prefix words and store only `[len_word, tail0..]`
+/// (`Inline6([u64; 4])`, `Inline7([u64; 5])`, `Inline8([u64; 6])`), keeping
+/// `PropertyWitnessWords` at 56 bytes (down from 72 bytes) and letting
+/// `fold_into` execute a single shared straight-line multiply-xorshift chain
+/// without offset-register phis.
 #[derive(Debug, Clone)]
 pub(super) enum PropertyWitnessWords {
-    Inline6([u64; 6]),
-    Inline7([u64; 7]),
-    Inline8([u64; 8]),
+    Inline6([u64; 4]),
+    Inline7([u64; 5]),
+    Inline8([u64; 6]),
     Overflow(Box<[u64]>),
 }
 
@@ -257,27 +319,32 @@ impl PropertyWitnessWords {
         let (chunks, tail) = bytes.as_chunks::<8>();
         let total_words = 1 + chunks.len() + usize::from(!tail.is_empty());
         let len_word = u64::from_le_bytes((bytes.len() as u64).to_be_bytes());
-        if total_words <= 8 {
-            let mut words = [0u64; 8];
-            words[0] = len_word;
+        if total_words <= 8 && chunks.len() >= 2 && bytes.starts_with(b"property_found:k") {
+            let mut tails = [0u64; 6];
+            tails[0] = len_word;
             let mut idx = 1usize;
-            for chunk in chunks {
-                words[idx] = u64::from_le_bytes(*chunk);
+            for chunk in &chunks[2..] {
+                tails[idx] = u64::from_le_bytes(*chunk);
                 idx += 1;
             }
             if !tail.is_empty() {
                 let mut tail_buf = [0u8; 8];
                 tail_buf[..tail.len()].copy_from_slice(tail);
-                words[idx] = u64::from_le_bytes(tail_buf);
+                tails[idx] = u64::from_le_bytes(tail_buf);
                 idx += 1;
             }
             match idx {
-                6 => Self::Inline6([words[0], words[1], words[2], words[3], words[4], words[5]]),
-                7 => Self::Inline7([
-                    words[0], words[1], words[2], words[3], words[4], words[5], words[6],
-                ]),
-                8 => Self::Inline8(words),
-                _ => Self::Overflow(words[..idx].to_vec().into_boxed_slice()),
+                4 => Self::Inline6([tails[0], tails[1], tails[2], tails[3]]),
+                5 => Self::Inline7([tails[0], tails[1], tails[2], tails[3], tails[4]]),
+                6 => Self::Inline8(tails),
+                _ => {
+                    let mut full = Vec::with_capacity(idx + 2);
+                    full.push(len_word);
+                    full.push(PROP_FOUND_PREFIX_WORD0);
+                    full.push(PROP_FOUND_PREFIX_WORD1);
+                    full.extend_from_slice(&tails[1..idx]);
+                    Self::Overflow(full.into_boxed_slice())
+                }
             }
         } else {
             let mut words = Vec::with_capacity(total_words);
@@ -354,38 +421,26 @@ impl PropertyWitnessWords {
         digest = witness_mix(digest, PROP_RES_SOURCE_WORDS[1]);
         digest = witness_mix(digest, PROP_RES_SOURCE_WORDS[2]);
         digest = witness_mix(digest, PROP_RES_SOURCE_WORDS[3]);
-        match self {
-            Self::Inline6(w) => {
-                digest = witness_mix(digest, w[0]);
-                digest = witness_mix(digest, w[1]);
-                digest = witness_mix(digest, w[2]);
-                digest = witness_mix(digest, w[3]);
-                digest = witness_mix(digest, w[4]);
-                digest = witness_mix(digest, w[5]);
-            }
-            Self::Inline7(w) => {
-                digest = witness_mix(digest, w[0]);
-                digest = witness_mix(digest, w[1]);
-                digest = witness_mix(digest, w[2]);
-                digest = witness_mix(digest, w[3]);
-                digest = witness_mix(digest, w[4]);
-                digest = witness_mix(digest, w[5]);
-                digest = witness_mix(digest, w[6]);
-            }
-            Self::Inline8(w) => {
-                digest = witness_mix(digest, w[0]);
-                digest = witness_mix(digest, w[1]);
-                digest = witness_mix(digest, w[2]);
-                digest = witness_mix(digest, w[3]);
-                digest = witness_mix(digest, w[4]);
-                digest = witness_mix(digest, w[5]);
-                digest = witness_mix(digest, w[6]);
-                digest = witness_mix(digest, w[7]);
-            }
+        let (len_word, t0, t1, t2, t3, t4) = match self {
+            Self::Inline6(w) => (w[0], w[1], w[2], w[3], None, None),
+            Self::Inline7(w) => (w[0], w[1], w[2], w[3], Some(w[4]), None),
+            Self::Inline8(w) => (w[0], w[1], w[2], w[3], Some(w[4]), Some(w[5])),
             Self::Overflow(words) => {
-                for &word in words.iter() {
-                    digest = witness_mix(digest, word);
-                }
+                witness.digest = fold_overflow_witness_words_cold(digest, words);
+                witness.event_count = witness.event_count.saturating_add(1);
+                return;
+            }
+        };
+        digest = witness_mix(digest, len_word);
+        digest = witness_mix(digest, PROP_FOUND_PREFIX_WORD0);
+        digest = witness_mix(digest, PROP_FOUND_PREFIX_WORD1);
+        digest = witness_mix(digest, t0);
+        digest = witness_mix(digest, t1);
+        digest = witness_mix(digest, t2);
+        if let Some(word3) = t3 {
+            digest = witness_mix(digest, word3);
+            if let Some(word4) = t4 {
+                digest = witness_mix(digest, word4);
             }
         }
         witness.digest = digest;
@@ -613,6 +668,21 @@ pub(super) struct StringProtoMethodIc {
     pub(super) witness: Option<PropertyWitnessWords>,
 }
 
+/// Out-of-line payload for [`IpIcSlot::ConstructSite`] so constructor ICs do
+/// not bloat the hot `IpIcSlot` enum stride past 96 bytes.
+#[derive(Debug, Clone)]
+pub(super) struct ConstructSiteIc {
+    pub(super) closure_id: Option<u32>,
+    pub(super) func_idx: u32,
+    pub(super) prototype: ObjectId,
+    pub(super) proto_shape_id: u32,
+    pub(super) instance_shape_id: u32,
+    pub(super) own_prop_key: (crate::hash_tiers::ContentHash, u32),
+    pub(super) backing_id: Option<ObjectId>,
+    pub(super) backing_shape_id: u32,
+    pub(super) backing_proto_slot: Option<usize>,
+}
+
 /// Per-IP inline cache slot.
 #[derive(Debug, Clone, Default)]
 pub(super) enum IpIcSlot {
@@ -632,7 +702,7 @@ pub(super) enum IpIcSlot {
     PropRead {
         shape_id: u32,
         key: JsString,
-        slot: usize,
+        slot: u32,
         last_obj_id: ObjectId,
         witness: PropertyWitnessWords,
     },
@@ -668,6 +738,7 @@ pub(super) enum IpIcSlot {
         object_proto_id: Option<ObjectId>,
         object_proto_shape_id: u32,
         key: Arc<String>,
+        entry_base_bytes: u64,
         steps: u32,
         to_shape_id: u32,
         to_slot: usize,
@@ -677,6 +748,7 @@ pub(super) enum IpIcSlot {
     CreateProp {
         from_shape_id: u32,
         key: Arc<String>,
+        entry_base_bytes: u64,
         to_shape_id: u32,
         to_slot: usize,
     },
@@ -692,17 +764,7 @@ pub(super) enum IpIcSlot {
         witness: PropertyWitnessWords,
     },
     /// Monomorphic plain base constructor (`Construct`) cache.
-    ConstructSite {
-        closure_id: Option<u32>,
-        func_idx: u32,
-        prototype: ObjectId,
-        proto_shape_id: u32,
-        instance_shape_id: u32,
-        own_prop_key: (crate::hash_tiers::ContentHash, u32),
-        backing_id: Option<ObjectId>,
-        backing_shape_id: u32,
-        backing_proto_slot: Option<usize>,
-    },
+    ConstructSite(Box<ConstructSiteIc>),
 }
 
 /// Per-module table of per-IP inline cache slots and loop-header bail cooldowns.
@@ -1617,5 +1679,56 @@ mod tests {
             chained_fast.event_count,
             (indices.len() * oids.len()) as u64
         );
+    }
+
+    #[test]
+    fn wave22_prefix_elided_witness_words_and_fast_own_string_fold_match_canonical() {
+        assert!(
+            std::mem::size_of::<PropertyWitnessWords>() <= 56,
+            "PropertyWitnessWords exceeded 56 bytes: {}",
+            std::mem::size_of::<PropertyWitnessWords>()
+        );
+        assert!(
+            std::mem::size_of::<IpIcSlot>() <= 96,
+            "IpIcSlot exceeded 96 bytes: {}",
+            std::mem::size_of::<IpIcSlot>()
+        );
+
+        let oids = [0u32, 1, 9, 10, 99, 100, 9999, 1_000_000, u32::MAX];
+        let mut chained_words = DeterministicEventWitness::default();
+        let mut chained_fast = DeterministicEventWitness::default();
+        let mut chained_canon = DeterministicEventWitness::default();
+        for key_len in 0usize..=32 {
+            let key: String = (0..key_len)
+                .map(|i| (b'a' + (i as u8 % 26)) as char)
+                .collect();
+            for &oid_raw in &oids {
+                let oid = ObjectId(oid_raw);
+                let payload = format!("property_found:key={key},object_id={oid_raw},depth=0");
+                let mut single_canon = DeterministicEventWitness::default();
+                single_canon.fold(NondeterminismSource::PropertyResolution, payload.as_bytes());
+
+                let mut single_words = DeterministicEventWitness::default();
+                PropertyWitnessWords::for_own_string(&key, oid).fold_into(&mut single_words);
+                assert_eq!(
+                    single_words, single_canon,
+                    "PropertyWitnessWords mismatch for key_len={key_len}, oid={oid_raw}"
+                );
+
+                let mut single_fast = DeterministicEventWitness::default();
+                fold_own_string_property_found(&mut single_fast, &key, oid);
+                assert_eq!(
+                    single_fast, single_canon,
+                    "fold_own_string_property_found mismatch for key_len={key_len}, oid={oid_raw}"
+                );
+
+                PropertyWitnessWords::for_own_string(&key, oid).fold_into(&mut chained_words);
+                fold_own_string_property_found(&mut chained_fast, &key, oid);
+                chained_canon.fold(NondeterminismSource::PropertyResolution, payload.as_bytes());
+            }
+        }
+        assert_eq!(chained_words, chained_canon);
+        assert_eq!(chained_fast, chained_canon);
+        assert_eq!(chained_fast.event_count, (33 * oids.len()) as u64);
     }
 }

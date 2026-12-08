@@ -1314,7 +1314,7 @@ impl<V> OrderedStringMap<V> {
     /// Insert a brand-new ordinary (non-index, well-formed) property using an
     /// IC-shared `Arc<String>` key, avoiding per-object heap `String`
     /// allocation while `self` stays in `KeyedValues::Small`.
-    #[inline]
+    #[inline(always)]
     pub fn insert_new_ordinary_shared_unchecked(&mut self, key: Arc<String>, value: V) -> usize {
         debug_assert!(canonical_array_index(&key).is_none());
         debug_assert!(!self.by_key.contains_key(&key));

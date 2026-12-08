@@ -12,10 +12,8 @@
 # `docs/test262_compatibility_pass_rate_v1.json` (denominator = 3): the curated
 # posture stays the gated wording authority (full_suite_claim_allowed = false),
 # while this artifact records what the engine actually does on a real
-# thousands-case slice of the official suite. The measured pass-rate is expected
-# to be low — the runtime ships a bounded JS surface and this harness's pass
-# criterion does not preload Test262 harness includes — and that is the point:
-# the number is real, not the fabricated high-water-mark it replaces.
+# thousands-case slice of the official suite. Non-raw cases load the assertion
+# harness and their declared helpers from the pinned checkout.
 #
 # Fail-closed: if the pinned checkout is absent or at the wrong commit, the gate
 # refuses (exit 2) rather than synthesizing numbers.
@@ -166,8 +164,7 @@ body = {
             if os.environ.get("SAMPLE_COUNT")
             else "every case the ES2020-normative profile selects (language/* + built-ins/*); this profile is a subset of the full official corpus (it excludes annexB, ECMA-402, and post-ES2020 proposals)"
         ),
-        "the harness pass criterion does not preload Test262 harness includes (assert.js, sta.js, propertyHelper.js), so positive tests that depend on them are counted as failures — the pass-rate is a conservative lower bound on conformance, not a spec-conformance score",
-        "full official Test262 pass-rate claims require harness-include support",
+        "tests requiring an isolated realm are limited by the harness implementation of $262.createRealm",
         "profile excludes ECMA-402 and post-ES2020 proposal vectors",
     ],
 }

@@ -184,23 +184,17 @@ fn run(args: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    // Generate case vectors
-    println!("⚙️  Generating case vectors...");
-    let case_vectors = harness.generate_case_vectors(&test_cases);
-    println!("  Generated {} case vectors", case_vectors.len());
-
-    // Write output
     println!(
         "💾 Writing case vectors to {}...",
         args.output_path.display()
     );
-    harness.write_case_vectors(&case_vectors, &args.output_path)?;
+    let vector_count = harness.generate_case_vectors_file(&test_cases, &args.output_path)?;
 
     println!();
     println!("✅ Test262 case vector generation complete!");
     println!("📊 Summary:");
     println!("  • Input: {} test cases", test_cases.len());
-    println!("  • Output: {} case vectors", case_vectors.len());
+    println!("  • Output: {vector_count} case vectors");
     println!("  • File: {}", args.output_path.display());
     println!();
     println!("🚀 Next steps:");

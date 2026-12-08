@@ -2428,23 +2428,39 @@ pub(crate) fn infer_parse_goal(source: &str) -> ParseGoal {
 }
 
 fn infer_parse_goal_with_tree(source: &str) -> (ParseGoal, Option<ast::SyntaxTree>) {
-    match route_reason_for_source(source) {
-        RouteReason::ContainsImportKeyword => (ParseGoal::Module, None),
-        RouteReason::ContainsAwaitKeyword => {
-            let parser = CanonicalEs2020Parser;
-            if let Ok(module_tree) =
-                parser.parse_with_options(source, ParseGoal::Module, &ParserOptions::default())
-                && module_tree.has_top_level_await()
-            {
-                (ParseGoal::Module, Some(module_tree))
-            } else {
-                (ParseGoal::Script, None)
-            }
-        }
-        RouteReason::DirectEngineInvocation | RouteReason::DefaultQuickJsPath => {
-            (ParseGoal::Script, None)
-        }
+    let reason = route_reason_for_source(source);
+    if !matches!(
+        reason,
+        RouteReason::ContainsImportKeyword | RouteReason::ContainsAwaitKeyword
+    ) {
+        return (ParseGoal::Script, None);
     }
+
+    let parser = CanonicalEs2020Parser;
+    let options = ParserOptions::default();
+    let module_tree = parser
+        .parse_with_options(source, ParseGoal::Module, &options)
+        .ok();
+    if let Some(tree) = &module_tree
+        && (tree.has_top_level_await()
+            || tree.body.iter().any(|statement| {
+                matches!(
+                    statement,
+                    ast::Statement::Import(_) | ast::Statement::Export(_)
+                )
+            }))
+    {
+        return (ParseGoal::Module, module_tree);
+    }
+    if reason == RouteReason::ContainsImportKeyword {
+        // Dynamic import and import/export property names are legal in scripts.
+        // A module-only expression such as import.meta fails this script parse.
+        if let Ok(tree) = parser.parse_with_options(source, ParseGoal::Script, &options) {
+            return (ParseGoal::Script, Some(tree));
+        }
+        return (ParseGoal::Module, module_tree);
+    }
+    (ParseGoal::Script, None)
 }
 
 struct PreparedEvalSource {
@@ -3604,6 +3620,29 @@ mod tests {
         let route_reason = route_reason_for_source("export default value");
         assert_eq!(route_reason, RouteReason::ContainsImportKeyword);
         assert_eq!(infer_parse_goal("export default value"), ParseGoal::Module);
+    }
+
+    #[test]
+    fn hybrid_preserves_script_grammar_for_import_expressions_and_property_names() {
+        for source in [
+            "if (false) { import('pkg'); }",
+            "var obj = { import: 3 }; obj.import;",
+            "var obj = { export: 4 }; obj.export;",
+        ] {
+            assert_eq!(infer_parse_goal(source), ParseGoal::Script, "{source}");
+            assert_eq!(
+                HybridRouter::classify_source_route(source),
+                RouteReason::ContainsImportKeyword
+            );
+        }
+        for source in ["import.meta;", "await(0); ({ import: 1 });"] {
+            assert_eq!(infer_parse_goal(source), ParseGoal::Module, "{source}");
+        }
+
+        let result = HybridRouter::default()
+            .eval("var obj = { import: 7 }; with (obj) {} obj.import;")
+            .expect("import-named properties allow sloppy script semantics");
+        assert_eq!(result.value, "7");
     }
 
     #[test]

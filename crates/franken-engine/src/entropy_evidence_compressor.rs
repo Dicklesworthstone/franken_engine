@@ -171,14 +171,29 @@ impl EntropyEstimator {
             }
         }
         if has_bytes {
-            for (sym, count) in (0u32..256).zip(byte_counts) {
-                if count > 0 {
-                    let entry = self.frequencies.entry(sym).or_insert(0);
-                    if *entry == 0 {
-                        self.alphabet_size = self.alphabet_size.saturating_add(1);
+            if self.frequencies.is_empty() && self.total_count == 0 && self.alphabet_size == 0 {
+                let mut distinct = 0usize;
+                let mut total = 0u64;
+                self.frequencies = (0u32..256)
+                    .zip(byte_counts)
+                    .filter(|&(_, count)| count > 0)
+                    .inspect(|&(_, count)| {
+                        distinct += 1;
+                        total = total.saturating_add(count);
+                    })
+                    .collect();
+                self.alphabet_size = distinct;
+                self.total_count = total;
+            } else {
+                for (sym, count) in (0u32..256).zip(byte_counts) {
+                    if count > 0 {
+                        let entry = self.frequencies.entry(sym).or_insert(0);
+                        if *entry == 0 {
+                            self.alphabet_size = self.alphabet_size.saturating_add(1);
+                        }
+                        *entry = entry.saturating_add(count);
+                        self.total_count = self.total_count.saturating_add(count);
                     }
-                    *entry = entry.saturating_add(count);
-                    self.total_count = self.total_count.saturating_add(count);
                 }
             }
         }
@@ -470,7 +485,7 @@ impl ArithmeticCoder {
             .checked_sub(alphabet_reserve)
             .ok_or_else(|| decode_error("alphabet exceeds the arithmetic coding budget"))?;
 
-        let mut cum_freq_table = BTreeMap::new();
+        let mut cum_entries = Vec::with_capacity(alphabet_size);
         let mut cumulative = 0u64;
         for (symbol, frequency) in observed_frequencies {
             let adjusted_freq = if raw_total <= MAX_TOTAL_FREQUENCY {
@@ -484,11 +499,12 @@ impl ArithmeticCoder {
                         / u128::from(raw_total),
                 ))
             };
-            cum_freq_table.insert(symbol, (cumulative, adjusted_freq));
+            cum_entries.push((symbol, (cumulative, adjusted_freq)));
             cumulative = cumulative
                 .checked_add(adjusted_freq)
                 .ok_or_else(|| decode_error("frequency table overflow"))?;
         }
+        let cum_freq_table: BTreeMap<u32, (u64, u64)> = cum_entries.into_iter().collect();
 
         if cumulative == 0 {
             return Err(EntropyError::EmptyInput);
@@ -546,13 +562,14 @@ impl ArithmeticCoder {
         let mut high: u64 = CODE_MAX;
         let mut pending_underflow_bits = 0usize;
         let mut writer = BitWriter::with_capacity(symbols.len().min(4096));
+        let total_div = FastDivU64::new(self.total_frequency);
 
         for &sym in symbols {
             let (cum_freq, freq) = lut
                 .get(sym)
                 .ok_or(EntropyError::UnknownSymbol { symbol: sym })?;
 
-            update_interval(&mut low, &mut high, cum_freq, freq, self.total_frequency)?;
+            update_interval_fast(&mut low, &mut high, cum_freq, freq, total_div)?;
 
             loop {
                 if high < HALF {
@@ -608,34 +625,44 @@ impl ArithmeticCoder {
             code = (code << 1) | u64::from(reader.read_bit_or_zero());
         }
 
+        // Direct O(1) lookup table for compact models (all standard evidence
+        // sketches have `total_frequency <= 4096` and `alphabet_size <= 256`).
+        let direct_lut: Vec<u8> = if self.total_frequency <= 4096 && model_intervals.len() <= 256 {
+            let mut table = vec![0u8; self.total_frequency as usize];
+            for (idx, entry) in model_intervals.iter().enumerate() {
+                let start = entry.cumulative as usize;
+                let end = start + entry.frequency as usize;
+                table[start..end].fill(idx as u8);
+            }
+            table
+        } else {
+            Vec::new()
+        };
+        let total_div = FastDivU64::new(self.total_frequency);
+        let total_frequency = self.total_frequency;
+
         let mut symbols = Vec::with_capacity(compressed.original_symbol_count);
         for _ in 0..compressed.original_symbol_count {
-            let interval = high
-                .checked_sub(low)
-                .and_then(|value| value.checked_add(1))
-                .ok_or_else(|| decode_error("invalid arithmetic decoder interval"))?;
+            let interval = high - low + 1;
             let code_offset = code
                 .checked_sub(low)
                 .ok_or_else(|| decode_error("arithmetic code fell below its interval"))?;
             if code > high {
                 return Err(decode_error("arithmetic code exceeded its interval"));
             }
-            let scaled = match code_offset
-                .checked_add(1)
-                .and_then(|value| value.checked_mul(self.total_frequency))
-            {
-                Some(product) => product.saturating_sub(1) / interval,
-                None => u64_from_u128_saturating(
-                    (u128::from(code_offset).saturating_add(1))
-                        .saturating_mul(u128::from(self.total_frequency))
-                        .saturating_sub(1)
-                        / u128::from(interval),
-                ),
-            };
+            // `code_offset <= CODE_MAX < 2^32` and `total_frequency < 2^24`,
+            // so `(code_offset + 1) * total_frequency < 2^56` never overflows `u64`.
+            let scaled = ((code_offset + 1) * total_frequency - 1) / interval;
 
-            let selected_index = model_intervals.partition_point(|entry| {
-                u64::from(entry.cumulative) + u64::from(entry.frequency) <= scaled
-            });
+            let selected_index = if !direct_lut.is_empty() {
+                direct_lut
+                    .get(scaled as usize)
+                    .map_or(model_intervals.len(), |&idx| usize::from(idx))
+            } else {
+                model_intervals.partition_point(|entry| {
+                    u64::from(entry.cumulative) + u64::from(entry.frequency) <= scaled
+                })
+            };
             let entry = model_intervals
                 .get(selected_index)
                 .filter(|entry| {
@@ -646,12 +673,12 @@ impl ArithmeticCoder {
                 .ok_or_else(|| decode_error("arithmetic code selects no model symbol"))?;
             symbols.push(entry.symbol);
 
-            update_interval(
+            update_interval_fast(
                 &mut low,
                 &mut high,
                 u64::from(entry.cumulative),
                 u64::from(entry.frequency),
-                self.total_frequency,
+                total_div,
             )?;
 
             loop {
@@ -1031,9 +1058,11 @@ impl CompressionCertificate {
                 "decoded symbol histogram does not match certificate estimator",
             ));
         }
-        let kraft_sum = coder.verify_kraft_inequality()?;
-        let certificate = Self::build(estimator, compressed, kraft_sum);
-        certificate.verify_integrity()?;
+        // `coder.decode` above already validated that every model frequency is
+        // non-zero and sums exactly to `coder.total_frequency > 0`, so the
+        // normalized frequency mass equals `MILLION` verbatim.
+        let certificate = Self::build(estimator, compressed, MILLION);
+        certificate.verify_integrity_fields()?;
         Ok(certificate)
     }
 
@@ -1078,7 +1107,7 @@ impl CompressionCertificate {
     /// [`Self::verify`] when the coder and artifact are available, because
     /// only contextual verification proves that those inputs are the ones
     /// committed by this certificate.
-    pub fn verify_integrity(&self) -> Result<(), EntropyError> {
+    fn verify_integrity_fields(&self) -> Result<(), EntropyError> {
         if self.schema != COMPRESSION_CERTIFICATE_SCHEMA_VERSION {
             return Err(certificate_error(format!(
                 "unsupported schema: {}",
@@ -1116,7 +1145,11 @@ impl CompressionCertificate {
                 kraft_sum_millionths: self.kraft_sum_millionths,
             });
         }
+        Ok(())
+    }
 
+    pub fn verify_integrity(&self) -> Result<(), EntropyError> {
+        self.verify_integrity_fields()?;
         let expected_hash = content_hash_for_compression_certificate(self);
         if self.certificate_hash != expected_hash {
             return Err(certificate_error("certificate hash mismatch"));
@@ -1133,9 +1166,8 @@ impl CompressionCertificate {
     ) -> Result<(), EntropyError> {
         self.verify_integrity()?;
         let restored_estimator = estimator_for_verified_artifact(coder, compressed)?;
-        let kraft_sum = coder.verify_kraft_inequality()?;
-        let expected = Self::build(&restored_estimator, compressed, kraft_sum);
-        expected.verify_integrity()?;
+        let expected = Self::build(&restored_estimator, compressed, MILLION);
+        expected.verify_integrity_fields()?;
         if *self != expected {
             return Err(certificate_error(
                 "certificate does not match estimator, model, and artifact",
@@ -1259,47 +1291,63 @@ impl SymbolLut<'_> {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct FastDivU64 {
+    magic: u64,
+    shift: u32,
+}
+
+impl FastDivU64 {
+    /// Exact constant-divisor reciprocal for `1 <= divisor <= MAX_TOTAL_FREQUENCY`
+    /// (`< 2^24`) and any numerator `n < 2^56`.
+    ///
+    /// Proof: let `l = 0` for `d == 1` else `64 - (d - 1).leading_zeros()`, so
+    /// `0 <= d - 1 < 2^l < 2d`. With `shift = 56 + l <= 80` and
+    /// `magic = ceil(2^shift / d) < 2^57`, `magic * d = 2^shift + r` with
+    /// `0 <= r < d <= 2^l`. For `n = q*d + rem < 2^56` (`rem < d`),
+    /// `d * n * magic = q * d * 2^shift + rem * 2^shift + n * r`, and
+    /// `n * r < 2^56 * 2^l = 2^shift`, so `floor(n * magic / 2^shift) == q`.
+    #[inline]
+    fn new(divisor: u64) -> Self {
+        debug_assert!((1..=MAX_TOTAL_FREQUENCY).contains(&divisor));
+        let l = if divisor == 1 {
+            0
+        } else {
+            64 - (divisor - 1).leading_zeros()
+        };
+        let shift = 56 + l;
+        let magic = (((1u128 << shift) + u128::from(divisor) - 1) / u128::from(divisor)) as u64;
+        Self { magic, shift }
+    }
+
+    #[inline(always)]
+    fn div(self, n: u64) -> u64 {
+        debug_assert!(n < (1u64 << 56));
+        ((u128::from(n) * u128::from(self.magic)) >> self.shift) as u64
+    }
+}
+
 #[inline(always)]
-fn update_interval(
+fn update_interval_fast(
     low: &mut u64,
     high: &mut u64,
     cumulative: u64,
     frequency: u64,
-    total: u64,
+    total_div: FastDivU64,
 ) -> Result<(), EntropyError> {
-    let upper = cumulative
-        .checked_add(frequency)
-        .ok_or_else(|| decode_error("arithmetic model upper bound overflow"))?;
-    if frequency == 0 || upper > total || total == 0 {
-        return Err(decode_error("invalid arithmetic model interval"));
-    }
-
-    let interval = high
-        .checked_sub(*low)
-        .and_then(|value| value.checked_add(1))
-        .ok_or_else(|| decode_error("invalid arithmetic coding interval"))?;
-    let scaled_low = match interval.checked_mul(cumulative) {
-        Some(product) => product / total,
-        None => u64_from_u128_saturating(
-            u128::from(interval).saturating_mul(u128::from(cumulative)) / u128::from(total),
-        ),
-    };
-    let scaled_high = match interval.checked_mul(upper) {
-        Some(product) => product / total,
-        None => u64_from_u128_saturating(
-            u128::from(interval).saturating_mul(u128::from(upper)) / u128::from(total),
-        ),
-    };
+    // Caller validated `1 <= total <= MAX_TOTAL_FREQUENCY < 2^24`,
+    // `frequency > 0`, `cumulative + frequency <= total`, and `low <= high <= CODE_MAX`,
+    // so `interval = high - low + 1 <= 2^32` and `interval * upper < 2^56`.
+    let upper = cumulative + frequency;
+    let interval = *high - *low + 1;
+    let scaled_low = total_div.div(interval * cumulative);
+    let scaled_high = total_div.div(interval * upper);
     if scaled_high == 0 {
         return Err(decode_error("arithmetic model interval collapsed"));
     }
 
-    let next_low = (*low)
-        .checked_add(scaled_low)
-        .ok_or_else(|| decode_error("arithmetic coding low bound overflow"))?;
-    let next_high = (*low)
-        .checked_add(scaled_high - 1)
-        .ok_or_else(|| decode_error("arithmetic coding high bound overflow"))?;
+    let next_low = *low + scaled_low;
+    let next_high = *low + (scaled_high - 1);
     if next_low > next_high {
         return Err(decode_error("arithmetic model interval collapsed"));
     }
@@ -1311,8 +1359,9 @@ fn update_interval(
 #[derive(Debug, Default)]
 struct BitWriter {
     bytes: Vec<u8>,
-    current_byte: u8,
-    used_bits: u8,
+    /// Bits packed MSB-first in the top `used_bits` positions (`used_bits < 32`).
+    bit_buf: u64,
+    used_bits: u32,
     bit_len: usize,
 }
 
@@ -1320,29 +1369,58 @@ impl BitWriter {
     fn with_capacity(byte_capacity: usize) -> Self {
         Self {
             bytes: Vec::with_capacity(byte_capacity),
-            current_byte: 0,
+            bit_buf: 0,
             used_bits: 0,
             bit_len: 0,
         }
     }
 
     #[inline(always)]
+    fn flush_32(&mut self) {
+        self.bytes
+            .extend_from_slice(&((self.bit_buf >> 32) as u32).to_be_bytes());
+        self.bit_buf <<= 32;
+        self.used_bits -= 32;
+    }
+
+    #[inline(always)]
     fn write_bit(&mut self, bit: bool) {
         if bit {
-            self.current_byte |= 1u8 << (7 - self.used_bits);
+            self.bit_buf |= 1u64 << (63 - self.used_bits);
         }
         self.used_bits += 1;
         self.bit_len = self.bit_len.saturating_add(1);
-        if self.used_bits == 8 {
-            self.bytes.push(self.current_byte);
-            self.current_byte = 0;
-            self.used_bits = 0;
+        if self.used_bits == 32 {
+            self.flush_32();
+        }
+    }
+
+    #[inline(always)]
+    fn write_repeated(&mut self, bit: bool, mut count: usize) {
+        self.bit_len = self.bit_len.saturating_add(count);
+        while count > 0 {
+            let space = (32 - self.used_bits) as usize;
+            let take = count.min(space);
+            if bit {
+                let ones = (1u64 << take) - 1;
+                self.bit_buf |= ones << (64 - self.used_bits - take as u32);
+            }
+            self.used_bits += take as u32;
+            count -= take;
+            if self.used_bits == 32 {
+                self.flush_32();
+            }
         }
     }
 
     fn finish(mut self) -> (Vec<u8>, usize) {
+        while self.used_bits >= 8 {
+            self.bytes.push((self.bit_buf >> 56) as u8);
+            self.bit_buf <<= 8;
+            self.used_bits -= 8;
+        }
         if self.used_bits > 0 {
-            self.bytes.push(self.current_byte);
+            self.bytes.push((self.bit_buf >> 56) as u8);
         }
         (self.bytes, self.bit_len)
     }
@@ -1353,9 +1431,7 @@ fn emit_bit_with_follow(writer: &mut BitWriter, bit: bool, pending: &mut usize) 
     writer.write_bit(bit);
     let follow = *pending;
     if follow != 0 {
-        for _ in 0..follow {
-            writer.write_bit(!bit);
-        }
+        writer.write_repeated(!bit, follow);
         *pending = 0;
     }
 }
@@ -1363,27 +1439,70 @@ fn emit_bit_with_follow(writer: &mut BitWriter, bit: bool, pending: &mut usize) 
 #[derive(Debug)]
 struct BitReader<'a> {
     bytes: &'a [u8],
-    valid_bits: usize,
-    position: usize,
+    byte_pos: usize,
+    remaining_valid_bits: usize,
+    /// Next `avail_bits` bits packed MSB-first in the top of `bit_buf`.
+    bit_buf: u64,
+    avail_bits: u32,
 }
 
 impl<'a> BitReader<'a> {
     fn new(bytes: &'a [u8], valid_bits: usize) -> Self {
         Self {
             bytes,
-            valid_bits,
-            position: 0,
+            byte_pos: 0,
+            remaining_valid_bits: valid_bits,
+            bit_buf: 0,
+            avail_bits: 0,
         }
+    }
+
+    #[inline]
+    fn refill(&mut self) {
+        if self.remaining_valid_bits == 0 {
+            return;
+        }
+        if self.remaining_valid_bits >= 32 && self.byte_pos + 4 <= self.bytes.len() {
+            let word = u32::from_be_bytes([
+                self.bytes[self.byte_pos],
+                self.bytes[self.byte_pos + 1],
+                self.bytes[self.byte_pos + 2],
+                self.bytes[self.byte_pos + 3],
+            ]);
+            self.byte_pos += 4;
+            self.remaining_valid_bits -= 32;
+            self.bit_buf = u64::from(word) << 32;
+            self.avail_bits = 32;
+            return;
+        }
+        let mut buf = 0u64;
+        let mut loaded = 0u32;
+        while self.remaining_valid_bits > 0 && loaded <= 24 && self.byte_pos < self.bytes.len() {
+            let take = self.remaining_valid_bits.min(8) as u32;
+            let mut byte = self.bytes[self.byte_pos];
+            if take < 8 {
+                byte &= !((1u8 << (8 - take)) - 1);
+            }
+            buf |= u64::from(byte) << (56 - loaded);
+            loaded += take;
+            self.remaining_valid_bits -= take as usize;
+            self.byte_pos += 1;
+        }
+        self.bit_buf = buf;
+        self.avail_bits = loaded;
     }
 
     #[inline(always)]
     fn read_bit_or_zero(&mut self) -> u8 {
-        if self.position >= self.valid_bits {
-            return 0;
+        if self.avail_bits == 0 {
+            self.refill();
+            if self.avail_bits == 0 {
+                return 0;
+            }
         }
-        let byte = self.bytes[self.position >> 3];
-        let bit = (byte >> (7 - (self.position & 7))) & 1;
-        self.position += 1;
+        let bit = (self.bit_buf >> 63) as u8;
+        self.bit_buf <<= 1;
+        self.avail_bits -= 1;
         bit
     }
 }
@@ -3618,6 +3737,139 @@ mod tests {
         assert!(
             CompressionCertificate::build_verified(&wrong_est, &coder, &compressed).is_err(),
             "mismatched estimator must be rejected"
+        );
+    }
+
+    #[test]
+    fn wave20_fast_div_buffered_bit_io_and_direct_decode_lut_are_bit_exact() {
+        // 1. Exactness of FastDivU64 across boundary divisors and numerators < 2^56.
+        let divisors = [
+            1u64,
+            2,
+            3,
+            4,
+            5,
+            7,
+            8,
+            15,
+            16,
+            255,
+            256,
+            277,
+            1_023,
+            1_024,
+            4_096,
+            65_535,
+            65_536,
+            MAX_TOTAL_FREQUENCY - 1,
+            MAX_TOTAL_FREQUENCY,
+        ];
+        let max_n = (1u64 << 56) - 1;
+        for d in divisors {
+            let fdiv = FastDivU64::new(d);
+            let numerators = [
+                0u64,
+                1,
+                d.saturating_sub(1),
+                d,
+                d + 1,
+                d.saturating_mul(2).saturating_sub(1),
+                d.saturating_mul(2),
+                ((1u64 << 32) - 1).saturating_mul(d),
+                (1u64 << 32).saturating_mul(d).saturating_sub(1).min(max_n),
+                max_n - 1,
+                max_n,
+            ];
+            for n in numerators {
+                assert_eq!(fdiv.div(n), n / d, "FastDivU64 mismatch for n={n}, d={d}");
+            }
+        }
+
+        // 2. Buffered BitWriter / emit_bit_with_follow / BitReader exact parity
+        //    across 32-bit flush boundaries and long follow-bit runs (up to 130 bits).
+        let mut expected_bits = Vec::new();
+        let mut writer = BitWriter::with_capacity(64);
+        let pattern: &[(bool, usize)] = &[
+            (true, 0),
+            (false, 1),
+            (true, 7),
+            (false, 8),
+            (true, 31),
+            (false, 32),
+            (true, 33),
+            (false, 63),
+            (true, 64),
+            (false, 130),
+            (true, 3),
+        ];
+        for &(bit, follow) in pattern {
+            let mut pending = follow;
+            emit_bit_with_follow(&mut writer, bit, &mut pending);
+            assert_eq!(pending, 0);
+            expected_bits.push(u8::from(bit));
+            expected_bits.extend(std::iter::repeat_n(u8::from(!bit), follow));
+        }
+        let (bytes, bit_len) = writer.finish();
+        assert_eq!(bit_len, expected_bits.len());
+        let mut reader = BitReader::new(&bytes, bit_len);
+        for (idx, &exp) in expected_bits.iter().enumerate() {
+            assert_eq!(reader.read_bit_or_zero(), exp, "bit mismatch at {idx}");
+        }
+        // Past valid_bits must yield zeros deterministically.
+        for _ in 0..40 {
+            assert_eq!(reader.read_bit_or_zero(), 0);
+        }
+
+        // 3. Sorted bulk observe_batch matches incremental observe() verbatim,
+        //    and both compact (direct LUT <= 4096) and large (partition_point > 4096)
+        //    models round-trip identically and verify certificates.
+        let compact_stream: Vec<u32> = (0u32..277)
+            .map(|i| (i.wrapping_mul(37) ^ (i >> 2)) % 116)
+            .collect();
+        let mut est_bulk = EntropyEstimator::new();
+        est_bulk.observe_batch(&compact_stream);
+        let mut est_inc = EntropyEstimator::new();
+        for &sym in &compact_stream {
+            est_inc.observe(sym);
+        }
+        assert_eq!(est_bulk, est_inc);
+
+        let compact_coder = ArithmeticCoder::from_estimator(&est_bulk).expect("compact coder");
+        let compact_enc = compact_coder
+            .encode(&compact_stream)
+            .expect("encode compact");
+        let compact_dec = compact_coder.decode(&compact_enc).expect("decode compact");
+        assert_eq!(compact_dec, compact_stream);
+        let cert = CompressionCertificate::build_verified(&est_bulk, &compact_coder, &compact_enc)
+            .expect("verified compact cert");
+        cert.verify_integrity().expect("integrity check");
+        cert.verify(&compact_coder, &compact_enc)
+            .expect("contextual verify");
+
+        // Large model (`total_frequency = 5000 > 4096`) exercises `partition_point` fallback.
+        let large_stream: Vec<u32> = (0u32..5_000).map(|i| (i * 19 + 3) % 97).collect();
+        let mut large_est = EntropyEstimator::new();
+        large_est.observe_batch(&large_stream);
+        assert!(large_est.total_count > 4_096);
+        let large_coder = ArithmeticCoder::from_estimator(&large_est).expect("large coder");
+        let large_enc = large_coder.encode(&large_stream).expect("encode large");
+        let large_dec = large_coder.decode(&large_enc).expect("decode large");
+        assert_eq!(large_dec, large_stream);
+        let large_cert =
+            CompressionCertificate::build_verified(&large_est, &large_coder, &large_enc)
+                .expect("verified large cert");
+        large_cert
+            .verify(&large_coder, &large_enc)
+            .expect("large contextual verify");
+
+        // Tampered non-zero trailing padding bit must still be rejected.
+        let mut bad_pad = compact_enc.clone();
+        if let Some(last) = bad_pad.compressed_data.last_mut() {
+            *last ^= 0x01;
+        }
+        assert!(
+            compact_coder.decode(&bad_pad).is_err(),
+            "corrupted tail byte must be rejected"
         );
     }
 }

@@ -26,15 +26,16 @@ impl InterpreterCore {
     pub(super) fn resolve_runtime_name_binding(&self, name: &str) -> Option<ScopeBinding> {
         self.runtime_declarative_name_binding(name).or_else(|| {
             if self.active_generated_function_artifact.is_some() {
-                    self.generated_function_realm_globals
-                        .as_ref()
-                        .and_then(|globals| globals.get(name))
-                        .cloned()
-                } else if !self.realm_dynamic_globals.is_empty() {
-                    self.realm_dynamic_globals.get(name).cloned()
-                } else {
-                    None
-                })
+                self.generated_function_realm_globals
+                    .as_ref()
+                    .and_then(|globals| globals.get(name))
+                    .cloned()
+            } else if !self.realm_dynamic_globals.is_empty() {
+                self.realm_dynamic_globals.get(name).cloned()
+            } else {
+                None
+            }
+        })
     }
 
     fn runtime_declarative_name_binding(&self, name: &str) -> Option<ScopeBinding> {
@@ -82,15 +83,25 @@ impl InterpreterCore {
                 break;
             }
             let name = Self::scoped_constant_name(module, *name_pool_index);
-            let realm_lexical = matches!(*kind, crate::ir_contract::REALM_LET_BINDING_KIND | crate::ir_contract::REALM_CONST_BINDING_KIND);
+            let realm_lexical = matches!(
+                *kind,
+                crate::ir_contract::REALM_LET_BINDING_KIND
+                    | crate::ir_contract::REALM_CONST_BINDING_KIND
+            );
             let name = if realm_lexical {
                 crate::ir_contract::parse_capture_cell_name(name.as_ref())
-                    .ok_or_else(|| InterpreterError::InternalError { details: "malformed Script lexical key".into() })?.1
+                    .ok_or_else(|| InterpreterError::InternalError {
+                        details: "malformed Script lexical key".into(),
+                    })?
+                    .1
             } else {
                 name.as_ref()
             };
             if self.script_realm_lexicals.contains_key(name) {
-                return Err(self.throw_js_error("SyntaxError", format!("Identifier '{name}' has already been declared")));
+                return Err(self.throw_js_error(
+                    "SyntaxError",
+                    format!("Identifier '{name}' has already been declared"),
+                ));
             }
             let key = RuntimePropertyKey::String(name.into());
             let object = self
@@ -156,6 +167,7 @@ impl InterpreterCore {
             BindingKind::Let
         };
         let binding = ScopeBinding::with_state(kind, Value::Undefined, false);
+        let binding_cell = Rc::clone(&binding.state);
         let old_bytes = self
             .scope_chain_memory_bytes()
             .saturating_add(self.realm_dynamic_globals_memory_bytes());
@@ -163,9 +175,13 @@ impl InterpreterCore {
             .scope_chain
             .current_mut()?
             .insert_binding(encoded.to_owned(), binding.clone());
+        self.closures.cold_cells.register_cell(&binding_cell);
         let old_global = self
             .script_realm_lexicals
             .insert(source.to_owned(), binding);
+        if let Some(old) = &old_global {
+            self.closures.cold_cells.release_cell(&old.state);
+        }
         if let Err(error) = self.apply_memory_component_delta(
             old_bytes,
             self.scope_chain_memory_bytes()
@@ -177,7 +193,9 @@ impl InterpreterCore {
             } else {
                 frame.remove_binding(encoded);
             }
+            self.closures.cold_cells.release_cell(&binding_cell);
             if let Some(old) = old_global {
+                self.closures.cold_cells.register_cell(&old.state);
                 self.script_realm_lexicals.insert(source.to_owned(), old);
             } else {
                 self.script_realm_lexicals.remove(source);

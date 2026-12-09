@@ -9262,7 +9262,9 @@ impl InterpreterCore {
             // Ordinary programs publish the explicit exit code (bd-my9hk).
             // An async Test262 run requires the checkpoint to finish; an exit
             // can otherwise discard a queued failure after a successful $DONE.
-            Err(InterpreterError::ProcessExit { code }) if self.test262_async_completion.is_none() => {
+            Err(InterpreterError::ProcessExit { code })
+                if self.test262_async_completion.is_none() =>
+            {
                 self.process_exit_code = Some(code);
                 Ok(LabeledReturn {
                     value: Value::Undefined,
@@ -9313,7 +9315,7 @@ impl InterpreterCore {
         }
     }
 
-/// Arm a deterministic interpreter-state capture at the given
+    /// Arm a deterministic interpreter-state capture at the given
     /// nondeterminism tick (trace event count) for the next `execute` run
     /// (bd-fqlfw.3.5.5 / E3.T5d). The capture fires at the first
     /// instruction boundary (or end of execution) where the trace's event
@@ -11368,6 +11370,7 @@ impl InterpreterCore {
             .ok_or_else(|| InterpreterError::InternalError {
                 details: "generated Function realm generation exhausted u64".to_string(),
             })?;
+        let previous_scope_bytes = self.scope_chain_memory_bytes();
         let released_bytes = self
             .module_state
             .retained_generated_function_bytes
@@ -11384,11 +11387,17 @@ impl InterpreterCore {
         // Heap-backed realm values are recreated after the authoritative seed
         // reset. Keeping their binding cells here would retain stale ObjectIds.
         self.realm_dynamic_globals.clear();
-        self.script_realm_lexicals.clear();
+        for (_, binding) in std::mem::take(&mut self.script_realm_lexicals) {
+            self.closures.cold_cells.release_cell(&binding.state);
+        }
+        let released_scope_bytes =
+            previous_scope_bytes.saturating_sub(self.scope_chain_memory_bytes());
         self.realm_global_object = None;
         self.process_global_object = None;
         self.generated_function_realm_generation = next_generation;
-        self.estimated_memory_bytes = self.estimated_memory_bytes.saturating_sub(released_bytes);
+        self.estimated_memory_bytes = self
+            .estimated_memory_bytes
+            .saturating_sub(released_bytes.saturating_add(released_scope_bytes));
         Ok(())
     }
 

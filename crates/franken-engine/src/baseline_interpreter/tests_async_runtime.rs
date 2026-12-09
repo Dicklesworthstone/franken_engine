@@ -15759,6 +15759,58 @@ fn test262_setup_failure_precedes_guest_and_cannot_complete_its_async_callback()
 }
 
 #[test]
+fn test262_script_realm_lexicals_keep_exact_memory_accounting_across_writes_and_reset() {
+    let setup = [
+        test262_script(
+            "sta.js",
+            r#"
+            let sharedText = "initial-setup-string-payload";
+            const banner = "constant-banner-payload";
+            function growText(suffix) {
+                sharedText = sharedText + ":" + suffix;
+                return sharedText;
+            }
+        "#,
+            ParseGoal::Script,
+        ),
+        test262_script(
+            "assert.js",
+            r#"
+            let second = growText("from-second-helper");
+        "#,
+            ParseGoal::Script,
+        ),
+    ];
+    let guest = test262_script(
+        "test.js",
+        r#"
+        sharedText = growText("from-guest") + "|" + banner + "|" + second;
+        if (sharedText.length <= 40) throw "unexpected payload";
+    "#,
+        ParseGoal::Script,
+    );
+    let mut core = test_interpreter();
+    core.execute_ephemeral_with_test262_setup(&guest, None, &setup, |i| {
+        panic!("helper {i} failed")
+    })
+    .expect("setup + guest string mutations succeed");
+    assert_eq!(
+        core.estimated_memory_bytes(),
+        core.recompute_estimated_memory_bytes(),
+        "script_realm_lexicals string writes must stay memory-accounting exact"
+    );
+
+    core.reset_realm_retained_stores()
+        .expect("realm reset releases script_realm_lexicals cleanly");
+    assert!(core.script_realm_lexicals.is_empty());
+    assert_eq!(
+        core.estimated_memory_bytes(),
+        core.recompute_estimated_memory_bytes(),
+        "reset_realm_retained_stores must release cold_cells holds without drift"
+    );
+}
+
+#[test]
 fn test262_async_completion_requires_an_opted_in_realm_and_a_callable() {
     let mut core = test_interpreter();
     core.config

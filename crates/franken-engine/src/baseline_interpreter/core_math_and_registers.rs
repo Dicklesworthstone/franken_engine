@@ -5099,6 +5099,12 @@ impl InterpreterCore {
                     total.saturating_add(Self::estimate_binding_cell_payload_bytes(&entry.cell));
             }
         }
+        for binding in self.script_realm_lexicals.values() {
+            if seen_cells.insert(ColdBindingCells::key(&binding.state)) {
+                total =
+                    total.saturating_add(Self::estimate_binding_cell_payload_bytes(&binding.state));
+            }
+        }
         total
     }
 
@@ -6083,7 +6089,11 @@ impl InterpreterCore {
 
     pub(super) fn realm_dynamic_globals_memory_bytes(&self) -> u64 {
         Self::estimate_scope_bindings_bytes(&self.realm_dynamic_globals).saturating_add(
-            Self::estimate_scope_bindings_bytes(&self.script_realm_lexicals),
+            Self::saturating_sum(
+                self.script_realm_lexicals
+                    .keys()
+                    .map(|name| ScopeFrame::binding_key_bytes(name)),
+            ),
         )
     }
 

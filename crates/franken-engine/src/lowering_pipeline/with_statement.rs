@@ -1850,7 +1850,10 @@ mod tests {
         let [Statement::Block(block)] = rewritten.body.as_slice() else {
             panic!("initializer and labeled loop should share a block");
         };
-        let [Statement::VariableDeclaration(vars), Statement::Labeled(outer)] = block.body.as_slice()
+        let [
+            Statement::VariableDeclaration(vars),
+            Statement::Labeled(outer),
+        ] = block.body.as_slice()
         else {
             panic!("initializer must precede both labels");
         };

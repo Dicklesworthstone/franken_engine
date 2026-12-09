@@ -705,7 +705,7 @@ impl LoweringContext {
         self
     }
 
-/// Bind lowering to the effective host-I/O source's authenticated
+    /// Bind lowering to the effective host-I/O source's authenticated
     /// filesystem exception provenance contract.
     pub fn with_host_io_exception_provenance(
         mut self,

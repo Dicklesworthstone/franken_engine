@@ -1475,7 +1475,9 @@ mod tests {
             "/*---\nflags: [raw]\n---*/\r\nfunction $DONE() {}\r\n".into(),
         ] {
             record["source"] = source.clone().into();
-            let case = parse_case_vectors(&format!("[{record}]")).unwrap().remove(0);
+            let case = parse_case_vectors(&format!("[{record}]"))
+                .unwrap()
+                .remove(0);
             assert_eq!(case.async_test, Some(false));
             assert_eq!(case.source, source);
         }

@@ -3635,9 +3635,13 @@ pub fn verify_ir3_specialization(module: &Ir3Module) -> Result<(), IrError> {
             )
         {
             require_script_global_schema(&module.header)?;
-            let name = module.constant_pool.get(*name_pool_index as usize).and_then(|n| n.as_str());
+            let name = module
+                .constant_pool
+                .get(*name_pool_index as usize)
+                .and_then(|n| n.as_str());
             let name = if matches!(*kind, REALM_LET_BINDING_KIND | REALM_CONST_BINDING_KIND) {
-                name.and_then(parse_capture_cell_name).map(|(_, source)| source)
+                name.and_then(parse_capture_cell_name)
+                    .map(|(_, source)| source)
             } else {
                 name
             };

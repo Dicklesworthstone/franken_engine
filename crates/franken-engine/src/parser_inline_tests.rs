@@ -7808,7 +7808,8 @@ fn for_in_of_destructuring_heads_take_member_targets_only_when_valid() {
 
 #[test]
 fn member_loop_head_uses_an_unspellable_binding_for_the_iteration_value() {
-    let tree = parse_script("for (out.value of __franken_for_target) { use(__franken_for_target); }");
+    let tree =
+        parse_script("for (out.value of __franken_for_target) { use(__franken_for_target); }");
     let Statement::ForOf(stmt) = &tree.body[0] else {
         panic!("expected for-of");
     };

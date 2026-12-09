@@ -2748,7 +2748,9 @@ fn eval_observed_with_diagnostics(
     } else {
         let reason = HybridRouter::classify_source_route(&source.prepared_source);
         let lane = match reason {
-            RouteReason::ContainsImportKeyword | RouteReason::ContainsAwaitKeyword => LaneChoice::V8,
+            RouteReason::ContainsImportKeyword | RouteReason::ContainsAwaitKeyword => {
+                LaneChoice::V8
+            }
             RouteReason::DefaultQuickJsPath => LaneChoice::QuickJs,
             RouteReason::DirectEngineInvocation => {
                 return Err(EvalError::new(
@@ -2795,9 +2797,9 @@ pub fn validate_javascript(
     // Empty and whitespace-only programs are valid ECMAScript. The eval
     // interface separately rejects empty requests as an API-level error.
     if source.len() as u64 <= ParserOptions::default().budget.max_source_bytes
-        && source.chars().all(|ch| {
-            (ch.is_whitespace() && ch != '\u{0085}') || ch == '\u{feff}'
-        })
+        && source
+            .chars()
+            .all(|ch| (ch.is_whitespace() && ch != '\u{0085}') || ch == '\u{feff}')
     {
         return Ok(());
     }
@@ -3914,9 +3916,12 @@ mod tests {
                 ("globalThis.$DONE = () => {}; globalThis.$DONE();", Pending),
                 ("console.log('Test262:AsyncTestComplete');", Pending),
             ] {
-                let (_, observed) =
-                    eval_async_test262_with_diagnostics(source, Some(ParseGoal::Script), Some(lane))
-                        .unwrap();
+                let (_, observed) = eval_async_test262_with_diagnostics(
+                    source,
+                    Some(ParseGoal::Script),
+                    Some(lane),
+                )
+                .unwrap();
                 assert_eq!(observed, expected, "{lane:?} {source}");
             }
             let diagnostic = eval_async_test262_with_diagnostics(
@@ -3941,7 +3946,12 @@ mod tests {
         }
         validate_javascript("export default 1;", Some(ParseGoal::Module)).unwrap();
         let oversized = "0;".repeat(600_000);
-        assert_eq!(validate_javascript(&oversized, script).unwrap_err().exception_name, None);
+        assert_eq!(
+            validate_javascript(&oversized, script)
+                .unwrap_err()
+                .exception_name,
+            None
+        );
     }
 
     #[test]

@@ -177,3 +177,209 @@ fn check_unparseable_source_fails_closed_exit_two() {
         "fail_closed_reason explains why analysis refused"
     );
 }
+
+#[test]
+fn check_default_policy_rejects_the_same_named_environment_read_as_run() {
+    let dir = tempdir().expect("tempdir");
+    let fixture = dir.path().join("named-env.js");
+    let bundle = dir.path().join("bundle");
+    fs::write(&fixture, "process.env.HOME;").expect("write fixture");
+    let output = run_check(&[
+        fixture.to_str().unwrap(),
+        "--format",
+        "json",
+        "--out",
+        bundle.to_str().unwrap(),
+    ]);
+    assert_eq!(output.status.code(), Some(1), "{}", stdout_of(&output));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("report");
+    assert_eq!(report["analysis_completeness"], "complete");
+    assert_eq!(report["findings"].as_array().unwrap().len(), 1);
+    assert_eq!(report["findings"][0]["error_code"], "FE-CAP-0004");
+    assert_eq!(report["findings"][0]["implied_capability"], "EnvRead");
+    assert_eq!(
+        report["capability_policy"]["denied_requirements"][0]["capability"],
+        "EnvRead"
+    );
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(bundle.join("run_manifest.json")).unwrap()).unwrap();
+    assert_eq!(manifest, report);
+    let events = fs::read_to_string(bundle.join("events.jsonl")).unwrap();
+    let event: serde_json::Value = serde_json::from_str(events.trim()).unwrap();
+    assert_eq!(event["error_code"], "FE-CAP-0004");
+
+    let run = Command::new(env!("CARGO_BIN_EXE_frankenctl"))
+        .args([
+            "run",
+            "--input",
+            fixture.to_str().unwrap(),
+            "--extension-id",
+            "check-run-environment-policy",
+        ])
+        .output()
+        .expect("run should execute");
+    assert_eq!(run.status.code(), Some(2), "{}", stdout_of(&run));
+    let failure: serde_json::Value = serde_json::from_slice(&run.stdout).expect("run refusal");
+    assert_eq!(failure["classification"], "capability_denied");
+    assert!(failure["error"].as_str().unwrap().contains("env"));
+}
+
+#[test]
+fn check_explicit_policies_change_only_capability_preflight() {
+    let dir = tempdir().expect("tempdir");
+    let fixture = dir.path().join("policy.js");
+    let policy = dir.path().join("policy.json");
+    fs::write(
+        &policy,
+        r#"{"policy_id":"named-environment","granted_capabilities":["EnvRead"]}"#,
+    )
+    .expect("write policy");
+    fs::write(&fixture, "process.env.HOME;").expect("write fixture");
+    let args = [
+        fixture.to_str().unwrap(),
+        "--format",
+        "json",
+        "--policy",
+        policy.to_str().unwrap(),
+    ];
+    let first = run_check(&args);
+    assert_eq!(first.status.code(), Some(0), "{}", stdout_of(&first));
+    let second = run_check(&args);
+    assert_eq!(first.stdout, second.stdout, "policy-bound reports are deterministic");
+    let report: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert_eq!(report["capability_policy"]["policy_id"], "named-environment");
+    assert!(report["capability_policy"]["denied_requirements"].as_array().unwrap().is_empty());
+
+    fs::write(&fixture, "process.env;").expect("write raw ambient fixture");
+    let ambient = run_check(&args);
+    assert_eq!(ambient.status.code(), Some(1));
+    let report: serde_json::Value = serde_json::from_slice(&ambient.stdout).unwrap();
+    assert_eq!(report["findings"].as_array().unwrap().len(), 1);
+    assert_eq!(report["findings"][0]["error_code"], "FE-CAP-0001");
+
+    fs::write(&fixture, "console.log('hello');").expect("write console fixture");
+    assert_eq!(
+        run_check(&[fixture.to_str().unwrap(), "--format", "json"]).status.code(),
+        Some(0)
+    );
+    let strict = run_check(&[
+        fixture.to_str().unwrap(), "--format", "json", "--policy", "strict",
+    ]);
+    assert_eq!(strict.status.code(), Some(1));
+    let report: serde_json::Value = serde_json::from_slice(&strict.stdout).unwrap();
+    assert_eq!(report["findings"][0]["error_code"], "FE-CAP-0004");
+    assert_eq!(report["findings"][0]["implied_capability"], "Console");
+    fs::write(&fixture, "1 + 2;").expect("write pure fixture");
+    assert_eq!(
+        run_check(&[fixture.to_str().unwrap(), "--policy", "strict"]).status.code(),
+        Some(0)
+    );
+}
+
+#[test]
+fn check_preserves_registered_promise_and_generator_policy_behavior() {
+    let dir = tempdir().expect("tempdir");
+    let fixture = dir.path().join("internal.js");
+    let policy = dir.path().join("policy.json");
+    fs::write(
+        &policy,
+        serde_json::to_vec(&serde_json::json!({
+            "policy_id": "all-known-capabilities",
+            "granted_capabilities": frankenengine_engine::capability::CapabilityProfile::full()
+                .capabilities(),
+        }))
+        .expect("serialize explicit grants"),
+    )
+    .expect("write policy");
+
+    for (source, internal_tag, needs_filesystem) in [
+        (
+            "function* values() { yield 1; } values();",
+            "generator:prologue",
+            false,
+        ),
+        (
+            "require('fs/promises').writeFile('result.txt', 'payload');",
+            "promise:resolve",
+            true,
+        ),
+    ] {
+        fs::write(&fixture, source).expect("write real source fixture");
+        for selected_policy in ["default", "strict", policy.to_str().unwrap()] {
+            let output = run_check(&[
+                fixture.to_str().unwrap(),
+                "--format",
+                "json",
+                "--policy",
+                selected_policy,
+            ]);
+            let denied_host_authority = needs_filesystem && selected_policy != policy.to_str().unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(i32::from(denied_host_authority)),
+                "source={source}, policy={selected_policy}, stdout={}, stderr={}",
+                stdout_of(&output),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("report");
+            if needs_filesystem {
+                // This direct fs/promises call really lowers to fs:write plus
+                // promise:resolve. A plain Promise.resolve expression uses a
+                // first-class global and would not exercise this regression.
+                assert!(report["required_capabilities"].as_array().unwrap().iter().any(|entry| {
+                    entry["capability_tag"] == internal_tag && entry["capability"].is_null()
+                }), "fixture must exercise the registered authority-free operation {internal_tag}");
+            }
+            let denied = report["capability_policy"]["denied_requirements"].as_array().unwrap();
+            assert!(denied.iter().all(|entry| entry["capability_tag"] != internal_tag));
+            if denied_host_authority {
+                assert!(denied.iter().any(|entry| entry["capability"] == "FsWrite"));
+            } else {
+                assert!(denied.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn check_rejects_invalid_policy_manifests_without_falling_back_to_default() {
+    let dir = tempdir().expect("tempdir");
+    let fixture = dir.path().join("pure.js");
+    let policy = dir.path().join("policy.json");
+    fs::write(&fixture, "42;").expect("write fixture");
+    for invalid in [
+        r#"{"policy_id":"typo","granted_capabilities":["EnvReed"]}"#,
+        r#"{"policy_id":"missing-grants"}"#,
+        r#"{"policy_id":" ","granted_capabilities":[]}"#,
+        r#"{"policy_id":"unknown-field","granted_capabilities":[],"extra":true}"#,
+        "not json",
+    ] {
+        fs::write(&policy, invalid).expect("write invalid policy");
+        let output = run_check(&[
+            fixture.to_str().unwrap(),
+            "--format",
+            "json",
+            "--policy",
+            policy.to_str().unwrap(),
+        ]);
+        assert_eq!(output.status.code(), Some(2), "accepted invalid policy {invalid}");
+        assert!(output.stdout.is_empty(), "invalid policy must not emit a clean report");
+        assert!(!output.stderr.is_empty(), "invalid policy must explain its refusal");
+    }
+}
+
+#[test]
+fn check_default_module_policy_uses_run_module_grants() {
+    let dir = tempdir().expect("tempdir");
+    let fixture = dir.path().join("entry.mjs");
+    fs::write(&fixture, "export const answer = 42;").expect("write module fixture");
+    let output = run_check(&[
+        fixture.to_str().unwrap(), "--format", "json", "--goal", "module",
+    ]);
+    assert_eq!(output.status.code(), Some(0), "{}", stdout_of(&output));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let grants = report["capability_policy"]["granted_capabilities"].as_array().unwrap();
+    assert!(grants.iter().any(|capability| capability == "ModuleLoad"));
+    assert!(grants.iter().any(|capability| capability == "Console"));
+    assert!(!grants.iter().any(|capability| capability == "EnvRead"));
+}

@@ -57,9 +57,19 @@ success** — one line, revert, next lever, no retraction narrative.
 
 ## Git Branch: ONLY `main`, NEVER `master`
 
+- Always commit and push directly on `main` — never work on side/feature branches.
 - Default branch is `main`.
-- Never introduce `master` references in docs/scripts.
-- If a release workflow requires mirror branch sync, do it explicitly from `main`.
+- Never introduce `master` references in docs/scripts/workflows.
+- Keep the mirror branch synced explicitly from `main` so local `main`, `origin/main`, local `master`, and `origin/master` all point to the same canonical commit.
+
+---
+
+## Git Worktrees: ABSOLUTELY FORBIDDEN
+
+**NEVER create or use git worktrees in this project for ANY reason.**
+
+- Do NOT run `git worktree add`, do NOT create worktrees under `.claude/worktrees/`, and do NOT use sibling worktree checkouts or worktree-based agent isolation.
+- All edits, builds, tests, commits, and pushes must happen directly in the canonical checkout on `main` (`/data/projects/franken_engine`).
 
 ---
 

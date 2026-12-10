@@ -1627,6 +1627,9 @@ pub fn create_handler_stack_from_profile_with_effect_providers(
 /// interpreter check so an ungranted `fs:read`, `fs:write`, `network`,
 /// `random:read`, or `env:read` effect always fails closed with
 /// `EffectError::CapabilityDenied`.
+///
+/// The authority ceiling also covers the separately installed process provider
+/// and survives subsequent handler additions and stack composition.
 pub fn create_handler_stack_for_granted_capabilities(
     granted_capabilities: &BTreeSet<RuntimeCapability>,
     host_io: Option<Arc<dyn HostIoProvider>>,
@@ -1636,6 +1639,7 @@ pub fn create_handler_stack_for_granted_capabilities(
     host_effect_journal: Option<Arc<InMemoryHostEffectJournal>>,
 ) -> HandlerStack {
     let mut stack = HandlerStack::new();
+    stack.restrict_runtime_capabilities(granted_capabilities);
     stack.add_handler(Arc::new(
         FullCapsHandler::with_granted_capabilities_and_effect_providers(
             granted_capabilities,
@@ -2852,6 +2856,47 @@ mod tests {
     }
 
     #[test]
+    fn scoped_process_provider_requires_an_explicit_current_grant() {
+        let provider = Arc::new(RecordingProcessSpawn::default());
+        let journal = Arc::new(InMemoryHostEffectJournal::recording());
+        journal.begin_execution().unwrap();
+        let effect = create_process_spawn_effect(process_run_request());
+        let mut denied = create_handler_stack_for_granted_capabilities(
+            &BTreeSet::new(),
+            None,
+            None,
+            Some(provider.clone()),
+            None,
+            Some(journal.clone()),
+        );
+        assert!(matches!(
+            denied.handle_effect(effect.as_ref()),
+            Err(EffectError::CapabilityDenied { .. })
+        ));
+        assert!(provider.seen.lock().unwrap().is_empty());
+        assert!(journal.entries().is_empty());
+
+        let mut admitted = create_handler_stack_for_granted_capabilities(
+            &BTreeSet::from([RuntimeCapability::ProcessSpawn]),
+            None,
+            None,
+            Some(provider.clone()),
+            None,
+            Some(journal.clone()),
+        );
+        assert!(matches!(
+            admitted
+                .handle_effect(effect.as_ref())
+                .unwrap()
+                .downcast::<ProcessSpawnResponse>()
+                .unwrap(),
+            ProcessSpawnResponse::Run { .. }
+        ));
+        assert_eq!(provider.seen.lock().unwrap().len(), 1);
+        assert_eq!(journal.finish_execution().unwrap().len(), 1);
+    }
+
+    #[test]
     fn process_journal_preflight_refuses_before_provider_invocation_bd_x85a7() {
         let provider = Arc::new(RecordingProcessSpawn::default());
         let journal = Arc::new(InMemoryHostEffectJournal::recording());
@@ -3956,6 +4001,76 @@ mod tests {
         assert_eq!(with_provider.handler_names(), default.handler_names());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn interpreter_effect_grants_allow_reads_without_granting_other_host_authority() {
+        use frankenengine_extension_host::host_io::{InMemoryHostIoTranscript, SandboxedHostIo};
+
+        let root = tempfile::tempdir().expect("sandbox root");
+        std::fs::write(root.path().join("input.txt"), b"admitted read").expect("input file");
+        let provider = Arc::new(SandboxedHostIo::with_root(root.path()).expect("sandbox provider"));
+        let recorder = Arc::new(InMemoryHostIoTranscript::recording());
+        let mut stack = create_handler_stack_for_granted_capabilities(
+            &BTreeSet::from([RuntimeCapability::FsRead]),
+            Some(provider),
+            Some(recorder.clone()),
+            None,
+            None,
+            None,
+        );
+        let read = create_fs_effect(FsOperation::Read, "input.txt".into(), Vec::new(), None);
+        let bytes = stack
+            .handle_effect(read.as_ref())
+            .expect("admitted filesystem effect")
+            .downcast::<Vec<u8>>()
+            .expect("filesystem bytes");
+        assert_eq!(bytes, b"admitted read");
+        assert_eq!(recorder.entries().len(), 1);
+
+        let denied = [
+            create_fs_effect(
+                FsOperation::Write,
+                "forbidden.txt".into(),
+                Vec::new(),
+                Some(b"must not be written".to_vec()),
+            ),
+            create_network_effect("http://127.0.0.1:9/".into(), "GET".into(), Vec::new(), None),
+            create_random_read_effect(8),
+            create_env_read_effect("HOME".into()),
+        ];
+        for effect in denied {
+            assert!(matches!(
+                stack.handle_effect(effect.as_ref()),
+                Err(EffectError::CapabilityDenied { .. })
+            ));
+        }
+        assert!(!root.path().join("forbidden.txt").exists());
+        assert_eq!(recorder.entries().len(), 1, "denials precede provider entry");
+    }
+
+    #[test]
+    fn interpreter_effect_grants_default_to_no_host_authority_with_live_provider() {
+        use frankenengine_extension_host::host_io::{InMemoryHostIoTranscript, SandboxedHostIo};
+
+        let root = tempfile::tempdir().expect("sandbox root");
+        std::fs::write(root.path().join("input.txt"), b"not authorized").expect("input file");
+        let provider = Arc::new(SandboxedHostIo::with_root(root.path()).expect("sandbox provider"));
+        let recorder = Arc::new(InMemoryHostIoTranscript::recording());
+        let mut stack = create_handler_stack_for_granted_capabilities(
+            &BTreeSet::new(),
+            Some(provider),
+            Some(recorder.clone()),
+            None,
+            None,
+            None,
+        );
+        let read = create_fs_effect(FsOperation::Read, "input.txt".into(), Vec::new(), None);
+        assert!(matches!(
+            stack.handle_effect(read.as_ref()),
+            Err(EffectError::CapabilityDenied { .. })
+        ));
+        assert!(recorder.entries().is_empty());
     }
 
     #[test]

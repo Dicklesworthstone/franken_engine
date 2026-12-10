@@ -398,6 +398,9 @@ pub struct HandlerStack {
     handlers: Vec<Arc<dyn Handler>>,
     /// Capabilities provided by the entire stack.
     capabilities: EffectCapabilities,
+    /// Upper bound on runtime authority granted to this stack.
+    /// Handler changes and composition cannot widen an installed ceiling.
+    runtime_capability_ceiling: Option<BTreeSet<RuntimeCapability>>,
     /// Maximum stack depth to prevent overflow.
     max_depth: usize,
     /// Circular dependency detection.
@@ -410,6 +413,7 @@ impl HandlerStack {
         Self {
             handlers: Vec::new(),
             capabilities: EffectCapabilities::none(),
+            runtime_capability_ceiling: None,
             max_depth: 100,
             dependency_path: Vec::new(),
         }
@@ -420,6 +424,7 @@ impl HandlerStack {
         Self {
             handlers: Vec::new(),
             capabilities: EffectCapabilities::none(),
+            runtime_capability_ceiling: None,
             max_depth,
             dependency_path: Vec::new(),
         }
@@ -433,6 +438,7 @@ impl HandlerStack {
         Self {
             handlers: Vec::new(),
             capabilities: EffectCapabilities::none(),
+            runtime_capability_ceiling: None,
             max_depth: 100,
             dependency_path,
         }
@@ -479,6 +485,18 @@ impl HandlerStack {
     /// Get capabilities provided by the entire stack.
     pub fn capabilities(&self) -> &EffectCapabilities {
         &self.capabilities
+    }
+
+    /// Restrict runtime authority without allowing later widening.
+    ///
+    /// Repeated restrictions intersect with the existing ceiling. Handler
+    /// replacement and stack composition preserve this upper bound.
+    pub fn restrict_runtime_capabilities(&mut self, allowed: &BTreeSet<RuntimeCapability>) {
+        match self.runtime_capability_ceiling.as_mut() {
+            Some(ceiling) => ceiling.retain(|capability| allowed.contains(capability)),
+            None => self.runtime_capability_ceiling = Some(allowed.clone()),
+        }
+        self.update_capabilities();
     }
 
     /// Execute an effect through the handler stack.
@@ -539,6 +557,9 @@ impl HandlerStack {
 
     /// Compose with another handler stack (associative operation).
     pub fn compose(mut self, other: HandlerStack) -> Self {
+        if let Some(ceiling) = &other.runtime_capability_ceiling {
+            self.restrict_runtime_capabilities(ceiling);
+        }
         for handler in other.handlers {
             self.add_handler(handler);
         }
@@ -567,6 +588,10 @@ impl HandlerStack {
                     Some(current) => current.max(epoch),
                 });
             }
+        }
+
+        if let Some(ceiling) = &self.runtime_capability_ceiling {
+            runtime_caps.retain(|capability| ceiling.contains(capability));
         }
 
         self.capabilities = EffectCapabilities {
@@ -1981,6 +2006,99 @@ mod tests {
 
         let result = stack.handle_effect(&effect);
         assert!(matches!(result, Err(EffectError::CapabilityDenied { .. })));
+    }
+
+    #[test]
+    fn runtime_capability_ceiling_survives_handler_changes_and_widening_attempts() {
+        let read_only = BTreeSet::from([RuntimeCapability::FsRead]);
+        let all_io = BTreeSet::from([
+            RuntimeCapability::FsRead,
+            RuntimeCapability::FsWrite,
+            RuntimeCapability::NetworkEgress,
+        ]);
+        let mut stack = HandlerStack::new();
+        stack.restrict_runtime_capabilities(&read_only);
+        stack.add_handler(Arc::new(
+            TestHandler::new("io")
+                .with_capabilities(EffectCapabilities::runtime(all_io.clone())),
+        ));
+
+        let effect = |capability| TestEffect {
+            name: "test_effect",
+            value: 7,
+            required_caps: EffectCapabilities::runtime([capability]),
+        };
+
+        assert_eq!(stack.capabilities().runtime_caps, read_only);
+        assert!(stack.handle_effect(&effect(RuntimeCapability::FsRead)).is_ok());
+        assert!(matches!(
+            stack.handle_effect(&effect(RuntimeCapability::FsWrite)),
+            Err(EffectError::CapabilityDenied { .. })
+        ));
+
+        stack.restrict_runtime_capabilities(&all_io);
+        assert_eq!(stack.capabilities().runtime_caps, read_only);
+        assert!(stack.remove_handler("io"));
+        stack.add_handler(Arc::new(
+            TestHandler::new("replacement")
+                .with_capabilities(EffectCapabilities::runtime(all_io)),
+        ));
+        assert_eq!(stack.capabilities().runtime_caps, read_only);
+        assert!(matches!(
+            stack.handle_effect(&effect(RuntimeCapability::NetworkEgress)),
+            Err(EffectError::CapabilityDenied { .. })
+        ));
+
+        stack.restrict_runtime_capabilities(&BTreeSet::new());
+        assert!(stack.capabilities().runtime_caps.is_empty());
+        assert!(matches!(
+            stack.handle_effect(&effect(RuntimeCapability::FsRead)),
+            Err(EffectError::CapabilityDenied { .. })
+        ));
+    }
+
+    #[test]
+    fn composing_stacks_intersects_authority_ceilings_in_both_orders() {
+        fn make_stack(allowed: [RuntimeCapability; 2]) -> HandlerStack {
+            let mut stack = HandlerStack::new();
+            stack.restrict_runtime_capabilities(&BTreeSet::from(allowed));
+            stack.add_handler(Arc::new(
+                TestHandler::new("io").with_capabilities(EffectCapabilities::runtime([
+                    RuntimeCapability::FsRead,
+                    RuntimeCapability::FsWrite,
+                    RuntimeCapability::NetworkEgress,
+                ])),
+            ));
+            stack
+        }
+
+        for reverse in [false, true] {
+            let read_write = make_stack([RuntimeCapability::FsRead, RuntimeCapability::FsWrite]);
+            let read_network =
+                make_stack([RuntimeCapability::FsRead, RuntimeCapability::NetworkEgress]);
+            let mut stack = if reverse {
+                read_network.compose(read_write)
+            } else {
+                read_write.compose(read_network)
+            };
+
+            assert_eq!(
+                stack.capabilities().runtime_caps,
+                BTreeSet::from([RuntimeCapability::FsRead])
+            );
+            let effect = |capability| TestEffect {
+                name: "test_effect",
+                value: 7,
+                required_caps: EffectCapabilities::runtime([capability]),
+            };
+            assert!(stack.handle_effect(&effect(RuntimeCapability::FsRead)).is_ok());
+            for denied in [RuntimeCapability::FsWrite, RuntimeCapability::NetworkEgress] {
+                assert!(matches!(
+                    stack.handle_effect(&effect(denied)),
+                    Err(EffectError::CapabilityDenied { .. })
+                ));
+            }
+        }
     }
 
     #[test]

@@ -797,8 +797,9 @@ impl ResourceConsumer {
         if let Some(scheduler_receipt) = new_receipts
             .iter()
             .find(|receipt| receipt.subsystem == Subsystem::Scheduler)
-            && let Some(bound_millionths) =
-                scheduler_receipt.allocated_budgets.get(&ResourceDimension::Time)
+            && let Some(bound_millionths) = scheduler_receipt
+                .allocated_budgets
+                .get(&ResourceDimension::Time)
             && let Some(certified_instructions) = millionths_bound_to_units_ceil(*bound_millionths)
         {
             instruction_budget = instruction_budget.min(certified_instructions);
@@ -808,8 +809,9 @@ impl ResourceConsumer {
         if let Some(gc_receipt) = new_receipts
             .iter()
             .find(|receipt| receipt.subsystem == Subsystem::GarbageCollector)
-            && let Some(bound_millionths) =
-                gc_receipt.allocated_budgets.get(&ResourceDimension::HeapMemory)
+            && let Some(bound_millionths) = gc_receipt
+                .allocated_budgets
+                .get(&ResourceDimension::HeapMemory)
             && let Some(certified_memory_bytes) = millionths_bound_to_units_ceil(*bound_millionths)
         {
             memory_budget_bytes = memory_budget_bytes.min(certified_memory_bytes);

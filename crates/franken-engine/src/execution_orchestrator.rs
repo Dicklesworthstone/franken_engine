@@ -23,6 +23,8 @@ use serde::{Deserialize, Serialize};
 
 pub use frankenengine_core::execution_work_budget::{ExecutionWorkPool, WorkBudgetError};
 
+use crate::aara_resource_certificate::ResourceCertificate;
+use crate::aara_resource_consumer::{AaraEnforcedBudgets, ConsumptionReceipt, ResourceConsumer};
 use crate::anti_entropy::{
     Iblt, ReconcileConfig, ReconcileError, ReconcileEvent, ReconcileSession,
 };
@@ -67,7 +69,7 @@ use crate::expected_loss_selector::{
 use crate::flow_lattice::{Clearance, DeclassificationObligation, Ir2FlowLattice, LabelClass};
 use crate::guardplane_adapter::{
     GuardplaneAdapter, GuardplaneDecisionRecord, GuardplaneExecutionSummary,
-    GuardplaneExtensionContext, GuardplaneLatencyReport, GuardplaneOperation,
+    GuardplaneExtensionContext, GuardplaneHookScope, GuardplaneLatencyReport, GuardplaneOperation,
     GuardplaneSignalLatencyRecord,
 };
 use crate::hash_tiers::ContentHash;
@@ -890,6 +892,7 @@ struct CellExecutionDispatch<'a> {
     cancellation_token: &'a CancellationToken,
     instruction_budget: u64,
     memory_budget_bytes: u64,
+    specializer_admitted: bool,
     host_io: Option<Arc<dyn HostIoProvider>>,
     process_spawn: Option<Arc<dyn ProcessSpawnProvider>>,
     host_effect_journal: Option<Arc<InMemoryHostEffectJournal>>,
@@ -1544,6 +1547,18 @@ pub struct OrchestratorResult {
 }
 
 impl OrchestratorResult {
+    /// Return the signed guardplane hook scope recorded for this run
+    /// (`"host_effects"` or `"instructions_and_host_effects"`), if present.
+    #[must_use]
+    pub fn guardplane_hook_scope(&self) -> Option<&str> {
+        self.evidence_entries.iter().rev().find_map(|entry| {
+            entry
+                .metadata
+                .get("guardplane_hook_scope")
+                .map(String::as_str)
+        })
+    }
+
     /// Export per-decision guardplane signal-to-action latency telemetry for
     /// `BRIDGE-09.10` / `FE-CLAIM-012` (`bd-9vouw.7`).
     #[must_use]
@@ -1893,6 +1908,7 @@ struct EvidenceRecordInput<'a> {
     adaptive_router_update_status: AdaptiveRouterUpdateStatus,
     optimal_stopping_certificate: Option<&'a OptimalStoppingCertificate>,
     guardplane_report: Option<&'a GuardplaneHookReport>,
+    aara_enforced_budgets: Option<&'a AaraEnforcedBudgets>,
     capability_summary: EvidenceCapabilitySummary,
 }
 
@@ -2090,6 +2106,9 @@ pub enum OrchestratorError {
     CapabilityWitnessRejected {
         detail: String,
     },
+    ResourceCertificateRejected {
+        detail: String,
+    },
     Interpreter(InterpreterError),
     WorkBudget(WorkBudgetError),
     Ledger(LedgerError),
@@ -2162,6 +2181,9 @@ impl fmt::Display for OrchestratorError {
             }
             Self::CapabilityWitnessRejected { detail } => {
                 write!(f, "capability witness rejected: {detail}")
+            }
+            Self::ResourceCertificateRejected { detail } => {
+                write!(f, "aara resource certificate rejected: {detail}")
             }
             Self::Interpreter(e) => write!(f, "interpreter: {e}"),
             Self::WorkBudget(e) => write!(f, "execution work admission: {e}"),
@@ -2558,6 +2580,13 @@ pub struct ExecutionOrchestrator {
     /// Latest verified `PolicyCheckpointV2` installed or loaded from durable
     /// `StoreKind::PolicyCache` (`g2vrp.13`).
     latest_policy_checkpoint: Option<PolicyCheckpointV2>,
+    /// Optional AARA [`ResourceCertificate`] consumed prior to cell admission
+    /// to enforce monotonic instruction/memory budget narrowing and Tier-1
+    /// specialization admission (`[RC-1210-2]`).
+    aara_resource_certificate: Option<ResourceCertificate>,
+    /// Consumption receipts emitted during the most recent execution attempt
+    /// (retained on both `Ok` and `Err` outcomes for audit diagnostics).
+    last_aara_consumption_receipts: Vec<ConsumptionReceipt>,
     #[cfg(test)]
     evidence_compression_status_override: Option<EvidenceCompressionStatus>,
     #[cfg(test)]
@@ -2904,6 +2933,8 @@ impl ExecutionOrchestrator {
             storage_adapter: Box::new(InMemoryStorageAdapter::new()),
             slot_registry: SlotRegistry::new(),
             latest_policy_checkpoint: None,
+            aara_resource_certificate: None,
+            last_aara_consumption_receipts: Vec::new(),
             #[cfg(test)]
             evidence_compression_status_override: None,
             #[cfg(test)]
@@ -3020,6 +3051,37 @@ impl ExecutionOrchestrator {
     /// Inspect the currently installed PLAS [`CapabilityWitness`], if any.
     pub fn capability_witness(&self) -> Option<&CapabilityWitness> {
         self.capability_witness.as_ref()
+    }
+
+    /// Install an AARA [`ResourceCertificate`] for live pre-execution budget
+    /// narrowing and specialization admission.
+    ///
+    /// When installed, `execute` verifies certificate integrity, consumes it
+    /// through [`ResourceConsumer::with_defaults`], fails closed if uncertified
+    /// or denied by mandatory subsystems (`Scheduler`/`GarbageCollector`),
+    /// monotonically narrows the cell's instruction/memory budgets, gates
+    /// Compact Tier-1 specialization, and records certificate + manifest
+    /// metadata into the signed evidence chain.
+    pub fn set_aara_resource_certificate(&mut self, certificate: ResourceCertificate) {
+        self.aara_resource_certificate = Some(certificate);
+    }
+
+    /// Clear any installed AARA [`ResourceCertificate`].
+    pub fn clear_aara_resource_certificate(&mut self) {
+        self.aara_resource_certificate = None;
+    }
+
+    /// Inspect the currently installed AARA [`ResourceCertificate`], if any.
+    #[must_use]
+    pub fn aara_resource_certificate(&self) -> Option<&ResourceCertificate> {
+        self.aara_resource_certificate.as_ref()
+    }
+
+    /// Inspect the AARA consumption receipts recorded during the most recent
+    /// execution attempt (empty when no certificate was installed).
+    #[must_use]
+    pub fn last_aara_consumption_receipts(&self) -> &[ConsumptionReceipt] {
+        &self.last_aara_consumption_receipts
     }
 
     /// Pin witness synthesis and promotion authorities supplied by the trusted
@@ -4910,8 +4972,42 @@ impl ExecutionOrchestrator {
                     cancellation_token = cancellation_token.with_revocation_signal(watch.signal());
                 }
             }
-            let (instruction_budget, memory_budget_bytes) =
+            let (baseline_instruction_budget, baseline_memory_budget_bytes) =
                 self.execution_budget_for_lane(adaptive_routing_decision.selected_lane);
+            self.last_aara_consumption_receipts.clear();
+            let aara_enforced_budgets =
+                if let Some(certificate) = self.aara_resource_certificate.as_ref() {
+                    let mut consumer = ResourceConsumer::with_defaults(self.config.epoch);
+                    let enforced = consumer
+                        .enforce_certificate_bounds(
+                            certificate,
+                            baseline_instruction_budget,
+                            baseline_memory_budget_bytes,
+                        )
+                        .map_err(|error| {
+                            self.last_aara_consumption_receipts = consumer.receipts().to_vec();
+                            OrchestratorError::ResourceCertificateRejected {
+                                detail: error.to_string(),
+                            }
+                        })?;
+                    self.last_aara_consumption_receipts = enforced.receipts.clone();
+                    Some(enforced)
+                } else {
+                    None
+                };
+            let (instruction_budget, memory_budget_bytes, specializer_admitted) =
+                match aara_enforced_budgets.as_ref() {
+                    Some(enforced) => (
+                        enforced.instruction_budget,
+                        enforced.memory_budget_bytes,
+                        enforced.specializer_admitted,
+                    ),
+                    None => (
+                        baseline_instruction_budget,
+                        baseline_memory_budget_bytes,
+                        true,
+                    ),
+                };
             // Admission precedes recorder setup and native/host entry. A
             // refused tenant must not clear an earlier recorder transcript,
             // create a new interpreter, or reach any guest-triggered effect.
@@ -5010,6 +5106,7 @@ impl ExecutionOrchestrator {
                         cancellation_token: permit.cancellation_token(),
                         instruction_budget: permit.instruction_budget(),
                         memory_budget_bytes: permit.memory_budget_bytes(),
+                        specializer_admitted,
                         host_io,
                         process_spawn,
                         host_effect_journal: host_effect_journal.clone(),
@@ -5384,6 +5481,7 @@ impl ExecutionOrchestrator {
                     adaptive_router_update_status,
                     optimal_stopping_certificate: optimal_stopping_certificate.as_ref(),
                     guardplane_report: guardplane_report.as_ref(),
+                    aara_enforced_budgets: aara_enforced_budgets.as_ref(),
                     capability_summary: evidence_capability_summary,
                 })?;
             let evidence_entries = validated_batch.entries().to_vec();
@@ -6510,6 +6608,7 @@ impl ExecutionOrchestrator {
             cancellation_token,
             instruction_budget,
             memory_budget_bytes,
+            specializer_admitted,
             host_io,
             process_spawn,
             host_effect_journal,
@@ -6563,7 +6662,7 @@ impl ExecutionOrchestrator {
                 ResolutionContext::new(trace_id, decision_id, &self.config.policy_id),
             );
         }
-        let compact_tier1 = if self.safe_mode {
+        let compact_tier1 = if self.safe_mode || !specializer_admitted {
             None
         } else {
             CompactTier1Program::compile_with_source_hash(ir3, ir3_hash)
@@ -7247,6 +7346,7 @@ impl ExecutionOrchestrator {
             adaptive_router_update_status,
             optimal_stopping_certificate,
             guardplane_report,
+            aara_enforced_budgets,
             capability_summary,
         } = input;
         let guardplane_summary = guardplane_report.map(|report| &report.summary);
@@ -7407,16 +7507,47 @@ impl ExecutionOrchestrator {
                 cert.observations_before_stop.to_string(),
             );
         }
+        if let Some(aara) = aara_enforced_budgets {
+            builder = builder.meta(
+                "aara_certificate_id".to_string(),
+                aara.certificate_id.clone(),
+            );
+            builder = builder.meta(
+                "aara_certificate_hash".to_string(),
+                aara.certificate_hash.to_hex(),
+            );
+            builder = builder.meta(
+                "aara_enforced_instruction_budget".to_string(),
+                aara.instruction_budget.to_string(),
+            );
+            builder = builder.meta(
+                "aara_enforced_memory_budget_bytes".to_string(),
+                aara.memory_budget_bytes.to_string(),
+            );
+            builder = builder.meta(
+                "aara_specializer_admitted".to_string(),
+                aara.specializer_admitted.to_string(),
+            );
+            builder = builder.meta(
+                "aara_receipt_count".to_string(),
+                aara.receipts.len().to_string(),
+            );
+            builder = builder.meta(
+                "aara_manifest_hash".to_string(),
+                aara.manifest_hash.to_hex(),
+            );
+        }
         if let Some(summary) = guardplane_summary {
             builder = builder.meta("guardplane_hook_enabled".to_string(), "true".to_string());
+            let hook_scope =
+                if guardplane_report.is_some_and(|report| report.instruction_hooks_enabled) {
+                    GuardplaneHookScope::InstructionsAndHostEffects
+                } else {
+                    GuardplaneHookScope::HostEffects
+                };
             builder = builder.meta(
                 "guardplane_hook_scope".to_string(),
-                if guardplane_report.is_some_and(|report| report.instruction_hooks_enabled) {
-                    "instructions_and_host_effects"
-                } else {
-                    "host_effects"
-                }
-                .to_string(),
+                hook_scope.as_str().to_string(),
             );
             builder = builder.meta(
                 "guardplane_hook_decisions".to_string(),

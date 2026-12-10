@@ -1432,6 +1432,7 @@ fn classify_orchestrator_error(error: &OrchestratorError) -> FailureClass {
         | OrchestratorError::InvalidConcurrencyEnvelope { .. }
         | OrchestratorError::WitnessSealing { .. }
         | OrchestratorError::CapabilityWitnessRejected { .. }
+        | OrchestratorError::ResourceCertificateRejected { .. }
         | OrchestratorError::InvalidModuleRoot { .. }
         | OrchestratorError::InvalidModuleConditions { .. }
         | OrchestratorError::EmptyExtensionId

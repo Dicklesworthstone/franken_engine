@@ -1171,6 +1171,8 @@ struct RunCommandOutput {
     lane: String,
     lane_reason: String,
     containment_action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    guardplane_hook_scope: Option<String>,
     execution_value: String,
     expected_loss_millionths: i64,
     instructions_executed: u64,
@@ -1340,6 +1342,8 @@ struct ReplayableRunReport {
     lane: String,
     lane_reason: String,
     containment_action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    guardplane_hook_scope: Option<String>,
     expected_loss_millionths: i64,
     evidence_entries: usize,
     evidence_chain_instance_id: String,
@@ -7294,6 +7298,7 @@ fn execute_run(args: RunArgs) -> Result<i32, String> {
         lane: result.lane.to_string(),
         lane_reason: result.lane_reason.to_string(),
         containment_action: result.containment_action.to_string(),
+        guardplane_hook_scope: result.guardplane_hook_scope().map(str::to_string),
         execution_value: result.execution_value.clone(),
         expected_loss_millionths: result.expected_loss_millionths,
         instructions_executed: result.instructions_executed,
@@ -8253,6 +8258,7 @@ fn execute_agent_sandbox(args: AgentSandboxArgs) -> Result<i32, String> {
         lane: result.lane.to_string(),
         lane_reason: result.lane_reason.to_string(),
         containment_action: result.containment_action.to_string(),
+        guardplane_hook_scope: result.guardplane_hook_scope().map(str::to_string),
         expected_loss_millionths: result.expected_loss_millionths,
         evidence_entries: result.evidence_entries.len(),
         evidence_chain_instance_id: evidence_chain_instance_id.clone(),
@@ -10677,6 +10683,9 @@ fn classify_run_error(error: &OrchestratorError) -> Option<&'static str> {
             Some("capability_denied")
         }
         OrchestratorError::CapabilityWitnessRejected { .. } => Some("capability_witness_rejected"),
+        OrchestratorError::ResourceCertificateRejected { .. } => {
+            Some("resource_certificate_rejected")
+        }
         OrchestratorError::Lowering(lowering) => match lowering.as_ref() {
             LoweringPipelineError::AmbientAuthorityViolation { .. }
             | LoweringPipelineError::UnauthorizedFlow { .. } => Some("rejected_at_lowering"),

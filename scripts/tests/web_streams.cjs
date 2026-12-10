@@ -119,6 +119,153 @@ test('synchronous start errors escape; rejected start and pull error the stream'
     }
   }
 });
+test('stream startup adopts a returned promise through its observable then', async () => {
+  for (const kind of ['readable', 'writable']) {
+    for (const mode of ['reject', 'throw', 'resolve']) {
+      for (const reason of [undefined, false, 0, Object.freeze({ startup: true })]) {
+        const observed = await both(async api => {
+          let gets = 0, calls = 0, work = 0, receiver = false;
+          const started = Promise.resolve();
+          Object.defineProperty(started, 'then', {
+            get() {
+              gets++;
+              if (mode === 'throw') throw reason;
+              return function (resolve, reject) {
+                calls++; receiver = this === started;
+                if (mode === 'reject') reject(reason); else resolve();
+              };
+            },
+          });
+          const stream = kind === 'readable'
+            ? new api.ReadableStream({ start() { return started; }, pull(c) { work++; c.enqueue('payload'); c.close(); } })
+            : new api.WritableStream({ start() { return started; }, write() { work++; } });
+          const owner = kind === 'readable' ? stream.getReader() : stream.getWriter();
+          owner.closed.catch(() => {});
+          const immediate = [gets, calls, work];
+          try {
+            const operation = kind === 'readable' ? owner.read() : owner.write('payload');
+            if (mode === 'resolve') {
+              const result = await operation;
+              if (kind === 'readable') assert.deepEqual(result, { value: 'payload', done: false });
+              else await owner.close();
+              await owner.closed;
+            } else {
+              await assert.rejects(operation, error => Object.is(error, reason));
+              await assert.rejects(owner.closed, error => Object.is(error, reason));
+            }
+            return [immediate, gets, calls, work, receiver];
+          } finally { owner.releaseLock(); }
+        });
+        assert.deepEqual(observed, [[1, 0, 0], 1, mode === 'throw' ? 0 : 1,
+          mode === 'resolve' ? 1 : 0, mode !== 'throw']);
+      }
+    }
+  }
+});
+test('transform startup cancellation completes before a concurrent controller failure finishes erroring', async () => {
+  for (const action of ['error', 'terminate']) {
+    for (const reason of [undefined, false, Object.freeze({ controller: true })]) {
+      const observed = await both(async api => {
+        let controller, starts = 0;
+        const stream = new api.TransformStream({ start(c) { controller = c; starts++; } });
+        const writer = stream.writable.getWriter();
+        const closed = writer.closed.then(() => false,
+          error => action === 'terminate' ? error instanceof TypeError : Object.is(error, reason));
+        const cleanup = stream.readable.cancel('reader cancelled');
+        if (action === 'error') controller.error(reason); else controller.terminate();
+        assert.equal(await cleanup, undefined);
+        const failed = await closed;
+        const reader = stream.readable.getReader();
+        assert.deepEqual(await reader.read(), { value: undefined, done: true });
+        reader.releaseLock(); writer.releaseLock();
+        return [starts, failed, stream.readable.locked, stream.writable.locked];
+      });
+      assert.deepEqual(observed, [1, true, false, false]);
+    }
+  }
+});
+test('transform abort before startup and concurrent readable cancellation preserve successful cleanup', async () => {
+  for (const reason of [undefined, false, Object.freeze({ writer: true })]) {
+    const observed = await both(async api => {
+      let cancels = 0, received;
+      const stream = new api.TransformStream({ cancel(value) { cancels++; received = value; } });
+      const writer = stream.writable.getWriter();
+      const closed = writer.closed.then(() => false, error => Object.is(error, reason));
+      const abort = writer.abort(reason);
+      const cleanup = stream.readable.cancel('reader cancelled');
+      assert.deepEqual(await Promise.all([abort, cleanup]), [undefined, undefined]);
+      const failed = await closed;
+      writer.releaseLock();
+      return [cancels, received, failed, stream.readable.locked, stream.writable.locked];
+    });
+    assert.deepEqual(observed, [1, 'reader cancelled', true, false, false]);
+  }
+});
+test('WebIDL transform callback promises preserve overridden then failures on both endpoints', async () => {
+  // https://webidl.spec.whatwg.org/#js-to-promise creates a fresh capability.
+  // Node 24 skips own then overrides for these callback results, so this is
+  // normative coverage rather than a Node differential assertion.
+  for (const action of ['transform', 'flush', 'cancel', 'abort']) {
+    for (const mode of ['reject', 'throw']) {
+      for (const reason of [undefined, false, Object.freeze({ callback: true })]) {
+        const observed = await (async () => {
+          const api = candidate();
+          let gets = 0, calls = 0, callbacks = 0;
+          const promise = Promise.resolve();
+          Object.defineProperty(promise, 'then', {
+            get() {
+              gets++;
+              if (mode === 'throw') throw reason;
+              return function (resolve, reject) { calls++; reject(reason); };
+            },
+          });
+          const transformer = {};
+          transformer[action === 'abort' ? 'cancel' : action] = function () { callbacks++; return promise; };
+          const stream = new api.TransformStream(transformer, undefined, { highWaterMark: 1 });
+          const writer = stream.writable.getWriter();
+          writer.closed.catch(() => {});
+          const reader = action === 'cancel' ? undefined : stream.readable.getReader();
+          if (reader !== undefined) reader.closed.catch(() => {});
+          const operation = action === 'transform' ? writer.write('input') : action === 'flush' ? writer.close() :
+            action === 'cancel' ? stream.readable.cancel('original') : writer.abort('original');
+          try {
+            await assert.rejects(operation, error => Object.is(error, reason));
+            const opposite = action === 'cancel' ? writer.closed : reader.closed;
+            await assert.rejects(opposite, error => Object.is(error, reason));
+            return [gets, calls, callbacks];
+          } finally {
+            if (reader !== undefined) reader.releaseLock();
+            writer.releaseLock();
+          }
+        })();
+        assert.deepEqual(observed, [1, mode === 'throw' ? 0 : 1, 1]);
+      }
+    }
+  }
+});
+test('transform asynchronous cancellation cannot hide a reentrant error behind startup', async () => {
+  for (const reason of [undefined, false, Object.freeze({ cancellation: true })]) {
+    await both(async api => {
+      let controller, calls = 0;
+      const stream = new api.TransformStream({
+        start(c) { controller = c; },
+        async cancel() { calls++; controller.error(reason); },
+      });
+      const writer = stream.writable.getWriter();
+      writer.closed.catch(() => {});
+      const cleanup = stream.readable.cancel('original');
+      const closing = writer.close();
+      await Promise.all([
+        assert.rejects(cleanup, error => Object.is(error, reason)),
+        assert.rejects(closing, error => Object.is(error, reason)),
+        assert.rejects(writer.closed, error => Object.is(error, reason)),
+      ]);
+      writer.releaseLock();
+      assert.equal(calls, 1);
+      return [stream.readable.locked, stream.writable.locked];
+    });
+  }
+});
 test('invalid size errors discard queued values and preserve thrown identity', async () => {
   for(const api of [reference,candidate()]) {
     const error={sizing:true};let c;const s=new api.ReadableStream({start(x){c=x;}},{size(){throw error;}});

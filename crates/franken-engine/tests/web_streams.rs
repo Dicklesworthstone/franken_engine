@@ -617,3 +617,138 @@ const web = require('stream/web');
         );
     }
 }
+
+#[test]
+fn stream_start_promises_admit_work_only_after_observable_adoption() {
+    let source = r#"
+const web = require('stream/web');
+const kind = '__KIND__', mode = '__MODE__';
+(async function () {
+  let gets = 0, calls = 0, work = 0;
+  const reason = false, started = Promise.resolve();
+  Object.defineProperty(started, 'then', {get(){
+    gets++;
+    if(mode==='throw')throw reason;
+    return function(resolve,reject){calls++;if(mode==='reject')reject(reason);else resolve();};
+  }});
+  const stream = kind==='readable'
+    ? new web.ReadableStream({start(){return started;},pull(c){work++;c.enqueue('payload');c.close();}})
+    : new web.WritableStream({start(){return started;},write(){work++;}});
+  const owner = kind==='readable' ? stream.getReader() : stream.getWriter();
+  const closed = owner.closed.then(()=>mode==='resolve',error=>mode!=='resolve'&&error===reason);
+  const operation = kind==='readable' ? owner.read() : owner.write('payload');
+  const result = await operation.then(value=>({ok:true,value:value}),error=>({ok:false,error:error}));
+  if(kind==='writable'&&result.ok)await owner.close();
+  const correct = mode==='resolve'
+    ? result.ok&&(kind==='writable'||result.value.value==='payload')
+    : !result.ok&&result.error===reason;
+  const ended = await closed;
+  owner.releaseLock();
+  console.log('START_ADOPT',kind,mode,gets,calls,work,correct,ended,stream.locked);
+})();
+"#;
+    for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+        for kind in ["readable", "writable"] {
+            for mode in ["reject", "throw", "resolve"] {
+                let program = source.replace("__KIND__", kind).replace("__MODE__", mode);
+                let calls = usize::from(mode != "throw");
+                let work = usize::from(mode == "resolve");
+                assert_eq!(
+                    run(&program, lane),
+                    [format!("START_ADOPT {kind} {mode} 1 {calls} {work} true true false")]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn transform_startup_races_preserve_cleanup_and_error_ownership() {
+    let source = r#"
+const web = require('stream/web');
+(async function () {
+  for(const action of ['error','terminate']){
+    let controller;
+    const stream = new web.TransformStream({start(c){controller=c;}});
+    const writer = stream.writable.getWriter();
+    const closed = writer.closed.then(()=>false,error=>action==='terminate'?error instanceof TypeError:error===false);
+    const cleanup = stream.readable.cancel('reader');
+    if(action==='error')controller.error(false);else controller.terminate();
+    const cleaned = await cleanup.then(()=>true,()=>false), failed = await closed;
+    writer.releaseLock();
+    console.log('START_RACE',action,cleaned,failed,stream.readable.locked,stream.writable.locked);
+  }
+  let calls = 0, received;
+  const stream = new web.TransformStream({cancel(reason){calls++;received=reason;}});
+  const writer = stream.writable.getWriter();
+  const closed = writer.closed.then(()=>false,error=>error===false);
+  const abort = writer.abort(false).then(()=>true,()=>false);
+  const cleanup = stream.readable.cancel('reader').then(()=>true,()=>false);
+  const aborted = await abort, cleaned = await cleanup, failed = await closed;
+  writer.releaseLock();
+  console.log('START_ABORT',aborted,cleaned,failed,calls,received,stream.writable.locked);
+
+  let controller;
+  const reentrant = new web.TransformStream({
+    start(c){controller=c;},async cancel(){controller.error(false);}
+  });
+  const reentrantWriter = reentrant.writable.getWriter();
+  const terminal = reentrantWriter.closed.then(()=>false,error=>error===false);
+  const cancellation = reentrant.readable.cancel('reader').then(()=>false,error=>error===false);
+  const closing = reentrantWriter.close().then(()=>false,error=>error===false);
+  console.log('START_REENTRANT',await cancellation,await closing,await terminal);
+  reentrantWriter.releaseLock();
+})();
+"#;
+    for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+        assert_eq!(
+            run(source, lane),
+            [
+                "START_RACE error true true false false",
+                "START_RACE terminate true true false false",
+                "START_ABORT true true true 1 reader false",
+                "START_REENTRANT true true true",
+            ]
+        );
+    }
+}
+
+#[test]
+fn transform_callback_promise_conversion_keeps_the_original_rejection() {
+    let source = r#"
+const web = require('stream/web');
+const action = '__ACTION__';
+(async function () {
+  let gets = 0, calls = 0;
+  const reason = false, promise = Promise.resolve();
+  Object.defineProperty(promise,'then',{get(){
+    gets++;
+    return function(resolve,reject){calls++;reject(reason);};
+  }});
+  const transformer = {};
+  transformer[action==='abort'?'cancel':action]=function(){return promise;};
+  const stream = new web.TransformStream(transformer,undefined,{highWaterMark:1});
+  const writer = stream.writable.getWriter();
+  const closed = writer.closed.then(()=>false,error=>error===reason);
+  const reader = action==='cancel' ? undefined : stream.readable.getReader();
+  const opposite = reader===undefined ? closed : reader.closed.then(()=>false,error=>error===reason);
+  const operation = action==='transform'?writer.write('input'):action==='flush'?writer.close():
+    action==='cancel'?stream.readable.cancel('original'):writer.abort('original');
+  const failed = await operation.then(()=>false,error=>error===reason);
+  const propagated = await opposite;
+  if(reader!==undefined)reader.releaseLock();
+  writer.releaseLock();
+  console.log('CALLBACK_ADOPT',action,gets,calls,failed,propagated,
+    stream.readable.locked,stream.writable.locked);
+})();
+"#;
+    for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+        for action in ["transform", "flush", "cancel", "abort"] {
+            let program = source.replace("__ACTION__", action);
+            assert_eq!(
+                run(&program, lane),
+                [format!("CALLBACK_ADOPT {action} 1 1 true true false false")]
+            );
+        }
+    }
+}

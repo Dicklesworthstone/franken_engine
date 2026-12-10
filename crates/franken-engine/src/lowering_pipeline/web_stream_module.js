@@ -72,6 +72,12 @@
 
   function invalid(message) { return new NativeTypeError(message); }
   function resolved(value) { return apply(resolvePromise, P, [value]); }
+  function resolvedCallbackResult(value) {
+    // WebIDL controller setup and transformer callbacks create a fresh promise.
+    // Promise.resolve would reuse a same-realm promise, skipping its own then
+    // and starting a TransformStream endpoint before shared-start adoption.
+    return new P(function (resolve) { resolve(value); });
+  }
   function rejected(reason) { return new P(function (resolve, reject) { reject(reason); }); }
   function then(promise, success, failure) { return apply(promiseThen, promise, [success, failure]); }
   function handled(promise) { then(promise, undefined, function () {}); return promise; }
@@ -105,6 +111,9 @@
   function invoke(fn, receiver, args) { return fn === undefined ? undefined : apply(fn, receiver, args); }
   function promised(fn, receiver, args) {
     try { return resolved(invoke(fn, receiver, args)); } catch (error) { return rejected(error); }
+  }
+  function promisedCallback(fn, receiver, args) {
+    try { return resolvedCallbackResult(invoke(fn, receiver, args)); } catch (error) { return rejected(error); }
   }
   function queue() { return { head: undefined, tail: undefined, length: 0, total: 0 }; }
   function push(q, value, size) {
@@ -868,7 +877,7 @@
       set(streams, this, s);
       // start is synchronous and a synchronous exception escapes construction.
       const started = invoke(start, source, [s.controller]);
-      then(resolved(started), function () { s.started = true; pull(s); },
+      then(resolvedCallbackResult(started), function () { s.started = true; pull(s); },
         function (error) { errorReadable(s, error); });
     }
     get locked() { return get(streams, this, 'ReadableStream').reader !== undefined; }
@@ -1448,7 +1457,7 @@
       s.controller = new WritableStreamDefaultController(token, s);
       set(sinks, this, s);
       const started = invoke(start, sink, [s.controller]);
-      then(resolved(started), function () { s.started = true; advanceSink(s); },
+      then(resolvedCallbackResult(started), function () { s.started = true; advanceSink(s); },
         function (error) { s.started = true; errorSink(s, error); });
     }
     get locked() { return get(sinks, this, 'WritableStream').writer !== undefined; }
@@ -1512,15 +1521,15 @@
     if (t.transform === undefined) {
       try { enqueueTransform(t, value); promise = resolved(); }
       catch (error) { promise = rejected(error); }
-    } else promise = promised(t.transform, t.receiver, [value, t.controller]);
+    } else promise = promisedCallback(t.transform, t.receiver, [value, t.controller]);
     return then(promise, undefined, function (error) { errorTransform(t, error); throw error; });
   }
   function finishTransform(t, kind, reason) {
     if (t.finish !== undefined) return t.finish.promise;
     const finish = deferred(false);
     t.finish = finish;
-    const promise = kind === 'close' ? promised(t.flush, t.receiver, [t.controller]) :
-      promised(t.cancel, t.receiver, [reason]);
+    const promise = kind === 'close' ? promisedCallback(t.flush, t.receiver, [t.controller]) :
+      promisedCallback(t.cancel, t.receiver, [reason]);
     clearTransform(t);
     then(promise, function () {
       if (kind === 'cancel') {

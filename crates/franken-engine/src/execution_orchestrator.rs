@@ -11245,13 +11245,31 @@ mod tests {
 
     #[test]
     fn bayesian_posterior_state_isolated_per_extension() {
-        let broad = broad_risk_package("ext-broad");
+        let mut broad = broad_risk_package("ext-broad");
+        broad.source =
+            "let total = 0; for (let i = 0; i < 32; i++) { total += i; } total;".to_string();
         let target = package_with_id("ext-target");
-        let mut interleaved = ExecutionOrchestrator::with_defaults();
+        let config = OrchestratorConfig {
+            force_lane: Some(LaneChoice::QuickJs),
+            ..OrchestratorConfig::default()
+        };
+        // Grant breadth alone is neutral. Make this fixture consume nearly
+        // its entire real instruction budget so isolation compares an actual
+        // resource anomaly against the small target's neutral completion.
+        let measured = ExecutionOrchestrator::new(config.clone())
+            .execute(&broad)
+            .expect("measure the resource-heavy fixture");
+        let budget = measured.instructions_executed + 1;
+        let mut runtime = RuntimeConfig::default();
+        runtime.execution.deterministic_budget = budget;
+        let mut interleaved =
+            ExecutionOrchestrator::new_with_runtime_config(config.clone(), runtime.clone());
         let broad_result = interleaved.execute(&broad).expect("execute broad");
         let target_after_broad = interleaved.execute(&target).expect("execute target");
+        assert!(broad_result.instructions_executed * 10 > budget * 7);
+        assert!(target_after_broad.instructions_executed * 10 <= budget * 7);
 
-        let mut fresh = ExecutionOrchestrator::with_defaults();
+        let mut fresh = ExecutionOrchestrator::new_with_runtime_config(config, runtime);
         let fresh_target = fresh.execute(&target).expect("execute fresh target");
 
         assert_ne!(broad_result.posterior, fresh_target.posterior);
@@ -11317,6 +11335,63 @@ mod tests {
                 .len(),
             2
         );
+    }
+
+    #[test]
+    fn benign_broad_grant_loop_and_json_receipts_allow_in_both_lanes_rc1210() {
+        for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+            for (case, source, expected_value) in [
+                (
+                    "loop",
+                    "let total = 0; for (let i = 0; i < 32; i++) { total += i; } total;",
+                    "496",
+                ),
+                (
+                    "json",
+                    "JSON.parse(JSON.stringify({ value: 42, items: [1, 2, 3] })).value;",
+                    "42",
+                ),
+            ] {
+                for breadth in [6, 11] {
+                    let mut package = broad_risk_package(&format!("benign-{case}-{breadth}"));
+                    package.source = source.to_string();
+                    // JSON methods require the ordinary Builtin grant. Replace
+                    // an unrelated grant so the tested breadth remains exact.
+                    package.capabilities[5] = "builtin".to_string();
+                    package.capabilities.truncate(breadth);
+                    let mut orchestrator = ExecutionOrchestrator::new(OrchestratorConfig {
+                        force_lane: Some(lane),
+                        ..OrchestratorConfig::default()
+                    });
+                    for _ in 0..3 {
+                        let result = orchestrator
+                            .execute(&package)
+                            .expect("ordinary broad-grant computation must complete");
+                        assert_eq!(result.execution_value, expected_value);
+                        assert_eq!(result.lane, lane);
+                        assert_eq!(result.posterior, Posterior::default_prior());
+                        assert_eq!(result.risk_state, RiskState::Benign);
+                        assert_eq!(result.action_decision.action, ContainmentAction::Allow);
+                        assert_eq!(result.containment_action, ContainmentAction::Allow);
+                        assert_eq!(result.expected_loss_millionths, 2_200_000);
+                        assert!(result.containment_receipt.is_none());
+                        assert!(result.host_effect_transcript.is_empty());
+                        let entry = &result.evidence_entries[0];
+                        assert_eq!(entry.chosen_action.action_name, "allow");
+                        assert_eq!(entry.chosen_action.expected_loss_millionths, 2_200_000);
+                        entry
+                            .verify_with_trusted_identity(&result.evidence_verification_identity)
+                            .expect("the real benign decision must remain signed and verifiable");
+                    }
+                    let updater = orchestrator
+                        .posterior_updaters
+                        .get(&package.extension_id)
+                        .expect("completion evidence must reach the per-extension updater");
+                    assert_eq!(updater.update_count(), 3);
+                    assert_eq!(updater.log_likelihood_ratio(), 0);
+                }
+            }
+        }
     }
 
     #[test]
@@ -14726,22 +14801,33 @@ mod tests {
     #[test]
     fn stopping_boundary_guardplane_override_reports_effective_loss() {
         for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+            let config = OrchestratorConfig {
+                force_lane: Some(lane),
+                loss_matrix_preset: LossMatrixPreset::Permissive,
+                ..OrchestratorConfig::default()
+            };
+            let mut package = guardplane_package("stopping-hook-control");
+            package.source = format!(
+                "let total = 0; for (let i = 0; i < 8; i++) {{ total += i; }} {}",
+                package.source
+            );
+            // Exercise CUSUM with observed budget pressure, while retaining
+            // an Allow-optimal posterior and the independent property hook.
+            // The granted capability count itself must not advance CUSUM.
+            let measured = ExecutionOrchestrator::new(config.clone())
+                .execute(&package)
+                .expect("measure the actual prefix before hook containment");
+            let budget = measured.instructions_executed + 1;
             let mut runtime = RuntimeConfig::default();
+            runtime.execution.deterministic_budget = budget;
+            runtime.execution.throughput_budget = budget;
             runtime.orchestrator.stopping_cusum_threshold_millionths = 100_000;
             runtime.orchestrator.stopping_cusum_reference_millionths = 100_000;
-            let mut orch = ExecutionOrchestrator::new_with_runtime_config(
-                OrchestratorConfig {
-                    force_lane: Some(lane),
-                    loss_matrix_preset: LossMatrixPreset::Permissive,
-                    ..OrchestratorConfig::default()
-                },
-                runtime,
-            );
-            let mut package = guardplane_package("stopping-hook-control");
-            package.capabilities = broad_risk_package("stopping-hook-control").capabilities;
+            let mut orch = ExecutionOrchestrator::new_with_runtime_config(config, runtime);
             let result = orch
                 .execute(&package)
                 .expect("native guardplane containment");
+            assert!(result.instructions_executed * 10 > budget * 7);
             assert_eq!(result.risk_state, RiskState::Benign);
             assert_eq!(result.action_decision.action, ContainmentAction::Allow);
             assert_eq!(

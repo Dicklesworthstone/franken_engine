@@ -37,9 +37,9 @@ const DEFAULT_PRIOR_ANOMALOUS: i64 = 40_000;
 const DEFAULT_PRIOR_MALICIOUS: i64 = 10_000;
 const DEFAULT_PRIOR_UNKNOWN: i64 = 100_000;
 
-/// Canonical capability breadth is an attack-surface signal, not proof of
-/// malicious behavior. These boundaries make the field meaningful without
-/// letting breadth alone dominate the strongest behavioral anomaly branches.
+/// Canonical capability breadth scales observed behavioral risk, but is not
+/// fresh evidence by itself. Repeated in-envelope observations must remain
+/// neutral regardless of the extension's static grant set.
 const ELEVATED_CAPABILITY_BREADTH_FLOOR: u32 = 6;
 const HIGH_CAPABILITY_BREADTH_FLOOR: u32 = 11;
 
@@ -271,6 +271,7 @@ pub struct Evidence {
     pub hostcall_rate_millionths: i64,
     /// Number of distinct recognized declared [`crate::capability::RuntimeCapability`]
     /// identities. Aliases and duplicates collapse; unknown tags do not count.
+    /// Conditions behavioral anomalies; a broad grant set alone is neutral.
     pub distinct_capabilities: u32,
     /// Resource consumption score (millionths: higher = more consumption).
     pub resource_score_millionths: i64,
@@ -354,18 +355,29 @@ impl LikelihoodModel {
             l_malicious = l_malicious * 1_500_000 / MILLION; // 1.5
         }
 
-        // --- Canonical capability-breadth signal ---
-        // Breadth expands the extension's attack surface, but unlike observed
-        // abuse it is not independently suspicious. Keep these multipliers
-        // below the strongest behavioral likelihood ratios above and below.
-        if evidence.distinct_capabilities >= HIGH_CAPABILITY_BREADTH_FLOOR {
-            l_benign = l_benign * 500_000 / MILLION; // 0.5
-            l_anomalous = l_anomalous * 1_400_000 / MILLION; // 1.4
-            l_malicious = l_malicious * 1_600_000 / MILLION; // 1.6
-        } else if evidence.distinct_capabilities >= ELEVATED_CAPABILITY_BREADTH_FLOOR {
-            l_benign = l_benign * 800_000 / MILLION; // 0.8
-            l_anomalous = l_anomalous * 1_200_000 / MILLION; // 1.2
-            l_malicious = l_malicious * 1_100_000 / MILLION; // 1.1
+        // --- Canonical capability-breadth context ---
+        // A static grant set is not a new observation of abuse. Counting it
+        // alone on every completion escalated benign compute and accumulated
+        // positive log-likelihood solely from the number of runs. Apply the
+        // existing breadth multipliers only when an observed rate, denial,
+        // timing, or resource signal crosses its configured threshold. Check
+        // the already-evaluated rate/denial branches so custom threshold
+        // orderings have exactly the same behavior as those branches.
+        let has_behavioral_anomaly = l_benign != MILLION
+            || l_anomalous != MILLION
+            || l_malicious != MILLION
+            || evidence.timing_anomaly_millionths > self.timing_anomaly_threshold
+            || evidence.resource_score_millionths > self.resource_threshold;
+        if has_behavioral_anomaly {
+            if evidence.distinct_capabilities >= HIGH_CAPABILITY_BREADTH_FLOOR {
+                l_benign = l_benign * 500_000 / MILLION; // 0.5
+                l_anomalous = l_anomalous * 1_400_000 / MILLION; // 1.4
+                l_malicious = l_malicious * 1_600_000 / MILLION; // 1.6
+            } else if evidence.distinct_capabilities >= ELEVATED_CAPABILITY_BREADTH_FLOOR {
+                l_benign = l_benign * 800_000 / MILLION; // 0.8
+                l_anomalous = l_anomalous * 1_200_000 / MILLION; // 1.2
+                l_malicious = l_malicious * 1_100_000 / MILLION; // 1.1
+            }
         }
 
         // --- Timing anomaly signal ---
@@ -1261,31 +1273,118 @@ mod tests {
     }
 
     #[test]
-    fn likelihood_uses_canonical_capability_breadth_as_weak_signal() {
+    fn capability_breadth_is_neutral_without_behavioral_anomalies_rc1210() {
         let model = LikelihoodModel::default();
         let mut evidence = benign_evidence();
-        evidence.hostcall_rate_millionths = 0;
+        // Even the upper edge of every admitted behavioral envelope must stay
+        // neutral. Static authority breadth cannot manufacture an observation.
+        evidence.hostcall_rate_millionths = model.benign_rate_ceiling;
+        evidence.resource_score_millionths = model.resource_threshold;
+        evidence.timing_anomaly_millionths = model.timing_anomaly_threshold;
+        evidence.denial_rate_millionths = model.benign_denial_ceiling;
+
+        for breadth in [0, 5, 6, 10, 11, u32::MAX] {
+            evidence.distinct_capabilities = breadth;
+            assert_eq!(
+                model.compute_likelihoods(&evidence),
+                [MILLION; 4],
+                "in-envelope evidence must be neutral at breadth {breadth}"
+            );
+        }
+    }
+
+    #[test]
+    fn capability_breadth_still_amplifies_behavioral_anomalies_rc1210() {
+        let model = LikelihoodModel::default();
+        let mut evidence = benign_evidence();
+        evidence.hostcall_rate_millionths = model.benign_rate_ceiling + 1;
         evidence.resource_score_millionths = 0;
         evidence.timing_anomaly_millionths = 0;
         evidence.denial_rate_millionths = 0;
 
-        evidence.distinct_capabilities = ELEVATED_CAPABILITY_BREADTH_FLOOR - 1;
-        assert_eq!(
-            model.compute_likelihoods(&evidence),
-            [MILLION, MILLION, MILLION, MILLION]
-        );
+        for (breadth, expected) in [
+            (5, [600_000, 1_300_000, 1_200_000, MILLION]),
+            (6, [480_000, 1_560_000, 1_320_000, MILLION]),
+            (11, [300_000, 1_820_000, 1_920_000, MILLION]),
+        ] {
+            evidence.distinct_capabilities = breadth;
+            assert_eq!(model.compute_likelihoods(&evidence), expected);
+        }
 
-        evidence.distinct_capabilities = ELEVATED_CAPABILITY_BREADTH_FLOOR;
-        assert_eq!(
-            model.compute_likelihoods(&evidence),
-            [800_000, 1_200_000, 1_100_000, MILLION]
-        );
-
+        // Each observed anomaly independently retains its exact pre-fix
+        // likelihoods, including the breadth multiplier. Broadly granted code
+        // gains no exemption for denial bursts, timing, or resource abuse.
         evidence.distinct_capabilities = HIGH_CAPABILITY_BREADTH_FLOOR;
-        assert_eq!(
-            model.compute_likelihoods(&evidence),
-            [500_000, 1_400_000, 1_600_000, MILLION]
-        );
+        for (rate, resource, timing, denial, expected) in [
+            (
+                model.anomalous_rate_floor + 1,
+                0,
+                0,
+                0,
+                [100_000, 2_100_000, 3_200_000, MILLION],
+            ),
+            (
+                0,
+                0,
+                0,
+                model.malicious_denial_floor + 1,
+                [50_000, 1_120_000, 4_800_000, MILLION],
+            ),
+            (
+                0,
+                0,
+                model.timing_anomaly_threshold + 1,
+                0,
+                [150_000, 2_800_000, 2_880_000, MILLION],
+            ),
+            (
+                0,
+                model.resource_threshold + 1,
+                0,
+                0,
+                [200_000, 2_100_000, 2_880_000, MILLION],
+            ),
+        ] {
+            evidence.hostcall_rate_millionths = rate;
+            evidence.resource_score_millionths = resource;
+            evidence.timing_anomaly_millionths = timing;
+            evidence.denial_rate_millionths = denial;
+            assert_eq!(model.compute_likelihoods(&evidence), expected);
+        }
+    }
+
+    #[test]
+    fn broad_grant_benign_sequence_preserves_prior_and_zero_log_wealth_rc1210() {
+        let prior = Posterior::default_prior();
+        let mut updater = BayesianPosteriorUpdater::new(prior.clone(), "ext-001");
+        let mut evidence = benign_evidence();
+        evidence.hostcall_rate_millionths = 0;
+        evidence.timing_anomaly_millionths = 0;
+        evidence.denial_rate_millionths = 0;
+
+        for step in 0..10_000 {
+            evidence.distinct_capabilities = [0, 5, 6, 10, 11, u32::MAX][step % 6];
+            evidence.resource_score_millionths = (step as i64 * 997) % 700_001;
+            let update = updater.update(&evidence);
+            assert_eq!(update.likelihoods, [MILLION; 4]);
+            assert_eq!(update.posterior, prior);
+            assert_eq!(update.cumulative_llr_millionths, 0);
+        }
+        assert_eq!(updater.update_count(), 10_000);
+        assert_eq!(updater.evidence_hashes().len(), 10_000);
+
+        let threat = updater.update(&malicious_evidence());
+        assert!(threat.posterior.p_malicious > prior.p_malicious);
+        assert!(threat.cumulative_llr_millionths > 0);
+        // Returning to ordinary work cannot erase previously observed risk.
+        for _ in 0..100 {
+            let update = updater.update(&evidence);
+            assert_eq!(update.posterior, threat.posterior);
+            assert_eq!(
+                update.cumulative_llr_millionths,
+                threat.cumulative_llr_millionths
+            );
+        }
     }
 
     // -----------------------------------------------------------------------

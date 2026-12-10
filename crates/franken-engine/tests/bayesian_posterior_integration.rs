@@ -381,31 +381,32 @@ fn likelihood_model_deterministic_same_evidence_same_output() {
 }
 
 #[test]
-fn likelihood_model_uses_canonical_capability_breadth_as_weak_signal() {
+fn likelihood_model_conditions_behavioral_anomalies_on_capability_breadth() {
     let model = LikelihoodModel::default();
     let mut evidence = benign_evidence();
-    evidence.hostcall_rate_millionths = 0;
-    evidence.resource_score_millionths = 0;
-    evidence.timing_anomaly_millionths = 0;
-    evidence.denial_rate_millionths = 0;
+    evidence.hostcall_rate_millionths = model.benign_rate_ceiling;
+    evidence.resource_score_millionths = model.resource_threshold;
+    evidence.timing_anomaly_millionths = model.timing_anomaly_threshold;
+    evidence.denial_rate_millionths = model.benign_denial_ceiling;
 
-    evidence.distinct_capabilities = 5;
-    assert_eq!(
-        model.compute_likelihoods(&evidence),
-        [MILLION, MILLION, MILLION, MILLION]
-    );
+    for breadth in [0, 5, 6, 10, 11, u32::MAX] {
+        evidence.distinct_capabilities = breadth;
+        assert_eq!(
+            model.compute_likelihoods(&evidence),
+            [MILLION; 4],
+            "in-envelope observations must remain neutral at breadth {breadth}"
+        );
+    }
 
-    evidence.distinct_capabilities = 6;
-    assert_eq!(
-        model.compute_likelihoods(&evidence),
-        [800_000, 1_200_000, 1_100_000, MILLION]
-    );
-
-    evidence.distinct_capabilities = 11;
-    assert_eq!(
-        model.compute_likelihoods(&evidence),
-        [500_000, 1_400_000, 1_600_000, MILLION]
-    );
+    evidence.hostcall_rate_millionths = model.benign_rate_ceiling + 1;
+    for (breadth, expected) in [
+        (5, [600_000, 1_300_000, 1_200_000, MILLION]),
+        (6, [480_000, 1_560_000, 1_320_000, MILLION]),
+        (11, [300_000, 1_820_000, 1_920_000, MILLION]),
+    ] {
+        evidence.distinct_capabilities = breadth;
+        assert_eq!(model.compute_likelihoods(&evidence), expected);
+    }
 }
 
 // ============================================================================

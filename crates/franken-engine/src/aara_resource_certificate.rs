@@ -715,6 +715,36 @@ impl ResourceCertificate {
         self.bounds.iter().map(|b| b.dimension).collect()
     }
 
+    /// Recompute verdict and content hash to verify this certificate has not
+    /// been tampered with after construction or deserialization.
+    pub fn verify_integrity(&self) -> bool {
+        if self.schema_version != CERTIFICATE_SCHEMA_VERSION
+            || self.certificate_id.trim().is_empty()
+            || self.region_id.trim().is_empty()
+        {
+            return false;
+        }
+        let expected_verdict =
+            Self::compute_verdict(&self.bounds, &self.abstention_points, &self.potentials);
+        if self.verdict != expected_verdict {
+            return false;
+        }
+        let expected_hash = Self::compute_hash(
+            &self.certificate_id,
+            &self.region_id,
+            self.epoch,
+            self.verdict,
+            CertificateHashInput {
+                bounds: &self.bounds,
+                effect_summary: &self.effect_summary,
+                assumptions: &self.assumptions,
+                abstention_points: &self.abstention_points,
+                potentials: &self.potentials,
+            },
+        );
+        self.content_hash == expected_hash
+    }
+
     fn compute_verdict(
         bounds: &[ResourceBound],
         abstention_points: &[AbstentionPoint],

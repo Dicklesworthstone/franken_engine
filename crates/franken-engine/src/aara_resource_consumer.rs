@@ -659,6 +659,180 @@ pub struct ConsumptionManifest {
     pub manifest_hash: ContentHash,
 }
 
+/// Live runtime execution budgets derived from consuming an AARA
+/// [`ResourceCertificate`] against baseline lane limits.
+///
+/// Enforcement is strictly monotonic: a certificate can only narrow
+/// `instruction_budget` and `memory_budget_bytes` (or disable specialization),
+/// never expand authority beyond the orchestrator's baseline lane limits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AaraEnforcedBudgets {
+    /// Certificate identifier that produced these limits.
+    pub certificate_id: String,
+    /// Content hash of the verified certificate.
+    pub certificate_hash: ContentHash,
+    /// Monotonically narrowed instruction budget bound into the execution cell.
+    pub instruction_budget: u64,
+    /// Monotonically narrowed total memory ceiling (bytes) bound into the cell.
+    pub memory_budget_bytes: u64,
+    /// Whether `Subsystem::Specializer` admitted Tier-1 specialization.
+    pub specializer_admitted: bool,
+    /// Auditable per-subsystem consumption receipts.
+    pub receipts: Vec<ConsumptionReceipt>,
+    /// Deterministic manifest hash summarizing all receipts.
+    pub manifest_hash: ContentHash,
+}
+
+/// Typed fail-closed refusal when a [`ResourceCertificate`] cannot be enforced.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AaraEnforcementError {
+    /// Certificate failed integrity recomputation (tampered verdict or hash).
+    IntegrityFailure { certificate_id: String },
+    /// Certificate verdict is not `CertificateVerdict::Certified`.
+    CertificateNotCertified {
+        certificate_id: String,
+        verdict: CertificateVerdict,
+    },
+    /// A mandatory runtime execution subsystem (`Scheduler` or `GarbageCollector`)
+    /// denied the certificate.
+    MandatorySubsystemDenied {
+        certificate_id: String,
+        subsystem: Subsystem,
+        reasons: Vec<DenialReason>,
+    },
+}
+
+impl fmt::Display for AaraEnforcementError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::IntegrityFailure { certificate_id } => {
+                write!(
+                    f,
+                    "AARA resource certificate `{certificate_id}` failed integrity verification"
+                )
+            }
+            Self::CertificateNotCertified {
+                certificate_id,
+                verdict,
+            } => write!(
+                f,
+                "AARA resource certificate `{certificate_id}` is not certified (verdict: {verdict})"
+            ),
+            Self::MandatorySubsystemDenied {
+                certificate_id,
+                subsystem,
+                reasons,
+            } => {
+                let rendered = reasons
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                write!(
+                    f,
+                    "AARA resource certificate `{certificate_id}` denied by {subsystem}: {rendered}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for AaraEnforcementError {}
+
+fn millionths_bound_to_units_ceil(bound_millionths: i64) -> Option<u64> {
+    if bound_millionths <= 0 {
+        return None;
+    }
+    let scaled = i128::from(bound_millionths);
+    let denom = i128::from(MILLIONTHS);
+    let units = (scaled + denom - 1) / denom;
+    u64::try_from(units).ok().map(|v| v.max(1))
+}
+
+impl ResourceConsumer {
+    /// Verify `cert`, consume it across all registered subsystems, and derive
+    /// monotonically narrowed live execution budgets for [`ExecutionOrchestrator`].
+    ///
+    /// Fails closed if:
+    /// - `cert.verify_integrity()` returns `false`
+    /// - `cert.verdict != CertificateVerdict::Certified`
+    /// - `Subsystem::Scheduler` or `Subsystem::GarbageCollector` returns `Denied`
+    pub fn enforce_certificate_bounds(
+        &mut self,
+        cert: &ResourceCertificate,
+        baseline_instruction_budget: u64,
+        baseline_memory_budget_bytes: u64,
+    ) -> Result<AaraEnforcedBudgets, AaraEnforcementError> {
+        if !cert.verify_integrity() {
+            return Err(AaraEnforcementError::IntegrityFailure {
+                certificate_id: cert.certificate_id.clone(),
+            });
+        }
+        if cert.verdict != CertificateVerdict::Certified {
+            return Err(AaraEnforcementError::CertificateNotCertified {
+                certificate_id: cert.certificate_id.clone(),
+                verdict: cert.verdict,
+            });
+        }
+
+        let start_idx = self.receipts.len();
+        self.consume(cert);
+        let new_receipts = self.receipts[start_idx..].to_vec();
+
+        for receipt in &new_receipts {
+            if matches!(
+                receipt.subsystem,
+                Subsystem::Scheduler | Subsystem::GarbageCollector
+            ) && receipt.decision == BudgetDecision::Denied
+            {
+                return Err(AaraEnforcementError::MandatorySubsystemDenied {
+                    certificate_id: cert.certificate_id.clone(),
+                    subsystem: receipt.subsystem,
+                    reasons: receipt.denial_reasons.clone(),
+                });
+            }
+        }
+
+        let mut instruction_budget = baseline_instruction_budget;
+        if let Some(scheduler_receipt) = new_receipts
+            .iter()
+            .find(|receipt| receipt.subsystem == Subsystem::Scheduler)
+            && let Some(bound_millionths) =
+                scheduler_receipt.allocated_budgets.get(&ResourceDimension::Time)
+            && let Some(certified_instructions) = millionths_bound_to_units_ceil(*bound_millionths)
+        {
+            instruction_budget = instruction_budget.min(certified_instructions);
+        }
+
+        let mut memory_budget_bytes = baseline_memory_budget_bytes;
+        if let Some(gc_receipt) = new_receipts
+            .iter()
+            .find(|receipt| receipt.subsystem == Subsystem::GarbageCollector)
+            && let Some(bound_millionths) =
+                gc_receipt.allocated_budgets.get(&ResourceDimension::HeapMemory)
+            && let Some(certified_memory_bytes) = millionths_bound_to_units_ceil(*bound_millionths)
+        {
+            memory_budget_bytes = memory_budget_bytes.min(certified_memory_bytes);
+        }
+
+        let specializer_admitted = new_receipts
+            .iter()
+            .find(|receipt| receipt.subsystem == Subsystem::Specializer)
+            .map_or(true, |receipt| receipt.decision != BudgetDecision::Denied);
+
+        let manifest = ConsumptionManifest::from_consumer(self);
+        Ok(AaraEnforcedBudgets {
+            certificate_id: cert.certificate_id.clone(),
+            certificate_hash: cert.content_hash,
+            instruction_budget,
+            memory_budget_bytes,
+            specializer_admitted,
+            receipts: new_receipts,
+            manifest_hash: manifest.manifest_hash,
+        })
+    }
+}
+
 impl ConsumptionManifest {
     /// Builds a manifest from a consumer.
     pub fn from_consumer(consumer: &ResourceConsumer) -> Self {

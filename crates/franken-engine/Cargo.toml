@@ -558,27 +558,22 @@ required-features = ["__moved_to_frankenengine_control_plane_integration_tests"]
 [[test]]
 name = "aara_resource_certificate_deep_integration"
 path = "tests/aara_resource_certificate_deep_integration.rs"
-required-features = ["governance-surfaces"]
 
 [[test]]
 name = "aara_resource_certificate_enrichment_integration"
 path = "tests/aara_resource_certificate_enrichment_integration.rs"
-required-features = ["governance-surfaces"]
 
 [[test]]
 name = "aara_resource_certificate_integration"
 path = "tests/aara_resource_certificate_integration.rs"
-required-features = ["governance-surfaces"]
 
 [[test]]
 name = "aara_resource_consumer_enrichment_integration"
 path = "tests/aara_resource_consumer_enrichment_integration.rs"
-required-features = ["governance-surfaces"]
 
 [[test]]
 name = "aara_resource_consumer_integration"
 path = "tests/aara_resource_consumer_integration.rs"
-required-features = ["governance-surfaces"]
 
 [[test]]
 name = "activation_lifecycle"

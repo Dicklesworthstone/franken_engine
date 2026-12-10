@@ -12,9 +12,7 @@ extern crate self as frankenengine_engine;
 
 use std::fmt;
 
-#[cfg(feature = "governance-surfaces")]
 pub mod aara_resource_certificate;
-#[cfg(feature = "governance-surfaces")]
 pub mod aara_resource_consumer;
 // `acceptance_ledger` had zero non-test callers across the workspace
 // (verified bd-xun59: `use acceptance_ledger`, `AcceptanceLedger`,

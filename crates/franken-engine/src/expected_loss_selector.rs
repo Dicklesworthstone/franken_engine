@@ -181,7 +181,35 @@ impl LossMatrix {
         seen_pairs.count_ones() as usize == expected_pairs
     }
 
+    /// Compute the expected loss for a single action under `posterior` (millionths).
+    pub fn expected_loss(&self, action: ContainmentAction, posterior: &Posterior) -> i64 {
+        let weighted_loss_numerator = RiskState::ALL.iter().fold(0i128, |acc, state| {
+            acc + i128::from(posterior.probability(*state)) * i128::from(self.loss(action, *state))
+        });
+        saturating_i128_to_i64(weighted_loss_numerator / i128::from(MILLION))
+    }
+
+    /// Whether `ContainmentAction::Allow` is strictly expected-loss optimal at `prior`.
+    ///
+    /// A prior-coherent matrix never escalates a zero-evidence benign execution to
+    /// `Challenge`/`Sandbox` purely because `L(Allow, Unknown)` dominates the prior.
+    pub fn is_prior_allow_coherent(&self, prior: &Posterior) -> bool {
+        if !self.is_complete() || !prior.is_valid() {
+            return false;
+        }
+        let allow_loss = self.expected_loss(ContainmentAction::Allow, prior);
+        ContainmentAction::ALL
+            .iter()
+            .filter(|action| **action != ContainmentAction::Allow)
+            .all(|action| allow_loss < self.expected_loss(*action, prior))
+    }
+
     /// The "balanced" default loss matrix.
+    ///
+    /// Calibrated to preserve strict preset monotonicity (`permissive <= balanced <= conservative`
+    /// on `L(Allow, Unknown)`) so genuinely benign executions under both `Posterior::default_prior()`
+    /// and standard `EngineCoreCaps` capability breadth select `Allow` directly, while broad-risk
+    /// or anomalous/malicious posteriors still escalate to `Challenge`/`Sandbox`/`Suspend`/`Quarantine`.
     pub fn balanced() -> Self {
         Self::new(
             "balanced-v1",
@@ -190,7 +218,7 @@ impl LossMatrix {
                 le(ContainmentAction::Allow, RiskState::Benign, 0),
                 le(ContainmentAction::Allow, RiskState::Anomalous, 20_000_000), // 20.0
                 le(ContainmentAction::Allow, RiskState::Malicious, 100_000_000), // 100.0
-                le(ContainmentAction::Allow, RiskState::Unknown, 10_000_000),   // 10.0
+                le(ContainmentAction::Allow, RiskState::Unknown, 4_000_000),    // 4.0
                 // Challenge
                 le(ContainmentAction::Challenge, RiskState::Benign, 2_000_000), // 2.0
                 le(
@@ -3821,5 +3849,41 @@ mod tests {
         let anomaly_bal = balanced.select(&map_benign_anomaly);
         assert_eq!(anomaly_cons.action, ContainmentAction::Sandbox);
         assert!(anomaly_cons.action.severity() >= anomaly_bal.action.severity());
+    }
+
+    #[test]
+    fn all_preset_matrices_are_prior_allow_coherent_and_monotone_rc_1210_2() {
+        let prior = Posterior::default_prior();
+        let permissive = LossMatrix::permissive();
+        let balanced = LossMatrix::balanced();
+        let conservative = LossMatrix::conservative();
+
+        assert!(permissive.is_prior_allow_coherent(&prior));
+        assert!(balanced.is_prior_allow_coherent(&prior));
+        assert!(conservative.is_prior_allow_coherent(&prior));
+
+        // Monotonicity on Allow expected loss at the default prior:
+        // permissive (1.40M) < balanced (2.20M) < conservative (2.58M) < Challenge (2.90M).
+        let e_perm = permissive.expected_loss(ContainmentAction::Allow, &prior);
+        let e_bal = balanced.expected_loss(ContainmentAction::Allow, &prior);
+        let e_cons = conservative.expected_loss(ContainmentAction::Allow, &prior);
+        assert_eq!(e_bal, 2_200_000);
+        assert!(e_perm < e_bal && e_bal < e_cons);
+
+        // Standard benign `frankenctl run` posterior under EngineCoreCaps (7 capabilities):
+        // p = (810491, 57210, 13110, 119189) -> E_balanced[Allow] = 2_931_956 < E[Challenge] = 3_158_477.
+        let engine_core_benign = Posterior::from_millionths(810_491, 57_210, 13_110, 119_189);
+        let mut bal_selector = ExpectedLossSelector::balanced();
+        let benign_decision = bal_selector.select(&engine_core_benign);
+        assert_eq!(benign_decision.action, ContainmentAction::Allow);
+        assert!(
+            benign_decision.expected_loss_millionths
+                < balanced.expected_loss(ContainmentAction::Challenge, &engine_core_benign)
+        );
+
+        // Broad-risk (11-capability) package must STILL escalate to Challenge.
+        let broad_risk = Posterior::from_millionths(620_000, 120_000, 22_000, 238_000);
+        let broad_decision = bal_selector.select(&broad_risk);
+        assert_eq!(broad_decision.action, ContainmentAction::Challenge);
     }
 }

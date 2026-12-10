@@ -73,6 +73,16 @@ success** — one line, revert, next lever, no retraction narrative.
 
 ---
 
+## CI / Releases / Automation: NEVER GitHub Actions — ONLY `/dsr`
+
+**NEVER use GitHub Actions (`gh` workflow triggers, `.github/workflows/*.yml`, or any GitHub Actions runners) for CI, releases, builds, or ANYTHING ELSE in this project.**
+
+- **ONLY ever use `/dsr`** (Doodlestein Self-hosted Runner / release automation) for CI, multi-platform builds, release packaging, and verification workflows.
+- Do NOT create, edit, enable, trigger (`gh workflow run`), or rely on GitHub Actions workflows for any task.
+- Do NOT propose GitHub Actions workflows in plans, beads, or documentation.
+
+---
+
 ### Toolchain: Rust & Cargo
 
 Use Cargo only.

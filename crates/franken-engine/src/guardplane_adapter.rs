@@ -11,6 +11,7 @@
 //! contexts and stricter operator overrides.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::sync::{Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
@@ -158,6 +159,51 @@ pub struct GuardplaneExtensionContext {
     pub required_capabilities: BTreeSet<String>,
     pub denied_capabilities: BTreeSet<String>,
     pub diagnostics: Vec<GuardplaneDiagnosticRecord>,
+}
+
+/// Explicit, machine-readable scope of live guardplane instrumentation.
+///
+/// Host-effect monitoring is always active; speculative instruction-level hooks
+/// activate when trust is elevated (`Provisional`/`Suspicious`/`Compromised`/`Revoked`),
+/// when an explicit witness/metadata trigger requests them, or when trust metadata is
+/// malformed. Exposing the exact scope prevents silent `Unknown -> host_effects`
+/// ambiguity in CLI run reports and evidence chains.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GuardplaneHookScope {
+    /// Host-effect boundaries monitored; per-instruction speculative hooks inactive.
+    HostEffects,
+    /// Both per-instruction speculative hooks and host-effect boundaries monitored.
+    InstructionsAndHostEffects,
+}
+
+impl GuardplaneHookScope {
+    /// Stable wire/evidence label matching `guardplane_hook_scope` metadata.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::HostEffects => "host_effects",
+            Self::InstructionsAndHostEffects => "instructions_and_host_effects",
+        }
+    }
+}
+
+impl fmt::Display for GuardplaneHookScope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl GuardplaneExtensionContext {
+    /// Explicit machine-readable guardplane instrumentation scope for this context.
+    #[must_use]
+    pub fn hook_scope(&self) -> GuardplaneHookScope {
+        if self.instruction_hooks_enabled() {
+            GuardplaneHookScope::InstructionsAndHostEffects
+        } else {
+            GuardplaneHookScope::HostEffects
+        }
+    }
 }
 
 impl GuardplaneExtensionContext {

@@ -526,6 +526,11 @@ pub struct FullCapsHandler {
     host_io: Option<Arc<dyn HostIoProvider>>,
     host_io_recorder: Option<Arc<dyn HostIoRecorder>>,
     host_effect_journal: Option<Arc<InMemoryHostEffectJournal>>,
+    /// When `Some`, restricts this handler's advertised and enforced
+    /// capabilities to the exact granted subset (still excluding
+    /// `ProcessSpawn`, which remains isolated in `ProcessSpawnHandler`).
+    /// When `None`, preserves the full ordinary `FullCaps` capability surface.
+    granted_capabilities: Option<BTreeSet<RuntimeCapability>>,
 }
 
 impl FullCapsHandler {
@@ -542,6 +547,7 @@ impl FullCapsHandler {
             host_io: Some(provider),
             host_io_recorder: None,
             host_effect_journal: None,
+            granted_capabilities: None,
         }
     }
 
@@ -555,6 +561,7 @@ impl FullCapsHandler {
             host_io: Some(provider),
             host_io_recorder: Some(recorder),
             host_effect_journal: None,
+            granted_capabilities: None,
         }
     }
 
@@ -571,6 +578,32 @@ impl FullCapsHandler {
             host_io,
             host_io_recorder,
             host_effect_journal,
+            granted_capabilities: None,
+        }
+    }
+
+    /// Construct a host-I/O handler restricted to the caller's exact granted
+    /// capability set (never silently widening to `CapabilityProfile::full()`).
+    ///
+    /// `ProcessSpawn` is stripped even if present in `granted_capabilities`,
+    /// preserving the separate trust boundary of [`ProcessSpawnHandler`].
+    #[must_use]
+    pub fn with_granted_capabilities_and_effect_providers(
+        granted_capabilities: &BTreeSet<RuntimeCapability>,
+        host_io: Option<Arc<dyn HostIoProvider>>,
+        host_io_recorder: Option<Arc<dyn HostIoRecorder>>,
+        host_effect_journal: Option<Arc<InMemoryHostEffectJournal>>,
+    ) -> Self {
+        let filtered = granted_capabilities
+            .iter()
+            .copied()
+            .filter(|capability| *capability != RuntimeCapability::ProcessSpawn)
+            .collect();
+        Self {
+            host_io,
+            host_io_recorder,
+            host_effect_journal,
+            granted_capabilities: Some(filtered),
         }
     }
 
@@ -1045,12 +1078,19 @@ impl Handler for FullCapsHandler {
     }
 
     fn handle(&self, effect: &dyn ErasedEffect) -> Result<Option<EffectResult>, EffectError> {
-        // FullCaps is permitted to invoke all hostcalls, but `fs:read`,
-        // `fs:write`, and `network` are explicitly denied unless a sandboxed
-        // extension-host provider is installed. `console` and `module` keep
-        // their in-process migration paths. Timer effects fail closed until an
-        // interpreter-owned event-loop provider is explicitly installed; this
-        // handler cannot manufacture a callback-bearing timer.
+        // Defense-in-depth: fail closed inside the handler itself whenever the
+        // effect's required capabilities exceed the handler's granted set.
+        let required = effect.required_capabilities();
+        if !required.is_satisfied_by(&self.provided_capabilities()) {
+            return Err(EffectError::CapabilityDenied { required });
+        }
+        // Ordinary hostcalls (`fs:read`, `fs:write`, `network`, `random:read`,
+        // `env:read`) are explicitly denied unless a sandboxed extension-host
+        // provider is installed AND the handler's capability set satisfies the
+        // effect. `console` and `module` keep their in-process migration paths.
+        // Timer effects fail closed until an interpreter-owned event-loop
+        // provider is explicitly installed; this handler cannot manufacture a
+        // callback-bearing timer.
         match effect.effect_name() {
             "hostcall:console" => {
                 if let Ok(params) = effect.parameters().downcast::<(String, Vec<String>)>() {
@@ -1125,6 +1165,14 @@ impl Handler for FullCapsHandler {
         // Extraordinary process authority is never provided by an ordinary
         // profile handler. It appears only when a ProcessSpawnHandler backed by
         // an explicitly installed provider joins the stack.
+        if let Some(granted) = &self.granted_capabilities {
+            return EffectCapabilities::runtime(
+                granted
+                    .iter()
+                    .copied()
+                    .filter(|capability| *capability != RuntimeCapability::ProcessSpawn),
+            );
+        }
         EffectCapabilities::runtime(
             RuntimeCapability::ALL
                 .iter()
@@ -1562,6 +1610,40 @@ pub fn create_handler_stack_from_profile_with_effect_providers(
     } else {
         create_handler_stack_from_profile(profile)
     };
+    if let Some(provider) = process_spawn {
+        stack.add_handler(Arc::new(ProcessSpawnHandler::new(
+            provider,
+            process_spawn_recorder,
+            host_effect_journal,
+        )));
+    }
+    stack
+}
+
+/// Build a host-I/O handler stack scoped strictly to the caller's live granted
+/// capability set (never widening through `CapabilityProfile::full()`).
+///
+/// The handler stack enforces capability checks independently of any upstream
+/// interpreter check so an ungranted `fs:read`, `fs:write`, `network`,
+/// `random:read`, or `env:read` effect always fails closed with
+/// `EffectError::CapabilityDenied`.
+pub fn create_handler_stack_for_granted_capabilities(
+    granted_capabilities: &BTreeSet<RuntimeCapability>,
+    host_io: Option<Arc<dyn HostIoProvider>>,
+    host_io_recorder: Option<Arc<dyn HostIoRecorder>>,
+    process_spawn: Option<Arc<dyn ProcessSpawnProvider>>,
+    process_spawn_recorder: Option<Arc<dyn ProcessSpawnRecorder>>,
+    host_effect_journal: Option<Arc<InMemoryHostEffectJournal>>,
+) -> HandlerStack {
+    let mut stack = HandlerStack::new();
+    stack.add_handler(Arc::new(
+        FullCapsHandler::with_granted_capabilities_and_effect_providers(
+            granted_capabilities,
+            host_io,
+            host_io_recorder,
+            host_effect_journal.clone(),
+        ),
+    ));
     if let Some(provider) = process_spawn {
         stack.add_handler(Arc::new(ProcessSpawnHandler::new(
             provider,

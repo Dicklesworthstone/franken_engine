@@ -5552,22 +5552,15 @@ impl InterpreterCore {
         let provider = self.host_io.clone().ok_or(())?;
         let byte_len = u64::try_from(byte_len).map_err(|_| ())?;
         let effect = create_random_read_effect(byte_len);
-        let mut stack = if self.host_effect_journal.is_some() {
-            create_handler_stack_from_profile_with_effect_providers(
-                &CapabilityProfile::full(),
-                Some(provider),
-                self.host_io_recorder.clone(),
-                self.process_spawn.clone(),
-                None,
-                self.host_effect_journal.clone(),
-            )
-        } else {
-            create_handler_stack_from_profile_with_host_io(
-                &CapabilityProfile::full(),
-                provider,
-                self.host_io_recorder.clone(),
-            )
-        };
+        let effective_caps = self.effective_granted_capabilities();
+        let mut stack = create_handler_stack_for_granted_capabilities(
+            &effective_caps,
+            Some(provider),
+            self.host_io_recorder.clone(),
+            self.process_spawn.clone(),
+            None,
+            self.host_effect_journal.clone(),
+        );
         let result = stack.handle_effect(effect.as_ref()).map_err(|_| ())?;
         let bytes = result.downcast::<Vec<u8>>().map_err(|_| ())?;
         (bytes.len() == usize::try_from(byte_len).map_err(|_| ())?)
@@ -5609,8 +5602,9 @@ impl InterpreterCore {
         validate_environment_name(name).map_err(|_| denied())?;
         let provider = self.host_io.clone().ok_or_else(denied)?;
         let effect = create_env_read_effect(name.to_string());
-        let mut stack = create_handler_stack_from_profile_with_effect_providers(
-            &CapabilityProfile::full(),
+        let effective_caps = self.effective_granted_capabilities();
+        let mut stack = create_handler_stack_for_granted_capabilities(
+            &effective_caps,
             Some(provider),
             self.host_io_recorder.clone(),
             self.process_spawn.clone(),

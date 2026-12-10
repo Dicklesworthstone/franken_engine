@@ -9966,6 +9966,23 @@ impl InterpreterCore {
 
     /// Cached/pruned grants and generated-code grant restoration only describe
     /// the original authority. A live sandbox is an independent intersection.
+    pub(super) fn effective_granted_capabilities(&self) -> BTreeSet<RuntimeCapability> {
+        if self.active_sandbox.get().is_some() {
+            self.config
+                .granted_capabilities
+                .iter()
+                .copied()
+                .filter(|capability| {
+                    self.config
+                        .sandbox_policy
+                        .allows_runtime_capability(*capability)
+                })
+                .collect()
+        } else {
+            self.config.granted_capabilities.clone()
+        }
+    }
+
     pub(super) fn sandbox_allows_hostcall(&self, tag: &str) -> bool {
         self.active_sandbox.get().is_none()
             || match classify_hostcall_capability(tag) {

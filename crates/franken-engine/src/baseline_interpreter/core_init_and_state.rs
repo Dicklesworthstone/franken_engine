@@ -4014,26 +4014,19 @@ impl InterpreterCore {
         {
             return Err(InterpreterError::Cancelled);
         }
-        // Build a Full handler stack backed by the provider (+ recorder) for this
-        // dispatch. Full grants all capabilities so the stack's gate never
-        // re-denies what the interpreter already authorized; the provider performs
-        // the real, capability-checked effect and the recorder logs it.
-        let mut stack = if self.host_effect_journal.is_some() {
-            create_handler_stack_from_profile_with_effect_providers(
-                &CapabilityProfile::full(),
-                Some(provider),
-                self.host_io_recorder.clone(),
-                self.process_spawn.clone(),
-                None,
-                self.host_effect_journal.clone(),
-            )
-        } else {
-            create_handler_stack_from_profile_with_host_io(
-                &CapabilityProfile::full(),
-                provider,
-                self.host_io_recorder.clone(),
-            )
-        };
+        // Build a handler stack scoped strictly to this execution's live
+        // effective capabilities (intersected with any active sandbox policy)
+        // so the algebraic-effects boundary enforces least-authority
+        // independently of upstream interpreter checks.
+        let effective_caps = self.effective_granted_capabilities();
+        let mut stack = create_handler_stack_for_granted_capabilities(
+            &effective_caps,
+            Some(provider),
+            self.host_io_recorder.clone(),
+            self.process_spawn.clone(),
+            None,
+            self.host_effect_journal.clone(),
+        );
         let outcome = stack.handle_effect(effect.as_ref());
         // The provider and journal have already settled the irreversible effect
         // prefix. Cancellation is a host fault, not a catchable filesystem error
@@ -4203,7 +4196,7 @@ impl InterpreterCore {
     ///   the writable-stream body has been accumulated via `req.write`/`req.end`.
     ///
     /// Both routes therefore frame the identical wire request, run it through the
-    /// same `CapabilityProfile::full()` handler stack backed by the sandboxed
+    /// same capability-scoped handler stack backed by the sandboxed
     /// provider (the franken_node SSRF gate, when installed) and the recorder, and
     /// record the same signed `EffectReceipt` in the host-effect transcript — so a
     /// POST-with-body sent via `req.write` is recorded with byte-for-byte the same
@@ -4261,22 +4254,15 @@ impl InterpreterCore {
             return Ok(NetworkRequestOutcome::Unavailable);
         };
         let effect = create_network_effect(url, method, headers, body);
-        let mut stack = if self.host_effect_journal.is_some() {
-            create_handler_stack_from_profile_with_effect_providers(
-                &CapabilityProfile::full(),
-                Some(provider),
-                self.host_io_recorder.clone(),
-                self.process_spawn.clone(),
-                None,
-                self.host_effect_journal.clone(),
-            )
-        } else {
-            create_handler_stack_from_profile_with_host_io(
-                &CapabilityProfile::full(),
-                provider,
-                self.host_io_recorder.clone(),
-            )
-        };
+        let effective_caps = self.effective_granted_capabilities();
+        let mut stack = create_handler_stack_for_granted_capabilities(
+            &effective_caps,
+            Some(provider),
+            self.host_io_recorder.clone(),
+            self.process_spawn.clone(),
+            None,
+            self.host_effect_journal.clone(),
+        );
         let outcome = stack.handle_effect(effect.as_ref());
         if self
             .config

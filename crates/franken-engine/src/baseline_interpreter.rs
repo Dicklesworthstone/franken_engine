@@ -171,8 +171,8 @@ use crate::hash_tiers::ContentHash;
 use crate::hostcall_effects_migration::{
     InterpreterTimerOutcome, InterpreterTimerRequest, PROCESS_SPAWN_EXECUTABLE_NOT_FOUND_CODE,
     TimerEffectAuthority, TimerEffectPermit, TimerOperation, create_env_read_effect,
-    create_fs_effect, create_handler_stack_from_profile_with_effect_providers,
-    create_handler_stack_from_profile_with_host_io, create_interpreter_timer_effect,
+    create_fs_effect, create_handler_stack_for_granted_capabilities,
+    create_handler_stack_from_profile_with_effect_providers, create_interpreter_timer_effect,
     create_interpreter_timer_handler_stack, create_network_effect, create_network_host_io_request,
     create_process_spawn_effect, create_random_read_effect,
 };

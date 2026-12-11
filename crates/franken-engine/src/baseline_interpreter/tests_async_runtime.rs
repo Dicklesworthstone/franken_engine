@@ -15800,13 +15800,13 @@ fn test262_script_realm_lexicals_keep_exact_memory_accounting_across_writes_and_
         "script_realm_lexicals string writes must stay memory-accounting exact"
     );
 
-    core.reset_realm_retained_stores()
+    core.rotate_generated_function_realm()
         .expect("realm reset releases script_realm_lexicals cleanly");
     assert!(core.script_realm_lexicals.is_empty());
     assert_eq!(
         core.estimated_memory_bytes(),
         core.recompute_estimated_memory_bytes(),
-        "reset_realm_retained_stores must release cold_cells holds without drift"
+        "rotate_generated_function_realm must release cold_cells holds without drift"
     );
 }
 

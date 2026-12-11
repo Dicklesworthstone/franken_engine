@@ -9190,6 +9190,7 @@ impl InterpreterCore {
 
     /// Execute the Test262 harness Scripts in the entry realm before linking
     /// or executing the guest. Every Script owns its program and register frame.
+    #[cfg(test)]
     pub(super) fn execute_ephemeral_with_test262_setup(
         &mut self,
         module: &Ir3Module,

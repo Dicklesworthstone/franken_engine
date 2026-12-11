@@ -3,6 +3,11 @@
   "bead_id": "bd-cixqu.5.4",
   "track": "E",
   "claim": "FE-CLAIM-010",
+  "plan_section_14_scope": {
+    "this_contract_scope": "general_js_server_and_tooling_v1 (6 workload classes, 20 member workloads)",
+    "normative_plan_section_14_suite": "Extension-Heavy Benchmark Suite v1.0 (5 families: boot-storm, capability-churn, mixed-cpu-io-agent-mesh, reload-revoke-churn, adversarial-noise-under-load x 3 scales S/M/L = 15 cells)",
+    "reconciliation_note": "This v1 weight contract governs general-JS Node/Bun geometric-mean scoring; promoting PLAN Section 14's extension-heavy >= 3.0x claim additionally requires measured Section 14.1 extension-heavy cells with behavior-equivalence and repro.lock (bd-rc-2026-12-10-epic-jjbob.5). Synthetic test fixtures (e.g. throughput_disruptive_floor_metric_input_v1.json) are never measured runtime throughput."
+  },
   "rationale": "Workload-class weights for the throughput denominator S_B = exp(sum_i w_i * ln(r_i)), where r_i = throughput_franken_i / throughput_baseline_i over equivalence-passing workloads. Weights are assigned per workload CLASS (not per hand-picked workload) to reflect the relative prevalence of each class in representative real-world Node/Bun server-side and tooling workloads. Within a class, the class weight is split equally across the member workloads that are actually admitted (equivalence-passing) into the run, and class weights are renormalised over the classes that have at least one admitted member so that the per-case weights always sum to 1.0. This makes the score robust to a class being entirely quarantined for a given baseline while keeping the cross-class weighting fixed by policy rather than by per-run cherry-picking.",
   "weight_policy": {
     "normalization": "class weights renormalised over admitted classes; per-class weight split equally across admitted members",

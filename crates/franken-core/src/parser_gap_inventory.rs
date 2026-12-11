@@ -186,7 +186,7 @@ impl ParserGapSiteId {
                 "historically lowered template literals to the static quasi string and discarded interpolation semantics"
             }
             Self::BinaryNonArithmeticAddPlaceholder => {
-                "still lowers comparisons, logical operators, and bitwise operators to an Add IR3 instruction placeholder"
+                "historically lowered comparisons, logical operators, and bitwise operators to an Add IR3 instruction placeholder before dedicated IR3 opcodes were resolved"
             }
             Self::NonIdentifierAssignmentNopPlaceholder => {
                 "historically lowered property and other non-identifier assignments to a Nop placeholder before member-target assignment was resolved to SetProperty"

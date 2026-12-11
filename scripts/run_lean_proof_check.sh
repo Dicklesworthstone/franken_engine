@@ -148,6 +148,9 @@ emit_proof_bundle() {
     PROOF_TIMEOUT_SECONDS="$timeout_seconds" \
     PROOF_INPUT_HASHES_JSON="$input_hashes_json" \
     PROOF_COMMAND="$command_desc" \
+    PROOF_PRIVATE_THEOREM_COUNT="${PROOF_PRIVATE_THEOREM_COUNT:-0}" \
+    PROOF_KERNEL_THM_AUDITED="${PROOF_KERNEL_THM_AUDITED:-${#theorem_ids[@]}}" \
+    PROOF_COMPILER_GEN_THM_AUDITED="${PROOF_COMPILER_GEN_THM_AUDITED:-0}" \
     python3 <<'PY'
 import hashlib
 import json
@@ -163,6 +166,12 @@ except json.JSONDecodeError as exc:
 if not isinstance(input_artifact_hashes, dict):
     print("[lean-runner] PROOF_INPUT_HASHES_JSON must decode to an object", file=sys.stderr)
     sys.exit(2)
+
+private_theorem_count = int(os.environ.get("PROOF_PRIVATE_THEOREM_COUNT", "0"))
+kernel_thm_entries_audited = int(os.environ.get("PROOF_KERNEL_THM_AUDITED", str(len(theorem_ids))))
+compiler_generated_thm_entries_audited = int(
+    os.environ.get("PROOF_COMPILER_GEN_THM_AUDITED", "0")
+)
 
 body = {
     "schema_version": os.environ["PROOF_SCHEMA"],
@@ -181,6 +190,9 @@ body = {
     "command": os.environ["PROOF_COMMAND"],
     "theorem_count": len(theorem_ids),
     "theorem_ids": theorem_ids,
+    "private_hand_written_theorem_count": private_theorem_count,
+    "kernel_thm_entries_audited": kernel_thm_entries_audited,
+    "compiler_generated_thm_entries_audited": compiler_generated_thm_entries_audited,
 }
 
 # The gate's canonical-body recompute (separators=(',', ':'), sort_keys=True)
@@ -267,12 +279,19 @@ PY
 }
 
 #-------------------------------------------------------------------------
-# Kernel-level axiom-closure check + verified theorem extraction:
+# Kernel-level axiom-closure check + hand-written theorem extraction:
 # Imports every built @[default_target] module into Lean's kernel Environment,
 # rejects any module-local custom axiom declarations, runs CollectAxioms
-# on every module-local theorem, and fails closed if any axiom outside
+# on EVERY module-local theorem and definition (including compiler-generated
+# auxiliary lemmas and private helpers), and fails closed if any axiom outside
 # {propext, Classical.choice, Quot.sound} (e.g., sorryAx, Lean.ofReduceBool,
-# Lean.trustCompiler) appears. Emits sorted verified theorem names to stdout.
+# Lean.trustCompiler) appears.
+#
+# To prevent boilerplate theorem-count inflation (RC-1210-3 / jjbob.5),
+# `theorem_ids` / `theorem_count` reports ONLY kernel-verified hand-written
+# public `theorem`/`lemma` declarations extracted from the .lean sources,
+# while separately reporting `private_hand_written_theorem_count`,
+# `kernel_thm_entries_audited`, and `compiler_generated_thm_entries_audited`.
 #-------------------------------------------------------------------------
 verify_lean_axiom_closure_and_extract_theorems() {
     local modules=("$@")
@@ -305,13 +324,15 @@ verify_lean_axiom_closure_and_extract_theorems() {
     lean_src+='  let isTargetMod (idx : ModuleIdx) : Bool := targetIdxs.contains idx'$'\n'
     lean_src+='  let mut customAxioms : Array String := #[]'$'\n'
     lean_src+='  let mut forbiddenUses : Array String := #[]'$'\n'
-    lean_src+='  let mut verifiedTheorems : Array String := #[]'$'\n'
+    lean_src+='  let mut auditedPublicTheorems : Array String := #[]'$'\n'
+    lean_src+='  let mut auditedPrivateTheorems : Array String := #[]'$'\n'
     lean_src+='  for (name, cinfo) in env.constants.map₁.toList do'$'\n'
-    lean_src+='    if name.isInternal then'$'\n'
-    lean_src+='      continue'$'\n'
     lean_src+='    let some modIdx := env.getModuleIdxFor? name'$'\n'
     lean_src+='      | continue'$'\n'
     lean_src+='    if !isTargetMod modIdx then'$'\n'
+    lean_src+='      continue'$'\n'
+    lean_src+='    let isPrivate := isPrivateName name'$'\n'
+    lean_src+='    if name.isInternal && !isPrivate then'$'\n'
     lean_src+='      continue'$'\n'
     lean_src+='    match cinfo with'$'\n'
     lean_src+='    | .axiomInfo _ =>'$'\n'
@@ -328,15 +349,19 @@ verify_lean_axiom_closure_and_extract_theorems() {
     lean_src+='      if !bad.isEmpty then'$'\n'
     lean_src+='        let badStr := ", ".intercalate (bad.map (fun ax => s!"{ax}"))'$'\n'
     lean_src+='        forbiddenUses := forbiddenUses.push s!"{name}: [{badStr}]"'$'\n'
+    lean_src+='      else if isPrivate then'$'\n'
+    lean_src+='        auditedPrivateTheorems := auditedPrivateTheorems.push s!"{privateToUserName name}"'$'\n'
     lean_src+='      else'$'\n'
-    lean_src+='        verifiedTheorems := verifiedTheorems.push s!"{name}"'$'\n'
+    lean_src+='        auditedPublicTheorems := auditedPublicTheorems.push s!"{name}"'$'\n'
     lean_src+='    | _ => pure ()'$'\n'
     lean_src+='  if !customAxioms.isEmpty then'$'\n'
     lean_src+='    throwError s!"custom axiom declaration(s) forbidden: {", ".intercalate customAxioms.toList}"'$'\n'
     lean_src+='  if !forbiddenUses.isEmpty then'$'\n'
     lean_src+='    throwError s!"theorem(s) depend on forbidden axiom(s) (sorryAx/ofReduceBool/custom): {"; ".intercalate forbiddenUses.toList}"'$'\n'
-    lean_src+='  for thm in verifiedTheorems do'$'\n'
-    lean_src+='    IO.println s!"VERIFIED_THM:{thm}"'$'\n'
+    lean_src+='  for thm in auditedPublicTheorems do'$'\n'
+    lean_src+='    IO.println s!"AUDITED_PUBLIC_THM:{thm}"'$'\n'
+    lean_src+='  for thm in auditedPrivateTheorems do'$'\n'
+    lean_src+='    IO.println s!"AUDITED_PRIVATE_THM:{thm}"'$'\n'
 
     local raw_out rc=0
     raw_out="$(cd "$LEAN_PROOFS_DIR" && printf '%s' "$lean_src" | lake env lean --stdin 2>&1)" || rc=$?
@@ -344,7 +369,130 @@ verify_lean_axiom_closure_and_extract_theorems() {
         printf '%s\n' "$raw_out" >&2
         return 2
     fi
-    printf '%s\n' "$raw_out" | grep '^VERIFIED_THM:' | sed 's/^VERIFIED_THM://' | sort -u
+
+    LEAN_INPUT_DIR="$LEAN_PROOFS_DIR" \
+    LEAN_MODULES="$(printf '%s\n' "${modules[@]}")" \
+    LEAN_KERNEL_OUT="$raw_out" \
+    python3 <<'PY'
+import os
+import re
+import sys
+
+root = os.environ["LEAN_INPUT_DIR"]
+mods = [m.strip() for m in os.environ["LEAN_MODULES"].splitlines() if m.strip()]
+raw_out = os.environ["LEAN_KERNEL_OUT"]
+
+audited_public = set()
+audited_private = set()
+for line in raw_out.splitlines():
+    if line.startswith("AUDITED_PUBLIC_THM:"):
+        audited_public.add(line[len("AUDITED_PUBLIC_THM:"):].strip())
+    elif line.startswith("AUDITED_PRIVATE_THM:"):
+        audited_private.add(line[len("AUDITED_PRIVATE_THM:"):].strip())
+
+def strip_comments_and_strings(src: str) -> str:
+    out = []
+    i = 0
+    n = len(src)
+    block = 0
+    in_str = False
+    while i < n:
+        if block > 0:
+            if src[i:i+2] == "/-":
+                block += 1
+                i += 2
+            elif src[i:i+2] == "-/":
+                block -= 1
+                i += 2
+            elif src[i] == "\n":
+                out.append("\n")
+                i += 1
+            else:
+                out.append(" ")
+                i += 1
+        elif in_str:
+            if src[i] == "\\" and i + 1 < n:
+                i += 2
+            elif src[i] == '"':
+                in_str = False
+                i += 1
+            else:
+                i += 1
+        elif src[i:i+2] == "--":
+            while i < n and src[i] != "\n":
+                i += 1
+        elif src[i:i+2] == "/-":
+            block = 1
+            i += 2
+        elif src[i] == '"':
+            in_str = True
+            out.append('""')
+            i += 1
+        else:
+            out.append(src[i])
+            i += 1
+    return "".join(out)
+
+source_public = set()
+source_private = set()
+for mod in mods:
+    path = os.path.join(root, f"{mod}.lean")
+    with open(path, "r", encoding="utf-8") as fh:
+        clean = strip_comments_and_strings(fh.read())
+    ns_stack = []
+    for line in clean.splitlines():
+        s = line.strip()
+        m_ns = re.match(r"^namespace\s+([A-Za-z0-9_.]+)\s*$", s)
+        if m_ns:
+            ns_stack.extend(m_ns.group(1).split("."))
+            continue
+        m_end = re.match(r"^end(?:\s+([A-Za-z0-9_.]+))?\s*$", s)
+        if m_end:
+            if m_end.group(1):
+                parts = m_end.group(1).split(".")
+                if ns_stack[-len(parts):] == parts:
+                    del ns_stack[-len(parts):]
+            elif ns_stack:
+                ns_stack.pop()
+            continue
+        m_thm = re.match(
+            r"^(?P<mods>(?:(?:private|protected|noncomputable|@\[[^\]]+\])\s+)*)"
+            r"(?:theorem|lemma)\s+(?P<name>[A-Za-z_][A-Za-z0-9_'.]*)",
+            s,
+        )
+        if m_thm:
+            name = m_thm.group("name")
+            fq = ".".join(ns_stack + [name]) if ns_stack else name
+            if "private" in m_thm.group("mods").split():
+                source_private.add(fq)
+            else:
+                source_public.add(fq)
+
+missing_public = sorted(source_public - audited_public)
+if missing_public:
+    print(
+        f"[lean-runner] ERROR: source-declared public theorem(s) absent from Lean kernel audit: {missing_public}",
+        file=sys.stderr,
+    )
+    sys.exit(2)
+
+missing_private = sorted(source_private - audited_private)
+if missing_private:
+    print(
+        f"[lean-runner] ERROR: source-declared private theorem(s) absent from Lean kernel audit: {missing_private}",
+        file=sys.stderr,
+    )
+    sys.exit(2)
+
+verified_public = sorted(source_public & audited_public)
+compiler_generated_count = len(audited_public) - len(verified_public)
+
+print(f"META:KERNEL_THM_AUDITED={len(audited_public)}")
+print(f"META:PRIVATE_HAND_WRITTEN={len(source_private)}")
+print(f"META:COMPILER_GENERATED={compiler_generated_count}")
+for thm in verified_public:
+    print(f"VERIFIED_THM:{thm}")
+PY
 }
 
 #-------------------------------------------------------------------------
@@ -509,13 +657,24 @@ log "leanchecker verified all ${#default_target_modules[@]} module(s)"
 
 log "running kernel axiom-closure check (zero sorryAx / custom axioms / native_decide)"
 theorem_ids=()
-while IFS= read -r _theorem_id; do
-    [[ -n "$_theorem_id" ]] && theorem_ids+=("$_theorem_id")
+kernel_thm_audited=0
+private_hand_written=0
+compiler_generated_audited=0
+while IFS= read -r _line; do
+    case "$_line" in
+        META:KERNEL_THM_AUDITED=*) kernel_thm_audited="${_line#META:KERNEL_THM_AUDITED=}" ;;
+        META:PRIVATE_HAND_WRITTEN=*) private_hand_written="${_line#META:PRIVATE_HAND_WRITTEN=}" ;;
+        META:COMPILER_GENERATED=*) compiler_generated_audited="${_line#META:COMPILER_GENERATED=}" ;;
+        VERIFIED_THM:*)
+            _theorem_id="${_line#VERIFIED_THM:}"
+            [[ -n "$_theorem_id" ]] && theorem_ids+=("$_theorem_id")
+            ;;
+    esac
 done < <(verify_lean_axiom_closure_and_extract_theorems "${default_target_modules[@]}")
 if (( ${#theorem_ids[@]} == 0 )); then
-    refuse "kernel axiom-closure check produced 0 verified theorems — refusing to emit empty bundle"
+    refuse "kernel axiom-closure check produced 0 verified hand-written theorems — refusing to emit empty bundle"
 fi
-log "kernel axiom-closure OK: ${#theorem_ids[@]} verified theorem(s) using only standard axioms"
+log "kernel axiom-closure OK: ${#theorem_ids[@]} public + ${private_hand_written} private hand-written theorem(s) (${kernel_thm_audited} total kernel .thmInfo entries audited, ${compiler_generated_audited} compiler-generated)"
 
 log "verifying Lean #eval finite truth vectors"
 
@@ -535,7 +694,7 @@ if [[ -f "$TRUTH_FIXTURE_PATH" ]]; then
     log "verified byte-for-byte parity with ${TRUTH_FIXTURE_PATH}"
 fi
 
-log "found ${#theorem_ids[@]} kernel-verified theorem(s)"
+log "found ${#theorem_ids[@]} kernel-verified public hand-written theorem(s) (+ ${private_hand_written} private; ${kernel_thm_audited} total kernel .thmInfo audited)"
 
 PROOF_PRODUCER_TOOL="lean4" \
 PROOF_PRODUCER_VERSION="$producer_version" \
@@ -543,6 +702,9 @@ PROOF_TIMEOUT_POLICY="$timeout_policy" \
 PROOF_TIMEOUT_SECONDS="$TIMEOUT_SECONDS" \
 PROOF_INPUT_HASHES_JSON="$input_hashes_json" \
 PROOF_COMMAND="$command_desc" \
+PROOF_PRIVATE_THEOREM_COUNT="$private_hand_written" \
+PROOF_KERNEL_THM_AUDITED="$kernel_thm_audited" \
+PROOF_COMPILER_GEN_THM_AUDITED="$compiler_generated_audited" \
 emit_proof_bundle "$proof_out" "proven" "${theorem_ids[@]}"
 log "ci: emitted ${proof_out}"
 log "ci: rerun scripts/run_fe_claim_016_021_promotion_gate.sh ci to recheck"

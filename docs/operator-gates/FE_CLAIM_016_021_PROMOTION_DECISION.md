@@ -66,8 +66,10 @@ committed 6-claim `repro.lock` bundle exists.** Under the G.10 simultaneous
   `ClaimEvidenceSoundness.lean`, `PureExprSemantics.lean`,
   `translation_validation.lean`, and `FleetConvergenceTheorem.lean` — run
   independent `leanchecker` verification across all 9 modules, run kernel
-  `Lean.collectAxioms` closure over `.thmInfo` and `.defnInfo` (581 verified
-  theorems using only standard axioms, zero `sorryAx`/custom axioms/
+  `Lean.collectAxioms` closure over all `.thmInfo` and `.defnInfo` entries (171
+  public + 1 private = 172 hand-written theorems across 581 audited kernel
+  `.thmInfo` entries including 410 compiler-generated auxiliary lemmas excluded
+  from `theorem_count`; zero `sorryAx`/custom axioms/
   `native_decide`/`Lean.ofReduceBool`), verify byte-for-byte `#eval` finite
   truth-vector parity against Rust, and emit a fresh non-fixture
   `artifacts/rgc_theorem_backed_compiler_inputs/FE-CLAIM-016.proof.json`
@@ -175,7 +177,8 @@ To promote FE-CLAIM-016..021 to `observed`:
    `source_module`:
    - 016: **producer landed & verified live** (`./scripts/run_lean_proof_check.sh ci`,
      `franken_lean_proof_producer`, all 9 `@[default_target]` modules,
-     `leanchecker`, 581 kernel-verified theorems); still needs committed
+     `leanchecker`, 171 public + 1 private = 172 kernel-verified hand-written
+     theorems across 581 audited kernel `.thmInfo` entries); still needs committed
      reproducibility bundle + scope alignment for full engine security decisions;
    - 017: **producer landed & verified live** (`franken_translation_validation_producer`,
      6 real JS modules through `IR0->IR3` lowering + all 6 G.6 differential

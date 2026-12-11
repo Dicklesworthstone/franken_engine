@@ -43,13 +43,32 @@ the typed workload-class weight contract exist, but
 `artifacts/benchmark_denominator/` carries no `PublicationGateDecision`
 with a measured `score_vs_node`/`score_vs_bun` at or above 3.0.
 
-The only measured cross-runtime throughput evidence in tree is the
-throughput **disruptive-floor** metric input
-(`tests/fixtures/throughput_disruptive_floor_metric_input_v1.json`),
-which protects against regression below a `0.95x` floor and records
-FrankenEngine at roughly **parity** with Node and Bun (per-scenario
-ratios ≈ 0.95x–1.09x). That is a different, lower bar than the `>= 3.0x`
-publication claim and does **not** support promotion.
+Three distinct benchmark artifacts/contracts exist in tree and MUST NOT be
+conflated (reconciled under `bd-rc-2026-12-10-epic-jjbob.5`):
+
+1. **Historical non-normative June 2026 live bundle**
+   (`docs/perf/e2_denominator_bundle_v1/denominator.json`, expired under its
+   90-day freshness rule on 2026-09-20): records a dirty-worktree, unweighted
+   geometric mean of **`0.000920x` Node** (16 admitted cases) and
+   **`0.000791x` Bun** (13 admitted cases) under asymmetric lifecycles with a
+   correctness-only `repro.lock`. That is the only historical live cross-runtime
+   measurement in tree, and it is far below parity.
+2. **Synthetic disruptive-floor regression fixture**
+   (`crates/franken-engine/tests/fixtures/throughput_disruptive_floor_metric_input_v1.json`):
+   a checked-in **test fixture** (not live measured cross-runtime throughput!)
+   encoding sample ratios of `0.95x–1.09x` to exercise the `0.95x` floor gate
+   schema. It is **not** observed Node/Bun evidence and cannot support either
+   parity or `>= 3.0x` promotion.
+3. **General-JS v1 scoring weights vs. PLAN §14.1 extension-heavy suite**:
+   `docs/benchmark_denominator_weights_v1.json` defines 6 general-JS server/tooling
+   classes (20 workloads) for `frankenctl benchmark score`, whereas
+   `docs/plans/PLAN_TO_CREATE_FRANKEN_ENGINE.md` §14.1 defines the normative
+   Extension-Heavy Benchmark Suite v1.0 (5 extension-heavy families × 3 scale
+   profiles `S`/`M`/`L` = 15 cells: `boot-storm`, `capability-churn`,
+   `mixed-cpu-io-agent-mesh`, `reload-revoke-churn`, `adversarial-noise-under-load`).
+   `v1` weights gate general-JS Node/Bun scoring; promoting the PLAN §14
+   extension-heavy `>= 3.0x` claim additionally requires measured §14.1
+   extension-heavy cells with full behavior-equivalence and `repro.lock`.
 
 Therefore FE-CLAIM-010 correctly remains at `target`, and the gate exits
 `0` because the matrix state (`target`) is consistent with the live S_B

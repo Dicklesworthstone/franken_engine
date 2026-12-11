@@ -1,7 +1,7 @@
 # FE-CLAIM-011 Implementation Status
 
 **Claim:** `>= 10x` reduction in successful red-team host compromise rate versus declared Node/Bun baselines  
-**Owning bead:** `bd-1vwza`  
+**Owning bead:** `bd-0lim8` (live `TARGETED` claim owner in `docs/claim_to_proof_matrix_v1.json`; `docs/red_team_scenario_corpus_v2.json` retains legacy schema anchor `bd-1vwza`)  
 **Public state:** **TARGETED**  
 **Implementation state:** **producer, verifier, and live workflow implemented; current promotion artifact not yet linked**  
 **Machine corpus:** [`red_team_scenario_corpus_v2.json`](red_team_scenario_corpus_v2.json)
@@ -42,8 +42,8 @@ promotion artifact.
 | Scoped aggregate finalizer | Implemented | `scripts/red_team_scenario_corpus_harness.py` enforces proof-class scope, exact corpus identity, replay commands, hash rebinding, and stale-pass overwrite. |
 | Semantic annotator | Implemented | `scripts/annotate_red_team_harness_semantics.py` rejects count-preserving scenario substitution and attack-class remapping. |
 | Rust claim evaluator | Implemented | `franken_red_team_harness_gate` embeds the same JSON contract, validates typed and raw identities, applies the scenario denominator and zero-cell guard, and emits JSON/Markdown verdicts. |
-| Focused CI | Implemented | `.github/workflows/red-team-repeated-trial-gate.yml` runs Python contract drills, receipt/replay tamper drills, rustfmt, and Rust CLI tests on every relevant change. |
-| Live measurement workflow | Implemented | `.github/workflows/red-team-repeated-trial-measurement.yml` pins Node/Bun, builds exact binaries, preserves the corpus contract and logs, uploads evidence even on failure, and enforces the Rust verdict after preservation. |
+| Focused contract gate | Implemented | Run via `/dsr` (never GitHub Actions per `AGENTS.md`) or directly via `python3 scripts/e2e/red_team_scenario_corpus_scope_smoke.py`, `bash scripts/e2e/red_team_repeated_trial_harness_smoke.sh`, and `cargo test --no-default-features -p frankenengine-engine --bin franken_red_team_harness_gate --test red_team_harness_gate_cli`. |
+| Live measurement runner | Implemented | Run via `/dsr` or directly via `scripts/run_bd_28otw_attacker_harness.sh --trials 100` + `franken_red_team_harness_gate` with pinned Node/Bun and candidate binaries, preserving corpus contract, transcripts, logs, and verdicts even on failure. |
 | Current live promotion bundle | **Missing** | No current v2 campaign plus passing `claim_verdict.json` is linked from the authoritative claim matrix. |
 
 ## Metric Semantics
@@ -116,8 +116,7 @@ insufficient repetitions, and a reduction below the guarded threshold.
 
 ### 4. Live campaign
 
-Dispatch `.github/workflows/red-team-repeated-trial-measurement.yml` at the exact
-revision intended for certification. The workflow preserves:
+Run the live measurement harness via `/dsr` (never GitHub Actions per `AGENTS.md`) or directly on the pinned measurement host via `scripts/run_bd_28otw_attacker_harness.sh --trials 100` followed by `franken_red_team_harness_gate` at the exact revision intended for certification. The runner preserves:
 
 - source revision;
 - pinned Node/Bun versions;

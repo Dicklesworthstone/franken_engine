@@ -13684,7 +13684,9 @@ impl InterpreterCore {
                         return Err(match error {
                             crate::lowering_pipeline::LoweringPipelineError::SemanticViolation(
                                 violation,
-                            ) => self.fail_module_with_syntax_error(resolved, violation.to_string()),
+                            ) => {
+                                self.fail_module_with_syntax_error(resolved, violation.to_string())
+                            }
                             error => {
                                 self.fail_module_record(resolved, &error.to_string());
                                 InterpreterError::ModuleLoweringFailed {
@@ -17397,11 +17399,7 @@ impl InterpreterCore {
         // path (`Function(src)`, `new Function(src)`, `.call`, Reflect) ends
         // here, so it reports as a call named "Function"; `u32::MAX` marks
         // "no IR3 function".
-        if let Some(hook) = self
-            .hook
-            .as_ref()
-            .filter(|hook| hook.instruction_hooks_enabled())
-        {
+        if let Some(hook) = self.hook.as_ref().filter(|hook| hook.call_hooks_enabled()) {
             let mut arguments = Vec::with_capacity(args.count as usize);
             for index in 0..args.count {
                 arguments.push(self.builtin_arg(args, index)?.unwrap_or(Value::Undefined));
@@ -19207,7 +19205,10 @@ mod shared_native_program_retention_tests {
                 Arc::clone(&shared)
             })
             .expect_err("a shared allocation still requires the full per-realm memory charge");
-        assert!(matches!(error, InterpreterError::MemoryBudgetExceeded { .. }));
+        assert!(matches!(
+            error,
+            InterpreterError::MemoryBudgetExceeded { .. }
+        ));
         assert!(!retained.get(), "budget refusal precedes Arc retention");
         assert!(
             core.module_state.modules[SPECIFIER]

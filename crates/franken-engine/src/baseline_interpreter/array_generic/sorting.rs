@@ -220,10 +220,11 @@ impl InterpreterCore {
             || self.state_capture_tick.is_some()
             || self.active_generated_function_artifact.is_some()
             || self.effective_call_depth() >= self.config.max_call_depth
-            || self
-                .hook
-                .as_ref()
-                .is_some_and(|hook| hook.instruction_hooks_enabled())
+            || self.hook.as_ref().is_some_and(|hook| {
+                hook.instruction_hooks_enabled()
+                    || hook.call_hooks_enabled()
+                    || hook.allocation_hooks_enabled()
+            })
         {
             return Ok(None);
         }

@@ -2019,8 +2019,7 @@ mod tests {
         let mut stack = HandlerStack::new();
         stack.restrict_runtime_capabilities(&read_only);
         stack.add_handler(Arc::new(
-            TestHandler::new("io")
-                .with_capabilities(EffectCapabilities::runtime(all_io.clone())),
+            TestHandler::new("io").with_capabilities(EffectCapabilities::runtime(all_io.clone())),
         ));
 
         let effect = |capability| TestEffect {
@@ -2030,7 +2029,11 @@ mod tests {
         };
 
         assert_eq!(stack.capabilities().runtime_caps, read_only);
-        assert!(stack.handle_effect(&effect(RuntimeCapability::FsRead)).is_ok());
+        assert!(
+            stack
+                .handle_effect(&effect(RuntimeCapability::FsRead))
+                .is_ok()
+        );
         assert!(matches!(
             stack.handle_effect(&effect(RuntimeCapability::FsWrite)),
             Err(EffectError::CapabilityDenied { .. })
@@ -2040,8 +2043,7 @@ mod tests {
         assert_eq!(stack.capabilities().runtime_caps, read_only);
         assert!(stack.remove_handler("io"));
         stack.add_handler(Arc::new(
-            TestHandler::new("replacement")
-                .with_capabilities(EffectCapabilities::runtime(all_io)),
+            TestHandler::new("replacement").with_capabilities(EffectCapabilities::runtime(all_io)),
         ));
         assert_eq!(stack.capabilities().runtime_caps, read_only);
         assert!(matches!(
@@ -2062,13 +2064,13 @@ mod tests {
         fn make_stack(allowed: [RuntimeCapability; 2]) -> HandlerStack {
             let mut stack = HandlerStack::new();
             stack.restrict_runtime_capabilities(&BTreeSet::from(allowed));
-            stack.add_handler(Arc::new(
-                TestHandler::new("io").with_capabilities(EffectCapabilities::runtime([
+            stack.add_handler(Arc::new(TestHandler::new("io").with_capabilities(
+                EffectCapabilities::runtime([
                     RuntimeCapability::FsRead,
                     RuntimeCapability::FsWrite,
                     RuntimeCapability::NetworkEgress,
-                ])),
-            ));
+                ]),
+            )));
             stack
         }
 
@@ -2091,7 +2093,11 @@ mod tests {
                 value: 7,
                 required_caps: EffectCapabilities::runtime([capability]),
             };
-            assert!(stack.handle_effect(&effect(RuntimeCapability::FsRead)).is_ok());
+            assert!(
+                stack
+                    .handle_effect(&effect(RuntimeCapability::FsRead))
+                    .is_ok()
+            );
             for denied in [RuntimeCapability::FsWrite, RuntimeCapability::NetworkEgress] {
                 assert!(matches!(
                     stack.handle_effect(&effect(denied)),

@@ -228,7 +228,10 @@ fn deferred_process_requests_observe_attenuation_before_journal_or_provider() {
             assert!(fixture.journal.entries().is_empty());
 
             // Compensating cleanup remains available even after attenuation.
-            fixture.core.cleanup_process_handle("fixture-child").unwrap();
+            fixture
+                .core
+                .cleanup_process_handle("fixture-child")
+                .unwrap();
             assert_eq!(*fixture.provider.cleanup_count.lock().unwrap(), 1);
         }
     }

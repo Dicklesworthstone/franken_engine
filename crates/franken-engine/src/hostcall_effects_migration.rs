@@ -4046,7 +4046,11 @@ mod tests {
             ));
         }
         assert!(!root.path().join("forbidden.txt").exists());
-        assert_eq!(recorder.entries().len(), 1, "denials precede provider entry");
+        assert_eq!(
+            recorder.entries().len(),
+            1,
+            "denials precede provider entry"
+        );
     }
 
     #[test]

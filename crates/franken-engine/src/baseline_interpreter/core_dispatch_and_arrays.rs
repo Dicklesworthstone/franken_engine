@@ -10098,11 +10098,7 @@ impl InterpreterCore {
         function_index: u32,
         args: &[Value],
     ) -> Result<(), InterpreterError> {
-        let Some(hook) = self
-            .hook
-            .as_ref()
-            .filter(|hook| hook.instruction_hooks_enabled())
-        else {
+        let Some(hook) = self.hook.as_ref().filter(|hook| hook.call_hooks_enabled()) else {
             return Ok(());
         };
         let ctx = self.hook_context(module);
@@ -10580,7 +10576,7 @@ impl InterpreterCore {
             && let Some(hook) = self
                 .hook
                 .as_ref()
-                .filter(|hook| hook.instruction_hooks_enabled())
+                .filter(|hook| hook.allocation_hooks_enabled())
         {
             let ctx = self.hook_context(module);
             self.enforce_hook_action(hook.pre_allocation(&ctx, kind, size_hint))?;

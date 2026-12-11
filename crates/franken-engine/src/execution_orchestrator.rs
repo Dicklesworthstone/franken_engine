@@ -1548,7 +1548,8 @@ pub struct OrchestratorResult {
 
 impl OrchestratorResult {
     /// Return the signed guardplane hook scope recorded for this run
-    /// (`"host_effects"` or `"instructions_and_host_effects"`), if present.
+    /// (host effects, bounded call/allocation tripwires, or full instructions),
+    /// if present.
     #[must_use]
     pub fn guardplane_hook_scope(&self) -> Option<&str> {
         self.evidence_entries.iter().rev().find_map(|entry| {
@@ -1944,7 +1945,8 @@ struct GuardplaneHookReport {
     summary: GuardplaneExecutionSummary,
     decisions: Vec<GuardplaneDecisionRecord>,
     signal_latencies: Vec<GuardplaneSignalLatencyRecord>,
-    instruction_hooks_enabled: bool,
+    hook_scope: GuardplaneHookScope,
+    tripwire_stats: Option<crate::guardplane_adapter::GuardplaneTripwireStats>,
 }
 
 #[derive(Debug, Clone)]
@@ -6685,7 +6687,8 @@ impl ExecutionOrchestrator {
             summary: guardplane_adapter.summary(),
             decisions: guardplane_adapter.decision_records(),
             signal_latencies: guardplane_adapter.signal_latency_records(),
-            instruction_hooks_enabled: guardplane_adapter.instruction_hooks_enabled(),
+            hook_scope: guardplane_adapter.hook_scope(),
+            tripwire_stats: guardplane_adapter.tripwire_stats(),
         };
         Ok((routed, Some(report)))
     }
@@ -6768,11 +6771,14 @@ impl ExecutionOrchestrator {
                 package.metadata.clone(),
             )
         };
-        let instruction_hooks_enabled = context.instruction_hooks_enabled();
-        let constructor = if instruction_hooks_enabled {
-            GuardplaneAdapter::from_runtime_config
-        } else {
-            GuardplaneAdapter::host_effects_from_runtime_config
+        let constructor = match context.hook_scope() {
+            GuardplaneHookScope::InstructionsAndHostEffects => {
+                GuardplaneAdapter::from_runtime_config
+            }
+            GuardplaneHookScope::BudgetedAllocationAndCallTripwires => {
+                GuardplaneAdapter::budgeted_tripwires_from_runtime_config
+            }
+            GuardplaneHookScope::HostEffects => GuardplaneAdapter::host_effects_from_runtime_config,
         };
         Arc::new(constructor(
             context,
@@ -7539,16 +7545,21 @@ impl ExecutionOrchestrator {
         }
         if let Some(summary) = guardplane_summary {
             builder = builder.meta("guardplane_hook_enabled".to_string(), "true".to_string());
-            let hook_scope =
-                if guardplane_report.is_some_and(|report| report.instruction_hooks_enabled) {
-                    GuardplaneHookScope::InstructionsAndHostEffects
-                } else {
-                    GuardplaneHookScope::HostEffects
-                };
+            let hook_scope = guardplane_report
+                .map_or(GuardplaneHookScope::HostEffects, |report| report.hook_scope);
             builder = builder.meta(
                 "guardplane_hook_scope".to_string(),
                 hook_scope.as_str().to_string(),
             );
+            if let Some(stats) = guardplane_report.and_then(|report| report.tripwire_stats) {
+                for (key, count) in [
+                    ("guardplane_tripwire_calls", stats.calls),
+                    ("guardplane_tripwire_allocations", stats.allocations),
+                    ("guardplane_tripwire_observations", stats.observations),
+                ] {
+                    builder = builder.meta(key.to_string(), count.to_string());
+                }
+            }
             builder = builder.meta(
                 "guardplane_hook_decisions".to_string(),
                 summary.decision_count.to_string(),
@@ -7592,12 +7603,14 @@ impl ExecutionOrchestrator {
             if let Some(posterior) = &summary.last_posterior {
                 builder = builder.witness(Witness {
                     witness_id: format!("{trace_id}:guardplane"),
-                    witness_type: if guardplane_report
-                        .is_some_and(|report| report.instruction_hooks_enabled)
-                    {
-                        "guardplane_instruction_risk"
-                    } else {
-                        "guardplane_host_effect_risk"
+                    witness_type: match hook_scope {
+                        GuardplaneHookScope::InstructionsAndHostEffects => {
+                            "guardplane_instruction_risk"
+                        }
+                        GuardplaneHookScope::BudgetedAllocationAndCallTripwires => {
+                            "guardplane_tripwire_risk"
+                        }
+                        GuardplaneHookScope::HostEffects => "guardplane_host_effect_risk",
                     }
                     .to_string(),
                     value: format!(

@@ -159,9 +159,8 @@ use frankenengine_extension_host::process_spawn::{
 use crate::algebraic_effects::{EffectError, HandlerFailurePayload};
 use crate::ast::ParseGoal;
 use crate::capability::{
-    APPLY_HOSTCALL_TARGET_PREFIX, HostcallDispatchBinding, HostcallResultContract, RuntimeCapability,
-    hostcall_registry_row, hostcall_result_contract,
-    is_language_operation_tag,
+    APPLY_HOSTCALL_TARGET_PREFIX, HostcallDispatchBinding, HostcallResultContract,
+    RuntimeCapability, hostcall_registry_row, hostcall_result_contract, is_language_operation_tag,
 };
 use crate::checkpoint::{
     CancellationToken, CheckpointAction, CheckpointGuard, DensityConfig, LoopSite,
@@ -173,9 +172,8 @@ use crate::hostcall_effects_migration::{
     InterpreterTimerOutcome, InterpreterTimerRequest, PROCESS_SPAWN_EXECUTABLE_NOT_FOUND_CODE,
     TimerEffectAuthority, TimerEffectPermit, TimerOperation, create_env_read_effect,
     create_fs_effect, create_handler_stack_for_granted_capabilities,
-    create_interpreter_timer_effect,
-    create_interpreter_timer_handler_stack, create_network_effect, create_network_host_io_request,
-    create_process_spawn_effect, create_random_read_effect,
+    create_interpreter_timer_effect, create_interpreter_timer_handler_stack, create_network_effect,
+    create_network_host_io_request, create_process_spawn_effect, create_random_read_effect,
 };
 use crate::hostcall_telemetry::{
     FlowLabel, HostcallResult as TelemetryHostcallResult, HostcallType as TelemetryHostcallType,
@@ -15758,12 +15756,25 @@ mod evidence_log_signing_key_tests {
 /// already linked static request, the revalidation hooks consult current
 /// policy. Legacy implementations retain their checks through the defaults.
 pub trait InterpreterHook: Send + Sync {
-    /// Whether this hook observes guest instruction activity in addition to
-    /// live hostcall decisions. Existing hooks retain their full contract.
-    /// Effects-only hooks skip instruction callbacks and their legacy key ABI;
-    /// this never suppresses the capability membrane or `pre_hostcall`.
+    /// Whether this hook observes the full instruction surface, including
+    /// properties and imports, in addition to live hostcall decisions.
+    /// Calls and allocations default to this setting and can opt in separately.
+    /// This never suppresses the capability membrane or `pre_hostcall`.
     fn instruction_hooks_enabled(&self) -> bool {
         true
+    }
+
+    /// Whether calls require observation. A hook may monitor calls and
+    /// allocations without opting into property/import instrumentation.
+    /// Optimized execution must not bypass an enabled observer.
+    fn call_hooks_enabled(&self) -> bool {
+        self.instruction_hooks_enabled()
+    }
+
+    /// Whether guest allocations require observation. Host-effect admission
+    /// and the heap capability check remain unconditional.
+    fn allocation_hooks_enabled(&self) -> bool {
+        self.instruction_hooks_enabled()
     }
 
     /// Frozen compatibility callback for well-formed string property keys.

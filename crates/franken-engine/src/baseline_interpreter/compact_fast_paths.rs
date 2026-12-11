@@ -20,14 +20,14 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use crate::deterministic_replay::DeterministicEventWitness;
+use crate::deterministic_replay::{DeterministicEventWitness, WitnessMode};
 use crate::ir_contract::Ir3Instruction;
 use crate::js_string::JsString;
 
 use super::shape_ic::{
     ConstructSiteIc, IpIcSlot, PolyPropEntry, PropertyWitnessWords, ProtoMethodIc,
-    SHAPE_ID_UNVERIFIED, StringProtoMethodIc, fold_own_index_property_found,
-    fold_own_string_property_found, fold_string_property_found_at_depth,
+    SHAPE_ID_UNVERIFIED, StringProtoMethodIc, fold_own_index_property_found_mode,
+    fold_own_string_property_found_mode, fold_string_property_found_at_depth_mode,
 };
 use super::{
     BuiltinFunctionKind, CallFrame, CatchFrame, ClosureMethodMetadata, ClosureSideTable,
@@ -1830,7 +1830,8 @@ impl InterpreterCore {
             return None;
         }
         let &(slot, writable) = meta.key_slots.get(name)?;
-        let witness = PropertyWitnessWords::for_own_string(name, global_id);
+        let witness =
+            PropertyWitnessWords::for_own_string_mode(self.config.witness_mode, name, global_id);
         Some(IpIcSlot::GlobalName {
             global_id,
             global_shape_id,
@@ -1870,7 +1871,11 @@ impl InterpreterCore {
                     key: key.clone(),
                     slot: prop_slot_u32,
                     last_obj_id: object_id,
-                    witness: PropertyWitnessWords::for_own_string(key_str, object_id),
+                    witness: PropertyWitnessWords::for_own_string_mode(
+                        self.config.witness_mode,
+                        key_str,
+                        object_id,
+                    ),
                 };
             }
             IpIcSlot::PropRead {
@@ -1882,7 +1887,11 @@ impl InterpreterCore {
             } => {
                 if *prev_shape == shape_id && prev_key == key {
                     *last_obj_id = object_id;
-                    *witness = PropertyWitnessWords::for_own_string(key_str, object_id);
+                    *witness = PropertyWitnessWords::for_own_string_mode(
+                        self.config.witness_mode,
+                        key_str,
+                        object_id,
+                    );
                 } else {
                     let existing = PolyPropEntry {
                         shape_id: *prev_shape,
@@ -1916,7 +1925,11 @@ impl InterpreterCore {
                     key: key.clone(),
                     slot: prop_slot_u32,
                     last_obj_id: object_id,
-                    witness: PropertyWitnessWords::for_own_string(key_str, object_id),
+                    witness: PropertyWitnessWords::for_own_string_mode(
+                        self.config.witness_mode,
+                        key_str,
+                        object_id,
+                    ),
                 };
             }
         }
@@ -2013,7 +2026,12 @@ impl InterpreterCore {
             if !cacheable {
                 return None;
             }
-            let witness = PropertyWitnessWords::for_string_at_depth(key_str, proto_id, 1);
+            let witness = PropertyWitnessWords::for_string_at_depth_mode(
+                self.config.witness_mode,
+                key_str,
+                proto_id,
+                1,
+            );
             *current_slot = IpIcSlot::ProtoMethod(Box::new(ProtoMethodIc {
                 receiver_shape_id,
                 receiver_proto,
@@ -2036,7 +2054,12 @@ impl InterpreterCore {
             } else {
                 Self::array_prototype_method(key_str).map(Value::BuiltinFunction)?
             };
-            let witness = PropertyWitnessWords::for_string_at_depth(key_str, object_id, 1);
+            let witness = PropertyWitnessWords::for_string_at_depth_mode(
+                self.config.witness_mode,
+                key_str,
+                object_id,
+                1,
+            );
             *current_slot = IpIcSlot::ProtoMethod(Box::new(ProtoMethodIc {
                 receiver_shape_id,
                 receiver_proto: None,
@@ -2107,7 +2130,12 @@ impl InterpreterCore {
             if !cacheable {
                 return None;
             }
-            let witness = PropertyWitnessWords::for_string_at_depth(key_str, proto_id, 0);
+            let witness = PropertyWitnessWords::for_string_at_depth_mode(
+                self.config.witness_mode,
+                key_str,
+                proto_id,
+                0,
+            );
             *current_slot = IpIcSlot::StringProtoMethod(Box::new(StringProtoMethodIc {
                 key: key.clone(),
                 proto_id: Some(proto_id),
@@ -2737,7 +2765,7 @@ impl InterpreterCore {
             .get(key.gid.0 as usize)
             .and_then(|obj| obj.properties.get_ordinary_slot(slot))
             .and_then(copy_fast_value)?;
-        witness.fold_into(read_witness);
+        witness.fold_into_mode(self.config.witness_mode, read_witness);
         *ic_slot = populated;
         Some(val)
     }
@@ -2807,16 +2835,22 @@ impl InterpreterCore {
                 .and_then(|o| o.properties.get_ordinary_slot(prop_slot))
                 .and_then(|v| copy_public_prop_value(v, &self.closure_method_metadata))?;
             if let Some(k) = key_owned.as_str() {
-                fold_own_string_property_found(read_witness, k, oid);
+                fold_own_string_property_found_mode(self.config.witness_mode, read_witness, k, oid);
             }
             Some(val)
         } else if let Some(val) = self.populate_proto_method_ic(ic_slot, oid, &key_owned) {
             if let IpIcSlot::ProtoMethod(ref pm) = *ic_slot
                 && let Some(ref w) = pm.witness
             {
-                w.fold_into(read_witness);
+                w.fold_into_mode(self.config.witness_mode, read_witness);
             } else if let Some(k) = key_owned.as_str() {
-                fold_string_property_found_at_depth(read_witness, k, oid, 1);
+                fold_string_property_found_at_depth_mode(
+                    self.config.witness_mode,
+                    read_witness,
+                    k,
+                    oid,
+                    1,
+                );
             }
             Some(val)
         } else {
@@ -3058,6 +3092,7 @@ impl InterpreterCore {
         let mut max_reg_written_end = self.register_dirty_end;
         let mut reg_dirty_lowered = false;
         let mut est_mem = self.estimated_memory_bytes;
+        let witness_mode = self.config.witness_mode;
         let mut det_witness = self.nondeterminism_trace.deterministic_witness;
         let mut reg_bytes_released = 0u64;
         let mut reg_bytes_added = 0u64;
@@ -3572,7 +3607,7 @@ impl InterpreterCore {
                                 && let Some(v) = obj.properties.get_ordinary_slot(*slot)
                             {
                                 if write_scalar_from_ref!(dst, v) {
-                                    witness.fold_into(&mut det_witness);
+                                    witness.fold_into_mode(witness_mode, &mut det_witness);
                                     // Global LoadName = 1 dispatch + 2 reflect_observe_selected_property ticks.
                                     exec_ticks += 3;
                                     extra_exec_ticks += 2;
@@ -3580,7 +3615,7 @@ impl InterpreterCore {
                                     continue;
                                 }
                                 if let Some(val) = copy_fast_value(v) {
-                                    witness.fold_into(&mut read_witness);
+                                    witness.fold_into_mode(witness_mode, &mut read_witness);
                                     Some(val)
                                 } else {
                                     None
@@ -4456,28 +4491,40 @@ impl InterpreterCore {
                                     {
                                         if write_public_prop_scalar_from_ref!(dst, v, closure_meta)
                                         {
-                                            if *last_obj_id == oid {
-                                                witness.fold_into(&mut det_witness);
-                                            } else if let Some(k) = key.as_str() {
-                                                fold_own_string_property_found(
-                                                    &mut det_witness,
-                                                    k,
-                                                    oid,
-                                                );
+                                            if witness_mode != WitnessMode::BoundaryOnly {
+                                                if *last_obj_id == oid {
+                                                    witness.fold_into_mode(
+                                                        witness_mode,
+                                                        &mut det_witness,
+                                                    );
+                                                } else if let Some(k) = key.as_str() {
+                                                    fold_own_string_property_found_mode(
+                                                        witness_mode,
+                                                        &mut det_witness,
+                                                        k,
+                                                        oid,
+                                                    );
+                                                }
                                             }
                                             exec_ticks += 1;
                                             ip += 1;
                                             continue;
                                         }
                                         if let Some(val) = copy_public_prop_value(v, closure_meta) {
-                                            if *last_obj_id == oid {
-                                                witness.fold_into(&mut read_witness);
-                                            } else if let Some(k) = key.as_str() {
-                                                fold_own_string_property_found(
-                                                    &mut read_witness,
-                                                    k,
-                                                    oid,
-                                                );
+                                            if witness_mode != WitnessMode::BoundaryOnly {
+                                                if *last_obj_id == oid {
+                                                    witness.fold_into_mode(
+                                                        witness_mode,
+                                                        &mut read_witness,
+                                                    );
+                                                } else if let Some(k) = key.as_str() {
+                                                    fold_own_string_property_found_mode(
+                                                        witness_mode,
+                                                        &mut read_witness,
+                                                        k,
+                                                        oid,
+                                                    );
+                                                }
                                             }
                                             Some(val)
                                         } else {
@@ -4496,8 +4543,11 @@ impl InterpreterCore {
                                     {
                                         if write_public_prop_scalar_from_ref!(dst, v, closure_meta)
                                         {
-                                            if let Some(k) = entry.key.as_str() {
-                                                fold_own_string_property_found(
+                                            if witness_mode != WitnessMode::BoundaryOnly
+                                                && let Some(k) = entry.key.as_str()
+                                            {
+                                                fold_own_string_property_found_mode(
+                                                    witness_mode,
                                                     &mut det_witness,
                                                     k,
                                                     oid,
@@ -4508,8 +4558,11 @@ impl InterpreterCore {
                                             continue;
                                         }
                                         if let Some(val) = copy_public_prop_value(v, closure_meta) {
-                                            if let Some(k) = entry.key.as_str() {
-                                                fold_own_string_property_found(
+                                            if witness_mode != WitnessMode::BoundaryOnly
+                                                && let Some(k) = entry.key.as_str()
+                                            {
+                                                fold_own_string_property_found_mode(
+                                                    witness_mode,
                                                     &mut read_witness,
                                                     k,
                                                     oid,
@@ -4614,17 +4667,23 @@ impl InterpreterCore {
                                             None
                                         };
                                         if let Some(opt_new_b) = builtin_hit {
-                                            if let Some(w) = witness
-                                                && (proto_id.is_some() || *last_obj_id == oid)
-                                            {
-                                                w.fold_into(&mut read_witness);
-                                            } else if let Some(k) = key.as_str() {
-                                                fold_string_property_found_at_depth(
-                                                    &mut read_witness,
-                                                    k,
-                                                    oid,
-                                                    1,
-                                                );
+                                            if witness_mode != WitnessMode::BoundaryOnly {
+                                                if let Some(w) = witness
+                                                    && (proto_id.is_some() || *last_obj_id == oid)
+                                                {
+                                                    w.fold_into_mode(
+                                                        witness_mode,
+                                                        &mut read_witness,
+                                                    );
+                                                } else if let Some(k) = key.as_str() {
+                                                    fold_string_property_found_at_depth_mode(
+                                                        witness_mode,
+                                                        &mut read_witness,
+                                                        k,
+                                                        oid,
+                                                        1,
+                                                    );
+                                                }
                                             }
                                             if let Some(new_b) = opt_new_b {
                                                 let phys = base + dst;
@@ -4680,17 +4739,23 @@ impl InterpreterCore {
                                             Some(value.clone())
                                         };
                                         if let Some(resolved_val) = resolved {
-                                            if let Some(w) = witness
-                                                && (proto_id.is_some() || *last_obj_id == oid)
-                                            {
-                                                w.fold_into(&mut read_witness);
-                                            } else if let Some(k) = key.as_str() {
-                                                fold_string_property_found_at_depth(
-                                                    &mut read_witness,
-                                                    k,
-                                                    oid,
-                                                    1,
-                                                );
+                                            if witness_mode != WitnessMode::BoundaryOnly {
+                                                if let Some(w) = witness
+                                                    && (proto_id.is_some() || *last_obj_id == oid)
+                                                {
+                                                    w.fold_into_mode(
+                                                        witness_mode,
+                                                        &mut read_witness,
+                                                    );
+                                                } else if let Some(k) = key.as_str() {
+                                                    fold_string_property_found_at_depth_mode(
+                                                        witness_mode,
+                                                        &mut read_witness,
+                                                        k,
+                                                        oid,
+                                                        1,
+                                                    );
+                                                }
                                             }
                                             Some(resolved_val)
                                         } else {
@@ -4753,39 +4818,58 @@ impl InterpreterCore {
                                         prev_miss_index,
                                         witness,
                                     } => {
-                                        if *last_obj_id == oid && *last_index == idx {
-                                            witness.fold_into(&mut det_witness);
-                                        } else if *prev_miss_obj_id == oid
-                                            && *prev_miss_index == idx
-                                        {
-                                            *last_obj_id = oid;
-                                            *last_index = idx;
-                                            *witness =
-                                                PropertyWitnessWords::for_own_index(idx, oid);
-                                            witness.fold_into(&mut det_witness);
-                                        } else {
-                                            *prev_miss_obj_id = oid;
-                                            *prev_miss_index = idx;
-                                            fold_own_index_property_found(
-                                                &mut det_witness,
-                                                idx,
-                                                oid,
-                                            );
+                                        if witness_mode != WitnessMode::BoundaryOnly {
+                                            if *last_obj_id == oid && *last_index == idx {
+                                                witness
+                                                    .fold_into_mode(witness_mode, &mut det_witness);
+                                            } else if *prev_miss_obj_id == oid
+                                                && *prev_miss_index == idx
+                                            {
+                                                *last_obj_id = oid;
+                                                *last_index = idx;
+                                                *witness = PropertyWitnessWords::for_own_index_mode(
+                                                    witness_mode,
+                                                    idx,
+                                                    oid,
+                                                );
+                                                witness
+                                                    .fold_into_mode(witness_mode, &mut det_witness);
+                                            } else {
+                                                *prev_miss_obj_id = oid;
+                                                *prev_miss_index = idx;
+                                                fold_own_index_property_found_mode(
+                                                    witness_mode,
+                                                    &mut det_witness,
+                                                    idx,
+                                                    oid,
+                                                );
+                                            }
                                         }
                                     }
                                     IpIcSlot::Empty => {
-                                        let witness = PropertyWitnessWords::for_own_index(idx, oid);
-                                        witness.fold_into(&mut det_witness);
-                                        *ic_slot = IpIcSlot::IndexRead {
-                                            last_obj_id: oid,
-                                            last_index: idx,
-                                            prev_miss_obj_id: oid,
-                                            prev_miss_index: idx,
-                                            witness,
-                                        };
+                                        if witness_mode != WitnessMode::BoundaryOnly {
+                                            let witness = PropertyWitnessWords::for_own_index_mode(
+                                                witness_mode,
+                                                idx,
+                                                oid,
+                                            );
+                                            witness.fold_into_mode(witness_mode, &mut det_witness);
+                                            *ic_slot = IpIcSlot::IndexRead {
+                                                last_obj_id: oid,
+                                                last_index: idx,
+                                                prev_miss_obj_id: oid,
+                                                prev_miss_index: idx,
+                                                witness,
+                                            };
+                                        }
                                     }
                                     _ => {
-                                        fold_own_index_property_found(&mut det_witness, idx, oid);
+                                        fold_own_index_property_found_mode(
+                                            witness_mode,
+                                            &mut det_witness,
+                                            idx,
+                                            oid,
+                                        );
                                     }
                                 }
                                 exec_ticks += 1;
@@ -4798,7 +4882,12 @@ impl InterpreterCore {
                             if !write_any_reg!(dst, val) {
                                 break;
                             }
-                            fold_own_index_property_found(&mut read_witness, idx, oid);
+                            fold_own_index_property_found_mode(
+                                witness_mode,
+                                &mut read_witness,
+                                idx,
+                                oid,
+                            );
                             exec_ticks += 1;
                             ip += 1;
                         } else {
@@ -4856,7 +4945,7 @@ impl InterpreterCore {
                                             && let Value::BuiltinFunction(ref b) = *value
                                         {
                                             if let Some(w) = witness {
-                                                w.fold_into(&mut read_witness);
+                                                w.fold_into_mode(witness_mode, &mut read_witness);
                                             }
                                             if !write_builtin_reg_ref!(dst, b) {
                                                 break;
@@ -4892,7 +4981,7 @@ impl InterpreterCore {
                                         };
                                         if let Some(resolved_val) = resolved {
                                             if let Some(w) = witness {
-                                                w.fold_into(&mut read_witness);
+                                                w.fold_into_mode(witness_mode, &mut read_witness);
                                             }
                                             Some(resolved_val)
                                         } else {
@@ -4916,7 +5005,7 @@ impl InterpreterCore {
                                 if let IpIcSlot::StringProtoMethod(ref spm) = *ic_slot
                                     && let Some(ref w) = spm.witness
                                 {
-                                    w.fold_into(&mut read_witness);
+                                    w.fold_into_mode(witness_mode, &mut read_witness);
                                 }
                                 val
                             };

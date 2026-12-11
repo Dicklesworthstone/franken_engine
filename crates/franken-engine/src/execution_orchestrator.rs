@@ -977,6 +977,9 @@ pub struct OrchestratorConfig {
     pub trace_id_prefix: String,
     /// Policy ID for decision context.
     pub policy_id: String,
+    /// Mazurkiewicz causal-cone witness recording policy for pure internal
+    /// property/array resolutions (`RC-1210-5A`).
+    pub witness_mode: crate::deterministic_replay::WitnessMode,
 }
 
 impl Default for OrchestratorConfig {
@@ -998,6 +1001,7 @@ impl Default for OrchestratorConfig {
             auto_size_register_window: false,
             trace_id_prefix: "orch".to_string(),
             policy_id: "default-policy".to_string(),
+            witness_mode: crate::deterministic_replay::WitnessMode::default(),
         }
     }
 }
@@ -6424,7 +6428,15 @@ impl ExecutionOrchestrator {
         quickjs_config.process_argv = self.process_argv.clone();
         quickjs_config.process_shape_read_allowed =
             self.ambient_authority_grant == AmbientAuthorityGrant::TrustedProcessShape;
+        let effective_witness_mode = if self.safe_mode
+            && self.config.witness_mode == crate::deterministic_replay::WitnessMode::BoundaryOnly
+        {
+            crate::deterministic_replay::WitnessMode::CanonicalPropertyResolution
+        } else {
+            self.config.witness_mode
+        };
         quickjs_config.restrict_codegen_to_caller_grants = true;
+        quickjs_config.witness_mode = effective_witness_mode;
         if let Some((root, canonical_root)) = module_root.as_ref() {
             quickjs_config.module_root = Some(root.clone());
             quickjs_config.canonical_module_root = canonical_root.clone();
@@ -6447,6 +6459,7 @@ impl ExecutionOrchestrator {
         v8_config.process_shape_read_allowed =
             self.ambient_authority_grant == AmbientAuthorityGrant::TrustedProcessShape;
         v8_config.restrict_codegen_to_caller_grants = true;
+        v8_config.witness_mode = effective_witness_mode;
         if let Some((root, canonical_root)) = module_root {
             v8_config.module_root = Some(root);
             v8_config.canonical_module_root = canonical_root;

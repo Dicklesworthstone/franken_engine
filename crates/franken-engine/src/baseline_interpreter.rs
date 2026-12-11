@@ -16301,6 +16301,10 @@ pub struct InterpreterConfig {
     /// this trust root (including self-signed attacker receipts) are rejected.
     #[serde(default)]
     pub trusted_declassification_authorizers: Vec<crate::signature_preimage::VerificationKey>,
+    /// Mazurkiewicz causal-cone witness recording policy for pure internal
+    /// property/array resolutions (`RC-1210-5A`).
+    #[serde(default)]
+    pub witness_mode: crate::deterministic_replay::WitnessMode,
 }
 
 impl PartialEq for InterpreterConfig {
@@ -16329,6 +16333,7 @@ impl PartialEq for InterpreterConfig {
             && self.declassification_receipts == other.declassification_receipts
             && self.trusted_declassification_authorizers
                 == other.trusted_declassification_authorizers
+            && self.witness_mode == other.witness_mode
         // Note: cancellation_token is intentionally excluded from comparison
     }
 }
@@ -16361,6 +16366,7 @@ impl InterpreterConfig {
             ifc_flow_policy: None,
             declassification_receipts: Vec::new(),
             trusted_declassification_authorizers: Vec::new(),
+            witness_mode: crate::deterministic_replay::WitnessMode::default(),
             granted_capabilities: BTreeSet::new(),
             sandbox_policy: crate::containment_executor::SandboxPolicy::default(),
             extension_id: None,
@@ -16394,6 +16400,7 @@ impl InterpreterConfig {
             ifc_flow_policy: None,
             declassification_receipts: Vec::new(),
             trusted_declassification_authorizers: Vec::new(),
+            witness_mode: crate::deterministic_replay::WitnessMode::default(),
             granted_capabilities: BTreeSet::new(),
             sandbox_policy: crate::containment_executor::SandboxPolicy::default(),
             extension_id: None,
@@ -16433,6 +16440,7 @@ impl InterpreterConfig {
             ifc_flow_policy: None,
             declassification_receipts: Vec::new(),
             trusted_declassification_authorizers: Vec::new(),
+            witness_mode: crate::deterministic_replay::WitnessMode::default(),
             granted_capabilities: BTreeSet::new(),
             sandbox_policy: crate::containment_executor::SandboxPolicy::default(),
             extension_id: None,
@@ -16472,6 +16480,7 @@ impl InterpreterConfig {
             ifc_flow_policy: None,
             declassification_receipts: Vec::new(),
             trusted_declassification_authorizers: Vec::new(),
+            witness_mode: crate::deterministic_replay::WitnessMode::default(),
             granted_capabilities: BTreeSet::new(),
             sandbox_policy: crate::containment_executor::SandboxPolicy::default(),
             extension_id: None,

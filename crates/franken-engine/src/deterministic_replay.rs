@@ -155,6 +155,60 @@ impl TraceEvent {
     }
 }
 
+/// Mazurkiewicz causal-cone witness recording policy for pure internal
+/// deterministic property/array resolution steps (`RC-1210-5A`).
+///
+/// Boundary/nondeterministic inputs (`nu`: timers, RNG, hostcalls, module
+/// loads, policy/containment transitions) are ALWAYS captured identically in
+/// `NondeterminismTrace::events` regardless of witness mode.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum WitnessMode {
+    /// Canonical byte-folded property-resolution witness (`property_found:...`),
+    /// preserving full backwards compatibility with legacy property transcripts.
+    #[default]
+    CanonicalPropertyResolution,
+    /// Mazurkiewicz minimal sufficient causal-cone witness: captures all
+    /// boundary/nondeterministic events `nu` with zero per-property-read string
+    /// formatting or witness folding.
+    BoundaryOnly,
+    /// Compact diagnostic integer-tuple witness (`--diagnostic-witness`): folds
+    /// fixed `(tag, depth, object_id, key_word)` integer tuples with zero
+    /// ASCII string formatting or stack buffer assembly.
+    CompactDiagnosticTuple,
+}
+
+impl WitnessMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CanonicalPropertyResolution => "canonical",
+            Self::BoundaryOnly => "boundary-only",
+            Self::CompactDiagnosticTuple => "diagnostic-tuple",
+        }
+    }
+
+    pub fn parse_cli(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "canonical" | "canonical-property-resolution" => {
+                Some(Self::CanonicalPropertyResolution)
+            }
+            "boundary-only" | "boundary" => Some(Self::BoundaryOnly),
+            "diagnostic-tuple" | "diagnostic" | "compact-tuple" => {
+                Some(Self::CompactDiagnosticTuple)
+            }
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for WitnessMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Constant-size witness over high-frequency decisions that are a pure
 /// function of the program and engine configuration (property resolution,
 /// array length-cache hits).
@@ -244,6 +298,38 @@ impl DeterministicEventWitness {
         digest = Self::absorb_into(digest, value);
         self.digest = digest;
         self.event_count = self.event_count.saturating_add(1);
+    }
+
+    /// Deterministically hash raw property-key bytes into a single `u64` word
+    /// with zero heap allocation or ASCII formatting, for use with
+    /// [`WitnessMode::CompactDiagnosticTuple`].
+    #[inline]
+    pub fn fast_key_word(bytes: &[u8]) -> u64 {
+        let len_word = u64::from_le_bytes((bytes.len() as u64).to_be_bytes());
+        let digest = Self::mix(Self::SEED, len_word);
+        Self::absorb_into(digest, bytes)
+    }
+
+    /// Pack `(tag, depth, object_id)` into a single deterministic `u64` header.
+    #[inline(always)]
+    pub const fn compact_tuple_header(tag: u16, object_id: u32, depth: u16) -> u64 {
+        ((tag as u64) << 48) | ((depth as u64) << 32) | (object_id as u64)
+    }
+
+    /// Fold a compact integer tuple `(header, key_word)` in two multiply-xorshift
+    /// steps with zero ASCII string formatting (`WitnessMode::CompactDiagnosticTuple`).
+    #[inline(always)]
+    pub fn fold_compact_tuple_words(&mut self, header: u64, key_word: u64) {
+        let digest = Self::mix(self.digest, header);
+        self.digest = Self::mix(digest, key_word);
+        self.event_count = self.event_count.saturating_add(1);
+    }
+
+    /// Fold a compact integer diagnostic tuple `(tag, object_id, key_word, depth)`
+    /// without formatting strings or decimal numbers.
+    #[inline(always)]
+    pub fn fold_compact_tuple(&mut self, tag: u16, object_id: u32, key_word: u64, depth: u16) {
+        self.fold_compact_tuple_words(Self::compact_tuple_header(tag, object_id, depth), key_word);
     }
 }
 

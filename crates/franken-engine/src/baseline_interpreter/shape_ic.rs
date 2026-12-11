@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Weak;
 use std::sync::Arc;
 
-use crate::deterministic_replay::{DeterministicEventWitness, NondeterminismSource};
+use crate::deterministic_replay::{DeterministicEventWitness, NondeterminismSource, WitnessMode};
 use crate::js_string::JsString;
 
 use super::{HeapObject, InterpreterCore, ObjectId, RuntimePropertyKey, ScopeBindingState, Value};
@@ -71,6 +71,77 @@ fn fold_property_resolution_bytes_into(witness: &mut DeterministicEventWitness, 
     }
     witness.digest = digest;
     witness.event_count = witness.event_count.saturating_add(1);
+}
+
+pub(super) const COMPACT_TAG_STRING_FOUND: u16 = 1;
+pub(super) const COMPACT_TAG_INDEX_FOUND: u16 = 2;
+
+/// Mode-aware wrapper around [`fold_string_property_found_at_depth`].
+#[inline(always)]
+pub(super) fn fold_string_property_found_at_depth_mode(
+    mode: WitnessMode,
+    witness: &mut DeterministicEventWitness,
+    key: &str,
+    object_id: ObjectId,
+    depth: u32,
+) {
+    match mode {
+        WitnessMode::BoundaryOnly => {}
+        WitnessMode::CompactDiagnosticTuple => {
+            witness.fold_compact_tuple(
+                COMPACT_TAG_STRING_FOUND,
+                object_id.0,
+                DeterministicEventWitness::fast_key_word(key.as_bytes()),
+                depth.min(u16::MAX as u32) as u16,
+            );
+        }
+        WitnessMode::CanonicalPropertyResolution => {
+            fold_string_property_found_at_depth(witness, key, object_id, depth);
+        }
+    }
+}
+
+/// Mode-aware wrapper around [`fold_own_string_property_found`].
+#[inline(always)]
+pub(super) fn fold_own_string_property_found_mode(
+    mode: WitnessMode,
+    witness: &mut DeterministicEventWitness,
+    key: &str,
+    object_id: ObjectId,
+) {
+    match mode {
+        WitnessMode::BoundaryOnly => {}
+        WitnessMode::CompactDiagnosticTuple => {
+            witness.fold_compact_tuple(
+                COMPACT_TAG_STRING_FOUND,
+                object_id.0,
+                DeterministicEventWitness::fast_key_word(key.as_bytes()),
+                0,
+            );
+        }
+        WitnessMode::CanonicalPropertyResolution => {
+            fold_own_string_property_found(witness, key, object_id);
+        }
+    }
+}
+
+/// Mode-aware wrapper around [`fold_own_index_property_found`].
+#[inline(always)]
+pub(super) fn fold_own_index_property_found_mode(
+    mode: WitnessMode,
+    witness: &mut DeterministicEventWitness,
+    index: u32,
+    object_id: ObjectId,
+) {
+    match mode {
+        WitnessMode::BoundaryOnly => {}
+        WitnessMode::CompactDiagnosticTuple => {
+            witness.fold_compact_tuple(COMPACT_TAG_INDEX_FOUND, object_id.0, index as u64, 0);
+        }
+        WitnessMode::CanonicalPropertyResolution => {
+            fold_own_index_property_found(witness, index, object_id);
+        }
+    }
 }
 
 /// Fold a found string property resolution at arbitrary `depth` using a stack
@@ -307,11 +378,55 @@ pub(super) enum PropertyWitnessWords {
     Inline7([u64; 5]),
     Inline8([u64; 6]),
     Overflow(Box<[u64]>),
+    /// Zero-string-formatting compact diagnostic tuple `(header, key_word)`
+    /// (also used as a no-op placeholder `(0, 0)` under `WitnessMode::BoundaryOnly`).
+    CompactTuple(u64, u64),
 }
 
 impl PropertyWitnessWords {
     pub(super) fn for_own_string(key: &str, object_id: ObjectId) -> Self {
         Self::for_string_at_depth(key, object_id, 0)
+    }
+
+    pub(super) fn for_own_string_mode(mode: WitnessMode, key: &str, object_id: ObjectId) -> Self {
+        Self::for_string_at_depth_mode(mode, key, object_id, 0)
+    }
+
+    pub(super) fn for_string_at_depth_mode(
+        mode: WitnessMode,
+        key: &str,
+        object_id: ObjectId,
+        depth: u32,
+    ) -> Self {
+        match mode {
+            WitnessMode::BoundaryOnly => Self::CompactTuple(0, 0),
+            WitnessMode::CompactDiagnosticTuple => Self::CompactTuple(
+                DeterministicEventWitness::compact_tuple_header(
+                    COMPACT_TAG_STRING_FOUND,
+                    object_id.0,
+                    depth.min(u16::MAX as u32) as u16,
+                ),
+                DeterministicEventWitness::fast_key_word(key.as_bytes()),
+            ),
+            WitnessMode::CanonicalPropertyResolution => {
+                Self::for_string_at_depth(key, object_id, depth)
+            }
+        }
+    }
+
+    pub(super) fn for_own_index_mode(mode: WitnessMode, index: u32, object_id: ObjectId) -> Self {
+        match mode {
+            WitnessMode::BoundaryOnly => Self::CompactTuple(0, 0),
+            WitnessMode::CompactDiagnosticTuple => Self::CompactTuple(
+                DeterministicEventWitness::compact_tuple_header(
+                    COMPACT_TAG_INDEX_FOUND,
+                    object_id.0,
+                    0,
+                ),
+                index as u64,
+            ),
+            WitnessMode::CanonicalPropertyResolution => Self::for_own_index(index, object_id),
+        }
     }
 
     #[inline]
@@ -415,7 +530,23 @@ impl PropertyWitnessWords {
     }
 
     #[inline(always)]
+    pub(super) fn fold_into_mode(
+        &self,
+        mode: WitnessMode,
+        witness: &mut DeterministicEventWitness,
+    ) {
+        if mode == WitnessMode::BoundaryOnly {
+            return;
+        }
+        self.fold_into(witness);
+    }
+
+    #[inline(always)]
     pub(super) fn fold_into(&self, witness: &mut DeterministicEventWitness) {
+        if let Self::CompactTuple(header, key_word) = *self {
+            witness.fold_compact_tuple_words(header, key_word);
+            return;
+        }
         let mut digest = witness.digest;
         digest = witness_mix(digest, PROP_RES_SOURCE_WORDS[0]);
         digest = witness_mix(digest, PROP_RES_SOURCE_WORDS[1]);
@@ -430,6 +561,7 @@ impl PropertyWitnessWords {
                 witness.event_count = witness.event_count.saturating_add(1);
                 return;
             }
+            Self::CompactTuple(_, _) => unreachable!(),
         };
         digest = witness_mix(digest, len_word);
         digest = witness_mix(digest, PROP_FOUND_PREFIX_WORD0);

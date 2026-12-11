@@ -4181,6 +4181,206 @@ pub fn error_code(err: &IrError) -> &'static str {
     err.code.as_str()
 }
 
+/// Content-addressed static purity witness certifying that a contiguous IR2
+/// region `[start_op, end_op)` contains only `EffectBoundary::Pure`,
+/// capability-free, `Label::Public` operations (`RC-1210-5A` / `PLAN §8.9`).
+///
+/// Independently re-verifiable in `O(|R|)` time via [`verify_static_purity_witness`];
+/// any tampered witness or mutated IR2 op fails closed to full dynamic IFC checks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StaticPurityWitness {
+    /// Content hash of the enclosing [`Ir2Module`].
+    pub ir2_module_hash: ContentHash,
+    /// Inclusive start index into `Ir2Module::ops`.
+    pub start_op: usize,
+    /// Exclusive end index into `Ir2Module::ops` (`start_op < end_op`).
+    pub end_op: usize,
+    /// Canonical hash of `Ir2Module::ops[start_op..end_op]`.
+    pub region_ops_hash: ContentHash,
+    /// Content hash of this witness record's fields.
+    pub witness_hash: ContentHash,
+}
+
+impl StaticPurityWitness {
+    /// Compute the deterministic canonical hash of the witness payload fields.
+    pub fn compute_witness_hash(
+        ir2_module_hash: &ContentHash,
+        start_op: usize,
+        end_op: usize,
+        region_ops_hash: &ContentHash,
+    ) -> ContentHash {
+        let canonical = CanonicalValue::map_from_entries([
+            ("end_op", CanonicalValue::U64(end_op as u64)),
+            (
+                "ir2_module_hash",
+                CanonicalValue::Bytes(ir2_module_hash.as_bytes().to_vec()),
+            ),
+            (
+                "region_ops_hash",
+                CanonicalValue::Bytes(region_ops_hash.as_bytes().to_vec()),
+            ),
+            ("start_op", CanonicalValue::U64(start_op as u64)),
+        ]);
+        ContentHash::compute(&deterministic_serde::encode_value(&canonical))
+    }
+
+    /// Construct a new witness over `module.ops[start_op..end_op]` using a
+    /// precomputed `ir2_module_hash`.
+    fn from_verified_slice(
+        ir2_module_hash: ContentHash,
+        start_op: usize,
+        end_op: usize,
+        ops: &[Ir2Op],
+    ) -> Self {
+        let region_ops_hash = compute_ir2_region_ops_hash(ops);
+        let witness_hash =
+            Self::compute_witness_hash(&ir2_module_hash, start_op, end_op, &region_ops_hash);
+        Self {
+            ir2_module_hash,
+            start_op,
+            end_op,
+            region_ops_hash,
+            witness_hash,
+        }
+    }
+}
+
+fn compute_ir2_region_ops_hash(ops: &[Ir2Op]) -> ContentHash {
+    let canonical = CanonicalValue::Array(ops.iter().map(Ir2Op::canonical_value).collect());
+    ContentHash::compute(&deterministic_serde::encode_value(&canonical))
+}
+
+/// Positive-allowlist check that a single IR2 op is statically pure,
+/// capability-free, and strictly `Label::Public` with no declassification
+/// obligation (`RC-1210-5A`). Unknown or effectful ops fail closed (`false`).
+pub fn is_op_statically_pure_public(op: &Ir2Op) -> bool {
+    if op.effect != EffectBoundary::Pure || op.required_capability.is_some() {
+        return false;
+    }
+    let Some(flow) = &op.flow else {
+        return false;
+    };
+    if flow.data_label != Label::Public || flow.declassification_required {
+        return false;
+    }
+    match &op.inner {
+        Ir1Op::UnaryOp { operator } => !matches!(
+            operator,
+            UnaryOperator::Delete | UnaryOperator::StrictDelete
+        ),
+        Ir1Op::LoadLiteral { .. }
+        | Ir1Op::LoadBinding { .. }
+        | Ir1Op::StoreBinding { .. }
+        | Ir1Op::InitializeBinding { .. }
+        | Ir1Op::AssignOp { .. }
+        | Ir1Op::BinaryOp { .. }
+        | Ir1Op::TemplateLiteral { .. }
+        | Ir1Op::Pop
+        | Ir1Op::Discard
+        | Ir1Op::Nop
+        | Ir1Op::Label { .. }
+        | Ir1Op::Jump { .. }
+        | Ir1Op::JumpIfFalsy { .. }
+        | Ir1Op::JumpIfFalsyConsume { .. }
+        | Ir1Op::JumpIfTruthy { .. }
+        | Ir1Op::JumpIfNullish { .. }
+        | Ir1Op::Return => true,
+        _ => false,
+    }
+}
+
+/// Derive maximal contiguous [`StaticPurityWitness`] records for all provably
+/// pure, capability-free, `Label::Public` regions in `module` in `O(|ops|)` time.
+pub fn derive_static_purity_witnesses(module: &Ir2Module) -> Vec<StaticPurityWitness> {
+    let mut witnesses = Vec::new();
+    let mut ir2_hash: Option<ContentHash> = None;
+    let mut idx = 0usize;
+    while idx < module.ops.len() {
+        if !is_op_statically_pure_public(&module.ops[idx]) {
+            idx += 1;
+            continue;
+        }
+        let start = idx;
+        while idx < module.ops.len() && is_op_statically_pure_public(&module.ops[idx]) {
+            idx += 1;
+        }
+        let module_hash = *ir2_hash.get_or_insert_with(|| module.content_hash());
+        witnesses.push(StaticPurityWitness::from_verified_slice(
+            module_hash,
+            start,
+            idx,
+            &module.ops[start..idx],
+        ));
+    }
+    witnesses
+}
+
+/// Independently verify a [`StaticPurityWitness`] against `module` in `O(|R|)`
+/// time. Fails closed on out-of-bounds spans, tampered hashes, module hash
+/// mismatches, effectful ops, required capabilities, or any non-`Public` flow.
+pub fn verify_static_purity_witness(
+    module: &Ir2Module,
+    witness: &StaticPurityWitness,
+) -> Result<(), IrError> {
+    if witness.start_op >= witness.end_op || witness.end_op > module.ops.len() {
+        return Err(IrError::new(
+            IrErrorCode::WitnessIntegrityViolation,
+            format!(
+                "static purity witness span [{}..{}) is out of bounds for {} IR2 ops",
+                witness.start_op,
+                witness.end_op,
+                module.ops.len()
+            ),
+            IrLevel::Ir2,
+        ));
+    }
+    let expected_self_hash = StaticPurityWitness::compute_witness_hash(
+        &witness.ir2_module_hash,
+        witness.start_op,
+        witness.end_op,
+        &witness.region_ops_hash,
+    );
+    if witness.witness_hash != expected_self_hash {
+        return Err(IrError::new(
+            IrErrorCode::WitnessIntegrityViolation,
+            "static purity witness self-hash mismatch",
+            IrLevel::Ir2,
+        ));
+    }
+    let slice = &module.ops[witness.start_op..witness.end_op];
+    for (offset, op) in slice.iter().enumerate() {
+        if !is_op_statically_pure_public(op) {
+            return Err(IrError::new(
+                IrErrorCode::WitnessIntegrityViolation,
+                format!(
+                    "IR2 op {} inside witnessed region [{}..{}) violates static public-purity invariant",
+                    witness.start_op + offset,
+                    witness.start_op,
+                    witness.end_op,
+                ),
+                IrLevel::Ir2,
+            ));
+        }
+    }
+    let actual_region_hash = compute_ir2_region_ops_hash(slice);
+    if witness.region_ops_hash != actual_region_hash {
+        return Err(IrError::new(
+            IrErrorCode::WitnessIntegrityViolation,
+            "static purity witness region ops hash mismatch",
+            IrLevel::Ir2,
+        ));
+    }
+    let actual_module_hash = module.content_hash();
+    if witness.ir2_module_hash != actual_module_hash {
+        return Err(IrError::new(
+            IrErrorCode::WitnessIntegrityViolation,
+            "static purity witness IR2 module hash mismatch",
+            IrLevel::Ir2,
+        ));
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Verified pipeline (event-emitting wrappers)
 // ---------------------------------------------------------------------------
@@ -4303,6 +4503,36 @@ impl IrVerifier {
                     trace_id,
                     "ir4_linkage_verified",
                     IrLevel::Ir4,
+                    e.code,
+                ));
+                Err(e)
+            }
+        }
+    }
+
+    /// Verify an IR2 [`StaticPurityWitness`] in `O(|R|)` time and emit a
+    /// structured contract event. Fails closed on any mutation.
+    pub fn verify_static_purity_witness(
+        &mut self,
+        module: &Ir2Module,
+        witness: &StaticPurityWitness,
+        trace_id: &str,
+    ) -> Result<(), IrError> {
+        match verify_static_purity_witness(module, witness) {
+            Ok(()) => {
+                self.events.push(IrContractEvent::ok(
+                    trace_id,
+                    "ir2_static_purity_witness_verified",
+                    IrLevel::Ir2,
+                    Some(&witness.witness_hash),
+                ));
+                Ok(())
+            }
+            Err(e) => {
+                self.events.push(IrContractEvent::err(
+                    trace_id,
+                    "ir2_static_purity_witness_verified",
+                    IrLevel::Ir2,
                     e.code,
                 ));
                 Err(e)

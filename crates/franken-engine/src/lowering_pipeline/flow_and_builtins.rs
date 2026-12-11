@@ -15608,6 +15608,313 @@ impl ScalarFlowGraph {
     }
 }
 
+/// Sparse monotone def-use graph over canonical `(scope_index, binding_id)`
+/// cells across root and nested scopes (`RC-1210-5A`).
+///
+/// Unlike [`ScalarFlowGraph`], this graph tolerates arbitrary non-scalar ops
+/// (`DeclareFunction`, `CreateFunction`, `Call`, `GetProperty`, etc.) by
+/// tracking opaque stack slots as `None` (and clearing the expression stack on
+/// any unrecognized op). Every edge added is a strict subset of the exact
+/// monotone join transitions executed by `simulate_ir2_flow_labels_inner`, so
+/// descending-label flooding is guaranteed to stay at or below the least fixed
+/// point while collapsing arbitrarily long reverse binding/capture chains in
+/// `O(V log V + V + E)` time.
+struct DirectBindingFlowGraph {
+    labels: Vec<Label>,
+    users: Vec<Vec<usize>>,
+    cells: BTreeMap<CanonicalCell, usize>,
+}
+
+impl DirectBindingFlowGraph {
+    fn new() -> Self {
+        Self {
+            labels: Vec::new(),
+            users: Vec::new(),
+            cells: BTreeMap::new(),
+        }
+    }
+
+    fn alloc_op_node(&mut self) -> usize {
+        let node = self.labels.len();
+        self.labels.push(Label::Public);
+        self.users.push(Vec::new());
+        node
+    }
+
+    fn cell_node(&mut self, cell: CanonicalCell) -> usize {
+        if let Some(&node) = self.cells.get(&cell) {
+            return node;
+        }
+        let node = self.labels.len();
+        self.labels.push(Label::Public);
+        self.users.push(Vec::new());
+        self.cells.insert(cell, node);
+        node
+    }
+
+    fn resolve_cell(
+        scope_index: usize,
+        capture_map: Option<&BTreeMap<BindingId, CanonicalCell>>,
+        binding_id: BindingId,
+    ) -> CanonicalCell {
+        capture_map
+            .and_then(|map| map.get(&binding_id).copied())
+            .unwrap_or((scope_index, binding_id))
+    }
+
+    fn add_scope_ops<O: FlowOp>(
+        &mut self,
+        ops: &[O],
+        scope_index: usize,
+        capture_map: Option<&BTreeMap<BindingId, CanonicalCell>>,
+    ) {
+        let mut stack: Vec<Option<usize>> = Vec::new();
+        for (index, op) in ops.iter().enumerate() {
+            match op.inner() {
+                Ir1Op::LoadLiteral { .. } => {
+                    stack.push(None);
+                }
+                Ir1Op::LoadBinding { binding_id } => {
+                    let cell = Self::resolve_cell(scope_index, capture_map, *binding_id);
+                    let node = self.cell_node(cell);
+                    stack.push(Some(node));
+                }
+                Ir1Op::StoreBinding { binding_id } | Ir1Op::InitializeBinding { binding_id } => {
+                    let Some(input) = stack.pop() else {
+                        stack.clear();
+                        continue;
+                    };
+                    let cell = Self::resolve_cell(scope_index, capture_map, *binding_id);
+                    let dst = self.cell_node(cell);
+                    if let Some(src) = input {
+                        self.users[src].push(dst);
+                    }
+                    stack.push(Some(dst));
+                }
+                Ir1Op::AssignOp {
+                    binding_id,
+                    operator,
+                    ..
+                } => {
+                    if matches!(
+                        operator,
+                        AssignmentOperator::LogicalAndAssign
+                            | AssignmentOperator::LogicalOrAssign
+                            | AssignmentOperator::NullishCoalescingAssign
+                    ) {
+                        stack.clear();
+                        continue;
+                    }
+                    let Some(input) = stack.pop() else {
+                        stack.clear();
+                        continue;
+                    };
+                    let cell = Self::resolve_cell(scope_index, capture_map, *binding_id);
+                    let dst = self.cell_node(cell);
+                    if let Some(src) = input {
+                        self.users[src].push(dst);
+                    }
+                    stack.push(Some(dst));
+                }
+                Ir1Op::BinaryOp { operator } => {
+                    if matches!(
+                        operator,
+                        BinaryOperator::LogicalAnd
+                            | BinaryOperator::LogicalOr
+                            | BinaryOperator::NullishCoalescing
+                    ) {
+                        stack.clear();
+                        continue;
+                    }
+                    let (Some(right), Some(left)) = (stack.pop(), stack.pop()) else {
+                        stack.clear();
+                        continue;
+                    };
+                    match (left, right) {
+                        (Some(l), Some(r)) => {
+                            let node = self.alloc_op_node();
+                            self.users[l].push(node);
+                            self.users[r].push(node);
+                            stack.push(Some(node));
+                        }
+                        (Some(only), None) | (None, Some(only)) => {
+                            stack.push(Some(only));
+                        }
+                        (None, None) => stack.push(None),
+                    }
+                }
+                Ir1Op::UnaryOp { operator } => {
+                    if matches!(
+                        operator,
+                        UnaryOperator::Delete | UnaryOperator::StrictDelete
+                    ) {
+                        stack.clear();
+                        continue;
+                    }
+                    let Some(input) = stack.pop() else {
+                        stack.clear();
+                        continue;
+                    };
+                    stack.push(input);
+                }
+                Ir1Op::TemplateLiteral { quasi_count } => {
+                    let count = if *quasi_count == 0 {
+                        0
+                    } else {
+                        (*quasi_count as usize).saturating_mul(2).saturating_sub(1)
+                    };
+                    if stack.len() < count {
+                        stack.clear();
+                        continue;
+                    }
+                    let mut inputs = Vec::new();
+                    for _ in 0..count {
+                        if let Some(Some(src)) = stack.pop() {
+                            inputs.push(src);
+                        }
+                    }
+                    if inputs.is_empty() {
+                        stack.push(None);
+                    } else if inputs.len() == 1 {
+                        stack.push(Some(inputs[0]));
+                    } else {
+                        let node = self.alloc_op_node();
+                        for src in inputs {
+                            self.users[src].push(node);
+                        }
+                        stack.push(Some(node));
+                    }
+                }
+                Ir1Op::DeclareFunction { .. } | Ir1Op::CreateFunction { .. } => {
+                    stack.push(None);
+                }
+                Ir1Op::Call { arg_count } => {
+                    let needed = (*arg_count as usize).saturating_add(1);
+                    if stack.len() >= needed {
+                        stack.truncate(stack.len() - needed);
+                        stack.push(None);
+                    } else {
+                        stack.clear();
+                    }
+                }
+                Ir1Op::CallMethod { arg_count } => {
+                    let needed = (*arg_count as usize).saturating_add(2);
+                    if stack.len() >= needed {
+                        stack.truncate(stack.len() - needed);
+                        stack.push(None);
+                    } else {
+                        stack.clear();
+                    }
+                }
+                Ir1Op::GetProperty { .. } => {
+                    if stack.pop().is_some() {
+                        stack.push(None);
+                    } else {
+                        stack.clear();
+                    }
+                }
+                Ir1Op::SetProperty { .. } => {
+                    if stack.len() >= 2 {
+                        stack.truncate(stack.len() - 2);
+                        stack.push(None);
+                    } else {
+                        stack.clear();
+                    }
+                }
+                Ir1Op::NewArray { count } => {
+                    let needed = *count as usize;
+                    if stack.len() >= needed {
+                        stack.truncate(stack.len() - needed);
+                        stack.push(None);
+                    } else {
+                        stack.clear();
+                    }
+                }
+                Ir1Op::NewObject { count } => {
+                    let needed = (*count as usize).saturating_mul(2);
+                    if stack.len() >= needed {
+                        stack.truncate(stack.len() - needed);
+                        stack.push(None);
+                    } else {
+                        stack.clear();
+                    }
+                }
+                Ir1Op::Pop
+                | Ir1Op::Discard
+                | Ir1Op::Throw
+                | Ir1Op::JumpIfFalsyConsume { .. }
+                | Ir1Op::JumpIfTruthy { .. }
+                | Ir1Op::JumpIfNullish { .. } => {
+                    stack.pop();
+                }
+                Ir1Op::Return => {
+                    if index + 1 != ops.len() {
+                        stack.pop();
+                    }
+                }
+                Ir1Op::Nop
+                | Ir1Op::ExportBinding { .. }
+                | Ir1Op::JumpIfFalsy { .. }
+                | Ir1Op::Label { .. }
+                | Ir1Op::Jump { .. }
+                | Ir1Op::CreatePerIterationBinding { .. } => {}
+                _ => {
+                    stack.clear();
+                }
+            }
+        }
+    }
+
+    fn propagate(mut self, cell_labels: &mut BTreeMap<CanonicalCell, Label>) -> usize {
+        for (&cell, &node) in &self.cells {
+            if let Some(label) = cell_labels.get(&cell) {
+                self.labels[node] = label.clone();
+            }
+        }
+        let mut seeds = self
+            .labels
+            .iter()
+            .enumerate()
+            .filter_map(|(node, label)| (*label != Label::Public).then_some(node))
+            .collect::<Vec<_>>();
+        seeds.sort_unstable_by(|left, right| {
+            self.labels[*right]
+                .cmp(&self.labels[*left])
+                .then_with(|| left.cmp(right))
+        });
+        let mut pending = std::collections::VecDeque::new();
+        let mut reached = vec![false; self.labels.len()];
+        for seed in seeds {
+            if reached[seed] {
+                continue;
+            }
+            let label = self.labels[seed].clone();
+            reached[seed] = true;
+            pending.push_back(seed);
+            while let Some(node) = pending.pop_front() {
+                self.labels[node] = label.clone();
+                for &user in &self.users[node] {
+                    if !reached[user] {
+                        reached[user] = true;
+                        pending.push_back(user);
+                    }
+                }
+            }
+        }
+        let mut raised = 0usize;
+        for (cell, node) in self.cells {
+            if let Some(label) = cell_labels.get_mut(&cell) {
+                let joined = label.join(&self.labels[node]);
+                if joined != *label {
+                    *label = joined;
+                    raised = raised.saturating_add(1);
+                }
+            }
+        }
+        raised
+    }
+}
+
 pub(super) fn ir2_ops_contain_nested_functions(ops: &[Ir2Op]) -> bool {
     ops.iter().any(|op| {
         matches!(
@@ -15923,7 +16230,18 @@ pub(super) fn compute_whole_program_flow_fixpoint(
         Vec<(BodySliceKey, ScopeSimulationResult)>,
     )> = None;
 
-    for _ in 0..MAX_FLOW_INFERENCE_PASSES {
+    for pass in 0..=MAX_FLOW_INFERENCE_PASSES {
+        if pass == 2 || pass == MAX_FLOW_INFERENCE_PASSES {
+            let mut graph = DirectBindingFlowGraph::new();
+            graph.add_scope_ops(ops, 0, None);
+            for scope in &scopes {
+                graph.add_scope_ops(scope.body_ops, scope.scope_index, Some(&scope.capture_map));
+            }
+            let raised = graph.propagate(&mut cell_labels);
+            if pass == MAX_FLOW_INFERENCE_PASSES && raised == 0 {
+                break;
+            }
+        }
         let mut any_changed = false;
         let root_result = {
             let mut env = FlowSimEnv {
@@ -16249,13 +16567,19 @@ pub(super) fn infer_ir2_flow_annotations_bounded(
     // them (debug builds still check that).
     let mut fixed_point = None;
     for pass in 0..=MAX_FLOW_INFERENCE_PASSES {
-        if pass == MAX_FLOW_INFERENCE_PASSES {
-            let Some(graph) =
+        if pass == 2 || pass == MAX_FLOW_INFERENCE_PASSES {
+            if let Some(graph) =
                 ScalarFlowGraph::build(&ir2.ops, allow_legacy_string_hostcall_markers)
-            else {
-                break;
-            };
-            graph.propagate(&mut cell_labels);
+            {
+                graph.propagate(&mut cell_labels);
+            } else {
+                let mut graph = DirectBindingFlowGraph::new();
+                graph.add_scope_ops(&ir2.ops, 0, None);
+                let raised = graph.propagate(&mut cell_labels);
+                if pass == MAX_FLOW_INFERENCE_PASSES && raised == 0 {
+                    break;
+                }
+            }
         }
         let mut env = FlowSimEnv {
             scope_index: 0,

@@ -526,6 +526,9 @@ struct RunArgs {
     /// `--safe-mode`: force deterministic Tier-R baseline execution and disable
     /// Tier-B / Compact-Tier-1 fast paths (`bd-perf-v8-qjs-gap-closure-e3bf8.8`).
     safe_mode: bool,
+    /// `--witness-mode` / `--diagnostic-witness`: Mazurkiewicz causal-cone
+    /// witness compression mode (`RC-1210-5A`).
+    witness_mode: frankenengine_engine::deterministic_replay::WitnessMode,
 }
 
 /// Upper bound for `frankenctl run --parser-max-tokens`. The source-byte
@@ -3195,6 +3198,7 @@ fn parse_run_command(args: &[String]) -> Result<CommandSpec, String> {
     let mut parser_max_token_count: Option<u64> = None;
     let mut limits = ExecutionLimitOverrides::default();
     let mut safe_mode = false;
+    let mut witness_mode = frankenengine_engine::deterministic_replay::WitnessMode::default();
 
     let mut index = 0usize;
     while index < args.len() {
@@ -3307,6 +3311,20 @@ fn parse_run_command(args: &[String]) -> Result<CommandSpec, String> {
             }
             "--safe-mode" => {
                 safe_mode = true;
+            }
+            "--diagnostic-witness" => {
+                witness_mode =
+                    frankenengine_engine::deterministic_replay::WitnessMode::CompactDiagnosticTuple;
+            }
+            "--witness-mode" => {
+                let raw = next_arg(args, &mut index, "--witness-mode")?;
+                witness_mode =
+                    frankenengine_engine::deterministic_replay::WitnessMode::parse_cli(&raw)
+                        .ok_or_else(|| {
+                            format!(
+                                "invalid --witness-mode `{raw}`; expected canonical, boundary-only, or diagnostic-tuple"
+                            )
+                        })?;
             }
             "--clock-epoch" => {
                 clock_epoch = Some(parse_clock_epoch_flag(&next_arg(
@@ -3425,6 +3443,7 @@ fn parse_run_command(args: &[String]) -> Result<CommandSpec, String> {
         parser_max_token_count,
         limits,
         safe_mode,
+        witness_mode,
     })))
 }
 
@@ -7087,6 +7106,7 @@ fn execute_run(args: RunArgs) -> Result<i32, String> {
         auto_size_register_window: true,
         trace_id_prefix: "frankenctl-run".to_string(),
         parser_options: args.limits.parser_options(),
+        witness_mode: args.witness_mode,
         ..OrchestratorConfig::default()
     };
     if let Some(cell_close_budget_ms) = args.cell_close_budget_ms {

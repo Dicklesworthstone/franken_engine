@@ -773,8 +773,32 @@ pub(crate) fn native_runtime_module_tree(
             &ParserOptions::default(),
         )
         .map_err(|_| invalid())?;
+    // Pre-substitute canonical native dependencies before materializing
+    // module ASTs so cold starts never lex, parse, or clone hundreds of KB
+    // of Stream/WebStreams/Events/StringDecoder syntax only to discard them
+    // immediately below (`RC-1210-5B`).
+    let native_substitutions: &[(PureModule, &'static str)] = match native {
+        NativeBuiltinModule::Fs | NativeBuiltinModule::FsPromises => &[
+            (PureModule::Events, "%NativeEventsModule"),
+            (PureModule::StringDecoder, "%NativeStringDecoderModule"),
+            (PureModule::Stream, "%NativeStreamModule"),
+            (PureModule::WebStreams, "%NativeWebStreamsModule"),
+        ],
+        NativeBuiltinModule::Stream | NativeBuiltinModule::StreamPromises => &[
+            (PureModule::Events, "%NativeEventsModule"),
+            (PureModule::StringDecoder, "%NativeStringDecoderModule"),
+            (PureModule::WebStreams, "%NativeWebStreamsModule"),
+        ],
+        NativeBuiltinModule::Buffer => &[(PureModule::WebStreams, "%NativeWebStreamsModule")],
+        NativeBuiltinModule::Readline | NativeBuiltinModule::ReadlinePromises => &[
+            (PureModule::Events, "%NativeEventsModule"),
+            (PureModule::StringDecoder, "%NativeStringDecoderModule"),
+        ],
+        _ => &[],
+    };
     let mut rewritten =
-        rewrite_module_objects_with_runtime_sources(&tree, true, false)?.ok_or_else(invalid)?;
+        rewrite_module_objects_with_substitutions(&tree, true, false, true, native_substitutions)?
+            .ok_or_else(invalid)?;
     if matches!(
         native,
         NativeBuiltinModule::Stream
@@ -947,6 +971,22 @@ fn rewrite_module_objects_with_options(
     preserve_runtime_requires: bool,
     allow_fs_module_object: bool,
 ) -> Result<Option<SyntaxTree>, LoweringPipelineError> {
+    rewrite_module_objects_with_substitutions(
+        tree,
+        retain_runtime_sources,
+        preserve_runtime_requires,
+        allow_fs_module_object,
+        &[],
+    )
+}
+
+fn rewrite_module_objects_with_substitutions(
+    tree: &SyntaxTree,
+    retain_runtime_sources: bool,
+    preserve_runtime_requires: bool,
+    allow_fs_module_object: bool,
+    native_substitutions: &[(PureModule, &'static str)],
+) -> Result<Option<SyntaxTree>, LoweringPipelineError> {
     let fs_rewritten = if preserve_runtime_requires {
         None
     } else if !allow_fs_module_object {
@@ -1057,11 +1097,14 @@ fn rewrite_module_objects_with_options(
         // Source-only modules such as readline still use this transform in
         // CommonJS. Their shared dependencies must use the retained providers
         // too; a private Events initializer would reset public module state.
-        let native_dependency = match (preserve_runtime_requires, module) {
-            (true, PureModule::Events) => Some("%NativeEventsModule"),
-            (true, PureModule::StringDecoder) => Some("%NativeStringDecoderModule"),
-            _ => None,
-        };
+        let native_dependency = native_substitutions
+            .iter()
+            .find_map(|(substituted, intrinsic)| (*substituted == module).then_some(*intrinsic))
+            .or_else(|| match (preserve_runtime_requires, module) {
+                (true, PureModule::Events) => Some("%NativeEventsModule"),
+                (true, PureModule::StringDecoder) => Some("%NativeStringDecoderModule"),
+                _ => None,
+            });
         declarations.push(Statement::VariableDeclaration(VariableDeclaration {
             kind: VariableDeclarationKind::Const,
             declarations: vec![VariableDeclarator {

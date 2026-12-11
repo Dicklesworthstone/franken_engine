@@ -9511,10 +9511,10 @@ fn lexical_tdz_bindings<'a, 'b>(
                     }
                 }
             }
-            Ir1Op::LoadBinding { binding_id } | Ir1Op::AssignOp { binding_id, .. } => {
-                if lexicals.contains_key(binding_id) && !initialized.contains(binding_id) {
-                    needs_check.insert(*binding_id);
-                }
+            Ir1Op::LoadBinding { binding_id } | Ir1Op::AssignOp { binding_id, .. }
+                if lexicals.contains_key(binding_id) && !initialized.contains(binding_id) =>
+            {
+                needs_check.insert(*binding_id);
             }
             _ => {}
         }

@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 use std::any::{Any, TypeId};
+use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 

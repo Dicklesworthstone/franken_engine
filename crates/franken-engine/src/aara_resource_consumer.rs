@@ -820,7 +820,7 @@ impl ResourceConsumer {
         let specializer_admitted = new_receipts
             .iter()
             .find(|receipt| receipt.subsystem == Subsystem::Specializer)
-            .map_or(true, |receipt| receipt.decision != BudgetDecision::Denied);
+            .is_none_or(|receipt| receipt.decision != BudgetDecision::Denied);
 
         let manifest = ConsumptionManifest::from_consumer(self);
         Ok(AaraEnforcedBudgets {

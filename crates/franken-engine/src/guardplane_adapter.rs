@@ -1512,7 +1512,7 @@ impl InterpreterHook for GuardplaneAdapter {
 
 fn saturating_increment(counter: &AtomicU64) -> u64 {
     counter
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
             Some(value.saturating_add(1))
         })
         .expect("saturating counter updates always succeed")

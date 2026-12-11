@@ -181,28 +181,75 @@ fn benign_engine_core_run_selects_allow_and_broad_risk_selects_challenge() {
         "default Unknown trust level must explicitly report its call/allocation tripwires"
     );
 
-    // Broad-risk (11 canonical RuntimeCapability tags) package must still escalate to Challenge.
+    // Broad-risk (11 canonical RuntimeCapability tags) WITHOUT behavioral anomaly must remain
+    // neutral (`Allow`) — grant breadth alone never triggers false-positive challenges (9e183873f).
     let broad_caps: Vec<String> = RuntimeCapability::ALL
         .iter()
         .take(11)
         .map(ToString::to_string)
         .collect();
-    let broad_pkg = ExtensionPackage {
-        extension_id: "broad-risk-e2e".to_string(),
+    let broad_benign_pkg = ExtensionPackage {
+        extension_id: "broad-benign-e2e".to_string(),
         source: "1 + 1;".to_string(),
-        source_file: Some("broad.js".to_string()),
+        source_file: Some("broad_benign.js".to_string()),
+        module_root: None,
+        capabilities: broad_caps.clone(),
+        version: "1.0.0".to_string(),
+        metadata: BTreeMap::new(),
+    };
+    let broad_benign_result = orchestrator
+        .execute(&broad_benign_pkg)
+        .expect("broad-grant benign package must complete cleanly");
+    assert_eq!(
+        broad_benign_result.containment_action,
+        ContainmentAction::Allow,
+        "capability breadth alone without behavioral evidence must select Allow"
+    );
+    assert_eq!(
+        broad_benign_result.posterior, prior,
+        "neutral broad-grant run must leave Bayesian posterior at default prior"
+    );
+
+    // Broad-risk (11 canonical RuntimeCapability tags) WITH real behavioral evidence (consuming
+    // >70% of its instruction budget) must trigger breadth-amplified risk escalation.
+    let broad_anomaly_pkg = ExtensionPackage {
+        extension_id: "broad-anomaly-e2e".to_string(),
+        source: "let total = 0; for (let i = 0; i < 32; i++) { total += i; } total;".to_string(),
+        source_file: Some("broad_anomaly.js".to_string()),
         module_root: None,
         capabilities: broad_caps,
         version: "1.0.0".to_string(),
         metadata: BTreeMap::new(),
     };
-    let broad_result = orchestrator
-        .execute(&broad_pkg)
-        .expect("broad-risk package executes cleanly and escalates post-execution");
-    assert_eq!(
-        broad_result.containment_action,
-        ContainmentAction::Challenge,
-        "broad-risk (11-capability) package must still escalate to Challenge"
+    let measured = lab_orchestrator()
+        .execute(&broad_anomaly_pkg)
+        .expect("measure instruction footprint of broad anomaly fixture");
+    let tight_budget = measured.instructions_executed + 1;
+    let mut tight_runtime = RuntimeConfig::default();
+    tight_runtime.execution.deterministic_budget = tight_budget;
+    tight_runtime.execution.throughput_budget = tight_budget;
+    let mut tight_orchestrator = ExecutionOrchestrator::try_new_lab_with_runtime_config(
+        OrchestratorConfig::default(),
+        tight_runtime,
+    )
+    .expect("tight-budget lab orchestrator must construct");
+    let broad_anomaly_result = tight_orchestrator
+        .execute(&broad_anomaly_pkg)
+        .expect("broad-risk package with resource anomaly executes and updates posterior");
+    assert!(
+        broad_anomaly_result.instructions_executed * 10 > tight_budget * 7,
+        "anomaly fixture must exceed the 70% resource-utilization evidence threshold"
+    );
+    assert!(
+        broad_anomaly_result.posterior.p_benign < prior.p_benign,
+        "broad-risk resource anomaly must decrease benign posterior mass (got {:?} vs prior {:?})",
+        broad_anomaly_result.posterior,
+        prior
+    );
+    assert_ne!(
+        broad_anomaly_result.containment_action,
+        ContainmentAction::Allow,
+        "broad-risk (11-capability) package with resource anomaly must escalate past Allow"
     );
 }
 

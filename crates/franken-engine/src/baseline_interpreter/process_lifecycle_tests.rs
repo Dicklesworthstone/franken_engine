@@ -182,6 +182,62 @@ fn lifecycle_kinds() -> [BuiltinFunctionKind; 3] {
 }
 
 #[test]
+fn deferred_process_requests_observe_attenuation_before_journal_or_provider() {
+    for throughput in [false, true] {
+        for (label, sandbox) in [
+            (Label::Public, false),
+            (Label::Secret, false),
+            (Label::Public, true),
+            (Label::Secret, true),
+        ] {
+            let mut fixture = Fixture::new(throughput, HookAction::Allow);
+            if sandbox {
+                fixture
+                    .core
+                    .enforce_hook_action(HookAction::Sandbox)
+                    .unwrap();
+                assert!(
+                    fixture
+                        .core
+                        .config
+                        .granted_capabilities
+                        .contains(&RuntimeCapability::ProcessSpawn)
+                );
+            } else {
+                fixture
+                    .core
+                    .config
+                    .granted_capabilities
+                    .remove(&RuntimeCapability::ProcessSpawn);
+            }
+            let error = fixture
+                .core
+                .perform_process_request(
+                    ProcessSpawnRequest::CloseStdin {
+                        handle: "fixture-child".to_string(),
+                    },
+                    &label,
+                )
+                .expect_err("an existing process handle cannot restore revoked authority");
+            assert!(matches!(
+                error,
+                InterpreterError::CapabilityDenied { capability }
+                    if capability == RuntimeCapability::ProcessSpawn.to_string()
+            ));
+            assert!(fixture.provider.requests.lock().unwrap().is_empty());
+            assert!(fixture.journal.entries().is_empty());
+
+            // Compensating cleanup remains available even after attenuation.
+            fixture
+                .core
+                .cleanup_process_handle("fixture-child")
+                .unwrap();
+            assert_eq!(*fixture.provider.cleanup_count.lock().unwrap(), 1);
+        }
+    }
+}
+
+#[test]
 fn public_lifecycle_effects_are_authorized_and_observed_once_in_both_profiles() {
     for throughput in [false, true] {
         let mut fixture = Fixture::new(throughput, HookAction::Allow);

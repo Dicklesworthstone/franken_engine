@@ -3226,6 +3226,7 @@ fn native_witness_observation_fixture() -> (WitnessApprovalFixture, WitnessArgs)
             input: input.clone(),
             parse_goal: ParseGoal::Script,
             format: CheckOutputFormat::Json,
+            policy: CheckPolicySelection::Default,
             out: None,
             emit_witness: Some(draft.clone()),
             witness_signing_key: Some(f.synthesizer_key.clone()),

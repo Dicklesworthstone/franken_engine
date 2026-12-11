@@ -1006,7 +1006,10 @@ pub fn onboard_package(
         }
         for finding in &report.findings {
             match finding.kind {
-                CheckFindingKind::AmbientAuthorityViolation => {
+                CheckFindingKind::AmbientAuthorityViolation
+                | CheckFindingKind::PolicyDeniedCapability => {
+                    // Intake currently uses source-only reports. Preserve a policy
+                    // refusal if a caller supplies an assessed report in the future.
                     denied_ambient.push(DeniedAmbientAccess {
                         module: module.path.clone(),
                         accessor: finding.accessor.clone(),

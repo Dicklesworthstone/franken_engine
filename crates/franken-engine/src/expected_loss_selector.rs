@@ -3870,7 +3870,7 @@ mod tests {
         assert_eq!(e_bal, 2_200_000);
         assert!(e_perm < e_bal && e_bal < e_cons);
 
-        // Standard benign `frankenctl run` posterior under EngineCoreCaps (7 capabilities):
+        // Historical breadth-shaped posterior from EngineCoreCaps (7 capabilities):
         // p = (810491, 57210, 13110, 119189) -> E_balanced[Allow] = 2_931_956 < E[Challenge] = 3_158_477.
         let engine_core_benign = Posterior::from_millionths(810_491, 57_210, 13_110, 119_189);
         let mut bal_selector = ExpectedLossSelector::balanced();
@@ -3881,9 +3881,73 @@ mod tests {
                 < balanced.expected_loss(ContainmentAction::Challenge, &engine_core_benign)
         );
 
-        // Broad-risk (11-capability) package must STILL escalate to Challenge.
+        // This elevated-risk posterior must still escalate to Challenge.
         let broad_risk = Posterior::from_millionths(620_000, 120_000, 22_000, 238_000);
         let broad_decision = bal_selector.select(&broad_risk);
         assert_eq!(broad_decision.action, ContainmentAction::Challenge);
+    }
+
+    #[test]
+    fn built_in_profiles_are_allow_coherent_at_default_prior_rc1210() {
+        for (matrix, allow_loss, challenge_loss) in [
+            (LossMatrix::balanced(), 2_200_000, 2_900_000),
+            (LossMatrix::conservative(), 2_580_000, 2_900_000),
+            (LossMatrix::permissive(), 1_400_000, 5_170_000),
+        ] {
+            let mut selector = ExpectedLossSelector::new(matrix);
+            let decision = selector.select(&Posterior::default_prior());
+            assert_eq!(decision.action, ContainmentAction::Allow);
+            assert_eq!(decision.expected_loss_millionths, allow_loss);
+            assert_eq!(decision.runner_up_action, ContainmentAction::Challenge);
+            assert_eq!(decision.runner_up_loss_millionths, challenge_loss);
+            assert!(decision.explanation.margin_millionths > 0);
+        }
+    }
+
+    #[test]
+    fn broad_grant_completions_allow_without_masking_denials_rc1210() {
+        use crate::bayesian_posterior::{BayesianPosteriorUpdater, Evidence};
+
+        for matrix in [
+            LossMatrix::balanced(),
+            LossMatrix::conservative(),
+            LossMatrix::permissive(),
+        ] {
+            let mut selector = ExpectedLossSelector::new(matrix);
+            let mut updater =
+                BayesianPosteriorUpdater::new(Posterior::default_prior(), "broad-grant-compute");
+            let mut evidence = Evidence {
+                extension_id: "broad-grant-compute".to_string(),
+                hostcall_rate_millionths: 0,
+                distinct_capabilities: 6,
+                resource_score_millionths: 439,
+                timing_anomaly_millionths: 0,
+                denial_rate_millionths: 0,
+                epoch: SecurityEpoch::GENESIS,
+            };
+
+            // The former breadth-only update reproduced the reported
+            // balanced-v1 Challenge at loss 3_158_477 for a benign run with
+            // six grants. More runs or grants must not manufacture evidence.
+            for breadth in [6, 11, u32::MAX, 6] {
+                evidence.distinct_capabilities = breadth;
+                let update = updater.update(&evidence);
+                let decision = selector.select(&update.posterior);
+                assert_eq!(decision.action, ContainmentAction::Allow);
+                assert_eq!(update.posterior, Posterior::default_prior());
+                assert_eq!(update.cumulative_llr_millionths, 0);
+            }
+
+            evidence.denial_rate_millionths = MILLION;
+            let threat = updater.update(&evidence);
+            let containment = selector.select(&threat.posterior);
+            assert!(containment.action.severity() >= ContainmentAction::Sandbox.severity());
+            assert!(threat.cumulative_llr_millionths > 0);
+
+            evidence.denial_rate_millionths = 0;
+            let next = updater.update(&evidence);
+            assert_eq!(next.posterior, threat.posterior);
+            assert_eq!(selector.select(&next.posterior).action, containment.action);
+        }
     }
 }

@@ -177,8 +177,8 @@ fn benign_engine_core_run_selects_allow_and_broad_risk_selects_challenge() {
     );
     assert_eq!(
         result.guardplane_hook_scope(),
-        Some(GuardplaneHookScope::HostEffects.as_str()),
-        "default Unknown trust level must explicitly report host_effects hook scope"
+        Some(GuardplaneHookScope::BudgetedAllocationAndCallTripwires.as_str()),
+        "default Unknown trust level must explicitly report its call/allocation tripwires"
     );
 
     // Broad-risk (11 canonical RuntimeCapability tags) package must still escalate to Challenge.
@@ -428,7 +428,10 @@ fn guardplane_hook_scope_explicitly_distinguishes_unknown_and_provisional_trust(
     let unknown_ctx =
         GuardplaneExtensionContext::new("ext-unknown", BTreeSet::new(), BTreeMap::new());
     assert_eq!(unknown_ctx.trust_level, GuardplaneTrustLevel::Unknown);
-    assert_eq!(unknown_ctx.hook_scope(), GuardplaneHookScope::HostEffects);
+    assert_eq!(
+        unknown_ctx.hook_scope(),
+        GuardplaneHookScope::BudgetedAllocationAndCallTripwires
+    );
 
     let mut provisional_meta = BTreeMap::new();
     provisional_meta.insert(

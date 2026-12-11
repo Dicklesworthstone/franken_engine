@@ -1855,7 +1855,7 @@ fn deeply_nested_catch_events_remain_lifo_bd_bscab() {
 }
 
 #[test]
-fn flow_inference_budget_fails_closed_on_reverse_dependency_chain_bd_bscab() {
+fn flow_inference_budget_fails_closed_on_unsupported_reverse_dependency_chain_bd_bscab() {
     let mut ir1 = Ir1Module::new(
         ContentHash::compute(b"reverse-flow-chain"),
         "reverse_flow_chain.js",
@@ -1871,6 +1871,9 @@ fn flow_inference_budget_fails_closed_on_reverse_dependency_chain_bd_bscab() {
     }
     ir1.ops.extend([
         secret_source_op(),
+        // Await's settlement/exception semantics are outside the exact scalar
+        // worklist. This path must retain the original fail-closed pass limit.
+        Ir1Op::Await,
         Ir1Op::StoreBinding { binding_id: 21 },
         Ir1Op::Pop,
         Ir1Op::LoadLiteral {
@@ -1884,6 +1887,56 @@ fn flow_inference_budget_fails_closed_on_reverse_dependency_chain_bd_bscab() {
         error,
         LoweringPipelineError::InvariantViolation {
             detail: "IR2 flow-label inference exceeded its pass budget"
+        }
+    ));
+}
+
+#[test]
+fn parsed_scalar_flow_worklist_reaches_ir3_and_retains_secret_sink_denial() {
+    let mut source = String::new();
+    for binding in 0..=32 {
+        source.push_str(&format!("let v{binding} = 0;\n"));
+    }
+    for binding in 0..32 {
+        source.push_str(&format!("v{binding} = v{};\n", binding + 1));
+    }
+    source.push_str("v32 = hostcall();\nv0;\n");
+    let source_start = source.find("hostcall()").expect("source call");
+    let source_annotation = TypedHostcallAnnotation {
+        start_offset: source_start as u64,
+        end_offset: (source_start + "hostcall()".len()) as u64,
+        capability: "random_read".to_string(),
+    };
+    let context = LoweringContext::new("scalar-trace", "scalar-decision", "scalar-policy")
+        .with_typed_hostcall_annotations(vec![source_annotation.clone()]);
+    let tree = crate::parser_api_stability::parse_script(&source).expect("parse scalar chain");
+    let ir0 = Ir0Module::from_syntax_tree(tree, "scalar_chain.js");
+    let first = lower_ir0_to_ir3(&ir0, &context)
+        .expect("long scalar dependencies must reach executable IR3");
+    let second = lower_ir0_to_ir3(&ir0, &context).expect("repeat full lowering");
+    assert_eq!(first.ir3.content_hash(), second.ir3.content_hash());
+    assert!(first.ir3.instructions.iter().any(|instruction| {
+        matches!(instruction, Ir3Instruction::HostCall { capability, .. }
+            if capability.0 == "random_read")
+    }));
+
+    let sink_start = source.len();
+    source.push_str("hostcall(v0);\n");
+    let sink_annotation = TypedHostcallAnnotation {
+        start_offset: sink_start as u64,
+        end_offset: (sink_start + "hostcall(v0)".len()) as u64,
+        capability: "console:log".to_string(),
+    };
+    let context = context.with_typed_hostcall_annotations(vec![source_annotation, sink_annotation]);
+    let tree = crate::parser_api_stability::parse_script(&source).expect("parse scalar sink");
+    let ir0 = Ir0Module::from_syntax_tree(tree, "scalar_chain_sink.js");
+    let error = lower_ir0_to_ir3(&ir0, &context)
+        .expect_err("convergence must not make a Secret source safe to disclose");
+    assert!(matches!(
+        error,
+        LoweringPipelineError::UnauthorizedFlow {
+            source_label: Label::Secret,
+            ..
         }
     ));
 }

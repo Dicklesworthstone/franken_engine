@@ -28,9 +28,11 @@
 //!    supported hostcall edges, with their exact call sites, plus a
 //!    least-authority suggestion.
 //!
-//! The report is a pure function of `(source, source_label, parse_goal)` — it
-//! carries no wall-clock or host facts — so `--format json` is byte-deterministic
-//! and content-addressed via `report_sha256`.
+//! Source-only reports depend on `(source, source_label, parse_goal)`; optional
+//! capability preflight also binds the selected policy and grants. Reports carry
+//! no wall-clock or host facts, so JSON is deterministic and content-addressed.
+
+use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -112,6 +114,8 @@ pub enum CheckFindingKind {
     UnauthorizedFlow,
     /// An IFC flow permitted only with a signed declassification receipt.
     DeclassificationRequired,
+    /// A capability required by a supported operation is absent from the selected policy.
+    PolicyDeniedCapability,
 }
 
 impl CheckFindingKind {
@@ -121,17 +125,17 @@ impl CheckFindingKind {
             Self::AmbientAuthorityViolation => "FE-CAP-0001",
             Self::UnauthorizedFlow => "FE-CAP-0002",
             Self::DeclassificationRequired => "FE-CAP-0003",
+            Self::PolicyDeniedCapability => "FE-CAP-0004",
         }
     }
 }
 
 /// Soundness confidence of a finding (E5.T4 wording discipline).
 ///
-/// The analyzer is intentionally binary: it emits a finding only when the
-/// runtime enforcer (`lowering_pipeline::lower_ir0_to_ir3`) makes the identical
-/// determination — it never guesses. Anything it cannot decide is fail-closed
-/// at the report level (`analysis_completeness`), not down-graded to a
-/// low-confidence finding. So every emitted finding is [`Definite`]; the variant
+/// Findings follow either the lowering enforcer or an exact capability check
+/// against the selected grants. Anything the analyzer cannot decide is
+/// fail-closed at the report level (`analysis_completeness`), not down-graded to
+/// a low-confidence finding. Every emitted finding is [`Definite`]; the variant
 /// is recorded explicitly on each finding so output can never be misread as a
 /// heuristic guess.
 ///
@@ -139,8 +143,8 @@ impl CheckFindingKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FindingConfidence {
-    /// The runtime enforcer makes the identical determination from the same
-    /// source of truth; this is not a heuristic inference.
+    /// The lowering enforcer or selected capability policy makes this exact
+    /// determination; this is not a heuristic inference.
     Definite,
 }
 
@@ -180,6 +184,17 @@ pub struct CapabilityRequirement {
     pub capability_tag: String,
     /// Source locations (sorted, deduped) where this capability is demanded.
     pub call_sites: Vec<SourceLocation>,
+}
+
+/// Capability preflight policy and its denied requirements.
+///
+/// This assessment concerns capability admission only. It does not promise
+/// successful execution, provider availability, or satisfaction of runtime limits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckCapabilityPolicy {
+    pub policy_id: String,
+    pub granted_capabilities: BTreeSet<RuntimeCapability>,
+    pub denied_requirements: Vec<CapabilityRequirement>,
 }
 
 // ---------------------------------------------------------------------------
@@ -255,7 +270,10 @@ pub struct AuthorityFootprintReport {
     pub fail_closed_reason: Option<String>,
     /// Minimal capability footprint with call sites (sorted by tag).
     pub required_capabilities: Vec<CapabilityRequirement>,
-    /// Ambient-authority + IFC findings.
+    /// Optional selected capability policy. Source-only analysis leaves this absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capability_policy: Option<CheckCapabilityPolicy>,
+    /// Ambient-authority, IFC, and selected-policy findings.
     pub findings: Vec<CheckFinding>,
     /// Least-authority guidance for the operator.
     pub least_authority_suggestion: String,
@@ -264,6 +282,88 @@ pub struct AuthorityFootprintReport {
 }
 
 impl AuthorityFootprintReport {
+    /// Assess the inferred requirements against explicit runtime capability grants.
+    ///
+    /// The source-only analyzer remains policy-independent. Reassessment replaces
+    /// only policy findings and never clears ambient-authority or IFC refusals.
+    pub fn with_capability_policy(
+        mut self,
+        policy_id: impl Into<String>,
+        granted_capabilities: BTreeSet<RuntimeCapability>,
+    ) -> Self {
+        let policy_id = policy_id.into();
+        self.findings
+            .retain(|finding| finding.kind != CheckFindingKind::PolicyDeniedCapability);
+        let mut denied_requirements: Vec<_> = self
+            .required_capabilities
+            .iter()
+            .filter(|requirement| {
+                // Registered internal operations can require no authority.
+                // An unknown contract is different, even when the footprint's
+                // best-effort prefix mapping offers a typed capability hint.
+                match crate::capability::hostcall_registry_row(&requirement.capability_tag) {
+                    Some(row) => row
+                        .authority
+                        .is_some_and(|capability| !granted_capabilities.contains(&capability)),
+                    None => true,
+                }
+            })
+            .cloned()
+            .collect();
+        denied_requirements.sort_by(|a, b| a.capability_tag.cmp(&b.capability_tag));
+        denied_requirements.dedup();
+        let mut reported_sites = BTreeSet::new();
+        for requirement in &denied_requirements {
+            let required_capability =
+                crate::capability::hostcall_registry_row(&requirement.capability_tag)
+                    .and_then(|row| row.authority);
+            let sites: Vec<_> = if requirement.call_sites.is_empty() {
+                vec![None]
+            } else {
+                requirement.call_sites.iter().cloned().map(Some).collect()
+            };
+            for location in sites {
+                let identity = required_capability
+                    .map(|capability| capability.to_string())
+                    .unwrap_or_else(|| requirement.capability_tag.clone());
+                if !reported_sites.insert((identity, location.clone()))
+                    || self.findings.iter().any(|finding| {
+                        finding.kind == CheckFindingKind::AmbientAuthorityViolation
+                            && finding.implied_capability == required_capability
+                            && finding.location == location
+                    })
+                {
+                    continue;
+                }
+                let message = match required_capability {
+                    Some(capability) => format!(
+                        "capability `{capability}` required by `{}` is not granted by policy `{policy_id}`",
+                        requirement.capability_tag
+                    ),
+                    None => format!(
+                        "operation `{}` has no known runtime capability contract and is denied by policy `{policy_id}`",
+                        requirement.capability_tag
+                    ),
+                };
+                self.findings.push(CheckFinding {
+                    error_code: CheckFindingKind::PolicyDeniedCapability.error_code().to_string(),
+                    kind: CheckFindingKind::PolicyDeniedCapability,
+                    confidence: FindingConfidence::Definite,
+                    message,
+                    accessor: Some(requirement.capability_tag.clone()),
+                    implied_capability: required_capability,
+                    location,
+                });
+            }
+        }
+        self.capability_policy = Some(CheckCapabilityPolicy {
+            policy_id,
+            granted_capabilities,
+            denied_requirements,
+        });
+        self.finalize()
+    }
+
     /// Coarse outcome (drives exit code).
     pub fn outcome(&self) -> CheckOutcome {
         if !self.analyzable {
@@ -295,6 +395,13 @@ impl AuthorityFootprintReport {
             "  completeness: {}\n",
             self.analysis_completeness.as_str()
         ));
+        if let Some(policy) = &self.capability_policy {
+            out.push_str(&format!(
+                "  capability policy: {} ({} grants; capability preflight only)\n",
+                policy.policy_id,
+                policy.granted_capabilities.len()
+            ));
+        }
         if !self.analyzable {
             out.push_str(&format!(
                 "  status: UNANALYZABLE (fail-closed) — {}\n",
@@ -645,6 +752,7 @@ pub fn analyze_authority_footprint_with_react_language(
         analyzable,
         fail_closed_reason: None,
         required_capabilities: Vec::new(),
+        capability_policy: None,
         findings: Vec::new(),
         least_authority_suggestion: String::new(),
         report_sha256: String::new(),
@@ -998,6 +1106,139 @@ mod tests {
             report.required_capabilities[0].capability,
             Some(RuntimeCapability::EnvRead)
         );
+    }
+
+    #[test]
+    fn named_environment_reads_are_denied_by_the_selected_capability_policy() {
+        let report = analyze_authority_footprint(
+            "42;\nprocess.env.HOME;",
+            "named-env.js",
+            ParseGoal::Script,
+        );
+        assert_eq!(report.outcome(), CheckOutcome::Clean);
+        assert!(report.capability_policy.is_none());
+        let denied = report.clone().with_capability_policy(
+            "default",
+            crate::capability::CapabilityProfile::engine_core().capabilities().clone(),
+        );
+        assert_eq!(denied.outcome(), CheckOutcome::FindingsPresent);
+        assert_eq!(denied.outcome().exit_code(), 1);
+        assert_eq!(denied.analysis_completeness, AnalysisCompleteness::Complete);
+        assert_eq!(denied.findings.len(), 1);
+        assert_eq!(denied.findings[0].error_code, "FE-CAP-0004");
+        assert_eq!(
+            denied.findings[0].implied_capability,
+            Some(RuntimeCapability::EnvRead)
+        );
+        assert_eq!(denied.findings[0].location.as_ref().unwrap().start_line, 2);
+        assert_eq!(
+            denied.capability_policy.as_ref().unwrap().denied_requirements.len(),
+            1
+        );
+        let allowed = report.with_capability_policy(
+            "named-environment",
+            BTreeSet::from([RuntimeCapability::EnvRead]),
+        );
+        assert_eq!(allowed.outcome(), CheckOutcome::Clean);
+        assert!(allowed.capability_policy.unwrap().denied_requirements.is_empty());
+    }
+
+    #[test]
+    fn policy_assessment_preserves_ambient_findings_and_content_addresses_grants() {
+        let report =
+            analyze_authority_footprint("process.env;", "raw-env.js", ParseGoal::Script);
+        assert_eq!(report.findings.len(), 1);
+        assert!(serde_json::to_value(&report).unwrap().get("capability_policy").is_none());
+        let denied = report.clone().with_capability_policy("strict", BTreeSet::new());
+        assert_eq!(denied.findings, report.findings, "one finding per capability site");
+        assert_ne!(denied.report_sha256, report.report_sha256);
+        assert_eq!(
+            denied.report_sha256,
+            denied.clone().with_capability_policy("strict", BTreeSet::new()).report_sha256
+        );
+        let allowed = denied.with_capability_policy(
+            "explicit-env",
+            BTreeSet::from([RuntimeCapability::EnvRead]),
+        );
+        assert_eq!(allowed.findings, report.findings, "a grant cannot authorize raw ambient access");
+        assert!(allowed.capability_policy.as_ref().unwrap().denied_requirements.is_empty());
+        assert_eq!(allowed.outcome(), CheckOutcome::FindingsPresent);
+    }
+
+    #[test]
+    fn registered_authority_free_operations_are_admitted_by_empty_grants() {
+        let mut report = analyze_authority_footprint("42;", "internal.js", ParseGoal::Script);
+        for tag in [
+            "promise:constructor",
+            "promise:resolve",
+            "promise:reject",
+            "promise:then",
+            "promise:all",
+            crate::capability::GENERATOR_PROLOGUE_CAPABILITY,
+            "ifc.check_flow",
+        ] {
+            let row = crate::capability::hostcall_registry_row(tag).expect("runtime contract");
+            assert_eq!(row.authority, None);
+            report.required_capabilities.push(CapabilityRequirement {
+                capability: capability_for_tag(tag),
+                capability_tag: tag.to_string(),
+                call_sites: Vec::new(),
+            });
+        }
+        let assessed = report.with_capability_policy("strict", BTreeSet::new());
+        assert_eq!(assessed.outcome(), CheckOutcome::Clean, "{assessed:?}");
+        assert!(assessed.capability_policy.as_ref().unwrap().denied_requirements.is_empty());
+        assert_eq!(
+            assessed.report_sha256,
+            assessed.clone().with_capability_policy("strict", BTreeSet::new()).report_sha256
+        );
+    }
+
+    #[test]
+    fn unknown_capability_contracts_and_aliases_fail_closed_without_duplicate_sites() {
+        let location = SourceLocation {
+            start_line: 1,
+            start_column: 1,
+            end_line: 1,
+            end_column: 3,
+        };
+        let mut report = analyze_authority_footprint("42;", "contracts.js", ParseGoal::Script);
+        report.required_capabilities = vec![
+            CapabilityRequirement {
+                capability: None,
+                capability_tag: "unregistered:effect".to_string(),
+                call_sites: vec![location.clone()],
+            },
+            CapabilityRequirement {
+                capability: capability_for_tag("fs:unregistered"),
+                capability_tag: "fs:unregistered".to_string(),
+                call_sites: vec![location.clone()],
+            },
+            CapabilityRequirement {
+                capability: Some(RuntimeCapability::EnvRead),
+                capability_tag: "env:read".to_string(),
+                call_sites: vec![location.clone()],
+            },
+            CapabilityRequirement {
+                capability: Some(RuntimeCapability::EnvRead),
+                capability_tag: "env.read".to_string(),
+                call_sites: vec![location],
+            },
+        ];
+        let denied = report.with_capability_policy("strict", BTreeSet::new());
+        assert_eq!(denied.findings.len(), 3, "two unknown contracts and one typed requirement");
+        let allowed = denied.with_capability_policy(
+            "all-known",
+            crate::capability::CapabilityProfile::full().capabilities().clone(),
+        );
+        assert_eq!(allowed.findings.len(), 2);
+        assert_eq!(allowed.findings[0].accessor.as_deref(), Some("fs:unregistered"));
+        assert_eq!(allowed.findings[1].accessor.as_deref(), Some("unregistered:effect"));
+        assert!(allowed.findings.iter().all(|finding| {
+            finding.implied_capability.is_none()
+                && finding.message.contains("no known runtime capability contract")
+        }));
+        assert_eq!(allowed.outcome(), CheckOutcome::FindingsPresent);
     }
 
     #[test]

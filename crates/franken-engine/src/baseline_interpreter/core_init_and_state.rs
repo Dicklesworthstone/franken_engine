@@ -1878,6 +1878,9 @@ impl InterpreterCore {
 
     pub(super) fn process_error_from_effect(error: EffectError) -> InterpreterError {
         match error {
+            EffectError::CapabilityDenied { .. } => InterpreterError::CapabilityDenied {
+                capability: RuntimeCapability::ProcessSpawn.to_string(),
+            },
             EffectError::HandlerError {
                 message,
                 code: Some(code),
@@ -1936,6 +1939,15 @@ impl InterpreterCore {
         request: ProcessSpawnRequest,
         args_label: &Label,
     ) -> Result<ProcessSpawnResponse, InterpreterError> {
+        // Deferred lifecycle work must observe attenuation just like the
+        // original spawn. Check before even consuming or recording an IFC
+        // refusal in the journal; a provider handle is not execution authority.
+        let effective_caps = self.effective_granted_capabilities();
+        if !effective_caps.contains(&RuntimeCapability::ProcessSpawn) {
+            return Err(InterpreterError::CapabilityDenied {
+                capability: RuntimeCapability::ProcessSpawn.to_string(),
+            });
+        }
         let Some(provider) = self.process_spawn.clone() else {
             return Err(InterpreterError::CapabilityDenied {
                 capability: "process_spawn provider admission".to_string(),
@@ -1978,8 +1990,8 @@ impl InterpreterCore {
             });
         }
         let effect = create_process_spawn_effect(request);
-        let mut stack = create_handler_stack_from_profile_with_effect_providers(
-            &CapabilityProfile::compute_only(),
+        let mut stack = create_handler_stack_for_granted_capabilities(
+            &effective_caps,
             None,
             None,
             Some(provider),
@@ -4072,6 +4084,15 @@ impl InterpreterCore {
                 // Completed effects and their recorder entries remain intact;
                 // unrelated provider failures keep their original error path.
                 return Err(InterpreterError::Cancelled);
+            }
+            Err(EffectError::CapabilityDenied { required }) => {
+                return Err(InterpreterError::CapabilityDenied {
+                    capability: required
+                        .runtime_caps
+                        .first()
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| capability.to_string()),
+                });
             }
             Err(err) => {
                 return Err(InterpreterError::InternalError {

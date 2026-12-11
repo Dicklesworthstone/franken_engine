@@ -1548,7 +1548,8 @@ pub struct OrchestratorResult {
 
 impl OrchestratorResult {
     /// Return the signed guardplane hook scope recorded for this run
-    /// (`"host_effects"` or `"instructions_and_host_effects"`), if present.
+    /// (host effects, bounded call/allocation tripwires, or full instructions),
+    /// if present.
     #[must_use]
     pub fn guardplane_hook_scope(&self) -> Option<&str> {
         self.evidence_entries.iter().rev().find_map(|entry| {
@@ -1944,7 +1945,8 @@ struct GuardplaneHookReport {
     summary: GuardplaneExecutionSummary,
     decisions: Vec<GuardplaneDecisionRecord>,
     signal_latencies: Vec<GuardplaneSignalLatencyRecord>,
-    instruction_hooks_enabled: bool,
+    hook_scope: GuardplaneHookScope,
+    tripwire_stats: Option<crate::guardplane_adapter::GuardplaneTripwireStats>,
 }
 
 #[derive(Debug, Clone)]
@@ -6685,7 +6687,8 @@ impl ExecutionOrchestrator {
             summary: guardplane_adapter.summary(),
             decisions: guardplane_adapter.decision_records(),
             signal_latencies: guardplane_adapter.signal_latency_records(),
-            instruction_hooks_enabled: guardplane_adapter.instruction_hooks_enabled(),
+            hook_scope: guardplane_adapter.hook_scope(),
+            tripwire_stats: guardplane_adapter.tripwire_stats(),
         };
         Ok((routed, Some(report)))
     }
@@ -6768,11 +6771,14 @@ impl ExecutionOrchestrator {
                 package.metadata.clone(),
             )
         };
-        let instruction_hooks_enabled = context.instruction_hooks_enabled();
-        let constructor = if instruction_hooks_enabled {
-            GuardplaneAdapter::from_runtime_config
-        } else {
-            GuardplaneAdapter::host_effects_from_runtime_config
+        let constructor = match context.hook_scope() {
+            GuardplaneHookScope::InstructionsAndHostEffects => {
+                GuardplaneAdapter::from_runtime_config
+            }
+            GuardplaneHookScope::BudgetedAllocationAndCallTripwires => {
+                GuardplaneAdapter::budgeted_tripwires_from_runtime_config
+            }
+            GuardplaneHookScope::HostEffects => GuardplaneAdapter::host_effects_from_runtime_config,
         };
         Arc::new(constructor(
             context,
@@ -7539,16 +7545,21 @@ impl ExecutionOrchestrator {
         }
         if let Some(summary) = guardplane_summary {
             builder = builder.meta("guardplane_hook_enabled".to_string(), "true".to_string());
-            let hook_scope =
-                if guardplane_report.is_some_and(|report| report.instruction_hooks_enabled) {
-                    GuardplaneHookScope::InstructionsAndHostEffects
-                } else {
-                    GuardplaneHookScope::HostEffects
-                };
+            let hook_scope = guardplane_report
+                .map_or(GuardplaneHookScope::HostEffects, |report| report.hook_scope);
             builder = builder.meta(
                 "guardplane_hook_scope".to_string(),
                 hook_scope.as_str().to_string(),
             );
+            if let Some(stats) = guardplane_report.and_then(|report| report.tripwire_stats) {
+                for (key, count) in [
+                    ("guardplane_tripwire_calls", stats.calls),
+                    ("guardplane_tripwire_allocations", stats.allocations),
+                    ("guardplane_tripwire_observations", stats.observations),
+                ] {
+                    builder = builder.meta(key.to_string(), count.to_string());
+                }
+            }
             builder = builder.meta(
                 "guardplane_hook_decisions".to_string(),
                 summary.decision_count.to_string(),
@@ -7592,12 +7603,14 @@ impl ExecutionOrchestrator {
             if let Some(posterior) = &summary.last_posterior {
                 builder = builder.witness(Witness {
                     witness_id: format!("{trace_id}:guardplane"),
-                    witness_type: if guardplane_report
-                        .is_some_and(|report| report.instruction_hooks_enabled)
-                    {
-                        "guardplane_instruction_risk"
-                    } else {
-                        "guardplane_host_effect_risk"
+                    witness_type: match hook_scope {
+                        GuardplaneHookScope::InstructionsAndHostEffects => {
+                            "guardplane_instruction_risk"
+                        }
+                        GuardplaneHookScope::BudgetedAllocationAndCallTripwires => {
+                            "guardplane_tripwire_risk"
+                        }
+                        GuardplaneHookScope::HostEffects => "guardplane_host_effect_risk",
                     }
                     .to_string(),
                     value: format!(
@@ -11245,13 +11258,31 @@ mod tests {
 
     #[test]
     fn bayesian_posterior_state_isolated_per_extension() {
-        let broad = broad_risk_package("ext-broad");
+        let mut broad = broad_risk_package("ext-broad");
+        broad.source =
+            "let total = 0; for (let i = 0; i < 32; i++) { total += i; } total;".to_string();
         let target = package_with_id("ext-target");
-        let mut interleaved = ExecutionOrchestrator::with_defaults();
+        let config = OrchestratorConfig {
+            force_lane: Some(LaneChoice::QuickJs),
+            ..OrchestratorConfig::default()
+        };
+        // Grant breadth alone is neutral. Make this fixture consume nearly
+        // its entire real instruction budget so isolation compares an actual
+        // resource anomaly against the small target's neutral completion.
+        let measured = ExecutionOrchestrator::new(config.clone())
+            .execute(&broad)
+            .expect("measure the resource-heavy fixture");
+        let budget = measured.instructions_executed + 1;
+        let mut runtime = RuntimeConfig::default();
+        runtime.execution.deterministic_budget = budget;
+        let mut interleaved =
+            ExecutionOrchestrator::new_with_runtime_config(config.clone(), runtime.clone());
         let broad_result = interleaved.execute(&broad).expect("execute broad");
         let target_after_broad = interleaved.execute(&target).expect("execute target");
+        assert!(broad_result.instructions_executed * 10 > budget * 7);
+        assert!(target_after_broad.instructions_executed * 10 <= budget * 7);
 
-        let mut fresh = ExecutionOrchestrator::with_defaults();
+        let mut fresh = ExecutionOrchestrator::new_with_runtime_config(config, runtime);
         let fresh_target = fresh.execute(&target).expect("execute fresh target");
 
         assert_ne!(broad_result.posterior, fresh_target.posterior);
@@ -11317,6 +11348,63 @@ mod tests {
                 .len(),
             2
         );
+    }
+
+    #[test]
+    fn benign_broad_grant_loop_and_json_receipts_allow_in_both_lanes_rc1210() {
+        for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+            for (case, source, expected_value) in [
+                (
+                    "loop",
+                    "let total = 0; for (let i = 0; i < 32; i++) { total += i; } total;",
+                    "496",
+                ),
+                (
+                    "json",
+                    "JSON.parse(JSON.stringify({ value: 42, items: [1, 2, 3] })).value;",
+                    "42",
+                ),
+            ] {
+                for breadth in [6, 11] {
+                    let mut package = broad_risk_package(&format!("benign-{case}-{breadth}"));
+                    package.source = source.to_string();
+                    // JSON methods require the ordinary Builtin grant. Replace
+                    // an unrelated grant so the tested breadth remains exact.
+                    package.capabilities[5] = "builtin".to_string();
+                    package.capabilities.truncate(breadth);
+                    let mut orchestrator = ExecutionOrchestrator::new(OrchestratorConfig {
+                        force_lane: Some(lane),
+                        ..OrchestratorConfig::default()
+                    });
+                    for _ in 0..3 {
+                        let result = orchestrator
+                            .execute(&package)
+                            .expect("ordinary broad-grant computation must complete");
+                        assert_eq!(result.execution_value, expected_value);
+                        assert_eq!(result.lane, lane);
+                        assert_eq!(result.posterior, Posterior::default_prior());
+                        assert_eq!(result.risk_state, RiskState::Benign);
+                        assert_eq!(result.action_decision.action, ContainmentAction::Allow);
+                        assert_eq!(result.containment_action, ContainmentAction::Allow);
+                        assert_eq!(result.expected_loss_millionths, 2_200_000);
+                        assert!(result.containment_receipt.is_none());
+                        assert!(result.host_effect_transcript.is_empty());
+                        let entry = &result.evidence_entries[0];
+                        assert_eq!(entry.chosen_action.action_name, "allow");
+                        assert_eq!(entry.chosen_action.expected_loss_millionths, 2_200_000);
+                        entry
+                            .verify_with_trusted_identity(&result.evidence_verification_identity)
+                            .expect("the real benign decision must remain signed and verifiable");
+                    }
+                    let updater = orchestrator
+                        .posterior_updaters
+                        .get(&package.extension_id)
+                        .expect("completion evidence must reach the per-extension updater");
+                    assert_eq!(updater.update_count(), 3);
+                    assert_eq!(updater.log_likelihood_ratio(), 0);
+                }
+            }
+        }
     }
 
     #[test]
@@ -14726,22 +14814,33 @@ mod tests {
     #[test]
     fn stopping_boundary_guardplane_override_reports_effective_loss() {
         for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+            let config = OrchestratorConfig {
+                force_lane: Some(lane),
+                loss_matrix_preset: LossMatrixPreset::Permissive,
+                ..OrchestratorConfig::default()
+            };
+            let mut package = guardplane_package("stopping-hook-control");
+            package.source = format!(
+                "let total = 0; for (let i = 0; i < 8; i++) {{ total += i; }} {}",
+                package.source
+            );
+            // Exercise CUSUM with observed budget pressure, while retaining
+            // an Allow-optimal posterior and the independent property hook.
+            // The granted capability count itself must not advance CUSUM.
+            let measured = ExecutionOrchestrator::new(config.clone())
+                .execute(&package)
+                .expect("measure the actual prefix before hook containment");
+            let budget = measured.instructions_executed + 1;
             let mut runtime = RuntimeConfig::default();
+            runtime.execution.deterministic_budget = budget;
+            runtime.execution.throughput_budget = budget;
             runtime.orchestrator.stopping_cusum_threshold_millionths = 100_000;
             runtime.orchestrator.stopping_cusum_reference_millionths = 100_000;
-            let mut orch = ExecutionOrchestrator::new_with_runtime_config(
-                OrchestratorConfig {
-                    force_lane: Some(lane),
-                    loss_matrix_preset: LossMatrixPreset::Permissive,
-                    ..OrchestratorConfig::default()
-                },
-                runtime,
-            );
-            let mut package = guardplane_package("stopping-hook-control");
-            package.capabilities = broad_risk_package("stopping-hook-control").capabilities;
+            let mut orch = ExecutionOrchestrator::new_with_runtime_config(config, runtime);
             let result = orch
                 .execute(&package)
                 .expect("native guardplane containment");
+            assert!(result.instructions_executed * 10 > budget * 7);
             assert_eq!(result.risk_state, RiskState::Benign);
             assert_eq!(result.action_decision.action, ContainmentAction::Allow);
             assert_eq!(

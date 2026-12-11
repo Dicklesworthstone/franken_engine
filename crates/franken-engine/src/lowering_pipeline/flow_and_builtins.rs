@@ -15372,6 +15372,238 @@ pub(super) fn hostcall_flow_label_ceiling(
 
 pub(super) const MAX_FLOW_INFERENCE_PASSES: usize = 16;
 
+/// Exact join constraints for flat scalar dataflow. This is an escape from
+/// the bounded rescanning algorithm, not a replacement for the shape-, heap-,
+/// closure-, and exception-aware simulator. Unsupported operations retain the
+/// ordinary pass limit. The graph is built only after that limit is reached,
+/// so already-convergent programs pay no graph construction cost.
+///
+/// Binding nodes accumulate stores; operation nodes represent stack values.
+/// Every admitted transfer is a join of its inputs and a constant label. The
+/// general simulator seeds the graph before propagation: an unresolved read's
+/// `Internal` floor can already have tainted a different binding on an earlier
+/// pass, and that historical taint must not be lost by solving from `Public`.
+struct ScalarFlowGraph {
+    labels: Vec<Label>,
+    users: Vec<Vec<usize>>,
+    bindings: BTreeMap<BindingId, usize>,
+}
+
+impl ScalarFlowGraph {
+    fn binding_node(&mut self, binding_id: BindingId) -> usize {
+        if let Some(&node) = self.bindings.get(&binding_id) {
+            return node;
+        }
+        let node = self.labels.len();
+        self.labels.push(Label::Public);
+        self.users.push(Vec::new());
+        self.bindings.insert(binding_id, node);
+        node
+    }
+
+    fn build(ops: &[Ir2Op], allow_legacy_string_hostcall_markers: bool) -> Option<Self> {
+        let mut graph = Self {
+            labels: vec![Label::Public; ops.len()],
+            users: vec![Vec::new(); ops.len()],
+            bindings: BTreeMap::new(),
+        };
+        let mut stack = Vec::<usize>::new();
+        for (index, op) in ops.iter().enumerate() {
+            match &op.inner {
+                Ir1Op::LoadLiteral { .. } => {
+                    if allow_legacy_string_hostcall_markers {
+                        graph.labels[index] =
+                            infer_data_label_for_op(&op.inner, &BTreeMap::new(), Label::Public);
+                    }
+                    stack.push(index);
+                }
+                Ir1Op::LoadBinding { binding_id } => {
+                    let binding = graph.binding_node(*binding_id);
+                    graph.users[binding].push(index);
+                    stack.push(index);
+                }
+                Ir1Op::StoreBinding { binding_id } | Ir1Op::InitializeBinding { binding_id } => {
+                    let input = stack.pop()?;
+                    let binding = graph.binding_node(*binding_id);
+                    graph.users[input].push(index);
+                    graph.users[index].push(binding);
+                    stack.push(index);
+                }
+                Ir1Op::CreatePerIterationBinding { binding_id, .. } => {
+                    let binding = graph.binding_node(*binding_id);
+                    graph.users[binding].push(index);
+                }
+                Ir1Op::BinaryOp { operator } => {
+                    if matches!(
+                        operator,
+                        BinaryOperator::LogicalAnd
+                            | BinaryOperator::LogicalOr
+                            | BinaryOperator::NullishCoalescing
+                    ) {
+                        return None;
+                    }
+                    let right = stack.pop()?;
+                    let left = stack.pop()?;
+                    graph.users[right].push(index);
+                    graph.users[left].push(index);
+                    stack.push(index);
+                }
+                Ir1Op::UnaryOp { operator } => {
+                    if matches!(operator, UnaryOperator::Delete | UnaryOperator::StrictDelete) {
+                        return None;
+                    }
+                    let input = stack.pop()?;
+                    graph.users[input].push(index);
+                    stack.push(index);
+                }
+                Ir1Op::AssignOp {
+                    binding_id,
+                    operator,
+                    ..
+                } => {
+                    if matches!(
+                        operator,
+                        AssignmentOperator::LogicalAndAssign
+                            | AssignmentOperator::LogicalOrAssign
+                            | AssignmentOperator::NullishCoalescingAssign
+                    ) {
+                        return None;
+                    }
+                    let input = stack.pop()?;
+                    let binding = graph.binding_node(*binding_id);
+                    graph.users[input].push(index);
+                    if !matches!(operator, AssignmentOperator::Assign) {
+                        graph.users[binding].push(index);
+                    }
+                    graph.users[index].push(binding);
+                    stack.push(index);
+                }
+                Ir1Op::Nop | Ir1Op::ExportBinding { .. } | Ir1Op::JumpIfFalsy { .. } => {
+                    graph.users[*stack.last()?].push(index);
+                }
+                Ir1Op::Pop
+                | Ir1Op::Discard
+                | Ir1Op::Throw
+                | Ir1Op::JumpIfFalsyConsume { .. }
+                | Ir1Op::JumpIfTruthy { .. }
+                | Ir1Op::JumpIfNullish { .. } => {
+                    graph.users[stack.pop()?].push(index);
+                }
+                Ir1Op::Return => {
+                    if index + 1 == ops.len() {
+                        if let Some(&input) = stack.last() {
+                            graph.users[input].push(index);
+                        }
+                    } else {
+                        graph.users[stack.pop()?].push(index);
+                    }
+                }
+                Ir1Op::Label { .. } | Ir1Op::Jump { .. } => {}
+                Ir1Op::TemplateLiteral { quasi_count } => {
+                    let count = if *quasi_count == 0 {
+                        0
+                    } else {
+                        (*quasi_count as usize).checked_mul(2)?.checked_sub(1)?
+                    };
+                    for _ in 0..count {
+                        graph.users[stack.pop()?].push(index);
+                    }
+                    stack.push(index);
+                }
+                // These exact routes have only the shared result-contract
+                // transfer. No callbacks, crypto lifecycle state, stream
+                // summaries, dynamic delegation, or authenticated releases
+                // are admitted here. Their operation annotations are still
+                // produced by the general simulator, including sink checks.
+                Ir1Op::HostCall {
+                    capability,
+                    arg_count,
+                } if matches!(
+                    capability.as_str(),
+                    "random_read"
+                        | "env:read"
+                        | "console:log"
+                        | "console:error"
+                        | "console:warn"
+                        | "console:info"
+                        | "builtin:ConsoleLog"
+                        | "builtin:ConsoleError"
+                        | "builtin:ConsoleWarn"
+                        | "builtin:ConsoleInfo"
+                ) => {
+                    use crate::capability::HostcallResultContract;
+                    graph.labels[index] = match hostcall_result_contract(capability) {
+                        HostcallResultContract::JoinInputs => Label::Public,
+                        HostcallResultContract::SourceFloor(floor) => floor,
+                        // A future registry change must not silently turn a
+                        // release, delegation, or fail-high result into a join.
+                        _ => return None,
+                    };
+                    for _ in 0..*arg_count {
+                        graph.users[stack.pop()?].push(index);
+                    }
+                    stack.push(index);
+                }
+                _ => return None,
+            }
+        }
+        Some(graph)
+    }
+
+    fn propagate(mut self, cell_labels: &mut BTreeMap<CanonicalCell, Label>) {
+        for (&binding_id, &node) in &self.bindings {
+            self.labels[node] = cell_labels
+                .get(&(0, binding_id))
+                .cloned()
+                .unwrap_or(Label::Internal);
+        }
+        let mut seeds = self
+            .labels
+            .iter()
+            .enumerate()
+            .filter_map(|(node, label)| (*label != Label::Public).then_some(node))
+            .collect::<Vec<_>>();
+        seeds.sort_unstable_by(|left, right| {
+            self.labels[*right]
+                .cmp(&self.labels[*left])
+                .then_with(|| left.cmp(right))
+        });
+        let mut pending = std::collections::VecDeque::new();
+        let mut reached = vec![false; self.labels.len()];
+        // A join-only node's solution is the greatest source label that can
+        // reach it. Flood sources in descending label order so the first
+        // visit is final: each node and edge is visited once, even with cycles
+        // and arbitrarily many Custom labels. Sorting seeds costs O(V log V);
+        // propagation costs O(V + E), with no chain-length or lattice-height
+        // multiplier. Equal-level custom labels use Label's exact Ord tie rule.
+        for seed in seeds {
+            if reached[seed] {
+                continue;
+            }
+            let label = self.labels[seed].clone();
+            reached[seed] = true;
+            pending.push_back(seed);
+            while let Some(node) = pending.pop_front() {
+                self.labels[node] = label.clone();
+                for &user in &self.users[node] {
+                    if !reached[user] {
+                        reached[user] = true;
+                        pending.push_back(user);
+                    }
+                }
+            }
+        }
+        for (binding_id, node) in self.bindings {
+            // A read-only unresolved binding must remain absent. Every
+            // written binding is already present after the simulator's seed
+            // passes; no speculative binding is introduced by the solver.
+            if let Some(label) = cell_labels.get_mut(&(0, binding_id)) {
+                *label = label.join(&self.labels[node]);
+            }
+        }
+    }
+}
+
 pub(super) fn ir2_ops_contain_nested_functions(ops: &[Ir2Op]) -> bool {
     ops.iter().any(|op| {
         matches!(
@@ -16004,14 +16236,23 @@ pub(super) fn infer_ir2_flow_annotations_bounded(
     let mut global_mutation_label = Label::Public;
     let mut global_surface_mutated = initial_global_surface_mutated;
     // A reverse binding-dependency chain can otherwise force one complete IR2
-    // rescan per binding, making inference quadratic in attacker-controlled
-    // source size. The strict pass budget bounds work to O(n) and fails closed
-    // when exact propagation would require a dedicated dependency worklist.
+    // rescan per binding. Keep the strict pass limit for general operations;
+    // an exact scalar worklist can finish long direct-binding chains in bounded
+    // work, followed by one authoritative simulator pass. No graph is built
+    // for programs that converge within the existing limit.
     // The pass that changes no binding label read the fixed point throughout,
     // so its labels are the converged ones: a further pass recomputed exactly
     // them (debug builds still check that).
     let mut fixed_point = None;
-    for _ in 0..MAX_FLOW_INFERENCE_PASSES {
+    for pass in 0..=MAX_FLOW_INFERENCE_PASSES {
+        if pass == MAX_FLOW_INFERENCE_PASSES {
+            let Some(graph) =
+                ScalarFlowGraph::build(&ir2.ops, allow_legacy_string_hostcall_markers)
+            else {
+                break;
+            };
+            graph.propagate(&mut cell_labels);
+        }
         let mut env = FlowSimEnv {
             scope_index: 0,
             capture_map: None,
@@ -20241,4 +20482,277 @@ pub(super) fn compute_completion_register_liveness(ops: &[crate::ir_contract::Ir
     }
 
     live_out
+}
+
+#[cfg(test)]
+mod scalar_flow_graph_tests {
+    use super::*;
+
+    fn module(ops: Vec<Ir1Op>) -> Ir2Module {
+        let mut module = Ir2Module::new(ContentHash::compute(b"scalar-flow"), "scalar_flow.js");
+        module.ops = ops
+            .into_iter()
+            .map(|inner| {
+                let (effect, required_capability, flow) = classify_ir1_op(&inner);
+                Ir2Op {
+                    inner,
+                    effect,
+                    required_capability,
+                    flow,
+                    span: None,
+                }
+            })
+            .collect();
+        module
+    }
+
+    // The original simulator is the oracle. Its larger test-only pass limit
+    // allows a direct comparison with exact convergence, not a second copy of
+    // the worklist's transfer implementation.
+    fn reference(
+        ops: &[Ir2Op],
+        initial: BTreeMap<BindingId, Label>,
+        accelerated: bool,
+        legacy: bool,
+    ) -> (Vec<Label>, BTreeMap<CanonicalCell, Label>) {
+        let catch_events = ir2_catch_region_events(ops).expect("catch metadata");
+        let mut cell_labels = initial
+            .into_iter()
+            .map(|(binding, label)| ((0, binding), label))
+            .collect();
+        let mut alias_graph = CellAliasGraph::default();
+        let mut opaque_external_cells = BTreeSet::new();
+        let mut global_root_cells = BTreeSet::new();
+        let mut global_mutation_label = Label::Public;
+        let mut global_surface_mutated = false;
+        let ceiling = Label::TopSecret;
+        for pass in 0..ops.len().saturating_mul(5).saturating_add(2) {
+            if accelerated && pass == 1 {
+                ScalarFlowGraph::build(ops, legacy)
+                    .expect("supported scalar graph")
+                    .propagate(&mut cell_labels);
+            }
+            let mut env = FlowSimEnv {
+                scope_index: 0,
+                capture_map: None,
+                propagate_heap_mutations: false,
+                self_free_vars: &[],
+                self_free_var_ids: &[],
+                child_captured_locals: &[],
+                cell_labels: &mut cell_labels,
+                alias_graph: &mut alias_graph,
+                opaque_external_cells: &mut opaque_external_cells,
+                global_root_cells: &mut global_root_cells,
+                global_mutation_label: &mut global_mutation_label,
+                global_surface_mutated: &mut global_surface_mutated,
+                bounded_imports: false,
+                allow_legacy_string_hostcall_markers: legacy,
+                program_label_ceiling: &ceiling,
+                param_body_ids: None,
+                param_mutation_label: None,
+                summary_depth_tracker: None,
+            };
+            let (labels, changed, catches, hmacs) = simulate_ir2_flow_labels_inner(
+                ops,
+                &mut env,
+                &catch_events,
+                HostIoExceptionProvenance::Unknown,
+                0,
+            )
+            .expect("reference flow simulation");
+            assert!(catches.is_empty() && hmacs.is_empty());
+            if !changed {
+                return (labels, cell_labels);
+            }
+        }
+        panic!("scalar reference failed to converge");
+    }
+
+    #[test]
+    fn scalar_worklist_preserves_first_pass_unresolved_read_floor() {
+        let module = module(vec![
+            Ir1Op::LoadBinding { binding_id: 1 },
+            Ir1Op::StoreBinding { binding_id: 0 },
+            Ir1Op::Pop,
+            Ir1Op::LoadLiteral {
+                value: Ir1Literal::Undefined,
+            },
+            Ir1Op::InitializeBinding { binding_id: 1 },
+            Ir1Op::Pop,
+            Ir1Op::LoadBinding { binding_id: 0 },
+            Ir1Op::Return,
+        ]);
+        let expected = reference(&module.ops, BTreeMap::new(), false, false);
+        assert_eq!(expected.1[&(0, 0)], Label::Internal);
+        assert_eq!(expected.1[&(0, 1)], Label::Public);
+        assert_eq!(expected.0[0], Label::Public);
+        assert_eq!(
+            reference(&module.ops, BTreeMap::new(), true, false),
+            expected
+        );
+    }
+
+    #[test]
+    fn scalar_worklist_matches_reference_cycles_redefinitions_and_source_contracts() {
+        let labels = [
+            Label::Public,
+            Label::Internal,
+            Label::Confidential,
+            Label::Secret,
+            Label::TopSecret,
+            Label::Custom {
+                name: "a".to_string(),
+                level: 3,
+            },
+            Label::Custom {
+                name: "z".to_string(),
+                level: 3,
+            },
+            Label::Custom {
+                name: "above_builtin".to_string(),
+                level: 12,
+            },
+        ];
+        let mut state = 0x7e57_5ca1_u64;
+        for case in 0..64 {
+            let mut ops = Vec::new();
+            for binding_id in 0..24 {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                ops.extend([
+                    Ir1Op::LoadBinding {
+                        binding_id: ((state >> 32) % 28) as u32,
+                    },
+                    Ir1Op::LoadLiteral {
+                        value: Ir1Literal::Undefined,
+                    },
+                    Ir1Op::BinaryOp {
+                        operator: BinaryOperator::Add,
+                    },
+                    Ir1Op::UnaryOp {
+                        operator: UnaryOperator::LogicalNot,
+                    },
+                    Ir1Op::AssignOp {
+                        binding_id,
+                        operator: if binding_id % 2 == 0 {
+                            AssignmentOperator::Assign
+                        } else {
+                            AssignmentOperator::AddAssign
+                        },
+                        strict: None,
+                    },
+                    Ir1Op::Pop,
+                ]);
+            }
+            // Redefine one cell after building cyclic and forward references.
+            ops.extend([
+                Ir1Op::HostCall {
+                    capability: "random_read".to_string(),
+                    arg_count: 0,
+                },
+                Ir1Op::StoreBinding {
+                    binding_id: case % 24,
+                },
+                Ir1Op::Pop,
+                Ir1Op::LoadLiteral {
+                    value: Ir1Literal::String("hostcall<\"fs.read\"> secret".into()),
+                },
+                Ir1Op::StoreBinding { binding_id: 23 },
+                Ir1Op::Pop,
+                Ir1Op::LoadBinding { binding_id: 0 },
+                Ir1Op::JumpIfFalsy { label_id: 1 },
+                Ir1Op::Nop,
+                Ir1Op::JumpIfTruthy { label_id: 1 },
+                Ir1Op::Label { id: 1 },
+                Ir1Op::LoadBinding { binding_id: 3 },
+                Ir1Op::HostCall {
+                    capability: "console:log".to_string(),
+                    arg_count: 1,
+                },
+                Ir1Op::Return,
+            ]);
+            let initial = (24..28)
+                .map(|id| (id, labels[(id as usize + case as usize) % labels.len()].clone()))
+                .collect::<BTreeMap<_, _>>();
+            let module = module(ops);
+            for legacy in [false, true] {
+                assert_eq!(
+                    reference(&module.ops, initial.clone(), true, legacy),
+                    reference(&module.ops, initial.clone(), false, legacy),
+                    "case={case}, legacy={legacy}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn scalar_worklist_lowers_twenty_thousand_binding_chain_without_releasing_secret() {
+        const BINDINGS: u32 = 20_000;
+        let mut ops = Vec::new();
+        for binding_id in 0..BINDINGS {
+            ops.extend([
+                Ir1Op::LoadBinding {
+                    binding_id: binding_id + 1,
+                },
+                Ir1Op::StoreBinding { binding_id },
+                Ir1Op::Pop,
+            ]);
+        }
+        ops.extend([
+            Ir1Op::HostCall {
+                capability: "random_read".to_string(),
+                arg_count: 0,
+            },
+            Ir1Op::StoreBinding {
+                binding_id: BINDINGS,
+            },
+            Ir1Op::Pop,
+            Ir1Op::LoadBinding { binding_id: 0 },
+            Ir1Op::HostCall {
+                capability: "console:log".to_string(),
+                arg_count: 1,
+            },
+            Ir1Op::Return,
+        ]);
+        let mut module = module(ops);
+        infer_ir2_flow_annotations(&mut module, HostIoExceptionProvenance::Unknown, false)
+            .expect("long scalar chains converge without widening the general pass budget");
+        let source = module.ops[BINDINGS as usize * 3]
+            .flow
+            .as_ref()
+            .expect("source annotation");
+        assert_eq!(source.data_label, Label::Public);
+        let sink = module.ops[module.ops.len() - 2]
+            .flow
+            .as_ref()
+            .expect("sink annotation");
+        assert_eq!(sink.data_label, Label::Secret);
+        assert!(sink.declassification_required);
+        assert!(!sink.data_label.can_flow_to(&sink.sink_clearance));
+    }
+
+    #[test]
+    fn scalar_worklist_defers_unsupported_semantics_and_malformed_stacks() {
+        for ops in [
+            vec![Ir1Op::Await],
+            vec![Ir1Op::Call { arg_count: 0 }],
+            vec![Ir1Op::BeginTry {
+                catch_label: 1,
+                finally_label: None,
+            }],
+            vec![Ir1Op::HostCall {
+                capability: "declassify.audit".to_string(),
+                arg_count: 0,
+            }],
+            vec![Ir1Op::HostCall {
+                capability: "builtin:CryptoObjectDigest".to_string(),
+                arg_count: 0,
+            }],
+            vec![Ir1Op::BinaryOp {
+                operator: BinaryOperator::Add,
+            }],
+            vec![Ir1Op::Nop],
+        ] {
+            assert!(ScalarFlowGraph::build(&module(ops).ops, false).is_none());
+        }
+    }
 }

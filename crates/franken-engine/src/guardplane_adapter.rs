@@ -12,6 +12,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
@@ -40,6 +41,11 @@ const WITNESS_CONFIDENCE_FLOOR_MILLIONTHS: i64 = 900_000;
 /// the burst-rate signal (bd-9vouw.60). Ordinary allocations, calls, and
 /// property reads are not a burst no matter how many a program performs.
 const SUSPICIOUS_OPERATION_FLOOR_MILLIONTHS: i64 = 500_000;
+/// Ordinary call and allocation-hook observations are sampled deterministically,
+/// with a separate fixed transcript budget for each kind. Runtime-identified
+/// code generation and witness denials never depend on this sampling budget.
+const TRIPWIRE_SAMPLE_INTERVAL: u64 = 1_024;
+const TRIPWIRE_NEUTRAL_SAMPLES_PER_KIND: u64 = 64;
 const TRUST_LEVEL_METADATA_KEYS: &[&str] = &[
     "capability_witness.trust_level",
     "guardplane.trust_level",
@@ -163,16 +169,19 @@ pub struct GuardplaneExtensionContext {
 
 /// Explicit, machine-readable scope of live guardplane instrumentation.
 ///
-/// Host-effect monitoring is always active; speculative instruction-level hooks
-/// activate when trust is elevated (`Provisional`/`Suspicious`/`Compromised`/`Revoked`),
-/// when an explicit witness/metadata trigger requests them, or when trust metadata is
-/// malformed. Exposing the exact scope prevents silent `Unknown -> host_effects`
-/// ambiguity in CLI run reports and evidence chains.
+/// Host-effect monitoring is always active. Unverified extensions additionally
+/// receive call/allocation tripwires with bounded ordinary observations. Full
+/// instruction monitoring activates for elevated risk, an explicit witness or
+/// metadata trigger, or malformed trust metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GuardplaneHookScope {
     /// Host-effect boundaries monitored; per-instruction speculative hooks inactive.
     HostEffects,
+    /// Calls and allocations monitored; ordinary observations have a fixed
+    /// budget. Runtime-identified code generation, witness denials and host
+    /// effects are never sampled out. Allocation hints are not resource usage.
+    BudgetedAllocationAndCallTripwires,
     /// Both per-instruction speculative hooks and host-effect boundaries monitored.
     InstructionsAndHostEffects,
 }
@@ -183,6 +192,7 @@ impl GuardplaneHookScope {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::HostEffects => "host_effects",
+            Self::BudgetedAllocationAndCallTripwires => "budgeted_allocation_and_call_tripwires",
             Self::InstructionsAndHostEffects => "instructions_and_host_effects",
         }
     }
@@ -200,8 +210,17 @@ impl GuardplaneExtensionContext {
     pub fn hook_scope(&self) -> GuardplaneHookScope {
         if self.instruction_hooks_enabled() {
             GuardplaneHookScope::InstructionsAndHostEffects
-        } else {
+        } else if self.authenticated_witness_bound
+            && matches!(
+                self.trust_level,
+                GuardplaneTrustLevel::Trusted | GuardplaneTrustLevel::Established
+            )
+        {
             GuardplaneHookScope::HostEffects
+        } else {
+            // A self-declared "signed" or "trusted" metadata value is not
+            // authentication and cannot switch off the minimum tripwire scope.
+            GuardplaneHookScope::BudgetedAllocationAndCallTripwires
         }
     }
 }
@@ -649,6 +668,16 @@ pub struct GuardplaneSignalLatencyRecord {
     pub signal_to_action_latency_ns: u64,
 }
 
+/// Coverage counters for the existing call/allocation hook sites. These are not
+/// a complete heap allocation census. Counts are execution-order based, not
+/// wall-clock rates, and never wrap on overflow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuardplaneTripwireStats {
+    pub calls: u64,
+    pub allocations: u64,
+    pub observations: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GuardplaneLatencyReport {
     pub schema_version: String,
@@ -686,7 +715,10 @@ struct GuardplaneAdapterState {
 pub struct GuardplaneAdapter {
     context: GuardplaneExtensionContext,
     epoch: SecurityEpoch,
-    instruction_hooks_enabled: bool,
+    hook_scope: GuardplaneHookScope,
+    tripwire_calls: AtomicU64,
+    tripwire_allocations: AtomicU64,
+    tripwire_observations: AtomicU64,
     state: Mutex<GuardplaneAdapterState>,
 }
 
@@ -697,12 +729,12 @@ impl GuardplaneAdapter {
         runtime_config: &RuntimeConfig,
         epoch: SecurityEpoch,
     ) -> Self {
-        Self::from_runtime_config_with_instruction_hooks(
+        Self::from_runtime_config_with_scope(
             context,
             loss_matrix,
             runtime_config,
             epoch,
-            true,
+            GuardplaneHookScope::InstructionsAndHostEffects,
         )
     }
 
@@ -716,21 +748,38 @@ impl GuardplaneAdapter {
         runtime_config: &RuntimeConfig,
         epoch: SecurityEpoch,
     ) -> Self {
-        Self::from_runtime_config_with_instruction_hooks(
+        Self::from_runtime_config_with_scope(
             context,
             loss_matrix,
             runtime_config,
             epoch,
-            false,
+            GuardplaneHookScope::HostEffects,
         )
     }
 
-    fn from_runtime_config_with_instruction_hooks(
+    /// Monitor unverified extensions without adding their static trust metadata
+    /// as behavioral evidence or retaining a decision for every ordinary call.
+    pub fn budgeted_tripwires_from_runtime_config(
         context: GuardplaneExtensionContext,
         loss_matrix: LossMatrix,
         runtime_config: &RuntimeConfig,
         epoch: SecurityEpoch,
-        instruction_hooks_enabled: bool,
+    ) -> Self {
+        Self::from_runtime_config_with_scope(
+            context,
+            loss_matrix,
+            runtime_config,
+            epoch,
+            GuardplaneHookScope::BudgetedAllocationAndCallTripwires,
+        )
+    }
+
+    fn from_runtime_config_with_scope(
+        context: GuardplaneExtensionContext,
+        loss_matrix: LossMatrix,
+        runtime_config: &RuntimeConfig,
+        epoch: SecurityEpoch,
+        hook_scope: GuardplaneHookScope,
     ) -> Self {
         let mut updater = BayesianPosteriorUpdater::new(
             Posterior::from_prior_config(&runtime_config.guardplane.priors),
@@ -742,7 +791,7 @@ impl GuardplaneAdapter {
         // extension, folded into the prior before any operation. Feeding it
         // into every hooked operation counted the same metadata as fresh
         // evidence each time (bd-9vouw.60).
-        if instruction_hooks_enabled {
+        if hook_scope == GuardplaneHookScope::InstructionsAndHostEffects {
             updater.update(&context_evidence(&context, epoch));
         }
         let mut selector = ExpectedLossSelector::new(loss_matrix);
@@ -790,7 +839,10 @@ impl GuardplaneAdapter {
         Self {
             context,
             epoch,
-            instruction_hooks_enabled,
+            hook_scope,
+            tripwire_calls: AtomicU64::new(0),
+            tripwire_allocations: AtomicU64::new(0),
+            tripwire_observations: AtomicU64::new(0),
             state: Mutex::new(GuardplaneAdapterState {
                 updater,
                 selector,
@@ -807,7 +859,36 @@ impl GuardplaneAdapter {
     }
 
     pub fn instruction_hooks_enabled(&self) -> bool {
-        self.instruction_hooks_enabled
+        self.hook_scope == GuardplaneHookScope::InstructionsAndHostEffects
+    }
+
+    pub fn hook_scope(&self) -> GuardplaneHookScope {
+        self.hook_scope
+    }
+
+    pub fn tripwire_stats(&self) -> Option<GuardplaneTripwireStats> {
+        (self.hook_scope == GuardplaneHookScope::BudgetedAllocationAndCallTripwires).then(|| {
+            GuardplaneTripwireStats {
+                calls: self.tripwire_calls.load(Ordering::Relaxed),
+                allocations: self.tripwire_allocations.load(Ordering::Relaxed),
+                observations: self.tripwire_observations.load(Ordering::Relaxed),
+            }
+        })
+    }
+
+    fn observe_tripwire(&self, security_relevant: bool, counter: &AtomicU64) -> bool {
+        let count = saturating_increment(counter);
+        // Observe the first event as well, so an already restrictive prior or
+        // failed guardrail is not deferred until the first periodic sample.
+        let sampled = count == 1
+            || (count < TRIPWIRE_SAMPLE_INTERVAL * TRIPWIRE_NEUTRAL_SAMPLES_PER_KIND
+                && count.is_multiple_of(TRIPWIRE_SAMPLE_INTERVAL));
+        if security_relevant || sampled {
+            saturating_increment(&self.tripwire_observations);
+            true
+        } else {
+            false
+        }
     }
 
     fn lock_state(&self, operation: &'static str) -> MutexGuard<'_, GuardplaneAdapterState> {
@@ -862,18 +943,59 @@ impl GuardplaneAdapter {
         hook_context: &HookContext,
         operation: GuardplaneOperation,
     ) -> HookAction {
+        self.evaluate_observation(hook_context, operation, false)
+    }
+
+    fn evaluate_budgeted_operation(
+        &self,
+        hook_context: &HookContext,
+        operation: GuardplaneOperation,
+        counter: &AtomicU64,
+        runtime_codegen: bool,
+    ) -> HookAction {
+        let security_relevant =
+            runtime_codegen || self.capability_penalty_millionths(&operation) != 0;
+        if !self.observe_tripwire(security_relevant, counter) {
+            return HookAction::Allow;
+        }
+        // Function names, argument counts and allocation size hints do not
+        // establish abuse. Keep those exact facts in the receipt, but ordinary
+        // samples only revalidate current policy with a neutral observation.
+        // The interpreter's actual heap/stack/instruction budgets remain live;
+        // this adapter cannot infer their utilization from a size hint.
+        self.evaluate_observation(hook_context, operation, !security_relevant)
+    }
+
+    fn evaluate_observation(
+        &self,
+        hook_context: &HookContext,
+        operation: GuardplaneOperation,
+        neutral_instruction: bool,
+    ) -> HookAction {
         let decision_started = std::time::Instant::now();
         let mut state = self.lock_state("evaluate_operation");
         state.operation_count = state.operation_count.saturating_add(1);
-        let suspicious_index = if operation.suspicion_millionths()
-            >= SUSPICIOUS_OPERATION_FLOOR_MILLIONTHS
+        let suspicious_index = if !neutral_instruction
+            && operation.suspicion_millionths() >= SUSPICIOUS_OPERATION_FLOOR_MILLIONTHS
         {
             state.suspicious_operation_count = state.suspicious_operation_count.saturating_add(1);
             state.suspicious_operation_count
         } else {
             0
         };
-        let evidence = self.build_evidence(&operation, suspicious_index);
+        let evidence = if neutral_instruction {
+            Evidence {
+                extension_id: self.context.extension_id.clone(),
+                hostcall_rate_millionths: 0,
+                distinct_capabilities: 1,
+                resource_score_millionths: 0,
+                timing_anomaly_millionths: 0,
+                denial_rate_millionths: 0,
+                epoch: self.epoch,
+            }
+        } else {
+            self.build_evidence(&operation, suspicious_index)
+        };
 
         // Legacy decision path (maintained for compatibility)
         let update = state.updater.update(&evidence);
@@ -1215,7 +1337,15 @@ fn context_evidence(context: &GuardplaneExtensionContext, epoch: SecurityEpoch) 
 
 impl InterpreterHook for GuardplaneAdapter {
     fn instruction_hooks_enabled(&self) -> bool {
-        self.instruction_hooks_enabled
+        GuardplaneAdapter::instruction_hooks_enabled(self)
+    }
+
+    fn call_hooks_enabled(&self) -> bool {
+        self.hook_scope != GuardplaneHookScope::HostEffects
+    }
+
+    fn allocation_hooks_enabled(&self) -> bool {
+        self.hook_scope != GuardplaneHookScope::HostEffects
     }
 
     fn pre_property_access(
@@ -1224,7 +1354,7 @@ impl InterpreterHook for GuardplaneAdapter {
         _target: &ObjectRef,
         key: &PropertyKey,
     ) -> HookAction {
-        if !self.instruction_hooks_enabled {
+        if !self.instruction_hooks_enabled() {
             return HookAction::Allow;
         }
         self.evaluate_operation(
@@ -1245,7 +1375,7 @@ impl InterpreterHook for GuardplaneAdapter {
     ) -> Result<HookAction, HookPropertyKeyCompatibilityError> {
         // Effects-only monitoring must not impose a legacy string-key ABI on
         // guest property operations, including Symbols and lone surrogates.
-        if !self.instruction_hooks_enabled {
+        if !self.instruction_hooks_enabled() {
             return Ok(HookAction::Allow);
         }
         match key {
@@ -1263,30 +1393,58 @@ impl InterpreterHook for GuardplaneAdapter {
     }
 
     fn pre_call(&self, ctx: &HookContext, callee: &FunctionRef, args: &[Value]) -> HookAction {
-        if !self.instruction_hooks_enabled {
+        if !self.call_hooks_enabled() {
             return HookAction::Allow;
         }
-        let callee_name = match callee {
-            FunctionRef::Function { name, .. } | FunctionRef::Closure { name, .. } => name.clone(),
+        let mut operation = GuardplaneOperation::Call {
+            callee_name: None,
+            arg_count: args.len(),
         };
-        self.evaluate_operation(
-            ctx,
-            GuardplaneOperation::Call {
-                callee_name,
-                arg_count: args.len(),
-            },
-        )
+        let mut neutral_instruction = false;
+        if self.hook_scope == GuardplaneHookScope::BudgetedAllocationAndCallTripwires {
+            // Only construct_dynamic_function emits this sentinel. A guest
+            // can name an ordinary IR3 function `Function` or `constructor`;
+            // its spelling cannot confer the runtime code-generation identity.
+            let runtime_codegen = matches!(callee,
+                FunctionRef::Function { function_index: u32::MAX, name: Some(name) }
+                    if name == "Function");
+            let security_relevant =
+                runtime_codegen || self.capability_penalty_millionths(&operation) != 0;
+            if !self.observe_tripwire(security_relevant, &self.tripwire_calls) {
+                return HookAction::Allow;
+            }
+            neutral_instruction = !security_relevant;
+        }
+        // Do not allocate a second copy of the name for an unsampled event.
+        // Recorded observations always retain the actual function name/arity.
+        if let GuardplaneOperation::Call { callee_name, .. } = &mut operation {
+            *callee_name = match callee {
+                FunctionRef::Function { name, .. } | FunctionRef::Closure { name, .. } => {
+                    name.clone()
+                }
+            };
+        }
+        self.evaluate_observation(ctx, operation, neutral_instruction)
     }
 
     fn pre_allocation(&self, ctx: &HookContext, kind: AllocKind, size_hint: usize) -> HookAction {
-        if !self.instruction_hooks_enabled {
+        if !self.allocation_hooks_enabled() {
             return HookAction::Allow;
         }
-        self.evaluate_operation(ctx, GuardplaneOperation::Allocation { kind, size_hint })
+        let operation = GuardplaneOperation::Allocation { kind, size_hint };
+        if self.hook_scope == GuardplaneHookScope::BudgetedAllocationAndCallTripwires {
+            return self.evaluate_budgeted_operation(
+                ctx,
+                operation,
+                &self.tripwire_allocations,
+                false,
+            );
+        }
+        self.evaluate_operation(ctx, operation)
     }
 
     fn pre_import(&self, ctx: &HookContext, specifier: &str) -> HookAction {
-        if !self.instruction_hooks_enabled {
+        if !self.instruction_hooks_enabled() {
             return HookAction::Allow;
         }
         self.evaluate_operation(
@@ -1298,7 +1456,7 @@ impl InterpreterHook for GuardplaneAdapter {
     }
 
     fn revalidate_import(&self, ctx: &HookContext, specifier: &str) -> HookAction {
-        if !self.instruction_hooks_enabled {
+        if !self.instruction_hooks_enabled() {
             return HookAction::Allow;
         }
         self.revalidate_operation(
@@ -1350,6 +1508,15 @@ impl InterpreterHook for GuardplaneAdapter {
             },
         )
     }
+}
+
+fn saturating_increment(counter: &AtomicU64) -> u64 {
+    counter
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+            Some(value.saturating_add(1))
+        })
+        .expect("saturating counter updates always succeed")
+        .saturating_add(1)
 }
 
 fn metadata_lookup<'a>(metadata: &'a BTreeMap<String, String>, keys: &[&str]) -> Option<&'a str> {
@@ -1518,6 +1685,149 @@ mod tests {
             &RuntimeConfig::default(),
             SecurityEpoch::from_raw(1),
         )
+    }
+
+    fn budgeted_adapter() -> GuardplaneAdapter {
+        GuardplaneAdapter::budgeted_tripwires_from_runtime_config(
+            context_with_metadata(&[]),
+            LossMatrix::balanced(),
+            &RuntimeConfig::default(),
+            SecurityEpoch::from_raw(1),
+        )
+    }
+
+    #[test]
+    fn unknown_scope_keeps_call_and_allocation_tripwires_without_property_hooks() {
+        for metadata in [
+            vec![],
+            vec![("guardplane.enable_instruction_hooks", "false")],
+            vec![("capability_witness.enable_hooks", "false")],
+            vec![("capability_witness.trust_level", "signed")],
+            vec![("guardplane.trust_level", "trusted")],
+            vec![("trust_level", "established")],
+        ] {
+            assert_eq!(
+                context_with_metadata(&metadata).hook_scope(),
+                GuardplaneHookScope::BudgetedAllocationAndCallTripwires,
+            );
+        }
+        let adapter = budgeted_adapter();
+        assert!(!adapter.instruction_hooks_enabled());
+        assert!(adapter.call_hooks_enabled());
+        assert!(adapter.allocation_hooks_enabled());
+        assert_eq!(
+            adapter.pre_property_access(
+                &test_hook_context(1),
+                &ObjectId(0),
+                &"__proto__".to_string()
+            ),
+            HookAction::Allow,
+        );
+        assert!(adapter.decision_records().is_empty());
+        assert_eq!(
+            context_with_metadata(&[("guardplane.enable_instruction_hooks", "true")]).hook_scope(),
+            GuardplaneHookScope::InstructionsAndHostEffects,
+        );
+    }
+
+    #[test]
+    fn ordinary_tripwire_observations_are_bounded_and_exactly_benign_neutral() {
+        let adapter = budgeted_adapter();
+        let before = admission_evidence(&adapter);
+        // Guest-controlled names/arity and mixed-unit allocation hints are not
+        // evidence of abuse, including on the sampled observations themselves.
+        let callees = ["constructor", "Function", "eval"].map(|name| FunctionRef::Function {
+            function_index: 1,
+            name: Some(name.to_string()),
+        });
+        let arguments = vec![Value::Undefined; 64];
+        let count = TRIPWIRE_SAMPLE_INTERVAL * (TRIPWIRE_NEUTRAL_SAMPLES_PER_KIND + 8);
+        for index in 1..=count {
+            let context = test_hook_context(index);
+            let callee = &callees[index as usize % callees.len()];
+            assert_eq!(
+                adapter.pre_call(&context, callee, &arguments),
+                HookAction::Allow
+            );
+            assert_eq!(
+                adapter.pre_allocation(&context, AllocKind::Closure, 1_000),
+                HookAction::Allow
+            );
+        }
+        let after = admission_evidence(&adapter);
+        assert_eq!(after.posterior, before.posterior);
+        assert_eq!(after.log_likelihood_ratio, before.log_likelihood_ratio);
+        assert_eq!(after.suspicious_operations, 0);
+        assert_eq!(after.operations, 2 * TRIPWIRE_NEUTRAL_SAMPLES_PER_KIND);
+        assert_eq!(after.guardrail_observations, after.operations);
+        assert_eq!(
+            adapter.tripwire_stats(),
+            Some(GuardplaneTripwireStats {
+                calls: count,
+                allocations: count,
+                observations: after.operations,
+            })
+        );
+        assert!(adapter.decision_records().iter().all(|decision| {
+            decision.action == HookAction::Allow
+                && decision.posterior == before.posterior
+                && decision.log_likelihood_ratio_millionths == before.log_likelihood_ratio
+        }));
+    }
+
+    #[test]
+    fn spent_ordinary_budget_never_hides_runtime_codegen_or_witness_denials() {
+        for witness_denied_allocation in [false, true] {
+            let mut adapter = budgeted_adapter();
+            if witness_denied_allocation {
+                adapter
+                    .context
+                    .denied_capabilities
+                    .insert("alloc.array".to_string());
+            }
+            let count = TRIPWIRE_SAMPLE_INTERVAL * TRIPWIRE_NEUTRAL_SAMPLES_PER_KIND;
+            adapter.tripwire_calls.store(count, Ordering::Relaxed);
+            adapter.tripwire_allocations.store(count, Ordering::Relaxed);
+            let callee = FunctionRef::Function {
+                function_index: u32::MAX,
+                name: Some("Function".to_string()),
+            };
+            let mut contained = false;
+            for index in 1..=8 {
+                let action = if witness_denied_allocation {
+                    adapter.pre_allocation(&test_hook_context(index), AllocKind::Array, 0)
+                } else {
+                    adapter.pre_call(&test_hook_context(index), &callee, &[])
+                };
+                assert_eq!(adapter.decision_records().len() as u64, index);
+                if action != HookAction::Allow {
+                    contained = true;
+                    break;
+                }
+            }
+            assert!(contained, "security-relevant events must still escalate");
+            assert!(admission_evidence(&adapter).log_likelihood_ratio > 0);
+        }
+    }
+
+    #[test]
+    fn tripwire_counters_saturate_and_denied_hostcalls_remain_live() {
+        let adapter = budgeted_adapter();
+        adapter
+            .tripwire_allocations
+            .store(u64::MAX, Ordering::Relaxed);
+        assert_eq!(
+            adapter.pre_allocation(&test_hook_context(1), AllocKind::Object, 0),
+            HookAction::Allow
+        );
+        assert_eq!(adapter.tripwire_stats().unwrap().allocations, u64::MAX);
+        assert!(adapter.decision_records().is_empty());
+        let _ = adapter.pre_hostcall(&test_hook_context(2), "fs:read", false);
+        let records = adapter.decision_records();
+        assert_eq!(records.len(), 1);
+        assert!(matches!(&records[0].operation,
+            GuardplaneOperation::Hostcall { capability, allowed: false } if capability == "fs:read"));
+        assert_eq!(adapter.tripwire_stats().unwrap().observations, 0);
     }
 
     #[derive(Debug, PartialEq)]
@@ -2580,6 +2890,7 @@ mod tests {
             BTreeSet::from(["vm_dispatch".to_string(), "fs:read".to_string()])
         );
         assert!(!ctx.instruction_hooks_enabled());
+        assert_eq!(ctx.hook_scope(), GuardplaneHookScope::HostEffects);
         assert_eq!(
             ctx.diagnostics
                 .iter()

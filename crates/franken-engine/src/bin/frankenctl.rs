@@ -361,10 +361,25 @@ enum CheckOutputFormat {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+enum CheckPolicySelection {
+    Default,
+    Strict,
+    Manifest(PathBuf),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CheckPolicyManifest {
+    policy_id: String,
+    granted_capabilities: BTreeSet<RuntimeCapability>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct CheckArgs {
     input: PathBuf,
     parse_goal: ParseGoal,
     format: CheckOutputFormat,
+    policy: CheckPolicySelection,
     /// Optional bundle directory for `run_manifest.json` + `events.jsonl`.
     out: Option<PathBuf>,
     /// Optional signed Draft PLAS witness for subsequent independent promotion.
@@ -2775,6 +2790,7 @@ fn parse_check_command(args: &[String]) -> Result<CommandSpec, String> {
     let mut input: Option<PathBuf> = None;
     let mut goal = ParseGoal::Script;
     let mut format = CheckOutputFormat::Human;
+    let mut policy = CheckPolicySelection::Default;
     let mut out: Option<PathBuf> = None;
     let mut emit_witness: Option<PathBuf> = None;
     let mut witness_signing_key: Option<PathBuf> = None;
@@ -2787,6 +2803,13 @@ fn parse_check_command(args: &[String]) -> Result<CommandSpec, String> {
             "--goal" => goal = parse_goal(&next_arg(args, &mut index, "--goal")?)?,
             "--format" => {
                 format = parse_check_output_format(&next_arg(args, &mut index, "--format")?)?
+            }
+            "--policy" => {
+                policy = match next_arg(args, &mut index, "--policy")?.as_str() {
+                    "default" => CheckPolicySelection::Default,
+                    "strict" => CheckPolicySelection::Strict,
+                    path => CheckPolicySelection::Manifest(PathBuf::from(path)),
+                };
             }
             "--out" => out = Some(PathBuf::from(next_arg(args, &mut index, "--out")?)),
             "--emit-witness" => {
@@ -2824,6 +2847,7 @@ fn parse_check_command(args: &[String]) -> Result<CommandSpec, String> {
         input,
         parse_goal: goal,
         format,
+        policy,
         out,
         emit_witness,
         witness_signing_key,
@@ -5731,7 +5755,28 @@ fn execute_check(args: CheckArgs) -> Result<i32, String> {
     let source = fs::read_to_string(&args.input)
         .map_err(|error| format!("failed to read source `{}`: {error}", args.input.display()))?;
     let source_label = args.input.display().to_string();
-    let report = analyze_authority_footprint(&source, source_label.as_str(), args.parse_goal);
+    let (policy_id, granted_capabilities) = match &args.policy {
+        CheckPolicySelection::Default => (
+            OrchestratorConfig::default().policy_id,
+            run_cli_capability_set(args.parse_goal, false),
+        ),
+        CheckPolicySelection::Strict => (
+            "strict".to_string(),
+            CapabilityProfile::compute_only().capabilities().clone(),
+        ),
+        CheckPolicySelection::Manifest(path) => {
+            let manifest = load_json_file::<CheckPolicyManifest>(path)?;
+            if manifest.policy_id.trim().is_empty() {
+                return Err(format!(
+                    "check policy manifest {} requires a non-empty policy_id",
+                    path.display()
+                ));
+            }
+            (manifest.policy_id, manifest.granted_capabilities)
+        }
+    };
+    let report = analyze_authority_footprint(&source, source_label.as_str(), args.parse_goal)
+        .with_capability_policy(policy_id, granted_capabilities);
 
     if let Some(witness_path) = args.emit_witness.as_ref() {
         if report.outcome() != CheckOutcome::Clean {
@@ -19014,6 +19059,7 @@ fn check_usage() -> String {
     [
         "check usage:",
         "  frankenctl check <file> [--goal script|module] [--format human|json] [--out <bundle-dir>]",
+        "      [--policy default|strict|<manifest.json>]",
         "      [--emit-witness <draft.json> --witness-signing-key <private.seed> --witness-epoch <n>]",
         "  frankenctl check --input <file> [--format json] [--out <bundle-dir>]",
         "",
@@ -19023,11 +19069,19 @@ fn check_usage() -> String {
         "      (error[FE-CAP-0001], with the implied RuntimeCapability + span),",
         "    - IFC findings (denied flow error[FE-CAP-0002]; declassification",
         "      obligation error[FE-CAP-0003]),",
+        "    - policy-denied capabilities (error[FE-CAP-0004]),",
         "    - a least-authority suggestion.",
         "  This is the inferred authority footprint for SUPPORTED syntax — not a proof",
         "  of noninterference for arbitrary JS/TS. Unanalyzable constructs fail closed.",
         "",
-        "  exit codes: 0 = clean, 1 = findings present, 2 = unanalyzable (fail-closed)",
+        "  --policy default uses the same script/module grants as frankenctl run.",
+        "  --policy strict admits no host capabilities. A manifest supplies explicit",
+        "  capability-preflight grants, for example:",
+        "    {\"policy_id\":\"named-env\",\"granted_capabilities\":[\"EnvRead\"]}",
+        "  This is capability preflight only; provider availability, runtime limits,",
+        "  and other execution checks still apply. Run does not consume this manifest.",
+        "",
+        "  exit codes: 0 = clean, 1 = findings present, 2 = invalid input/policy or unanalyzable",
         "  --out <dir> writes a content-addressed run_manifest.json + events.jsonl bundle.",
         "  Witness emission requires all three witness flags. The private key is an exact",
         "  32-byte seed in an owner-only regular file on supported Unix platforms.",

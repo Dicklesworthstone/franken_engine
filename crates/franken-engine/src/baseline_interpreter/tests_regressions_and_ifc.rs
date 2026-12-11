@@ -2,6 +2,147 @@
 use super::*;
 
 #[cfg(test)]
+mod host_effect_authority_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+    use frankenengine_extension_host::host_io::{
+        HostIoCapability, HostIoRequest, HostIoResponse, InMemoryHostIoTranscript,
+    };
+
+    #[derive(Debug, Default)]
+    struct CountingProvider {
+        calls: AtomicUsize,
+    }
+
+    impl HostIoProvider for CountingProvider {
+        fn name(&self) -> &str {
+            "effect-authority-regression"
+        }
+
+        fn perform(&self, request: &HostIoRequest, granted: &[HostIoCapability]) -> HostIoOutcome {
+            self.calls.fetch_add(1, AtomicOrdering::SeqCst);
+            assert!(granted.contains(&request.required_capability()));
+            match request {
+                HostIoRequest::RandomRead { byte_len } => Ok(HostIoResponse::RandomRead {
+                    bytes: vec![0x5a; *byte_len as usize],
+                }),
+                HostIoRequest::NetworkRequest { .. } => Ok(HostIoResponse::NetworkRequest {
+                    response: b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n".to_vec(),
+                }),
+                _ => panic!("unexpected effect: {request:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn direct_host_effect_helpers_recheck_current_grants_before_provider_entry() {
+        let provider = Arc::new(CountingProvider::default());
+        let recorder = Arc::new(InMemoryHostIoTranscript::recording());
+        let mut core = InterpreterCore::new(InterpreterConfig::quickjs_defaults(), "effect-grants");
+        core.set_host_io(provider.clone(), Some(recorder.clone()));
+
+        // These are the actual interpreter effect helpers, invoked without an
+        // upstream HostCall instruction gate. Provider presence alone is inert.
+        core.write_reg(0, Value::str("input.txt")).unwrap();
+        assert!(matches!(
+            core.dispatch_host_io_hostcall("fs:read", RegRange { start: 0, count: 1 }),
+            Err(InterpreterError::CapabilityDenied { capability })
+                if capability == RuntimeCapability::FsRead.to_string()
+        ));
+        assert!(core.perform_random_read_effect(4).is_err());
+        assert!(matches!(
+            core.perform_net_request_bytes(
+                "https://example.test/".into(),
+                "GET".into(),
+                Vec::new(),
+                None,
+            )
+            .unwrap(),
+            fetch::NetworkRequestOutcome::Denied
+        ));
+        assert_eq!(provider.calls.load(AtomicOrdering::SeqCst), 0);
+        assert!(recorder.entries().is_empty());
+
+        core.config
+            .granted_capabilities
+            .insert(RuntimeCapability::RandomRead);
+        assert_eq!(core.perform_random_read_effect(4).unwrap(), vec![0x5a; 4]);
+        core.config
+            .granted_capabilities
+            .insert(RuntimeCapability::NetworkEgress);
+        assert!(matches!(
+            core.perform_net_request_bytes(
+                "https://example.test/".into(),
+                "GET".into(),
+                Vec::new(),
+                None,
+            )
+            .unwrap(),
+            fetch::NetworkRequestOutcome::Response(_)
+        ));
+        assert_eq!(provider.calls.load(AtomicOrdering::SeqCst), 2);
+        assert_eq!(recorder.entries().len(), 2);
+
+        // Revoking execution grants cannot reuse an earlier authorized stack.
+        core.config.granted_capabilities.clear();
+        assert!(core.perform_random_read_effect(4).is_err());
+        assert!(matches!(
+            core.perform_net_request_bytes(
+                "https://example.test/".into(),
+                "GET".into(),
+                Vec::new(),
+                None,
+            )
+            .unwrap(),
+            fetch::NetworkRequestOutcome::Denied
+        ));
+        assert_eq!(provider.calls.load(AtomicOrdering::SeqCst), 2);
+        assert_eq!(recorder.entries().len(), 2);
+
+        // An active sandbox further restricts existing grants without changing
+        // the configured set. A later Allow cannot lift that restriction.
+        core.config.granted_capabilities.extend([
+            RuntimeCapability::RandomRead,
+            RuntimeCapability::NetworkEgress,
+        ]);
+        for action in [HookAction::Sandbox, HookAction::Allow] {
+            core.enforce_hook_action(action).unwrap();
+            assert!(core.active_sandbox.get().is_some());
+            assert!(
+                core.config
+                    .granted_capabilities
+                    .contains(&RuntimeCapability::RandomRead)
+            );
+            assert!(
+                core.config
+                    .granted_capabilities
+                    .contains(&RuntimeCapability::NetworkEgress)
+            );
+            assert!(core.perform_random_read_effect(4).is_err());
+            assert!(matches!(
+                core.perform_net_request_bytes(
+                    "https://example.test/".into(),
+                    "GET".into(),
+                    Vec::new(),
+                    None,
+                )
+                .unwrap(),
+                fetch::NetworkRequestOutcome::Denied
+            ));
+            // The sandbox's filesystem allowlist cannot grant a capability
+            // absent from the execution context.
+            assert!(matches!(
+                core.dispatch_host_io_hostcall("fs:read", RegRange { start: 0, count: 1 }),
+                Err(InterpreterError::CapabilityDenied { .. })
+            ));
+            assert_eq!(provider.calls.load(AtomicOrdering::SeqCst), 2);
+            assert_eq!(recorder.entries().len(), 2);
+        }
+    }
+}
+
+#[cfg(test)]
 mod dynamic_value_label_tests {
     use super::*;
 

@@ -12985,6 +12985,15 @@ impl InterpreterCore {
         specifier: &str,
         module: &Ir3Module,
     ) -> Result<(), InterpreterError> {
+        self.retain_module_program_with(specifier, module, || Arc::new(module.clone()))
+    }
+
+    fn retain_module_program_with(
+        &mut self,
+        specifier: &str,
+        module: &Ir3Module,
+        retain: impl FnOnce() -> Arc<Ir3Module>,
+    ) -> Result<(), InterpreterError> {
         let record = self.module_state.modules.get(specifier).ok_or_else(|| {
             InterpreterError::ModuleEvaluationFailed {
                 specifier: specifier.to_string(),
@@ -13005,7 +13014,7 @@ impl InterpreterCore {
                 specifier: specifier.to_string(),
                 reason: "module record disappeared during program retention".to_string(),
             })?;
-        record.compiled_module = Some(Arc::new(module.clone()));
+        record.compiled_module = Some(retain());
         self.module_state.retained_program_bytes = self
             .module_state
             .retained_program_bytes
@@ -13647,51 +13656,94 @@ impl InterpreterCore {
         } else {
             lowering_ctx
         };
-        // bd-j8f7q: a module a bounded importer loads bounds its own imports
-        // too, so the bound holds transitively and is checked at each edge.
-        let lowered = if import_bound.is_some() {
-            crate::lowering_pipeline::lower_bounded_import_ir0_to_ir3(&ir0, &lowering_ctx)
-        } else {
-            lower_ir0_to_ir3(&ir0, &lowering_ctx)
-        };
-        let lowering_output = match lowered {
-            Ok(lowering_output) => lowering_output,
-            Err(error) => {
-                return Err(match error {
-                    crate::lowering_pipeline::LoweringPipelineError::SemanticViolation(
-                        violation,
-                    ) => self.fail_module_with_syntax_error(resolved, violation.to_string()),
-                    error => {
-                        self.fail_module_record(resolved, &error.to_string());
-                        InterpreterError::ModuleLoweringFailed {
-                            specifier: resolved.to_string(),
-                            error: error.to_string(),
-                        }
+        // Only authenticated, statically embedded factories may reuse code
+        // across realms. Parsing, native-source memory admission and CommonJS
+        // export discovery above still run; no realm state enters this cache.
+        let cache_key = native_provider
+            .filter(|_| native_path || native_factory.is_some())
+            .and_then(|native| {
+                native_program_cache::NativeProgramKey::new(
+                    native,
+                    &ir0,
+                    &lowering_ctx,
+                    import_bound.is_some(),
+                )
+            });
+        let compiled = match cache_key.as_ref().and_then(native_program_cache::get) {
+            Some(compiled) => compiled,
+            None => {
+                // bd-j8f7q: a bounded importer's module bounds its own imports
+                // too. A cache hit retains exactly this compilation mode.
+                let lowered = if import_bound.is_some() {
+                    crate::lowering_pipeline::lower_bounded_import_ir0_to_ir3(&ir0, &lowering_ctx)
+                } else {
+                    lower_ir0_to_ir3(&ir0, &lowering_ctx)
+                };
+                let lowering_output = match lowered {
+                    Ok(output) => output,
+                    Err(error) => {
+                        return Err(match error {
+                            crate::lowering_pipeline::LoweringPipelineError::SemanticViolation(
+                                violation,
+                            ) => {
+                                self.fail_module_with_syntax_error(resolved, violation.to_string())
+                            }
+                            error => {
+                                self.fail_module_record(resolved, &error.to_string());
+                                InterpreterError::ModuleLoweringFailed {
+                                    specifier: resolved.to_string(),
+                                    error: error.to_string(),
+                                }
+                            }
+                        });
                     }
-                });
+                };
+                let flow_ceiling = crate::lowering_pipeline::lowered_unit_flow_label_ceiling(
+                    &lowering_output.ir2,
+                    lowering_ctx.host_io_exception_provenance,
+                );
+                let static_bounded_ceiling = if !is_cjs {
+                    crate::lowering_pipeline::lowered_unit_static_bounded_flow_label_ceiling(
+                        &lowering_output.ir2,
+                        lowering_ctx.host_io_exception_provenance,
+                    )
+                } else {
+                    None
+                };
+                let compiled = native_program_cache::CompiledNativeProgram {
+                    module: Arc::new(lowering_output.ir3),
+                    flow_ceiling,
+                    static_bounded_ceiling,
+                };
+                if let Some(key) = cache_key.as_ref() {
+                    // Failed compilations never enter the process cache. Live
+                    // admission/evaluation failures remain local to this realm.
+                    native_program_cache::insert(key.clone(), compiled.clone());
+                }
+                compiled
             }
         };
-        let ceiling = crate::lowering_pipeline::lowered_unit_flow_label_ceiling(
-            &lowering_output.ir2,
-            lowering_ctx.host_io_exception_provenance,
-        );
-        if let Err(refusal) = Self::check_import_flow_bound(resolved, &ceiling, import_bound) {
+        if let Err(refusal) =
+            Self::check_import_flow_bound(resolved, &compiled.flow_ceiling, import_bound)
+        {
             self.fail_module_record(resolved, &refusal.to_string());
             return Err(refusal);
         }
-        self.set_module_flow_label_ceiling(resolved, &ceiling)
+        self.set_module_flow_label_ceiling(resolved, &compiled.flow_ceiling)
             .inspect_err(|error| self.fail_module_record(resolved, &error.to_string()))?;
-        if !is_cjs
-            && let Some(static_bounded) =
-                crate::lowering_pipeline::lowered_unit_static_bounded_flow_label_ceiling(
-                    &lowering_output.ir2,
-                    lowering_ctx.host_io_exception_provenance,
-                )
-        {
-            self.set_module_static_bounded_ceiling(resolved, &static_bounded)
+        if let Some(static_bounded) = &compiled.static_bounded_ceiling {
+            self.set_module_static_bounded_ceiling(resolved, static_bounded)
                 .inspect_err(|error| self.fail_module_record(resolved, &error.to_string()))?;
         }
-        self.retain_module_program(resolved, &lowering_output.ir3)?;
+        if cache_key.is_some() {
+            // Sharing physical code does not discount the logical realm budget
+            // or skip export declaration. The exact preflight precedes retention.
+            self.retain_module_program_with(resolved, compiled.module.as_ref(), || {
+                Arc::clone(&compiled.module)
+            })?;
+        } else {
+            self.retain_module_program(resolved, compiled.module.as_ref())?;
+        }
         self.module_state
             .modules
             .get_mut(resolved)
@@ -13709,7 +13761,7 @@ impl InterpreterCore {
             return Ok(Value::Object(namespace_object));
         }
         self.evaluate_prepared_module(
-            &lowering_output.ir3,
+            compiled.module.as_ref(),
             resolved,
             is_cjs,
             !matches!(load_kind, ModuleLoadKind::Require),
@@ -17348,11 +17400,7 @@ impl InterpreterCore {
         // path (`Function(src)`, `new Function(src)`, `.call`, Reflect) ends
         // here, so it reports as a call named "Function"; `u32::MAX` marks
         // "no IR3 function".
-        if let Some(hook) = self
-            .hook
-            .as_ref()
-            .filter(|hook| hook.instruction_hooks_enabled())
-        {
+        if let Some(hook) = self.hook.as_ref().filter(|hook| hook.call_hooks_enabled()) {
             let mut arguments = Vec::with_capacity(args.count as usize);
             for index in 0..args.count {
                 arguments.push(self.builtin_arg(args, index)?.unwrap_or(Value::Undefined));
@@ -19070,5 +19118,104 @@ impl InterpreterCore {
             BuiltinFunctionKind::StreamWritableDestroy => self.writable_destroy(receiver, args),
             _ => unreachable!("finite Writable lifecycle builtin selected a non-Writable method"),
         }
+    }
+}
+
+#[cfg(test)]
+mod shared_native_program_retention_tests {
+    use super::{InterpreterConfig, InterpreterCore, InterpreterError, Ir3Module};
+    use crate::hash_tiers::ContentHash;
+    use std::cell::Cell;
+    use std::sync::Arc;
+
+    const SPECIFIER: &str = "native-retention-test:events";
+
+    fn program() -> Arc<Ir3Module> {
+        let mut module = Ir3Module::new(
+            ContentHash::compute(b"shared-native-program"),
+            "native-retention-test:source",
+        );
+        module.constant_pool.push("retained program bytes".into());
+        Arc::new(module)
+    }
+
+    fn realm_with_import_record(program: &Ir3Module) -> InterpreterCore {
+        let mut core =
+            InterpreterCore::new(InterpreterConfig::quickjs_defaults(), "retention-test");
+        core.ensure_module_record(program, SPECIFIER)
+            .expect("an imported record is created before retaining its code");
+        assert!(
+            core.module_state.modules[SPECIFIER]
+                .compiled_module
+                .is_none()
+        );
+        core
+    }
+
+    #[test]
+    fn shared_program_retention_charges_each_realm_once() {
+        let shared = program();
+        let charge = InterpreterCore::retained_module_program_bytes(&shared, SPECIFIER);
+        let mut first = realm_with_import_record(&shared);
+        let mut second = realm_with_import_record(&shared);
+
+        for core in [&mut first, &mut second] {
+            let memory_before = core.estimated_memory_bytes;
+            let programs_before = core.module_state.retained_program_bytes;
+            core.retain_module_program_with(SPECIFIER, &shared, || Arc::clone(&shared))
+                .expect("each realm retains the shared immutable program");
+            assert!(Arc::ptr_eq(
+                core.module_state.modules[SPECIFIER]
+                    .compiled_module
+                    .as_ref()
+                    .expect("retained program"),
+                &shared,
+            ));
+            assert_eq!(core.estimated_memory_bytes, memory_before + charge);
+            assert_eq!(
+                core.module_state.retained_program_bytes,
+                programs_before + charge
+            );
+
+            core.retain_module_program_with(SPECIFIER, &shared, || {
+                panic!("an already retained module must not acquire another Arc")
+            })
+            .expect("retaining an existing program is idempotent");
+            assert_eq!(core.estimated_memory_bytes, memory_before + charge);
+            assert_eq!(
+                core.module_state.retained_program_bytes,
+                programs_before + charge
+            );
+        }
+    }
+
+    #[test]
+    fn shared_program_retention_refuses_budget_before_cloning_arc() {
+        let shared = program();
+        let mut core = realm_with_import_record(&shared);
+        let memory_before = core.estimated_memory_bytes;
+        let programs_before = core.module_state.retained_program_bytes;
+        let charge = InterpreterCore::retained_module_program_bytes(&shared, SPECIFIER);
+        assert!(charge > 0);
+        core.config.max_total_memory_bytes = memory_before + charge - 1;
+        let retained = Cell::new(false);
+
+        let error = core
+            .retain_module_program_with(SPECIFIER, &shared, || {
+                retained.set(true);
+                Arc::clone(&shared)
+            })
+            .expect_err("a shared allocation still requires the full per-realm memory charge");
+        assert!(matches!(
+            error,
+            InterpreterError::MemoryBudgetExceeded { .. }
+        ));
+        assert!(!retained.get(), "budget refusal precedes Arc retention");
+        assert!(
+            core.module_state.modules[SPECIFIER]
+                .compiled_module
+                .is_none()
+        );
+        assert_eq!(core.module_state.retained_program_bytes, programs_before);
     }
 }

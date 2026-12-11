@@ -52,14 +52,23 @@ fn package(source: &str, metadata: &[(&str, &str)]) -> ExtensionPackage {
 
 #[test]
 fn default_and_false_flags_keep_live_signed_host_observations_in_both_lanes() {
-    let metadata_cases: &[&[(&str, &str)]] = &[
-        &[],
-        &[("guardplane.enable_instruction_hooks", "false")],
-        &[("capability_witness.enable_hooks", "false")],
-        &[("capability_witness.trust_level", "signed")],
+    let metadata_cases: &[(&[(&str, &str)], &str)] = &[
+        (&[], "budgeted_allocation_and_call_tripwires"),
+        (
+            &[("guardplane.enable_instruction_hooks", "false")],
+            "budgeted_allocation_and_call_tripwires",
+        ),
+        (
+            &[("capability_witness.enable_hooks", "false")],
+            "budgeted_allocation_and_call_tripwires",
+        ),
+        (
+            &[("capability_witness.trust_level", "signed")],
+            "budgeted_allocation_and_call_tripwires",
+        ),
     ];
     for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
-        for metadata in metadata_cases {
+        for (metadata, scope) in metadata_cases {
             let mut orchestrator = ExecutionOrchestrator::new_lab(OrchestratorConfig {
                 force_lane: Some(lane),
                 ..OrchestratorConfig::default()
@@ -83,7 +92,7 @@ fn default_and_false_flags_keep_live_signed_host_observations_in_both_lanes() {
                     .metadata
                     .get("guardplane_hook_scope")
                     .map(String::as_str),
-                Some("host_effects")
+                Some(*scope)
             );
             assert!(!primary.metadata.contains_key("hook_requested_action"));
             let effects: Vec<_> = result
@@ -161,21 +170,100 @@ fn default_monitoring_preserves_symbol_utf16_and_ordinary_instruction_semantics(
         });
         let result = orchestrator
             .execute(&package(source, &[]))
-            .expect("effects-only hooks must not impose the legacy property-key ABI");
+            .expect("bounded call/allocation hooks must not impose the legacy property-key ABI");
         assert_eq!(result.execution_value, "1035", "{lane:?}");
-        assert_eq!(
-            result.evidence_entries[0]
-                .metadata
-                .get("guardplane_hook_decisions")
-                .map(String::as_str),
-            Some("0"),
-            "pure instructions must not create per-instruction risk records"
+        let metadata = &result.evidence_entries[0].metadata;
+        let count = metadata["guardplane_hook_decisions"]
+            .parse::<u64>()
+            .unwrap();
+        assert!(
+            count <= 2,
+            "ordinary instruction observations are bounded: {count}"
+        );
+        assert!(
+            metadata["guardplane_tripwire_allocations"]
+                .parse::<u64>()
+                .unwrap()
+                > 0
+        );
+        assert!(
+            result
+                .guardplane_signal_latencies
+                .iter()
+                .all(|record| record.action == HookAction::Allow)
         );
         assert!(
             !result.evidence_entries[0]
                 .metadata
                 .contains_key("hook_requested_action")
         );
+    }
+}
+
+#[test]
+fn unknown_tripwires_observe_real_user_calls_and_allocations_in_both_lanes() {
+    const SOURCE: &str = r#"
+        function constructor(value) { return { value: value }; }
+        let total = 0;
+        for (let i = 0; i < 4096; i++) { total += constructor(i).value; }
+        total;
+    "#;
+    for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+        let mut runtime = RuntimeConfig::default();
+        runtime.execution.deterministic_budget = 1_000_000;
+        runtime.execution.throughput_budget = 1_000_000;
+        let mut orchestrator = ExecutionOrchestrator::new_lab_with_runtime_config(
+            OrchestratorConfig {
+                force_lane: Some(lane),
+                ..OrchestratorConfig::default()
+            },
+            runtime,
+        );
+        let identity = orchestrator.evidence_verification_identity();
+        let result = orchestrator
+            .execute(&package(SOURCE, &[]))
+            .expect("ordinary calls remain benign");
+        assert_eq!(result.execution_value, "8386560", "{lane:?}");
+        assert_eq!(result.containment_action, ContainmentAction::Allow);
+        assert_eq!(
+            result.guardplane_hook_scope(),
+            Some("budgeted_allocation_and_call_tripwires")
+        );
+        let primary = &result.evidence_entries[0];
+        let calls = primary.metadata["guardplane_tripwire_calls"]
+            .parse::<u64>()
+            .unwrap();
+        let allocations = primary.metadata["guardplane_tripwire_allocations"]
+            .parse::<u64>()
+            .unwrap();
+        let observations = primary.metadata["guardplane_tripwire_observations"]
+            .parse::<u64>()
+            .unwrap();
+        assert!(
+            calls >= 4096,
+            "the real call boundary must stay live: {lane:?}: {calls}"
+        );
+        assert!(
+            allocations >= 4096,
+            "the real allocation boundary must stay live: {lane:?}: {allocations}"
+        );
+        assert!(
+            observations > 0 && observations <= 128,
+            "bounded ordinary transcript: {observations}"
+        );
+        assert_eq!(
+            primary.metadata["guardplane_last_log_likelihood_ratio_millionths"],
+            "0"
+        );
+        assert!(
+            result
+                .guardplane_signal_latencies
+                .iter()
+                .all(|record| record.action == HookAction::Allow)
+        );
+        primary
+            .verify_with_trusted_identity(&identity)
+            .expect("coverage counters are signed");
     }
 }
 

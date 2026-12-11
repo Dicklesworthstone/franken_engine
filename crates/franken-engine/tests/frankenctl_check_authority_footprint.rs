@@ -245,10 +245,21 @@ fn check_explicit_policies_change_only_capability_preflight() {
     let first = run_check(&args);
     assert_eq!(first.status.code(), Some(0), "{}", stdout_of(&first));
     let second = run_check(&args);
-    assert_eq!(first.stdout, second.stdout, "policy-bound reports are deterministic");
+    assert_eq!(
+        first.stdout, second.stdout,
+        "policy-bound reports are deterministic"
+    );
     let report: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
-    assert_eq!(report["capability_policy"]["policy_id"], "named-environment");
-    assert!(report["capability_policy"]["denied_requirements"].as_array().unwrap().is_empty());
+    assert_eq!(
+        report["capability_policy"]["policy_id"],
+        "named-environment"
+    );
+    assert!(
+        report["capability_policy"]["denied_requirements"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
 
     fs::write(&fixture, "process.env;").expect("write raw ambient fixture");
     let ambient = run_check(&args);
@@ -259,11 +270,17 @@ fn check_explicit_policies_change_only_capability_preflight() {
 
     fs::write(&fixture, "console.log('hello');").expect("write console fixture");
     assert_eq!(
-        run_check(&[fixture.to_str().unwrap(), "--format", "json"]).status.code(),
+        run_check(&[fixture.to_str().unwrap(), "--format", "json"])
+            .status
+            .code(),
         Some(0)
     );
     let strict = run_check(&[
-        fixture.to_str().unwrap(), "--format", "json", "--policy", "strict",
+        fixture.to_str().unwrap(),
+        "--format",
+        "json",
+        "--policy",
+        "strict",
     ]);
     assert_eq!(strict.status.code(), Some(1));
     let report: serde_json::Value = serde_json::from_slice(&strict.stdout).unwrap();
@@ -271,7 +288,9 @@ fn check_explicit_policies_change_only_capability_preflight() {
     assert_eq!(report["findings"][0]["implied_capability"], "Console");
     fs::write(&fixture, "1 + 2;").expect("write pure fixture");
     assert_eq!(
-        run_check(&[fixture.to_str().unwrap(), "--policy", "strict"]).status.code(),
+        run_check(&[fixture.to_str().unwrap(), "--policy", "strict"])
+            .status
+            .code(),
         Some(0)
     );
 }
@@ -292,14 +311,16 @@ fn check_preserves_registered_promise_and_generator_policy_behavior() {
     )
     .expect("write policy");
 
-    for (source, internal_tag, needs_filesystem) in [
+    for (source, goal, internal_tag, needs_filesystem) in [
         (
             "function* values() { yield 1; } values();",
+            "script",
             "generator:prologue",
             false,
         ),
         (
-            "require('fs/promises').writeFile('result.txt', 'payload');",
+            "import { writeFile } from 'node:fs/promises'; writeFile('result.txt', 'payload');",
+            "module",
             "promise:resolve",
             true,
         ),
@@ -308,30 +329,48 @@ fn check_preserves_registered_promise_and_generator_policy_behavior() {
         for selected_policy in ["default", "strict", policy.to_str().unwrap()] {
             let output = run_check(&[
                 fixture.to_str().unwrap(),
+                "--goal",
+                goal,
                 "--format",
                 "json",
                 "--policy",
                 selected_policy,
             ]);
-            let denied_host_authority = needs_filesystem && selected_policy != policy.to_str().unwrap();
+            let denied_host_authority =
+                needs_filesystem && selected_policy != policy.to_str().unwrap();
             assert_eq!(
                 output.status.code(),
                 Some(i32::from(denied_host_authority)),
-                "source={source}, policy={selected_policy}, stdout={}, stderr={}",
+                "source={source}, goal={goal}, policy={selected_policy}, stdout={}, stderr={}",
                 stdout_of(&output),
                 String::from_utf8_lossy(&output.stderr)
             );
             let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("report");
             if needs_filesystem {
-                // This direct fs/promises call really lowers to fs:write plus
-                // promise:resolve. A plain Promise.resolve expression uses a
-                // first-class global and would not exercise this regression.
-                assert!(report["required_capabilities"].as_array().unwrap().iter().any(|entry| {
-                    entry["capability_tag"] == internal_tag && entry["capability"].is_null()
-                }), "fixture must exercise the registered authority-free operation {internal_tag}");
+                // This direct ESM fs/promises call lowers to fs:write plus
+                // promise:resolve (bypassing the CJS ambient-require gate). A plain
+                // Promise.resolve expression uses a first-class global and would
+                // not exercise this regression.
+                assert!(
+                    report["required_capabilities"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|entry| {
+                            entry["capability_tag"] == internal_tag && entry["capability"].is_null()
+                        }),
+                    "fixture must exercise the registered authority-free operation {internal_tag}; got {:?}",
+                    report["required_capabilities"]
+                );
             }
-            let denied = report["capability_policy"]["denied_requirements"].as_array().unwrap();
-            assert!(denied.iter().all(|entry| entry["capability_tag"] != internal_tag));
+            let denied = report["capability_policy"]["denied_requirements"]
+                .as_array()
+                .unwrap();
+            assert!(
+                denied
+                    .iter()
+                    .all(|entry| entry["capability_tag"] != internal_tag)
+            );
             if denied_host_authority {
                 assert!(denied.iter().any(|entry| entry["capability"] == "FsWrite"));
             } else {
@@ -362,9 +401,19 @@ fn check_rejects_invalid_policy_manifests_without_falling_back_to_default() {
             "--policy",
             policy.to_str().unwrap(),
         ]);
-        assert_eq!(output.status.code(), Some(2), "accepted invalid policy {invalid}");
-        assert!(output.stdout.is_empty(), "invalid policy must not emit a clean report");
-        assert!(!output.stderr.is_empty(), "invalid policy must explain its refusal");
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "accepted invalid policy {invalid}"
+        );
+        assert!(
+            output.stdout.is_empty(),
+            "invalid policy must not emit a clean report"
+        );
+        assert!(
+            !output.stderr.is_empty(),
+            "invalid policy must explain its refusal"
+        );
     }
 }
 
@@ -374,11 +423,17 @@ fn check_default_module_policy_uses_run_module_grants() {
     let fixture = dir.path().join("entry.mjs");
     fs::write(&fixture, "export const answer = 42;").expect("write module fixture");
     let output = run_check(&[
-        fixture.to_str().unwrap(), "--format", "json", "--goal", "module",
+        fixture.to_str().unwrap(),
+        "--format",
+        "json",
+        "--goal",
+        "module",
     ]);
     assert_eq!(output.status.code(), Some(0), "{}", stdout_of(&output));
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    let grants = report["capability_policy"]["granted_capabilities"].as_array().unwrap();
+    let grants = report["capability_policy"]["granted_capabilities"]
+        .as_array()
+        .unwrap();
     assert!(grants.iter().any(|capability| capability == "ModuleLoad"));
     assert!(grants.iter().any(|capability| capability == "Console"));
     assert!(!grants.iter().any(|capability| capability == "EnvRead"));

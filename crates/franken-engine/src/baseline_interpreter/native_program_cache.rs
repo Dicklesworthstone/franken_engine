@@ -176,7 +176,10 @@ mod tests {
 
     fn program() -> CompiledNativeProgram {
         CompiledNativeProgram {
-            module: Arc::new(Ir3Module::new(ContentHash::compute(b"cache-probe"), "probe")),
+            module: Arc::new(Ir3Module::new(
+                ContentHash::compute(b"cache-probe"),
+                "probe",
+            )),
             flow_ceiling: Label::Internal,
             static_bounded_ceiling: None,
         }

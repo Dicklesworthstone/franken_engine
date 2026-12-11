@@ -655,7 +655,9 @@ const kind = '__KIND__', mode = '__MODE__';
                 let work = usize::from(mode == "resolve");
                 assert_eq!(
                     run(&program, lane),
-                    [format!("START_ADOPT {kind} {mode} 1 {calls} {work} true true false")]
+                    [format!(
+                        "START_ADOPT {kind} {mode} 1 {calls} {work} true true false"
+                    )]
                 );
             }
         }

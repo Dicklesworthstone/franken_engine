@@ -15449,7 +15449,10 @@ impl ScalarFlowGraph {
                     stack.push(index);
                 }
                 Ir1Op::UnaryOp { operator } => {
-                    if matches!(operator, UnaryOperator::Delete | UnaryOperator::StrictDelete) {
+                    if matches!(
+                        operator,
+                        UnaryOperator::Delete | UnaryOperator::StrictDelete
+                    ) {
                         return None;
                     }
                     let input = stack.pop()?;
@@ -15530,7 +15533,8 @@ impl ScalarFlowGraph {
                         | "builtin:ConsoleError"
                         | "builtin:ConsoleWarn"
                         | "builtin:ConsoleInfo"
-                ) => {
+                ) =>
+                {
                     use crate::capability::HostcallResultContract;
                     graph.labels[index] = match hostcall_result_contract(capability) {
                         HostcallResultContract::JoinInputs => Label::Public,
@@ -20671,7 +20675,12 @@ mod scalar_flow_graph_tests {
                 Ir1Op::Return,
             ]);
             let initial = (24..28)
-                .map(|id| (id, labels[(id as usize + case as usize) % labels.len()].clone()))
+                .map(|id| {
+                    (
+                        id,
+                        labels[(id as usize + case as usize) % labels.len()].clone(),
+                    )
+                })
                 .collect::<BTreeMap<_, _>>();
             let module = module(ops);
             for legacy in [false, true] {

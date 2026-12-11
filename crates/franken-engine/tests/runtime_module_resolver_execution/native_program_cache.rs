@@ -88,12 +88,15 @@ console.log(events.once.name, events.once.length);
         let first_lines = lines(&first);
         let second_lines = lines(&second);
         assert_eq!(first_lines.len(), 2, "{lane:?}");
-        assert!(
-            first_lines[0].starts_with("async function once(emitter, eventName, options = {})"),
-            "the retained factory must expose its original function source: {}",
-            first_lines[0]
+        // Authenticated runtime factories (`\0franken-engine/native-*`) retain
+        // internal function sources for accessor auditing while intentionally
+        // presenting standard native-function `toString` output to guest code
+        // (`inspect.rs::function_source_text`). Cached reuse must preserve that
+        // boundary alongside exact name and arity across realms.
+        assert_eq!(
+            first_lines[0], "function once() { [native code] }",
+            "cached native factory must keep standard guest-visible native toString: {lane:?}"
         );
-        assert!(!first_lines[0].contains("[native code]"), "{lane:?}");
         assert_eq!(first_lines[1], "once 2", "{lane:?}");
         assert_eq!(
             first_lines, second_lines,

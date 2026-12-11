@@ -346,7 +346,9 @@ impl AuthorityFootprintReport {
                     ),
                 };
                 self.findings.push(CheckFinding {
-                    error_code: CheckFindingKind::PolicyDeniedCapability.error_code().to_string(),
+                    error_code: CheckFindingKind::PolicyDeniedCapability
+                        .error_code()
+                        .to_string(),
                     kind: CheckFindingKind::PolicyDeniedCapability,
                     confidence: FindingConfidence::Definite,
                     message,
@@ -1119,7 +1121,9 @@ mod tests {
         assert!(report.capability_policy.is_none());
         let denied = report.clone().with_capability_policy(
             "default",
-            crate::capability::CapabilityProfile::engine_core().capabilities().clone(),
+            crate::capability::CapabilityProfile::engine_core()
+                .capabilities()
+                .clone(),
         );
         assert_eq!(denied.outcome(), CheckOutcome::FindingsPresent);
         assert_eq!(denied.outcome().exit_code(), 1);
@@ -1132,7 +1136,12 @@ mod tests {
         );
         assert_eq!(denied.findings[0].location.as_ref().unwrap().start_line, 2);
         assert_eq!(
-            denied.capability_policy.as_ref().unwrap().denied_requirements.len(),
+            denied
+                .capability_policy
+                .as_ref()
+                .unwrap()
+                .denied_requirements
+                .len(),
             1
         );
         let allowed = report.with_capability_policy(
@@ -1140,28 +1149,54 @@ mod tests {
             BTreeSet::from([RuntimeCapability::EnvRead]),
         );
         assert_eq!(allowed.outcome(), CheckOutcome::Clean);
-        assert!(allowed.capability_policy.unwrap().denied_requirements.is_empty());
+        assert!(
+            allowed
+                .capability_policy
+                .unwrap()
+                .denied_requirements
+                .is_empty()
+        );
     }
 
     #[test]
     fn policy_assessment_preserves_ambient_findings_and_content_addresses_grants() {
-        let report =
-            analyze_authority_footprint("process.env;", "raw-env.js", ParseGoal::Script);
+        let report = analyze_authority_footprint("process.env;", "raw-env.js", ParseGoal::Script);
         assert_eq!(report.findings.len(), 1);
-        assert!(serde_json::to_value(&report).unwrap().get("capability_policy").is_none());
-        let denied = report.clone().with_capability_policy("strict", BTreeSet::new());
-        assert_eq!(denied.findings, report.findings, "one finding per capability site");
+        assert!(
+            serde_json::to_value(&report)
+                .unwrap()
+                .get("capability_policy")
+                .is_none()
+        );
+        let denied = report
+            .clone()
+            .with_capability_policy("strict", BTreeSet::new());
+        assert_eq!(
+            denied.findings, report.findings,
+            "one finding per capability site"
+        );
         assert_ne!(denied.report_sha256, report.report_sha256);
         assert_eq!(
             denied.report_sha256,
-            denied.clone().with_capability_policy("strict", BTreeSet::new()).report_sha256
+            denied
+                .clone()
+                .with_capability_policy("strict", BTreeSet::new())
+                .report_sha256
         );
-        let allowed = denied.with_capability_policy(
-            "explicit-env",
-            BTreeSet::from([RuntimeCapability::EnvRead]),
+        let allowed = denied
+            .with_capability_policy("explicit-env", BTreeSet::from([RuntimeCapability::EnvRead]));
+        assert_eq!(
+            allowed.findings, report.findings,
+            "a grant cannot authorize raw ambient access"
         );
-        assert_eq!(allowed.findings, report.findings, "a grant cannot authorize raw ambient access");
-        assert!(allowed.capability_policy.as_ref().unwrap().denied_requirements.is_empty());
+        assert!(
+            allowed
+                .capability_policy
+                .as_ref()
+                .unwrap()
+                .denied_requirements
+                .is_empty()
+        );
         assert_eq!(allowed.outcome(), CheckOutcome::FindingsPresent);
     }
 
@@ -1187,10 +1222,20 @@ mod tests {
         }
         let assessed = report.with_capability_policy("strict", BTreeSet::new());
         assert_eq!(assessed.outcome(), CheckOutcome::Clean, "{assessed:?}");
-        assert!(assessed.capability_policy.as_ref().unwrap().denied_requirements.is_empty());
+        assert!(
+            assessed
+                .capability_policy
+                .as_ref()
+                .unwrap()
+                .denied_requirements
+                .is_empty()
+        );
         assert_eq!(
             assessed.report_sha256,
-            assessed.clone().with_capability_policy("strict", BTreeSet::new()).report_sha256
+            assessed
+                .clone()
+                .with_capability_policy("strict", BTreeSet::new())
+                .report_sha256
         );
     }
 
@@ -1226,17 +1271,31 @@ mod tests {
             },
         ];
         let denied = report.with_capability_policy("strict", BTreeSet::new());
-        assert_eq!(denied.findings.len(), 3, "two unknown contracts and one typed requirement");
+        assert_eq!(
+            denied.findings.len(),
+            3,
+            "two unknown contracts and one typed requirement"
+        );
         let allowed = denied.with_capability_policy(
             "all-known",
-            crate::capability::CapabilityProfile::full().capabilities().clone(),
+            crate::capability::CapabilityProfile::full()
+                .capabilities()
+                .clone(),
         );
         assert_eq!(allowed.findings.len(), 2);
-        assert_eq!(allowed.findings[0].accessor.as_deref(), Some("fs:unregistered"));
-        assert_eq!(allowed.findings[1].accessor.as_deref(), Some("unregistered:effect"));
+        assert_eq!(
+            allowed.findings[0].accessor.as_deref(),
+            Some("fs:unregistered")
+        );
+        assert_eq!(
+            allowed.findings[1].accessor.as_deref(),
+            Some("unregistered:effect")
+        );
         assert!(allowed.findings.iter().all(|finding| {
             finding.implied_capability.is_none()
-                && finding.message.contains("no known runtime capability contract")
+                && finding
+                    .message
+                    .contains("no known runtime capability contract")
         }));
         assert_eq!(allowed.outcome(), CheckOutcome::FindingsPresent);
     }

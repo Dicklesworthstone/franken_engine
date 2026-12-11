@@ -475,10 +475,32 @@ pub fn mine_canonical_kernels() -> KernelCorpus {
     }
 }
 
+/// Evaluate a caller-supplied list of [`KernelSchema`] records into a
+/// validated [`KernelCorpus`], [`SynthesisEnvelope`], and
+/// [`KernelSynthEvidenceManifest`] without falling back to built-in fixtures.
+pub fn evaluate_kernel_corpus(
+    schemas: Vec<KernelSchema>,
+) -> Result<(KernelCorpus, SynthesisEnvelope, KernelSynthEvidenceManifest), KernelSynthError> {
+    validate_schemas(&schemas)?;
+    let decisions: Vec<EligibilityDecision> = schemas.iter().map(evaluate_eligibility).collect();
+    let corpus_hash = compute_corpus_hash(&schemas, &decisions);
+    let corpus = KernelCorpus {
+        schemas,
+        decisions,
+        corpus_hash,
+    };
+    let envelope = build_synthesis_envelope(&corpus.schemas);
+    let manifest = build_evidence_manifest_for_corpus(&corpus);
+    Ok((corpus, envelope, manifest))
+}
+
 /// Produce a full evidence manifest from the canonical corpus.
 pub fn run_kernel_synth_evidence() -> KernelSynthEvidenceManifest {
     let corpus = mine_canonical_kernels();
+    build_evidence_manifest_for_corpus(&corpus)
+}
 
+fn build_evidence_manifest_for_corpus(corpus: &KernelCorpus) -> KernelSynthEvidenceManifest {
     let mut eligible_count: u32 = 0;
     let mut forbidden_count: u32 = 0;
     let mut deferred_count: u32 = 0;

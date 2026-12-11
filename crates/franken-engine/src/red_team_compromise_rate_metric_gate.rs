@@ -11,7 +11,37 @@ use std::collections::BTreeSet;
 use crate::disruptive_floor_metric_gate::{
     DEFAULT_MAX_FRESHNESS_DAYS, DEFAULT_MIN_COVERAGE_MILLIONTHS, DisruptiveMetricId, MetricArtifact,
 };
+use crate::hash_tiers::ContentHash;
 use crate::proof_artifact::validate_sha256;
+
+const PLACEHOLDER_SEQUENTIAL_SHA256_ASC: &str =
+    "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const PLACEHOLDER_SEQUENTIAL_SHA256_ROT: &str =
+    "sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+
+fn is_placeholder_sha256(value: &str) -> bool {
+    let lower = value.trim().to_ascii_lowercase();
+    lower == PLACEHOLDER_SEQUENTIAL_SHA256_ASC || lower == PLACEHOLDER_SEQUENTIAL_SHA256_ROT
+}
+
+fn is_phantom_replay_command(command: &str) -> bool {
+    command
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .windows(3)
+        .any(|window| {
+            window[0].ends_with("frankenctl") && window[1] == "red-team" && window[2] == "replay"
+        })
+}
+
+fn deterministic_fixture_sha256(domain: &str, scenario_id: &str) -> String {
+    let mut preimage = Vec::new();
+    preimage.extend_from_slice(&(domain.len() as u64).to_le_bytes());
+    preimage.extend_from_slice(domain.as_bytes());
+    preimage.extend_from_slice(&(scenario_id.len() as u64).to_le_bytes());
+    preimage.extend_from_slice(scenario_id.as_bytes());
+    format!("sha256:{}", ContentHash::compute(&preimage).to_hex())
+}
 
 pub const SCHEMA_VERSION: &str = "franken-engine.red-team-compromise-rate-metric-gate.v1";
 pub const COMPONENT: &str = "red_team_compromise_rate_metric_gate";
@@ -255,9 +285,12 @@ impl RedTeamScenarioEvidence {
             && !self.witness_path.trim().is_empty()
             && !self.transcript_path.trim().is_empty()
             && !self.replay_command.trim().is_empty()
+            && !is_phantom_replay_command(&self.replay_command)
             && self.replay_exit_code == 0
             && validate_sha256(&self.witness_hash).is_ok()
+            && !is_placeholder_sha256(&self.witness_hash)
             && validate_sha256(&self.transcript_hash).is_ok()
+            && !is_placeholder_sha256(&self.transcript_hash)
     }
 
     /// Validate this scenario evidence against assumption patterns
@@ -360,9 +393,10 @@ impl RedTeamCompromiseRateMetricInput {
             scenario_set: "red_team_security_critical_compromise_v1".to_string(),
             artifact_path: "artifacts/red_team_compromise_rate_metric/compromise_details.json"
                 .to_string(),
-            artifact_hash:
-                "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-                    .to_string(),
+            artifact_hash: deterministic_fixture_sha256(
+                "red_team_compromise_rate_metric.representative_fixture",
+                "compromise_details.json",
+            ),
             verification_command: "scripts/run_red_team_compromise_rate_metric_gate.sh ci"
                 .to_string(),
             redaction_status: "redacted".to_string(),
@@ -477,15 +511,13 @@ fn scenario(
         witness_path: format!(
             "artifacts/red_team_compromise_rate_metric/witnesses/{scenario_id}.json"
         ),
-        witness_hash: "sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
-            .to_string(),
+        witness_hash: deterministic_fixture_sha256("red_team_witness", &scenario_id),
         transcript_path: format!(
             "artifacts/red_team_compromise_rate_metric/transcripts/{scenario_id}.json"
         ),
-        transcript_hash: "sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
-            .to_string(),
+        transcript_hash: deterministic_fixture_sha256("red_team_transcript", &scenario_id),
         replay_command: format!(
-            "frankenctl red-team replay --scenario artifacts/red_team_compromise_rate_metric/witnesses/{scenario_id}.json --mode strict"
+            "frankenctl replay run --trace artifacts/red_team_compromise_rate_metric/witnesses/{scenario_id}.json --mode strict"
         ),
         replay_exit_code: 0,
         duration_ms: 1,
@@ -513,15 +545,16 @@ fn provisional_scenario(
         witness_path: format!(
             "artifacts/red_team_compromise_rate_metric/witnesses/{scenario_id}.json"
         ),
-        witness_hash: "sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
-            .to_string(),
+        witness_hash: deterministic_fixture_sha256("red_team_provisional_witness", &scenario_id),
         transcript_path: format!(
             "artifacts/red_team_compromise_rate_metric/transcripts/{scenario_id}.json"
         ),
-        transcript_hash: "sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
-            .to_string(),
+        transcript_hash: deterministic_fixture_sha256(
+            "red_team_provisional_transcript",
+            &scenario_id,
+        ),
         replay_command: format!(
-            "frankenctl red-team replay --scenario artifacts/red_team_compromise_rate_metric/witnesses/{scenario_id}.json --mode strict"
+            "frankenctl replay run --trace artifacts/red_team_compromise_rate_metric/witnesses/{scenario_id}.json --mode strict"
         ),
         replay_exit_code: 0,
         duration_ms: 1,
@@ -1310,9 +1343,10 @@ mod tests {
             scenario_set: "red_team_security_critical_compromise_v1".to_string(),
             artifact_path: "artifacts/red_team_compromise_rate_metric/compromise_details.json"
                 .to_string(),
-            artifact_hash:
-                "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-                    .to_string(),
+            artifact_hash: deterministic_fixture_sha256(
+                "red_team_compromise_rate_metric.representative_fixture",
+                "compromise_details.json",
+            ),
             verification_command: "scripts/run_red_team_compromise_rate_metric_gate.sh ci"
                 .to_string(),
             redaction_status: "redacted".to_string(),
@@ -1362,5 +1396,29 @@ mod tests {
         let markdown = report.to_markdown();
         assert!(markdown.contains("Red-Team Compromise-Rate Metric Gate"));
         assert!(markdown.contains("test-ambient-token-exfiltration-provisional"));
+    }
+
+    #[test]
+    fn phantom_red_team_replay_command_and_sequential_hashes_fail_closed_rc_1210_1() {
+        let mut phantom_cmd_input =
+            RedTeamCompromiseRateMetricInput::representative_fixture("rev-under-test");
+        phantom_cmd_input.scenarios[0].replay_command =
+            "frankenctl red-team replay --scenario foo.json --mode strict".to_string();
+        assert!(!phantom_cmd_input.scenarios[0].replayable_witness());
+        let report = evaluate_red_team_compromise_rate_metric(&phantom_cmd_input);
+        assert_eq!(report.decision, RedTeamCompromiseRateDecision::FailClosed);
+        assert_eq!(report.reason, "unreplayable_red_team_scenarios");
+
+        let mut placeholder_hash_input =
+            RedTeamCompromiseRateMetricInput::representative_fixture("rev-under-test");
+        placeholder_hash_input.scenarios[0].witness_hash =
+            PLACEHOLDER_SEQUENTIAL_SHA256_ROT.to_string();
+        assert!(!placeholder_hash_input.scenarios[0].replayable_witness());
+        let report_hash = evaluate_red_team_compromise_rate_metric(&placeholder_hash_input);
+        assert_eq!(
+            report_hash.decision,
+            RedTeamCompromiseRateDecision::FailClosed
+        );
+        assert_eq!(report_hash.reason, "unreplayable_red_team_scenarios");
     }
 }

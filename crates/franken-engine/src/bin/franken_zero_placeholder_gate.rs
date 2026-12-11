@@ -206,11 +206,25 @@ fn run() -> Result<(), String> {
         } => (out_dir, waivers_path, scan_src, epoch),
     };
 
-    let effective_scan_src = scan_src.or_else(default_production_src_root);
+    let effective_scan_src = match scan_src {
+        Some(path) => {
+            if !path.is_dir() {
+                return Err(format!(
+                    "zero-placeholder gate failed closed: --scan-src `{}` is not an existing directory",
+                    path.display()
+                ));
+            }
+            path
+        }
+        None => default_production_src_root().ok_or_else(|| {
+            "zero-placeholder gate failed closed: no production source root found; pass --scan-src <DIR>"
+                .to_string()
+        })?,
+    };
     let artifacts = write_zero_placeholder_gate_bundle_with_src(
         &out_dir,
         waivers_path.as_deref(),
-        effective_scan_src.as_deref(),
+        Some(effective_scan_src.as_path()),
         &args,
         epoch,
     )?;

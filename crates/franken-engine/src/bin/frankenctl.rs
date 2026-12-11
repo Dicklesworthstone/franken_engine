@@ -977,6 +977,7 @@ enum GatesMode {
     ZeroPlaceholder {
         out_dir: PathBuf,
         waivers: Option<PathBuf>,
+        scan_src: Option<PathBuf>,
     },
     SignatureDrift {
         out_dir: PathBuf,
@@ -1010,6 +1011,7 @@ enum ReportsMode {
         out: Option<PathBuf>,
     },
     LoweringGap {
+        input: Option<PathBuf>,
         out: Option<PathBuf>,
     },
 }
@@ -1038,8 +1040,14 @@ struct SynthArgs {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SynthMode {
-    KernelContract { out_dir: PathBuf },
-    LawMining { out: Option<PathBuf> },
+    KernelContract {
+        input: PathBuf,
+        out_dir: PathBuf,
+    },
+    LawMining {
+        input: PathBuf,
+        out: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1050,7 +1058,7 @@ struct OrchestrateArgs {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum OrchestrateMode {
     ContextRefactor { out: Option<PathBuf> },
-    TailLatency { out_dir: PathBuf },
+    TailLatency { input: PathBuf, out_dir: PathBuf },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4868,6 +4876,7 @@ fn parse_gates_command(args: &[String]) -> Result<CommandSpec, String> {
 
             let mut out_dir: Option<PathBuf> = None;
             let mut waivers: Option<PathBuf> = None;
+            let mut scan_src: Option<PathBuf> = None;
 
             let mut index = 1; // Skip "zero-placeholder"
             while index < args.len() {
@@ -4878,6 +4887,9 @@ fn parse_gates_command(args: &[String]) -> Result<CommandSpec, String> {
                     "--waivers" => {
                         waivers = Some(PathBuf::from(next_arg(args, &mut index, "--waivers")?))
                     }
+                    "--scan-src" => {
+                        scan_src = Some(PathBuf::from(next_arg(args, &mut index, "--scan-src")?))
+                    }
                     flag => return Err(format!("unknown zero-placeholder flag `{flag}`")),
                 }
                 index += 1;
@@ -4887,7 +4899,11 @@ fn parse_gates_command(args: &[String]) -> Result<CommandSpec, String> {
                 .ok_or_else(|| "gates zero-placeholder requires --out-dir <dir>".to_string())?;
 
             Ok(CommandSpec::Gates(GatesArgs {
-                mode: GatesMode::ZeroPlaceholder { out_dir, waivers },
+                mode: GatesMode::ZeroPlaceholder {
+                    out_dir,
+                    waivers,
+                    scan_src,
+                },
             }))
         }
         "signature-drift" => {
@@ -5034,11 +5050,15 @@ fn parse_reports_command(args: &[String]) -> Result<CommandSpec, String> {
             }))
         }
         "lowering-gap" => {
+            let mut input: Option<PathBuf> = None;
             let mut out: Option<PathBuf> = None;
 
             let mut index = 1; // Skip "lowering-gap"
             while index < args.len() {
                 match args[index].as_str() {
+                    "--input" => {
+                        input = Some(PathBuf::from(next_arg(args, &mut index, "--input")?))
+                    }
                     "--out" => out = Some(PathBuf::from(next_arg(args, &mut index, "--out")?)),
                     flag => return Err(format!("unknown lowering-gap flag `{flag}`")),
                 }
@@ -5046,7 +5066,7 @@ fn parse_reports_command(args: &[String]) -> Result<CommandSpec, String> {
             }
 
             Ok(CommandSpec::Reports(ReportsArgs {
-                mode: ReportsMode::LoweringGap { out },
+                mode: ReportsMode::LoweringGap { input, out },
             }))
         }
         other => Err(format!("unknown reports subcommand `{other}`")),
@@ -5126,14 +5146,21 @@ fn parse_synth_command(args: &[String]) -> Result<CommandSpec, String> {
         "help" | "--help" | "-h" => Ok(CommandSpec::HelpTopic(HelpTopic::Synth)),
         "kernel-contract" => {
             if args.len() == 1 {
-                return Err("synth kernel-contract requires --out-dir <dir>".to_string());
+                return Err(
+                    "synth kernel-contract requires --input <schemas.json> and --out-dir <dir>"
+                        .to_string(),
+                );
             }
 
+            let mut input: Option<PathBuf> = None;
             let mut out_dir: Option<PathBuf> = None;
 
             let mut index = 1; // Skip "kernel-contract"
             while index < args.len() {
                 match args[index].as_str() {
+                    "--input" => {
+                        input = Some(PathBuf::from(next_arg(args, &mut index, "--input")?))
+                    }
                     "--out-dir" => {
                         out_dir = Some(PathBuf::from(next_arg(args, &mut index, "--out-dir")?))
                     }
@@ -5142,27 +5169,40 @@ fn parse_synth_command(args: &[String]) -> Result<CommandSpec, String> {
                 index += 1;
             }
 
+            let input = input.ok_or_else(|| {
+                "synth kernel-contract requires --input <schemas.json> (refusing to emit built-in fixture data)"
+                    .to_string()
+            })?;
             let out_dir = out_dir
                 .ok_or_else(|| "synth kernel-contract requires --out-dir <dir>".to_string())?;
 
             Ok(CommandSpec::Synth(SynthArgs {
-                mode: SynthMode::KernelContract { out_dir },
+                mode: SynthMode::KernelContract { input, out_dir },
             }))
         }
         "law-mining" => {
+            let mut input: Option<PathBuf> = None;
             let mut out: Option<PathBuf> = None;
 
             let mut index = 1; // Skip "law-mining"
             while index < args.len() {
                 match args[index].as_str() {
+                    "--input" => {
+                        input = Some(PathBuf::from(next_arg(args, &mut index, "--input")?))
+                    }
                     "--out" => out = Some(PathBuf::from(next_arg(args, &mut index, "--out")?)),
                     flag => return Err(format!("unknown law-mining flag `{flag}`")),
                 }
                 index += 1;
             }
 
+            let input = input.ok_or_else(|| {
+                "synth law-mining requires --input <fixture.json> (refusing to synthesize from built-in fixture data)"
+                    .to_string()
+            })?;
+
             Ok(CommandSpec::Synth(SynthArgs {
-                mode: SynthMode::LawMining { out },
+                mode: SynthMode::LawMining { input, out },
             }))
         }
         other => Err(format!("unknown synth subcommand `{other}`")),
@@ -5194,14 +5234,21 @@ fn parse_orchestrate_command(args: &[String]) -> Result<CommandSpec, String> {
         }
         "tail-latency" => {
             if args.len() == 1 {
-                return Err("orchestrate tail-latency requires --out-dir <dir>".to_string());
+                return Err(
+                    "orchestrate tail-latency requires --input <observations.json> and --out-dir <dir>"
+                        .to_string(),
+                );
             }
 
+            let mut input: Option<PathBuf> = None;
             let mut out_dir: Option<PathBuf> = None;
 
             let mut index = 1; // Skip "tail-latency"
             while index < args.len() {
                 match args[index].as_str() {
+                    "--input" => {
+                        input = Some(PathBuf::from(next_arg(args, &mut index, "--input")?))
+                    }
                     "--out-dir" => {
                         out_dir = Some(PathBuf::from(next_arg(args, &mut index, "--out-dir")?))
                     }
@@ -5210,11 +5257,15 @@ fn parse_orchestrate_command(args: &[String]) -> Result<CommandSpec, String> {
                 index += 1;
             }
 
+            let input = input.ok_or_else(|| {
+                "orchestrate tail-latency requires --input <observations.json> (refusing to synthesize from built-in nanosecond fixtures)"
+                    .to_string()
+            })?;
             let out_dir = out_dir
                 .ok_or_else(|| "orchestrate tail-latency requires --out-dir <dir>".to_string())?;
 
             Ok(CommandSpec::Orchestrate(OrchestrateArgs {
-                mode: OrchestrateMode::TailLatency { out_dir },
+                mode: OrchestrateMode::TailLatency { input, out_dir },
             }))
         }
         other => Err(format!("unknown orchestrate subcommand `{other}`")),
@@ -17492,10 +17543,22 @@ fn execute_react_contract(args: ReactContractArgs) -> Result<i32, String> {
 // New consolidated subcommand execution functions
 fn execute_gates(args: GatesArgs) -> Result<i32, String> {
     match args.mode {
-        GatesMode::ZeroPlaceholder { out_dir, waivers } => {
+        GatesMode::ZeroPlaceholder {
+            out_dir,
+            waivers,
+            scan_src,
+        } => {
             let binary = resolve_sibling_binary("franken_zero_placeholder_gate")?;
             std::fs::create_dir_all(&out_dir)
                 .map_err(|e| format!("Failed to create output directory: {e}"))?;
+
+            let resolved_scan_src = match scan_src {
+                Some(path) => Some(path),
+                None => {
+                    let cwd_src = PathBuf::from("crates/franken-engine/src");
+                    cwd_src.is_dir().then_some(cwd_src)
+                }
+            };
 
             let mut cmd = Command::new(&binary);
             cmd.arg("--out-dir")
@@ -17505,6 +17568,9 @@ fn execute_gates(args: GatesArgs) -> Result<i32, String> {
 
             if let Some(waivers_path) = &waivers {
                 cmd.arg("--waivers").arg(path_to_str(waivers_path)?);
+            }
+            if let Some(src_path) = &resolved_scan_src {
+                cmd.arg("--scan-src").arg(path_to_str(src_path)?);
             }
 
             let status = cmd
@@ -17736,12 +17802,35 @@ fn execute_reports(args: ReportsArgs) -> Result<i32, String> {
                 Ok(0)
             }
         }
-        ReportsMode::LoweringGap { out } => {
-            use frankenengine_engine::lowering_gap_inventory::write_lowering_gap_inventory_bundle;
+        ReportsMode::LoweringGap { input, out } => {
+            use frankenengine_engine::lowering_gap_inventory::{
+                scan_source_path_for_lowering_gaps, write_lowering_gap_inventory_bundle,
+            };
+
+            if let Some(input_path) = input {
+                let report = scan_source_path_for_lowering_gaps(&input_path)?;
+                if let Some(out_path) = &out {
+                    if out_path.is_dir() || out_path.extension().is_none() {
+                        std::fs::create_dir_all(out_path).map_err(|e| {
+                            format!("failed to create `{}`: {e}", out_path.display())
+                        })?;
+                        write_json_file(&out_path.join("lowering_gap_source_scan.json"), &report)?;
+                    } else {
+                        write_json_file(out_path, &report)?;
+                    }
+                }
+                print_json(&report)?;
+                return Ok(
+                    if report.parse_failed_count > 0 || report.lowering_failed_count > 0 {
+                        2
+                    } else {
+                        0
+                    },
+                );
+            }
 
             // Same lib entry point as the `franken_lowering_gap_inventory`
-            // operator binary, so the CLI surface and the RGC bundle stay
-            // compatible with the replay wrapper contract.
+            // operator binary, probing all 7 canonical lowering sites live.
             let out_dir = out.unwrap_or_else(|| {
                 let timestamp = Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
                 PathBuf::from("artifacts")
@@ -17756,7 +17845,9 @@ fn execute_reports(args: ReportsArgs) -> Result<i32, String> {
             ];
             let artifacts = write_lowering_gap_inventory_bundle(&out_dir, &command_lines)
                 .map_err(|e| e.to_string())?;
-            println!("✅ Lowering-gap inventory bundle written");
+            println!(
+                "✅ Lowering-gap inventory bundle written (scope=canonical_7_site_live_probe)"
+            );
             println!("📁 Bundle directory: {}", artifacts.out_dir.display());
             println!("📄 Inventory: {}", artifacts.inventory_path.display());
             println!("🔖 Inventory hash: {}", artifacts.inventory_hash);
@@ -17863,17 +17954,38 @@ fn which_on_path(name: &str) -> bool {
 
 fn execute_synth(args: SynthArgs) -> Result<i32, String> {
     match args.mode {
-        SynthMode::KernelContract { out_dir } => {
+        SynthMode::KernelContract { input, out_dir } => {
             use frankenengine_engine::kernel_synthesis_contract::{
-                build_synthesis_envelope, mine_canonical_kernels, run_kernel_synth_evidence,
+                KernelSchema, evaluate_kernel_corpus,
             };
+
+            #[derive(Deserialize)]
+            struct KernelSchemaWrapper {
+                schemas: Vec<KernelSchema>,
+            }
+
+            let raw = fs::read_to_string(&input).map_err(|e| {
+                format!(
+                    "failed to read kernel-contract --input `{}`: {e}",
+                    input.display()
+                )
+            })?;
+            let schemas: Vec<KernelSchema> = serde_json::from_str::<Vec<KernelSchema>>(&raw)
+                .or_else(|_| {
+                    serde_json::from_str::<KernelSchemaWrapper>(&raw).map(|wrapper| wrapper.schemas)
+                })
+                .map_err(|e| {
+                    format!(
+                        "invalid kernel-contract --input `{}` (expected JSON array of KernelSchema or {{\"schemas\": [...]}}): {e}",
+                        input.display()
+                    )
+                })?;
+
+            let (corpus, envelope, manifest) = evaluate_kernel_corpus(schemas)
+                .map_err(|e| format!("kernel-contract evaluation failed: {e}"))?;
 
             std::fs::create_dir_all(&out_dir)
                 .map_err(|e| format!("Failed to create output directory: {e}"))?;
-
-            let corpus = mine_canonical_kernels();
-            let envelope = build_synthesis_envelope(&corpus.schemas);
-            let manifest = run_kernel_synth_evidence();
 
             let contract_path = out_dir.join("kernel_contract.json");
             write_json_file(&contract_path, &manifest)?;
@@ -17885,6 +17997,7 @@ fn execute_synth(args: SynthArgs) -> Result<i32, String> {
             write_json_file(&envelope_path, &envelope)?;
 
             println!("✅ Kernel contract synthesis completed");
+            println!("📄 Input: {}", input.display());
             println!("📄 Evidence manifest: {}", contract_path.display());
             println!("📄 Kernel corpus: {}", corpus_path.display());
             println!("📄 Synthesis envelope: {}", envelope_path.display());
@@ -17897,10 +18010,16 @@ fn execute_synth(args: SynthArgs) -> Result<i32, String> {
             );
             Ok(0)
         }
-        SynthMode::LawMining { out } => {
-            use frankenengine_engine::law_mining::{LawMiningCatalog, default_fixture};
+        SynthMode::LawMining { input, out } => {
+            use frankenengine_engine::law_mining::{LawMiningCatalog, LawMiningFixture};
 
-            let fixture = default_fixture();
+            let fixture = load_json_file::<LawMiningFixture>(&input)?;
+            if fixture.counterexamples.is_empty() && fixture.evidence_entries.is_empty() {
+                return Err(format!(
+                    "law-mining --input `{}` contains neither counterexamples nor evidence_entries",
+                    input.display()
+                ));
+            }
             let catalog = LawMiningCatalog::from_sources(
                 fixture.generated_epoch,
                 &fixture.counterexamples,
@@ -17945,19 +18064,20 @@ fn execute_orchestrate(args: OrchestrateArgs) -> Result<i32, String> {
             }
             Ok(exit_code)
         }
-        OrchestrateMode::TailLatency { out_dir } => {
+        OrchestrateMode::TailLatency { input, out_dir } => {
             use frankenengine_engine::tail_latency_control_plane::{
-                StressProfile, write_tail_latency_control_plane_bundle,
+                TailLatencyControlPlaneInput, write_tail_latency_control_plane_bundle_from_input,
             };
 
+            let latency_input = load_json_file::<TailLatencyControlPlaneInput>(&input)?;
             let command_lines = vec![format!(
-                "frankenctl orchestrate tail-latency --out-dir {}",
+                "frankenctl orchestrate tail-latency --input {} --out-dir {}",
+                input.display(),
                 out_dir.display()
             )];
-            let artifacts = write_tail_latency_control_plane_bundle(
+            let artifacts = write_tail_latency_control_plane_bundle_from_input(
                 &out_dir,
-                StressProfile::Balanced,
-                1,
+                &latency_input,
                 &command_lines,
             )
             .map_err(|e| format!("tail latency control-plane bundle failed: {e}"))?;
@@ -17966,6 +18086,7 @@ fn execute_orchestrate(args: OrchestrateArgs) -> Result<i32, String> {
                 .map_err(|e| format!("failed to read tail latency report: {e}"))?;
             let report_hash = ContentHash::compute(&report_bytes).to_hex();
             println!("✅ Tail latency control-plane bundle completed");
+            println!("📄 Input: {}", input.display());
             println!("📄 Report written to: {}", artifacts.report_path.display());
             println!("🔖 Report hash: {report_hash}");
             println!("📁 Output directory: {}", artifacts.out_dir.display());
@@ -19866,7 +19987,7 @@ fn react_contract_usage() -> String {
 fn gates_usage() -> String {
     [
         "gates usage:",
-        "  frankenctl gates zero-placeholder --out-dir <dir> [--waivers <file>]",
+        "  frankenctl gates zero-placeholder --out-dir <dir> [--waivers <file>] [--scan-src <dir>]",
         "  frankenctl gates signature-drift --out-dir <dir> [--config <file>]",
         "  frankenctl gates compounding-red-team --out-dir <dir> [--config <file>]",
         "  frankenctl gates erasure-bandwidth --out-dir <dir> [--config <file>]",
@@ -19881,7 +20002,7 @@ fn reports_usage() -> String {
     [
         "reports usage:",
         "  frankenctl reports parser-oracle [--partition <smoke|full|nightly>] [--gate-mode <report_only|fail_closed>] [--seed <u64>] [--fixture-catalog <path>] [--trace-id <id>] [--decision-id <id>] [--policy-id <id>] [--out <path>]",
-        "  frankenctl reports lowering-gap [--out <file>]",
+        "  frankenctl reports lowering-gap [--input <file|dir>] [--out <file|dir>]",
         "",
         "behavior:",
         "  generate analysis reports and evidence artifacts.",
@@ -19904,8 +20025,8 @@ fn test_usage() -> String {
 fn synth_usage() -> String {
     [
         "synth usage:",
-        "  frankenctl synth kernel-contract --out-dir <dir>",
-        "  frankenctl synth law-mining [--out <file>]",
+        "  frankenctl synth kernel-contract --input <schemas.json> --out-dir <dir>",
+        "  frankenctl synth law-mining --input <fixture.json> [--out <file>]",
         "",
         "behavior:",
         "  synthesis and generation tools for runtime artifacts.",
@@ -19917,7 +20038,7 @@ fn orchestrate_usage() -> String {
     [
         "orchestrate usage:",
         "  frankenctl orchestrate context-refactor [--out <file>]",
-        "  frankenctl orchestrate tail-latency --out-dir <dir>",
+        "  frankenctl orchestrate tail-latency --input <observations.json> --out-dir <dir>",
         "",
         "behavior:",
         "  orchestration and execution management tools.",

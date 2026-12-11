@@ -5204,12 +5204,20 @@ fn parse_gates_zero_placeholder_command_parses_advertised_flags() {
         "test/gates/out".to_string(),
         "--waivers".to_string(),
         "waivers.json".to_string(),
+        "--scan-src".to_string(),
+        "crates/franken-engine/src".to_string(),
     ];
     let result = parse_command(&args).expect("should parse valid gates command");
     if let CommandSpec::Gates(gates_args) = result {
-        if let GatesMode::ZeroPlaceholder { out_dir, waivers } = gates_args.mode {
+        if let GatesMode::ZeroPlaceholder {
+            out_dir,
+            waivers,
+            scan_src,
+        } = gates_args.mode
+        {
             assert_eq!(out_dir, PathBuf::from("test/gates/out"));
             assert_eq!(waivers, Some(PathBuf::from("waivers.json")));
+            assert_eq!(scan_src, Some(PathBuf::from("crates/franken-engine/src")));
         } else {
             panic!("expected ZeroPlaceholder mode");
         }
@@ -5321,11 +5329,48 @@ fn synth_and_orchestrate_commands_execute_real_library_pipelines() {
         current_unix_ns()
     ));
     let kernel_dir = temp_root.join("kernel");
+    let kernel_input = temp_root.join("kernel_schemas.json");
+    let law_input = temp_root.join("law_input.json");
     let law_path = temp_root.join("law_catalog.json");
+    let latency_input = temp_root.join("tail_latency_input.json");
     let latency_dir = temp_root.join("tail_latency");
+    std::fs::create_dir_all(&temp_root).unwrap();
+
+    // Write caller-supplied inputs (never rely on hardcoded default fixtures).
+    let canonical_corpus =
+        frankenengine_engine::kernel_synthesis_contract::mine_canonical_kernels();
+    write_json_file(&kernel_input, &canonical_corpus.schemas).unwrap();
+    let sample_law_fixture = frankenengine_engine::law_mining::default_fixture();
+    write_json_file(&law_input, &sample_law_fixture).unwrap();
+    let sample_tail_input =
+        frankenengine_engine::tail_latency_control_plane::TailLatencyControlPlaneInput {
+            profile: frankenengine_engine::tail_latency_control_plane::StressProfile::Balanced,
+            epoch: 7,
+            utilization_millionths: 620_000,
+            stages: vec![
+                frankenengine_engine::tail_latency_control_plane::TailLatencyStageInput {
+                    stage: frankenengine_engine::stage_envelope_certificate::ExecutionStage::ExecutionQuantum,
+                    arrival_rate_millionths: 400_000,
+                    mean_service_ns: 320_000,
+                    observation:
+                        frankenengine_engine::stage_envelope_certificate::StageLatencyObservation {
+                            stage: frankenengine_engine::stage_envelope_certificate::ExecutionStage::ExecutionQuantum,
+                            stage_label: None,
+                            observation_count: 64,
+                            p50_ns: 75_000,
+                            p95_ns: 240_000,
+                            p99_ns: 850_000,
+                            p999_ns: 3_800_000,
+                            observed_epoch: 7,
+                        },
+                },
+            ],
+        };
+    write_json_file(&latency_input, &sample_tail_input).unwrap();
 
     let exit_kernel = execute_synth(SynthArgs {
         mode: SynthMode::KernelContract {
+            input: kernel_input,
             out_dir: kernel_dir.clone(),
         },
     })
@@ -5345,6 +5390,7 @@ fn synth_and_orchestrate_commands_execute_real_library_pipelines() {
 
     let exit_law = execute_synth(SynthArgs {
         mode: SynthMode::LawMining {
+            input: law_input,
             out: Some(law_path.clone()),
         },
     })
@@ -5357,6 +5403,7 @@ fn synth_and_orchestrate_commands_execute_real_library_pipelines() {
 
     let exit_latency = execute_orchestrate(OrchestrateArgs {
         mode: OrchestrateMode::TailLatency {
+            input: latency_input,
             out_dir: latency_dir.clone(),
         },
     })
@@ -5382,6 +5429,7 @@ fn lowering_gap_emits_a_real_inventory_bundle() {
 
     let exit = execute_reports(ReportsArgs {
         mode: ReportsMode::LoweringGap {
+            input: None,
             out: Some(out_dir.clone()),
         },
     })
@@ -5534,12 +5582,15 @@ fn parse_synth_kernel_contract_command_parses_advertised_flags() {
     let args = vec![
         "synth".to_string(),
         "kernel-contract".to_string(),
+        "--input".to_string(),
+        "synth/kernel/schemas.json".to_string(),
         "--out-dir".to_string(),
         "synth/kernel/out".to_string(),
     ];
     let result = parse_command(&args).expect("should parse valid synth command");
     if let CommandSpec::Synth(synth_args) = result {
-        if let SynthMode::KernelContract { out_dir } = synth_args.mode {
+        if let SynthMode::KernelContract { input, out_dir } = synth_args.mode {
+            assert_eq!(input, PathBuf::from("synth/kernel/schemas.json"));
             assert_eq!(out_dir, PathBuf::from("synth/kernel/out"));
         } else {
             panic!("expected KernelContract mode");
@@ -5547,6 +5598,15 @@ fn parse_synth_kernel_contract_command_parses_advertised_flags() {
     } else {
         panic!("expected Synth command");
     }
+
+    // Fail closed when --input is omitted (never silently emit built-in fixture data).
+    let missing_input = vec![
+        "synth".to_string(),
+        "kernel-contract".to_string(),
+        "--out-dir".to_string(),
+        "synth/kernel/out".to_string(),
+    ];
+    assert!(parse_command(&missing_input).is_err());
 }
 
 #[test]
@@ -5554,12 +5614,15 @@ fn parse_orchestrate_tail_latency_command_parses_advertised_flags() {
     let args = vec![
         "orchestrate".to_string(),
         "tail-latency".to_string(),
+        "--input".to_string(),
+        "orchestrate/latency/obs.json".to_string(),
         "--out-dir".to_string(),
         "orchestrate/latency/out".to_string(),
     ];
     let result = parse_command(&args).expect("should parse valid orchestrate command");
     if let CommandSpec::Orchestrate(orchestrate_args) = result {
-        if let OrchestrateMode::TailLatency { out_dir } = orchestrate_args.mode {
+        if let OrchestrateMode::TailLatency { input, out_dir } = orchestrate_args.mode {
+            assert_eq!(input, PathBuf::from("orchestrate/latency/obs.json"));
             assert_eq!(out_dir, PathBuf::from("orchestrate/latency/out"));
         } else {
             panic!("expected TailLatency mode");
@@ -5567,6 +5630,15 @@ fn parse_orchestrate_tail_latency_command_parses_advertised_flags() {
     } else {
         panic!("expected Orchestrate command");
     }
+
+    // Fail closed when --input is omitted.
+    let missing_input = vec![
+        "orchestrate".to_string(),
+        "tail-latency".to_string(),
+        "--out-dir".to_string(),
+        "orchestrate/latency/out".to_string(),
+    ];
+    assert!(parse_command(&missing_input).is_err());
 }
 
 #[test]

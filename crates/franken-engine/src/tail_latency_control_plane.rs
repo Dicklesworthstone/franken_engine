@@ -354,11 +354,97 @@ pub fn default_stage_envelopes() -> Vec<StageLatencyEnvelope> {
     ]
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TailLatencyStageInput {
+    pub stage: ExecutionStage,
+    pub arrival_rate_millionths: u64,
+    pub mean_service_ns: u64,
+    pub observation: StageLatencyObservation,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TailLatencyControlPlaneInput {
+    pub profile: StressProfile,
+    pub epoch: u64,
+    pub utilization_millionths: u64,
+    pub stages: Vec<TailLatencyStageInput>,
+}
+
 pub fn build_tail_latency_control_plane_report(
     profile: StressProfile,
     epoch: u64,
 ) -> Result<TailLatencyControlPlaneReport, TailLatencyControlPlaneWriteError> {
     let scenario = workload_scenario(profile, epoch);
+    build_tail_latency_control_plane_report_for_scenario(scenario, epoch)
+}
+
+pub fn build_tail_latency_control_plane_report_from_input(
+    input: &TailLatencyControlPlaneInput,
+) -> Result<TailLatencyControlPlaneReport, TailLatencyControlPlaneWriteError> {
+    if input.stages.is_empty() {
+        return Err(TailLatencyControlPlaneWriteError::PolicyValidation {
+            detail: "tail-latency input must contain at least one stage observation".to_string(),
+        });
+    }
+    if input.utilization_millionths > 1_000_000 {
+        return Err(TailLatencyControlPlaneWriteError::PolicyValidation {
+            detail: format!(
+                "tail-latency utilization_millionths {} exceeds 1_000_000",
+                input.utilization_millionths
+            ),
+        });
+    }
+    let stages = input
+        .stages
+        .iter()
+        .map(|entry| {
+            if entry.observation.stage != entry.stage {
+                return Err(TailLatencyControlPlaneWriteError::PolicyValidation {
+                    detail: format!(
+                        "stage mismatch: outer {:?} != observation {:?}",
+                        entry.stage, entry.observation.stage
+                    ),
+                });
+            }
+            if entry.observation.observation_count == 0 {
+                return Err(TailLatencyControlPlaneWriteError::PolicyValidation {
+                    detail: format!("stage {:?} must have observation_count > 0", entry.stage),
+                });
+            }
+            Ok(StageScenario {
+                stage: entry.stage,
+                arrival_rate_millionths: entry.arrival_rate_millionths,
+                mean_service_ns: entry.mean_service_ns,
+                observation: entry.observation.clone(),
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let admission_plan = stages
+        .iter()
+        .map(|stage| AdmissionInvocation {
+            stage: stage.stage,
+            priority: if stage.stage == ExecutionStage::ExecutionQuantum {
+                AdmissionPriority::High
+            } else {
+                AdmissionPriority::Normal
+            },
+            count: 2,
+        })
+        .collect();
+    let scenario = WorkloadScenario {
+        profile: input.profile,
+        utilization_millionths: input.utilization_millionths,
+        stages,
+        admission_plan,
+    };
+    build_tail_latency_control_plane_report_for_scenario(scenario, input.epoch)
+}
+
+fn build_tail_latency_control_plane_report_for_scenario(
+    scenario: WorkloadScenario,
+    epoch: u64,
+) -> Result<TailLatencyControlPlaneReport, TailLatencyControlPlaneWriteError> {
+    let profile = scenario.profile;
     let envelopes = default_stage_envelopes();
     let envelope_map: BTreeMap<ExecutionStage, StageLatencyEnvelope> = envelopes
         .iter()
@@ -506,13 +592,32 @@ pub fn write_tail_latency_control_plane_bundle(
     epoch: u64,
     command_lines: &[String],
 ) -> Result<TailLatencyControlPlaneArtifacts, TailLatencyControlPlaneWriteError> {
+    let report = build_tail_latency_control_plane_report(profile, epoch)?;
+    write_tail_latency_control_plane_bundle_for_report(out_dir, report, command_lines)
+}
+
+pub fn write_tail_latency_control_plane_bundle_from_input(
+    out_dir: impl AsRef<Path>,
+    input: &TailLatencyControlPlaneInput,
+    command_lines: &[String],
+) -> Result<TailLatencyControlPlaneArtifacts, TailLatencyControlPlaneWriteError> {
+    let report = build_tail_latency_control_plane_report_from_input(input)?;
+    write_tail_latency_control_plane_bundle_for_report(out_dir, report, command_lines)
+}
+
+fn write_tail_latency_control_plane_bundle_for_report(
+    out_dir: impl AsRef<Path>,
+    report: TailLatencyControlPlaneReport,
+    command_lines: &[String],
+) -> Result<TailLatencyControlPlaneArtifacts, TailLatencyControlPlaneWriteError> {
+    let profile = report.profile;
+    let epoch = report.bundle_epoch;
     let out_dir = out_dir.as_ref().to_path_buf();
     fs::create_dir_all(&out_dir).map_err(|source| TailLatencyControlPlaneWriteError::Io {
         path: out_dir.display().to_string(),
         source,
     })?;
 
-    let report = build_tail_latency_control_plane_report(profile, epoch)?;
     let report_path = out_dir.join(TAIL_LATENCY_CONTROL_PLANE_REPORT_FILE);
     let admission_publication_bundle_path = out_dir.join(ADMISSION_PUBLICATION_BUNDLE_FILE);
     let trace_ids_path = out_dir.join("trace_ids.json");

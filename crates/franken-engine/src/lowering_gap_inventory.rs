@@ -345,6 +345,187 @@ pub struct LoweringGapLiveProbeResult {
     pub observed_instruction_count: usize,
 }
 
+pub const LOWERING_GAP_SOURCE_SCAN_SCHEMA_VERSION: &str =
+    "franken-engine.lowering-gap-source-scan.v1";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LoweringGapSourceFileStatus {
+    LoweredCleanly,
+    ParseFailed,
+    LoweringFailed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoweringGapSourceScanEntry {
+    pub path: String,
+    pub source_sha256: String,
+    pub parse_goal: String,
+    pub status: LoweringGapSourceFileStatus,
+    pub ir3_instruction_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoweringGapSourceScanReport {
+    pub schema_version: String,
+    pub component: String,
+    pub probe_scope: String,
+    pub input_path: String,
+    pub files_scanned: usize,
+    pub lowered_cleanly_count: usize,
+    pub parse_failed_count: usize,
+    pub lowering_failed_count: usize,
+    pub report_hash: String,
+    pub entries: Vec<LoweringGapSourceScanEntry>,
+}
+
+fn collect_js_ts_source_files(root: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    if root.is_file() {
+        out.push(root.to_path_buf());
+        return Ok(());
+    }
+    if !root.is_dir() {
+        return Err(format!(
+            "lowering-gap --input `{}` does not exist",
+            root.display()
+        ));
+    }
+    let mut entries: Vec<PathBuf> = fs::read_dir(root)
+        .map_err(|err| format!("failed to read `{}`: {err}", root.display()))?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .collect();
+    entries.sort();
+    for path in entries {
+        if path.is_dir() {
+            collect_js_ts_source_files(&path, out)?;
+        } else if path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| matches!(ext, "js" | "mjs" | "cjs" | "ts" | "mts" | "cts"))
+        {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+/// Live-scan a caller-supplied JS/TS file or directory through the real parser
+/// and IR0->IR3 lowering pipeline, reporting exact parse/lowering outcomes.
+pub fn scan_source_path_for_lowering_gaps(
+    input_path: &Path,
+) -> Result<LoweringGapSourceScanReport, String> {
+    let mut files = Vec::new();
+    collect_js_ts_source_files(input_path, &mut files)?;
+    files.sort();
+    if files.is_empty() {
+        return Err(format!(
+            "lowering-gap --input `{}` contained no JS/TS files to scan",
+            input_path.display()
+        ));
+    }
+
+    let parser = CanonicalEs2020Parser;
+    let mut entries = Vec::with_capacity(files.len());
+    let mut lowered_cleanly_count = 0usize;
+    let mut parse_failed_count = 0usize;
+    let mut lowering_failed_count = 0usize;
+
+    for file in &files {
+        let source = fs::read_to_string(file)
+            .map_err(|err| format!("failed to read `{}`: {err}", file.display()))?;
+        let source_sha256 = hex_digest(source.as_bytes());
+        let goal = match file.extension().and_then(|ext| ext.to_str()) {
+            Some("mjs" | "mts") => ParseGoal::Module,
+            _ => ParseGoal::Script,
+        };
+        let label = file.display().to_string();
+        let (status, ir3_instruction_count, diagnostic) =
+            match parser.parse_with_options(source.as_str(), goal, &ParserOptions::default()) {
+                Err(err) => {
+                    parse_failed_count += 1;
+                    (
+                        LoweringGapSourceFileStatus::ParseFailed,
+                        0,
+                        Some(err.to_string()),
+                    )
+                }
+                Ok(syntax_tree) => {
+                    let ir0 = Ir0Module::from_syntax_tree(syntax_tree, label.as_str());
+                    let ctx = LoweringContext::new(
+                        "trace-lowering-gap-source-scan",
+                        "decision-lowering-gap-source-scan",
+                        LOWERING_GAP_POLICY_ID,
+                    );
+                    match lower_ir0_to_ir3(&ir0, &ctx) {
+                        Ok(output) => {
+                            lowered_cleanly_count += 1;
+                            (
+                                LoweringGapSourceFileStatus::LoweredCleanly,
+                                output.ir3.instructions.len(),
+                                None,
+                            )
+                        }
+                        Err(err) => {
+                            lowering_failed_count += 1;
+                            (
+                                LoweringGapSourceFileStatus::LoweringFailed,
+                                0,
+                                Some(err.to_string()),
+                            )
+                        }
+                    }
+                }
+            };
+        entries.push(LoweringGapSourceScanEntry {
+            path: label,
+            source_sha256,
+            parse_goal: goal.as_str().to_string(),
+            status,
+            ir3_instruction_count,
+            diagnostic,
+        });
+    }
+
+    let mut hash_input = Vec::new();
+    for entry in &entries {
+        hash_input.extend_from_slice(&(entry.path.len() as u64).to_le_bytes());
+        hash_input.extend_from_slice(entry.path.as_bytes());
+        hash_input.extend_from_slice(entry.source_sha256.as_bytes());
+        hash_input.extend_from_slice(&(entry.ir3_instruction_count as u64).to_le_bytes());
+        if let Some(diag) = &entry.diagnostic {
+            hash_input.extend_from_slice(&(diag.len() as u64).to_le_bytes());
+            hash_input.extend_from_slice(diag.as_bytes());
+        }
+    }
+    let report_hash = hex_digest(&hash_input);
+
+    Ok(LoweringGapSourceScanReport {
+        schema_version: LOWERING_GAP_SOURCE_SCAN_SCHEMA_VERSION.to_string(),
+        component: LOWERING_GAP_COMPONENT.to_string(),
+        probe_scope: "user_source_scan".to_string(),
+        input_path: input_path.display().to_string(),
+        files_scanned: entries.len(),
+        lowered_cleanly_count,
+        parse_failed_count,
+        lowering_failed_count,
+        report_hash,
+        entries,
+    })
+}
+
+fn hex_digest(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
 pub fn verify_lowering_gap_site_live(site: LoweringGapSiteId) -> LoweringGapLiveProbeResult {
     let source = site.probe_source();
     let label = format!("lowering-gap-probe://{}", site.as_str());

@@ -1017,6 +1017,25 @@ fn frankenctl_executes_all_42_leaf_commands_with_zero_fabricated_stubs() {
                 "must_contain": "#![forbid(unsafe_code)]"
             },
             "verification_command": "rch exec -- cargo test -p frankenengine-engine --test frankenctl_truth_and_isolation_g2vrp_22"
+        }, {
+            "actual_wording_state": "observed",
+            "allowed_state": "observed",
+            "artifact_path": claim_artifact_path.display().to_string(),
+            "claim_id": "FE-CLAIM-G2VRP-22-STALE",
+            "claim_scope": "evidence",
+            "claim_text": "Stale observed CLI truth verification claim.",
+            "decision": "allow_observed",
+            "downgrade_text": "Downgrade to target when proof bundle ages past threshold.",
+            "freshness_days": 999,
+            "owning_bead": "bd-g2vrp-22-claim",
+            "reason": "Deterministic stale-claim negative control.",
+            "source_path": frankenctl_src_path.display().to_string(),
+            "source_span": {
+                "start_line": 1,
+                "end_line": 1,
+                "must_contain": "#![forbid(unsafe_code)]"
+            },
+            "verification_command": "rch exec -- cargo test -p frankenengine-engine --test frankenctl_truth_and_isolation_g2vrp_22"
         }]
     });
     fs::write(
@@ -1056,10 +1075,20 @@ fn frankenctl_executes_all_42_leaf_commands_with_zero_fabricated_stubs() {
     );
 
     let claims_stale_out = Command::new(FRANKENCTL_BIN)
-        .args(["claims", "explain", "FE-CLAIM-006", "--format", "json"])
+        .args([
+            "claims",
+            "explain",
+            "FE-CLAIM-G2VRP-22-STALE",
+            "--matrix",
+            claim_matrix_path.to_str().unwrap(),
+            "--beads-jsonl",
+            claim_beads_path.to_str().unwrap(),
+            "--format",
+            "json",
+        ])
         .current_dir(&root)
         .output()
-        .expect("claims explain stale FE-CLAIM-006");
+        .expect("claims explain deterministic stale claim");
     assert_eq!(claims_stale_out.status.code(), Some(2));
     let claims_stale_json: serde_json::Value =
         serde_json::from_slice(&claims_stale_out.stdout).expect("claims explain stale json");
@@ -1479,8 +1508,9 @@ fn frankenctl_executes_all_42_leaf_commands_with_zero_fabricated_stubs() {
         &mut telemetry,
     );
 
-    // 30. gates zero-placeholder
+    // 30. gates zero-placeholder (explicitly pass --scan-src so live source scan always runs)
     let zp_gate_dir = work.join("gate_zero_placeholder");
+    let zp_scan_src = root.join("crates/franken-engine/src");
     run_frankenctl_recorded(
         &root,
         "gates zero-placeholder",
@@ -1489,6 +1519,8 @@ fn frankenctl_executes_all_42_leaf_commands_with_zero_fabricated_stubs() {
             "zero-placeholder",
             "--out-dir",
             zp_gate_dir.to_str().unwrap(),
+            "--scan-src",
+            zp_scan_src.to_str().unwrap(),
         ],
         false,
         &mut telemetry,
@@ -1726,14 +1758,38 @@ fn frankenctl_executes_all_42_leaf_commands_with_zero_fabricated_stubs() {
         fabricated_literal_detected: false,
     });
 
-    // 38. synth kernel-contract
+    // 38. synth kernel-contract (requires explicit --input; fails closed without it)
     let synth_kernel_dir = work.join("synth_kernel");
+    let synth_kernel_input = work.join("kernel_schemas.json");
+    let canonical_corpus =
+        frankenengine_engine::kernel_synthesis_contract::mine_canonical_kernels();
+    fs::write(
+        &synth_kernel_input,
+        serde_json::to_vec_pretty(&canonical_corpus.schemas).unwrap(),
+    )
+    .expect("write kernel_schemas.json");
+    let kernel_missing_input = Command::new(FRANKENCTL_BIN)
+        .args([
+            "synth",
+            "kernel-contract",
+            "--out-dir",
+            synth_kernel_dir.to_str().unwrap(),
+        ])
+        .current_dir(&root)
+        .output()
+        .expect("synth kernel-contract without --input");
+    assert!(
+        !kernel_missing_input.status.success(),
+        "synth kernel-contract must fail closed when --input is omitted"
+    );
     run_frankenctl_recorded(
         &root,
         "synth kernel-contract",
         &[
             "synth",
             "kernel-contract",
+            "--input",
+            synth_kernel_input.to_str().unwrap(),
             "--out-dir",
             synth_kernel_dir.to_str().unwrap(),
         ],
@@ -1742,14 +1798,37 @@ fn frankenctl_executes_all_42_leaf_commands_with_zero_fabricated_stubs() {
     );
     assert!(synth_kernel_dir.join("kernel_contract.json").is_file());
 
-    // 39. synth law-mining
+    // 39. synth law-mining (requires explicit --input; fails closed without it)
+    let law_mining_input = work.join("law_mining_input.json");
+    let law_mining_fixture = frankenengine_engine::law_mining::default_fixture();
+    fs::write(
+        &law_mining_input,
+        serde_json::to_vec_pretty(&law_mining_fixture).unwrap(),
+    )
+    .expect("write law_mining_input.json");
     let law_mining_out = work.join("law_mining.json");
+    let law_missing_input = Command::new(FRANKENCTL_BIN)
+        .args([
+            "synth",
+            "law-mining",
+            "--out",
+            law_mining_out.to_str().unwrap(),
+        ])
+        .current_dir(&root)
+        .output()
+        .expect("synth law-mining without --input");
+    assert!(
+        !law_missing_input.status.success(),
+        "synth law-mining must fail closed when --input is omitted"
+    );
     run_frankenctl_recorded(
         &root,
         "synth law-mining",
         &[
             "synth",
             "law-mining",
+            "--input",
+            law_mining_input.to_str().unwrap(),
             "--out",
             law_mining_out.to_str().unwrap(),
         ],
@@ -1774,14 +1853,60 @@ fn frankenctl_executes_all_42_leaf_commands_with_zero_fabricated_stubs() {
     );
     assert!(ctx_refactor_out.is_file());
 
-    // 41. orchestrate tail-latency
+    // 41. orchestrate tail-latency (requires explicit --input; fails closed without it)
+    let tail_latency_input = work.join("tail_latency_input.json");
+    let tail_latency_payload =
+        frankenengine_engine::tail_latency_control_plane::TailLatencyControlPlaneInput {
+            profile: frankenengine_engine::tail_latency_control_plane::StressProfile::Balanced,
+            epoch: 1,
+            utilization_millionths: 640_000,
+            stages: vec![
+                frankenengine_engine::tail_latency_control_plane::TailLatencyStageInput {
+                    stage: frankenengine_engine::stage_envelope_certificate::ExecutionStage::ExecutionQuantum,
+                    arrival_rate_millionths: 420_000,
+                    mean_service_ns: 350_000,
+                    observation:
+                        frankenengine_engine::stage_envelope_certificate::StageLatencyObservation {
+                            stage: frankenengine_engine::stage_envelope_certificate::ExecutionStage::ExecutionQuantum,
+                            stage_label: None,
+                            observation_count: 128,
+                            p50_ns: 80_000,
+                            p95_ns: 260_000,
+                            p99_ns: 900_000,
+                            p999_ns: 4_200_000,
+                            observed_epoch: 1,
+                        },
+                },
+            ],
+        };
+    fs::write(
+        &tail_latency_input,
+        serde_json::to_vec_pretty(&tail_latency_payload).unwrap(),
+    )
+    .expect("write tail_latency_input.json");
     let tail_latency_dir = work.join("tail_latency");
+    let latency_missing_input = Command::new(FRANKENCTL_BIN)
+        .args([
+            "orchestrate",
+            "tail-latency",
+            "--out-dir",
+            tail_latency_dir.to_str().unwrap(),
+        ])
+        .current_dir(&root)
+        .output()
+        .expect("orchestrate tail-latency without --input");
+    assert!(
+        !latency_missing_input.status.success(),
+        "orchestrate tail-latency must fail closed when --input is omitted"
+    );
     run_frankenctl_recorded(
         &root,
         "orchestrate tail-latency",
         &[
             "orchestrate",
             "tail-latency",
+            "--input",
+            tail_latency_input.to_str().unwrap(),
             "--out-dir",
             tail_latency_dir.to_str().unwrap(),
         ],

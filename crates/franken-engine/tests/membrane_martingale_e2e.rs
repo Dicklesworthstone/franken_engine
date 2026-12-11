@@ -29,20 +29,23 @@ use frankenengine_engine::guardplane_adapter::{
     GuardplaneExtensionContext, GuardplaneHookScope, GuardplaneTrustLevel,
 };
 use frankenengine_engine::hostcall_effects_migration::{
-    FsOperation, create_env_read_effect, create_fs_effect,
-    create_handler_stack_for_granted_capabilities, create_network_effect,
-    create_random_read_effect,
+    create_env_read_effect, create_fs_effect, create_handler_stack_for_granted_capabilities,
+    create_network_effect, create_random_read_effect,
 };
 use frankenengine_engine::runtime_config::RuntimeConfig;
 use frankenengine_engine::security_epoch::SecurityEpoch;
 use frankenengine_extension_host::host_io::{
-    HostIoCapability, HostIoError, HostIoProvider, HostIoRequest, HostIoResponse,
+    FsOperation, HostIoCapability, HostIoError, HostIoProvider, HostIoRequest, HostIoResponse,
 };
 
 #[derive(Debug)]
 struct StubAllowAllHostIoProvider;
 
 impl HostIoProvider for StubAllowAllHostIoProvider {
+    fn name(&self) -> &str {
+        "stub-allow-all-host-io"
+    }
+
     fn perform(
         &self,
         request: &HostIoRequest,
@@ -52,9 +55,9 @@ impl HostIoProvider for StubAllowAllHostIoProvider {
             HostIoRequest::FsRead { .. } => Ok(HostIoResponse::FsRead {
                 bytes: b"stub-file".to_vec(),
             }),
-            HostIoRequest::FsWrite { .. } => Ok(HostIoResponse::FsWrite),
-            HostIoRequest::NetworkRequest { .. } => Ok(HostIoResponse::NetworkResponse {
-                bytes: b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec(),
+            HostIoRequest::FsWrite { .. } => Ok(HostIoResponse::FsWrite { bytes_written: 0 }),
+            HostIoRequest::NetworkRequest { .. } => Ok(HostIoResponse::NetworkRequest {
+                response: b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec(),
             }),
             HostIoRequest::RandomRead { byte_len } => Ok(HostIoResponse::RandomRead {
                 bytes: vec![0xA5; usize::try_from(*byte_len).unwrap_or(0)],
@@ -148,7 +151,7 @@ fn benign_engine_core_run_selects_allow_and_broad_risk_selects_challenge() {
 
     // Match `frankenctl run` default capability profile (`CapabilityProfile::engine_core()`, 7 caps).
     let engine_core_caps: Vec<String> = CapabilityProfile::engine_core()
-        .capabilities
+        .capabilities()
         .iter()
         .map(ToString::to_string)
         .collect();
@@ -156,6 +159,7 @@ fn benign_engine_core_run_selects_allow_and_broad_risk_selects_challenge() {
         extension_id: "benign-engine-core-e2e".to_string(),
         source: "let sum = 0; for (let i = 1; i <= 10; i++) { sum += i; } sum;".to_string(),
         source_file: Some("benign.js".to_string()),
+        module_root: None,
         capabilities: engine_core_caps,
         version: "1.0.0".to_string(),
         metadata: BTreeMap::new(),
@@ -177,12 +181,18 @@ fn benign_engine_core_run_selects_allow_and_broad_risk_selects_challenge() {
         "default Unknown trust level must explicitly report host_effects hook scope"
     );
 
-    // Broad-risk (11 capabilities) package must still escalate to Challenge.
+    // Broad-risk (11 canonical RuntimeCapability tags) package must still escalate to Challenge.
+    let broad_caps: Vec<String> = RuntimeCapability::ALL
+        .iter()
+        .take(11)
+        .map(ToString::to_string)
+        .collect();
     let broad_pkg = ExtensionPackage {
         extension_id: "broad-risk-e2e".to_string(),
         source: "1 + 1;".to_string(),
         source_file: Some("broad.js".to_string()),
-        capabilities: (0..11).map(|idx| format!("cap:{idx}")).collect(),
+        module_root: None,
+        capabilities: broad_caps,
         version: "1.0.0".to_string(),
         metadata: BTreeMap::new(),
     };
@@ -290,6 +300,7 @@ fn orchestrator_enforces_aara_resource_certificate_budgets_specializer_and_tampe
         extension_id: "aara-loop-e2e".to_string(),
         source: "let s = 0; for (let i = 0; i < 500; i++) { s += i; } s;".to_string(),
         source_file: Some("loop.js".to_string()),
+        module_root: None,
         capabilities: Vec::new(),
         version: "1.0.0".to_string(),
         metadata: BTreeMap::new(),
@@ -414,7 +425,8 @@ fn orchestrator_enforces_aara_resource_certificate_budgets_specializer_and_tampe
 
 #[test]
 fn guardplane_hook_scope_explicitly_distinguishes_unknown_and_provisional_trust() {
-    let unknown_ctx = GuardplaneExtensionContext::new("ext-unknown", vec![], BTreeMap::new());
+    let unknown_ctx =
+        GuardplaneExtensionContext::new("ext-unknown", BTreeSet::new(), BTreeMap::new());
     assert_eq!(unknown_ctx.trust_level, GuardplaneTrustLevel::Unknown);
     assert_eq!(unknown_ctx.hook_scope(), GuardplaneHookScope::HostEffects);
 
@@ -423,8 +435,11 @@ fn guardplane_hook_scope_explicitly_distinguishes_unknown_and_provisional_trust(
         "guardplane.trust_level".to_string(),
         "provisional".to_string(),
     );
-    let provisional_ctx =
-        GuardplaneExtensionContext::new("ext-provisional", vec![], provisional_meta.clone());
+    let provisional_ctx = GuardplaneExtensionContext::new(
+        "ext-provisional",
+        BTreeSet::new(),
+        provisional_meta.clone(),
+    );
     assert_eq!(
         provisional_ctx.trust_level,
         GuardplaneTrustLevel::Provisional
@@ -438,6 +453,7 @@ fn guardplane_hook_scope_explicitly_distinguishes_unknown_and_provisional_trust(
         extension_id: "provisional-scope-e2e".to_string(),
         source: "1 + 2 + 3;".to_string(),
         source_file: Some("prov.js".to_string()),
+        module_root: None,
         capabilities: Vec::new(),
         version: "1.0.0".to_string(),
         metadata: provisional_meta,

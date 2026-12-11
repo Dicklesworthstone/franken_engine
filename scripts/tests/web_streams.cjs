@@ -162,6 +162,257 @@ test('stream startup adopts a returned promise through its observable then', asy
     }
   }
 });
+// The source/sink callback IDL returns Promise<undefined>. WebIDL conversion
+// creates a fresh promise, unlike ECMAScript PromiseResolve for iterators:
+// https://streams.spec.whatwg.org/#underlying-source-api
+// https://streams.spec.whatwg.org/#underlying-sink-api
+// https://webidl.spec.whatwg.org/#js-to-promise
+// Node 24 skips own then overrides on several of these callback results. These
+// tests assert the normative behavior directly on the production factory.
+test('WebIDL readable pull adoption serializes default and BYOB demand', async () => {
+  for (const byte of [false, true]) {
+    const api = candidate();
+    let pulls = 0, gets = 0, calls = 0, finish;
+    const returned = Promise.resolve();
+    Object.defineProperty(returned, 'then', { get() {
+      gets++;
+      return function (resolve) { calls++; assert.equal(this, returned); finish = resolve; };
+    } });
+    const source = { pull(controller) {
+      pulls++;
+      controller.enqueue(byte ? new Uint8Array([pulls]) : pulls);
+      if (pulls === 1) return returned;
+      controller.close();
+    } };
+    if (byte) source.type = 'bytes';
+    const stream = new api.ReadableStream(source, { highWaterMark: 0 });
+    const reader = stream.getReader(byte ? { mode: 'byob' } : undefined);
+    reader.closed.catch(() => {});
+    const first = reader.read(byte ? new Uint8Array(1) : undefined);
+    const second = reader.read(byte ? new Uint8Array(1) : undefined);
+    first.catch(() => {}); second.catch(() => {});
+    let secondSettled = false;
+    second.then(() => { secondSettled = true; }, () => { secondSettled = true; });
+    try {
+      await ticks();
+      assert.deepEqual([pulls, gets, calls, secondSettled], [1, 1, 1, false]);
+      finish();
+      const items = await Promise.all([first, second]);
+      assert.deepEqual(items.map(item => byte ? item.value[0] : item.value), [1, 2]);
+      await reader.closed;
+      assert.equal(pulls, 2);
+    } finally { reader.releaseLock(); }
+    assert.equal(stream.locked, false);
+  }
+});
+test('WebIDL readable pull conversion failures reject pending reads with exact identity', async () => {
+  for (const byte of [false, true]) {
+    for (const mode of ['throw', 'reject']) {
+      for (const reason of [undefined, false, Object.freeze({ pull: true })]) {
+        const api = candidate();
+        let controller, gets = 0, calls = 0, pulls = 0;
+        const returned = Promise.resolve();
+        Object.defineProperty(returned, 'then', { get() {
+          gets++;
+          if (mode === 'throw') throw reason;
+          return function (resolve, reject) { calls++; reject(reason); };
+        } });
+        const source = { start(c) { controller = c; }, pull() { pulls++; return returned; } };
+        if (byte) source.type = 'bytes';
+        const stream = new api.ReadableStream(source, { highWaterMark: 0 });
+        const reader = stream.getReader(byte ? { mode: 'byob' } : undefined);
+        const results = [reader.read(byte ? new Uint8Array(1) : undefined),
+          reader.read(byte ? new Uint8Array(1) : undefined), reader.closed]
+          .map(promise => promise.then(() => false, error => Object.is(error, reason)));
+        try {
+          await ticks();
+          assert.deepEqual([gets, calls, pulls], [1, mode === 'throw' ? 0 : 1, 1]);
+          assert.deepEqual(await Promise.all(results), [true, true, true]);
+          assert.equal(controller.desiredSize, null);
+        } finally { reader.releaseLock(); }
+      }
+    }
+  }
+});
+test('WebIDL readable cancel adoption waits for cleanup after reentrant closure', async () => {
+  for (const byte of [false, true]) {
+    for (const mode of ['resolve', 'reject', 'throw']) {
+      const api = candidate(), reason = false;
+      let controller, reader, recancel, finish, gets = 0, calls = 0, cancels = 0, received;
+      const returned = Promise.resolve();
+      Object.defineProperty(returned, 'then', { get() {
+        gets++;
+        recancel = reader.cancel('again');
+        controller.error('late error');
+        if (mode === 'throw') throw reason;
+        return function (resolve, reject) {
+          calls++; finish = () => mode === 'reject' ? reject(reason) : resolve('ignored');
+        };
+      } });
+      const source = { start(c) { controller = c; }, cancel(value) { cancels++; received = value; return returned; } };
+      if (byte) source.type = 'bytes';
+      const stream = new api.ReadableStream(source, { highWaterMark: 0 });
+      reader = stream.getReader(byte ? { mode: 'byob' } : undefined);
+      const pending = reader.read(byte ? new Uint8Array(1) : undefined);
+      let settled = false;
+      const cancellation = reader.cancel('original').then(value => {
+        settled = true; return { ok: true, value };
+      }, error => { settled = true; return { ok: false, error }; });
+      try {
+        await ticks();
+        assert.deepEqual([gets, calls, cancels, received], [1, mode === 'throw' ? 0 : 1, 1, 'original']);
+        assert.deepEqual(await pending, { value: undefined, done: true });
+        await reader.closed;
+        assert.equal(await recancel, undefined);
+        if (mode !== 'throw') { assert.equal(settled, false); finish(); }
+        assert.deepEqual(await cancellation, mode === 'resolve' ? { ok: true, value: undefined } : { ok: false, error: reason });
+        assert.equal(controller.desiredSize, 0);
+      } finally { reader.releaseLock(); }
+      assert.equal(stream.locked, false);
+    }
+  }
+});
+test('WebIDL writable write adoption preserves backpressure across reentrant writes', async () => {
+  const api = candidate(), events = [];
+  let writer, second, finish, gets = 0, calls = 0;
+  const returned = Promise.resolve();
+  Object.defineProperty(returned, 'constructor', { get() { throw Error('PromiseResolve inspected constructor'); } });
+  Object.defineProperty(returned, 'then', { get() {
+    gets++; second = writer.write('second');
+    return function (resolve) { calls++; assert.equal(this, returned); finish = resolve; };
+  } });
+  const stream = new api.WritableStream({
+    write(value) { events.push(value); if (value === 'first') return returned; },
+    close() { events.push('close'); },
+  }, { highWaterMark: 1 });
+  writer = stream.getWriter(); writer.closed.catch(() => {});
+  const first = writer.write('first'); first.catch(() => {});
+  let ready = false;
+  const pressure = writer.ready.then(() => { ready = true; }, () => {});
+  try {
+    await ticks();
+    assert.deepEqual([events, gets, calls, writer.desiredSize, ready], [['first'], 1, 1, -1, false]);
+    finish();
+    await Promise.all([first, second, pressure]);
+    assert.equal(writer.desiredSize, 1);
+    await writer.close(); await writer.closed;
+    assert.deepEqual(events, ['first', 'second', 'close']);
+  } finally { writer.releaseLock(); }
+  assert.equal(stream.locked, false);
+});
+test('WebIDL writable write conversion failures discard queued writes and close', async () => {
+  for (const mode of ['throw', 'reject']) {
+    for (const reason of [undefined, false, Object.freeze({ write: true })]) {
+      const api = candidate(), events = [];
+      let gets = 0, calls = 0;
+      const returned = Promise.resolve();
+      Object.defineProperty(returned, 'then', { get() {
+        gets++;
+        if (mode === 'throw') throw reason;
+        return function (resolve, reject) { calls++; reject(reason); };
+      } });
+      const stream = new api.WritableStream({
+        write(value) { events.push(value); return returned; }, close() { events.push('close'); },
+      });
+      const writer = stream.getWriter();
+      const results = [writer.write('first'), writer.write('second'), writer.close(), writer.closed]
+        .map(promise => promise.then(() => false, error => Object.is(error, reason)));
+      try {
+        await ticks();
+        assert.deepEqual([gets, calls], [1, mode === 'throw' ? 0 : 1]);
+        assert.deepEqual(await Promise.all(results), [true, true, true, true]);
+        await assert.rejects(writer.ready, error => Object.is(error, reason));
+        assert.deepEqual(events, ['first']);
+        assert.equal(writer.desiredSize, null);
+      } finally { writer.releaseLock(); }
+    }
+  }
+});
+test('WebIDL writable close adoption owns the result of a reentrant abort', async () => {
+  for (const mode of ['resolve', 'reject', 'throw']) {
+    for (const reason of [undefined, false, Object.freeze({ close: true })]) {
+      const api = candidate(), original = Object.freeze({ abort: true });
+      let writer, abort, finish, gets = 0, calls = 0, aborts = 0;
+      const returned = Promise.resolve();
+      Object.defineProperty(returned, 'then', { get() {
+        gets++; abort = writer.abort(original).then(() => mode === 'resolve', error => Object.is(error, reason));
+        if (mode === 'throw') throw reason;
+        return function (resolve, reject) {
+          calls++; finish = () => mode === 'reject' ? reject(reason) : resolve('ignored');
+        };
+      } });
+      const stream = new api.WritableStream({ close() { return returned; }, abort() { aborts++; } });
+      writer = stream.getWriter();
+      const closed = writer.closed.then(() => mode === 'resolve', error => error === original);
+      let settled = false;
+      const closing = writer.close().then(value => {
+        settled = true; return mode === 'resolve' && value === undefined;
+      }, error => { settled = true; return mode !== 'resolve' && Object.is(error, reason); });
+      try {
+        await ticks();
+        assert.deepEqual([gets, calls], [1, mode === 'throw' ? 0 : 1]);
+        if (mode !== 'throw') { assert.equal(settled, false); finish(); }
+        assert.deepEqual(await Promise.all([closing, abort, closed]), [true, true, true]);
+        assert.equal(aborts, 0);
+        assert.equal(writer.desiredSize, mode === 'resolve' ? 0 : null);
+      } finally { writer.releaseLock(); }
+      assert.equal(stream.locked, false);
+    }
+  }
+});
+test('WebIDL writable abort adoption awaits cleanup without replacing the stored error', async () => {
+  for (const mode of ['resolve', 'reject', 'throw']) {
+    for (const reason of [undefined, false, Object.freeze({ cleanup: true })]) {
+      const api = candidate(), original = Object.freeze({ abort: true });
+      let writer, controller, reabort, finish, gets = 0, calls = 0, aborts = 0, received;
+      const returned = Promise.resolve();
+      Object.defineProperty(returned, 'then', { get() {
+        gets++; reabort = writer.abort('again'); controller.error('late error');
+        if (mode === 'throw') throw reason;
+        return function (resolve, reject) {
+          calls++; finish = () => mode === 'reject' ? reject(reason) : resolve('ignored');
+        };
+      } });
+      const stream = new api.WritableStream({
+        start(c) { controller = c; }, abort(value) { aborts++; received = value; return returned; },
+      });
+      writer = stream.getWriter();
+      let terminal = false, settled = false;
+      const closed = writer.closed.then(() => false, error => { terminal = true; return error === original; });
+      const abort = writer.abort(original).then(value => {
+        settled = true; return mode === 'resolve' && value === undefined;
+      }, error => { settled = true; return mode !== 'resolve' && Object.is(error, reason); });
+      try {
+        await ticks();
+        assert.deepEqual([gets, calls, aborts, received], [1, mode === 'throw' ? 0 : 1, 1, original]);
+        assert.equal(await reabort, undefined);
+        if (mode !== 'throw') { assert.deepEqual([settled, terminal], [false, false]); finish(); }
+        assert.deepEqual(await Promise.all([abort, closed]), [true, true]);
+        assert.equal(controller.signal.aborted, true);
+        assert.equal(controller.signal.reason, original);
+      } finally { writer.releaseLock(); }
+      assert.equal(stream.locked, false);
+    }
+  }
+});
+test('from preserves PromiseResolve for async iterator next and return results', async () => {
+  const api = candidate();
+  let gets = 0, returns = 0, received;
+  const next = Promise.resolve({ value: 42, done: false }), finish = Promise.resolve({});
+  for (const promise of [next, finish]) {
+    Object.defineProperty(promise, 'then', { get() { gets++; throw Error('iterator result re-adopted'); } });
+  }
+  const stream = api.ReadableStream.from({
+    [Symbol.asyncIterator]() { return this; }, next() { return next; },
+    return(reason) { returns++; received = reason; return finish; },
+  });
+  const reader = stream.getReader();
+  try {
+    assert.deepEqual(await reader.read(), { value: 42, done: false });
+    await reader.cancel(false); await reader.closed;
+    assert.deepEqual([gets, returns, received], [0, 1, false]);
+  } finally { reader.releaseLock(); }
+});
 test('transform startup cancellation completes before a concurrent controller failure finishes erroring', async () => {
   for (const action of ['error', 'terminate']) {
     for (const reason of [undefined, false, Object.freeze({ controller: true })]) {

@@ -73,9 +73,9 @@
   function invalid(message) { return new NativeTypeError(message); }
   function resolved(value) { return apply(resolvePromise, P, [value]); }
   function resolvedCallbackResult(value) {
-    // WebIDL controller setup and transformer callbacks create a fresh promise.
-    // Promise.resolve would reuse a same-realm promise, skipping its own then
-    // and starting a TransformStream endpoint before shared-start adoption.
+    // WebIDL controller setup and promise-returning callbacks create a fresh
+    // promise. Promise.resolve would reuse a same-realm promise, skipping its
+    // observable then and allowing work or cleanup to finish prematurely.
     return new P(function (resolve) { resolve(value); });
   }
   function rejected(reason) { return new P(function (resolve, reject) { reject(reason); }); }
@@ -110,6 +110,7 @@
   }
   function invoke(fn, receiver, args) { return fn === undefined ? undefined : apply(fn, receiver, args); }
   function promised(fn, receiver, args) {
+    // Iterator next/return use PromiseResolve, unlike WebIDL callbacks.
     try { return resolved(invoke(fn, receiver, args)); } catch (error) { return rejected(error); }
   }
   function promisedCallback(fn, receiver, args) {
@@ -209,7 +210,7 @@
     if (!needsPull(s)) return;
     if (s.pulling) { s.pullAgain = true; return; }
     s.pulling = true;
-    then(promised(s.pull, s.source, [s.controller]), function () {
+    then(promisedCallback(s.pull, s.source, [s.controller]), function () {
       s.pulling = false;
       if (s.pullAgain) { s.pullAgain = false; pull(s); }
     }, function (error) { s.pulling = false; errorReadable(s, error); });
@@ -241,7 +242,7 @@
       const r = get(readers, s.reader, 'reader');
       while (r.requests.length !== 0) shift(r.requests).resolve(result(undefined, true));
     }
-    return then(promised(algorithm, source, [reason]), function () {});
+    return then(promisedCallback(algorithm, source, [reason]), function () {});
   }
   function read(r, receive) {
     if (r.stream === undefined) return rejected(invalid('Reader lock is released'));
@@ -1298,7 +1299,7 @@
       if (abort !== undefined) abort.done.reject(s.error);
       releaseSink(s); rejectSinkClosure(s); return;
     }
-    const completion = promised(s.abort, s.sink, [abort.reason]);
+    const completion = promisedCallback(s.abort, s.sink, [abort.reason]);
     releaseSink(s);
     then(completion, function () { abort.done.resolve(); rejectSinkClosure(s); },
       function (error) { abort.done.reject(error); rejectSinkClosure(s); });
@@ -1323,7 +1324,7 @@
     s.inflight = request;
     if (request.close) {
       s.closeRequest = undefined;
-      const completion = promised(s.close, s.sink, []);
+      const completion = promisedCallback(s.close, s.sink, []);
       releaseSink(s);
       then(completion, function () {
         shift(s.queue); s.inflight = undefined;
@@ -1340,7 +1341,7 @@
         errorSink(s, error);
       });
     } else {
-      then(promised(s.write, s.sink, [request.chunk, s.controller]), function () {
+      then(promisedCallback(s.write, s.sink, [request.chunk, s.controller]), function () {
         shift(s.queue); s.inflight = undefined; request.done.resolve();
         sinkPressure(s); advanceSink(s);
       }, function (error) {

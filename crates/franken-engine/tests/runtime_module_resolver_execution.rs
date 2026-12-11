@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 //! Execute delivered module graphs through both real interpreter lanes.
 
+#[path = "runtime_module_resolver_execution/native_program_cache.rs"]
+mod native_program_cache;
 #[path = "runtime_module_resolver_execution/replay.rs"]
 mod replay;
 

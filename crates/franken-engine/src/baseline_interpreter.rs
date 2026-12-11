@@ -101,6 +101,7 @@ mod json_stringify;
 mod legacy_regexp;
 mod module_integrity;
 mod module_linking;
+mod native_program_cache;
 mod wasm_filesystem;
 mod wasm_global;
 mod wasm_modules;

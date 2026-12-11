@@ -1872,23 +1872,23 @@ Integrator runbook: [`runbooks/dw_non_use_certificate.md`](./runbooks/dw_non_use
 
 ## Impossible-By-Default Capabilities
 
-The thirteen "impossible-by-default" capabilities from [`docs/plans/PLAN_TO_CREATE_FRANKEN_ENGINE.md`](./docs/plans/PLAN_TO_CREATE_FRANKEN_ENGINE.md) §3.2 each have a shipped demo directory; rows marked *fixture* only validate the shape of checked-in JSON (placeholder hashes/signatures) and run no engine code, so they are not live evidence. The full table lives in [`examples/README.md`](./examples/README.md); the runnable mapping is below.
+The thirteen "impossible-by-default" capabilities from [`docs/plans/PLAN_TO_CREATE_FRANKEN_ENGINE.md`](./docs/plans/PLAN_TO_CREATE_FRANKEN_ENGINE.md) §3.2 each have a shipped demo directory; eight (`02`, `05`, `06`, `13`, `14`, `16`, `17`, `20`) execute live compiled engine/CLI code, while the remaining five are explicitly quarantined as `IN_MEMORY_SIM_ONLY` (`07`) or `SPEC_FIXTURE_ONLY` (`09`, `15`, `18`, `19`) and are not shipped production proof. The full table lives in [`examples/README.md`](./examples/README.md); the runnable mapping is below.
 
 | # | Capability | Demo | Command |
 |---|---|---|---|
-| 1 | Signed decision receipts | `02_signed_decision_receipt` | `./examples/02_signed_decision_receipt/verify.sh` |
-| 2 | Deterministic replay | `05_replay_demo` | `./examples/05_replay_demo/verify.sh` |
-| 3 | Signed checkpoints | `20_signed_checkpoints` | `./examples/20_signed_checkpoints/verify.sh` *(fixture: runs no engine code)* |
-| 4 | Quarantine mesh | `07_quarantine_mesh` | `./examples/07_quarantine_mesh/demo.sh` |
-| 5 | Proof-carrying adaptive optimization | `15_proof_carrying_optimization` | `./examples/15_proof_carrying_optimization/verify.sh` *(fixture: runs no engine code)* |
-| 6 | Capability-typed rejection boundary | `06_capability_typed` | `./examples/06_capability_typed/verify.sh` |
-| 7 | Deterministic resource-exhaustion semantics | `13_resource_budget_demo` | `./examples/13_resource_budget_demo/verify.sh` |
-| 8 | Revocation-first execution gates | `14_revocation_first_gate` | `./examples/14_revocation_first_gate/verify.sh` *(fixture: runs no engine code; live: `./scripts/run_live_revocation_first_gate_example.sh`)* |
-| 9 | Distributed anti-entropy trust reconciliation | `09_anti_entropy_trust_reconciliation` | `./examples/09_anti_entropy_trust_reconciliation/verify.sh` *(fixture: runs no engine code)* |
-| 10 | Red/blue coevolution | `19_red_blue_coevolution` | `./examples/19_red_blue_coevolution/verify.sh` *(fixture: runs no engine code)* |
-| 11 | Self-replacement lineage | `16_self_replacement_lineage` | `./examples/16_self_replacement_lineage/verify.sh` *(fixture: runs no engine code; live: `cargo run -p frankenengine-engine --no-default-features --features governance-surfaces --example self_replacement_lineage_replay`)* |
-| 12 | Information-flow confinement | `17_information_flow_confinement` | `./examples/17_information_flow_confinement/verify.sh` *(fixture: runs no engine code; live: `./examples/22_live_ifc_declassification/verify.sh`)* |
-| 13 | Security-proof-guided specialization | `18_proof_guided_specialization` | `./examples/18_proof_guided_specialization/verify.sh` *(fixture: runs no engine code)* |
+| 1 | Signed decision receipts | `02_signed_decision_receipt` | `./examples/02_signed_decision_receipt/verify.sh` *(live JS + fresh Ed25519)* |
+| 2 | Deterministic replay | `05_replay_demo` | `./examples/05_replay_demo/verify.sh` *(live JS via `frankenctl`)* |
+| 3 | Signed checkpoints | `20_signed_checkpoints` | `./examples/20_signed_checkpoints/verify.sh` *(live `policy_checkpoint_integration`)* |
+| 4 | Quarantine mesh | `07_quarantine_mesh` | `./examples/07_quarantine_mesh/demo.sh` *(IN_MEMORY_SIM_ONLY — see `FE-CLAIM-005`)* |
+| 5 | Proof-carrying adaptive optimization | `15_proof_carrying_optimization` | `./examples/15_proof_carrying_optimization/verify.sh` *(SPEC_FIXTURE_ONLY — see `bd-bbs2p`)* |
+| 6 | Capability-typed rejection boundary | `06_capability_typed` | `./examples/06_capability_typed/verify.sh` *(live JS via `frankenctl`)* |
+| 7 | Deterministic resource-exhaustion semantics | `13_resource_budget_demo` | `./examples/13_resource_budget_demo/verify.sh` *(live JS AARA exhaustion + 4 subsystems)* |
+| 8 | Revocation-first execution gates | `14_revocation_first_gate` | `./examples/14_revocation_first_gate/verify.sh` *(live Ed25519 revocation gate)* |
+| 9 | Distributed anti-entropy trust reconciliation | `09_anti_entropy_trust_reconciliation` | `./examples/09_anti_entropy_trust_reconciliation/verify.sh` *(SPEC_FIXTURE_ONLY — see `FE-CLAIM-005`)* |
+| 10 | Red/blue coevolution | `19_red_blue_coevolution` | `./examples/19_red_blue_coevolution/verify.sh` *(SPEC_FIXTURE_ONLY — see `bd-0lim8`)* |
+| 11 | Self-replacement lineage | `16_self_replacement_lineage` | `./examples/16_self_replacement_lineage/verify.sh` *(live `self_replacement_lineage_replay`)* |
+| 12 | Information-flow confinement | `17_information_flow_confinement` | `./examples/17_information_flow_confinement/verify.sh` *(live Ed25519 IFC pipeline)* |
+| 13 | Security-proof-guided specialization | `18_proof_guided_specialization` | `./examples/18_proof_guided_specialization/verify.sh` *(SPEC_FIXTURE_ONLY — see `bd-bbs2p`)* |
 
 Additional examples cover the live runtime surfaces:
 

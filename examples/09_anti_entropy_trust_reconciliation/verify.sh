@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-echo "NOTE: fixture shape check - runs no engine code; hashes/signatures here are placeholders (bd-9vouw.20)"
+echo "SPEC_FIXTURE_ONLY (unshipped runtime surface — see FE-CLAIM-005 / bd-performance-conformance-bridge-tu32j.24.7): fixture shape check running no engine code; hashes/signatures here are placeholders"
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 report_path="${script_dir}/sample_reconciliation_report.json"

@@ -4,6 +4,8 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$repo_root"
 
+echo "IN_MEMORY_SIM_ONLY: 3-node in-memory quarantine propagation simulation (fixed delay matrix, InMemoryStorageAdapter; unshipped distributed fleet transport — see FE-CLAIM-005 / bd-performance-conformance-bridge-tu32j.24.7)"
+
 RCH_BIN="${RCH_BIN:-rch}"
 RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-nightly-2026-09-21}"
 CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}"

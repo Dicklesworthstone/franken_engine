@@ -2,7 +2,7 @@
 
 set -euo pipefail
 
-echo "NOTE: fixture shape check - runs no engine code; hashes/signatures here are placeholders (bd-9vouw.20)"
+echo "SPEC_FIXTURE_ONLY (unshipped runtime surface — see FE-CLAIM-011 / bd-0lim8): fixture shape check running no engine code; hashes/signatures here are placeholders"
 
 # Get the directory where this script is located
 SCRIPT_DIR="$(dirname "$0")"

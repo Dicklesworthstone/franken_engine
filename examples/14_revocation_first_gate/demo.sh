@@ -1,23 +1,9 @@
-#!/bin/bash
+#!/usr/bin/env bash
+set -euo pipefail
 
-echo "FrankenEngine Revocation-First Execution Gate Demo"
-echo "=================================================="
-echo ""
+# Live Revocation-First Execution Gate Demo (RC-1210-7 / jjbob.13).
+# Executes the real live revocation-first gate example instead of printing
+# static placeholder JSON fixtures.
 
-echo "BEFORE REVOCATION (Normal Operation):"
-echo "------------------------------------"
-cat before_revocation.json
-echo ""
-echo ""
-
-echo "AFTER REVOCATION (Fail-Closed with Policy Proof):"
-echo "------------------------------------------------"
-cat after_revocation.json
-echo ""
-echo ""
-
-echo "Key Security Property:"
-echo "- Extension trust_chain_status: 'revoked'"
-echo "- Policy decision: 'fail-closed' (not 'degraded' or 'limited')"
-echo "- Cryptographic proof prevents capability escalation"
-echo "- No fallback to unsafe execution modes"
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+exec "${script_dir}/verify.sh" "$@"

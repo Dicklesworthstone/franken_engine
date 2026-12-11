@@ -1,6 +1,6 @@
 # Signed Checkpoints
 
-> **Fixture shape check — runs no engine code.** `verify.sh` validates the JSON shape of the checked-in fixtures in this directory; their hashes and signatures are placeholders, not outputs of a live run, so a passing check is not evidence that the capability works.
+> **LIVE ENGINE VERIFICATION (`RC-1210-7` / `jjbob.13`).** `verify.sh` executes the compiled `policy_checkpoint_integration` suite covering real Ed25519 signed policy checkpoints, monotonic parent-chain linkage, rollback rejection, and deterministic replay. The checked-in `sample_checkpoint.json` / `replay_checkpoint.json` files are historical schema illustrations only.
 
 This example is a static demo of impossible-by-default capability #3: signed policy checkpoints with rollback resistance, freshness evidence, and replay-stable artifacts.
 

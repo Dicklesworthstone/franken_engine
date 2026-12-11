@@ -1,6 +1,6 @@
 # Revocation-First Execution Gates with Degraded-Mode Policy Proofs
 
-> **Fixture shape check — runs no engine code.** `verify.sh` validates the JSON shape of the checked-in fixtures in this directory; their hashes and signatures are placeholders, not outputs of a live run, so a passing check is not evidence that the capability works. Live coverage: `cargo test -p frankenengine-engine --test live_revocation_first_gate_example`.
+> **LIVE ENGINE VERIFICATION (`RC-1210-7` / `jjbob.13`).** `verify.sh` and `demo.sh` delegate to `./scripts/run_live_revocation_first_gate_example.sh ci`, executing the real compiled `live_revocation_first_gate_example` binary with live Ed25519 publication + revocation receipts and fail-closed post-revocation denial. The checked-in `before_revocation.json` / `after_revocation.json` files are schema illustrations only.
 
 **Impossible-by-Default Security Property #8**
 

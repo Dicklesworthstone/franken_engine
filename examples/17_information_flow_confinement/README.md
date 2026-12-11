@@ -1,6 +1,6 @@
 # Information Flow Confinement
 
-> **Fixture shape check — runs no engine code.** `verify.sh` validates the JSON shape of the checked-in fixtures in this directory; their hashes and signatures are placeholders, not outputs of a live run, so a passing check is not evidence that the capability works. Live coverage: `./examples/22_live_ifc_declassification/verify.sh` (IFC policy, declassification pipeline, signed receipts).
+> **LIVE ENGINE VERIFICATION (`RC-1210-7` / `jjbob.13`).** `verify.sh` delegates directly to `./examples/22_live_ifc_declassification/verify.sh`, executing the compiled `live_ifc_declassification_example` binary with real `FlowPolicy` checks, `DeclassificationPipeline` Ed25519 signed receipts, and negative unauthorized-flow denial. The checked-in `confidential_input.txt` / `sample_declassification_receipt.json` files are schema illustrations only.
 
 This example is a static fixture for FrankenEngine's impossible-by-default
 information-flow confinement model: sensitive data starts as

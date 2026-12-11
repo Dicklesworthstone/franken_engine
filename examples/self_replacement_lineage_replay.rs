@@ -49,7 +49,7 @@ fn create_test_signing_key() -> SigningKey {
 
 /// Create a test slot ID.
 fn create_test_slot_id(suffix: &str) -> SlotId {
-    SlotId::new(format!("test_slot_{}", suffix)).expect("valid slot ID")
+    SlotId::new(format!("test-slot-{}", suffix)).expect("valid slot ID")
 }
 
 /// Create a validation artifact reference.
@@ -121,7 +121,7 @@ fn create_replacement_receipt(
 
     Ok(ReplacementReceipt {
         receipt_id,
-        schema_version: SchemaVersion::V1,
+        schema_version: SchemaVersion::new(1, 0, 0),
         slot_id: old_slot_id.clone(), // For backward compatibility
         old_slot_id: old_slot_id.clone(),
         new_slot_id: new_slot_id.clone(),
@@ -156,8 +156,8 @@ fn create_lineage_chain() -> Result<LineageChain, Box<dyn std::error::Error>> {
 
     for (step, (old_impl, new_impl)) in replacements.iter().enumerate() {
         let timestamp = base_timestamp + (step as u64 * 3_600_000_000_000); // 1 hour apart
-        let old_slot = create_test_slot_id(&format!("slot_{}", step));
-        let new_slot = create_test_slot_id(&format!("slot_{}", step + 1));
+        let old_slot = create_test_slot_id(&format!("slot-{}", step));
+        let new_slot = create_test_slot_id(&format!("slot-{}", step + 1));
         let old_digest = format!("digest_{}_{:08x}", old_impl, step * 0x1000);
         let new_digest = format!("digest_{}_{:08x}", new_impl, (step + 1) * 0x1000);
         let translation_proof = format!("translation_proof_step_{}", step);

@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 
-echo "NOTE: fixture shape check - runs no engine code; hashes/signatures here are placeholders (bd-9vouw.20)"
+echo "SPEC_FIXTURE_ONLY (unshipped runtime surface — see FE-CLAIM-017/019 / bd-bbs2p): fixture shape check running no engine code; hashes/signatures here are placeholders"
 
 echo "FrankenEngine Proof-Carrying Optimization Verification"
 echo "======================================================="

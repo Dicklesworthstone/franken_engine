@@ -18,9 +18,8 @@ Use [`verify.sh`](./verify.sh) to run the demo and assert the receipt contract w
 
 ## Field Guide
 
-- `decision`: the guardplane verdict chosen after replaying the modeled hostcall sequence.
-- `rationale`: a human-readable explanation of how the normal and anomalous
-  events drove the selected guardplane action.
-- `posterior_after_millionths`: the posterior maliciousness estimate after all five events, encoded on a `0..=1_000_000` scale.
-- `replay_seed`: the deterministic seed that lets operators rerun the same scenario and preserve the receipt's replay story.
-- `signature_hex`: a 64-character keyed authenticity hash (`AuthenticityHash::compute_keyed`) over the decision payload. The key is a constant in `src/bin/franken_decision_demo.rs`, so this is an integrity tag anyone with the source can recompute, not a public-key signature; `verify.sh` checks its shape and the determined decision, not the tag. Ed25519-signed decision evidence is what `frankenctl run` emits (`evidence_chain_artifact.entries[].signed_envelope` in its run report).
+- `decision`: the live guardplane containment verdict chosen by `ExecutionOrchestrator` after executing real JS (`source_executed`, `instructions_executed > 0`) under a tight instruction budget on an 11-capability package.
+- `rationale`: human-readable explanation of the executed instruction footprint, posterior shift, and containment verdict.
+- `posterior_after_millionths`: the posterior non-benign risk mass (`1_000_000 - p_benign`) after live execution, encoded on a `0..=1_000_000` scale.
+- `replay_seed`: deterministic seed anchor for replay correlation.
+- `ed25519_signature_hex` & `verification_key_hex`: a real 64-byte Ed25519 signature (128 lowercase hex chars) and fresh per-invocation OS-entropy 32-byte public verification key (64 lowercase hex chars) over `signed_payload`, cryptographically verified before emission (no hardcoded signing key). `signature_hex` is the 64-hex SHA-256 fingerprint of the Ed25519 signature bytes.

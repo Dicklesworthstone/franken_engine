@@ -132,14 +132,19 @@ printf '%s\n' "${log_json}" | jq -e '
   exit 1
 }
 
-# Verify Step 4: real resource_escalation_control termination with measured dimensions.
+# Verify Step 4: real resource_escalation_control termination with measured dimensions
+# AND live JS AARA ResourceCertificate budget exhaustion proof (RC-1210-7).
 printf '%s\n' "${log_json}" | jq -e '
   .events[3].source_module == "resource_escalation_control"
   and (.events[3].action.terminate.reason.persistent_exhaustion.utilization_millionths > 1000000)
   and (.events[3].action.terminate.final_measurements.cpu_time > 0)
   and (.events[3].action.terminate.final_measurements.heap_memory > 0)
+  and (.events[3].basis.live_js_execution.aara_enforced == true)
+  and (.events[3].basis.live_js_execution.execution_outcome == "budget_exhausted")
+  and (.events[3].basis.live_js_execution.instructions_executed_before_halt > 0)
+  and (.events[3].basis.live_js_execution.enforced_budget == 25)
 ' >/dev/null || {
-  echo "terminate step missing live resource_escalation_control exhaustion evidence" >&2
+  echo "terminate step missing live resource_escalation_control or live JS AARA exhaustion evidence" >&2
   exit 1
 }
 
@@ -148,5 +153,6 @@ echo "✓ verified monotonic timestamps"
 echo "✓ verified live queueing_admission_control receipt"
 echo "✓ verified live resource_certificate_governance MultipleViolations receipt"
 echo "✓ verified live DecisionContext::decide SuspendAdaptive (budget_exhausted)"
+echo "✓ verified live JS AARA ResourceCertificate budget exhaustion (budget=25)"
 echo "✓ verified live resource_escalation_control termination measurements"
 echo "✓ all checks passed!"

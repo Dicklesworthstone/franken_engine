@@ -14,6 +14,18 @@ use std::collections::BTreeMap;
 use std::env;
 use std::process;
 
+use frankenengine_engine::aara_resource_certificate::{
+    CertificateInput, EffectEntry, EffectKind, EffectSummary, ResourceBound, ResourceCertificate,
+    ResourceDimension as AaraResourceDimension,
+};
+use frankenengine_engine::baseline_interpreter::InterpreterError;
+use frankenengine_engine::capability::CapabilityProfile;
+use frankenengine_engine::evidence_ledger::RuntimeEvidenceAuthority;
+use frankenengine_engine::execution_orchestrator::{
+    ExecutionOrchestrator, ExtensionPackage, OrchestratorConfig, OrchestratorError,
+};
+use frankenengine_engine::hash_tiers::ContentHash;
+use frankenengine_engine::lowering_pipeline::AmbientAuthorityGrant;
 use frankenengine_engine::queueing_admission_control::{
     AdmissionControlPolicy, AdmissionController, AdmissionDecision, AdmissionPriority,
 };
@@ -23,11 +35,16 @@ use frankenengine_engine::resource_certificate_governance::{
 use frankenengine_engine::resource_escalation_control::{
     EscalationInputs, EscalationLog, ResourceEscalationController, TerminationReason,
 };
+use frankenengine_engine::runtime_config::RuntimeConfig;
 use frankenengine_engine::runtime_decision_theory::{
     DecisionContext, DecisionContextConfig, DecisionState, LatencyQuantiles, RegimeLabel,
 };
 use frankenengine_engine::security_epoch::SecurityEpoch;
 use frankenengine_engine::stage_envelope_certificate::ExecutionStage;
+
+const LIVE_BUDGET_JS_SOURCE: &str =
+    "let sum = 0; for (let i = 0; i < 1000; i++) { sum += i; } sum;";
+const LIVE_AARA_CERTIFIED_INSTRUCTION_BOUND: i64 = 25;
 
 const CPU_CERTIFIED_BUDGET_US: u64 = 100_000;
 const CPU_PREVIOUS_USAGE_US: u64 = 90_000;
@@ -41,12 +58,160 @@ const HEAP_FINAL_MEASURED_BYTES: u64 = 80_000_000;
 const OVERLOAD_UTILIZATION_MILLIONTHS: u64 = 880_000;
 const GOVERNANCE_SAMPLE_COUNT: u64 = 100;
 
+fn run_live_aara_js_budget_exhaustion(
+    workload_id: &str,
+    epoch: SecurityEpoch,
+) -> Result<serde_json::Value, String> {
+    let bounds = vec![
+        ResourceBound {
+            dimension: AaraResourceDimension::Time,
+            upper_bound_millionths: LIVE_AARA_CERTIFIED_INSTRUCTION_BOUND * 1_000_000,
+            is_tight: true,
+            confidence_millionths: 950_000,
+        },
+        ResourceBound {
+            dimension: AaraResourceDimension::HeapMemory,
+            upper_bound_millionths: 16 * 1024 * 1024 * 1_000_000,
+            is_tight: true,
+            confidence_millionths: 950_000,
+        },
+        ResourceBound {
+            dimension: AaraResourceDimension::StackDepth,
+            upper_bound_millionths: 64 * 1_000_000,
+            is_tight: true,
+            confidence_millionths: 950_000,
+        },
+        ResourceBound {
+            dimension: AaraResourceDimension::HostcallCount,
+            upper_bound_millionths: 10 * 1_000_000,
+            is_tight: true,
+            confidence_millionths: 950_000,
+        },
+        ResourceBound {
+            dimension: AaraResourceDimension::GcPressure,
+            upper_bound_millionths: 1_000_000,
+            is_tight: true,
+            confidence_millionths: 950_000,
+        },
+        ResourceBound {
+            dimension: AaraResourceDimension::ModuleLoadCount,
+            upper_bound_millionths: 10 * 1_000_000,
+            is_tight: true,
+            confidence_millionths: 950_000,
+        },
+        ResourceBound {
+            dimension: AaraResourceDimension::IoOperationCount,
+            upper_bound_millionths: 10 * 1_000_000,
+            is_tight: true,
+            confidence_millionths: 950_000,
+        },
+    ];
+    let region_id = format!("ext:{workload_id}");
+    let certificate = ResourceCertificate::new(CertificateInput {
+        certificate_id: format!("aara-live-demo-{workload_id}"),
+        region_id: region_id.clone(),
+        epoch,
+        bounds,
+        effect_summary: EffectSummary::build(
+            &region_id,
+            vec![EffectEntry {
+                kind: EffectKind::Allocation,
+                program_point: "demo_loop".to_string(),
+                worst_case_count_millionths: 1_000_000,
+                is_exact: true,
+            }],
+            Vec::new(),
+        ),
+        assumptions: Vec::new(),
+        abstention_points: Vec::new(),
+        potentials: Vec::new(),
+    });
+    let cert_id = certificate.certificate_id.clone();
+    let cert_hash = certificate.content_hash.to_hex();
+
+    let config = OrchestratorConfig::default();
+    let evidence_authority = RuntimeEvidenceAuthority::generate_runtime_owned(
+        format!("franken-resource-budget-demo.{workload_id}"),
+        config.epoch,
+        1,
+        None,
+    )
+    .map_err(|err| format!("failed to initialize AARA runtime evidence authority: {err}"))?;
+    let mut orchestrator = ExecutionOrchestrator::try_new_with_runtime_config_and_authority(
+        config,
+        RuntimeConfig::default(),
+        AmbientAuthorityGrant::DenyAll,
+        evidence_authority,
+    )
+    .map_err(|err| format!("failed to construct AARA orchestrator: {err}"))?;
+    orchestrator.set_aara_resource_certificate(certificate);
+
+    let package = ExtensionPackage {
+        extension_id: workload_id.to_string(),
+        source: LIVE_BUDGET_JS_SOURCE.to_string(),
+        source_file: Some("resource_budget_demo.js".to_string()),
+        module_root: None,
+        capabilities: CapabilityProfile::engine_core()
+            .capabilities()
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
+        version: "1.0.0".to_string(),
+        metadata: BTreeMap::new(),
+    };
+
+    match orchestrator.execute(&package) {
+        Err(OrchestratorError::Interpreter(InterpreterError::BudgetExhausted {
+            executed,
+            budget,
+        })) => Ok(serde_json::json!({
+            "source_executed": LIVE_BUDGET_JS_SOURCE,
+            "source_sha256": ContentHash::compute(LIVE_BUDGET_JS_SOURCE.as_bytes()).to_hex(),
+            "certificate_id": cert_id,
+            "certificate_hash": cert_hash,
+            "certified_instruction_bound": LIVE_AARA_CERTIFIED_INSTRUCTION_BOUND,
+            "instructions_executed_before_halt": executed,
+            "enforced_budget": budget,
+            "execution_outcome": "budget_exhausted",
+            "aara_enforced": true,
+        })),
+        Err(OrchestratorError::PostCellFailure(failure)) => match failure.primary_error.as_ref() {
+            OrchestratorError::Interpreter(InterpreterError::BudgetExhausted {
+                executed,
+                budget,
+            }) => Ok(serde_json::json!({
+                "source_executed": LIVE_BUDGET_JS_SOURCE,
+                "source_sha256": ContentHash::compute(LIVE_BUDGET_JS_SOURCE.as_bytes()).to_hex(),
+                "certificate_id": cert_id,
+                "certificate_hash": cert_hash,
+                "certified_instruction_bound": LIVE_AARA_CERTIFIED_INSTRUCTION_BOUND,
+                "instructions_executed_before_halt": executed,
+                "enforced_budget": budget,
+                "execution_outcome": "budget_exhausted",
+                "cell_close_succeeded": failure.cleanup.close_succeeded(),
+                "aara_enforced": true,
+            })),
+            other => Err(format!(
+                "expected live JS AARA BudgetExhausted error inside PostCellFailure, got: {other}"
+            )),
+        },
+        Err(other) => Err(format!(
+            "expected live JS AARA BudgetExhausted error, got: {other}"
+        )),
+        Ok(res) => Err(format!(
+            "expected live JS AARA budget exhaustion, but program completed with value {}",
+            res.execution_value
+        )),
+    }
+}
+
 fn build_live_escalation_log(
     workload_id: String,
     current_timestamp_ns: u64,
     exhaust_adaptive_budget: bool,
 ) -> Result<EscalationLog, String> {
     let epoch = SecurityEpoch::from_raw(1);
+    let live_js_exhaustion = run_live_aara_js_budget_exhaustion(&workload_id, epoch)?;
     let bounded_dimensions = vec![ResourceDimension::CpuTime, ResourceDimension::HeapMemory];
 
     // Step 1: Real queueing admission control under sustained module-load backlog.
@@ -205,6 +370,7 @@ fn build_live_escalation_log(
             "final_resource_state": "over_budget",
             "admission_receipt_id": admission_receipt_id,
             "governance_receipt_hash": governance_receipt_hash,
+            "live_js_execution": live_js_exhaustion,
         }),
     };
 

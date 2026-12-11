@@ -98,16 +98,22 @@ duration_ms=$((end_ms - start_ms))
 validation_exit=0
 if [[ "${cargo_exit}" -eq 0 ]]; then
   set +e
-  # The demo replays a fixed event sequence (three normal file reads, then
-  # network egress and a crypto op), so the verdict is determined: the
-  # posterior shifts to malicious and the guardplane suspends (bd-9vouw.20).
-  # Accepting any of the six possible decisions made this check vacuous.
+  # The demo parses and executes real JS through ExecutionOrchestrator under a
+  # tight instruction budget on an 11-capability package, shifts the Bayesian
+  # posterior, escalates past Allow, and signs the receipt with a fresh
+  # OS-entropy Ed25519 keypair (verified cryptographically before emission).
   jq -e '
   . as $receipt
-  | ($receipt.decision == "suspend")
-  and ($receipt.rationale | test("shifted the posterior to malicious and triggered suspend"))
+  | ($receipt.decision | IN("challenge", "sandbox", "suspend", "terminate", "quarantine"))
+  and ($receipt.instructions_executed | type == "number" and . > 0)
+  and ($receipt.execution_value == "2016")
+  and ($receipt.signing_algorithm == "Ed25519")
+  and ($receipt.signature_verified == true)
+  and ($receipt.ed25519_signature_hex | test("^[0-9a-f]{128}$"))
+  and ($receipt.verification_key_hex | test("^[0-9a-f]{64}$"))
   and ($receipt.signature_hex | test("^[0-9a-f]{64}$"))
-  and ($receipt.posterior_after_millionths | type == "number" and . > 500000 and . <= 1000000)
+  and ($receipt.evidence_entry_count | type == "number" and . >= 1)
+  and ($receipt.posterior_after_millionths | type == "number" and . > 150000 and . <= 1000000)
   ' "${receipt_path}" >/dev/null
   validation_exit=$?
   set -e

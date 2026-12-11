@@ -6,10 +6,10 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::capability_witness::{
-    CapabilityWitness, ConfidenceInterval, LifecycleState, PromotionTheoremInput, ProofKind,
-    ProofObligation, PublicationEntryKind, PublishedWitnessArtifact, SourceCapabilitySet,
-    TransparencyProofBundle, WitnessPublicationConfig, WitnessPublicationPipeline,
-    WitnessPublicationQuery,
+    CapabilityWitness, CapabilityWitnessTrustRoot, ConfidenceInterval, LifecycleState,
+    PromotionTheoremInput, ProofKind, ProofObligation, PublicationEntryKind,
+    PublishedWitnessArtifact, SourceCapabilitySet, TransparencyProofBundle,
+    WitnessPublicationConfig, WitnessPublicationPipeline, WitnessPublicationQuery,
 };
 use crate::engine_object_id::{self, EngineObjectId, ObjectDomain, SchemaId};
 use crate::hash_tiers::ContentHash;
@@ -138,11 +138,13 @@ pub fn run_live_revocation_first_gate_example() -> Result<LiveRevocationFirstGat
         b"policy:revocation-first",
     )?;
     let requested_capability = Capability::new(GRANTED_CAPABILITY);
+    let trust_root = CapabilityWitnessTrustRoot::single_authority(witness_key.verification_key());
     let witness = build_promoted_witness(
         extension_id.clone(),
         policy_id.clone(),
         requested_capability.clone(),
         witness_key.clone(),
+        &trust_root,
     )?;
     let witness_id = witness.witness_id.clone();
 
@@ -156,6 +158,7 @@ pub fn run_live_revocation_first_gate_example() -> Result<LiveRevocationFirstGat
         },
     )
     .map_err(|error| format!("create publication pipeline: {error}"))?;
+    pipeline.set_witness_trust_root(trust_root);
 
     let publication_id = pipeline
         .publish_witness(witness.clone(), 1_000_000)
@@ -378,6 +381,7 @@ fn build_promoted_witness(
     policy_id: EngineObjectId,
     requested_capability: Capability,
     witness_key: SigningKey,
+    trust_root: &CapabilityWitnessTrustRoot,
 ) -> Result<CapabilityWitness, String> {
     let proof_artifact_id = derive_id(
         ObjectDomain::EvidenceRecord,
@@ -410,6 +414,10 @@ fn build_promoted_witness(
     ))
     .meta("example_component", COMPONENT)
     .meta("bead_id", BEAD_ID)
+    .meta(
+        "trusted_synthesizer_verification_key",
+        witness_key.verification_key().to_hex(),
+    )
     .build()
     .map_err(|error| format!("build synthetic witness: {error}"))?;
 
@@ -425,10 +433,6 @@ fn build_promoted_witness(
         non_interference_dependencies: BTreeMap::new(),
         custom_extensions: Vec::new(),
     };
-    witness.metadata.insert(
-        "trusted_synthesizer_verification_key".to_string(),
-        witness_key.verification_key().to_hex(),
-    );
     let theorem_report = witness
         .evaluate_promotion_theorems_signed_by(&theorem_input, &witness_key)
         .map_err(|error| format!("evaluate promotion theorems: {error}"))?;
@@ -442,7 +446,10 @@ fn build_promoted_witness(
         .transition_to(LifecycleState::Validated)
         .map_err(|error| format!("validate witness: {error}"))?;
     witness
-        .transition_to(LifecycleState::Promoted)
+        .add_promotion_signature(&witness_key)
+        .map_err(|error| format!("sign witness promotion: {error}"))?;
+    witness
+        .transition_to_with_trust_root(LifecycleState::Promoted, trust_root)
         .map_err(|error| format!("promote witness: {error}"))?;
     Ok(witness)
 }

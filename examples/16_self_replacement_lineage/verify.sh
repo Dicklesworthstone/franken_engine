@@ -1,29 +1,29 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-echo "NOTE: fixture shape check - runs no engine code; hashes/signatures here are placeholders (bd-9vouw.20)"
+# Live Self-Replacement Lineage Verifier (RC-1210-7 / jjbob.13).
+# Executes the compiled Rust `self_replacement_lineage_replay` example against
+# real self_replacement / SlotRegistry lineage receipts instead of checking
+# static placeholder JSON fixtures.
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-before_path="${script_dir}/before_promotion.json"
-after_path="${script_dir}/after_promotion.json"
-receipt_path="${script_dir}/lineage_receipt.json"
+repo_root="$(cd -- "${script_dir}/../.." && pwd)"
+RCH_BIN="${RCH_BIN:-rch}"
+default_toolchain="$(sed -n 's/^channel = "\(.*\)"/\1/p' "${repo_root}/rust-toolchain.toml" 2>/dev/null | head -n 1)"
+RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-${default_toolchain:-nightly-2026-09-21}}"
 
-delegate_hash="$(jq -r '.impl_hash' "${before_path}")"
-native_hash="$(jq -r '.impl_hash' "${after_path}")"
+cd "${repo_root}"
+echo "Running live self-replacement lineage replay (self_replacement_lineage_replay)..."
 
-jq -e --arg delegate_hash "${delegate_hash}" --arg native_hash "${native_hash}" '
-  has("delegate_hash")
-  and has("native_hash")
-  and has("promoted_at")
-  and has("signature_hex")
-  and has("evidence_chain")
-  and (.delegate_hash == $delegate_hash)
-  and (.native_hash == $native_hash)
-  and (.delegate_hash | type == "string" and length > 0)
-  and (.native_hash | type == "string" and length > 0)
-  and (.promoted_at | type == "string" and length > 0)
-  and (.signature_hex | type == "string" and test("^[0-9a-f]{64}$"))
-  and (.evidence_chain | type == "array" and length > 0 and all(.[]; type == "string"))
-' "${receipt_path}" > /dev/null
-
-echo "verified lineage receipt: ${delegate_hash} -> ${native_hash}"
+if command -v "${RCH_BIN}" >/dev/null 2>&1; then
+  "${RCH_BIN}" exec --require-remote -- env \
+    "RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN}" \
+    cargo run -p frankenengine-engine --no-default-features --features governance-surfaces --example self_replacement_lineage_replay
+elif [[ "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+  env \
+    "RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN}" \
+    cargo run -p frankenengine-engine --no-default-features --features governance-surfaces --example self_replacement_lineage_replay # rch-cargo-allow: explicit local opt-in fallback
+else
+  echo "Required rch binary not found: ${RCH_BIN} (set FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1 for explicit local execution)" >&2
+  exit 2
+fi

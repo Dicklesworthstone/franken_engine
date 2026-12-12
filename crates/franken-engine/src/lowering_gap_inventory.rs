@@ -494,10 +494,22 @@ pub fn scan_source_path_for_lowering_gaps(
         hash_input.extend_from_slice(&(entry.path.len() as u64).to_le_bytes());
         hash_input.extend_from_slice(entry.path.as_bytes());
         hash_input.extend_from_slice(entry.source_sha256.as_bytes());
+        hash_input.extend_from_slice(&(entry.parse_goal.len() as u64).to_le_bytes());
+        hash_input.extend_from_slice(entry.parse_goal.as_bytes());
+        let status_tag: u8 = match entry.status {
+            LoweringGapSourceFileStatus::LoweredCleanly => 0,
+            LoweringGapSourceFileStatus::ParseFailed => 1,
+            LoweringGapSourceFileStatus::LoweringFailed => 2,
+        };
+        hash_input.push(status_tag);
         hash_input.extend_from_slice(&(entry.ir3_instruction_count as u64).to_le_bytes());
-        if let Some(diag) = &entry.diagnostic {
-            hash_input.extend_from_slice(&(diag.len() as u64).to_le_bytes());
-            hash_input.extend_from_slice(diag.as_bytes());
+        match &entry.diagnostic {
+            Some(diag) => {
+                hash_input.push(1);
+                hash_input.extend_from_slice(&(diag.len() as u64).to_le_bytes());
+                hash_input.extend_from_slice(diag.as_bytes());
+            }
+            None => hash_input.push(0),
         }
     }
     let report_hash = hex_digest(&hash_input);

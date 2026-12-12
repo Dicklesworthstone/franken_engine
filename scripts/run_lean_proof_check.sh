@@ -439,30 +439,41 @@ for mod in mods:
     path = os.path.join(root, f"{mod}.lean")
     with open(path, "r", encoding="utf-8") as fh:
         clean = strip_comments_and_strings(fh.read())
-    ns_stack = []
+    scope_stack = []
     for line in clean.splitlines():
         s = line.strip()
         m_ns = re.match(r"^namespace\s+([A-Za-z0-9_.]+)\s*$", s)
         if m_ns:
-            ns_stack.extend(m_ns.group(1).split("."))
+            scope_stack.append(("namespace", m_ns.group(1).split(".")))
+            continue
+        m_sec = re.match(r"^section(?:\s+([A-Za-z0-9_.]+))?\s*$", s)
+        if m_sec:
+            parts = m_sec.group(1).split(".") if m_sec.group(1) else []
+            scope_stack.append(("section", parts))
             continue
         m_end = re.match(r"^end(?:\s+([A-Za-z0-9_.]+))?\s*$", s)
         if m_end:
             if m_end.group(1):
                 parts = m_end.group(1).split(".")
-                if ns_stack[-len(parts):] == parts:
-                    del ns_stack[-len(parts):]
-            elif ns_stack:
-                ns_stack.pop()
+                if scope_stack and scope_stack[-1][1] == parts:
+                    scope_stack.pop()
+                else:
+                    for idx in range(len(scope_stack) - 1, -1, -1):
+                        if scope_stack[idx][1] == parts:
+                            del scope_stack[idx]
+                            break
+            elif scope_stack:
+                scope_stack.pop()
             continue
         m_thm = re.match(
-            r"^(?P<mods>(?:(?:private|protected|noncomputable|@\[[^\]]+\])\s+)*)"
+            r"^(?P<mods>(?:(?:private|protected|scoped|local|noncomputable|@\[[^\]]+\])\s+)*)"
             r"(?:theorem|lemma)\s+(?P<name>[A-Za-z_][A-Za-z0-9_'.]*)",
             s,
         )
         if m_thm:
             name = m_thm.group("name")
-            fq = ".".join(ns_stack + [name]) if ns_stack else name
+            ns_parts = [p for kind, parts in scope_stack if kind == "namespace" for p in parts]
+            fq = ".".join(ns_parts + [name]) if ns_parts else name
             if "private" in m_thm.group("mods").split():
                 source_private.add(fq)
             else:

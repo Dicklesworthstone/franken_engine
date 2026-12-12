@@ -16969,11 +16969,26 @@ impl InterpreterCore {
                             .map(|obj| {
                                 // Fast path: use cached dense length if available
                                 if let Some(cached_len) = obj.cached_dense_length {
-                                    // Deterministic decision: fold, don't record (bd-9vouw.18).
-                                    self.nondeterminism_trace.witness_deterministic(
-                                        NondeterminismSource::ArrayCacheInvalidation,
-                                        format!("cache_hit:{}", cached_len).as_bytes(),
-                                    );
+                                    match self.config.witness_mode {
+                                        crate::deterministic_replay::WitnessMode::BoundaryOnly => {}
+                                        crate::deterministic_replay::WitnessMode::CompactDiagnosticTuple => {
+                                            self.nondeterminism_trace
+                                                .deterministic_witness
+                                                .fold_compact_tuple(
+                                                    super::shape_ic::COMPACT_TAG_ARRAY_CACHE_HIT,
+                                                    arr_id.0,
+                                                    u64::from(cached_len),
+                                                    0,
+                                                );
+                                        }
+                                        crate::deterministic_replay::WitnessMode::CanonicalPropertyResolution => {
+                                            // Deterministic decision: fold, don't record (bd-9vouw.18).
+                                            self.nondeterminism_trace.witness_deterministic(
+                                                NondeterminismSource::ArrayCacheInvalidation,
+                                                format!("cache_hit:{}", cached_len).as_bytes(),
+                                            );
+                                        }
+                                    }
                                     cached_len
                                 } else {
                                     // Sparse fallback: scan all properties (original slow path),
@@ -17000,11 +17015,26 @@ impl InterpreterCore {
                                                 .filter(|&n| n != u32::MAX)
                                                 .map_or(current, |n| current.max(n + 1))
                                         });
-                                    // Deterministic decision: fold, don't record (bd-9vouw.18).
-                                    self.nondeterminism_trace.witness_deterministic(
-                                        NondeterminismSource::ArrayCacheInvalidation,
-                                        format!("cache_miss:{}", sparse_len).as_bytes(),
-                                    );
+                                    match self.config.witness_mode {
+                                        crate::deterministic_replay::WitnessMode::BoundaryOnly => {}
+                                        crate::deterministic_replay::WitnessMode::CompactDiagnosticTuple => {
+                                            self.nondeterminism_trace
+                                                .deterministic_witness
+                                                .fold_compact_tuple(
+                                                    super::shape_ic::COMPACT_TAG_ARRAY_CACHE_MISS,
+                                                    arr_id.0,
+                                                    u64::from(sparse_len),
+                                                    0,
+                                                );
+                                        }
+                                        crate::deterministic_replay::WitnessMode::CanonicalPropertyResolution => {
+                                            // Deterministic decision: fold, don't record (bd-9vouw.18).
+                                            self.nondeterminism_trace.witness_deterministic(
+                                                NondeterminismSource::ArrayCacheInvalidation,
+                                                format!("cache_miss:{}", sparse_len).as_bytes(),
+                                            );
+                                        }
+                                    }
                                     sparse_len
                                 }
                             })

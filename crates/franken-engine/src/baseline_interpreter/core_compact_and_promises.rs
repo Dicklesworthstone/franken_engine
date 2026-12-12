@@ -6864,13 +6864,11 @@ impl InterpreterCore {
                         self.nondeterminism_trace
                             .deterministic_witness
                             .fold_compact_tuple(
-                            3,
-                            id.0,
-                            crate::deterministic_replay::DeterministicEventWitness::fast_key_word(
-                                key.as_str().unwrap_or("").as_bytes(),
-                            ),
-                            depth.min(u16::MAX as u32) as u16,
-                        );
+                                super::shape_ic::COMPACT_TAG_CHAIN_LIMIT,
+                                id.0,
+                                super::shape_ic::compact_runtime_property_key_word(key),
+                                depth.min(u16::MAX as u32) as u16,
+                            );
                     }
                     crate::deterministic_replay::WitnessMode::CanonicalPropertyResolution => {
                         // Deterministic decision: fold, don't record (bd-9vouw.18).
@@ -7081,11 +7079,9 @@ impl InterpreterCore {
                     self.nondeterminism_trace
                         .deterministic_witness
                         .fold_compact_tuple(
-                            4,
+                            super::shape_ic::COMPACT_TAG_NOT_FOUND,
                             object_id.0,
-                            crate::deterministic_replay::DeterministicEventWitness::fast_key_word(
-                                key.diagnostic().as_bytes(),
-                            ),
+                            super::shape_ic::compact_runtime_property_key_word(key),
                             depth.min(u16::MAX as u32) as u16,
                         );
                 }
@@ -7255,7 +7251,7 @@ impl InterpreterCore {
                 self.nondeterminism_trace
                     .deterministic_witness
                     .fold_compact_tuple(
-                        4,
+                        super::shape_ic::COMPACT_TAG_NOT_FOUND,
                         object_id.0,
                         crate::deterministic_replay::DeterministicEventWitness::fast_key_word(
                             key_text.as_bytes(),
@@ -7478,27 +7474,12 @@ impl InterpreterCore {
         match self.config.witness_mode {
             crate::deterministic_replay::WitnessMode::BoundaryOnly => return,
             crate::deterministic_replay::WitnessMode::CompactDiagnosticTuple => {
-                let key_word = match key {
-                    RuntimePropertyKey::String(js) => match js.as_str() {
-                        Some(s) => {
-                            crate::deterministic_replay::DeterministicEventWitness::fast_key_word(
-                                s.as_bytes(),
-                            )
-                        }
-                        None => {
-                            crate::deterministic_replay::DeterministicEventWitness::fast_key_word(
-                                key.diagnostic().as_bytes(),
-                            )
-                        }
-                    },
-                    RuntimePropertyKey::Symbol(sym) => u64::from(sym.0),
-                };
                 self.nondeterminism_trace
                     .deterministic_witness
                     .fold_compact_tuple(
                         super::shape_ic::COMPACT_TAG_STRING_FOUND,
                         object_id.0,
-                        key_word,
+                        super::shape_ic::compact_runtime_property_key_word(key),
                         depth.min(u16::MAX as u32) as u16,
                     );
                 return;
@@ -9300,13 +9281,11 @@ impl InterpreterCore {
                         self.nondeterminism_trace
                             .deterministic_witness
                             .fold_compact_tuple(
-                            5,
-                            id.0,
-                            crate::deterministic_replay::DeterministicEventWitness::fast_key_word(
-                                key.as_str().unwrap_or("").as_bytes(),
-                            ),
-                            depth.min(u16::MAX as u32) as u16,
-                        );
+                                super::shape_ic::COMPACT_TAG_DESCRIPTOR_CHAIN_LIMIT,
+                                id.0,
+                                super::shape_ic::compact_runtime_property_key_word(key),
+                                depth.min(u16::MAX as u32) as u16,
+                            );
                     }
                     crate::deterministic_replay::WitnessMode::CanonicalPropertyResolution => {
                         // Deterministic decision: fold, don't record (bd-9vouw.18).
@@ -9350,13 +9329,11 @@ impl InterpreterCore {
                         self.nondeterminism_trace
                             .deterministic_witness
                             .fold_compact_tuple(
-                            6,
-                            id.0,
-                            crate::deterministic_replay::DeterministicEventWitness::fast_key_word(
-                                key.as_str().unwrap_or("").as_bytes(),
-                            ),
-                            depth.min(u16::MAX as u32) as u16,
-                        );
+                                super::shape_ic::COMPACT_TAG_DESCRIPTOR_FOUND,
+                                id.0,
+                                super::shape_ic::compact_runtime_property_key_word(key),
+                                depth.min(u16::MAX as u32) as u16,
+                            );
                     }
                     crate::deterministic_replay::WitnessMode::CanonicalPropertyResolution => {
                         // Deterministic decision: fold, don't record (bd-9vouw.18).
@@ -9386,11 +9363,9 @@ impl InterpreterCore {
                 self.nondeterminism_trace
                     .deterministic_witness
                     .fold_compact_tuple(
-                        7,
+                        super::shape_ic::COMPACT_TAG_DESCRIPTOR_NOT_FOUND,
                         object_id.0,
-                        crate::deterministic_replay::DeterministicEventWitness::fast_key_word(
-                            key.as_str().unwrap_or("").as_bytes(),
-                        ),
+                        super::shape_ic::compact_runtime_property_key_word(key),
                         depth.min(u16::MAX as u32) as u16,
                     );
             }

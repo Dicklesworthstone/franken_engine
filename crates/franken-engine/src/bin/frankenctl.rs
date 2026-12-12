@@ -19359,6 +19359,7 @@ fn run_usage() -> String {
         "      [--explain [bundle.json]] [--explain-out <bundle.json>]",
         "      [--emit-trace <trace.json>] [--emit-guardplane-latency <latency.json>]",
         "      [--emit-profile <profile.json>] [--safe-mode]",
+        "      [--witness-mode canonical|boundary-only|diagnostic-tuple] [--diagnostic-witness]",
         "      [--clock-epoch <ms|now>] [--cell-close-budget-ms <n>]",
         "      [--emit-evidence-trust <public-trust.json>]",
         "      [--evidence-key-file <private.seed> --evidence-producer-id <id>",

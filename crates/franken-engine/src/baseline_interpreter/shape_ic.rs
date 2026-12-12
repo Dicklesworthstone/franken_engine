@@ -75,6 +75,26 @@ fn fold_property_resolution_bytes_into(witness: &mut DeterministicEventWitness, 
 
 pub(super) const COMPACT_TAG_STRING_FOUND: u16 = 1;
 pub(super) const COMPACT_TAG_INDEX_FOUND: u16 = 2;
+pub(super) const COMPACT_TAG_CHAIN_LIMIT: u16 = 3;
+pub(super) const COMPACT_TAG_NOT_FOUND: u16 = 4;
+pub(super) const COMPACT_TAG_DESCRIPTOR_CHAIN_LIMIT: u16 = 5;
+pub(super) const COMPACT_TAG_DESCRIPTOR_FOUND: u16 = 6;
+pub(super) const COMPACT_TAG_DESCRIPTOR_NOT_FOUND: u16 = 7;
+pub(super) const COMPACT_TAG_ARRAY_CACHE_HIT: u16 = 8;
+pub(super) const COMPACT_TAG_ARRAY_CACHE_MISS: u16 = 9;
+
+/// Domain-separated, zero-allocation compact key word for any runtime property
+/// key (well-formed UTF-8 string, lone-surrogate WTF-16 string, or Symbol).
+#[inline]
+pub(super) fn compact_runtime_property_key_word(key: &RuntimePropertyKey) -> u64 {
+    match key {
+        RuntimePropertyKey::String(js) => match js.as_str() {
+            Some(s) => DeterministicEventWitness::fast_key_word(s.as_bytes()),
+            None => DeterministicEventWitness::fast_utf16_key_word(js.encode_utf16()),
+        },
+        RuntimePropertyKey::Symbol(sym) => DeterministicEventWitness::fast_symbol_key_word(sym.0),
+    }
+}
 
 /// Mode-aware wrapper around [`fold_string_property_found_at_depth`].
 #[inline(always)]

@@ -310,6 +310,29 @@ impl DeterministicEventWitness {
         Self::absorb_into(digest, bytes)
     }
 
+    /// Deterministically hash a WTF-16 code-unit iterator (for lone-surrogate
+    /// `JsString` property keys) into a domain-separated `u64` word with zero
+    /// heap allocation.
+    #[inline]
+    pub fn fast_utf16_key_word(units: impl IntoIterator<Item = u16>) -> u64 {
+        const UTF16_DOMAIN: u64 = 0x5554_4631_3600_0001;
+        let mut digest = Self::mix(Self::SEED, UTF16_DOMAIN);
+        let mut count = 0u64;
+        for unit in units {
+            digest = Self::mix(digest, u64::from(unit));
+            count = count.saturating_add(1);
+        }
+        Self::mix(digest, count)
+    }
+
+    /// Deterministically hash a runtime Symbol ID into a domain-separated `u64`
+    /// word so Symbol keys cannot collide with empty or ordinary string keys.
+    #[inline(always)]
+    pub const fn fast_symbol_key_word(symbol_id: u32) -> u64 {
+        const SYMBOL_DOMAIN: u64 = 0x5359_4d42_4f4c_0002;
+        Self::mix(Self::mix(Self::SEED, SYMBOL_DOMAIN), symbol_id as u64)
+    }
+
     /// Pack `(tag, depth, object_id)` into a single deterministic `u64` header.
     #[inline(always)]
     pub const fn compact_tuple_header(tag: u16, object_id: u32, depth: u16) -> u64 {

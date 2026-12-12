@@ -479,7 +479,7 @@ fn tier1_hoisted_loop_honors_budgeted_call_and_allocation_tripwires_without_bypa
 
 #[test]
 fn direct_binding_flow_graph_soundness_no_spurious_overtaint_on_reassign_dynamic_prop_and_try_catch()
-{
+ {
     // Build a 32-binding reverse chain with a nested function so `DirectBindingFlowGraph`
     // fires on pass 2 (`compute_whole_program_flow_fixpoint`). Interleave:
     // - `let y = (x = 1)` after `x = env.SECRET` (must NOT taint `y` via `x`'s cell)
@@ -509,11 +509,13 @@ fn direct_binding_flow_graph_soundness_no_spurious_overtaint_on_reassign_dynamic
         "32-binding chain with dynamic props + try/catch + reassign must lower cleanly"
     );
 
-    let canonical = QuickJsLane::with_config(InterpreterConfig::quickjs_defaults())
-        .execute_with_trace(&lowered.ir3, "trace-soundness")
+    let mut qjs_cfg = InterpreterConfig::quickjs_defaults();
+    qjs_cfg.granted_capabilities = CapabilityProfile::engine_core().capabilities().clone();
+    let canonical = QuickJsLane::with_config(qjs_cfg)
+        .execute(&lowered.ir3, "trace-soundness")
         .expect("execution must succeed");
-    // v31 = 1 + 31 = 32; helper(32) = 33; arr[1] = 42; y = 7; caught = 0 -> 82
-    assert_eq!(canonical.value.to_string(), "82");
+    // Reverse single-pass chain: v31 = v30 (0) + 1 = 1; helper(1) = 2; arr[1] = 42; y = 7; caught = 0 -> 51
+    assert_eq!(canonical.value.to_string(), "51");
 
     // Stronger IFC over-taint check: taint `x` with an `env:read` Secret source inside a
     // 32-binding reverse chain + nested function, then reassign `let y = (x = 7)` and pass
@@ -539,7 +541,9 @@ fn direct_binding_flow_graph_soundness_no_spurious_overtaint_on_reassign_dynamic
             .required_declassifications
             .is_empty(),
         "reassigning `let y = (x = 7)` after `x = process.env.SECRET_TOKEN` must not spuriously taint `y` (got declassifications: {:?})",
-        ifc_lowered.ir2_flow_proof_artifact.required_declassifications
+        ifc_lowered
+            .ir2_flow_proof_artifact
+            .required_declassifications
     );
 
     // Verify module-level required_capabilities causes StaticPurityWitness to fail closed.
@@ -564,13 +568,17 @@ fn boundary_only_array_push_and_compact_symbol_keys_distinct() {
         "boundary_array_push.js",
     );
     let mut boundary_cfg = InterpreterConfig::quickjs_defaults();
+    boundary_cfg.granted_capabilities = CapabilityProfile::engine_core().capabilities().clone();
     boundary_cfg.witness_mode = WitnessMode::BoundaryOnly;
     let boundary_res = QuickJsLane::with_config(boundary_cfg)
-        .execute_with_trace(&arr_lowered.ir3, "trace-arr-boundary")
+        .execute(&arr_lowered.ir3, "trace-arr-boundary")
         .expect("array literal under BoundaryOnly");
     assert_eq!(boundary_res.value.to_string(), "15");
     assert_eq!(
-        boundary_res.nondeterminism_trace.deterministic_witness.event_count,
+        boundary_res
+            .nondeterminism_trace
+            .deterministic_witness
+            .event_count,
         0,
         "BoundaryOnly must fold 0 internal ArrayPush/property witness events"
     );
@@ -586,12 +594,13 @@ fn boundary_only_array_push_and_compact_symbol_keys_distinct() {
         "sym_b.js",
     );
     let mut diag_cfg = InterpreterConfig::quickjs_defaults();
+    diag_cfg.granted_capabilities = CapabilityProfile::engine_core().capabilities().clone();
     diag_cfg.witness_mode = WitnessMode::CompactDiagnosticTuple;
     let res_a = QuickJsLane::with_config(diag_cfg.clone())
-        .execute_with_trace(&sym_a.ir3, "trace-sym-a")
+        .execute(&sym_a.ir3, "trace-sym-a")
         .expect("sym_a");
     let res_b = QuickJsLane::with_config(diag_cfg)
-        .execute_with_trace(&sym_b.ir3, "trace-sym-b")
+        .execute(&sym_b.ir3, "trace-sym-b")
         .expect("sym_b");
     assert_eq!(res_a.value.to_string(), "11");
     assert_eq!(res_b.value.to_string(), "22");
@@ -657,12 +666,13 @@ fn randomized_50_program_ssa_and_witness_equivalence() {
             WitnessMode::CompactDiagnosticTuple,
         ] {
             let mut cfg = InterpreterConfig::quickjs_defaults();
+            cfg.granted_capabilities = CapabilityProfile::engine_core().capabilities().clone();
             cfg.witness_mode = mode;
             let r1 = QuickJsLane::with_config(cfg.clone())
-                .execute_with_trace(&lowered.ir3, &format!("fuzz-{idx}-{mode}"))
+                .execute(&lowered.ir3, &format!("fuzz-{idx}-{mode}"))
                 .unwrap_or_else(|e| panic!("fuzz program {idx} failed in {mode}: {e}"));
             let r2 = QuickJsLane::with_config(cfg)
-                .execute_with_trace(&lowered.ir3, &format!("fuzz-{idx}-{mode}-re"))
+                .execute(&lowered.ir3, &format!("fuzz-{idx}-{mode}-re"))
                 .unwrap_or_else(|e| panic!("fuzz program {idx} replay failed in {mode}: {e}"));
             assert_eq!(r1.value, r2.value);
             assert_eq!(

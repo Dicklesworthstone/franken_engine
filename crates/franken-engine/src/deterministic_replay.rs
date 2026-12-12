@@ -328,9 +328,9 @@ impl DeterministicEventWitness {
     /// Deterministically hash a runtime Symbol ID into a domain-separated `u64`
     /// word so Symbol keys cannot collide with empty or ordinary string keys.
     #[inline(always)]
-    pub const fn fast_symbol_key_word(symbol_id: u32) -> u64 {
+    pub fn fast_symbol_key_word(symbol_id: u32) -> u64 {
         const SYMBOL_DOMAIN: u64 = 0x5359_4d42_4f4c_0002;
-        Self::mix(Self::mix(Self::SEED, SYMBOL_DOMAIN), symbol_id as u64)
+        Self::mix(Self::mix(Self::SEED, SYMBOL_DOMAIN), u64::from(symbol_id))
     }
 
     /// Pack `(tag, depth, object_id)` into a single deterministic `u64` header.

@@ -756,6 +756,73 @@ pub(crate) fn native_runtime_module_source_bytes(native: NativeBuiltinModule) ->
     native_runtime_wrapper(native).map(|(wrapper, source_bytes)| wrapper.len() + source_bytes)
 }
 
+/// Content hash over every statically embedded native builtin facade JS source
+/// file in `lowering_pipeline/`. Computed once per process and mixed into the
+/// zero-parse native IR3 cache key so any edit to any embedded facade source
+/// invalidates cached programs automatically (`RC-1210-5B`).
+pub(crate) fn native_facade_sources_digest() -> crate::hash_tiers::ContentHash {
+    static DIGEST: std::sync::OnceLock<crate::hash_tiers::ContentHash> =
+        std::sync::OnceLock::new();
+    *DIGEST.get_or_init(|| {
+        const EMBEDDED_SOURCES: &[(&str, &str)] = &[
+            ("assert_module.js", include_str!("assert_module.js")),
+            (
+                "buffer_file_module.js",
+                include_str!("buffer_file_module.js"),
+            ),
+            ("buffer_module.js", include_str!("buffer_module.js")),
+            (
+                "diagnostics_channel_module.js",
+                include_str!("diagnostics_channel_module.js"),
+            ),
+            ("events_module.js", include_str!("events_module.js")),
+            ("form_data_module.js", include_str!("form_data_module.js")),
+            ("fs_callbacks.js", include_str!("fs_callbacks.js")),
+            ("fs_copy.js", include_str!("fs_copy.js")),
+            ("fs_directory.js", include_str!("fs_directory.js")),
+            ("fs_module.js", include_str!("fs_module.js")),
+            (
+                "fs_recursive_readdir.js",
+                include_str!("fs_recursive_readdir.js"),
+            ),
+            (
+                "native_module_loader.js",
+                include_str!("native_module_loader.js"),
+            ),
+            ("path_module.js", include_str!("path_module.js")),
+            ("readline_cursor.js", include_str!("readline_cursor.js")),
+            ("readline_module.js", include_str!("readline_module.js")),
+            ("stream_consumers.js", include_str!("stream_consumers.js")),
+            ("stream_finished.js", include_str!("stream_finished.js")),
+            ("stream_module.js", include_str!("stream_module.js")),
+            ("stream_operators.js", include_str!("stream_operators.js")),
+            ("stream_web_bridge.js", include_str!("stream_web_bridge.js")),
+            (
+                "string_decoder_module.js",
+                include_str!("string_decoder_module.js"),
+            ),
+            ("timers_module.js", include_str!("timers_module.js")),
+            ("util_mime.js", include_str!("util_mime.js")),
+            ("util_module.js", include_str!("util_module.js")),
+            ("web_stream_module.js", include_str!("web_stream_module.js")),
+            (
+                "web_text_stream_module.js",
+                include_str!("web_text_stream_module.js"),
+            ),
+            ("zlib_module.js", include_str!("zlib_module.js")),
+        ];
+        let mut buf = Vec::with_capacity(64 * 1024);
+        buf.extend_from_slice(b"franken-engine.native-facade-sources.v1");
+        for (name, src) in EMBEDDED_SOURCES {
+            buf.extend_from_slice(&(name.len() as u64).to_le_bytes());
+            buf.extend_from_slice(name.as_bytes());
+            buf.extend_from_slice(&(src.len() as u64).to_le_bytes());
+            buf.extend_from_slice(src.as_bytes());
+        }
+        crate::hash_tiers::ContentHash::compute(&buf)
+    })
+}
+
 pub(crate) fn native_runtime_module_tree(
     native: NativeBuiltinModule,
 ) -> Result<SyntaxTree, LoweringPipelineError> {

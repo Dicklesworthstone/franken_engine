@@ -14,10 +14,23 @@ impl InterpreterCore {
         specifier: &str,
         statements: &mut [Statement],
     ) -> Result<(), InterpreterError> {
+        self.collect_cjs_export_names_with_summary(specifier, statements)
+            .map(|_| ())
+    }
+
+    pub(super) fn collect_cjs_export_names_with_summary(
+        &mut self,
+        specifier: &str,
+        statements: &mut [Statement],
+    ) -> Result<super::native_program_cache::CjsExportScanSummary, InterpreterError> {
         const CJS_SCAN_NODES_PER_WORK_UNIT: u64 = 64;
         let mut seen = BTreeSet::new();
         let mut temporary_bytes = 0u64;
+        let mut scratch_temp_bytes = 0u64;
+        let mut peak_temp_bytes = 0u64;
         let mut scan_steps = 0u64;
+        let mut work_charges = 0u64;
+        let mut export_names = Vec::new();
         let mut refusal = None;
         let scan = visit_commonjs_export_names(statements, |event| {
             let outcome = (|| {
@@ -26,15 +39,20 @@ impl InterpreterCore {
                         let charge = scan_steps.is_multiple_of(CJS_SCAN_NODES_PER_WORK_UNIT);
                         scan_steps = scan_steps.saturating_add(1);
                         return if charge {
+                            work_charges = work_charges.saturating_add(1);
                             self.json_charge_work()
                         } else {
                             Ok(())
                         };
                     }
                     CommonJsExportScan::ReserveScratch(bytes) => {
+                        scratch_temp_bytes = scratch_temp_bytes.saturating_add(bytes);
+                        peak_temp_bytes =
+                            peak_temp_bytes.max(temporary_bytes.saturating_add(scratch_temp_bytes));
                         return self.json_reserve_temporary(bytes);
                     }
                     CommonJsExportScan::ReleaseScratch(bytes) => {
+                        scratch_temp_bytes = scratch_temp_bytes.saturating_sub(bytes);
                         self.json_release_temporary(bytes);
                         return Ok(());
                     }
@@ -52,6 +70,11 @@ impl InterpreterCore {
                 };
                 let entry_bytes =
                     (std::mem::size_of::<JsString>() as u64).saturating_add(payload_bytes);
+                peak_temp_bytes = peak_temp_bytes.max(
+                    temporary_bytes
+                        .saturating_add(scratch_temp_bytes)
+                        .saturating_add(entry_bytes),
+                );
                 // Admission precedes identifier conversion or an exact UTF-16
                 // string clone, including names that turn out to be duplicates.
                 self.check_temporary_memory_budget(entry_bytes)?;
@@ -73,7 +96,10 @@ impl InterpreterCore {
                     return Err(error);
                 }
                 temporary_bytes = temporary_bytes.saturating_add(index_bytes);
+                peak_temp_bytes =
+                    peak_temp_bytes.max(temporary_bytes.saturating_add(scratch_temp_bytes));
                 seen.insert(name.clone());
+                export_names.push(name.clone());
                 self.module_state
                     .modules
                     .get_mut(specifier)
@@ -98,7 +124,39 @@ impl InterpreterCore {
         scan.map_err(|error| InterpreterError::ModuleLoweringFailed {
             specifier: specifier.to_string(),
             error: error.to_string(),
+        })?;
+        Ok(super::native_program_cache::CjsExportScanSummary {
+            work_charges,
+            peak_temp_bytes,
+            export_names,
         })
+    }
+
+    /// Replay the exact work charges, peak temporary memory admission, and
+    /// retained CommonJS export list captured during initial native factory
+    /// lowering (`RC-1210-5B`).
+    pub(super) fn replay_cjs_export_scan_summary(
+        &mut self,
+        specifier: &str,
+        summary: &super::native_program_cache::CjsExportScanSummary,
+    ) -> Result<(), InterpreterError> {
+        for _ in 0..summary.work_charges {
+            self.json_charge_work()?;
+        }
+        if summary.peak_temp_bytes > 0 {
+            self.check_temporary_memory_budget(summary.peak_temp_bytes)?;
+        }
+        for name in &summary.export_names {
+            let retained_bytes = Self::module_local_binding_export_bytes(name);
+            self.apply_memory_component_delta(0, retained_bytes)?;
+            self.module_state
+                .modules
+                .get_mut(specifier)
+                .expect("CommonJS module record exists before replaying exports")
+                .cjs_export_names
+                .push(name.clone());
+        }
+        Ok(())
     }
 
     /// Getter failures are consumed locally. Park a caller-owned completion

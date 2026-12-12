@@ -16305,6 +16305,11 @@ pub struct InterpreterConfig {
     /// property/array resolutions (`RC-1210-5A`).
     #[serde(default)]
     pub witness_mode: crate::deterministic_replay::WitnessMode,
+    /// When `true` (e.g. under `--safe-mode`), bypass the persistent on-disk
+    /// native builtin IR3 cache and lower directly from static embedded sources
+    /// (`RC-1210-5B`).
+    #[serde(default)]
+    pub disable_persistent_native_cache: bool,
 }
 
 impl PartialEq for InterpreterConfig {
@@ -16334,6 +16339,7 @@ impl PartialEq for InterpreterConfig {
             && self.trusted_declassification_authorizers
                 == other.trusted_declassification_authorizers
             && self.witness_mode == other.witness_mode
+            && self.disable_persistent_native_cache == other.disable_persistent_native_cache
         // Note: cancellation_token is intentionally excluded from comparison
     }
 }
@@ -16367,6 +16373,7 @@ impl InterpreterConfig {
             declassification_receipts: Vec::new(),
             trusted_declassification_authorizers: Vec::new(),
             witness_mode: crate::deterministic_replay::WitnessMode::default(),
+            disable_persistent_native_cache: false,
             granted_capabilities: BTreeSet::new(),
             sandbox_policy: crate::containment_executor::SandboxPolicy::default(),
             extension_id: None,
@@ -16401,6 +16408,7 @@ impl InterpreterConfig {
             declassification_receipts: Vec::new(),
             trusted_declassification_authorizers: Vec::new(),
             witness_mode: crate::deterministic_replay::WitnessMode::default(),
+            disable_persistent_native_cache: false,
             granted_capabilities: BTreeSet::new(),
             sandbox_policy: crate::containment_executor::SandboxPolicy::default(),
             extension_id: None,
@@ -16441,6 +16449,7 @@ impl InterpreterConfig {
             declassification_receipts: Vec::new(),
             trusted_declassification_authorizers: Vec::new(),
             witness_mode: crate::deterministic_replay::WitnessMode::default(),
+            disable_persistent_native_cache: false,
             granted_capabilities: BTreeSet::new(),
             sandbox_policy: crate::containment_executor::SandboxPolicy::default(),
             extension_id: None,
@@ -16481,6 +16490,7 @@ impl InterpreterConfig {
             declassification_receipts: Vec::new(),
             trusted_declassification_authorizers: Vec::new(),
             witness_mode: crate::deterministic_replay::WitnessMode::default(),
+            disable_persistent_native_cache: false,
             granted_capabilities: BTreeSet::new(),
             sandbox_policy: crate::containment_executor::SandboxPolicy::default(),
             extension_id: None,

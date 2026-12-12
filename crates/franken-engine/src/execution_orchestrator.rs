@@ -6437,6 +6437,7 @@ impl ExecutionOrchestrator {
         };
         quickjs_config.restrict_codegen_to_caller_grants = true;
         quickjs_config.witness_mode = effective_witness_mode;
+        quickjs_config.disable_persistent_native_cache = self.safe_mode;
         if let Some((root, canonical_root)) = module_root.as_ref() {
             quickjs_config.module_root = Some(root.clone());
             quickjs_config.canonical_module_root = canonical_root.clone();
@@ -6460,6 +6461,7 @@ impl ExecutionOrchestrator {
             self.ambient_authority_grant == AmbientAuthorityGrant::TrustedProcessShape;
         v8_config.restrict_codegen_to_caller_grants = true;
         v8_config.witness_mode = effective_witness_mode;
+        v8_config.disable_persistent_native_cache = self.safe_mode;
         if let Some((root, canonical_root)) = module_root {
             v8_config.module_root = Some(root);
             v8_config.canonical_module_root = canonical_root;

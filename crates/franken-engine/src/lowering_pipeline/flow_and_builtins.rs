@@ -15669,7 +15669,7 @@ impl DirectBindingFlowGraph {
         capture_map: Option<&BTreeMap<BindingId, CanonicalCell>>,
     ) {
         let mut stack: Vec<Option<usize>> = Vec::new();
-        for (index, op) in ops.iter().enumerate() {
+        for op in ops {
             match op.inner() {
                 Ir1Op::LoadLiteral { .. } => {
                     stack.push(None);
@@ -15689,7 +15689,11 @@ impl DirectBindingFlowGraph {
                     if let Some(src) = input {
                         self.users[src].push(dst);
                     }
-                    stack.push(Some(dst));
+                    // `simulate_ir2_flow_labels_inner` pushes the stored RHS
+                    // `value` (not the binding's accumulated cell), so preserve
+                    // `input` on the expression stack to avoid spurious
+                    // over-tainting on `y = (x = public_val)` after `x = secret`.
+                    stack.push(input);
                 }
                 Ir1Op::AssignOp {
                     binding_id,
@@ -15714,7 +15718,11 @@ impl DirectBindingFlowGraph {
                     if let Some(src) = input {
                         self.users[src].push(dst);
                     }
-                    stack.push(Some(dst));
+                    if matches!(operator, AssignmentOperator::Assign) {
+                        stack.push(input);
+                    } else {
+                        stack.push(Some(dst));
+                    }
                 }
                 Ir1Op::BinaryOp { operator } => {
                     if matches!(
@@ -15806,16 +15814,27 @@ impl DirectBindingFlowGraph {
                         stack.clear();
                     }
                 }
-                Ir1Op::GetProperty { .. } => {
-                    if stack.pop().is_some() {
+                Ir1Op::GetProperty { key } => {
+                    let needed = if matches!(key, Ir1PropertyKey::Dynamic) {
+                        2
+                    } else {
+                        1
+                    };
+                    if stack.len() >= needed {
+                        stack.truncate(stack.len() - needed);
                         stack.push(None);
                     } else {
                         stack.clear();
                     }
                 }
-                Ir1Op::SetProperty { .. } => {
-                    if stack.len() >= 2 {
-                        stack.truncate(stack.len() - 2);
+                Ir1Op::SetProperty { key, .. } => {
+                    let needed = if matches!(key, Ir1PropertyKey::Dynamic) {
+                        3
+                    } else {
+                        2
+                    };
+                    if stack.len() >= needed {
+                        stack.truncate(stack.len() - needed);
                         stack.push(None);
                     } else {
                         stack.clear();
@@ -15841,22 +15860,20 @@ impl DirectBindingFlowGraph {
                 }
                 Ir1Op::Pop
                 | Ir1Op::Discard
-                | Ir1Op::Throw
                 | Ir1Op::JumpIfFalsyConsume { .. }
                 | Ir1Op::JumpIfTruthy { .. }
                 | Ir1Op::JumpIfNullish { .. } => {
                     stack.pop();
                 }
-                Ir1Op::Return => {
-                    if index + 1 != ops.len() {
-                        stack.pop();
-                    }
+                Ir1Op::Throw | Ir1Op::Return | Ir1Op::Label { .. } | Ir1Op::Jump { .. } => {
+                    // Clear the expression stack across control-flow / catch /
+                    // iterator-cleanup boundaries so misaligned stack slots can
+                    // never inject a spurious def-use edge across basic blocks.
+                    stack.clear();
                 }
                 Ir1Op::Nop
                 | Ir1Op::ExportBinding { .. }
                 | Ir1Op::JumpIfFalsy { .. }
-                | Ir1Op::Label { .. }
-                | Ir1Op::Jump { .. }
                 | Ir1Op::CreatePerIterationBinding { .. } => {}
                 _ => {
                     stack.clear();

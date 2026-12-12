@@ -476,3 +476,209 @@ fn tier1_hoisted_loop_honors_budgeted_call_and_allocation_tripwires_without_bypa
         "Tier-I loop must never bypass object+array allocation tripwires: observed {allocs}"
     );
 }
+
+#[test]
+fn direct_binding_flow_graph_soundness_no_spurious_overtaint_on_reassign_dynamic_prop_and_try_catch()
+{
+    // Build a 32-binding reverse chain with a nested function so `DirectBindingFlowGraph`
+    // fires on pass 2 (`compute_whole_program_flow_fixpoint`). Interleave:
+    // - `let y = (x = 1)` after `x = env.SECRET` (must NOT taint `y` via `x`'s cell)
+    // - dynamic property read/write `arr[idx]` / `arr[idx] = 7` (2-pop / 3-pop stack arity)
+    // - `try { ... } catch (err) { ... }` (catch-entry Label boundary)
+    let mut src = String::from("function helper(k) { return k + 1; }\n");
+    src.push_str("let v0 = 1;\n");
+    for i in 1..32 {
+        src.push_str(&format!("let v{i} = 0;\n"));
+    }
+    src.push_str("const arr = [10, 20, 30];\n");
+    src.push_str("let idx = 1;\n");
+    src.push_str("let r = arr[idx];\n");
+    src.push_str("arr[idx] = 42;\n");
+    src.push_str("let caught = 0;\n");
+    src.push_str("try { if (r < 0) { throw 99; } } catch (e) { caught = 1; }\n");
+    src.push_str("let x = 100;\n");
+    src.push_str("let y = (x = 7);\n");
+    for i in (1..32).rev() {
+        src.push_str(&format!("v{i} = v{} + 1;\n", i - 1));
+    }
+    src.push_str("helper(v31) + arr[1] + y + caught;\n");
+
+    let lowered = lower_script(&src, "direct_flow_soundness.js");
+    assert!(
+        !lowered.ir3.instructions.is_empty(),
+        "32-binding chain with dynamic props + try/catch + reassign must lower cleanly"
+    );
+
+    let canonical = QuickJsLane::with_config(InterpreterConfig::quickjs_defaults())
+        .execute_with_trace(&lowered.ir3, "trace-soundness")
+        .expect("execution must succeed");
+    // v31 = 1 + 31 = 32; helper(32) = 33; arr[1] = 42; y = 7; caught = 0 -> 82
+    assert_eq!(canonical.value.to_string(), "82");
+
+    // Stronger IFC over-taint check: taint `x` with an `env:read` Secret source inside a
+    // 32-binding reverse chain + nested function, then reassign `let y = (x = 7)` and pass
+    // `y` to `console.log(y)`. Because `y` only receives the public literal `7` (never `x`'s
+    // prior Secret value), `DirectBindingFlowGraph` must NOT spuriously taint `y` as Secret
+    // (which would create a false-positive declassification obligation on `console.log(y)`).
+    let mut ifc_src = String::from("function helper(k) { return k + 1; }\n");
+    ifc_src.push_str("let v0 = 1;\n");
+    for i in 1..32 {
+        ifc_src.push_str(&format!("let v{i} = 0;\n"));
+    }
+    ifc_src.push_str("let x = process.env.SECRET_TOKEN;\n");
+    ifc_src.push_str("let y = (x = 7);\n");
+    for i in (1..32).rev() {
+        ifc_src.push_str(&format!("v{i} = v{} + 1;\n", i - 1));
+    }
+    ifc_src.push_str("console.log(y);\n");
+    ifc_src.push_str("helper(v31) + y;\n");
+    let ifc_lowered = lower_script(&ifc_src, "direct_flow_no_overtaint.js");
+    assert!(
+        ifc_lowered
+            .ir2_flow_proof_artifact
+            .required_declassifications
+            .is_empty(),
+        "reassigning `let y = (x = 7)` after `x = process.env.SECRET_TOKEN` must not spuriously taint `y` (got declassifications: {:?})",
+        ifc_lowered.ir2_flow_proof_artifact.required_declassifications
+    );
+
+    // Verify module-level required_capabilities causes StaticPurityWitness to fail closed.
+    let pure_lowered = lower_script("let a = 1; let b = a + 2; b;", "pure_cap_neg.js");
+    let witnesses = derive_static_purity_witnesses(&pure_lowered.ir2);
+    assert!(!witnesses.is_empty());
+    let mut mutated_ir2 = pure_lowered.ir2.clone();
+    mutated_ir2
+        .required_capabilities
+        .push(CapabilityTag("module_load".to_string()));
+    let err = verify_static_purity_witness(&mutated_ir2, &witnesses[0])
+        .expect_err("module-level required_capabilities must invalidate bare purity witness");
+    assert_eq!(err.code, IrErrorCode::WitnessIntegrityViolation);
+}
+
+#[test]
+fn boundary_only_array_push_and_compact_symbol_keys_distinct() {
+    // 1. Array literal construction & ArrayPush must record 0 deterministic witness
+    //    events under BoundaryOnly (confirming core_dispatch_and_arrays ArrayPush gating).
+    let arr_lowered = lower_script(
+        "const a = [1, 2, 3, 4, 5]; let s = 0; for (let i = 0; i < 5; i++) { s += a[i]; } s;",
+        "boundary_array_push.js",
+    );
+    let mut boundary_cfg = InterpreterConfig::quickjs_defaults();
+    boundary_cfg.witness_mode = WitnessMode::BoundaryOnly;
+    let boundary_res = QuickJsLane::with_config(boundary_cfg)
+        .execute_with_trace(&arr_lowered.ir3, "trace-arr-boundary")
+        .expect("array literal under BoundaryOnly");
+    assert_eq!(boundary_res.value.to_string(), "15");
+    assert_eq!(
+        boundary_res.nondeterminism_trace.deterministic_witness.event_count,
+        0,
+        "BoundaryOnly must fold 0 internal ArrayPush/property witness events"
+    );
+
+    // 2. CompactDiagnosticTuple must hash distinct Symbol keys distinctly (never
+    //    collapsing them to empty string).
+    let sym_a = lower_script(
+        "const s1 = Symbol('alpha'); const s2 = Symbol('beta'); const o = {}; o[s1] = 11; o[s2] = 22; o[s1];",
+        "sym_a.js",
+    );
+    let sym_b = lower_script(
+        "const s1 = Symbol('alpha'); const s2 = Symbol('beta'); const o = {}; o[s1] = 11; o[s2] = 22; o[s2];",
+        "sym_b.js",
+    );
+    let mut diag_cfg = InterpreterConfig::quickjs_defaults();
+    diag_cfg.witness_mode = WitnessMode::CompactDiagnosticTuple;
+    let res_a = QuickJsLane::with_config(diag_cfg.clone())
+        .execute_with_trace(&sym_a.ir3, "trace-sym-a")
+        .expect("sym_a");
+    let res_b = QuickJsLane::with_config(diag_cfg)
+        .execute_with_trace(&sym_b.ir3, "trace-sym-b")
+        .expect("sym_b");
+    assert_eq!(res_a.value.to_string(), "11");
+    assert_eq!(res_b.value.to_string(), "22");
+    assert_ne!(
+        res_a.nondeterminism_trace.deterministic_witness,
+        res_b.nondeterminism_trace.deterministic_witness,
+        "distinct Symbol property lookups must yield distinct CompactDiagnosticTuple digests"
+    );
+}
+
+#[test]
+fn randomized_50_program_ssa_and_witness_equivalence() {
+    // Deterministic xorshift64 generator producing 50 diverse JS programs mixing
+    // reverse binding chains, nested closures, arrays, objects, loops, branches,
+    // and try/catch blocks. Verifies clean lowering and exact value + replay
+    // equivalence across all 3 WitnessModes.
+    let mut rng: u64 = 0x5EED_1210_5A5A_u64;
+    let mut next_u64 = || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+
+    for idx in 0..50usize {
+        let chain_len = 20 + (next_u64() % 28) as usize;
+        let loop_iters = 4 + (next_u64() % 12) as usize;
+        let seed_val = (next_u64() % 17) as i64 + 1;
+        let use_try = (next_u64() & 1) == 1;
+        let use_closure = (next_u64() & 1) == 1;
+
+        let mut src = String::new();
+        if use_closure {
+            src.push_str(&format!(
+                "function step(x) {{ return (x * 3 + {seed_val}) % 97; }}\n"
+            ));
+        }
+        src.push_str(&format!("let b0 = {seed_val};\n"));
+        for k in 1..chain_len {
+            src.push_str(&format!("let b{k} = 0;\n"));
+        }
+        src.push_str("const box = { acc: 0, arr: [1, 2, 3, 4] };\n");
+        src.push_str(&format!(
+            "for (let i = 0; i < {loop_iters}; i++) {{ box.acc += box.arr[i % 4] + i; }}\n"
+        ));
+        if use_try {
+            src.push_str("try { box.acc += 5; } catch (err) { box.acc -= 1; }\n");
+        }
+        for k in (1..chain_len).rev() {
+            src.push_str(&format!("b{k} = b{} + 1;\n", k - 1));
+        }
+        if use_closure {
+            src.push_str(&format!("step(b{}) + box.acc;\n", chain_len - 1));
+        } else {
+            src.push_str(&format!("b{} + box.acc;\n", chain_len - 1));
+        }
+
+        let lowered = lower_script(&src, &format!("fuzz_{idx}.js"));
+        let mut results = Vec::with_capacity(3);
+        for mode in [
+            WitnessMode::CanonicalPropertyResolution,
+            WitnessMode::BoundaryOnly,
+            WitnessMode::CompactDiagnosticTuple,
+        ] {
+            let mut cfg = InterpreterConfig::quickjs_defaults();
+            cfg.witness_mode = mode;
+            let r1 = QuickJsLane::with_config(cfg.clone())
+                .execute_with_trace(&lowered.ir3, &format!("fuzz-{idx}-{mode}"))
+                .unwrap_or_else(|e| panic!("fuzz program {idx} failed in {mode}: {e}"));
+            let r2 = QuickJsLane::with_config(cfg)
+                .execute_with_trace(&lowered.ir3, &format!("fuzz-{idx}-{mode}-re"))
+                .unwrap_or_else(|e| panic!("fuzz program {idx} replay failed in {mode}: {e}"));
+            assert_eq!(r1.value, r2.value);
+            assert_eq!(
+                r1.nondeterminism_trace.deterministic_witness,
+                r2.nondeterminism_trace.deterministic_witness
+            );
+            assert_eq!(
+                r1.nondeterminism_trace.events,
+                r2.nondeterminism_trace.events
+            );
+            if mode == WitnessMode::BoundaryOnly {
+                assert_eq!(r1.nondeterminism_trace.deterministic_witness.event_count, 0);
+            }
+            results.push(r1.value.to_string());
+        }
+        assert_eq!(results[0], results[1], "fuzz {idx} canonical vs boundary");
+        assert_eq!(results[0], results[2], "fuzz {idx} canonical vs diagnostic");
+    }
+}

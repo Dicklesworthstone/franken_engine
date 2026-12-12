@@ -4185,7 +4185,7 @@ pub fn error_code(err: &IrError) -> &'static str {
 /// region `[start_op, end_op)` contains only `EffectBoundary::Pure`,
 /// capability-free, `Label::Public` operations (`RC-1210-5A` / `PLAN §8.9`).
 ///
-/// Independently re-verifiable in `O(|R|)` time via [`verify_static_purity_witness`];
+/// Independently re-verifiable in `O(|ops|)` time via [`verify_static_purity_witness`];
 /// any tampered witness or mutated IR2 op fails closed to full dynamic IFC checks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StaticPurityWitness {
@@ -4284,6 +4284,7 @@ fn is_pure_public_ir1_op(inner: &Ir1Op) -> bool {
 /// produced by `bd-pafik` be witnessed; mixed-taint modules fail closed.
 pub fn module_has_strictly_public_ceiling(module: &Ir2Module) -> bool {
     !module.ops.is_empty()
+        && module.required_capabilities.is_empty()
         && module.ops.iter().all(|op| {
             op.effect == EffectBoundary::Pure
                 && op.required_capability.is_none()
@@ -4541,7 +4542,7 @@ impl IrVerifier {
         }
     }
 
-    /// Verify an IR2 [`StaticPurityWitness`] in `O(|R|)` time and emit a
+    /// Verify an IR2 [`StaticPurityWitness`] in `O(|ops|)` time and emit a
     /// structured contract event. Fails closed on any mutation.
     pub fn verify_static_purity_witness(
         &mut self,

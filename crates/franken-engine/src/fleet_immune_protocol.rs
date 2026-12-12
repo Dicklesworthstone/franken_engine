@@ -6245,6 +6245,7 @@ pub struct AuthenticatedFleetProtocolStateV2 {
 
 /// Untrusted, crate-private recovery data. Only the separately anchored
 /// checkpoint recovery lifecycle may turn this DTO back into live authority.
+#[cfg(any(test, feature = "governance-surfaces"))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct FleetProtocolRecoverySnapshotV2 {
@@ -6257,6 +6258,7 @@ pub(crate) struct FleetProtocolRecoverySnapshotV2 {
     pending_intent_bytes: usize,
 }
 
+#[cfg(any(test, feature = "governance-surfaces"))]
 impl AuthenticatedFleetProtocolStateV2 {
     pub(crate) fn recovery_snapshot(&self) -> FleetProtocolRecoverySnapshotV2 {
         FleetProtocolRecoverySnapshotV2 {

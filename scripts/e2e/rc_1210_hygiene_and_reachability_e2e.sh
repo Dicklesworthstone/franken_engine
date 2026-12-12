@@ -107,9 +107,11 @@ br_cycles = subprocess.run(
     text=True,
 )
 assert br_cycles.returncode == 0, f"br dep cycles failed: {br_cycles.stderr}"
-assert "No dependency cycles" in br_cycles.stdout or br_cycles.stdout.strip() == "", (
-    f"unexpected br dep cycles output: {br_cycles.stdout}"
-)
+assert (
+    "No active dependency cycles" in br_cycles.stdout
+    or "No dependency cycles" in br_cycles.stdout
+    or br_cycles.stdout.strip() == ""
+), f"unexpected br dep cycles output: {br_cycles.stdout}"
 
 insights_raw = subprocess.check_output(
     ["bv", "--robot-insights"],

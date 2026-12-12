@@ -80,6 +80,7 @@ use crate::parser_gap_inventory::{
     ParserGapSiteId, ParserGapStage, UNSUPPORTED_SYNTAX_DIAGNOSTIC_SCHEMA_VERSION,
     UnsupportedSyntaxDiagnostic,
 };
+#[cfg(test)]
 use crate::unified_authority_algebra::{AuthorityLattice, BudgetEnvelope, CapabilitySet};
 
 mod commonjs_exports;
@@ -1143,8 +1144,10 @@ fn lower_ir0_to_ir3_unit(
     let allow_legacy_string_hostcall_markers = context.typed_hostcall_annotations.is_none();
 
     // Each pass hashed its output module; the next pass reuses that hash
-    // while the module is unchanged (bd-9vouw.382).
-    let mut ir2_result = match lower_ir1_to_ir2_with_input_hash(
+    // while the module is unchanged (bd-9vouw.382). Reuse the whole-program
+    // flow fixpoint across IR1->IR2, IR2 flow proofs, and IR2->IR3 (`RC-1210-5A`)
+    // instead of recomputing it three times on the same IR2 module.
+    let (mut ir2_result, whole_program_flow) = match lower_ir1_to_ir2_with_input_hash_and_fixpoint(
         &ir1_result.module,
         context.host_io_exception_provenance,
         content_hash_from_hash_string(&ir1_result.witness.output_hash),
@@ -1190,7 +1193,11 @@ fn lower_ir0_to_ir3_unit(
         ir2_hash = None;
     }
 
-    let ir2_flow_proof_artifact = match build_ir2_flow_proof_artifact(&ir2_result.module, context) {
+    let ir2_flow_proof_artifact = match build_ir2_flow_proof_artifact_with_fixpoint(
+        &ir2_result.module,
+        context,
+        whole_program_flow.as_ref(),
+    ) {
         Ok(artifact) => {
             events.push(success_event(context, "ir2_flow_check_completed"));
             artifact
@@ -1205,13 +1212,14 @@ fn lower_ir0_to_ir3_unit(
         }
     };
 
-    let ir3_result = match lower_ir2_to_ir3_with_input_hash(
+    let ir3_result = match lower_ir2_to_ir3_with_input_hash_and_fixpoint(
         &ir2_result.module,
         context.host_io_exception_provenance,
         context.authenticated_commonjs_runtime_bindings,
         ir2_hash,
         allow_legacy_string_hostcall_markers,
         context.script_realm_lexicals,
+        whole_program_flow.as_ref(),
     ) {
         Ok(result) => {
             events.push(success_event(context, "ir2_to_ir3_lowered"));
@@ -9030,6 +9038,27 @@ fn lower_ir1_to_ir2_with_input_hash(
     input_hash: Option<ContentHash>,
     allow_legacy_string_hostcall_markers: bool,
 ) -> Result<LoweringPassResult<Ir2Module>, LoweringPipelineError> {
+    lower_ir1_to_ir2_with_input_hash_and_fixpoint(
+        ir1,
+        host_io_exception_provenance,
+        input_hash,
+        allow_legacy_string_hostcall_markers,
+    )
+    .map(|(result, _)| result)
+}
+
+fn lower_ir1_to_ir2_with_input_hash_and_fixpoint(
+    ir1: &Ir1Module,
+    host_io_exception_provenance: HostIoExceptionProvenance,
+    input_hash: Option<ContentHash>,
+    allow_legacy_string_hostcall_markers: bool,
+) -> Result<
+    (
+        LoweringPassResult<Ir2Module>,
+        Option<WholeProgramFlowFixpoint>,
+    ),
+    LoweringPipelineError,
+> {
     verify_schema_version(&ir1.header).map_err(lowering_error_from_ir_error)?;
     verify_ir1_derived_constructor_schema(ir1).map_err(lowering_error_from_ir_error)?;
     verify_ir1_object_method_schema(ir1).map_err(lowering_error_from_ir_error)?;
@@ -9102,7 +9131,7 @@ fn lower_ir1_to_ir2_with_input_hash(
         .map(CapabilityTag)
         .collect();
     ir2.diagnostic_locations = ir1.diagnostic_locations.clone();
-    let flow_metrics = infer_ir2_flow_annotations(
+    let (flow_metrics, whole_program_flow) = infer_ir2_flow_annotations_returning_fixpoint(
         &mut ir2,
         host_io_exception_provenance,
         allow_legacy_string_hostcall_markers,
@@ -9152,23 +9181,26 @@ fn lower_ir1_to_ir2_with_input_hash(
     ensure_checks_pass(&checks, "IR2 invariants failed")?;
 
     let ir2_hash = ir2.content_hash();
-    Ok(LoweringPassResult {
-        ledger_entry: IsomorphismLedgerEntry {
-            pass_id: "ir1_to_ir2".to_string(),
-            input_hash: hash_string(&ir1_hash),
-            output_hash: hash_string(&ir2_hash),
-            input_op_count: ir1.ops.len() as u64,
-            output_op_count: ir2.ops.len() as u64,
+    Ok((
+        LoweringPassResult {
+            ledger_entry: IsomorphismLedgerEntry {
+                pass_id: "ir1_to_ir2".to_string(),
+                input_hash: hash_string(&ir1_hash),
+                output_hash: hash_string(&ir2_hash),
+                input_op_count: ir1.ops.len() as u64,
+                output_op_count: ir2.ops.len() as u64,
+            },
+            witness: PassWitness {
+                pass_id: "ir1_to_ir2".to_string(),
+                input_hash: hash_string(&ir1_hash),
+                output_hash: hash_string(&ir2_hash),
+                rollback_token: hash_string(&ir1_hash),
+                invariant_checks: checks,
+            },
+            module: ir2,
         },
-        witness: PassWitness {
-            pass_id: "ir1_to_ir2".to_string(),
-            input_hash: hash_string(&ir1_hash),
-            output_hash: hash_string(&ir2_hash),
-            rollback_token: hash_string(&ir1_hash),
-            invariant_checks: checks,
-        },
-        module: ir2,
-    })
+        whole_program_flow,
+    ))
 }
 
 // ── Operator → IR3 instruction helpers (shared by main + function-body lowering) ──
@@ -9561,6 +9593,26 @@ fn lower_ir2_to_ir3_with_input_hash(
     allow_legacy_string_hostcall_markers: bool,
     script_realm_lexicals: bool,
 ) -> Result<LoweringPassResult<Ir3Module>, LoweringPipelineError> {
+    lower_ir2_to_ir3_with_input_hash_and_fixpoint(
+        ir2,
+        host_io_exception_provenance,
+        authenticated_commonjs_runtime_bindings,
+        input_hash,
+        allow_legacy_string_hostcall_markers,
+        script_realm_lexicals,
+        None,
+    )
+}
+
+fn lower_ir2_to_ir3_with_input_hash_and_fixpoint(
+    ir2: &Ir2Module,
+    host_io_exception_provenance: HostIoExceptionProvenance,
+    authenticated_commonjs_runtime_bindings: bool,
+    input_hash: Option<ContentHash>,
+    allow_legacy_string_hostcall_markers: bool,
+    script_realm_lexicals: bool,
+    precomputed_fixpoint: Option<&WholeProgramFlowFixpoint>,
+) -> Result<LoweringPassResult<Ir3Module>, LoweringPipelineError> {
     verify_schema_version(&ir2.header).map_err(lowering_error_from_ir_error)?;
     // Nested function bodies are re-annotated below for their runtime flow
     // guards; they share the whole lowering unit's bound (bd-9vouw.1) and
@@ -9570,16 +9622,21 @@ fn lower_ir2_to_ir3_with_input_hash(
         host_io_exception_provenance,
         allow_legacy_string_hostcall_markers,
     );
-    let whole_program_flow = ir2_ops_contain_nested_functions(&ir2.ops)
-        .then(|| {
-            compute_whole_program_flow_fixpoint(
-                &ir2.ops,
-                host_io_exception_provenance,
-                &program_label_ceiling,
-                allow_legacy_string_hostcall_markers,
-            )
-        })
-        .transpose()?;
+    let owned_whole_program_flow = if precomputed_fixpoint.is_some() {
+        None
+    } else {
+        ir2_ops_contain_nested_functions(&ir2.ops)
+            .then(|| {
+                compute_whole_program_flow_fixpoint(
+                    &ir2.ops,
+                    host_io_exception_provenance,
+                    &program_label_ceiling,
+                    allow_legacy_string_hostcall_markers,
+                )
+            })
+            .transpose()?
+    };
+    let whole_program_flow = precomputed_fixpoint.or(owned_whole_program_flow.as_ref());
     verify_ir2_derived_constructor_schema(ir2).map_err(lowering_error_from_ir_error)?;
     verify_ir2_object_method_schema(ir2).map_err(lowering_error_from_ir_error)?;
     verify_ir2_script_global_schema(ir2).map_err(lowering_error_from_ir_error)?;
@@ -12998,7 +13055,7 @@ fn lower_ir2_to_ir3_with_input_hash(
             body_ops,
             host_io_exception_provenance,
             &program_label_ceiling,
-            whole_program_flow.as_ref(),
+            whole_program_flow,
             allow_legacy_string_hostcall_markers,
         )?;
         // bd-9vouw.23: register-resident locals get their registers up front,
@@ -15304,6 +15361,7 @@ fn lower_ir2_to_ir3_with_input_hash(
 }
 
 // Helper function to create unified authority lattice from separate components
+#[cfg(test)]
 fn create_unified_authority_from_components(
     label_class: LabelClass,
     capability: Option<String>,
@@ -15370,9 +15428,18 @@ fn create_unified_authority_from_components(
     AuthorityLattice::new(label_class, capability_set, budget_envelope)
 }
 
+#[cfg(test)]
 fn build_ir2_flow_proof_artifact(
     ir2: &Ir2Module,
     context: &LoweringContext,
+) -> Result<Ir2FlowProofArtifact, LoweringPipelineError> {
+    build_ir2_flow_proof_artifact_with_fixpoint(ir2, context, None)
+}
+
+fn build_ir2_flow_proof_artifact_with_fixpoint(
+    ir2: &Ir2Module,
+    context: &LoweringContext,
+    precomputed_fixpoint: Option<&WholeProgramFlowFixpoint>,
 ) -> Result<Ir2FlowProofArtifact, LoweringPipelineError> {
     let mut lattice =
         Ir2FlowLattice::with_decision_id(context.policy_id.clone(), context.decision_id.clone());
@@ -15397,16 +15464,27 @@ fn build_ir2_flow_proof_artifact(
         context.host_io_exception_provenance,
         allow_legacy_string_hostcall_markers,
     );
-    let mut nested_body_ops = Vec::new();
-    collect_annotated_nested_function_bodies(
+    let mut nested_summaries = Vec::new();
+    collect_annotated_nested_flow_summaries_with_fixpoint(
         &ir2.ops,
         context.host_io_exception_provenance,
         &program_label_ceiling,
         allow_legacy_string_hostcall_markers,
-        &mut nested_body_ops,
+        precomputed_fixpoint,
+        &mut nested_summaries,
     )?;
-    for (op_index, op) in ir2.ops.iter().chain(nested_body_ops.iter()).enumerate() {
-        let Some(flow) = op.flow.as_ref() else {
+    for (op_index, (flow, required_capability)) in ir2
+        .ops
+        .iter()
+        .map(|op| (op.flow.as_ref(), op.required_capability.as_ref()))
+        .chain(
+            nested_summaries
+                .iter()
+                .map(|summary| (summary.flow.as_ref(), summary.required_capability.as_ref())),
+        )
+        .enumerate()
+    {
+        let Some(flow) = flow else {
             continue;
         };
         let op_index_u64 = op_index as u64;
@@ -15414,18 +15492,11 @@ fn build_ir2_flow_proof_artifact(
         let sink_clearance_label = flow.sink_clearance.clone();
         let source_class = LabelClass::from_label(&source_label);
         let sink_clearance = sink_label_to_clearance(&sink_clearance_label);
-        let capability = op.required_capability.as_ref().map(|cap| cap.0.clone());
-
-        // MIGRATION: Create unified authority lattice for demonstration
-        let _unified_source_authority = create_unified_authority_from_components(
-            source_class.clone(),
-            capability.clone(),
-            None, // No budget info available yet
-        );
+        let capability = required_capability.map(|cap| cap.0.clone());
         let mut obligation_hint = None;
 
         if flow.declassification_required
-            && let Some(required_capability) = op.required_capability.as_ref()
+            && let Some(required_capability) = required_capability
             && flow_capability_supports_declassification(required_capability)
         {
             let obligation_id = format!("declass-op-{op_index}");
@@ -15448,7 +15519,7 @@ fn build_ir2_flow_proof_artifact(
             obligation_hint = Some(obligation_id);
         }
 
-        if let Some(required_capability) = op.required_capability.as_ref()
+        if let Some(required_capability) = required_capability
             && flow_requires_runtime_checkpoint(Some(flow), required_capability)
         {
             artifact

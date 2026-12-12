@@ -4250,20 +4250,8 @@ fn compute_ir2_region_ops_hash(ops: &[Ir2Op]) -> ContentHash {
     ContentHash::compute(&deterministic_serde::encode_value(&canonical))
 }
 
-/// Positive-allowlist check that a single IR2 op is statically pure,
-/// capability-free, and strictly `Label::Public` with no declassification
-/// obligation (`RC-1210-5A`). Unknown or effectful ops fail closed (`false`).
-pub fn is_op_statically_pure_public(op: &Ir2Op) -> bool {
-    if op.effect != EffectBoundary::Pure || op.required_capability.is_some() {
-        return false;
-    }
-    let Some(flow) = &op.flow else {
-        return false;
-    };
-    if flow.data_label != Label::Public || flow.declassification_required {
-        return false;
-    }
-    match &op.inner {
+fn is_pure_public_ir1_op(inner: &Ir1Op) -> bool {
+    match inner {
         Ir1Op::UnaryOp { operator } => !matches!(
             operator,
             UnaryOperator::Delete | UnaryOperator::StrictDelete
@@ -4289,19 +4277,60 @@ pub fn is_op_statically_pure_public(op: &Ir2Op) -> bool {
     }
 }
 
+/// Whole-module soundness check: returns `true` iff every operation in `module`
+/// is statically capability-free, effect-free, within the positive pure-op
+/// allowlist, and carries no non-`Public` or declassification-requiring flow.
+/// Only under this whole-module public ceiling may bare (`flow: None`) pure ops
+/// produced by `bd-pafik` be witnessed; mixed-taint modules fail closed.
+pub fn module_has_strictly_public_ceiling(module: &Ir2Module) -> bool {
+    !module.ops.is_empty()
+        && module.ops.iter().all(|op| {
+            op.effect == EffectBoundary::Pure
+                && op.required_capability.is_none()
+                && op.flow.as_ref().is_none_or(|flow| {
+                    flow.data_label == Label::Public && !flow.declassification_required
+                })
+                && is_pure_public_ir1_op(&op.inner)
+        })
+}
+
+fn is_op_statically_pure_public_in_context(op: &Ir2Op, module_strictly_public: bool) -> bool {
+    if op.effect != EffectBoundary::Pure
+        || op.required_capability.is_some()
+        || !is_pure_public_ir1_op(&op.inner)
+    {
+        return false;
+    }
+    match &op.flow {
+        Some(flow) => flow.data_label == Label::Public && !flow.declassification_required,
+        None => module_strictly_public,
+    }
+}
+
+/// Positive-allowlist check that a single IR2 op is statically pure,
+/// capability-free, and explicitly annotated `Label::Public` with no
+/// declassification obligation (`RC-1210-5A`). Unknown, bare, or effectful ops
+/// fail closed (`false`).
+pub fn is_op_statically_pure_public(op: &Ir2Op) -> bool {
+    is_op_statically_pure_public_in_context(op, false)
+}
+
 /// Derive maximal contiguous [`StaticPurityWitness`] records for all provably
 /// pure, capability-free, `Label::Public` regions in `module` in `O(|ops|)` time.
 pub fn derive_static_purity_witnesses(module: &Ir2Module) -> Vec<StaticPurityWitness> {
+    let module_strictly_public = module_has_strictly_public_ceiling(module);
     let mut witnesses = Vec::new();
     let mut ir2_hash: Option<ContentHash> = None;
     let mut idx = 0usize;
     while idx < module.ops.len() {
-        if !is_op_statically_pure_public(&module.ops[idx]) {
+        if !is_op_statically_pure_public_in_context(&module.ops[idx], module_strictly_public) {
             idx += 1;
             continue;
         }
         let start = idx;
-        while idx < module.ops.len() && is_op_statically_pure_public(&module.ops[idx]) {
+        while idx < module.ops.len()
+            && is_op_statically_pure_public_in_context(&module.ops[idx], module_strictly_public)
+        {
             idx += 1;
         }
         let module_hash = *ir2_hash.get_or_insert_with(|| module.content_hash());
@@ -4315,9 +4344,10 @@ pub fn derive_static_purity_witnesses(module: &Ir2Module) -> Vec<StaticPurityWit
     witnesses
 }
 
-/// Independently verify a [`StaticPurityWitness`] against `module` in `O(|R|)`
+/// Independently verify a [`StaticPurityWitness`] against `module` in `O(|ops|)`
 /// time. Fails closed on out-of-bounds spans, tampered hashes, module hash
-/// mismatches, effectful ops, required capabilities, or any non-`Public` flow.
+/// mismatches, effectful ops, required capabilities, bare ops in mixed-taint
+/// modules, or any non-`Public` flow.
 pub fn verify_static_purity_witness(
     module: &Ir2Module,
     witness: &StaticPurityWitness,
@@ -4347,9 +4377,10 @@ pub fn verify_static_purity_witness(
             IrLevel::Ir2,
         ));
     }
+    let module_strictly_public = module_has_strictly_public_ceiling(module);
     let slice = &module.ops[witness.start_op..witness.end_op];
     for (offset, op) in slice.iter().enumerate() {
-        if !is_op_statically_pure_public(op) {
+        if !is_op_statically_pure_public_in_context(op, module_strictly_public) {
             return Err(IrError::new(
                 IrErrorCode::WitnessIntegrityViolation,
                 format!(

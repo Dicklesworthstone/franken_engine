@@ -1100,7 +1100,7 @@ fn rewrite_module_objects_with_substitutions(
         let native_dependency = native_substitutions
             .iter()
             .find_map(|(substituted, intrinsic)| (*substituted == module).then_some(*intrinsic))
-            .or_else(|| match (preserve_runtime_requires, module) {
+            .or(match (preserve_runtime_requires, module) {
                 (true, PureModule::Events) => Some("%NativeEventsModule"),
                 (true, PureModule::StringDecoder) => Some("%NativeStringDecoderModule"),
                 _ => None,

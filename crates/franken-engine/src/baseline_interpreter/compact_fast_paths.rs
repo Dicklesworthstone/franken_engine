@@ -2987,14 +2987,26 @@ impl InterpreterCore {
             || self.active_generated_function_artifact.is_some()
             || !self.all_host_property_tables_empty()
             || !gc_no_stress
-            || self.hook.as_ref().is_some_and(|hook| {
-                hook.instruction_hooks_enabled()
-                    || hook.call_hooks_enabled()
-                    || hook.allocation_hooks_enabled()
-            })
+            || self
+                .hook
+                .as_ref()
+                .is_some_and(|hook| hook.instruction_hooks_enabled())
         {
             return false;
         }
+        // Call/allocation hooks (e.g., default unverified budgeted tripwires)
+        // only observe Call, Construct, CallMethod, NewObject, and NewArray —
+        // pure arithmetic, property-IC, and indexed-read loops never invoke
+        // them, so hoist the two flags once per quantum and break to canonical
+        // Tier-R before executing any hooked opcode (zero hook bypass).
+        let call_hooks_enabled = self
+            .hook
+            .as_ref()
+            .is_some_and(|hook| hook.call_hooks_enabled());
+        let allocation_hooks_enabled = self
+            .hook
+            .as_ref()
+            .is_some_and(|hook| hook.allocation_hooks_enabled());
         let Some(max_base_mem) = self.fast_quantum_max_base_mem(self.config.max_total_memory_bytes)
         else {
             return false;
@@ -3857,6 +3869,9 @@ impl InterpreterCore {
                     ip += 1;
                 }
                 Op::Call => {
+                    if call_hooks_enabled {
+                        break;
+                    }
                     let dst = op.dst;
                     let callee_reg = usize::from(op.lhs);
                     let args_start = usize::from(op.rhs);
@@ -4044,6 +4059,9 @@ impl InterpreterCore {
                     ip = meta.entry as usize;
                 }
                 Op::Construct => {
+                    if call_hooks_enabled || allocation_hooks_enabled {
+                        break;
+                    }
                     let dst = op.dst;
                     let callee_reg = usize::from(op.lhs);
                     let args_start = usize::from(op.rhs);
@@ -5300,6 +5318,9 @@ impl InterpreterCore {
                     }
                 }
                 Op::NewObject => {
+                    if allocation_hooks_enabled {
+                        break;
+                    }
                     let dst = usize::from(op.dst);
                     if dst >= frame_limit || !heap_alloc_allowed {
                         break;
@@ -5335,6 +5356,9 @@ impl InterpreterCore {
                     ip += 1;
                 }
                 Op::NewArray => {
+                    if allocation_hooks_enabled {
+                        break;
+                    }
                     let dst = usize::from(op.dst);
                     if dst >= frame_limit || !heap_alloc_allowed {
                         break;
@@ -5389,6 +5413,9 @@ impl InterpreterCore {
                 }
                 Op::EnterCatch => break,
                 Op::CallMethod => {
+                    if call_hooks_enabled || allocation_hooks_enabled {
+                        break;
+                    }
                     let dst = usize::from(op.dst);
                     let recv_reg = usize::from(op.lhs);
                     let callee_reg = usize::from(op.rhs);

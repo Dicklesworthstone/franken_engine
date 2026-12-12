@@ -16492,11 +16492,25 @@ fn apply_ir2_flow_annotations(
     Ok(metrics)
 }
 
+#[cfg(test)]
 pub(super) fn infer_ir2_flow_annotations(
     ir2: &mut Ir2Module,
     host_io_exception_provenance: HostIoExceptionProvenance,
     allow_legacy_string_hostcall_markers: bool,
 ) -> Result<FlowInferenceMetrics, LoweringPipelineError> {
+    infer_ir2_flow_annotations_returning_fixpoint(
+        ir2,
+        host_io_exception_provenance,
+        allow_legacy_string_hostcall_markers,
+    )
+    .map(|(metrics, _)| metrics)
+}
+
+pub(super) fn infer_ir2_flow_annotations_returning_fixpoint(
+    ir2: &mut Ir2Module,
+    host_io_exception_provenance: HostIoExceptionProvenance,
+    allow_legacy_string_hostcall_markers: bool,
+) -> Result<(FlowInferenceMetrics, Option<WholeProgramFlowFixpoint>), LoweringPipelineError> {
     let flow_label_ceiling = ir2_flow_label_ceiling_with_legacy_markers(
         &ir2.ops,
         host_io_exception_provenance,
@@ -16504,31 +16518,33 @@ pub(super) fn infer_ir2_flow_annotations(
     );
     if ir2_ops_contain_nested_functions(&ir2.ops) {
         let catch_region_events = ir2_catch_region_events(&ir2.ops)?;
-        let fixpoint = compute_whole_program_flow_fixpoint(
+        let mut fixpoint = compute_whole_program_flow_fixpoint(
             &ir2.ops,
             host_io_exception_provenance,
             &flow_label_ceiling,
             allow_legacy_string_hostcall_markers,
         )?;
         let (inferred_labels, catch_entry_store_indexes, hmac_update_indexes) =
-            fixpoint.root_result;
-        return apply_ir2_flow_annotations(
+            std::mem::take(&mut fixpoint.root_result);
+        let metrics = apply_ir2_flow_annotations(
             &mut ir2.ops,
             &catch_region_events,
             &flow_label_ceiling,
             inferred_labels,
             &catch_entry_store_indexes,
             &hmac_update_indexes,
-        );
+        )?;
+        return Ok((metrics, Some(fixpoint)));
     }
-    infer_ir2_flow_annotations_bounded(
+    let metrics = infer_ir2_flow_annotations_bounded(
         ir2,
         host_io_exception_provenance,
         &flow_label_ceiling,
         BTreeMap::new(),
         allow_legacy_string_hostcall_markers,
         false,
-    )
+    )?;
+    Ok((metrics, None))
 }
 
 /// Flow-annotate `ir2` with every annotation clamped to `flow_label_ceiling`,
@@ -17020,26 +17036,110 @@ pub(super) fn annotate_nested_body_ops_from_fixpoint(
     )
 }
 
-fn collect_annotated_nested_from_ir1(
+/// Minimal flow-proof projection of a nested IR1 op (`RC-1210-5A`).
+/// Avoids cloning recursive `Ir1Op::DeclareFunction { body_ops: Vec<Ir1Op> }`
+/// subtrees into temporary `Vec<Ir2Op>` buffers during `build_ir2_flow_proof_artifact`.
+pub(super) struct AnnotatedNestedFlowSummary {
+    pub(super) flow: Option<FlowAnnotation>,
+    pub(super) required_capability: Option<CapabilityTag>,
+}
+
+fn annotate_nested_body_flow_summaries_from_fixpoint(
+    body_ops: &[Ir1Op],
+    host_io_exception_provenance: HostIoExceptionProvenance,
+    program_label_ceiling: &Label,
+    fixpoint: &WholeProgramFlowFixpoint,
+    allow_legacy_string_hostcall_markers: bool,
+    out: &mut Vec<AnnotatedNestedFlowSummary>,
+) -> Result<(), LoweringPipelineError> {
+    if body_ops.is_empty() {
+        return Ok(());
+    }
+    let key = (body_ops.as_ptr() as usize, body_ops.len());
+    if let Some((inferred_labels, catch_entry_store_indexes, hmac_update_indexes)) =
+        fixpoint.nested_results.get(&key)
+    {
+        let (catch_region_starts, catch_region_ends, _) = ir2_catch_region_events(body_ops)?;
+        let mut active_catch_regions = Vec::<u32>::new();
+        out.reserve(body_ops.len());
+        for (op_index, (op, simulated_data_label)) in
+            body_ops.iter().zip(inferred_labels.iter()).enumerate()
+        {
+            let (effect, required_capability, initial_flow) =
+                classify_ir1_op_with_legacy_markers(op, allow_legacy_string_hostcall_markers);
+            let inferred_data_label = simulated_data_label.meet(program_label_ceiling);
+            if let Some(ending) = catch_region_ends.get(&op_index) {
+                for catch_label in ending {
+                    if active_catch_regions.pop().as_ref() != Some(catch_label) {
+                        return Err(LoweringPipelineError::InvariantViolation {
+                            detail: "catch annotation region termination is not properly nested",
+                        });
+                    }
+                }
+            }
+            if let Some(starting) = catch_region_starts.get(&op_index) {
+                active_catch_regions.extend(starting.iter().copied());
+            }
+            let inferred_sink_clearance = if matches!(op, Ir1Op::Throw)
+                && !active_catch_regions.is_empty()
+                && required_capability.is_none()
+            {
+                inferred_data_label.clone()
+            } else if hmac_update_indexes.contains(&op_index) {
+                Label::Internal
+            } else {
+                infer_sink_clearance(&effect, required_capability.as_ref(), &inferred_data_label)
+            };
+            let requires_declassification =
+                !inferred_data_label.can_flow_to(&inferred_sink_clearance);
+            let should_annotate = initial_flow.is_some()
+                || !matches!(effect, EffectBoundary::Pure)
+                || catch_entry_store_indexes.contains(&op_index);
+            let flow = if should_annotate {
+                Some(FlowAnnotation {
+                    data_label: inferred_data_label,
+                    sink_clearance: inferred_sink_clearance,
+                    declassification_required: requires_declassification,
+                })
+            } else {
+                None
+            };
+            out.push(AnnotatedNestedFlowSummary {
+                flow,
+                required_capability,
+            });
+        }
+        return Ok(());
+    }
+    let fallback = annotate_nested_body_ops(
+        body_ops,
+        host_io_exception_provenance,
+        program_label_ceiling,
+        allow_legacy_string_hostcall_markers,
+    )?;
+    out.reserve(fallback.len());
+    for op in fallback {
+        out.push(AnnotatedNestedFlowSummary {
+            flow: op.flow,
+            required_capability: op.required_capability,
+        });
+    }
+    Ok(())
+}
+
+fn collect_annotated_nested_summaries_from_ir1(
     ops: &[Ir1Op],
     host_io_exception_provenance: HostIoExceptionProvenance,
     program_label_ceiling: &Label,
     fixpoint: &WholeProgramFlowFixpoint,
     allow_legacy_string_hostcall_markers: bool,
-    out: &mut Vec<Ir2Op>,
+    out: &mut Vec<AnnotatedNestedFlowSummary>,
 ) -> Result<(), LoweringPipelineError> {
     for op in ops {
         let Some(body_ops) = nested_function_body_ops(op) else {
             continue;
         };
-        let annotated = annotate_nested_body_ops_from_fixpoint(
-            body_ops,
-            host_io_exception_provenance,
-            program_label_ceiling,
-            Some(fixpoint),
-            allow_legacy_string_hostcall_markers,
-        )?;
-        collect_annotated_nested_from_ir1(
+        collect_annotated_nested_summaries_from_ir1(
             body_ops,
             host_io_exception_provenance,
             program_label_ceiling,
@@ -17047,47 +17147,62 @@ fn collect_annotated_nested_from_ir1(
             allow_legacy_string_hostcall_markers,
             out,
         )?;
-        out.extend(annotated);
+        annotate_nested_body_flow_summaries_from_fixpoint(
+            body_ops,
+            host_io_exception_provenance,
+            program_label_ceiling,
+            fixpoint,
+            allow_legacy_string_hostcall_markers,
+            out,
+        )?;
     }
     Ok(())
 }
 
-pub(super) fn collect_annotated_nested_function_bodies(
+pub(super) fn collect_annotated_nested_flow_summaries_with_fixpoint(
     ops: &[Ir2Op],
     host_io_exception_provenance: HostIoExceptionProvenance,
     program_label_ceiling: &Label,
     allow_legacy_string_hostcall_markers: bool,
-    out: &mut Vec<Ir2Op>,
+    precomputed_fixpoint: Option<&WholeProgramFlowFixpoint>,
+    out: &mut Vec<AnnotatedNestedFlowSummary>,
 ) -> Result<(), LoweringPipelineError> {
     if !ir2_ops_contain_nested_functions(ops) {
         return Ok(());
     }
-    let fixpoint = compute_whole_program_flow_fixpoint(
-        ops,
-        host_io_exception_provenance,
-        program_label_ceiling,
-        allow_legacy_string_hostcall_markers,
-    )?;
+    let owned_fixpoint;
+    let fixpoint = match precomputed_fixpoint {
+        Some(fp) => fp,
+        None => {
+            owned_fixpoint = compute_whole_program_flow_fixpoint(
+                ops,
+                host_io_exception_provenance,
+                program_label_ceiling,
+                allow_legacy_string_hostcall_markers,
+            )?;
+            &owned_fixpoint
+        }
+    };
     for op in ops {
         let Some(body_ops) = nested_function_body_ops(&op.inner) else {
             continue;
         };
-        let annotated = annotate_nested_body_ops_from_fixpoint(
+        collect_annotated_nested_summaries_from_ir1(
             body_ops,
             host_io_exception_provenance,
             program_label_ceiling,
-            Some(&fixpoint),
-            allow_legacy_string_hostcall_markers,
-        )?;
-        collect_annotated_nested_from_ir1(
-            body_ops,
-            host_io_exception_provenance,
-            program_label_ceiling,
-            &fixpoint,
+            fixpoint,
             allow_legacy_string_hostcall_markers,
             out,
         )?;
-        out.extend(annotated);
+        annotate_nested_body_flow_summaries_from_fixpoint(
+            body_ops,
+            host_io_exception_provenance,
+            program_label_ceiling,
+            fixpoint,
+            allow_legacy_string_hostcall_markers,
+            out,
+        )?;
     }
     Ok(())
 }

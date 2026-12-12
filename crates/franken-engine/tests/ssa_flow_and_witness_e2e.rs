@@ -24,7 +24,7 @@ use frankenengine_engine::execution_orchestrator::{
 };
 use frankenengine_engine::ifc_artifacts::Label;
 use frankenengine_engine::ir_contract::{
-    CapabilityTag, EffectBoundary, Ir0Module, IrErrorCode, IrVerifier,
+    CapabilityTag, EffectBoundary, FlowAnnotation, Ir0Module, IrErrorCode, IrVerifier,
     derive_static_purity_witnesses, verify_static_purity_witness,
 };
 use frankenengine_engine::lowering_pipeline::{
@@ -36,10 +36,10 @@ use frankenengine_engine::runtime_config::RuntimeConfig;
 fn lower_script(
     source: &str,
     label: &str,
-) -> frankenengine_engine::lowering_pipeline::LoweringOutput {
+) -> frankenengine_engine::lowering_pipeline::LoweringPipelineOutput {
     let mut opts = ParserOptions::default();
+    opts.budget.max_source_bytes = 16 * 1024 * 1024;
     opts.budget.max_token_count = 1_000_000;
-    opts.budget.max_ast_nodes = 1_000_000;
     let tree = CanonicalEs2020Parser
         .parse_with_options(
             ParserSource {
@@ -135,18 +135,22 @@ fn static_purity_witness_verifies_pure_regions_and_fails_closed_on_any_mutation(
 
     // Negative control 2: mutate flow data_label to Secret -> must fail closed.
     let mut mutated_label = lowered.ir2.clone();
-    if let Some(flow) = mutated_label.ops[target_witness.start_op].flow.as_mut() {
-        flow.data_label = Label::Secret;
-    }
+    mutated_label.ops[target_witness.start_op].flow = Some(FlowAnnotation {
+        data_label: Label::Secret,
+        sink_clearance: Label::Public,
+        declassification_required: false,
+    });
     let err = verify_static_purity_witness(&mutated_label, target_witness)
         .expect_err("Secret data_label inside witnessed region must fail closed");
     assert_eq!(err.code, IrErrorCode::WitnessIntegrityViolation);
 
     // Negative control 3: require declassification -> must fail closed.
     let mut mutated_declass = lowered.ir2.clone();
-    if let Some(flow) = mutated_declass.ops[target_witness.start_op].flow.as_mut() {
-        flow.declassification_required = true;
-    }
+    mutated_declass.ops[target_witness.start_op].flow = Some(FlowAnnotation {
+        data_label: Label::Public,
+        sink_clearance: Label::Public,
+        declassification_required: true,
+    });
     let err = verify_static_purity_witness(&mutated_declass, target_witness)
         .expect_err("declassification_required op must fail closed");
     assert_eq!(err.code, IrErrorCode::WitnessIntegrityViolation);
@@ -172,6 +176,16 @@ fn static_purity_witness_verifies_pure_regions_and_fails_closed_on_any_mutation(
         .verify_static_purity_witness(&lowered.ir2, &tampered_hash, "trace-purity-tamper")
         .expect_err("forged witness hash must fail closed");
     assert_eq!(err.code, IrErrorCode::WitnessIntegrityViolation);
+
+    // Negative control 6: mixed-taint module (Math.random() + bare arithmetic)
+    // must fail closed and refuse to witness bare ops without explicit Public flow.
+    let mixed = lower_script("let s = Math.random(); let x = 1 + 2; x + s;", "mixed.js");
+    let mixed_witnesses = derive_static_purity_witnesses(&mixed.ir2);
+    assert!(
+        mixed_witnesses.is_empty(),
+        "mixed-taint module must not witness bare pure ops; got {:?}",
+        mixed_witnesses
+    );
 }
 
 #[test]
@@ -331,8 +345,10 @@ fn mazurkiewicz_witness_modes_preserve_replay_equivalence_and_tier_parity() {
 
 #[test]
 fn orchestrator_safe_mode_overrides_boundary_only_to_canonical_witness() {
-    let mut config = OrchestratorConfig::default();
-    config.witness_mode = WitnessMode::BoundaryOnly;
+    let config = OrchestratorConfig {
+        witness_mode: WitnessMode::BoundaryOnly,
+        ..OrchestratorConfig::default()
+    };
     let authority = RuntimeEvidenceAuthority::generate_runtime_owned(
         "test.safe-mode-witness",
         config.epoch,
@@ -372,5 +388,91 @@ fn orchestrator_safe_mode_overrides_boundary_only_to_canonical_witness() {
             .event_count
             > 0,
         "safe-mode must disable BoundaryOnly elision and capture full canonical witness"
+    );
+}
+
+#[test]
+fn tier1_hoisted_loop_honors_budgeted_call_and_allocation_tripwires_without_bypass() {
+    let config = OrchestratorConfig {
+        witness_mode: WitnessMode::BoundaryOnly,
+        ..OrchestratorConfig::default()
+    };
+    let authority = RuntimeEvidenceAuthority::generate_runtime_owned(
+        "test.tier1-tripwire-fidelity",
+        config.epoch,
+        1,
+        None,
+    )
+    .expect("authority");
+    let mut runtime = RuntimeConfig::default();
+    runtime.execution.deterministic_budget = 2_000_000;
+    runtime.execution.throughput_budget = 2_000_000;
+    let mut orchestrator = ExecutionOrchestrator::try_new_with_runtime_config_and_authority(
+        config,
+        runtime,
+        AmbientAuthorityGrant::DenyAll,
+        authority,
+    )
+    .expect("orchestrator");
+
+    // 1. Pure property-read loop (zero calls/allocations): runs at full Tier-I speed.
+    let pure_pkg = ExtensionPackage {
+        extension_id: "ext:tier1-pure-loop".to_string(),
+        source: "const o = { a: 3, b: 5 }; let s = 0; for (let i = 0; i < 1000; i++) { s += o.a + o.b; } s;".to_string(),
+        source_file: Some("tier1_pure.js".to_string()),
+        module_root: None,
+        capabilities: CapabilityProfile::engine_core()
+            .capabilities()
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
+        version: "1.0.0".to_string(),
+        metadata: BTreeMap::new(),
+    };
+    let pure_res = orchestrator.execute(&pure_pkg).expect("pure loop");
+    assert_eq!(pure_res.execution_value, "8000");
+    assert_eq!(
+        pure_res.guardplane_hook_scope(),
+        Some("budgeted_allocation_and_call_tripwires")
+    );
+    assert_eq!(
+        pure_res
+            .nondeterminism_trace
+            .deterministic_witness
+            .event_count,
+        0,
+        "BoundaryOnly mode must not fold per-property witnesses in pure loop"
+    );
+
+    // 2. Loop with real calls + object/array allocations must never bypass tripwires.
+    let hooked_pkg = ExtensionPackage {
+        extension_id: "ext:tier1-hooked-loop".to_string(),
+        source: "function mk(v) { return [v, { x: v }]; } let s = 0; for (let i = 0; i < 128; i++) { s += mk(i)[1].x; } s;".to_string(),
+        source_file: Some("tier1_hooked.js".to_string()),
+        module_root: None,
+        capabilities: CapabilityProfile::engine_core()
+            .capabilities()
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
+        version: "1.0.0".to_string(),
+        metadata: BTreeMap::new(),
+    };
+    let hooked_res = orchestrator.execute(&hooked_pkg).expect("hooked loop");
+    assert_eq!(hooked_res.execution_value, "8128");
+    let primary = &hooked_res.evidence_entries[0];
+    let calls: u64 = primary.metadata["guardplane_tripwire_calls"]
+        .parse()
+        .expect("tripwire calls");
+    let allocs: u64 = primary.metadata["guardplane_tripwire_allocations"]
+        .parse()
+        .expect("tripwire allocations");
+    assert!(
+        calls >= 128,
+        "Tier-I loop must never bypass call tripwires: observed {calls}"
+    );
+    assert!(
+        allocs >= 256,
+        "Tier-I loop must never bypass object+array allocation tripwires: observed {allocs}"
     );
 }

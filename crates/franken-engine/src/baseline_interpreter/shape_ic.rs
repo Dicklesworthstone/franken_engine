@@ -384,6 +384,7 @@ pub(super) enum PropertyWitnessWords {
 }
 
 impl PropertyWitnessWords {
+    #[cfg(test)]
     pub(super) fn for_own_string(key: &str, object_id: ObjectId) -> Self {
         Self::for_string_at_depth(key, object_id, 0)
     }

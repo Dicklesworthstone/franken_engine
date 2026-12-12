@@ -1238,6 +1238,15 @@ struct RunProfileOutput<'a> {
 /// The original run signs these bytes in a separate detached envelope; a
 /// replay owns a fresh signing key, so the signature is excluded from input
 /// comparison. Imported module files are retained separately by the caller.
+fn is_canonical_witness_mode(
+    mode: &frankenengine_engine::deterministic_replay::WitnessMode,
+) -> bool {
+    matches!(
+        mode,
+        frankenengine_engine::deterministic_replay::WitnessMode::CanonicalPropertyResolution
+    )
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct RunReplayInput {
     source: String,
@@ -1287,6 +1296,12 @@ struct RunReplayInput {
     /// Absent when false so default run reports keep byte-identical encoding.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     safe_mode: bool,
+    /// `--witness-mode` / `--diagnostic-witness` Mazurkiewicz witness compression
+    /// policy (`RC-1210-5A`). Absent when canonical so default reports keep
+    /// byte-identical encoding; signed when non-canonical so strict replay
+    /// reproduces the exact deterministic witness digest.
+    #[serde(default, skip_serializing_if = "is_canonical_witness_mode")]
+    witness_mode: frankenengine_engine::deterministic_replay::WitnessMode,
     /// `--module-root` (bd-rff5g); absent when unset. Files the run loaded
     /// are read again on replay, not recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1403,6 +1418,8 @@ struct FailedRunReplayInput {
     profile_execution: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     safe_mode: bool,
+    #[serde(default, skip_serializing_if = "is_canonical_witness_mode")]
+    witness_mode: frankenengine_engine::deterministic_replay::WitnessMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     module_root: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -7200,6 +7217,7 @@ fn execute_run(args: RunArgs) -> Result<i32, String> {
                 commonjs_entry: args.commonjs_entry,
                 profile_execution: args.emit_profile.is_some(),
                 safe_mode: args.safe_mode,
+                witness_mode: args.witness_mode,
                 emit_evidence_trust: args.emit_evidence_trust.as_deref(),
                 package: &package,
                 source_label: &source_label,
@@ -7378,6 +7396,7 @@ fn execute_run(args: RunArgs) -> Result<i32, String> {
         commonjs_entry: args.commonjs_entry,
         profile_execution: args.emit_profile.is_some(),
         safe_mode: args.safe_mode,
+        witness_mode: args.witness_mode,
         module_root,
         imported_module_hashes: result.imported_module_hashes.clone(),
         module_hashes_exact: true,
@@ -8219,6 +8238,7 @@ fn execute_agent_sandbox(args: AgentSandboxArgs) -> Result<i32, String> {
                 commonjs_entry: false,
                 profile_execution: false,
                 safe_mode: false,
+                witness_mode: frankenengine_engine::deterministic_replay::WitnessMode::default(),
                 emit_evidence_trust: args.emit_evidence_trust.as_deref(),
                 package: &package,
                 source_label: &source_label,
@@ -8336,6 +8356,7 @@ fn execute_agent_sandbox(args: AgentSandboxArgs) -> Result<i32, String> {
         commonjs_entry: false,
         profile_execution: false,
         safe_mode: false,
+        witness_mode: frankenengine_engine::deterministic_replay::WitnessMode::default(),
         module_root: package.module_root.clone(),
         imported_module_hashes: result.imported_module_hashes.clone(),
         module_hashes_exact: true,
@@ -10331,6 +10352,7 @@ struct FailedRunEmitContext<'a> {
     commonjs_entry: bool,
     profile_execution: bool,
     safe_mode: bool,
+    witness_mode: frankenengine_engine::deterministic_replay::WitnessMode,
     emit_evidence_trust: Option<&'a Path>,
     package: &'a ExtensionPackage,
     source_label: &'a str,
@@ -10522,6 +10544,7 @@ mod failed_run_input_compatibility_tests {
             commonjs_entry: true,
             profile_execution: false,
             safe_mode: false,
+            witness_mode: frankenengine_engine::deterministic_replay::WitnessMode::default(),
             emit_evidence_trust: Some(&trust_path),
             package: &package,
             source_label: "unused-placeholder.cjs",
@@ -10690,6 +10713,7 @@ fn emit_orchestration_failure(
                     commonjs_entry: ctx.commonjs_entry,
                     profile_execution: ctx.profile_execution,
                     safe_mode: ctx.safe_mode,
+                    witness_mode: ctx.witness_mode,
                     module_root: if delivered_entry.is_some() {
                         None
                     } else {
@@ -13571,6 +13595,7 @@ fn execute_run_report_replay(args: ReplayArgs) -> Result<i32, String> {
         epoch: SecurityEpoch::from_raw(input.policy_epoch),
         cell_close_budget_ms: input.cell_close_budget_ms,
         parser_options: input.limits.parser_options(),
+        witness_mode: input.witness_mode,
         ..OrchestratorConfig::default()
     };
     if let Some(tokens) = input.parser_max_token_count {
@@ -13985,6 +14010,7 @@ fn execute_failed_run_report_replay(
         epoch: SecurityEpoch::from_raw(input.policy_epoch),
         cell_close_budget_ms: input.cell_close_budget_ms,
         parser_options: input.limits.parser_options(),
+        witness_mode: input.witness_mode,
         ..OrchestratorConfig::default()
     };
     if let Some(tokens) = input.parser_max_token_count {

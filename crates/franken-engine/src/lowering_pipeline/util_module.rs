@@ -761,8 +761,7 @@ pub(crate) fn native_runtime_module_source_bytes(native: NativeBuiltinModule) ->
 /// zero-parse native IR3 cache key so any edit to any embedded facade source
 /// invalidates cached programs automatically (`RC-1210-5B`).
 pub(crate) fn native_facade_sources_digest() -> crate::hash_tiers::ContentHash {
-    static DIGEST: std::sync::OnceLock<crate::hash_tiers::ContentHash> =
-        std::sync::OnceLock::new();
+    static DIGEST: std::sync::OnceLock<crate::hash_tiers::ContentHash> = std::sync::OnceLock::new();
     *DIGEST.get_or_init(|| {
         const EMBEDDED_SOURCES: &[(&str, &str)] = &[
             ("assert_module.js", include_str!("assert_module.js")),

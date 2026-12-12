@@ -13437,291 +13437,406 @@ impl InterpreterCore {
             crate::lowering_pipeline::native_runtime_module_source_bytes(native)
                 .map(|bytes| (native, bytes))
         });
-        let declared_goal = match delivered.as_ref() {
-            Some(delivered) => Some(if delivered.record.syntax == ModuleSyntax::CommonJs {
-                ParseGoal::Script
-            } else {
-                ParseGoal::Module
-            }),
-            None => match self.file_module_parse_goal(resolved, load_kind) {
-                Ok(goal) => goal,
-                Err(error) => {
-                    self.fail_module_record(resolved, &error.to_string());
-                    return Err(error);
-                }
-            },
-        };
-        let source = match delivered {
-            // Cached evaluations returned above without copying the source.
-            // The parser requires ownership only for this first compilation.
-            Some(delivered) => delivered.record.source.clone(),
-            None => match self.read_module_source(resolved) {
-                Ok(source) => source,
-                Err(error) => {
-                    self.fail_module_record(resolved, &error.to_string());
-                    return Err(error);
-                }
-            },
-        };
-        // Delivered sources were already prepared by their capture host.
-        // Prepare every filesystem source before syntax detection, using the
-        // same classification as the entry point. Typed hostcalls are a DSL
-        // even in .js/.mjs files; treating them as comparison expressions loses
-        // their authority contract. Authenticated delivered bytes remain intact.
-        let (source, typed_hostcall_annotations) = if !source_is_delivered {
-            match crate::ts_normalization::prepare_source_entry_for_public_entrypoints(
-                &source,
-                resolved,
-                &self.trace_id,
-                "module-import",
-                "baseline_interpreter",
-            ) {
-                Ok(prepared) => {
-                    let typed_caps = prepared
-                        .normalization_output
-                        .as_ref()
-                        .map(|out| out.typed_hostcall_annotations.clone());
-                    (prepared.prepared_source, typed_caps)
-                }
-                Err(crate::ts_normalization::TsNormalizationError::EmptySource) => {
-                    (String::new(), None)
-                }
-                Err(error) => {
-                    self.fail_module_record(resolved, &error.to_string());
-                    return Err(InterpreterError::ModuleParseFailed {
-                        specifier: resolved.to_string(),
-                        error: error.to_string(),
-                    });
-                }
-            }
-        } else {
-            (source, delivered_typed_hostcall_annotations)
-        };
-        let source_has_use_strict =
-            crate::parser::source_has_use_strict_directive(&source, ParseGoal::Script);
-        let (parse_goal, parsed) = match declared_goal {
-            Some(goal) => (
-                goal,
-                CanonicalEs2020Parser.parse_with_options(
-                    ParserSource {
-                        label: resolved.to_string(),
-                        text: source,
-                    },
-                    goal,
-                    &self.config.module_parser_options,
-                ),
-            ),
-            None => {
-                // Reuse a successful detection AST for CommonJS lowering.
-                // A budget failure or empty source is not evidence of ESM.
-                let script = CanonicalEs2020Parser.parse_with_options(
-                    ParserSource {
-                        label: resolved.to_string(),
-                        text: source.clone(),
-                    },
-                    ParseGoal::Script,
-                    &self.config.module_parser_options,
-                );
-                if script.as_ref().is_err_and(|error| {
-                    !matches!(
-                        error.code,
-                        ParseErrorCode::BudgetExceeded
-                            | ParseErrorCode::SourceTooLarge
-                            | ParseErrorCode::EmptySource
-                    )
-                }) {
-                    (
-                        ParseGoal::Module,
-                        CanonicalEs2020Parser.parse_with_options(
-                            ParserSource {
-                                label: resolved.to_string(),
-                                text: source,
-                            },
-                            ParseGoal::Module,
-                            &self.config.module_parser_options,
-                        ),
-                    )
-                } else {
-                    (ParseGoal::Script, script)
-                }
-            }
-        };
-        let is_cjs = parse_goal == ParseGoal::Script;
-        // A module whose source is not valid (a parse error or an early
-        // error) is a SyntaxError the importer can catch, as Node's loader
-        // throws for `require` and rejects `import()` with (bd-9vouw.389);
-        // its record fails, so importing it again fails again. Unsupported
-        // syntax and every policy refusal stay uncatchable.
-        let syntax_tree = match (native_factory, parsed) {
-            _ if native_path => {
-                self.check_temporary_memory_budget(
-                    crate::lowering_pipeline::path_module::RUNTIME_SOURCE_BYTES as u64,
-                )
-                .inspect_err(|error| self.fail_module_record(resolved, &error.to_string()))?;
-                crate::lowering_pipeline::path_module::runtime_module_tree().map_err(|error| {
-                    self.fail_module_record(resolved, &error.to_string());
-                    InterpreterError::ModuleLoweringFailed {
-                        specifier: resolved.to_string(),
-                        error: error.to_string(),
-                    }
-                })?
-            }
-            (Some((native, source_bytes)), _) => {
-                self.check_temporary_memory_budget(source_bytes as u64)
-                    .inspect_err(|error| self.fail_module_record(resolved, &error.to_string()))?;
-                crate::lowering_pipeline::native_runtime_module_tree(native).map_err(|error| {
-                    self.fail_module_record(resolved, &error.to_string());
-                    InterpreterError::ModuleLoweringFailed {
-                        specifier: resolved.to_string(),
-                        error: error.to_string(),
-                    }
-                })?
-            }
-            (None, Ok(syntax_tree)) => syntax_tree,
-            // An empty file, or one holding only comments, white space or
-            // TypeScript declarations, is a module with no code and no
-            // exports, which Node and Bun load (bd-9vouw.430); the parser
-            // reports it as an empty source.
-            (None, Err(error)) if error.code == ParseErrorCode::EmptySource => {
-                crate::ast::SyntaxTree {
-                    goal: parse_goal,
-                    body: Vec::new(),
-                    span: crate::ast::SourceSpan::new(0, 0, 1, 1, 1, 1),
-                }
-            }
-            (None, Err(error)) => {
-                return Err(
-                    // InvalidGoal: an import or export declaration in a
-                    // CommonJS (script) module, a SyntaxError in Node too.
-                    if matches!(
-                        error.code,
-                        ParseErrorCode::StrictModeWithStatement
-                            | ParseErrorCode::AwaitOutsideAsync
-                            | ParseErrorCode::InvalidClassElementName
-                            | ParseErrorCode::InvalidSyntax
-                            | ParseErrorCode::InvalidGoal
-                    ) {
-                        self.fail_module_with_syntax_error(resolved, error.message.clone())
-                    } else {
-                        self.fail_module_record(resolved, &error.to_string());
-                        InterpreterError::ModuleParseFailed {
-                            specifier: resolved.to_string(),
-                            error: error.to_string(),
-                        }
-                    },
-                );
-            }
-        };
-        // An empty file (or one holding only comments) is a module with no
-        // code and no exports, which Node loads; lowering refuses an empty
-        // body, so it lowers as one empty block.
-        let mut syntax_tree = syntax_tree;
-        if is_cjs {
-            self.collect_cjs_export_names(resolved, &mut syntax_tree.body)
-                .inspect_err(|error| self.fail_module_record(resolved, &error.to_string()))?;
-        }
-        if syntax_tree.body.is_empty() {
-            syntax_tree
-                .body
-                .push(crate::ast::Statement::Block(crate::ast::BlockStatement {
-                    body: Vec::new(),
-                    span: syntax_tree.span,
-                }));
-        }
-        let mut ir0 = Ir0Module::from_syntax_tree(syntax_tree, resolved);
-        ir0.script_strict = Some(parse_goal == ParseGoal::Module || source_has_use_strict);
-        // Dependencies execute in this same admitted cell. Preserve its
-        // explicit process-shape grant and effective host/replay provenance
-        // instead of lowering every dependency under fresh deny-all/unknown
-        // defaults. No module record or source text can widen these settings.
         let ambient_grant = if self.config.process_shape_read_allowed {
             AmbientAuthorityGrant::TrustedProcessShape
         } else {
             AmbientAuthorityGrant::DenyAll
         };
-        let lowering_ctx =
-            LoweringContext::new(&self.trace_id, "module-import", "baseline_interpreter")
-                .with_ambient_authority_grant(ambient_grant)
-                .with_host_io_exception_provenance(self.filesystem_exception_provenance())
-                .with_typed_hostcall_annotations(typed_hostcall_annotations);
-        let lowering_ctx = if is_cjs {
-            lowering_ctx.with_authenticated_commonjs_runtime_bindings()
-        } else {
-            lowering_ctx
-        };
-        let lowering_ctx = if self.module_resolver.is_some() {
-            lowering_ctx.with_preserved_runtime_module_loads()
-        } else if !is_cjs && self.config.module_root.is_some() {
-            lowering_ctx.with_preserved_runtime_esm_core_imports()
-        } else {
-            lowering_ctx
-        };
-        // Only authenticated, statically embedded factories may reuse code
-        // across realms. Parsing, native-source memory admission and CommonJS
-        // export discovery above still run; no realm state enters this cache.
-        let cache_key = native_provider
-            .filter(|_| native_path || native_factory.is_some())
-            .and_then(|native| {
-                native_program_cache::NativeProgramKey::new(
-                    native,
-                    &ir0,
-                    &lowering_ctx,
-                    import_bound.is_some(),
-                )
-            });
-        let compiled = match cache_key.as_ref().and_then(native_program_cache::get) {
-            Some(compiled) => compiled,
-            None => {
-                // bd-j8f7q: a bounded importer's module bounds its own imports
-                // too. A cache hit retains exactly this compilation mode.
-                let lowered = if import_bound.is_some() {
-                    crate::lowering_pipeline::lower_bounded_import_ir0_to_ir3(&ir0, &lowering_ctx)
-                } else {
-                    lower_ir0_to_ir3(&ir0, &lowering_ctx)
-                };
-                let lowering_output = match lowered {
-                    Ok(output) => output,
-                    Err(error) => {
-                        return Err(match error {
-                            crate::lowering_pipeline::LoweringPipelineError::SemanticViolation(
-                                violation,
-                            ) => {
-                                self.fail_module_with_syntax_error(resolved, violation.to_string())
-                            }
-                            error => {
+        let allow_persistent_native_cache = !self.config.disable_persistent_native_cache;
+        let (is_cjs, cache_key, compiled) = if let (Some(native), Some(delivered_native)) = (
+            native_provider.filter(|_| native_path || native_factory.is_some()),
+            delivered.as_ref(),
+        ) {
+            let parse_goal = if delivered_native.record.syntax == ModuleSyntax::CommonJs {
+                ParseGoal::Script
+            } else {
+                ParseGoal::Module
+            };
+            let is_cjs = parse_goal == ParseGoal::Script;
+            let source_has_use_strict = crate::parser::source_has_use_strict_directive(
+                &delivered_native.record.source,
+                ParseGoal::Script,
+            );
+            let script_strict = parse_goal == ParseGoal::Module || source_has_use_strict;
+            let source_bytes = if native_path {
+                crate::lowering_pipeline::path_module::RUNTIME_SOURCE_BYTES
+            } else {
+                native_factory
+                    .expect("native factory source bytes present")
+                    .1
+            };
+            // Always charge temporary memory admission up front before checking
+            // the cache so tight-memory realms fail closed identically.
+            self.check_temporary_memory_budget(source_bytes as u64)
+                .inspect_err(|error| self.fail_module_record(resolved, &error.to_string()))?;
+
+            let lowering_ctx =
+                LoweringContext::new(&self.trace_id, "module-import", "baseline_interpreter")
+                    .with_ambient_authority_grant(ambient_grant)
+                    .with_host_io_exception_provenance(self.filesystem_exception_provenance())
+                    .with_typed_hostcall_annotations(delivered_typed_hostcall_annotations);
+            let lowering_ctx = if is_cjs {
+                lowering_ctx.with_authenticated_commonjs_runtime_bindings()
+            } else {
+                lowering_ctx
+            };
+            let lowering_ctx = if self.module_resolver.is_some() {
+                lowering_ctx.with_preserved_runtime_module_loads()
+            } else if !is_cjs && self.config.module_root.is_some() {
+                lowering_ctx.with_preserved_runtime_esm_core_imports()
+            } else {
+                lowering_ctx
+            };
+
+            let cache_key = native_program_cache::NativeProgramKey::for_authenticated_factory(
+                native,
+                resolved,
+                is_cjs,
+                script_strict,
+                &lowering_ctx,
+                import_bound.is_some(),
+            );
+            let compiled = match cache_key
+                .as_ref()
+                .and_then(|key| native_program_cache::get(key, allow_persistent_native_cache))
+            {
+                Some(compiled) => {
+                    if is_cjs {
+                        self.replay_cjs_export_scan_summary(resolved, &compiled.cjs_scan_summary)
+                            .inspect_err(|error| {
+                                self.fail_module_record(resolved, &error.to_string())
+                            })?;
+                    }
+                    compiled
+                }
+                None => {
+                    let mut syntax_tree = if native_path {
+                        crate::lowering_pipeline::path_module::runtime_module_tree().map_err(
+                            |error| {
                                 self.fail_module_record(resolved, &error.to_string());
                                 InterpreterError::ModuleLoweringFailed {
                                     specifier: resolved.to_string(),
                                     error: error.to_string(),
                                 }
-                            }
-                        });
+                            },
+                        )?
+                    } else {
+                        crate::lowering_pipeline::native_runtime_module_tree(native).map_err(
+                            |error| {
+                                self.fail_module_record(resolved, &error.to_string());
+                                InterpreterError::ModuleLoweringFailed {
+                                    specifier: resolved.to_string(),
+                                    error: error.to_string(),
+                                }
+                            },
+                        )?
+                    };
+                    let cjs_scan_summary = if is_cjs {
+                        self.collect_cjs_export_names_with_summary(resolved, &mut syntax_tree.body)
+                            .inspect_err(|error| {
+                                self.fail_module_record(resolved, &error.to_string())
+                            })?
+                    } else {
+                        native_program_cache::CjsExportScanSummary::default()
+                    };
+                    if syntax_tree.body.is_empty() {
+                        syntax_tree.body.push(crate::ast::Statement::Block(
+                            crate::ast::BlockStatement {
+                                body: Vec::new(),
+                                span: syntax_tree.span,
+                            },
+                        ));
                     }
-                };
-                let flow_ceiling = crate::lowering_pipeline::lowered_unit_flow_label_ceiling(
-                    &lowering_output.ir2,
-                    lowering_ctx.host_io_exception_provenance,
-                );
-                let static_bounded_ceiling = if !is_cjs {
-                    crate::lowering_pipeline::lowered_unit_static_bounded_flow_label_ceiling(
+                    let mut ir0 = Ir0Module::from_syntax_tree(syntax_tree, resolved);
+                    ir0.script_strict = Some(script_strict);
+                    let lowered = if import_bound.is_some() {
+                        crate::lowering_pipeline::lower_bounded_import_ir0_to_ir3(
+                            &ir0,
+                            &lowering_ctx,
+                        )
+                    } else {
+                        lower_ir0_to_ir3(&ir0, &lowering_ctx)
+                    };
+                    let lowering_output = match lowered {
+                        Ok(output) => output,
+                        Err(error) => {
+                            return Err(match error {
+                                crate::lowering_pipeline::LoweringPipelineError::SemanticViolation(
+                                    violation,
+                                ) => self
+                                    .fail_module_with_syntax_error(resolved, violation.to_string()),
+                                error => {
+                                    self.fail_module_record(resolved, &error.to_string());
+                                    InterpreterError::ModuleLoweringFailed {
+                                        specifier: resolved.to_string(),
+                                        error: error.to_string(),
+                                    }
+                                }
+                            });
+                        }
+                    };
+                    let flow_ceiling = crate::lowering_pipeline::lowered_unit_flow_label_ceiling(
                         &lowering_output.ir2,
                         lowering_ctx.host_io_exception_provenance,
-                    )
-                } else {
-                    None
-                };
-                let compiled = native_program_cache::CompiledNativeProgram {
-                    module: Arc::new(lowering_output.ir3),
-                    flow_ceiling,
-                    static_bounded_ceiling,
-                };
-                if let Some(key) = cache_key.as_ref() {
-                    // Failed compilations never enter the process cache. Live
-                    // admission/evaluation failures remain local to this realm.
-                    native_program_cache::insert(key.clone(), compiled.clone());
+                    );
+                    let static_bounded_ceiling = if !is_cjs {
+                        crate::lowering_pipeline::lowered_unit_static_bounded_flow_label_ceiling(
+                            &lowering_output.ir2,
+                            lowering_ctx.host_io_exception_provenance,
+                        )
+                    } else {
+                        None
+                    };
+                    let compiled = native_program_cache::CompiledNativeProgram {
+                        module: Arc::new(lowering_output.ir3),
+                        flow_ceiling,
+                        static_bounded_ceiling,
+                        cjs_scan_summary,
+                    };
+                    if let Some(key) = cache_key.as_ref() {
+                        // Failed compilations never enter the cache. Live
+                        // admission/evaluation failures remain local to this realm.
+                        native_program_cache::insert(
+                            key.clone(),
+                            compiled.clone(),
+                            allow_persistent_native_cache,
+                        );
+                    }
+                    compiled
                 }
-                compiled
+            };
+            (is_cjs, cache_key, compiled)
+        } else {
+            let declared_goal = match delivered.as_ref() {
+                Some(delivered) => Some(if delivered.record.syntax == ModuleSyntax::CommonJs {
+                    ParseGoal::Script
+                } else {
+                    ParseGoal::Module
+                }),
+                None => match self.file_module_parse_goal(resolved, load_kind) {
+                    Ok(goal) => goal,
+                    Err(error) => {
+                        self.fail_module_record(resolved, &error.to_string());
+                        return Err(error);
+                    }
+                },
+            };
+            let source = match delivered {
+                // Cached evaluations returned above without copying the source.
+                // The parser requires ownership only for this first compilation.
+                Some(delivered) => delivered.record.source.clone(),
+                None => match self.read_module_source(resolved) {
+                    Ok(source) => source,
+                    Err(error) => {
+                        self.fail_module_record(resolved, &error.to_string());
+                        return Err(error);
+                    }
+                },
+            };
+            // Delivered sources were already prepared by their capture host.
+            // Prepare every filesystem source before syntax detection, using the
+            // same classification as the entry point. Typed hostcalls are a DSL
+            // even in .js/.mjs files; treating them as comparison expressions loses
+            // their authority contract. Authenticated delivered bytes remain intact.
+            let (source, typed_hostcall_annotations) = if !source_is_delivered {
+                match crate::ts_normalization::prepare_source_entry_for_public_entrypoints(
+                    &source,
+                    resolved,
+                    &self.trace_id,
+                    "module-import",
+                    "baseline_interpreter",
+                ) {
+                    Ok(prepared) => {
+                        let typed_caps = prepared
+                            .normalization_output
+                            .as_ref()
+                            .map(|out| out.typed_hostcall_annotations.clone());
+                        (prepared.prepared_source, typed_caps)
+                    }
+                    Err(crate::ts_normalization::TsNormalizationError::EmptySource) => {
+                        (String::new(), None)
+                    }
+                    Err(error) => {
+                        self.fail_module_record(resolved, &error.to_string());
+                        return Err(InterpreterError::ModuleParseFailed {
+                            specifier: resolved.to_string(),
+                            error: error.to_string(),
+                        });
+                    }
+                }
+            } else {
+                (source, delivered_typed_hostcall_annotations)
+            };
+            let source_has_use_strict =
+                crate::parser::source_has_use_strict_directive(&source, ParseGoal::Script);
+            let (parse_goal, parsed) = match declared_goal {
+                Some(goal) => (
+                    goal,
+                    CanonicalEs2020Parser.parse_with_options(
+                        ParserSource {
+                            label: resolved.to_string(),
+                            text: source,
+                        },
+                        goal,
+                        &self.config.module_parser_options,
+                    ),
+                ),
+                None => {
+                    // Reuse a successful detection AST for CommonJS lowering.
+                    // A budget failure or empty source is not evidence of ESM.
+                    let script = CanonicalEs2020Parser.parse_with_options(
+                        ParserSource {
+                            label: resolved.to_string(),
+                            text: source.clone(),
+                        },
+                        ParseGoal::Script,
+                        &self.config.module_parser_options,
+                    );
+                    if script.as_ref().is_err_and(|error| {
+                        !matches!(
+                            error.code,
+                            ParseErrorCode::BudgetExceeded
+                                | ParseErrorCode::SourceTooLarge
+                                | ParseErrorCode::EmptySource
+                        )
+                    }) {
+                        (
+                            ParseGoal::Module,
+                            CanonicalEs2020Parser.parse_with_options(
+                                ParserSource {
+                                    label: resolved.to_string(),
+                                    text: source,
+                                },
+                                ParseGoal::Module,
+                                &self.config.module_parser_options,
+                            ),
+                        )
+                    } else {
+                        (ParseGoal::Script, script)
+                    }
+                }
+            };
+            let is_cjs = parse_goal == ParseGoal::Script;
+            // A module whose source is not valid (a parse error or an early
+            // error) is a SyntaxError the importer can catch, as Node's loader
+            // throws for `require` and rejects `import()` with (bd-9vouw.389);
+            // its record fails, so importing it again fails again. Unsupported
+            // syntax and every policy refusal stay uncatchable.
+            let mut syntax_tree = match parsed {
+                Ok(syntax_tree) => syntax_tree,
+                // An empty file, or one holding only comments, white space or
+                // TypeScript declarations, is a module with no code and no
+                // exports, which Node and Bun load (bd-9vouw.430); the parser
+                // reports it as an empty source.
+                Err(error) if error.code == ParseErrorCode::EmptySource => crate::ast::SyntaxTree {
+                    goal: parse_goal,
+                    body: Vec::new(),
+                    span: crate::ast::SourceSpan::new(0, 0, 1, 1, 1, 1),
+                },
+                Err(error) => {
+                    return Err(
+                        // InvalidGoal: an import or export declaration in a
+                        // CommonJS (script) module, a SyntaxError in Node too.
+                        if matches!(
+                            error.code,
+                            ParseErrorCode::StrictModeWithStatement
+                                | ParseErrorCode::AwaitOutsideAsync
+                                | ParseErrorCode::InvalidClassElementName
+                                | ParseErrorCode::InvalidSyntax
+                                | ParseErrorCode::InvalidGoal
+                        ) {
+                            self.fail_module_with_syntax_error(resolved, error.message.clone())
+                        } else {
+                            self.fail_module_record(resolved, &error.to_string());
+                            InterpreterError::ModuleParseFailed {
+                                specifier: resolved.to_string(),
+                                error: error.to_string(),
+                            }
+                        },
+                    );
+                }
+            };
+            // An empty file (or one holding only comments) is a module with no
+            // code and no exports, which Node loads; lowering refuses an empty
+            // body, so it lowers as one empty block.
+            if is_cjs {
+                self.collect_cjs_export_names(resolved, &mut syntax_tree.body)
+                    .inspect_err(|error| self.fail_module_record(resolved, &error.to_string()))?;
             }
+            if syntax_tree.body.is_empty() {
+                syntax_tree
+                    .body
+                    .push(crate::ast::Statement::Block(crate::ast::BlockStatement {
+                        body: Vec::new(),
+                        span: syntax_tree.span,
+                    }));
+            }
+            let mut ir0 = Ir0Module::from_syntax_tree(syntax_tree, resolved);
+            ir0.script_strict = Some(parse_goal == ParseGoal::Module || source_has_use_strict);
+            // Dependencies execute in this same admitted cell. Preserve its
+            // explicit process-shape grant and effective host/replay provenance
+            // instead of lowering every dependency under fresh deny-all/unknown
+            // defaults. No module record or source text can widen these settings.
+            let lowering_ctx =
+                LoweringContext::new(&self.trace_id, "module-import", "baseline_interpreter")
+                    .with_ambient_authority_grant(ambient_grant)
+                    .with_host_io_exception_provenance(self.filesystem_exception_provenance())
+                    .with_typed_hostcall_annotations(typed_hostcall_annotations);
+            let lowering_ctx = if is_cjs {
+                lowering_ctx.with_authenticated_commonjs_runtime_bindings()
+            } else {
+                lowering_ctx
+            };
+            let lowering_ctx = if self.module_resolver.is_some() {
+                lowering_ctx.with_preserved_runtime_module_loads()
+            } else if !is_cjs && self.config.module_root.is_some() {
+                lowering_ctx.with_preserved_runtime_esm_core_imports()
+            } else {
+                lowering_ctx
+            };
+            // bd-j8f7q: a bounded importer's module bounds its own imports
+            // too.
+            let lowered = if import_bound.is_some() {
+                crate::lowering_pipeline::lower_bounded_import_ir0_to_ir3(&ir0, &lowering_ctx)
+            } else {
+                lower_ir0_to_ir3(&ir0, &lowering_ctx)
+            };
+            let lowering_output = match lowered {
+                Ok(output) => output,
+                Err(error) => {
+                    return Err(match error {
+                        crate::lowering_pipeline::LoweringPipelineError::SemanticViolation(
+                            violation,
+                        ) => self.fail_module_with_syntax_error(resolved, violation.to_string()),
+                        error => {
+                            self.fail_module_record(resolved, &error.to_string());
+                            InterpreterError::ModuleLoweringFailed {
+                                specifier: resolved.to_string(),
+                                error: error.to_string(),
+                            }
+                        }
+                    });
+                }
+            };
+            let flow_ceiling = crate::lowering_pipeline::lowered_unit_flow_label_ceiling(
+                &lowering_output.ir2,
+                lowering_ctx.host_io_exception_provenance,
+            );
+            let static_bounded_ceiling = if !is_cjs {
+                crate::lowering_pipeline::lowered_unit_static_bounded_flow_label_ceiling(
+                    &lowering_output.ir2,
+                    lowering_ctx.host_io_exception_provenance,
+                )
+            } else {
+                None
+            };
+            let compiled = native_program_cache::CompiledNativeProgram {
+                module: Arc::new(lowering_output.ir3),
+                flow_ceiling,
+                static_bounded_ceiling,
+                cjs_scan_summary: native_program_cache::CjsExportScanSummary::default(),
+            };
+            (is_cjs, None, compiled)
         };
         if let Err(refusal) =
             Self::check_import_flow_bound(resolved, &compiled.flow_ceiling, import_bound)

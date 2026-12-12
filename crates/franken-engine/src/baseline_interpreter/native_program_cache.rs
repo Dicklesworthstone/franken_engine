@@ -1,18 +1,47 @@
 //! Bounded reuse of successfully lowered, engine-owned module factories.
 //!
-//! Only immutable code and static flow ceilings cross realm boundaries. Live
-//! exports, closures, module records, grants and lowering receipts never do.
-//! Admission, import-flow checks and the full per-realm memory charge still run
-//! on every load. A miss, poisoned lock or oversized program uses normal lowering.
+//! Only immutable code, static flow ceilings, and deterministic CommonJS export
+//! scan summaries cross realm or process boundaries. Live exports, closures,
+//! module records, grants and lowering receipts never do. Admission,
+//! import-flow checks, CommonJS export work/memory charges and the full
+//! per-realm memory charge still run on every load. A miss, poisoned lock,
+//! tampered/corrupt disk envelope, disabled cache, or oversized program falls
+//! back cleanly to normal lowering.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
-use super::{InterpreterCore, Ir0Module, Ir3Module, Label, LoweringContext, NativeBuiltinModule};
+use serde::{Deserialize, Serialize};
+
+#[cfg(test)]
+use super::Ir0Module;
+use super::{InterpreterCore, Ir3Module, Label, LoweringContext, NativeBuiltinModule};
 use crate::hash_tiers::ContentHash;
+use crate::ir_contract::{Ir3InstructionLocation, IrSchemaVersion};
+use crate::js_string::JsString;
 
-const MAX_ENTRIES: usize = 16;
+const MAX_ENTRIES: usize = 32;
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_PERSISTED_FILE_BYTES: u64 = 32 * 1024 * 1024;
+const PERSISTENT_FRAME_MAGIC: &[u8; 12] = b"FRKNCIR3\x01\x00\x00\x00";
+const PERSISTENT_HEADER_LEN: usize = 12 + 32 + 32 + 8;
+const PERSISTENT_CACHE_SCHEMA_VERSION: &str = "franken-engine.native-ir3-cache.v1";
+
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Deterministic CommonJS export-scan work/memory/name summary captured during
+/// initial native factory lowering so zero-parse cache hits reproduce exact
+/// instruction ticks, peak temporary memory admission, and `cjs_export_names`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct CjsExportScanSummary {
+    pub(super) work_charges: u64,
+    pub(super) peak_temp_bytes: u64,
+    pub(super) export_names: Vec<JsString>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct NativeProgramKey {
@@ -23,15 +52,7 @@ pub(super) struct NativeProgramKey {
 }
 
 impl NativeProgramKey {
-    /// The caller must have selected a fixed, authenticated native factory.
-    /// Canonical AST hashes omit function-source/diagnostic metadata, so the
-    /// factory identity is part of the key too. This is not a guest-code cache.
-    pub(super) fn new(
-        native: NativeBuiltinModule,
-        ir0: &Ir0Module,
-        context: &LoweringContext,
-        bounded_imports: bool,
-    ) -> Option<Self> {
+    fn semantic_context_hash(context: &LoweringContext) -> Option<ContentHash> {
         // These three IDs annotate the discarded lowering events/proof, not
         // executable code or flow legality. Retain every semantic option,
         // including typed-annotation None versus Some(empty). Replacing the
@@ -43,12 +64,81 @@ impl NativeProgramKey {
             ..context.clone()
         };
         let context_bytes = serde_json::to_vec(&semantic_context).ok()?;
+        Some(ContentHash::compute(&context_bytes))
+    }
+
+    /// The caller must have selected a fixed, authenticated native factory.
+    /// Canonical AST hashes omit function-source/diagnostic metadata, so the
+    /// factory identity is part of the key too. This is not a guest-code cache.
+    #[cfg(test)]
+    pub(super) fn new(
+        native: NativeBuiltinModule,
+        ir0: &Ir0Module,
+        context: &LoweringContext,
+        bounded_imports: bool,
+    ) -> Option<Self> {
         Some(Self {
             native,
             syntax_hash: ir0.content_hash(),
-            context_hash: ContentHash::compute(&context_bytes),
+            context_hash: Self::semantic_context_hash(context)?,
             bounded_imports,
         })
+    }
+
+    /// Zero-parse deterministic key for statically embedded, engine-owned
+    /// native builtin factories (`RC-1210-5B`). Computed strictly before
+    /// lexing, parsing, rewriting, or hashing the embedded facade JS so both
+    /// in-process L1 hits and cross-process L2 disk hits skip the entire
+    /// front-end and lowering pipeline.
+    pub(super) fn for_authenticated_factory(
+        native: NativeBuiltinModule,
+        resolved_label: &str,
+        is_cjs: bool,
+        script_strict: bool,
+        context: &LoweringContext,
+        bounded_imports: bool,
+    ) -> Option<Self> {
+        let facade_digest = crate::lowering_pipeline::native_facade_sources_digest();
+        let canonical_specifier = native.canonical_specifier();
+        let mut buf =
+            Vec::with_capacity(64 + canonical_specifier.len() + resolved_label.len() + 32);
+        buf.extend_from_slice(b"franken-engine.authenticated-factory-key.v1");
+        buf.extend_from_slice(&(canonical_specifier.len() as u64).to_le_bytes());
+        buf.extend_from_slice(canonical_specifier.as_bytes());
+        buf.extend_from_slice(&(resolved_label.len() as u64).to_le_bytes());
+        buf.extend_from_slice(resolved_label.as_bytes());
+        buf.push(u8::from(is_cjs));
+        buf.push(u8::from(script_strict));
+        buf.extend_from_slice(facade_digest.as_bytes());
+        Some(Self {
+            native,
+            syntax_hash: ContentHash::compute(&buf),
+            context_hash: Self::semantic_context_hash(context)?,
+            bounded_imports,
+        })
+    }
+
+    /// Content-addressed key hash bound to the running binary's build
+    /// fingerprint, IR schema version, embedded facade source digest, and
+    /// semantic lowering context so recompiling the engine invalidates stale
+    /// L2 entries automatically.
+    fn persistent_key_hash(&self, exe_fingerprint: &ContentHash) -> ContentHash {
+        let spec = self.native.canonical_specifier();
+        let pkg_version = env!("CARGO_PKG_VERSION");
+        let mut buf = Vec::with_capacity(256 + spec.len() + pkg_version.len());
+        buf.extend_from_slice(PERSISTENT_CACHE_SCHEMA_VERSION.as_bytes());
+        buf.extend_from_slice(&(pkg_version.len() as u64).to_le_bytes());
+        buf.extend_from_slice(pkg_version.as_bytes());
+        buf.extend_from_slice(&IrSchemaVersion::CURRENT.major.to_le_bytes());
+        buf.extend_from_slice(&IrSchemaVersion::CURRENT.minor.to_le_bytes());
+        buf.extend_from_slice(&IrSchemaVersion::CURRENT.patch.to_le_bytes());
+        buf.extend_from_slice(exe_fingerprint.as_bytes());
+        buf.extend_from_slice(&(spec.len() as u64).to_le_bytes());
+        buf.extend_from_slice(spec.as_bytes());
+        buf.extend_from_slice(self.syntax_hash.as_bytes());
+        buf.extend_from_slice(self.context_hash.as_bytes());
+        buf.push(u8::from(self.bounded_imports));
+        ContentHash::compute(&buf)
     }
 }
 
@@ -57,6 +147,16 @@ pub(super) struct CompiledNativeProgram {
     pub(super) module: Arc<Ir3Module>,
     pub(super) flow_ceiling: Label,
     pub(super) static_bounded_ceiling: Option<Label>,
+    pub(super) cjs_scan_summary: CjsExportScanSummary,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PersistedNativeProgramPayload {
+    module: Ir3Module,
+    instruction_locations: Vec<[u32; 4]>,
+    flow_ceiling: Label,
+    static_bounded_ceiling: Option<Label>,
+    cjs_scan_summary: CjsExportScanSummary,
 }
 
 struct Entry {
@@ -109,11 +209,194 @@ impl NativeProgramCache {
 
 static PROGRAMS: Mutex<NativeProgramCache> = Mutex::new(NativeProgramCache::new());
 
-pub(super) fn get(key: &NativeProgramKey) -> Option<CompiledNativeProgram> {
-    PROGRAMS.lock().ok()?.get(key)
+fn executable_build_fingerprint() -> Option<ContentHash> {
+    static FINGERPRINT: OnceLock<Option<ContentHash>> = OnceLock::new();
+    *FINGERPRINT.get_or_init(|| {
+        let exe = std::env::current_exe().ok()?;
+        let canonical = fs::canonicalize(&exe).unwrap_or(exe);
+        let meta = fs::metadata(&canonical).ok()?;
+        let mtime = meta
+            .modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?;
+        let path_bytes = canonical.as_os_str().as_encoded_bytes();
+        let mut buf = Vec::with_capacity(64 + path_bytes.len());
+        buf.extend_from_slice(b"franken-engine.exe-fingerprint.v1");
+        buf.extend_from_slice(&(path_bytes.len() as u64).to_le_bytes());
+        buf.extend_from_slice(path_bytes);
+        buf.extend_from_slice(&meta.len().to_le_bytes());
+        buf.extend_from_slice(&mtime.as_secs().to_le_bytes());
+        buf.extend_from_slice(&mtime.subsec_nanos().to_le_bytes());
+        Some(ContentHash::compute(&buf))
+    })
 }
 
-pub(super) fn insert(key: NativeProgramKey, program: CompiledNativeProgram) {
+fn resolve_persistent_cache_dir() -> Option<PathBuf> {
+    if let Some(flag) = std::env::var_os("FRANKEN_NATIVE_CACHE") {
+        let lowered = flag.to_string_lossy().to_ascii_lowercase();
+        if matches!(lowered.as_str(), "0" | "false" | "off" | "disable" | "no") {
+            return None;
+        }
+    }
+    if let Some(dir) = std::env::var_os("FRANKEN_NATIVE_CACHE_DIR")
+        && !dir.is_empty()
+    {
+        return Some(PathBuf::from(dir));
+    }
+    if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME")
+        && !xdg.is_empty()
+    {
+        return Some(
+            PathBuf::from(xdg)
+                .join("franken_engine")
+                .join("native_ir3_v1"),
+        );
+    }
+    let home = std::env::var_os("HOME")?;
+    if home.is_empty() {
+        return None;
+    }
+    Some(
+        PathBuf::from(home)
+            .join(".cache")
+            .join("franken_engine")
+            .join("native_ir3_v1"),
+    )
+}
+
+fn cache_entry_path(dir: &Path, key_hash: &ContentHash) -> PathBuf {
+    dir.join(format!("{}.frkncir3", key_hash.to_hex()))
+}
+
+fn load_from_disk_in_dir(
+    dir: &Path,
+    key: &NativeProgramKey,
+    exe_fingerprint: &ContentHash,
+) -> Option<CompiledNativeProgram> {
+    let key_hash = key.persistent_key_hash(exe_fingerprint);
+    let path = cache_entry_path(dir, &key_hash);
+    let meta = fs::metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_PERSISTED_FILE_BYTES {
+        return None;
+    }
+    let bytes = fs::read(&path).ok()?;
+    if bytes.len() < PERSISTENT_HEADER_LEN || &bytes[..12] != PERSISTENT_FRAME_MAGIC {
+        return None;
+    }
+    let stored_key_hash = &bytes[12..44];
+    if stored_key_hash != key_hash.as_bytes() {
+        return None;
+    }
+    let stored_payload_sha = &bytes[44..76];
+    let payload_len = u64::from_le_bytes(bytes[76..84].try_into().ok()?) as usize;
+    let payload = &bytes[84..];
+    if payload.len() != payload_len {
+        return None;
+    }
+    if ContentHash::compute(payload).as_bytes() != stored_payload_sha {
+        return None;
+    }
+    let mut persisted: PersistedNativeProgramPayload = serde_json::from_slice(payload).ok()?;
+    if persisted.module.header.schema_version != IrSchemaVersion::CURRENT {
+        return None;
+    }
+    persisted.module.instruction_locations = persisted
+        .instruction_locations
+        .into_iter()
+        .map(
+            |[instruction_start, instruction_end, line, column]| Ir3InstructionLocation {
+                instruction_start,
+                instruction_end,
+                line,
+                column,
+            },
+        )
+        .collect();
+    Some(CompiledNativeProgram {
+        module: Arc::new(persisted.module),
+        flow_ceiling: persisted.flow_ceiling,
+        static_bounded_ceiling: persisted.static_bounded_ceiling,
+        cjs_scan_summary: persisted.cjs_scan_summary,
+    })
+}
+
+fn store_to_disk_in_dir(
+    dir: &Path,
+    key: &NativeProgramKey,
+    program: &CompiledNativeProgram,
+    exe_fingerprint: &ContentHash,
+) {
+    if fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let key_hash = key.persistent_key_hash(exe_fingerprint);
+    let final_path = cache_entry_path(dir, &key_hash);
+    if final_path.is_file() {
+        return;
+    }
+    let instruction_locations = program
+        .module
+        .instruction_locations
+        .iter()
+        .map(|loc| {
+            [
+                loc.instruction_start,
+                loc.instruction_end,
+                loc.line,
+                loc.column,
+            ]
+        })
+        .collect();
+    let persisted = PersistedNativeProgramPayload {
+        module: (*program.module).clone(),
+        instruction_locations,
+        flow_ceiling: program.flow_ceiling.clone(),
+        static_bounded_ceiling: program.static_bounded_ceiling.clone(),
+        cjs_scan_summary: program.cjs_scan_summary.clone(),
+    };
+    let Ok(payload) = serde_json::to_vec(&persisted) else {
+        return;
+    };
+    if (PERSISTENT_HEADER_LEN + payload.len()) as u64 > MAX_PERSISTED_FILE_BYTES {
+        return;
+    }
+    let payload_sha = ContentHash::compute(&payload);
+    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let key_hex = key_hash.to_hex();
+    let tmp_path = dir.join(format!(
+        ".tmp-{}-{}-{seq}",
+        &key_hex[..16],
+        std::process::id()
+    ));
+
+    let mut open_opts = OpenOptions::new();
+    open_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.mode(0o600);
+    }
+    let Ok(mut file) = open_opts.open(&tmp_path) else {
+        return;
+    };
+    let write_ok = (|| -> std::io::Result<()> {
+        file.write_all(PERSISTENT_FRAME_MAGIC)?;
+        file.write_all(key_hash.as_bytes())?;
+        file.write_all(payload_sha.as_bytes())?;
+        file.write_all(&(payload.len() as u64).to_le_bytes())?;
+        file.write_all(&payload)?;
+        file.flush()?;
+        Ok(())
+    })()
+    .is_ok();
+    drop(file);
+    if !write_ok || fs::rename(&tmp_path, &final_path).is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+}
+
+fn estimate_entry_bytes(program: &CompiledNativeProgram) -> u64 {
     let module = program.module.as_ref();
     // Preserve the existing guest-visible logical charge. The host cache also
     // accounts for metadata omitted by that charge and conservative BTree node
@@ -124,9 +407,10 @@ pub(super) fn insert(key: NativeProgramKey, program: CompiledNativeProgram) {
         .saturating_add(module.sloppy_functions.len())
         .saturating_add(module.function_sources.len());
     let metadata_bytes = (module.instruction_locations.capacity() as u64)
-        .saturating_mul(std::mem::size_of::<crate::ir_contract::Ir3InstructionLocation>() as u64)
-        .saturating_add((map_entries as u64).saturating_mul(128));
-    let bytes = InterpreterCore::retained_module_program_bytes(module, "")
+        .saturating_mul(std::mem::size_of::<Ir3InstructionLocation>() as u64)
+        .saturating_add((map_entries as u64).saturating_mul(128))
+        .saturating_add((program.cjs_scan_summary.export_names.len() as u64).saturating_mul(64));
+    InterpreterCore::retained_module_program_bytes(module, "")
         .saturating_add(metadata_bytes)
         .saturating_add(InterpreterCore::estimate_label_bytes(&program.flow_ceiling))
         .saturating_add(
@@ -137,9 +421,38 @@ pub(super) fn insert(key: NativeProgramKey, program: CompiledNativeProgram) {
                 .unwrap_or(0),
         )
         .saturating_add(std::mem::size_of::<Entry>() as u64)
-        .saturating_add(std::mem::size_of::<[usize; 2]>() as u64);
+        .saturating_add(std::mem::size_of::<[usize; 2]>() as u64)
+}
+
+pub(super) fn get(key: &NativeProgramKey, allow_disk: bool) -> Option<CompiledNativeProgram> {
+    if let Some(hit) = PROGRAMS.lock().ok().and_then(|mut cache| cache.get(key)) {
+        return Some(hit);
+    }
+    if !allow_disk {
+        return None;
+    }
+    let exe_fingerprint = executable_build_fingerprint()?;
+    let cache_dir = resolve_persistent_cache_dir()?;
+    let loaded = load_from_disk_in_dir(&cache_dir, key, &exe_fingerprint)?;
+    let bytes = estimate_entry_bytes(&loaded);
     if let Ok(mut cache) = PROGRAMS.lock() {
-        cache.insert(key, program, bytes);
+        cache.insert(key.clone(), loaded.clone(), bytes);
+    }
+    Some(loaded)
+}
+
+pub(super) fn insert(key: NativeProgramKey, program: CompiledNativeProgram, allow_disk: bool) {
+    let bytes = estimate_entry_bytes(&program);
+    if let Ok(mut cache) = PROGRAMS.lock() {
+        cache.insert(key.clone(), program.clone(), bytes);
+    }
+    if allow_disk
+        && let (Some(exe_fingerprint), Some(cache_dir)) = (
+            executable_build_fingerprint(),
+            resolve_persistent_cache_dir(),
+        )
+    {
+        store_to_disk_in_dir(&cache_dir, &key, &program, &exe_fingerprint);
     }
 }
 
@@ -182,6 +495,7 @@ mod tests {
             )),
             flow_ceiling: Label::Internal,
             static_bounded_ceiling: None,
+            cjs_scan_summary: CjsExportScanSummary::default(),
         }
     }
 
@@ -246,6 +560,167 @@ mod tests {
     }
 
     #[test]
+    fn authenticated_factory_key_separates_factory_label_goal_strictness_and_context() {
+        let ctx = context();
+        let base = NativeProgramKey::for_authenticated_factory(
+            NativeBuiltinModule::Fs,
+            "node:fs",
+            true,
+            false,
+            &ctx,
+            false,
+        )
+        .expect("base key");
+        let mut diff_ids = ctx.clone();
+        diff_ids.trace_id = "other-trace".into();
+        diff_ids.decision_id = "other-decision".into();
+        diff_ids.policy_id = "other-policy".into();
+        assert_eq!(
+            NativeProgramKey::for_authenticated_factory(
+                NativeBuiltinModule::Fs,
+                "node:fs",
+                true,
+                false,
+                &diff_ids,
+                false,
+            ),
+            Some(base.clone())
+        );
+        assert_ne!(
+            NativeProgramKey::for_authenticated_factory(
+                NativeBuiltinModule::Events,
+                "node:fs",
+                true,
+                false,
+                &ctx,
+                false,
+            ),
+            Some(base.clone())
+        );
+        assert_ne!(
+            NativeProgramKey::for_authenticated_factory(
+                NativeBuiltinModule::Fs,
+                "fs",
+                true,
+                false,
+                &ctx,
+                false,
+            ),
+            Some(base.clone())
+        );
+        assert_ne!(
+            NativeProgramKey::for_authenticated_factory(
+                NativeBuiltinModule::Fs,
+                "node:fs",
+                false,
+                false,
+                &ctx,
+                false,
+            ),
+            Some(base.clone())
+        );
+        assert_ne!(
+            NativeProgramKey::for_authenticated_factory(
+                NativeBuiltinModule::Fs,
+                "node:fs",
+                true,
+                true,
+                &ctx,
+                false,
+            ),
+            Some(base.clone())
+        );
+        assert_ne!(
+            NativeProgramKey::for_authenticated_factory(
+                NativeBuiltinModule::Fs,
+                "node:fs",
+                true,
+                false,
+                &ctx,
+                true,
+            ),
+            Some(base)
+        );
+    }
+
+    #[test]
+    fn persistent_disk_cache_roundtrips_bit_identical_and_rejects_tampering() {
+        let dir = tempfile::tempdir().expect("temp cache dir");
+        let syntax = ir0("function add(x) { return x + 2; } add(40);");
+        let lowered = lower_ir0_to_ir3(&syntax, &context()).expect("lower");
+        let compiled = CompiledNativeProgram {
+            module: Arc::new(lowered.ir3.clone()),
+            flow_ceiling: Label::Internal,
+            static_bounded_ceiling: Some(Label::Public),
+            cjs_scan_summary: CjsExportScanSummary {
+                work_charges: 3,
+                peak_temp_bytes: 512,
+                export_names: vec![JsString::from("readFileSync"), JsString::from("promises")],
+            },
+        };
+        let key = NativeProgramKey::for_authenticated_factory(
+            NativeBuiltinModule::Fs,
+            "node:fs",
+            true,
+            false,
+            &context(),
+            false,
+        )
+        .expect("key");
+        let exe_fp = ContentHash::compute(b"test-exe-v1");
+        let other_exe_fp = ContentHash::compute(b"test-exe-v2");
+
+        store_to_disk_in_dir(dir.path(), &key, &compiled, &exe_fp);
+
+        // Exact roundtrip reproduces module, content hash, instruction locations,
+        // flow ceilings, and CommonJS scan summary.
+        let reloaded =
+            load_from_disk_in_dir(dir.path(), &key, &exe_fp).expect("persisted entry must load");
+        assert_eq!(reloaded.module.as_ref(), &lowered.ir3);
+        assert_eq!(reloaded.module.content_hash(), lowered.ir3.content_hash());
+        assert_eq!(
+            reloaded.module.instruction_locations,
+            lowered.ir3.instruction_locations
+        );
+        assert_eq!(reloaded.flow_ceiling, Label::Internal);
+        assert_eq!(reloaded.static_bounded_ceiling, Some(Label::Public));
+        assert_eq!(reloaded.cjs_scan_summary, compiled.cjs_scan_summary);
+
+        // Different executable build fingerprint misses cleanly (no stale IR3 reuse).
+        assert!(load_from_disk_in_dir(dir.path(), &key, &other_exe_fp).is_none());
+
+        // Flip 1 bit in payload -> fail-closed None (SHA-256 mismatch).
+        let key_hash = key.persistent_key_hash(&exe_fp);
+        let entry_path = cache_entry_path(dir.path(), &key_hash);
+        let original_bytes = fs::read(&entry_path).expect("read cached entry");
+        let mut tampered = original_bytes.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x01;
+        fs::write(&entry_path, &tampered).expect("write tampered entry");
+        assert!(
+            load_from_disk_in_dir(dir.path(), &key, &exe_fp).is_none(),
+            "1-bit payload tamper must fail closed"
+        );
+
+        // Truncated file -> fail-closed None.
+        fs::write(&entry_path, &original_bytes[..PERSISTENT_HEADER_LEN + 4])
+            .expect("write truncated entry");
+        assert!(
+            load_from_disk_in_dir(dir.path(), &key, &exe_fp).is_none(),
+            "truncated cache file must fail closed"
+        );
+
+        // Corrupted key hash in header -> fail-closed None.
+        let mut bad_key = original_bytes;
+        bad_key[12] ^= 0xFF;
+        fs::write(&entry_path, &bad_key).expect("write bad-key entry");
+        assert!(
+            load_from_disk_in_dir(dir.path(), &key, &exe_fp).is_none(),
+            "mismatched header key_hash must fail closed"
+        );
+    }
+
+    #[test]
     fn cached_code_matches_fresh_lowering_with_distinct_receipt_ids() {
         let syntax = ir0("function add(x) { return x + 2; } add(40);");
         let first = lower_ir0_to_ir3(&syntax, &context()).expect("first compile");
@@ -265,6 +740,7 @@ mod tests {
             module: Arc::new(first.ir3),
             flow_ceiling: Label::Internal,
             static_bounded_ceiling: None,
+            cjs_scan_summary: CjsExportScanSummary::default(),
         };
         let mut cache = NativeProgramCache::new();
         let key =

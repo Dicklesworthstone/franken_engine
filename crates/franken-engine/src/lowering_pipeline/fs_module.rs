@@ -2479,70 +2479,72 @@ mod tests {
         ] {
             for specifier in ["fs", "node:fs"] {
                 for declaration_kind in ["const", "let", "var"] {
-                for (declaration, callee) in [
-                    (
-                        format!("{declaration_kind} io = require('{specifier}');"),
-                        format!("io.{method}"),
-                    ),
-                    (
-                        format!("{declaration_kind} {{ {method} }} = require('{specifier}');"),
-                        method.to_string(),
-                    ),
-                    (
-                        format!("{declaration_kind} {{ {method}: operation }} = require('{specifier}');"),
-                        "operation".to_string(),
-                    ),
-                ] {
-                    let tree = parse(&format!("{declaration}\n{callee}({args});"));
-                    let before = serde_json::to_value(&tree).unwrap();
-                    let rewritten = direct_fs_calls(&tree).unwrap().expect("call-only alias");
-                    assert_eq!(rewritten.body.len(), 2);
-                    assert!(!is_module_declaration(&rewritten.body[0]));
-                    let Statement::Expression(statement) = &rewritten.body[1] else {
-                        panic!("call");
-                    };
-                    let Expression::Call {
-                        callee,
-                        arguments,
-                        span,
-                        ..
-                    } = &statement.expression
-                    else {
-                        panic!("call");
-                    };
-                    assert_eq!(callee.as_ref(), &Expression::Identifier(intrinsic.into()));
-                    assert_eq!(
-                        arguments[0],
-                        Expression::StringLiteral(format!("\0fsop:{discriminator}").into())
-                    );
-                    let inline =
-                        direct_fs_calls(&parse(&format!("require('fs').{method}({args});")))
-                            .unwrap()
-                            .unwrap();
-                    let Statement::Expression(inline) = &inline.body[0] else {
-                        panic!("inline call");
-                    };
-                    let Expression::Call {
-                        arguments: inline_args,
-                        ..
-                    } = &inline.expression
-                    else {
-                        panic!("inline args");
-                    };
-                    assert_eq!(arguments, inline_args, "one shared emitter");
-                    let Statement::Expression(original) = &tree.body[1] else {
-                        panic!("original call");
-                    };
-                    let Expression::Call {
-                        span: original_span,
-                        ..
-                    } = &original.expression
-                    else {
-                        panic!("original span");
-                    };
-                    assert_eq!(span, original_span);
-                    assert_eq!(serde_json::to_value(&tree).unwrap(), before);
-                    assert!(rewrite_fs_requires(&rewritten).unwrap().is_none());
+                    for (declaration, callee) in [
+                        (
+                            format!("{declaration_kind} io = require('{specifier}');"),
+                            format!("io.{method}"),
+                        ),
+                        (
+                            format!("{declaration_kind} {{ {method} }} = require('{specifier}');"),
+                            method.to_string(),
+                        ),
+                        (
+                            format!(
+                                "{declaration_kind} {{ {method}: operation }} = require('{specifier}');"
+                            ),
+                            "operation".to_string(),
+                        ),
+                    ] {
+                        let tree = parse(&format!("{declaration}\n{callee}({args});"));
+                        let before = serde_json::to_value(&tree).unwrap();
+                        let rewritten = direct_fs_calls(&tree).unwrap().expect("call-only alias");
+                        assert_eq!(rewritten.body.len(), 2);
+                        assert!(!is_module_declaration(&rewritten.body[0]));
+                        let Statement::Expression(statement) = &rewritten.body[1] else {
+                            panic!("call");
+                        };
+                        let Expression::Call {
+                            callee,
+                            arguments,
+                            span,
+                            ..
+                        } = &statement.expression
+                        else {
+                            panic!("call");
+                        };
+                        assert_eq!(callee.as_ref(), &Expression::Identifier(intrinsic.into()));
+                        assert_eq!(
+                            arguments[0],
+                            Expression::StringLiteral(format!("\0fsop:{discriminator}").into())
+                        );
+                        let inline =
+                            direct_fs_calls(&parse(&format!("require('fs').{method}({args});")))
+                                .unwrap()
+                                .unwrap();
+                        let Statement::Expression(inline) = &inline.body[0] else {
+                            panic!("inline call");
+                        };
+                        let Expression::Call {
+                            arguments: inline_args,
+                            ..
+                        } = &inline.expression
+                        else {
+                            panic!("inline args");
+                        };
+                        assert_eq!(arguments, inline_args, "one shared emitter");
+                        let Statement::Expression(original) = &tree.body[1] else {
+                            panic!("original call");
+                        };
+                        let Expression::Call {
+                            span: original_span,
+                            ..
+                        } = &original.expression
+                        else {
+                            panic!("original span");
+                        };
+                        assert_eq!(span, original_span);
+                        assert_eq!(serde_json::to_value(&tree).unwrap(), before);
+                        assert!(rewrite_fs_requires(&rewritten).unwrap().is_none());
                 }
                 }
             }
@@ -2583,17 +2585,18 @@ mod tests {
 
     #[test]
     fn aliases_in_loops_and_branches_are_claimed_only_after_initialization() {
-        for tail in [
-            "if (ready) fs.readFileSync('x'); else fs.existsSync('x');",
-            "for (let i = 0; i < 3; i += 1) { fs.readFileSync('x'); }",
-            "try { fs.readFileSync('x'); } catch (error) { report(error); }",
-        ] {
-            assert!(
-                direct_fs_calls(&parse(&format!("const fs = require('fs'); {tail}")))
-                    .unwrap()
-                    .is_some(),
-                "{tail}"
-            );
+        for kind in ["const", "let", "var"] {
+            for tail in [
+                "if (ready) fs.readFileSync('x'); else fs.existsSync('x');",
+                "for (let i = 0; i < 3; i += 1) { fs.readFileSync('x'); }",
+                "try { fs.readFileSync('x'); } catch (error) { report(error); }",
+            ] {
+                let source = format!("{kind} fs = require('fs'); {tail}");
+                assert!(
+                    direct_fs_calls(&parse(&source)).unwrap().is_some(),
+                    "{source}"
+                );
+            }
         }
         for source in [
             "fs.readFileSync('x'); const fs = require('fs');",
@@ -2696,6 +2699,11 @@ mod tests {
             "const {readFile} = require('fs/promises'); readFile(handle);",
             "let fs = require('fs'); fs = replacement; fs.readFileSync('x');",
             "var fs = require('fs'); fs = replacement; fs.readFileSync('x');",
+            "let fs = require('fs'); fs.readFileSync('x'); fs = other;",
+            "var fs = require('fs'); fs.readFileSync('x'); var fs = other;",
+            "var fs = require('fs'); fs.readFileSync('x'); consume(fs);",
+            "let {readFileSync: read} = require('fs'); read('x'); read = other;",
+            "var {readFileSync: read} = require('fs'); read('x'); consume(read);",
             "fs.readFileSync('x'); var fs = require('fs');",
             "const fs = require('fs'); fs.readFileSync('x'); const require = custom;",
         ] {

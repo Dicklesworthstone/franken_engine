@@ -2545,7 +2545,7 @@ mod tests {
                         assert_eq!(span, original_span);
                         assert_eq!(serde_json::to_value(&tree).unwrap(), before);
                         assert!(rewrite_fs_requires(&rewritten).unwrap().is_none());
-                }
+                    }
                 }
             }
         }
@@ -2580,6 +2580,39 @@ mod tests {
         for declarator in &after.declarations[1..3] {
             assert_eq!(declarator.initializer, Some(Expression::UndefinedLiteral));
             assert_eq!(declarator.span, before.declarations[1].span);
+        }
+    }
+
+    #[test]
+    fn mutable_aliases_preserve_mixed_declarator_order() {
+        for kind in ["let", "var"] {
+            let source = format!(
+                "{kind} before = first(), {{readFileSync: read}} = require('fs'), after = last(); read('x');"
+            );
+            let tree = parse(&source);
+            let rewritten = direct_fs_calls(&tree)
+                .unwrap()
+                .expect("call-only mutable alias with adjacent initializers");
+            let Statement::VariableDeclaration(original) = &tree.body[0] else {
+                panic!("original declaration");
+            };
+            let Statement::VariableDeclaration(lowered) = &rewritten.body[0] else {
+                panic!("rewritten declaration");
+            };
+            assert_eq!(lowered.kind, original.kind);
+            assert_eq!(lowered.declarations.len(), 3);
+            assert_eq!(lowered.declarations[0], original.declarations[0]);
+            assert_eq!(lowered.declarations[2], original.declarations[2]);
+            assert_eq!(
+                lowered.declarations[1].pattern,
+                BindingPattern::Identifier("read".into())
+            );
+            assert_eq!(
+                lowered.declarations[1].initializer,
+                Some(Expression::UndefinedLiteral)
+            );
+            assert_eq!(tree, parse(&source), "input AST must remain untouched");
+            assert_eq!(require_count(&rewritten), 0);
         }
     }
 

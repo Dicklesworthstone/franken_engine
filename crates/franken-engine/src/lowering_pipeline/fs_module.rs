@@ -444,7 +444,17 @@ fn expand_call_only_aliases(tree: &mut SyntaxTree) -> Result<bool, LoweringPipel
         let Statement::VariableDeclaration(declaration) = statement else {
             continue;
         };
-        if declaration.kind != VariableDeclarationKind::Const {
+        // A root-scoped let/var alias is safe to erase only when the walker
+        // proves it is initialized before every call and never observed,
+        // reassigned, captured, or shadowed. Those checks apply equally to
+        // const, let, and var; retaining the original declaration kind
+        // preserves the source's binding/hoisting behavior.
+        if !matches!(
+            declaration.kind,
+            VariableDeclarationKind::Const
+                | VariableDeclarationKind::Let
+                | VariableDeclarationKind::Var
+        ) {
             continue;
         }
         for (declarator_index, declarator) in declaration.declarations.iter().enumerate() {
@@ -2458,7 +2468,7 @@ mod tests {
     }
 
     #[test]
-    fn const_namespaces_and_named_destructures_reuse_the_inline_operation_emitter() {
+    fn root_scoped_namespaces_and_named_destructures_reuse_the_inline_operation_emitter() {
         for (method, args, intrinsic, discriminator) in [
             ("readFileSync", "'x', 'utf8'", "%FsRead", "read"),
             ("writeFileSync", "'x', 'bytes'", "%FsWrite", "write"),
@@ -2468,17 +2478,18 @@ mod tests {
             ("closeSync", "fd", "%FsWrite", "close_fd"),
         ] {
             for specifier in ["fs", "node:fs"] {
+                for declaration_kind in ["const", "let", "var"] {
                 for (declaration, callee) in [
                     (
-                        format!("const io = require('{specifier}');"),
+                        format!("{declaration_kind} io = require('{specifier}');"),
                         format!("io.{method}"),
                     ),
                     (
-                        format!("const {{ {method} }} = require('{specifier}');"),
+                        format!("{declaration_kind} {{ {method} }} = require('{specifier}');"),
                         method.to_string(),
                     ),
                     (
-                        format!("const {{ {method}: operation }} = require('{specifier}');"),
+                        format!("{declaration_kind} {{ {method}: operation }} = require('{specifier}');"),
                         "operation".to_string(),
                     ),
                 ] {
@@ -2532,6 +2543,7 @@ mod tests {
                     assert_eq!(span, original_span);
                     assert_eq!(serde_json::to_value(&tree).unwrap(), before);
                     assert!(rewrite_fs_requires(&rewritten).unwrap().is_none());
+                }
                 }
             }
         }
@@ -2682,7 +2694,9 @@ mod tests {
             "const {readFileSync: read, ...rest} = require('fs'); read('x');",
             "const {readFile} = require('fs'); readFile('x', callback);",
             "const {readFile} = require('fs/promises'); readFile(handle);",
-            "let fs = require('fs'); fs.readFileSync('x');",
+            "let fs = require('fs'); fs = replacement; fs.readFileSync('x');",
+            "var fs = require('fs'); fs = replacement; fs.readFileSync('x');",
+            "fs.readFileSync('x'); var fs = require('fs');",
             "const fs = require('fs'); fs.readFileSync('x'); const require = custom;",
         ] {
             assert!(

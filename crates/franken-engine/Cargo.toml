@@ -398,11 +398,13 @@ harness = false
 name = "hot_paths"
 path = "benches/hot_paths.rs"
 harness = false
+required-features = ["governance-surfaces"]
 
 [[bench]]
 name = "evidence_ledger_batch"
 path = "benches/evidence_ledger_batch.rs"
 harness = false
+required-features = ["governance-surfaces"]
 
 [[bench]]
 name = "denominator_scoring"
@@ -413,6 +415,7 @@ harness = false
 name = "sme_vs_propagation"
 path = "benches/sme_vs_propagation.rs"
 harness = false
+required-features = ["governance-surfaces"]
 
 [[bench]]
 name = "erasure_vs_replication"
@@ -1833,6 +1836,7 @@ required-features = ["governance-surfaces"]
 [[test]]
 name = "fleet_checkpoint_recovery"
 path = "tests/fleet_checkpoint_recovery.rs"
+required-features = ["governance-surfaces"]
 
 [[test]]
 name = "fleet_convergence_harness_integration"
@@ -1847,6 +1851,7 @@ required-features = ["governance-surfaces"]
 [[test]]
 name = "fleet_transport_ingress"
 path = "tests/fleet_transport_ingress.rs"
+required-features = ["governance-surfaces"]
 
 [[test]]
 name = "flow_envelope_edge_cases"
@@ -4759,6 +4764,148 @@ required-features = ["test-support"]
 name = "remote_capability_gate_enrichment_integration"
 path = "tests/remote_capability_gate_enrichment_integration.rs"
 required-features = ["test-support"]
+
+# RC-1210-6: tests exercising the 23 unreachable ceremony modules quarantined
+# behind `governance-surfaces` in `src/lib.rs`.
+[[test]]
+name = "deterministic_sim_scheduler_enrichment_integration"
+path = "tests/deterministic_sim_scheduler_enrichment_integration.rs"
+required-features = ["governance-surfaces"]
+
+[[test]]
+name = "deterministic_sim_scheduler_integration"
+path = "tests/deterministic_sim_scheduler_integration.rs"
+required-features = ["governance-surfaces"]
+
+[[test]]
+name = "fe_claim_017_live_producer_integration"
+path = "tests/fe_claim_017_live_producer_integration.rs"
+required-features = ["governance-surfaces"]
+
+[[test]]
+name = "lean_proof_producer_integration"
+path = "tests/lean_proof_producer_integration.rs"
+required-features = ["governance-surfaces"]
+
+[[test]]
+name = "mazurkiewicz_equivalence_test"
+path = "tests/mazurkiewicz_equivalence_test.rs"
+required-features = ["governance-surfaces"]
+
+[[test]]
+name = "parser_arena_conformance"
+path = "tests/parser_arena_conformance.rs"
+required-features = ["governance-surfaces"]
+
+[[test]]
+name = "parser_arena_enrichment_integration"
+path = "tests/parser_arena_enrichment_integration.rs"
+required-features = ["governance-surfaces"]
+
+[[test]]
+name = "parser_arena_import_clauses"
+path = "tests/parser_arena_import_clauses.rs"
+required-features = ["governance-surfaces"]
+
+[[test]]
+name = "parser_arena_integration"
+path = "tests/parser_arena_integration.rs"
+required-features = ["governance-surfaces"]
+
+[[test]]
+name = "parser_arena_phase1"
+path = "tests/parser_arena_phase1.rs"
+required-features = ["governance-surfaces"]
+
+[[test]]
+name = "perf_h6_capacity_hint_regression"
+path = "tests/perf_h6_capacity_hint_regression.rs"
+required-features = ["governance-surfaces"]
+
+[[test]]
+name = "policy_theorem_engine_integration"
+path = "tests/policy_theorem_engine_integration.rs"
+required-features = ["governance-surfaces"]
+
+[[test]]
+name = "proof_spine_claim_gate_integration"
+path = "tests/proof_spine_claim_gate_integration.rs"
+required-features = ["governance-surfaces"]
+
+[[test]]
+name = "rgc_execution_waves_enrichment_integration"
+path = "tests/rgc_execution_waves_enrichment_integration.rs"
+required-features = ["governance-surfaces"]
+
+[[test]]
+name = "rgc_execution_waves_integration"
+path = "tests/rgc_execution_waves_integration.rs"
+required-features = ["governance-surfaces"]
+
+[[test]]
+name = "rgc_planning_track_enrichment_integration"
+path = "tests/rgc_planning_track_enrichment_integration.rs"
+required-features = ["governance-surfaces"]
+
+[[test]]
+name = "scheduler_metamorphic_queue_shape"
+path = "tests/scheduler_metamorphic_queue_shape.rs"
+required-features = ["governance-surfaces"]
+
+[[test]]
+name = "shadow_daemon_no_mock_drill_bd_nil04"
+path = "tests/shadow_daemon_no_mock_drill_bd_nil04.rs"
+required-features = ["governance-surfaces"]
+
+[[test]]
+name = "shadow_evidence_journal_integration"
+path = "tests/shadow_evidence_journal_integration.rs"
+required-features = ["governance-surfaces"]
+
+[[test]]
+name = "shadow_replay_smoke_integration"
+path = "tests/shadow_replay_smoke_integration.rs"
+required-features = ["governance-surfaces"]
+
+[[test]]
+name = "static_import_attributes"
+path = "tests/static_import_attributes.rs"
+required-features = ["governance-surfaces"]
+
+[[test]]
+name = "swarm_autopilot_shadow_decision_composer"
+path = "tests/swarm_autopilot_shadow_decision_composer.rs"
+required-features = ["governance-surfaces"]
+
+[[test]]
+name = "tier_b_s1_lowering_integration"
+path = "tests/tier_b_s1_lowering_integration.rs"
+required-features = ["governance-surfaces"]
+
+[[test]]
+name = "translation_validation_proof_carrier_integration"
+path = "tests/translation_validation_proof_carrier_integration.rs"
+required-features = ["governance-surfaces"]
+
+[[test]]
+name = "transport_certificate_ledger_enrichment_integration"
+path = "tests/transport_certificate_ledger_enrichment_integration.rs"
+required-features = ["governance-surfaces"]
+
+[[test]]
+name = "transport_certificate_ledger_integration"
+path = "tests/transport_certificate_ledger_integration.rs"
+required-features = ["governance-surfaces"]
+
+[[test]]
+name = "transport_certificate_serde"
+path = "tests/transport_certificate_serde.rs"
+required-features = ["governance-surfaces"]
+
+[[test]]
+name = "wave_handoff_contract_enrichment_integration"
+path = "tests/wave_handoff_contract_enrichment_integration.rs"
+required-features = ["governance-surfaces"]
 
 [features]
 default = [

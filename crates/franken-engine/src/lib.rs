@@ -267,6 +267,7 @@ pub mod detection_delay_bound_proof;
 pub mod deterministic_probabilistic_telemetry;
 pub mod deterministic_replay;
 pub mod deterministic_serde;
+#[cfg(feature = "governance-surfaces")]
 pub mod deterministic_sim_scheduler;
 pub mod differential_oracle;
 pub mod differential_oracle_perf;
@@ -342,7 +343,9 @@ pub mod feature_parity_tracker;
 pub mod federated_posterior_aggregation;
 #[cfg(feature = "governance-surfaces")]
 pub mod flamegraph_pipeline;
+#[cfg(feature = "governance-surfaces")]
 pub mod fleet_checkpoint_recovery;
+#[cfg(feature = "governance-surfaces")]
 pub mod fleet_checkpoint_store;
 pub mod fleet_checkpoint_v2;
 pub mod fleet_convergence;
@@ -355,6 +358,7 @@ pub mod fleet_immune_protocol;
 pub mod fleet_privacy_budget;
 pub mod fleet_simulator;
 pub mod fleet_trace_total_order;
+#[cfg(feature = "governance-surfaces")]
 pub mod fleet_transport;
 #[cfg(feature = "governance-surfaces")]
 pub mod flow_envelope;
@@ -494,6 +498,7 @@ pub mod law_promotion_lifecycle;
 pub mod law_promotion_pack;
 #[cfg(feature = "governance-surfaces")]
 pub mod law_proof_refutation;
+#[cfg(feature = "governance-surfaces")]
 pub mod lean_proof_producer;
 pub mod lease_tracker;
 #[cfg(feature = "governance-surfaces")]
@@ -612,6 +617,7 @@ pub mod parallel_interference_gate;
 pub mod parallel_parser;
 pub mod parser;
 pub mod parser_api_stability;
+#[cfg(feature = "governance-surfaces")]
 pub mod parser_arena;
 #[cfg(feature = "governance-surfaces")]
 pub mod parser_error_recovery;
@@ -649,6 +655,7 @@ pub mod policy_backtest;
 pub mod policy_checkpoint;
 pub mod policy_controller;
 pub mod policy_theorem_compiler;
+#[cfg(feature = "governance-surfaces")]
 pub mod policy_theorem_engine;
 #[cfg(feature = "governance-surfaces")]
 pub mod polymorphic_inline_cache;
@@ -688,10 +695,12 @@ pub mod proof_schema;
 #[cfg(feature = "governance-surfaces")]
 pub mod proof_specialization_linkage;
 pub mod proof_specialization_receipt;
+#[cfg(feature = "governance-surfaces")]
 pub mod proof_spine_claim_gate;
 #[cfg(feature = "governance-surfaces")]
 pub mod quarantine_deescalation;
 pub mod quarantine_mesh_gate;
+#[cfg(feature = "governance-surfaces")]
 pub mod quarantine_propagation;
 pub mod queueing_admission_control;
 #[cfg(feature = "governance-surfaces")]
@@ -778,7 +787,9 @@ pub mod revocation_enforcement;
 pub mod revocation_freshness;
 #[cfg(feature = "governance-surfaces")]
 pub mod rgc_cross_arch_reproducibility;
+#[cfg(feature = "governance-surfaces")]
 pub mod rgc_execution_waves;
+#[cfg(feature = "governance-surfaces")]
 pub mod rgc_planning_track;
 pub mod rgc_test_harness;
 #[cfg(feature = "governance-surfaces")]
@@ -817,6 +828,7 @@ pub mod scheduler_invariants;
 pub mod scheduler_lane;
 #[cfg(feature = "governance-surfaces")]
 pub mod secure_aggregation;
+#[cfg(feature = "governance-surfaces")]
 pub mod secure_multi_execution_kernel;
 #[cfg(feature = "governance-surfaces")]
 pub mod security_conformance;
@@ -853,17 +865,21 @@ pub mod seqlock_reader_writer_contract;
 pub mod seqlock_rollout_guard;
 #[cfg(feature = "governance-surfaces")]
 pub mod session_hostcall_channel;
+#[cfg(feature = "governance-surfaces")]
 pub mod session_signing_batch;
 #[cfg(feature = "governance-surfaces")]
 pub mod shadow_ablation_engine;
 #[cfg(feature = "governance-surfaces")]
 pub mod shadow_adoption_gates;
+#[cfg(feature = "governance-surfaces")]
 pub mod shadow_decision_composer;
+#[cfg(feature = "governance-surfaces")]
 pub mod shadow_evidence_journal;
 #[cfg(feature = "governance-surfaces")]
 pub mod shadow_handoff_contracts;
-#[cfg(test)]
+#[cfg(all(test, feature = "governance-surfaces"))]
 pub mod shadow_replay_fixtures;
+#[cfg(feature = "governance-surfaces")]
 pub mod shadow_replay_verifier;
 #[cfg(feature = "governance-surfaces")]
 pub mod shadow_service_interface;
@@ -884,6 +900,7 @@ pub mod simd_morsel_kernel;
 #[cfg(feature = "governance-surfaces")]
 pub mod slot_differential;
 pub mod slot_registry;
+#[cfg(feature = "governance-surfaces")]
 pub mod sme;
 pub mod sorted_multisig;
 #[cfg(feature = "governance-surfaces")]
@@ -964,6 +981,7 @@ pub mod third_party_verifier;
 pub mod threshold_signing;
 #[cfg(feature = "governance-surfaces")]
 pub mod throughput_disruptive_floor_metric_gate;
+#[cfg(feature = "governance-surfaces")]
 pub mod tier_b_s1_lowering;
 #[cfg(feature = "governance-surfaces")]
 pub mod tier_eligibility_substrate;
@@ -975,21 +993,25 @@ pub mod time_travel_debugger;
 #[cfg(feature = "governance-surfaces")]
 pub mod timescale_separation_certificate;
 pub mod tls_x509_metadata;
+#[cfg(feature = "governance-surfaces")]
 pub mod trace;
 #[cfg(feature = "governance-surfaces")]
 pub mod trace_fusion;
 #[cfg(feature = "governance-surfaces")]
 pub mod trace_fusion_superinstruction;
+#[cfg(feature = "governance-surfaces")]
 pub mod trace_independence;
 #[cfg(feature = "governance-surfaces")]
 pub mod transfer_governance_gate;
 #[cfg(feature = "governance-surfaces")]
 pub mod translation_validation;
+#[cfg(feature = "governance-surfaces")]
 pub mod translation_validation_proof_carrier;
 #[cfg(feature = "governance-surfaces")]
 pub mod translation_validation_receipt;
 #[cfg(feature = "governance-surfaces")]
 pub mod transparency_log;
+#[cfg(feature = "governance-surfaces")]
 pub mod transport_certificate_ledger;
 pub mod tropical_semiring;
 #[cfg(feature = "governance-surfaces")]
@@ -1030,6 +1052,7 @@ pub mod version_matrix_lane;
 #[cfg(feature = "governance-surfaces")]
 pub mod versioned_rewrite_pack;
 pub mod wasm_runtime_lane;
+#[cfg(feature = "governance-surfaces")]
 pub mod wave_handoff_contract;
 #[cfg(feature = "governance-surfaces")]
 pub mod workload_corpus_gate;

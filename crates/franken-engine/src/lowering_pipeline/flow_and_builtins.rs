@@ -10596,6 +10596,12 @@ pub(super) struct CellAliasGraph {
     /// `contains` child `c` of `id` satisfies `propagated_taint[c] >= Some(L)`.
     propagated_taint: Vec<Option<Label>>,
     max_propagated_taint: Option<Label>,
+    /// A mark in the current nonzero generation certifies that *every*
+    /// descendant (including this node) has a propagation floor <= clamp_cap.
+    /// This describes the cached floors only, never the actual cell labels.
+    clamp_cap: Option<Label>,
+    clamp_generation: u32,
+    clamp_marks: Vec<u32>,
     visit_marks: Vec<u32>,
     visit_stamp: u32,
 }
@@ -10612,6 +10618,7 @@ impl CellAliasGraph {
         self.contains.push(Vec::new());
         self.contained_by.push(Vec::new());
         self.propagated_taint.push(None);
+        self.clamp_marks.push(0);
         self.visit_marks.push(0);
         id
     }
@@ -10623,6 +10630,14 @@ impl CellAliasGraph {
         }
         self.visit_stamp += 1;
         self.visit_stamp
+    }
+
+    fn invalidate_clamp_marks(&mut self) {
+        if self.clamp_generation == u32::MAX {
+            self.clamp_marks.fill(0);
+            self.clamp_generation = 0;
+        }
+        self.clamp_generation += 1;
     }
 
     fn clamp_ancestors_from_queue(&mut self, mut queue: Vec<u32>, cap: &Option<Label>) {
@@ -10658,10 +10673,21 @@ impl CellAliasGraph {
         if c_label < self.max_propagated_taint
             && (m_label > c_label || !self.contains[m_id as usize].is_empty())
         {
-            let down_stamp = self.next_visit_stamp();
-            let mut down_queue = Vec::new();
-            self.visit_marks[m_id as usize] = down_stamp;
-            down_queue.push(m_id);
+            // A new edge cannot increase a previously certified maximum.
+            // Any newly reachable node is below m_id, and after this walk
+            // its floor is at most the *old* floor of c_id, which was
+            // already reachable. Reuse earlier walks at the same cap even
+            // when many edges point into a shared cyclic component.
+            if self.clamp_generation == 0 || self.clamp_cap != c_label {
+                self.invalidate_clamp_marks();
+                self.clamp_cap.clone_from(&c_label);
+            }
+            let generation = self.clamp_generation;
+            if self.clamp_marks[m_id as usize] == generation {
+                return;
+            }
+            self.clamp_marks[m_id as usize] = generation;
+            let mut down_queue = vec![m_id];
             let mut up_queue = Vec::new();
             let mut head = 0usize;
             while head < down_queue.len() {
@@ -10674,8 +10700,8 @@ impl CellAliasGraph {
                 let len = self.contains[u as usize].len();
                 for i in 0..len {
                     let child = self.contains[u as usize][i];
-                    if self.visit_marks[child as usize] != down_stamp {
-                        self.visit_marks[child as usize] = down_stamp;
+                    if self.clamp_marks[child as usize] != generation {
+                        self.clamp_marks[child as usize] = generation;
                         down_queue.push(child);
                     }
                 }
@@ -10848,6 +10874,12 @@ impl CellAliasGraph {
                     down_queue.push(parent);
                 }
             }
+        }
+        // This is the only operation that raises propagation floors. Even a
+        // write that leaves the real labels unchanged can raise a floor and
+        // invalidate the upper bound for any of the cell's ancestors.
+        if self.clamp_generation != 0 && self.clamp_cap.as_ref().is_none_or(|cap| cap < label) {
+            self.invalidate_clamp_marks();
         }
         for &id in &down_queue[..down_count] {
             self.propagated_taint[id as usize] = Some(label.clone());
@@ -20942,6 +20974,59 @@ pub(super) fn compute_completion_register_liveness(ops: &[crate::ir_contract::Ir
     }
 
     live_out
+}
+
+#[cfg(test)]
+mod cell_alias_graph_tests {
+    use super::*;
+
+    #[test]
+    fn cell_alias_graph_clamp_rollover_after_an_unchanged_write() {
+        let mut graph = CellAliasGraph::default();
+        let (a, b, parent, later) = ((0, 0), (0, 1), (1, 0), (2, 0));
+        let target = BTreeSet::from([a]);
+        let none = BTreeSet::new();
+        let mut labels = BTreeMap::from([(parent, Label::Internal)]);
+        assert!(graph.add_exact_alias(a, b));
+        assert!(graph.taint_mutated_pair(&target, &none, &Label::Internal, &mut labels));
+        assert!(graph.add_contains(parent, b));
+        let a_id = graph.cell_to_id[&a] as usize;
+        assert_eq!(graph.clamp_marks[a_id], 1);
+        assert_eq!(graph.propagated_taint[a_id], None);
+
+        // Simulate an old generation-one mark surviving until wraparound.
+        // A write can restore a floor even when all labels already match.
+        graph.clamp_generation = u32::MAX;
+        assert!(!graph.taint_mutated_pair(&target, &none, &Label::Internal, &mut labels));
+        assert_eq!(graph.propagated_taint[a_id], Some(Label::Internal));
+        assert!(graph.add_contains(later, b));
+        assert!(graph.taint_mutated_pair(&target, &none, &Label::Internal, &mut labels));
+        assert_eq!(labels[&later], Label::Internal);
+    }
+
+    #[test]
+    fn cell_alias_graph_shared_component_gains_a_labelled_descendant() {
+        let mut graph = CellAliasGraph::default();
+        let (left, right, child, peer) = ((0, 0), (0, 1), (1, 0), (1, 1));
+        let target = BTreeSet::from([child]);
+        let none = BTreeSet::new();
+        let mut labels = BTreeMap::new();
+        assert!(graph.add_exact_alias(left, right));
+        assert!(graph.add_exact_alias(child, peer));
+        assert!(graph.taint_mutated_pair(&target, &none, &Label::Secret, &mut labels));
+        for owner in 2..130 {
+            assert!(graph.add_contains((owner, 0), left));
+        }
+        assert!(graph.add_contains(right, peer));
+        assert!(graph.add_contains((130, 0), right));
+        assert!(graph.taint_mutated_pair(&target, &none, &Label::Secret, &mut labels));
+        for owner in 2..=130 {
+            assert_eq!(labels[&(owner, 0)], Label::Secret);
+        }
+        assert!(graph.add_contains((131, 0), left));
+        assert!(graph.taint_mutated_pair(&target, &none, &Label::Secret, &mut labels));
+        assert_eq!(labels[&(131, 0)], Label::Secret);
+    }
 }
 
 #[cfg(test)]

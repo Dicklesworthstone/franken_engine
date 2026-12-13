@@ -4603,6 +4603,95 @@ fn validate_compile_artifact_rejects_schema_and_context_drift() {
 }
 
 #[test]
+fn compile_artifact_verifier_links_stages_even_when_their_own_hashes_match() {
+    let dir = tempfile::tempdir().expect("compile workspace");
+    let compile = |name: &str, text: &str, parse_goal| {
+        let input = dir.path().join(name);
+        let out = input.with_extension("json");
+        fs::write(&input, text).expect("write source");
+        execute_compile(CompileArgs {
+            input,
+            out: out.clone(),
+            parse_goal,
+            trace_id: "trace".into(),
+            decision_id: "decision".into(),
+            policy_id: "policy".into(),
+            generated_unix_ns: Some(1),
+        })
+        .expect("compile source");
+        let artifact = load_json_file::<CompileArtifact>(&out).expect("read artifact");
+        assert_eq!(validate_compile_artifact(&artifact), Vec::<String>::new());
+        artifact
+    };
+    compile("typed.ts", "const n: number = 42;", ParseGoal::Script);
+    compile("export.js", "export const n = 42;", ParseGoal::Module);
+    let first = compile("total.js", "const n = 6 * 7;", ParseGoal::Script);
+    let other = compile("total.js", "const n = 6 * 8;", ParseGoal::Script);
+    // Both programs have the same label and context. Verification is offline
+    // and still accepts the first artifact after the source on disk changes.
+    assert!(validate_compile_artifact(&first).is_empty());
+    let rejects = |artifact: &CompileArtifact, reason: &str| {
+        let errors = validate_compile_artifact(artifact);
+        assert!(
+            errors.iter().any(|e| e.contains(reason)),
+            "{reason}: {errors:?}"
+        );
+    };
+    let mut mixed = first.clone();
+    mixed.parse_event_ir = other.parse_event_ir;
+    mixed.hashes.parse_event_ir = other.hashes.parse_event_ir;
+    rejects(&mixed, "parse_event_ir does not describe IR0");
+
+    let mut mixed = first.clone();
+    mixed.ir0 = other.ir0;
+    mixed.hashes.ir0 = other.hashes.ir0;
+    rejects(&mixed, "Ir1 predecessor hash mismatch");
+
+    let mut mixed = first.clone();
+    mixed.lowering.ir1 = other.lowering.ir1;
+    mixed.hashes.ir1 = other.hashes.ir1;
+    rejects(&mixed, "Ir2 predecessor hash mismatch");
+
+    let mut mixed = first.clone();
+    mixed.lowering.ir2 = other.lowering.ir2;
+    mixed.hashes.ir2 = other.hashes.ir2;
+    rejects(&mixed, "Ir3 predecessor hash mismatch");
+
+    let mut mixed = first.clone();
+    mixed.lowering.ir3 = other.lowering.ir3;
+    mixed.hashes.ir3 = other.hashes.ir3;
+    rejects(&mixed, "Ir3 predecessor hash mismatch");
+
+    let mut damaged = first.clone();
+    damaged.parse_goal = "module".into();
+    rejects(&damaged, "parse_goal differs");
+    let mut damaged = first.clone();
+    damaged.lowering.events.clear();
+    rejects(&damaged, "lowering event sequence");
+    let mut damaged = first.clone();
+    damaged.lowering.ir2_flow_proof_artifact.artifact_id.clear();
+    rejects(&damaged, "IR2 flow proof");
+    let mut damaged = first.clone();
+    damaged.policy_id = "other".into();
+    rejects(&damaged, "lowering event sequence");
+    let mut damaged = first.clone();
+    damaged.lowering.witnesses.clear();
+    rejects(&damaged, "one witness");
+    let mut damaged = first.clone();
+    damaged.lowering.witnesses.swap(1, 2);
+    rejects(&damaged, "ir1_to_ir2 witness");
+    let mut damaged = first.clone();
+    damaged.lowering.witnesses[1].invariant_checks[0].passed = false;
+    rejects(&damaged, "failed invariant");
+    let mut damaged = first.clone();
+    damaged.lowering.witnesses[2].invariant_checks.pop();
+    rejects(&damaged, "ir2_to_ir3 witness");
+    let mut damaged = first;
+    damaged.lowering.isomorphism_ledger[2].input_op_count += 1;
+    rejects(&damaged, "ir2_to_ir3 ledger");
+}
+
+#[test]
 fn parse_verify_receipt_command() {
     let args = vec![
         "verify".to_string(),

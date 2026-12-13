@@ -18639,6 +18639,131 @@ fn build_react_cli_compilation_output(
     }
 }
 
+// A digest per module detects edits to that module. A verifier also needs
+// to reject a different, internally consistent module and its matching digest.
+fn validate_compile_chain(
+    artifact: &CompileArtifact,
+    hashes: &[ContentHash; 4],
+    errors: &mut Vec<String>,
+) {
+    use frankenengine_engine::ir_contract::{
+        IrLevel, verify_ir1_source, verify_ir3_specialization, verify_schema_version,
+    };
+
+    let ir0 = &artifact.ir0;
+    let lowering = &artifact.lowering;
+    if artifact.parse_goal != ir0.tree.goal.as_str() {
+        errors.push("parse_goal differs from the IR0 syntax tree".to_string());
+    }
+    // Parser provenance is separate from the caller's lowering context.
+    // Materialize from the saved tree without reopening the named path.
+    if let Err(error) = artifact
+        .parse_event_ir
+        .materialize_from_syntax_tree(&ir0.tree)
+    {
+        errors.push(format!("parse_event_ir does not describe IR0: {error}"));
+    }
+
+    for (header, level, parent) in [
+        (&ir0.header, IrLevel::Ir0, None),
+        (&lowering.ir1.header, IrLevel::Ir1, Some(hashes[0])),
+        (&lowering.ir2.header, IrLevel::Ir2, Some(hashes[1])),
+        (&lowering.ir3.header, IrLevel::Ir3, Some(hashes[2])),
+    ] {
+        if header.level != level || header.source_label != artifact.source_path {
+            errors.push(format!("{level:?} level or source label mismatch"));
+        }
+        if header.source_hash != parent {
+            errors.push(format!("{level:?} predecessor hash mismatch"));
+        }
+    }
+    for result in [
+        verify_schema_version(&ir0.header),
+        verify_ir1_source(&lowering.ir1, &hashes[0]),
+        verify_schema_version(&lowering.ir2.header),
+        verify_ir3_specialization(&lowering.ir3),
+    ] {
+        if let Err(error) = result {
+            errors.push(format!("invalid compile IR: {error}"));
+        }
+    }
+
+    let proof = &lowering.ir2_flow_proof_artifact;
+    if !proof.has_valid_id()
+        || proof.module_id != artifact.source_path
+        || proof.trace_id != artifact.trace_id
+        || proof.decision_id != artifact.decision_id
+        || proof.policy_id != artifact.policy_id
+    {
+        errors.push("IR2 flow proof identity or context mismatch".to_string());
+    }
+
+    // Missing checks must not turn a failed pass into an empty success.
+    let passes: [(&str, &[&str]); 3] = [
+        (
+            "ir0_to_ir1",
+            &["source_hash_linkage", "scope_binding_ids_unique"],
+        ),
+        (
+            "ir1_to_ir2",
+            &[
+                "source_hash_linkage",
+                "hostcall_capability_required",
+                "ir2_flow_metrics_consistent",
+                "ir2_static_flow_coverage_ratio",
+            ],
+        ),
+        (
+            "ir2_to_ir3",
+            &[
+                "source_hash_linkage",
+                "function_table_present",
+                "terminal_halt_instruction",
+                "resolved_control_flow_targets",
+            ],
+        ),
+    ];
+    if lowering.witnesses.len() != passes.len() || lowering.isomorphism_ledger.len() != passes.len()
+    {
+        errors.push("expected one witness and ledger entry per lowering pass".to_string());
+        return;
+    }
+    let counts = [
+        ir0.tree.body.len(),
+        lowering.ir1.ops.len(),
+        lowering.ir2.ops.len(),
+        lowering.ir3.instructions.len(),
+    ];
+    let digests = hashes
+        .each_ref()
+        .map(|hash| format!("sha256:{}", hash.to_hex()));
+    for (i, (pass, checks)) in passes.into_iter().enumerate() {
+        let witness = &lowering.witnesses[i];
+        let entry = &lowering.isomorphism_ledger[i];
+        if witness.pass_id != pass
+            || witness.input_hash != digests[i]
+            || witness.output_hash != digests[i + 1]
+            || witness.rollback_token != digests[i]
+            || witness.invariant_checks.len() != checks.len()
+            || witness
+                .invariant_checks
+                .iter()
+                .zip(checks)
+                .any(|(check, name)| !check.passed || check.name != *name)
+        {
+            errors.push(format!("{pass} witness mismatch or failed invariant"));
+        }
+        if entry.pass_id != pass
+            || entry.input_hash != digests[i]
+            || entry.output_hash != digests[i + 1]
+            || entry.input_op_count != counts[i] as u64
+            || entry.output_op_count != counts[i + 1] as u64
+        {
+            errors.push(format!("{pass} ledger mismatch"));
+        }
+    }
+}
+
 fn validate_compile_artifact(artifact: &CompileArtifact) -> Vec<String> {
     let mut errors = Vec::new();
 
@@ -18678,36 +18803,28 @@ fn validate_compile_artifact(artifact: &CompileArtifact) -> Vec<String> {
         ));
     }
 
-    let expected_ir0_hash = artifact.ir0.content_hash().to_string();
-    if artifact.hashes.ir0 != expected_ir0_hash {
-        errors.push(format!(
-            "ir0 hash mismatch: expected `{expected_ir0_hash}`, got `{}`",
-            artifact.hashes.ir0
-        ));
-    }
-
-    let expected_ir1_hash = artifact.lowering.ir1.content_hash().to_string();
-    if artifact.hashes.ir1 != expected_ir1_hash {
-        errors.push(format!(
-            "ir1 hash mismatch: expected `{expected_ir1_hash}`, got `{}`",
-            artifact.hashes.ir1
-        ));
-    }
-
-    let expected_ir2_hash = artifact.lowering.ir2.content_hash().to_string();
-    if artifact.hashes.ir2 != expected_ir2_hash {
-        errors.push(format!(
-            "ir2 hash mismatch: expected `{expected_ir2_hash}`, got `{}`",
-            artifact.hashes.ir2
-        ));
-    }
-
-    let expected_ir3_hash = artifact.lowering.ir3.content_hash().to_string();
-    if artifact.hashes.ir3 != expected_ir3_hash {
-        errors.push(format!(
-            "ir3 hash mismatch: expected `{expected_ir3_hash}`, got `{}`",
-            artifact.hashes.ir3
-        ));
+    let hashes = [
+        artifact.ir0.content_hash(),
+        artifact.lowering.ir1.content_hash(),
+        artifact.lowering.ir2.content_hash(),
+        artifact.lowering.ir3.content_hash(),
+    ];
+    validate_compile_chain(artifact, &hashes, &mut errors);
+    for (level, recorded) in [
+        &artifact.hashes.ir0,
+        &artifact.hashes.ir1,
+        &artifact.hashes.ir2,
+        &artifact.hashes.ir3,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let expected = hashes[level].to_string();
+        if recorded != &expected {
+            errors.push(format!(
+                "ir{level} hash mismatch: expected `{expected}`, got `{recorded}`"
+            ));
+        }
     }
 
     for event in &artifact.parse_event_ir.events {
@@ -18722,17 +18839,29 @@ fn validate_compile_artifact(artifact: &CompileArtifact) -> Vec<String> {
         }
     }
 
-    for event in &artifact.lowering.events {
-        if event.trace_id.trim().is_empty()
-            || event.decision_id.trim().is_empty()
-            || event.policy_id.trim().is_empty()
-            || event.component.trim().is_empty()
-            || event.event.trim().is_empty()
-            || event.outcome.trim().is_empty()
-        {
-            errors.push("lowering event contains missing structured fields".to_string());
-            break;
-        }
+    let expected_events = [
+        "ir0_to_ir1_lowered",
+        "ir1_to_ir2_lowered",
+        "ir2_flow_check_completed",
+        "ir2_to_ir3_lowered",
+    ];
+    if artifact.lowering.events.len() != expected_events.len()
+        || artifact
+            .lowering
+            .events
+            .iter()
+            .zip(expected_events)
+            .any(|(event, name)| {
+                event.trace_id != artifact.trace_id
+                    || event.decision_id != artifact.decision_id
+                    || event.policy_id != artifact.policy_id
+                    || event.component != "lowering_pipeline"
+                    || event.event != name
+                    || event.outcome != "pass"
+                    || event.error_code.is_some()
+            })
+    {
+        errors.push("lowering event sequence, context or outcome mismatch".to_string());
     }
 
     errors

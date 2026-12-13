@@ -254,7 +254,7 @@ The orchestrated extension path composes capability, security-epoch, evidence, a
 | Replay wrappers in `scripts/e2e/*_replay.sh` | 187 (some are exact `<gate>_replay.sh` partners to a `run_<gate>.sh`; the rest cover composite or sub-gate replay shapes) |
 | Architecture / contract docs in `docs/` | 739 top-level files (`*.md` + `*.json` contracts) plus `docs/architecture/`, `docs/adr/`, `docs/plans/`, `docs/planning/` (janitor-relocated root reports: `HASHER_AUDIT_FIXED_LAYOUT_MIGRATION.md`, `REVIEW_SUMMARY.md`), `docs/templates/`, `docs/operator-gates/` |
 | Impossible-by-default demos under `examples/` | 13 impossible-by-default *capabilities* across 24 numbered directories (`01_…` through `26_…`, with gaps at `08_…` and `10_…`). The 13 capabilities are the originally-scoped set; the remaining dirs cover live-runtime variants and integration smokes that sit alongside but are not themselves separate capability claims. |
-| Tracked beads in `.beads/issues.jsonl` | ≈5,188 records (open + closed); closed-bead history with reasons is the durable journal (historical session journals are not checked in) |
+| Tracked beads in `.beads/issues.jsonl` | ≈5,189 records (open + closed); closed-bead history with reasons is the durable journal (historical session journals are not checked in) |
 | Cargo fuzz harnesses | 33 across two trees: 17 in top-level `fuzz/fuzz_targets/` + 16 in `crates/franken-engine/fuzz/fuzz_targets/` |
 | Benchmark suites in `benchmarks/` | `macro/`, `micro/`, `runtime_comparison/` |
 
@@ -2274,7 +2274,7 @@ The README's troubleshooting table captures the practical operator hits. For the
 
 ## Beads Workflow & Project Memory
 
-The project uses `br` (the Rust-port `beads_rust` tracker) instead of GitHub Issues for in-tree work. The full database is checked in at `.beads/issues.jsonl` (5,188 records). The SQLite mirror under `.beads/beads.db` is a derived cache.
+The project uses `br` (the Rust-port `beads_rust` tracker) instead of GitHub Issues for in-tree work. The full database is checked in at `.beads/issues.jsonl` (5,189 records). The SQLite mirror under `.beads/beads.db` is a derived cache.
 
 ### Why in-tree
 
@@ -2845,6 +2845,10 @@ These advisory readers do not establish runtime or certificate soundness, execut
 ---
 
 ## Operator verification commands
+
+To inspect a compiled program, [follow a console call through the compiler](#following-a-console-call-through-the-compiler).
+To move between recorded events or inspect a captured interpreter state,
+see [Navigating a trace with the replay debugger](#navigating-a-trace-with-the-replay-debugger).
 
 ### Unix operator tools
 
@@ -4296,6 +4300,454 @@ confirm its SHA-256 against the manifest, select the same runtime builds
 and write a fresh bundle. The [differential oracle](#differential-oracle-cross-runtime-equivalence)
 defines the reproducible result in terms of the semantic verdict.
 Durations, timestamps and the resulting bundle IDs can differ.
+
+---
+
+## Following a console call through the compiler
+
+A package review finds a call to `console.log`. Before approving it,
+you want to answer three questions. Which operation needs authority?
+What information can reach that operation? Which instructions actually
+ran? The compiler and the interpreter leave different records that let
+you investigate each question.
+
+The example uses a one-line program to keep those records readable.
+Run the blocks in order in Bash from the checkout root with `jq`,
+Python 3.10 or later and a built `frankenctl`. The examples write their
+files to a fresh directory.
+
+```bash
+set -euo pipefail
+work=$(mktemp -d)
+printf '%s\n' 'const n = 6 * 7; console.log(n);' | tee "$work/total.js"
+
+./target/release/frankenctl compile --input "$work/total.js" --goal script \
+  --trace-id total-trace --decision-id total-decision --policy-id total-policy \
+  --out "$work/total.json" | tee "$work/summary.json" |
+  jq '{source_ingestion, hashes, lowering_event_count, lowering_witness_count}'
+
+./target/release/frankenctl verify compile-artifact --input "$work/total.json" |
+  jq -e '.passed == true and .errors == [] and .policy_id == "total-policy"'
+```
+
+The compiler prints a summary and writes the artifact named by `--out`.
+The artifact contains the syntax tree, intermediate modules, parser events
+and lowering records. Keep it when a reviewer needs to trace a decision
+back to the operation that produced it.
+
+### Where each representation earns its keep
+
+| Representation | Useful question | What to inspect in `total.json` |
+|---|---|---|
+| Source ingestion | Did the parser receive the bytes I supplied? | `source_ingestion.original_source_hash`, `normalized_source_hash` and `normalization_applied` |
+| Parse event IR | Did the parser finish, and which statement did it recognize at each position? | `parse_event_ir.events` with sequence, kind, span and payload digest |
+| IR0 | What did the program mean syntactically? | `ir0.tree.body`, the script or module goal and `ir0.script_strict` |
+| IR1 | Which operations and bindings implement the statements? | `lowering.ir1.ops` and `lowering.ir1.scopes` |
+| IR2 | Which effects and capabilities does each operation require? | `lowering.ir2.ops` and `lowering.ir2_flow_proof_artifact` |
+| IR3 | Where does the interpreter take the call arguments from? | `lowering.ir3.instructions`, `constant_pool` and `function_table` |
+
+IR4 belongs to an execution. A compiler can describe both sides of
+a branch, but only a run can tell you which path the interpreter took.
+
+```bash
+jq -r '.parse_event_ir.events[] |
+       [.sequence, .kind, (.statement_index // "-"), .payload_kind] | @tsv' \
+  "$work/total.json"
+jq -r '.lowering.isomorphism_ledger[] |
+       [.pass_id, .input_op_count, .output_op_count] | @tsv' "$work/total.json"
+jq -r '.lowering.events[] | [.event, .outcome] | @tsv' "$work/total.json"
+```
+
+The two statements produce a start event, two statement events and a
+completion event. The ledger has three rows, one per transformation.
+Four successful lowering events are expected because the pipeline also
+checks information flow between the IR2 and IR3 transformations.
+The first row counts top-level statements on input. The middle rows
+count operations and the last output counts instructions. Subtracting
+the two numbers in a row tells you little about execution cost. A
+single instruction inside a loop can execute many times.
+
+### Find the effect and its proof
+
+An IR2 operation wraps an IR1 operation with an effect, a capability
+requirement when applicable and information-flow data. Select the
+operation by capability. Use its array index to join it to the static
+flow evidence. This avoids depending on a particular register number
+or a fixed position in the instruction stream.
+
+```bash
+jq '.lowering as $l |
+    $l.ir2.ops | to_entries[] | select(.value.required_capability == "console:log") |
+    .key as $i |
+    {op_index: $i,
+     input: $l.ir1.ops[$i],
+     effect: .value.effect,
+     flow: .value.flow,
+     evidence: [$l.ir2_flow_proof_artifact.proved_flows[] |
+                select(.op_index == $i)]}' "$work/total.json"
+
+jq -e '.lowering as $l |
+       [$l.ir2_flow_proof_artifact.proved_flows[] |
+        select(.capability == "console:log" and .proof_method == "StaticAnalysis") |
+        .op_index] as $indices |
+       ($indices | length) == 1 and
+       ($l.ir2.ops[$indices[0]] |
+         .required_capability == "console:log" and
+         .inner.HostCall.arg_count == 1 and
+         .flow.data_label == "Public" and
+         .flow.declassification_required == false)' "$work/total.json"
+
+jq '.lowering.ir3.instructions[] | .HostCall? |
+    select(.capability == "console:log")' "$work/total.json"
+```
+
+For this calculation the label is `Public` and the sink clearance is
+`Internal`. The static check accepts the flow without a declassification.
+The operation still requires the console capability. A policy can
+withhold the ability to call a tool even when the value is suitable
+for that destination.
+
+The IR3 call names a starting register, an argument count and a
+destination register. An argument range of `start = 6` and `count = 1`,
+for example, means the VM reads one argument from register six.
+Register numbers are local to the compiled program. A proof's
+`op_index` addresses IR2 and cannot be used as an IR3 instruction
+index. Look at `runtime_checkpoints` alongside `proved_flows` for
+programs with obligations deferred to execution.
+
+### Check the links between stages
+
+Each [IR header](crates/franken-engine/src/ir_contract.rs) carries a
+level, schema version, source label and optional predecessor hash. IR0
+has no predecessor IR. IR1 carries the digest of IR0, IR2 carries the
+digest of IR1, and IR3 carries the digest of IR2. The same 32 digest
+bytes appear in several representations.
+
+| Location | Encoding | Identifies |
+|---|---|---|
+| `source_ingestion.original_source_hash` | `sha256:` plus hexadecimal | The original input bytes |
+| `hashes.ir1` | `content:` plus hexadecimal | The canonical IR1 module |
+| `lowering.ir2.header.source_hash` | Array of 32 bytes | The IR1 module used to produce IR2 |
+| Second witness's `input_hash` and `rollback_token` | `sha256:` plus hexadecimal | The input to the IR1-to-IR2 pass |
+
+The [canonical encoder](crates/franken-engine/src/deterministic_serde.rs)
+uses type tags, length prefixes and deterministic map ordering. Lengths
+distinguish the ordered pair `("ab", "c")` from `("a", "bc")` even though
+both concatenate to `"abc"`. A writer can feed canonical bytes directly
+into SHA-256 without first building a second copy of the encoded module.
+Hashing a pretty-printed JSON fragment would include choices such as
+indentation that the canonical representation excludes.
+
+This independent check follows the links in the saved artifact. It
+also verifies the input bytes against the original file. The CLI
+verifier computes the typed module hashes themselves.
+
+```bash
+python3 - "$work" <<'PY'
+from hashlib import sha256
+import json
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1])
+artifact = json.loads((root / "total.json").read_bytes())
+source = (root / "total.js").read_bytes()
+expected = "sha256:" + sha256(source).hexdigest()
+ingestion = artifact["source_ingestion"]
+if ingestion["original_source_hash"] != expected or ingestion["normalized_source_hash"] != expected:
+    raise SystemExit("unexpected source bytes for this plain JavaScript example")
+
+lowering = artifact["lowering"]
+if artifact["ir0"]["header"]["source_hash"] is not None:
+    raise SystemExit("unexpected IR0 predecessor")
+passes = ["ir0_to_ir1", "ir1_to_ir2", "ir2_to_ir3"]
+witnesses = lowering["witnesses"]
+ledger = lowering["isomorphism_ledger"]
+for i, (name, witness, row) in enumerate(zip(passes, witnesses, ledger, strict=True)):
+    src, dst = f"ir{i}", f"ir{i + 1}"
+    parent = bytes(lowering[dst]["header"]["source_hash"])
+    left = artifact["hashes"][src].removeprefix("content:")
+    right = artifact["hashes"][dst].removeprefix("content:")
+    checks = witness["invariant_checks"]
+    if not (
+        len(parent) == 32 and parent.hex() == left
+        and witness["pass_id"] == row["pass_id"] == name
+        and witness["input_hash"] == row["input_hash"] == "sha256:" + left
+        and witness["output_hash"] == row["output_hash"] == "sha256:" + right
+        and witness["rollback_token"] == witness["input_hash"]
+        and checks and all(check["passed"] is True for check in checks)
+    ):
+        raise SystemExit(f"inconsistent pass {name}")
+    print(name, left[:12], "->", right[:12], len(checks), "checks")
+PY
+```
+
+Why check the links when each module has a digest? A module copied
+from a second compilation can arrive with a perfectly valid digest
+of its own. Its predecessor, pass witnesses and operation counts must
+also agree with this compilation. The
+[artifact verifier](crates/franken-engine/src/bin/frankenctl.rs)
+uses the parser's syntax-tree materializer, checks the IR headers and
+compares the ordered witnesses, ledger entries, flow proof identity
+and lowering events. These are consistency checks. To establish who
+produced a file or which build produced it, retain independent provenance.
+
+### What changes the digest
+
+Compile the same file with different diagnostic IDs. Then change just
+the spelling of the source path. These two experiments isolate context
+from source labels without editing the program.
+
+```bash
+./target/release/frankenctl compile --input "$work/total.js" --goal script \
+  --trace-id second-trace --decision-id second-decision --policy-id second-policy \
+  --out "$work/second.json" | jq '.hashes.ir3'
+./target/release/frankenctl compile --input "$work/./total.js" --goal script \
+  --trace-id total-trace --decision-id total-decision --policy-id total-policy \
+  --out "$work/alias.json" | jq '.hashes.ir3'
+
+jq -se '.[0] as $original | .[1] as $second | .[2] as $alias |
+  $original.hashes == $second.hashes and
+  $original.lowering.ir2_flow_proof_artifact.artifact_id !=
+    $second.lowering.ir2_flow_proof_artifact.artifact_id and
+  $original.source_ingestion == $alias.source_ingestion and
+  $original.hashes.parse_event_ir == $alias.hashes.parse_event_ir and
+  $original.hashes.ir0 != $alias.hashes.ir0 and
+  $original.hashes.ir3 != $alias.hashes.ir3' \
+  "$work/total.json" "$work/second.json" "$work/alias.json"
+```
+
+The lowering context appears in the flow proof and transformation events.
+The parser assigns its own event provenance. The source label enters the
+IR0 header, so even the extra `./` path component can affect each
+downstream digest. Preserve the argument spelling and the parse goal for
+an exact reproduction. Comparing the complete JSON files would also pick
+up the generation timestamp.
+
+### Connect the source to a run
+
+`frankenctl run` takes the JavaScript source. The
+[orchestrator](crates/franken-engine/src/execution_orchestrator.rs)
+constructs its own lowering context. For an ordinary script it uses
+`ext:` followed by the extension ID as the IR0 label. Module and CommonJS
+entries use the effective source label. This explains why a standalone
+compilation and a script run can share source bytes while the executable
+module hashes differ.
+
+```bash
+./target/release/frankenctl run --input "$work/total.js" --extension-id total-demo \
+  --out "$work/run.json" |
+  jq -e '(.console_output | map(.message)) == ["42"]'
+
+jq -e --slurpfile compiled "$work/total.json" '
+  .source_ingestion == $compiled[0].source_ingestion and
+  .replay_input.source_label == $compiled[0].source_path and
+  .ir4_witness.header.source_label == "ext:total-demo" and
+  .ir4_witness.header.source_hash == .ir4_witness.executed_ir3_hash and
+  .ir4_witness == .replay_input.unsigned_execution_content.ir4_witness' \
+  "$work/run.json"
+
+./target/release/frankenctl replay run --trace "$work/run.json" --mode strict |
+  jq -e '.complete and .ir3_hash_match and .decisions_match and
+         .unsigned_execution_content_match and .randomness_transcript_match and
+         .divergence_count == 0'
+```
+
+Use the source digest to connect the standalone compiler input to the
+run. Use the IR4 witness to identify the IR3 program executed inside
+that run. The last command checks reproduction without an external
+trust pin. For authentication, follow the
+[signed run example](#replay-the-signed-run).
+
+### Trace a TypeScript input through normalization
+
+A reviewer can have the correct source file and still be looking at
+different bytes from the ones the parser consumed. Add a type annotation
+to the same expression. Keep both source digests and inspect which
+program the run report preserves for replay.
+
+```bash
+printf '%s\n' 'const n: number = 6 * 7; console.log(n);' | tee "$work/typed.ts"
+./target/release/frankenctl compile --input "$work/typed.ts" \
+  --goal script --out "$work/typed.json" |
+  jq -e '.source_ingestion |
+    .source_language == "typescript" and .normalization_applied and
+    .original_source_hash != .normalized_source_hash and .ts_decision_count > 0'
+
+./target/release/frankenctl verify compile-artifact --input "$work/typed.json" |
+  jq -e '.passed == true and .errors == []'
+
+./target/release/frankenctl run --input "$work/typed.ts" \
+  --extension-id total-ts --out "$work/typed-run.json" |
+  jq -e --rawfile original "$work/typed.ts" --slurpfile compile "$work/typed.json" '
+    .replay_input.source == $original and
+    .source_ingestion == $compile[0].source_ingestion and
+    (.console_output | map(.message)) == ["42"]'
+
+./target/release/frankenctl replay run --trace "$work/typed-run.json" --mode strict |
+  jq -e '.complete and .ir3_hash_match and .unsigned_execution_content_match and
+         .decisions_match and .divergence_count == 0'
+```
+
+The [source preparation code](crates/franken-engine/src/ts_normalization.rs)
+records decisions made while reducing the supported TypeScript syntax
+to parser input. The original source includes `: number`. The parser sees
+the prepared program. The run preserves the original text so the replay
+path can apply preparation again. The type annotation alone supplies no
+console authority. The compiler still analyzes the effect of logging
+the value.
+
+If two reports disagree, start with the original source digest. If it
+matches, compare language selection and the normalized digest. If those
+also match, compare the parse goal, source label and the first differing
+module hash. This order helps distinguish a file selection problem from
+a normalization or lowering discrepancy.
+
+---
+
+## Navigating a trace with the replay debugger
+
+A run may execute thousands of instructions between two requests for
+outside input. If you are investigating a decision, the useful question
+can be much smaller. What did the replay engine know just before it
+consumed the next recorded event?
+
+`frankenctl replay debug` answers that question through a JSON Lines
+protocol. The [example trace](examples/05_replay_demo/sample_trace.json)
+contains a single lane-selection event at virtual time 1,000. It is a
+navigation fixture with no guest program attached. The
+[command file](examples/05_replay_demo/navigation.jsonl) reads the initial
+state, steps forward, goes back, jumps to tick one and reads the state
+again. Run this from the checkout root.
+
+```bash
+./target/release/frankenctl replay debug \
+  --trace ./examples/05_replay_demo/sample_trace.json \
+  --script ./examples/05_replay_demo/navigation.jsonl \
+  --checkpoint-interval 1 --mode strict
+```
+
+| Command | Tick after command | Virtual timestamp | Events consumed | At end |
+|---|---:|---:|---:|---|
+| `state` | 0 | 0 | 0 | false |
+| `step` | 1 | 1,000 | 1 | true |
+| `back` | 0 | 0 | 0 | false |
+| `goto` with `tick: 1` | 1 | 1,000 | 1 | true |
+| `state` | 1 | 1,000 | 1 | true |
+
+The event has sequence number zero. Tick one means that the cursor has
+consumed it. Going back restores the timestamp and replay counters too.
+A position in this trace counts **nondeterminism events**. Instruction
+indices, source lines and virtual timestamps have different units.
+
+### How a backward step works
+
+The [time travel cursor](crates/franken-engine/src/replay_time_travel.rs)
+starts with a checkpoint at tick zero. Each forward step feeds the
+recorded source and bytes to the replay engine. At multiples of the
+checkpoint interval it saves the cursor, virtual timestamp, replay
+count and divergence list in a `BTreeMap` indexed by tick.
+
+For a backward jump to `t`, the cursor takes the greatest checkpoint
+key at or below `t`, restores it and replays forward to the target.
+Suppose the interval is 64 and the current position is 200. A request
+for tick 175 restores tick 128 and consumes another 47 events. A request
+for tick 128 lands exactly on a checkpoint and needs no forward steps.
+
+After visiting `N` events sequentially with interval `k` there are
+`1 + floor(N / k)` checkpoint positions. A predecessor lookup takes
+logarithmic time in the number of checkpoints. Reaching an earlier
+position then needs at most `k - 1` forward steps. The cost of a step
+also depends on the event payload. Checkpoints include the accumulated
+divergences, so a count of checkpoint positions alone cannot predict
+memory usage. A small interval favors repeated nearby backward jumps.
+A larger interval saves checkpoints on long forward scans.
+
+### Check the replies as well as the process status
+
+The debugger reads commands from stdin when `--script` is absent. Blank
+lines and lines beginning with `#` after trimming are skipped. A rejected
+command has an `ok: false` response. The session can continue with the
+next line. Here a second forward step asks for tick two in a trace with
+just one event. The following `state` request checks that the cursor
+stayed at the end.
+
+```bash
+set -euo pipefail
+ctl="$PWD/target/release/frankenctl"
+trace=./examples/05_replay_demo/sample_trace.json
+printf '%s\n' '{"cmd":"step"}' '{"cmd":"step"}' '{"cmd":"state"}' |
+  "$ctl" replay debug --trace "$trace" --mode strict |
+  jq -se 'map(.ok) == [true,false,true] and
+          (.[1].error | contains("out of range")) and
+          .[2].payload.state.tick == 1 and
+          .[2].payload.state.at_end == true'
+```
+
+The [README smoke test](scripts/e2e/readme_cli_workflow_smoke.sh) checks
+all five replies in the navigation example. Its separate strict replay
+step uses the run report it just produced from `demo.js`. The one-event
+fixture illustrates navigation independently of that execution.
+
+### Inspect a real interpreter boundary
+
+A cursor checkpoint stores replay progress. Displaying registers and
+heap objects requires interpreter state. The
+[debugger](crates/franken-engine/src/time_travel_debugger.rs) can read
+supplied `--state-snapshots` or use `--input` to run a program with
+capture armed at a requested tick. With neither source of state,
+`inspect` returns a diagnostic.
+
+The example below produces its own trace from a short script. Keep the
+original run report. Use Python to extract the nested object so that
+large integer witness fields survive a JSON round trip exactly. The
+final command displays counts to avoid dumping the guest's heap.
+
+```bash
+set -euo pipefail
+ctl="$PWD/target/release/frankenctl"
+session=$(mktemp -d)
+printf '%s\n' 'const n = 6 * 7; console.log(n);' | tee "$session/input.js"
+"$ctl" run --input "$session/input.js" --extension-id inspect-demo \
+  --out "$session/run.json" |
+  jq -e '(.console_output | map(.message)) == ["42"]'
+
+python3 - "$session" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+directory = Path(sys.argv[1])
+run = json.loads((directory / "run.json").read_bytes())
+trace = run["replay_input"]["randomness_transcript"]
+with (directory / "events.json").open("x") as out:
+    json.dump(trace, out)
+print(run["instructions_executed"], "instructions,", len(trace["events"]), "events")
+PY
+
+printf '%s\n' '{"cmd":"state"}' '{"cmd":"inspect","tick":0}' |
+  "$ctl" replay debug --trace "$session/events.json" \
+    --input "$session/input.js" --input-goal script --mode strict |
+  jq -se 'if length == 2 and all(.[]; .ok == true) and
+             .[1].payload.snapshot.tick == 0 then
+            {cursor: .[0].payload.state,
+             registers: (.[1].payload.snapshot.registers | length),
+             heap_objects: (.[1].payload.snapshot.heap | length)}
+          else error("missing interpreter snapshot") end'
+```
+
+A deterministic calculation can print `42` while the cursor is already
+at the end at tick zero. Several instructions can share that tick. An
+inspection reports a captured instruction boundary, so it need not show
+the final value of every variable.
+
+For on-demand inspection the state producer compares the number of
+events and each ordered pair of source and value before returning the
+snapshot. This check has a precise limit. Two different programs that
+consume no recorded events both satisfy an empty event sequence. Keep
+the source digest, policy and original run report for identity checks.
+Use [authenticated strict replay](#replay-the-signed-run) when the
+question is whether a particular signed run reproduces.
 
 ---
 

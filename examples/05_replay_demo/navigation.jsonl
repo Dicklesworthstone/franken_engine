@@ -1,0 +1,5 @@
+{"cmd":"state"}
+{"cmd":"step"}
+{"cmd":"back"}
+{"cmd":"goto","tick":1}
+{"cmd":"state"}

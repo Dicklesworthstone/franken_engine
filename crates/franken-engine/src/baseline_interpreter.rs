@@ -9563,6 +9563,12 @@ impl Heap {
         else {
             return false;
         };
+        if slot.object.properties.is_shaped() {
+            return slot
+                .object
+                .properties
+                .overwrite_ordinary_slot_static_ref(prop_slot, value);
+        }
         let Some(existing) = slot.object.properties.get_ordinary_slot_mut(prop_slot) else {
             return false;
         };
@@ -9591,6 +9597,13 @@ impl Heap {
             .and_then(Option::as_deref_mut)?;
         if slot.shape_id.get() != expected_shape_id {
             return None;
+        }
+        if slot.object.properties.is_shaped() {
+            return Some(
+                slot.object
+                    .properties
+                    .overwrite_ordinary_slot_static_ref(prop_slot, value),
+            );
         }
         let Some(existing) = slot.object.properties.get_ordinary_slot_mut(prop_slot) else {
             return Some(false);
@@ -9621,6 +9634,28 @@ impl Heap {
         else {
             return Err(value);
         };
+        if slot.object.properties.is_shaped() {
+            let before = slot.object.properties.estimated_bytes();
+            slot.object
+                .properties
+                .overwrite_ordinary_slot_value(prop_slot, value)?;
+            let after = slot.object.properties.estimated_bytes();
+            if before != after && !slot.dirty.get() {
+                let slot_bytes = slot
+                    .measured_bytes
+                    .get()
+                    .saturating_sub(before)
+                    .saturating_add(after);
+                slot.measured_bytes.set(slot_bytes);
+                let total_bytes = self
+                    .measured_bytes
+                    .get()
+                    .saturating_sub(before)
+                    .saturating_add(after);
+                self.measured_bytes.set(total_bytes);
+            }
+            return Ok((before, after));
+        }
         let Some(existing) = slot.object.properties.get_ordinary_slot_mut(prop_slot) else {
             return Err(value);
         };
@@ -9685,10 +9720,20 @@ impl Heap {
                 .is_some_and(|len| elem_index < len)
             && !slot.object.properties.has_exact_only_keys()
             && slot.object.property_labels_exact_empty()
-            && let Some(existing) = slot.object.properties.get_index_mut(elem_index)
-            && overwrite_static_slot_from_ref(existing, value)
         {
-            return DenseIndexOverwrite::Written;
+            if !slot.object.properties.dense_elems.is_sparse() {
+                if slot
+                    .object
+                    .properties
+                    .overwrite_dense_index_ref_same_kind(elem_index, value)
+                {
+                    return DenseIndexOverwrite::Written;
+                }
+            } else if let Some(existing) = slot.object.properties.get_index_mut(elem_index)
+                && overwrite_static_slot_from_ref(existing, value)
+            {
+                return DenseIndexOverwrite::Written;
+            }
         }
         DenseIndexOverwrite::NeedsFallback {
             cached_dense_length: slot.object.cached_dense_length,
@@ -9725,6 +9770,12 @@ impl Heap {
             || !slot.object.property_labels_exact_empty()
         {
             return false;
+        }
+        if !slot.object.properties.dense_elems.is_sparse() {
+            return slot
+                .object
+                .properties
+                .overwrite_dense_index_ref_same_kind(elem_index, value);
         }
         let Some(existing) = slot.object.properties.get_index_mut(elem_index) else {
             return false;
@@ -9800,8 +9851,59 @@ impl Heap {
     }
 
     /// Insert a brand-new well-formed own data property onto an existing plain
-    /// object using an IC-shared `Arc<String>` key, avoiding per-object heap
-    /// `String` allocation while staying in `KeyedValues::Small`.
+    /// object using an immutable shared `Arc<ShapeDescriptor>` (`8 B/prop`),
+    /// updating `measured_bytes` incrementally with exact O(1) delta and
+    /// transitioning `shape_id` to `to_shape_id`. Returns `Ok(added_bytes)` on
+    /// success or `Err(value)` if incompatible.
+    #[inline]
+    pub(super) fn insert_plain_property_shaped_with_delta(
+        &mut self,
+        index: usize,
+        next_shape: Arc<dense_elems::ShapeDescriptor>,
+        value: Value,
+        expected_slot: usize,
+        to_shape_id: u32,
+    ) -> Result<u64, Value> {
+        let Some(slot) = self
+            .chunks
+            .get_mut(index / HEAP_CHUNK_SLOTS)
+            .and_then(Option::as_mut)
+            .and_then(|chunk| chunk.slots.get_mut(index % HEAP_CHUNK_SLOTS))
+            .and_then(Option::as_deref_mut)
+        else {
+            return Err(value);
+        };
+        let before = slot.object.properties.estimated_bytes();
+        let inserted_slot = slot.object.properties.push_shaped_slot(next_shape, value)?;
+        let after = slot.object.properties.estimated_bytes();
+        let delta = after.saturating_sub(before);
+        if before != after && !slot.dirty.get() {
+            let slot_bytes = slot
+                .measured_bytes
+                .get()
+                .saturating_sub(before)
+                .saturating_add(after);
+            slot.measured_bytes.set(slot_bytes);
+            let total_bytes = self
+                .measured_bytes
+                .get()
+                .saturating_sub(before)
+                .saturating_add(after);
+            self.measured_bytes.set(total_bytes);
+        }
+        let next_shape_id = if inserted_slot == expected_slot {
+            to_shape_id
+        } else {
+            shape_ic::SHAPE_ID_UNVERIFIED
+        };
+        slot.dense_moves_plain.set(None);
+        slot.shape_id.set(next_shape_id);
+        Ok(delta)
+    }
+
+    /// Insert a brand-new well-formed own data property onto an existing plain
+    /// object using an IC-shared `Arc<String>` key (or shared `ShapeDescriptor`
+    /// when `to_descriptor` is provided), updating `measured_bytes` accurately.
     #[inline]
     pub(super) fn insert_plain_property_shared_with_delta(
         &mut self,
@@ -9821,6 +9923,7 @@ impl Heap {
         else {
             return false;
         };
+        let before = slot.object.properties.estimated_bytes();
         let next_shape = if to_shape_id != shape_ic::SHAPE_ID_UNVERIFIED {
             let inserted_slot = slot
                 .object
@@ -9837,10 +9940,20 @@ impl Heap {
                 .insert(Arc::unwrap_or_clone(key), value);
             shape_ic::SHAPE_ID_UNVERIFIED
         };
-        if !slot.dirty.get() {
-            let slot_bytes = slot.measured_bytes.get().saturating_add(new_entry_bytes);
+        let after = slot.object.properties.estimated_bytes();
+        let _ = new_entry_bytes;
+        if before != after && !slot.dirty.get() {
+            let slot_bytes = slot
+                .measured_bytes
+                .get()
+                .saturating_sub(before)
+                .saturating_add(after);
             slot.measured_bytes.set(slot_bytes);
-            let total_bytes = self.measured_bytes.get().saturating_add(new_entry_bytes);
+            let total_bytes = self
+                .measured_bytes
+                .get()
+                .saturating_sub(before)
+                .saturating_add(after);
             self.measured_bytes.set(total_bytes);
         }
         slot.dense_moves_plain.set(None);
@@ -9849,16 +9962,16 @@ impl Heap {
     }
 
     /// Append a new element at `elem_index == cached_dense_length` on a plain
-    /// extensible dense array, updating `length`, `cached_dense_length`, and
-    /// `measured_bytes` incrementally while preserving `shape_id`.
+    /// extensible dense array, enforcing `max_delta_bytes` BEFORE mutation and
+    /// returning the exact `DenseElems` byte delta (`4` bytes for `PackedSmi`!).
     #[inline]
     pub(super) fn append_plain_dense_index(
         &mut self,
         index: usize,
         elem_index: u32,
         value: Value,
-        new_entry_bytes: u64,
-    ) -> Result<(), Value> {
+        max_delta_bytes: u64,
+    ) -> Result<u64, Value> {
         if elem_index >= u32::MAX - 1 || matches!(value, Value::Symbol(_) | Value::Accessor { .. })
         {
             return Err(value);
@@ -9881,51 +9994,75 @@ impl Heap {
             || slot.object.properties.has_exact_only_keys()
             || !slot.object.property_labels_exact_empty()
             || !slot.object.all_property_attributes_writable()
-            || slot.object.properties.get_index(elem_index).is_some()
+            || slot.object.properties.get_index_value(elem_index).is_some()
         {
             return Err(value);
         }
         let len_at_slot0 = slot.object.properties.ordinary_key_at_slot(0) == Some("length");
-        let len_val = if len_at_slot0 {
-            slot.object.properties.get_ordinary_slot(0)
+        let len_cur = if len_at_slot0 {
+            slot.object.properties.get_ordinary_slot_int(0)
         } else {
-            slot.object.properties.get("length")
+            slot.object.properties.get_ordinary_int("length")
         };
-        if !matches!(len_val, Some(Value::Int(cur)) if *cur == i64::from(elem_index)) {
+        if len_cur != Some(i64::from(elem_index)) {
             return Err(value);
         }
+        let predicted_delta = slot
+            .object
+            .properties
+            .predict_dense_push_delta(&value, false)
+            .unwrap_or_else(|| {
+                estimate_index_property_entry_bytes(
+                    elem_index,
+                    InterpreterCore::estimate_value_bytes(&value),
+                )
+            });
+        if predicted_delta > max_delta_bytes {
+            return Err(value);
+        }
+        let before = slot.object.properties.estimated_bytes();
         let next_len = elem_index + 1;
         slot.object.properties.insert_index(elem_index, value);
         if len_at_slot0 {
-            if let Some(len_slot) = slot.object.properties.get_ordinary_slot_mut(0) {
-                *len_slot = Value::Int(i64::from(next_len));
-            }
+            let _ = slot
+                .object
+                .properties
+                .set_ordinary_slot_int(0, i64::from(next_len));
         } else if let Some(len_slot) = slot.object.properties.get_mut("length") {
             *len_slot = Value::Int(i64::from(next_len));
         }
         slot.object.cached_dense_length = Some(next_len);
-        if !slot.dirty.get() {
-            let slot_bytes = slot.measured_bytes.get().saturating_add(new_entry_bytes);
+        let after = slot.object.properties.estimated_bytes();
+        let added_bytes = after.saturating_sub(before);
+        if before != after && !slot.dirty.get() {
+            let slot_bytes = slot
+                .measured_bytes
+                .get()
+                .saturating_sub(before)
+                .saturating_add(after);
             slot.measured_bytes.set(slot_bytes);
-            let total_bytes = self.measured_bytes.get().saturating_add(new_entry_bytes);
+            let total_bytes = self
+                .measured_bytes
+                .get()
+                .saturating_sub(before)
+                .saturating_add(after);
             self.measured_bytes.set(total_bytes);
         }
-        Ok(())
+        Ok(added_bytes)
     }
 
     /// Append a new element at `elem_index == cached_dense_length` on a plain
     /// extensible dense array, also handling a brand-new `[]` (`elem_index == 0`
-    /// where `"length"` has not yet been materialized). Returns the exact heap
-    /// bytes added (`entry_bytes`, or `entry_bytes + length_entry_bytes` when
-    /// `"length"` was initialized).
+    /// where `"length"` has not yet been materialized). Enforces `max_delta_bytes`
+    /// BEFORE mutation and returns exact `DenseElems` + shaped `"length"` byte delta.
     #[inline]
     pub(super) fn append_plain_dense_index_or_init(
         &mut self,
         index: usize,
         elem_index: u32,
         value: Value,
-        entry_bytes: u64,
-        length_entry_bytes: u64,
+        max_delta_bytes: u64,
+        dense_length_desc: Option<Arc<dense_elems::ShapeDescriptor>>,
         array_shapes: (u32, u32),
     ) -> Result<u64, Value> {
         let (empty_array_shape_id, dense_array_shape_id) = array_shapes;
@@ -9951,33 +10088,55 @@ impl Heap {
             || slot.object.properties.has_exact_only_keys()
             || !slot.object.property_labels_exact_empty()
             || !slot.object.all_property_attributes_writable()
-            || slot.object.properties.get_index(elem_index).is_some()
+            || slot.object.properties.get_index_value(elem_index).is_some()
         {
             return Err(value);
         }
         let (needs_length_init, len_at_slot0) =
             if slot.object.properties.ordinary_key_at_slot(0) == Some("length") {
-                match slot.object.properties.get_ordinary_slot(0) {
-                    Some(Value::Int(cur)) if *cur == i64::from(elem_index) => (false, true),
-                    _ => return Err(value),
+                if slot.object.properties.get_ordinary_slot_int(0) == Some(i64::from(elem_index)) {
+                    (false, true)
+                } else {
+                    return Err(value);
                 }
             } else if elem_index == 0 && slot.object.properties.ordinary_len() == 0 {
                 (true, false)
             } else {
-                match slot.object.properties.get("length") {
-                    Some(Value::Int(cur)) if *cur == i64::from(elem_index) => (false, false),
-                    None if elem_index == 0 => (true, false),
+                match slot.object.properties.get_ordinary_int("length") {
+                    Some(cur) if cur == i64::from(elem_index) => (false, false),
+                    None if elem_index == 0 && !slot.object.properties.contains_key("length") => {
+                        (true, false)
+                    }
                     _ => return Err(value),
                 }
             };
+        let predicted_delta = slot
+            .object
+            .properties
+            .predict_dense_push_delta(&value, needs_length_init)
+            .unwrap_or_else(|| {
+                let elem_b = estimate_index_property_entry_bytes(
+                    elem_index,
+                    InterpreterCore::estimate_value_bytes(&value),
+                );
+                if needs_length_init {
+                    elem_b.saturating_add(8)
+                } else {
+                    elem_b
+                }
+            });
+        if predicted_delta > max_delta_bytes {
+            return Err(value);
+        }
+        let before = slot.object.properties.estimated_bytes();
         let next_len = elem_index + 1;
         slot.object.properties.insert_index(elem_index, value);
-        let added_bytes = if needs_length_init {
+        if needs_length_init {
             let prev_shape = slot.shape_id.get();
-            let inserted_slot = slot.object.properties.insert_new_ordinary_static_unchecked(
-                static_length_key(),
-                Value::Int(i64::from(next_len)),
-            );
+            let inserted_slot = slot
+                .object
+                .properties
+                .init_array_length_shaped(next_len, dense_length_desc);
             let next_shape = if prev_shape != shape_ic::SHAPE_ID_UNVERIFIED
                 && prev_shape == empty_array_shape_id
                 && inserted_slot == 0
@@ -9988,22 +10147,29 @@ impl Heap {
                 shape_ic::SHAPE_ID_UNVERIFIED
             };
             slot.shape_id.set(next_shape);
-            entry_bytes.saturating_add(length_entry_bytes)
-        } else {
-            if len_at_slot0 {
-                if let Some(len_slot) = slot.object.properties.get_ordinary_slot_mut(0) {
-                    *len_slot = Value::Int(i64::from(next_len));
-                }
-            } else if let Some(len_slot) = slot.object.properties.get_mut("length") {
-                *len_slot = Value::Int(i64::from(next_len));
-            }
-            entry_bytes
-        };
+        } else if len_at_slot0 {
+            let _ = slot
+                .object
+                .properties
+                .set_ordinary_slot_int(0, i64::from(next_len));
+        } else if let Some(len_slot) = slot.object.properties.get_mut("length") {
+            *len_slot = Value::Int(i64::from(next_len));
+        }
         slot.object.cached_dense_length = Some(next_len);
-        if !slot.dirty.get() {
-            let slot_bytes = slot.measured_bytes.get().saturating_add(added_bytes);
+        let after = slot.object.properties.estimated_bytes();
+        let added_bytes = after.saturating_sub(before);
+        if before != after && !slot.dirty.get() {
+            let slot_bytes = slot
+                .measured_bytes
+                .get()
+                .saturating_sub(before)
+                .saturating_add(after);
             slot.measured_bytes.set(slot_bytes);
-            let total_bytes = self.measured_bytes.get().saturating_add(added_bytes);
+            let total_bytes = self
+                .measured_bytes
+                .get()
+                .saturating_sub(before)
+                .saturating_add(after);
             self.measured_bytes.set(total_bytes);
         }
         Ok(added_bytes)
@@ -10030,7 +10196,7 @@ impl Heap {
             || slot.object.cached_dense_length != Some(expected_len)
             || slot.object.properties.has_exact_only_keys()
             || !slot.object.property_labels_exact_empty()
-            || slot.object.properties.get_index(expected_len).is_some()
+            || slot.object.properties.get_index_value(expected_len).is_some()
             || !slot.object.property_attributes().is_none_or(|attrs| {
                 attrs.iter().all(|(k, attrs)| {
                     if k.as_str() == Some("length") {
@@ -10044,46 +10210,52 @@ impl Heap {
             return None;
         }
         let len_at_slot0 = slot.object.properties.ordinary_key_at_slot(0) == Some("length");
-        let len_val = if len_at_slot0 {
-            slot.object.properties.get_ordinary_slot(0)
+        let len_cur = if len_at_slot0 {
+            slot.object.properties.get_ordinary_slot_int(0)
         } else {
-            slot.object.properties.get("length")
+            slot.object.properties.get_ordinary_int("length")
         };
-        if !matches!(len_val, Some(Value::Int(cur)) if *cur == i64::from(expected_len)) {
+        if len_cur != Some(i64::from(expected_len)) {
             return None;
         }
         if matches!(
-            slot.object.properties.get_index(last_index),
+            slot.object.properties.get_index_value(last_index),
             None | Some(Value::Accessor { .. })
         ) {
             return None;
         }
+        let before = slot.object.properties.estimated_bytes();
         let popped = slot.object.properties.remove_index(last_index)?;
         if len_at_slot0 {
-            if let Some(len_slot) = slot.object.properties.get_ordinary_slot_mut(0) {
-                *len_slot = Value::Int(i64::from(last_index));
-            }
+            let _ = slot
+                .object
+                .properties
+                .set_ordinary_slot_int(0, i64::from(last_index));
         } else if let Some(len_slot) = slot.object.properties.get_mut("length") {
             *len_slot = Value::Int(i64::from(last_index));
         }
         slot.object.cached_dense_length = Some(last_index);
-        let removed_bytes = estimate_index_property_entry_bytes(
-            last_index,
-            InterpreterCore::estimate_value_bytes(&popped),
-        );
-        if !slot.dirty.get() {
-            let slot_bytes = slot.measured_bytes.get().saturating_sub(removed_bytes);
+        let after = slot.object.properties.estimated_bytes();
+        let removed_bytes = before.saturating_sub(after);
+        if before != after && !slot.dirty.get() {
+            let slot_bytes = slot
+                .measured_bytes
+                .get()
+                .saturating_sub(before)
+                .saturating_add(after);
             slot.measured_bytes.set(slot_bytes);
-            let total_bytes = self.measured_bytes.get().saturating_sub(removed_bytes);
+            let total_bytes = self
+                .measured_bytes
+                .get()
+                .saturating_sub(before)
+                .saturating_add(after);
             self.measured_bytes.set(total_bytes);
         }
         Some((popped, removed_bytes))
     }
 
-    /// Shift the head element off a plain dense array (`len >= 1`), moving
-    /// remaining values down one slot via `OrderedStringMap::shift_dense_index_values`,
-    /// updating `length`, `cached_dense_length`, and `measured_bytes`
-    /// incrementally while preserving `shape_id` and `dense_moves_plain`.
+    /// Shift the head element off a plain dense array (`len >= 1`), updating
+    /// `length`, `cached_dense_length`, and `measured_bytes` incrementally.
     #[inline]
     pub(super) fn shift_plain_dense_index(
         &mut self,
@@ -10102,7 +10274,7 @@ impl Heap {
             || slot.object.cached_dense_length != Some(len)
             || slot.object.properties.has_exact_only_keys()
             || !slot.object.property_labels_exact_empty()
-            || slot.object.properties.get_index(len).is_some()
+            || slot.object.properties.get_index_value(len).is_some()
             || !slot.object.property_attributes().is_none_or(|attrs| {
                 attrs.iter().all(|(k, attrs)| {
                     if k.as_str() == Some("length") {
@@ -10116,59 +10288,74 @@ impl Heap {
             return None;
         }
         let len_at_slot0 = slot.object.properties.ordinary_key_at_slot(0) == Some("length");
-        let len_val = if len_at_slot0 {
-            slot.object.properties.get_ordinary_slot(0)
+        let len_cur = if len_at_slot0 {
+            slot.object.properties.get_ordinary_slot_int(0)
         } else {
-            slot.object.properties.get("length")
+            slot.object.properties.get_ordinary_int("length")
         };
-        if !matches!(len_val, Some(Value::Int(cur)) if *cur == i64::from(len)) {
+        if len_cur != Some(i64::from(len)) {
             return None;
         }
         if slot.dense_moves_plain.get() != Some(true) {
-            let all_plain = (0..len).all(|i| {
-                slot.object
-                    .properties
-                    .get_index(i)
-                    .is_some_and(|v| !matches!(v, Value::Accessor { .. }))
-            });
+            // Dense PackedSmi/PackedF64/PackedVal arrays never contain Accessor values!
+            let all_plain = if !slot.object.properties.dense_elems.is_sparse()
+                && slot.object.properties.dense_elems.dense_len() == len as usize
+            {
+                true
+            } else {
+                (0..len).all(|i| {
+                    slot.object
+                        .properties
+                        .get_index_value(i)
+                        .is_some_and(|v| !matches!(v, Value::Accessor { .. }))
+                })
+            };
             if !all_plain {
                 slot.dense_moves_plain.set(Some(false));
                 return None;
             }
             slot.dense_moves_plain.set(Some(true));
         }
+        let before = slot.object.properties.estimated_bytes();
         let shifted = slot.object.properties.shift_dense_index_values(len)?;
         if len_at_slot0 {
-            if let Some(len_slot) = slot.object.properties.get_ordinary_slot_mut(0) {
-                *len_slot = Value::Int(i64::from(last_index));
-            }
+            let _ = slot
+                .object
+                .properties
+                .set_ordinary_slot_int(0, i64::from(last_index));
         } else if let Some(len_slot) = slot.object.properties.get_mut("length") {
             *len_slot = Value::Int(i64::from(last_index));
         }
         slot.object.cached_dense_length = Some(last_index);
-        let removed_bytes = estimate_index_property_entry_bytes(
-            last_index,
-            InterpreterCore::estimate_value_bytes(&shifted),
-        );
-        if !slot.dirty.get() {
-            let slot_bytes = slot.measured_bytes.get().saturating_sub(removed_bytes);
+        let after = slot.object.properties.estimated_bytes();
+        let removed_bytes = before.saturating_sub(after);
+        if before != after && !slot.dirty.get() {
+            let slot_bytes = slot
+                .measured_bytes
+                .get()
+                .saturating_sub(before)
+                .saturating_add(after);
             slot.measured_bytes.set(slot_bytes);
-            let total_bytes = self.measured_bytes.get().saturating_sub(removed_bytes);
+            let total_bytes = self
+                .measured_bytes
+                .get()
+                .saturating_sub(before)
+                .saturating_add(after);
             self.measured_bytes.set(total_bytes);
         }
         Some((shifted, removed_bytes))
     }
 
     /// Append an index directly into a freshly allocated JSON.parse array
-    /// without formatting a string key or updating `"length"` until array close.
+    /// (`DenseElems` `4 B/elem` for ints, `8 B/elem` for floats/mixed), returning
+    /// the exact `(old_bytes, new_bytes)` delta.
     #[inline]
     pub(super) fn json_insert_plain_array_index(
         &mut self,
         index: usize,
         elem_index: u32,
         value: Value,
-        entry_bytes: u64,
-    ) -> Result<(), Value> {
+    ) -> Result<(u64, u64), Value> {
         if elem_index >= u32::MAX - 1 || matches!(value, Value::Symbol(_) | Value::Accessor { .. })
         {
             return Err(value);
@@ -10185,58 +10372,86 @@ impl Heap {
         if !slot.object.is_array || slot.object.is_frozen {
             return Err(value);
         }
+        let before = slot.object.properties.estimated_bytes();
         slot.object.properties.insert_index(elem_index, value);
-        if !slot.dirty.get() {
-            let slot_bytes = slot.measured_bytes.get().saturating_add(entry_bytes);
+        let after = slot.object.properties.estimated_bytes();
+        if before != after && !slot.dirty.get() {
+            let slot_bytes = slot
+                .measured_bytes
+                .get()
+                .saturating_sub(before)
+                .saturating_add(after);
             slot.measured_bytes.set(slot_bytes);
-            let total_bytes = self.measured_bytes.get().saturating_add(entry_bytes);
+            let total_bytes = self
+                .measured_bytes
+                .get()
+                .saturating_sub(before)
+                .saturating_add(after);
             self.measured_bytes.set(total_bytes);
         }
-        Ok(())
+        Ok((before, after))
     }
 
-    /// Finalize `"length"` and `cached_dense_length` on a freshly parsed JSON array.
+    /// Finalize `"length"` and `cached_dense_length` on a freshly parsed JSON array,
+    /// returning exact added bytes.
     #[inline]
     pub(super) fn json_finalize_plain_array_len(
         &mut self,
         index: usize,
         len: u32,
-        length_entry_bytes: u64,
-    ) -> bool {
-        let Some(slot) = self
+        dense_length_desc: Option<Arc<dense_elems::ShapeDescriptor>>,
+        dense_array_shape_id: u32,
+    ) -> Option<u64> {
+        let slot = self
             .chunks
             .get_mut(index / HEAP_CHUNK_SLOTS)
             .and_then(Option::as_mut)
             .and_then(|chunk| chunk.slots.get_mut(index % HEAP_CHUNK_SLOTS))
-            .and_then(Option::as_deref_mut)
-        else {
-            return false;
-        };
-        if !slot.object.is_array || slot.object.properties.get("length").is_some() {
-            return false;
+            .and_then(Option::as_deref_mut)?;
+        if !slot.object.is_array || slot.object.properties.contains_key("length") {
+            return None;
         }
-        slot.object
+        let before = slot.object.properties.estimated_bytes();
+        let inserted = slot
+            .object
             .properties
-            .insert_new_ordinary_static_unchecked(static_length_key(), Value::Int(i64::from(len)));
+            .init_array_length_shaped(len, dense_length_desc);
         slot.object.cached_dense_length = Some(len);
-        slot.shape_id.set(shape_ic::SHAPE_ID_UNVERIFIED);
-        if !slot.dirty.get() {
-            let slot_bytes = slot.measured_bytes.get().saturating_add(length_entry_bytes);
+        let next_shape = if inserted == 0 && dense_array_shape_id != shape_ic::SHAPE_ID_UNVERIFIED {
+            dense_array_shape_id
+        } else {
+            shape_ic::SHAPE_ID_UNVERIFIED
+        };
+        slot.shape_id.set(next_shape);
+        let after = slot.object.properties.estimated_bytes();
+        let delta = after.saturating_sub(before);
+        if before != after && !slot.dirty.get() {
+            let slot_bytes = slot
+                .measured_bytes
+                .get()
+                .saturating_sub(before)
+                .saturating_add(after);
             slot.measured_bytes.set(slot_bytes);
-            let total_bytes = self.measured_bytes.get().saturating_add(length_entry_bytes);
+            let total_bytes = self
+                .measured_bytes
+                .get()
+                .saturating_sub(before)
+                .saturating_add(after);
             self.measured_bytes.set(total_bytes);
         }
-        true
+        Some(delta)
     }
 
     /// Insert or overwrite a plain string property on a freshly parsed JSON
-    /// object in Public context, returning the `(old_bytes, new_bytes)` delta.
+    /// object in Public context using `ShapeTransitionTree` (`8 B/prop`),
+    /// returning the exact `(old_bytes, new_bytes)` delta.
     #[inline]
     pub(super) fn json_insert_plain_object_property(
         &mut self,
         index: usize,
         key: String,
         value: Value,
+        shape_table: &mut shape_ic::ShapeTable,
     ) -> Result<(u64, u64), Value> {
         if key == "__proto__" || matches!(value, Value::Symbol(_) | Value::Accessor { .. }) {
             return Err(value);
@@ -10253,29 +10468,67 @@ impl Heap {
         if slot.object.is_array || slot.object.is_frozen {
             return Err(value);
         }
-        let new_val_bytes = InterpreterCore::estimate_value_bytes(&value);
-        let new_entry_bytes = InterpreterCore::estimate_property_entry_bytes(&key, &value);
-        let (old_bytes, new_bytes) = if let Some(prev) = slot.object.properties.insert(key, value) {
-            (InterpreterCore::estimate_value_bytes(&prev), new_val_bytes)
+        let before = slot.object.properties.estimated_bytes();
+        if let Some(existing_slot) = slot.object.properties.ordinary_slot_of(&key) {
+            if let Err(v) = slot
+                .object
+                .properties
+                .overwrite_ordinary_slot_value(existing_slot, value)
+            {
+                slot.object.properties.insert(key, v);
+                slot.shape_id.set(shape_ic::SHAPE_ID_UNVERIFIED);
+            }
+        } else if canonical_array_index(&key).is_none()
+            && (slot.object.properties.is_plain_empty() || slot.object.properties.is_shaped())
+        {
+            let cur_shape = if slot.shape_id.get() != shape_ic::SHAPE_ID_UNVERIFIED {
+                slot.shape_id.get()
+            } else if slot.object.properties.is_plain_empty() {
+                shape_table.empty_plain_shape_id()
+            } else {
+                shape_ic::SHAPE_ID_UNVERIFIED
+            };
+            if let Some((to_id, to_desc, expected_slot)) = shape_table.transition_add_property(
+                cur_shape,
+                &key,
+                dense_elems::SHAPE_FLAG_DEFAULT_DATA,
+            ) {
+                match slot.object.properties.push_shaped_slot(to_desc, value) {
+                    Ok(actual_slot) if actual_slot == expected_slot => {
+                        slot.shape_id.set(to_id);
+                    }
+                    Ok(_) => {
+                        slot.shape_id.set(shape_ic::SHAPE_ID_UNVERIFIED);
+                    }
+                    Err(v) => {
+                        slot.object.properties.insert(key, v);
+                        slot.shape_id.set(shape_ic::SHAPE_ID_UNVERIFIED);
+                    }
+                }
+            } else {
+                slot.object.properties.insert(key, value);
+                slot.shape_id.set(shape_ic::SHAPE_ID_UNVERIFIED);
+            }
         } else {
+            slot.object.properties.insert(key, value);
             slot.shape_id.set(shape_ic::SHAPE_ID_UNVERIFIED);
-            (0, new_entry_bytes)
-        };
-        if old_bytes != new_bytes && !slot.dirty.get() {
+        }
+        let after = slot.object.properties.estimated_bytes();
+        if before != after && !slot.dirty.get() {
             let slot_bytes = slot
                 .measured_bytes
                 .get()
-                .saturating_sub(old_bytes)
-                .saturating_add(new_bytes);
+                .saturating_sub(before)
+                .saturating_add(after);
             slot.measured_bytes.set(slot_bytes);
             let total_bytes = self
                 .measured_bytes
                 .get()
-                .saturating_sub(old_bytes)
-                .saturating_add(new_bytes);
+                .saturating_sub(before)
+                .saturating_add(after);
             self.measured_bytes.set(total_bytes);
         }
-        Ok((old_bytes, new_bytes))
+        Ok((before, after))
     }
 }
 
@@ -11052,8 +11305,10 @@ impl HeapObjectRare {
 /// allocator bin instead of the 512-byte bin; bd-9vouw.464, bd-perf-v8-qjs-gap-closure-e3bf8.6).
 #[derive(Debug, Clone, Default)]
 pub struct HeapObject {
-    /// Data properties in ECMAScript own-key order with deterministic lookup.
-    pub properties: OrderedStringMap<Value>,
+    /// Data properties in ECMAScript own-key order backed by monotone `DenseElems`
+    /// (`4 B/elem` `PackedSmi`, `8 B/elem` `PackedF64`/`PackedVal`) and hash-consed
+    /// out-of-line `ShapeSlots` (`8 B/prop`).
+    pub properties: ObjectProperties,
     /// Prototype link used by membership operators and constructor instances.
     pub prototype: Option<ObjectId>,
     /// Constructor function index that allocated this object via `Construct`.
@@ -12090,7 +12345,7 @@ impl<'de> Deserialize<'de> for HeapObject {
         };
         let rare = (!rare_data.is_empty()).then(|| Box::new(rare_data));
         let mut object = Self {
-            properties: wire.properties,
+            properties: ObjectProperties::from(wire.properties),
             prototype: wire.prototype,
             constructor_function: wire.constructor_function,
             is_array: wire.is_array,
@@ -12367,17 +12622,13 @@ fn validate_heap_symbol_references(
 impl HeapObject {
     #[inline(always)]
     fn new_plain_empty(
-        ordinary_cap: usize,
+        _ordinary_cap: usize,
         prototype: Option<ObjectId>,
         constructor_function: Option<u32>,
         is_array: bool,
     ) -> Self {
         Self {
-            properties: if ordinary_cap > 0 {
-                OrderedStringMap::with_ordinary_capacity(ordinary_cap)
-            } else {
-                OrderedStringMap::new()
-            },
+            properties: ObjectProperties::new(),
             prototype,
             constructor_function,
             is_derived_constructor: false,
@@ -20067,9 +20318,13 @@ mod core_streams_and_ifc;
 mod crypto_signatures;
 mod lane_router;
 mod shape_ic;
+mod dense_elems;
 mod tagged_val;
 
+pub use dense_elems::{DenseElementKind, DenseElems, ObjectProperties, ShapeDescriptor};
 pub use tagged_val::{CANONICAL_NAN_BITS, RegisterTaintBitset, TaggedVal, TaggedValArena};
+
+const _: () = assert!(std::mem::size_of::<HeapObject>() <= 176);
 
 #[allow(unused_imports)]
 use lane_router::*;

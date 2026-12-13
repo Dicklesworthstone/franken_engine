@@ -35,7 +35,6 @@ impl InterpreterCore {
             self.json_charge_work()?;
         }
         let mut pos = 0usize;
-        let length_entry_bytes = Self::estimate_property_entry_bytes("length", &Value::Int(0));
         let max_mem = self.config.max_total_memory_bytes;
 
         enum AsciiContainer {
@@ -81,19 +80,24 @@ impl InterpreterCore {
                         if bytes.get(pos) == Some(&end) {
                             pos += 1;
                             if array {
-                                let next_mem = self
-                                    .estimated_memory_bytes
-                                    .saturating_add(length_entry_bytes);
-                                if self.memory_request_exceeds_budget(next_mem, max_mem)
-                                    || !self.heap.value.json_finalize_plain_array_len(
-                                        object.0 as usize,
-                                        0,
-                                        length_entry_bytes,
-                                    )
-                                {
+                                let dense_len_desc =
+                                    self.shape_table.dense_array_with_length_descriptor();
+                                let dense_arr_shape =
+                                    self.shape_table.dense_array_with_length_shape_id();
+                                let next_mem = self.estimated_memory_bytes.saturating_add(8);
+                                if self.memory_request_exceeds_budget(next_mem, max_mem) {
                                     return Ok(None);
                                 }
-                                self.estimated_memory_bytes = next_mem;
+                                let Some(added) = self.heap.value.json_finalize_plain_array_len(
+                                    object.0 as usize,
+                                    0,
+                                    dense_len_desc,
+                                    dense_arr_shape,
+                                ) else {
+                                    return Ok(None);
+                                };
+                                self.estimated_memory_bytes =
+                                    self.estimated_memory_bytes.saturating_add(added);
                             }
                             Value::Object(object)
                         } else {
@@ -171,28 +175,32 @@ impl InterpreterCore {
                     let (object, end) = match frame {
                         AsciiContainer::Array { object, length } => {
                             let idx = *length;
-                            let entry_bytes = estimate_index_property_entry_bytes(
-                                idx,
-                                Self::estimate_value_bytes(&value),
-                            );
-                            let next_mem = self.estimated_memory_bytes.saturating_add(entry_bytes);
+                            let predicted_delta = self
+                                .heap
+                                .get(object.0 as usize)
+                                .and_then(|obj| obj.properties.predict_dense_push_delta(&value, false))
+                                .unwrap_or_else(|| {
+                                    estimate_index_property_entry_bytes(
+                                        idx,
+                                        Self::estimate_value_bytes(&value),
+                                    )
+                                });
+                            let next_mem =
+                                self.estimated_memory_bytes.saturating_add(predicted_delta);
                             if self.memory_request_exceeds_budget(next_mem, max_mem) {
                                 return Ok(None);
                             }
-                            if self
+                            let Ok((old_bytes, new_bytes)) = self
                                 .heap
                                 .value
-                                .json_insert_plain_array_index(
-                                    object.0 as usize,
-                                    idx,
-                                    value,
-                                    entry_bytes,
-                                )
-                                .is_err()
-                            {
+                                .json_insert_plain_array_index(object.0 as usize, idx, value)
+                            else {
                                 return Ok(None);
-                            }
-                            self.estimated_memory_bytes = next_mem;
+                            };
+                            self.estimated_memory_bytes = self
+                                .estimated_memory_bytes
+                                .saturating_sub(old_bytes)
+                                .saturating_add(new_bytes);
                             let Some(next_len) = idx.checked_add(1) else {
                                 return Ok(None);
                             };
@@ -201,22 +209,36 @@ impl InterpreterCore {
                         }
                         AsciiContainer::Object { object, key } => {
                             let key = key.take().expect("unfinished ASCII JSON member key");
-                            let entry_bytes = Self::estimate_property_entry_bytes(&key, &value);
-                            let check_mem = self.estimated_memory_bytes.saturating_add(entry_bytes);
+                            let val_bytes = Self::estimate_value_bytes(&value);
+                            let est_delta = 8u64.saturating_add(if val_bytes > 0 {
+                                32u64.saturating_add(val_bytes)
+                            } else {
+                                0
+                            });
+                            let check_mem = self.estimated_memory_bytes.saturating_add(est_delta);
                             if self.memory_request_exceeds_budget(check_mem, max_mem) {
                                 return Ok(None);
                             }
                             let Ok((old_bytes, new_bytes)) = self
                                 .heap
                                 .value
-                                .json_insert_plain_object_property(object.0 as usize, key, value)
+                                .json_insert_plain_object_property(
+                                    object.0 as usize,
+                                    key,
+                                    value,
+                                    &mut self.shape_table,
+                                )
                             else {
                                 return Ok(None);
                             };
-                            self.estimated_memory_bytes = self
+                            let next_mem = self
                                 .estimated_memory_bytes
                                 .saturating_sub(old_bytes)
                                 .saturating_add(new_bytes);
+                            self.estimated_memory_bytes = next_mem;
+                            if self.memory_request_exceeds_budget(next_mem, max_mem) {
+                                return Ok(None);
+                            }
                             (*object, b'}')
                         }
                     };
@@ -242,19 +264,24 @@ impl InterpreterCore {
                         Some(&b) if b == end => {
                             pos += 1;
                             if let AsciiContainer::Array { length, .. } = frame {
-                                let next_mem = self
-                                    .estimated_memory_bytes
-                                    .saturating_add(length_entry_bytes);
-                                if self.memory_request_exceeds_budget(next_mem, max_mem)
-                                    || !self.heap.value.json_finalize_plain_array_len(
-                                        object.0 as usize,
-                                        *length,
-                                        length_entry_bytes,
-                                    )
-                                {
+                                let dense_len_desc =
+                                    self.shape_table.dense_array_with_length_descriptor();
+                                let dense_arr_shape =
+                                    self.shape_table.dense_array_with_length_shape_id();
+                                let next_mem = self.estimated_memory_bytes.saturating_add(8);
+                                if self.memory_request_exceeds_budget(next_mem, max_mem) {
                                     return Ok(None);
                                 }
-                                self.estimated_memory_bytes = next_mem;
+                                let Some(added) = self.heap.value.json_finalize_plain_array_len(
+                                    object.0 as usize,
+                                    *length,
+                                    dense_len_desc,
+                                    dense_arr_shape,
+                                ) else {
+                                    return Ok(None);
+                                };
+                                self.estimated_memory_bytes =
+                                    self.estimated_memory_bytes.saturating_add(added);
                             }
                             frames.pop();
                             value = Value::Object(object);

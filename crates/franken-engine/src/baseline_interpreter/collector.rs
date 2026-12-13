@@ -460,6 +460,31 @@ impl GcMarker {
         }
     }
 
+    #[inline]
+    fn tagged_val(&mut self, tv: super::TaggedVal) {
+        if tv.is_f64() || tv.is_inline_str() || tv.is_smi() {
+            return;
+        }
+        if let Some(id) = tv.as_object_id() {
+            self.object(id);
+        } else if let Some(id) = tv
+            .as_closure()
+            .or_else(|| tv.as_generator_function())
+            .or_else(|| tv.as_async_function())
+            .or_else(|| tv.as_async_generator_function())
+        {
+            self.closure(id);
+        } else if let Some(handle) = tv.as_promise() {
+            self.promise(handle);
+        } else if let Some(handle) = tv.as_iterator() {
+            self.iterator_handle(handle);
+        } else if let Some(id) = tv.as_generator() {
+            self.generator_id(id);
+        } else if let Some(id) = tv.as_async_generator_object() {
+            self.async_generator(id);
+        }
+    }
+
     fn value(&mut self, value: &Value) {
         match value {
             Value::Object(id) => self.object(*id),
@@ -1904,25 +1929,9 @@ impl InterpreterCore {
                 is_null_prototype: _,
                 rare,
             } = object;
-            // Every value store of the property map: well-formed and
-            // exact-only string keys, and Symbol-keyed data and accessors
-            // (kept in a separate sidecar that `values()` does not visit).
-            for value in properties.all_data_values() {
-                marker.value(value);
-            }
-            for (_, property) in properties.baseline_symbol_properties() {
-                match property {
-                    BaselineSymbolProperty::Data(value) => marker.value(value),
-                    BaselineSymbolProperty::Accessor { get, set } => {
-                        if let Some(get) = get {
-                            marker.value(get);
-                        }
-                        if let Some(set) = set {
-                            marker.value(set);
-                        }
-                    }
-                }
-            }
+            // Visit GC roots directly over DenseElems, ShapeSlots, and Fallback
+            // (skips PackedSmi/PackedF64 numeric arrays in O(1) without materializing).
+            properties.visit_gc_roots(|tv| marker.tagged_val(tv), |val| marker.value(val));
             if let Some(prototype) = prototype {
                 marker.object(*prototype);
             }

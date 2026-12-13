@@ -1451,18 +1451,12 @@ impl InterpreterCore {
                             }
                     })
                 {
-                    let length_entry_bytes =
-                        Self::estimate_property_entry_bytes("length", &Value::Int(1));
                     let needs_length_init = self
                         .heap
                         .get(arr_id.0 as usize)
-                        .is_some_and(|obj| obj.properties.get("length").is_none());
+                        .is_some_and(|obj| !obj.properties.contains_key("length"));
                     let mut fast_elems_ok = true;
-                    let mut total_added_bytes = if needs_length_init {
-                        length_entry_bytes
-                    } else {
-                        0u64
-                    };
+                    let mut total_added_bytes = if needs_length_init { 8u64 } else { 0u64 };
                     for i in 0..args.count {
                         let reg = args.start.checked_add(i).ok_or(
                             InterpreterError::RegisterOutOfBounds {
@@ -1483,12 +1477,17 @@ impl InterpreterCore {
                             fast_elems_ok = false;
                             break;
                         }
-                        total_added_bytes = total_added_bytes.saturating_add(
-                            super::estimate_index_property_entry_bytes(
-                                start_u32 + i,
-                                Self::estimate_value_bytes(val),
-                            ),
-                        );
+                        let elem_delta = self
+                            .heap
+                            .get(arr_id.0 as usize)
+                            .and_then(|obj| obj.properties.predict_dense_push_delta(val, false))
+                            .unwrap_or_else(|| {
+                                super::estimate_index_property_entry_bytes(
+                                    start_u32 + i,
+                                    Self::estimate_value_bytes(val),
+                                )
+                            });
+                        total_added_bytes = total_added_bytes.saturating_add(elem_delta);
                     }
                     if fast_elems_ok {
                         let requested_bytes = self
@@ -1508,21 +1507,23 @@ impl InterpreterCore {
                             self.shape_table.empty_array_shape_id(),
                             self.shape_table.dense_array_with_length_shape_id(),
                         );
+                        let dense_len_desc =
+                            self.shape_table.dense_array_with_length_descriptor();
                         let mut cur_idx = start_u32;
                         let mut pushed_all = true;
                         for i in 0..args.count {
                             let reg = args.start + i;
                             let element = self.read_reg(reg)?;
-                            let entry_bytes = super::estimate_index_property_entry_bytes(
-                                cur_idx,
-                                Self::estimate_value_bytes(&element),
-                            );
+                            let max_delta = self
+                                .config
+                                .max_total_memory_bytes
+                                .saturating_sub(self.estimated_memory_bytes);
                             match self.heap.value.append_plain_dense_index_or_init(
                                 arr_id.0 as usize,
                                 cur_idx,
                                 element,
-                                entry_bytes,
-                                length_entry_bytes,
+                                max_delta,
+                                dense_len_desc.clone(),
                                 array_shapes,
                             ) {
                                 Ok(added) => {

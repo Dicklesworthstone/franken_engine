@@ -5325,7 +5325,7 @@ impl InterpreterCore {
         {
             0
         } else {
-            Self::estimate_ordered_property_map_bytes(&object.properties)
+            object.properties.estimated_bytes()
         };
         let array_buffer_bytes = object
             .array_buffer

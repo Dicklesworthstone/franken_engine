@@ -20,6 +20,7 @@ use std::sync::Arc;
 use crate::deterministic_replay::{DeterministicEventWitness, NondeterminismSource, WitnessMode};
 use crate::js_string::JsString;
 
+use super::dense_elems::{SHAPE_FLAG_DEFAULT_DATA, SHAPE_FLAG_WRITABLE, ShapeDescriptor};
 use super::{HeapObject, InterpreterCore, ObjectId, RuntimePropertyKey, ScopeBindingState, Value};
 
 /// Sentinel `HeapSlot::shape_id` indicating an unverified or structurally mutated slot.
@@ -639,11 +640,18 @@ impl ShapeMeta {
     }
 }
 
-/// Bounded deterministic hidden-class table owned by `InterpreterCore`.
+/// Bounded deterministic hidden-class table & hash-consed `ShapeTransitionTree`
+/// owned by `InterpreterCore` (zero `HashMap`; deterministic `BTreeMap` edges).
 #[derive(Debug, Clone, Default)]
 pub(super) struct ShapeTable {
     by_signature: BTreeMap<ShapeSignature, u32>,
     metas: Vec<ShapeMeta>,
+    /// Shared immutable `ShapeDescriptor` per plain data shape (`descriptors[id - 1]`).
+    /// `None` for shapes that contain own accessors or non-contiguous slots.
+    descriptors: Vec<Option<Arc<ShapeDescriptor>>>,
+    /// Deterministic hash-consed transition tree edges:
+    /// `(from_shape_id, property_name, attr_flags) -> to_shape_id`.
+    transitions: BTreeMap<(u32, String, u8), u32>,
     empty_plain_shape_id: u32,
     empty_array_shape_id: u32,
     dense_array_with_length_shape_id: u32,
@@ -655,6 +663,8 @@ impl ShapeTable {
     pub(super) fn clear(&mut self) {
         self.by_signature.clear();
         self.metas.clear();
+        self.descriptors.clear();
+        self.transitions.clear();
         self.empty_plain_shape_id = SHAPE_ID_UNVERIFIED;
         self.empty_array_shape_id = SHAPE_ID_UNVERIFIED;
         self.dense_array_with_length_shape_id = SHAPE_ID_UNVERIFIED;
@@ -701,10 +711,131 @@ impl ShapeTable {
         shape_id
     }
 
+    /// Shared immutable `ShapeDescriptor` for a plain dense array with sole
+    /// ordinary property `"length"` at slot 0.
+    #[inline]
+    pub(super) fn dense_array_with_length_descriptor(&mut self) -> Option<Arc<ShapeDescriptor>> {
+        let id = self.dense_array_with_length_shape_id();
+        self.descriptor(id).cloned()
+    }
+
     #[inline]
     pub(super) fn meta(&self, shape_id: u32) -> Option<&ShapeMeta> {
         let idx = shape_id.checked_sub(1)? as usize;
         self.metas.get(idx)
+    }
+
+    #[inline]
+    pub(super) fn descriptor(&self, shape_id: u32) -> Option<&Arc<ShapeDescriptor>> {
+        let idx = shape_id.checked_sub(1)? as usize;
+        self.descriptors.get(idx)?.as_ref()
+    }
+
+    /// Deterministic hash-consed shape transition: extend `from_shape_id` with
+    /// one new ordinary data property `(key, attr_flags)` appended at the next
+    /// contiguous slot (`DISC-013` insertion order).
+    ///
+    /// Returns `Some((to_shape_id, shared_descriptor, new_slot))` or `None` if
+    /// `from_shape_id` is invalid/frozen/non-descriptor, `key` is already owned,
+    /// `key == "__proto__"`, `key` is a canonical array index, or `MAX_SHAPES`
+    /// is reached.
+    pub(super) fn transition_add_property(
+        &mut self,
+        from_shape_id: u32,
+        key: &str,
+        attr_flags: u8,
+    ) -> Option<(u32, Arc<ShapeDescriptor>, usize)> {
+        if from_shape_id == SHAPE_ID_UNVERIFIED
+            || key == "__proto__"
+            || frankenengine_core::object_model::canonical_array_index(key).is_some()
+        {
+            return None;
+        }
+        let edge_key = (from_shape_id, key.to_string(), attr_flags);
+        if let Some(&to_id) = self.transitions.get(&edge_key) {
+            let desc = self.descriptor(to_id)?.clone();
+            let slot = desc.len().checked_sub(1)?;
+            return Some((to_id, desc, slot));
+        }
+        let parent_desc = self.descriptor(from_shape_id)?.clone();
+        if parent_desc.is_frozen
+            || parent_desc.slot_of(key).is_some()
+            || (parent_desc.is_array && key == "length")
+        {
+            return None;
+        }
+        let new_slot = parent_desc.len();
+        let new_slot_u32 = u32::try_from(new_slot).ok()?;
+        let writable = (attr_flags & SHAPE_FLAG_WRITABLE) != 0;
+
+        let mut keys = Vec::with_capacity(new_slot + 1);
+        keys.extend(parent_desc.keys.iter().cloned());
+        keys.push(Arc::new(key.to_string()));
+        let mut flags = Vec::with_capacity(new_slot + 1);
+        flags.extend_from_slice(&parent_desc.flags);
+        flags.push(attr_flags);
+
+        let mut sig_slots = Vec::with_capacity(keys.len());
+        for (slot_idx, (k, &f)) in keys.iter().zip(flags.iter()).enumerate() {
+            let slot_writable = (f & SHAPE_FLAG_WRITABLE) != 0
+                && !parent_desc.is_frozen
+                && !(parent_desc.is_array && k.as_str() == "length");
+            sig_slots.push((k.as_str().to_string(), slot_idx as u32, slot_writable, false));
+        }
+        debug_assert_eq!(sig_slots.last().map(|s| s.1), Some(new_slot_u32));
+        sig_slots.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+
+        let signature = ShapeSignature {
+            is_array: parent_desc.is_array,
+            is_frozen: parent_desc.is_frozen,
+            is_builtin_prototype: parent_desc.is_builtin_prototype,
+            all_indices_writable: parent_desc.all_indices_writable,
+            slots: sig_slots,
+        };
+        if let Some(&existing_id) = self.by_signature.get(&signature) {
+            // Ensure existing shape has a matching descriptor; only link edge if identical key order.
+            if let Some(existing_desc) = self.descriptor(existing_id).cloned()
+                && existing_desc.keys.as_ref() == keys.as_slice()
+            {
+                self.transitions.insert(edge_key, existing_id);
+                return Some((existing_id, existing_desc, new_slot));
+            }
+            return None;
+        }
+        if self.metas.len() >= MAX_SHAPES {
+            return None;
+        }
+        let mut key_slots = BTreeMap::new();
+        for (slot_idx, (k, &f)) in keys.iter().zip(flags.iter()).enumerate() {
+            let slot_writable = (f & SHAPE_FLAG_WRITABLE) != 0
+                && !parent_desc.is_frozen
+                && !(parent_desc.is_array && k.as_str() == "length");
+            key_slots.insert(k.as_str().to_string(), (slot_idx, slot_writable));
+        }
+        let to_id = (self.metas.len() + 1) as u32;
+        let desc = ShapeDescriptor::new(
+            to_id,
+            Some(from_shape_id),
+            parent_desc.is_array,
+            parent_desc.is_frozen,
+            parent_desc.is_builtin_prototype,
+            parent_desc.all_indices_writable,
+            keys,
+            flags,
+        );
+        self.metas.push(ShapeMeta {
+            is_array: parent_desc.is_array,
+            is_frozen: parent_desc.is_frozen,
+            is_builtin_prototype: parent_desc.is_builtin_prototype,
+            all_indices_writable: parent_desc.all_indices_writable,
+            key_slots,
+            accessor_keys: BTreeSet::new(),
+        });
+        self.descriptors.push(Some(Arc::clone(&desc)));
+        self.by_signature.insert(signature, to_id);
+        self.transitions.insert(edge_key, to_id);
+        let _ = writable;
+        Some((to_id, desc, new_slot))
     }
 
     /// Verify and assign (or reuse) a deterministic `ShapeId` for an ordinary
@@ -722,17 +853,20 @@ impl ShapeTable {
         if !object.property_labels_exact_empty() || !object.deleted_virtual_keys_is_empty() {
             return SHAPE_ID_UNVERIFIED;
         }
-        let ordinary_entries = object.properties.ordinary_slot_entries();
+        let ordinary_entries = object.properties.ordinary_slot_meta();
         let mut slots = Vec::with_capacity(ordinary_entries.len());
-        for (name, slot, value) in &ordinary_entries {
+        let mut has_accessor = false;
+        for (name, slot, is_accessor) in &ordinary_entries {
             if *name == "__proto__" {
                 return SHAPE_ID_UNVERIFIED;
             }
             let Ok(slot_u32) = u32::try_from(*slot) else {
                 return SHAPE_ID_UNVERIFIED;
             };
-            let is_accessor = matches!(value, Value::Accessor { .. });
-            let writable = !is_accessor
+            if *is_accessor {
+                has_accessor = true;
+            }
+            let writable = !*is_accessor
                 && !object.is_frozen
                 && !(object.is_array && *name == "length")
                 && object
@@ -741,8 +875,12 @@ impl ShapeTable {
                         attributes.get(&RuntimePropertyKey::String(JsString::from(*name)))
                     })
                     .is_none_or(|attrs| attrs.writable);
-            slots.push(((*name).to_string(), slot_u32, writable, is_accessor));
+            slots.push(((*name).to_string(), slot_u32, writable, *is_accessor));
         }
+        // Canonicalize signature order by property name so shaped and fallback
+        // objects with identical `(name, slot, writable, is_accessor)` intern identically.
+        slots.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+
         let all_indices_writable = !object.is_frozen
             && !object.properties.has_exact_only_keys()
             && object.property_attributes().is_none_or(|attributes| {
@@ -774,6 +912,52 @@ impl ShapeTable {
             }
         }
         let shape_id = (self.metas.len() + 1) as u32;
+
+        // Build an immutable `ShapeDescriptor` whenever all own ordinary
+        // properties are plain data slots occupying contiguous indices `0..len`.
+        let descriptor = if !has_accessor {
+            let mut by_slot: Vec<(u32, &str, bool)> = signature
+                .slots
+                .iter()
+                .map(|(name, slot, writable, _)| (*slot, name.as_str(), *writable))
+                .collect();
+            by_slot.sort_unstable_by_key(|(slot, _, _)| *slot);
+            let contiguous = by_slot
+                .iter()
+                .enumerate()
+                .all(|(idx, (slot, _, _))| *slot as usize == idx);
+            if contiguous {
+                let keys = by_slot
+                    .iter()
+                    .map(|(_, name, _)| Arc::new((*name).to_string()))
+                    .collect();
+                let flags = by_slot
+                    .iter()
+                    .map(|(_, _, writable)| {
+                        if *writable {
+                            SHAPE_FLAG_DEFAULT_DATA
+                        } else {
+                            SHAPE_FLAG_DEFAULT_DATA & !SHAPE_FLAG_WRITABLE
+                        }
+                    })
+                    .collect();
+                Some(ShapeDescriptor::new(
+                    shape_id,
+                    None,
+                    signature.is_array,
+                    signature.is_frozen,
+                    signature.is_builtin_prototype,
+                    signature.all_indices_writable,
+                    keys,
+                    flags,
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         self.metas.push(ShapeMeta {
             is_array: signature.is_array,
             is_frozen: signature.is_frozen,
@@ -782,6 +966,7 @@ impl ShapeTable {
             key_slots,
             accessor_keys,
         });
+        self.descriptors.push(descriptor);
         self.by_signature.insert(signature, shape_id);
         shape_id
     }

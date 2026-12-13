@@ -380,6 +380,62 @@ fn assert_module_matches_reference(module: &Ir3Module) {
 }
 
 #[test]
+fn streamed_ir1_and_ir2_match_owned_bytes_across_hash_blocks() {
+    use crate::ir_contract::{EffectBoundary, Ir1Literal, Ir2Op};
+
+    let hash = ContentHash::compute(b"exact opcode order");
+    for len in [0, 1, 55, 56, 63, 64, 65, 1024] {
+        let mut ir1 = Ir1Module::new(hash, "π".repeat(len));
+        if len == 0 {
+            // A malformed header still has a well-defined content address.
+            ir1.header.source_hash = None;
+        }
+        for i in 0..len {
+            ir1.ops.push(Ir1Op::LoadLiteral {
+                value: match i % 4 {
+                    0 => Ir1Literal::Integer(i64::MIN),
+                    1 => Ir1Literal::Float((-0.0_f64).to_bits()),
+                    2 => Ir1Literal::Float(0x7ff8_0000_0000_0042),
+                    _ => Ir1Literal::String(JsString::from_code_units(&[0xdc00, 0, 0xd800])),
+                },
+            });
+            ir1.ops.push(Ir1Op::StoreBinding {
+                binding_id: u32::MAX,
+            });
+        }
+        let reference = encode_value(&ir1.canonical_value());
+        let expected = ContentHash::compute(&reference);
+        assert_eq!(ir1.canonical_bytes(), reference);
+        assert_eq!(ir1.content_hash(), expected);
+        let mut ir2 = Ir2Module::new(expected, "a\0b");
+        ir2.ops = ir1
+            .ops
+            .into_iter()
+            .map(|inner| Ir2Op {
+                inner,
+                effect: EffectBoundary::Pure,
+                required_capability: None,
+                flow: None,
+                span: None,
+            })
+            .collect();
+        ir2.required_capabilities = ["z", "a", "a"]
+            .map(|cap| CapabilityTag(cap.to_owned()))
+            .into();
+        let reference = encode_value(&ir2.canonical_value());
+        let expected = ContentHash::compute(&reference);
+        assert_eq!(ir2.canonical_bytes(), reference);
+        assert_eq!(ir2.content_hash(), expected);
+        ir2.required_capabilities.reverse();
+        assert_ne!(ir2.content_hash(), expected);
+        assert_eq!(
+            ir2.content_hash(),
+            ContentHash::compute(&encode_value(&ir2.canonical_value()))
+        );
+    }
+}
+
+#[test]
 fn nested_ir1_and_ir2_preserve_reference_bytes_and_hashes() {
     use crate::ifc_artifacts::Label;
     use crate::ir_contract::{

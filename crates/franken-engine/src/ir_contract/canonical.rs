@@ -485,7 +485,7 @@ fn function<S: CanonicalSink>(writer: &mut CanonicalWriter<S>, value: &Ir3Functi
     );
 }
 
-fn ir1_op(writer: &mut CanonicalWriter, op: &Ir1Op) {
+fn ir1_op<S: CanonicalSink>(writer: &mut CanonicalWriter<S>, op: &Ir1Op) {
     // Function bodies are themselves op streams. Building a canonical value
     // for even one outer factory can otherwise materialize an entire bundle.
     let (Ir1Op::DeclareFunction {
@@ -518,10 +518,10 @@ fn ir1_op(writer: &mut CanonicalWriter, op: &Ir1Op) {
     }
 }
 
-fn write_array<T>(
-    writer: &mut CanonicalWriter,
+fn write_array<S: CanonicalSink, T>(
+    writer: &mut CanonicalWriter<S>,
     items: &[T],
-    mut item: impl FnMut(&mut CanonicalWriter, &T),
+    mut item: impl FnMut(&mut CanonicalWriter<S>, &T),
 ) {
     let count = writer.array_header(items.len());
     for value in &items[..count] {
@@ -529,7 +529,7 @@ fn write_array<T>(
     }
 }
 
-fn scope_id(writer: &mut CanonicalWriter, id: ScopeId) {
+fn scope_id<S: CanonicalSink>(writer: &mut CanonicalWriter<S>, id: ScopeId) {
     writer.map_header(2);
     writer.key("depth");
     writer.u64(u64::from(id.depth));
@@ -537,7 +537,7 @@ fn scope_id(writer: &mut CanonicalWriter, id: ScopeId) {
     writer.u64(u64::from(id.index));
 }
 
-fn binding(writer: &mut CanonicalWriter, binding: &ResolvedBinding) {
+fn binding<S: CanonicalSink>(writer: &mut CanonicalWriter<S>, binding: &ResolvedBinding) {
     writer.map_header(4);
     writer.key("binding_id");
     writer.u64(u64::from(binding.binding_id));
@@ -549,7 +549,7 @@ fn binding(writer: &mut CanonicalWriter, binding: &ResolvedBinding) {
     scope_id(writer, binding.scope);
 }
 
-fn bindings(writer: &mut CanonicalWriter, bindings: &[ResolvedBinding]) {
+fn bindings<S: CanonicalSink>(writer: &mut CanonicalWriter<S>, bindings: &[ResolvedBinding]) {
     let count = writer.array_header(bindings.len());
     if bindings
         .iter()
@@ -569,7 +569,7 @@ fn bindings(writer: &mut CanonicalWriter, bindings: &[ResolvedBinding]) {
     }
 }
 
-fn scopes(writer: &mut CanonicalWriter, scopes: &[ScopeNode]) {
+fn scopes<S: CanonicalSink>(writer: &mut CanonicalWriter<S>, scopes: &[ScopeNode]) {
     writer.key("scopes");
     write_array(writer, scopes, |w, scope| {
         w.map_header(4);
@@ -588,24 +588,35 @@ fn scopes(writer: &mut CanonicalWriter, scopes: &[ScopeNode]) {
     });
 }
 
-pub(super) fn ir1_bytes(module: &Ir1Module) -> Vec<u8> {
-    let mut writer = CanonicalWriter::new();
+// The witness pipeline only needs the digest. Give both sinks the same
+// borrowed module traversal so it never needs an owned module-sized tree.
+fn write_ir1<S: CanonicalSink>(writer: &mut CanonicalWriter<S>, module: &Ir1Module) {
     writer.map_header(3);
     writer.key("header");
     writer.value(&module.header.canonical_value());
     writer.key("ops");
-    write_array(&mut writer, &module.ops, ir1_op);
-    scopes(&mut writer, &module.scopes);
+    write_array(writer, &module.ops, ir1_op);
+    scopes(writer, &module.scopes);
+}
+
+pub(super) fn ir1_bytes(module: &Ir1Module) -> Vec<u8> {
+    let mut writer = CanonicalWriter::new();
+    write_ir1(&mut writer, module);
     writer.finish()
 }
 
-pub(super) fn ir2_bytes(module: &Ir2Module) -> Vec<u8> {
-    let mut writer = CanonicalWriter::new();
+pub(super) fn ir1_hash(module: &Ir1Module) -> ContentHash {
+    let mut writer = CanonicalWriter::hasher();
+    write_ir1(&mut writer, module);
+    writer.finish_hash()
+}
+
+fn write_ir2<S: CanonicalSink>(writer: &mut CanonicalWriter<S>, module: &Ir2Module) {
     writer.map_header(4);
     writer.key("header");
     writer.value(&module.header.canonical_value());
     writer.key("ops");
-    write_array(&mut writer, &module.ops, |w, op| {
+    write_array(writer, &module.ops, |w, op| {
         w.map_header(4);
         w.key("effect");
         w.string(op.effect.as_str());
@@ -625,11 +636,22 @@ pub(super) fn ir2_bytes(module: &Ir2Module) -> Vec<u8> {
         }
     });
     writer.key("required_capabilities");
-    write_array(&mut writer, &module.required_capabilities, |w, cap| {
+    write_array(writer, &module.required_capabilities, |w, cap| {
         w.string(&cap.0)
     });
-    scopes(&mut writer, &module.scopes);
+    scopes(writer, &module.scopes);
+}
+
+pub(super) fn ir2_bytes(module: &Ir2Module) -> Vec<u8> {
+    let mut writer = CanonicalWriter::new();
+    write_ir2(&mut writer, module);
     writer.finish()
+}
+
+pub(super) fn ir2_hash(module: &Ir2Module) -> ContentHash {
+    let mut writer = CanonicalWriter::hasher();
+    write_ir2(&mut writer, module);
+    writer.finish_hash()
 }
 
 fn write_module<S: CanonicalSink>(writer: &mut CanonicalWriter<S>, module: &Ir3Module) {

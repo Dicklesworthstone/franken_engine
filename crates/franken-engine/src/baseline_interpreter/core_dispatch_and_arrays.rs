@@ -30,6 +30,22 @@ struct ModuleExportDependents {
     temporary_bytes: u64,
 }
 
+/// A synchronous caller is always restored on this same Rust stack. Only
+/// one outer caller can retain cleared capacity, bounded like a spare pair.
+/// Suspended generators themselves still own just their live prefixes.
+struct GeneratorCaller {
+    execution: GeneratorExecutionSnapshot,
+    files: Option<CallerRegisterFiles>,
+    bytes: u64,
+}
+
+struct CallerRegisterFiles {
+    registers: Vec<Value>,
+    labels: RegisterTaintBitset,
+    value_bytes: u64,
+    label_bytes: u64,
+}
+
 /// Quantum-local fast cache for `RegExp.prototype.test(str)`, scoped strictly to
 /// a single hoisted quantum where `RegExp.prototype.compile` cannot execute.
 #[derive(Default)]
@@ -10383,12 +10399,22 @@ impl InterpreterCore {
         // clears the matching bits, so the spare can keep its packed window
         // across steps without allocating a dense, all-Public tail.
         let register_labels = self.register_labels.take_prefix_as_vec(live);
-        let registers_value_bytes = self.registers_value_bytes.replace(Some(0));
-        let register_labels_bytes = self.register_labels_bytes.replace(Some(0));
         let cleared_registers = std::mem::take(&mut self.registers.value);
         let cleared_labels = std::mem::take(&mut self.register_labels);
         self.all_register_labels_public = true;
         self.keep_spare_register_files(cleared_registers, cleared_labels);
+        self.take_generator_state(registers, register_labels, register_len, register_label_len)
+    }
+
+    fn take_generator_state(
+        &mut self,
+        registers: Vec<Value>,
+        register_labels: Vec<Label>,
+        register_len: usize,
+        register_label_len: usize,
+    ) -> GeneratorExecutionSnapshot {
+        let registers_value_bytes = self.registers_value_bytes.replace(Some(0));
+        let register_labels_bytes = self.register_labels_bytes.replace(Some(0));
         let (call_stack, call_stack_derived_this_bindings) = self
             .call_stack
             .take_with_derived_this_bindings(&mut self.closures.cold_cells);
@@ -10429,6 +10455,69 @@ impl InterpreterCore {
             active_generated_function_artifact: self.active_generated_function_artifact.take(),
             contained_codegen_grant: None,
         }
+    }
+
+    fn take_generator_caller(&mut self) -> GeneratorCaller {
+        let cap = SPARE_REGISTER_FILE_WINDOWS.saturating_mul(self.config.max_registers as usize);
+        let live = live_register_prefix_len_bitset(
+            &self.registers,
+            &self.register_labels,
+            self.register_dirty_end,
+        );
+        // A nonempty charged prefix also guarantees any nested resumption
+        // sees a nonzero suspended byte count and takes the compact path.
+        if live == 0
+            || self.temporarily_suspended_execution_bytes != 0
+            || self.registers.value.capacity() > cap
+            || self.register_labels.len() > cap
+        {
+            let execution = self.take_generator_execution();
+            return GeneratorCaller {
+                bytes: Self::estimate_generator_execution_bytes(&execution),
+                execution,
+                files: None,
+            };
+        }
+
+        self.before_seed_surface_write();
+        let files = CallerRegisterFiles {
+            value_bytes: self.registers_memory_bytes(),
+            label_bytes: self.register_labels_memory_bytes(),
+            registers: std::mem::take(&mut self.registers.value),
+            labels: std::mem::take(&mut self.register_labels),
+        };
+        self.all_register_labels_public = true;
+        // The execution record carries only the control state. Account the
+        // two files exactly as snapshot_register_files_bytes would after
+        // trimming. A wrapper can have fewer values than labels, or vice versa.
+        self.registers_value_bytes.set(Some(0));
+        self.register_labels_bytes.set(Some(0));
+        let execution = self.take_generator_state(Vec::new(), Vec::new(), 0, 0);
+        let values = live.min(files.registers.len()) as u64;
+        let labels = live.min(files.labels.len()) as u64;
+        let bytes = Self::estimate_generator_execution_bytes(&execution)
+            .saturating_add(values.saturating_mul(std::mem::size_of::<Value>() as u64))
+            .saturating_add(labels.saturating_mul(std::mem::size_of::<Label>() as u64))
+            .saturating_add(files.value_bytes)
+            .saturating_add(files.label_bytes);
+        GeneratorCaller {
+            execution,
+            files: Some(files),
+            bytes,
+        }
+    }
+
+    fn restore_generator_caller(&mut self, caller: GeneratorCaller) {
+        let Some(files) = caller.files else {
+            return self.install_generator_execution(caller.execution);
+        };
+        self.before_seed_surface_write();
+        self.registers.value = files.registers;
+        self.registers_value_bytes.set(Some(files.value_bytes));
+        self.all_register_labels_public = files.labels.is_all_public();
+        self.register_labels = files.labels;
+        self.register_labels_bytes.set(Some(files.label_bytes));
+        self.install_generator_state(caller.execution);
     }
 
     /// Keep `registers` and `labels`, every slot cleared, as spare files
@@ -10880,7 +10969,10 @@ impl InterpreterCore {
         )
     }
 
-    pub(super) fn install_generator_execution(&mut self, execution: GeneratorExecutionSnapshot) {
+    pub(super) fn install_generator_execution(
+        &mut self,
+        mut execution: GeneratorExecutionSnapshot,
+    ) {
         self.before_seed_surface_write();
         // The spare files are cleared throughout, so only the parked prefix
         // and any difference in length are written (bd-9vouw.500).
@@ -10888,7 +10980,7 @@ impl InterpreterCore {
             self.take_spare_register_files(execution.register_len);
         refill_cleared_file(
             &mut registers,
-            execution.registers,
+            std::mem::take(&mut execution.registers),
             execution.register_len,
             Value::Undefined,
         );
@@ -10899,7 +10991,10 @@ impl InterpreterCore {
                 .register_label_len
                 .max(execution.register_labels.len()),
         );
-        for (index, label) in execution.register_labels.into_iter().enumerate() {
+        for (index, label) in std::mem::take(&mut execution.register_labels)
+            .into_iter()
+            .enumerate()
+        {
             if !matches!(label, Label::Public) {
                 register_labels.set(index, label);
             }
@@ -10911,6 +11006,10 @@ impl InterpreterCore {
         self.register_labels = register_labels;
         self.register_labels_bytes
             .set(execution.register_labels_bytes);
+        self.install_generator_state(execution);
+    }
+
+    fn install_generator_state(&mut self, execution: GeneratorExecutionSnapshot) {
         self.register_dirty_end = execution.register_dirty_end;
         self.generator_delegation = execution.delegation;
         self.active_inline_callback_context_label = execution.active_inline_callback_context_label;
@@ -11402,16 +11501,15 @@ impl InterpreterCore {
         let prologue_start = self.generator_prologue_pending.take() == Some(gen_id);
         let caller_suspend_at_prologue =
             std::mem::replace(&mut self.suspend_at_generator_prologue, prologue_start);
-        let caller_execution = self.take_generator_execution();
+        let caller = self.take_generator_caller();
         let previous_granted_capabilities =
             self.replace_with_contained_codegen_grant(contained_codegen_grant);
-        let caller_execution_bytes = Self::estimate_generator_execution_bytes(&caller_execution);
         let previous_suspended_bytes = self.temporarily_suspended_execution_bytes;
         let previous_reentrant_depth = self.module_reentrant_call_depth;
         self.temporarily_suspended_execution_bytes =
-            previous_suspended_bytes.saturating_add(caller_execution_bytes);
+            previous_suspended_bytes.saturating_add(caller.bytes);
         self.module_reentrant_call_depth =
-            previous_reentrant_depth.saturating_add(caller_execution.call_stack.len());
+            previous_reentrant_depth.saturating_add(caller.execution.call_stack.len());
         self.install_generator_execution(activation);
 
         let setup_result = (|| -> Result<(), InterpreterError> {
@@ -11440,7 +11538,7 @@ impl InterpreterCore {
             self.temporarily_suspended_execution_bytes = previous_suspended_bytes;
             self.module_reentrant_call_depth = previous_reentrant_depth;
             self.restore_replaced_codegen_grants(previous_granted_capabilities);
-            self.install_generator_execution(caller_execution);
+            self.restore_generator_caller(caller);
             self.generator_yielded = caller_generator_yielded;
             self.generator_resume_dst = caller_generator_resume_dst;
             self.generator_result_label = caller_generator_result_label;
@@ -11548,7 +11646,7 @@ impl InterpreterCore {
         self.temporarily_suspended_execution_bytes = previous_suspended_bytes;
         self.module_reentrant_call_depth = previous_reentrant_depth;
         self.restore_replaced_codegen_grants(previous_granted_capabilities);
-        self.install_generator_execution(caller_execution);
+        self.restore_generator_caller(caller);
         self.generator_yielded = caller_generator_yielded;
         self.generator_resume_dst = caller_generator_resume_dst;
         self.generator_result_label = caller_generator_result_label;
@@ -19127,6 +19225,99 @@ impl InterpreterCore {
             self.join_object_mutation_label(target, &label)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod generator_caller_tests {
+    use super::*;
+
+    fn caller(values: usize, labels: usize) -> InterpreterCore {
+        let mut config = InterpreterConfig::quickjs_defaults();
+        config.max_registers = 512;
+        let mut core = InterpreterCore::new(config, "generator-caller");
+        core.write_reg(2, Value::str("live across yield")).unwrap();
+        core.write_reg(127, Value::Int(123)).unwrap();
+        core.set_register_label(2, Label::Secret).unwrap();
+        if labels > 128 {
+            core.set_register_label(
+                128,
+                Label::Custom {
+                    name: "cross-word-label".into(),
+                    level: 71,
+                },
+            )
+            .unwrap();
+        }
+        core.write_reg(400, Value::Undefined).unwrap();
+        core.mutate_registers(|registers| registers.truncate(values));
+        core.register_labels.truncate(labels);
+        core.register_dirty_end = 401;
+        core.ip = 87;
+        core.sync_estimated_memory_bytes().unwrap();
+        core
+    }
+
+    #[test]
+    fn live_generator_caller_matches_trimmed_charges_without_copying_bd_9vouw_500() {
+        for (values, labels) in [(512, 512), (5, 512), (512, 7)] {
+            let mut reference = caller(values, labels);
+            let mut fast = caller(values, labels);
+            let address = fast.registers.as_ptr();
+            let bits = fast.register_labels.taint_words().as_ptr();
+            let before = fast.estimated_memory_bytes();
+            let expected = reference.take_generator_execution();
+            let actual = fast.take_generator_caller();
+            assert_eq!(
+                actual.bytes,
+                InterpreterCore::estimate_generator_execution_bytes(&expected)
+            );
+            assert!(actual.bytes > 0);
+            assert_eq!(fast.seed_epoch, reference.seed_epoch);
+            assert_eq!(actual.execution.register_dirty_end, 401);
+            assert_eq!(actual.execution.ip, 87);
+            assert!(fast.registers.is_empty() && fast.register_labels.is_empty());
+            assert!(fast.all_register_labels_public);
+            let files = actual.files.as_ref().unwrap();
+            assert_eq!(files.registers.as_ptr(), address);
+            assert_eq!(files.labels.taint_words().as_ptr(), bits);
+            assert_eq!(files.registers.len(), values);
+            assert_eq!(files.labels.len(), labels);
+            assert!(fast.spare_register_files.is_empty());
+
+            // A nested resume cannot retain another untrimmed caller.
+            fast.temporarily_suspended_execution_bytes = actual.bytes;
+            let mut guest = caller(512, 512);
+            fast.install_generator_execution(guest.take_generator_execution());
+            fast.write_reg(127, Value::Int(300)).unwrap();
+            let nested = fast.take_generator_caller();
+            assert!(nested.files.is_none());
+            assert_eq!(nested.execution.registers.len(), 129);
+            fast.restore_generator_caller(nested);
+            assert_eq!(fast.read_reg(127), Ok(Value::Int(300)));
+            let parked = fast.take_generator_execution();
+            assert_eq!(parked.register_labels.len(), 129);
+            fast.temporarily_suspended_execution_bytes = 0;
+
+            fast.restore_generator_caller(actual);
+            reference.install_generator_execution(expected);
+            assert_eq!(fast.registers.as_ptr(), address);
+            assert_eq!(fast.register_labels.taint_words().as_ptr(), bits);
+            assert_eq!(fast.ip, reference.ip);
+            assert_eq!(fast.register_dirty_end, reference.register_dirty_end);
+            assert_eq!(fast.registers.value, reference.registers.value);
+            assert_eq!(fast.register_labels, reference.register_labels);
+            assert_eq!(
+                fast.registers_memory_bytes(),
+                reference.registers_memory_bytes()
+            );
+            assert_eq!(
+                fast.register_labels_memory_bytes(),
+                reference.register_labels_memory_bytes()
+            );
+            assert!(!fast.all_register_labels_public);
+            assert_eq!(fast.estimated_memory_bytes(), before);
+        }
     }
 }
 

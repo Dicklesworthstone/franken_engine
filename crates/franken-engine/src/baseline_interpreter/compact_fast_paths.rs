@@ -2491,6 +2491,21 @@ impl InterpreterCore {
         }
     }
 
+    /// Even an empty pop or shift performs Set(O, "length", 0, true).
+    /// Nonempty removals check these attributes in the heap primitive.
+    fn plain_empty_array_removal(&self, id: ObjectId) -> bool {
+        let Some(obj) = self.heap.value.get(id.0 as usize) else {
+            return false;
+        };
+        obj.all_property_attributes_writable()
+            && obj.property_labels_exact_empty()
+            && match obj.properties.get("length") {
+                Some(Value::Int(0)) => true,
+                None => self.chain_data_property(id, "length").is_none(),
+                _ => false,
+            }
+    }
+
     /// Fast `Array.prototype` -> `Object.prototype` verification for `ArrayPush`
     /// and dense index append inside the hoisted quantum, caching verified
     /// `(array_proto_shape_opt, object_proto_shape_opt, total_steps)` across calls
@@ -3033,11 +3048,9 @@ impl InterpreterCore {
         {
             return false;
         }
-        // Call/allocation hooks (e.g., default unverified budgeted tripwires)
-        // only observe Call, Construct, CallMethod, NewObject, and NewArray —
-        // pure arithmetic, property-IC, and indexed-read loops never invoke
-        // them, so hoist the two flags once per quantum and break to canonical
-        // Tier-R before executing any hooked opcode (zero hook bypass).
+        // Consume only hook-approved runs of neutral guest calls and
+        // allocations. Stop before a sample and publish both counts before
+        // Tier R observes the next operation.
         let call_hooks_enabled = self
             .hook
             .as_ref()
@@ -5500,7 +5513,7 @@ impl InterpreterCore {
                 }
                 Op::EnterCatch => break,
                 Op::CallMethod => {
-                    if call_hooks_enabled || allocation_hooks_enabled {
+                    if exec_ticks >= budget_limit || !self.inline_callback_start_probes.is_empty() {
                         break;
                     }
                     let dst = usize::from(op.dst);
@@ -5515,13 +5528,15 @@ impl InterpreterCore {
                         break;
                     }
                     let builtin_kind = match &self.registers.value[base + callee_reg] {
+                        // Canonical CallMethod returns BuiltinCall *before*
+                        // pre_call. The guarded intrinsic cases below neither
+                        // enter JS nor allocate guest objects. A miss leaves
+                        // the original instruction to handle either effect.
                         Value::BuiltinFunction(builtin) if builtin.bound_object.is_none() => {
                             builtin.kind
                         }
                         Value::Function(_) | Value::Closure(_) => {
-                            if exec_ticks >= budget_limit
-                                || !self.inline_callback_start_probes.is_empty()
-                            {
+                            if call_hooks_enabled && unsampled_calls_remaining == 0 {
                                 break;
                             }
                             let Value::Object(recv_oid) = self.registers.value[base + recv_reg]
@@ -5657,6 +5672,15 @@ impl InterpreterCore {
                                 }
                             }
                             total_writes += copy_count as u64;
+                            // All fallible admission checks have passed. Only
+                            // the guest activation consumes a call, even when
+                            // it later materializes its frame in Tier R.
+                            if call_hooks_enabled {
+                                if unsampled_calls_remaining != u64::MAX {
+                                    unsampled_calls_remaining -= 1;
+                                }
+                                unsampled_calls_consumed += 1;
+                            }
                             fast_frames.push(FastFrame {
                                 return_ip: ip + 1,
                                 return_reg: dst as u16,
@@ -5787,17 +5811,7 @@ impl InterpreterCore {
                                 break;
                             };
                             if len_u32 == 0 {
-                                let len_zero = match self
-                                    .heap
-                                    .value
-                                    .get(arr_id.0 as usize)
-                                    .and_then(|obj| obj.properties.get("length"))
-                                {
-                                    Some(Value::Int(0)) => true,
-                                    None => self.chain_data_property(arr_id, "length").is_none(),
-                                    _ => false,
-                                };
-                                if !len_zero {
+                                if !self.plain_empty_array_removal(arr_id) {
                                     break;
                                 }
                                 // Tier-R `finish_builtin_dispatch` still runs
@@ -5856,17 +5870,7 @@ impl InterpreterCore {
                                 break;
                             };
                             if len_u32 == 0 {
-                                let len_zero = match self
-                                    .heap
-                                    .value
-                                    .get(arr_id.0 as usize)
-                                    .and_then(|obj| obj.properties.get("length"))
-                                {
-                                    Some(Value::Int(0)) => true,
-                                    None => self.chain_data_property(arr_id, "length").is_none(),
-                                    _ => false,
-                                };
-                                if !len_zero {
+                                if !self.plain_empty_array_removal(arr_id) {
                                     break;
                                 }
                                 // Tier-R `finish_builtin_dispatch` still runs
@@ -9120,13 +9124,159 @@ mod tests {
         );
     }
 
+    fn budgeted_hooks() -> std::sync::Arc<crate::guardplane_adapter::GuardplaneAdapter> {
+        use crate::expected_loss_selector::LossMatrix;
+        use crate::guardplane_adapter::{GuardplaneAdapter, GuardplaneExtensionContext};
+        use crate::runtime_config::RuntimeConfig;
+
+        std::sync::Arc::new(GuardplaneAdapter::budgeted_tripwires_from_runtime_config(
+            GuardplaneExtensionContext::new("ext:callback", Default::default(), Default::default()),
+            LossMatrix::balanced(),
+            &RuntimeConfig::default(),
+            SecurityEpoch::from_raw(1),
+        ))
+    }
+
+    #[test]
+    fn fast_method_loop_preserves_sampled_call_and_allocation_order() {
+        let module = lower_script(
+            r#"
+            const receiver = { add(a,b) { return a + b; } };
+            const items = [];
+            let total = 0;
+            for (let i=0; i<2051; i++) {
+                items.push(receiver.add(i,1));
+                const row = { n: items.pop() };
+                total += row.n;
+            }
+            total;
+            "#,
+        );
+        let program = CompactTier1Program::compile(&module).unwrap();
+        let run = |plan| {
+            let mut config = InterpreterConfig::quickjs_defaults();
+            config.granted_capabilities = test_capabilities();
+            config.instruction_budget = 1_000_000;
+            let mut core = InterpreterCore::new(config, "method-tripwires");
+            let hook = budgeted_hooks();
+            core.hook = Some(hook.clone());
+            let result = core
+                .execute_with_trace_handoff(&module, plan, TraceHandoff::RetainInCore)
+                .unwrap();
+            (core, hook, result)
+        };
+        let (fast, observed, actual) = run(Some(&program));
+        let (slow, reference, expected) = run(None);
+        assert_eq!(actual.value, Value::Int(2051 * 2052 / 2));
+        assert_eq!(actual.value, expected.value);
+        assert_eq!(actual.instructions_executed, expected.instructions_executed);
+        assert_eq!(fast.seed_epoch, slow.seed_epoch);
+        assert_eq!(fast.estimated_memory_bytes, slow.estimated_memory_bytes);
+        assert_eq!(fast.register_labels, slow.register_labels);
+        assert_eq!(fast.gc_get_remembered_set(), slow.gc_get_remembered_set());
+        assert_eq!(
+            fast.nondeterminism_trace.deterministic_witness,
+            slow.nondeterminism_trace.deterministic_witness
+        );
+        let stats = observed.tripwire_stats().unwrap();
+        assert_eq!(stats.calls, 2051);
+        assert!(stats.allocations >= 2051);
+        assert!(stats.observations >= 6);
+        assert_eq!(observed.tripwire_stats(), reference.tripwire_stats());
+        assert_eq!(observed.decision_records(), reference.decision_records());
+        assert!(fast.tier_i_specialized_instructions_executed > 2051 * 10);
+    }
+
+    #[test]
+    fn fast_method_empty_removals_require_writable_length_even_between_samples() {
+        use crate::baseline_interpreter::{PropertyAttributes, RuntimePropertyKey};
+        use crate::ir_contract::RegRange;
+
+        let mut module = lower_script("0;");
+        module.function_table.clear();
+        module.instructions = vec![
+            Ir3Instruction::CallMethod {
+                receiver: 1,
+                callee: 2,
+                args: RegRange { start: 3, count: 0 },
+                dst: 0,
+            },
+            Ir3Instruction::Jump { target: 0 },
+        ];
+        let program = CompactTier1Program::compile(&module).unwrap();
+        let quantum = program.fast_loop_quantum_at(0).expect("method quantum");
+        for name in ["pop", "shift"] {
+            for writable in [false, true] {
+                for monitored in [false, true] {
+                    let make_core = || {
+                        let mut config = InterpreterConfig::quickjs_defaults();
+                        config.granted_capabilities = test_capabilities();
+                        config.instruction_budget = u64::from(quantum.max_iter_cost);
+                        let mut core = InterpreterCore::new(config, "method-length");
+                        let id = core.alloc_array_from_values(&[]).unwrap();
+                        core.set_own_property_attributes(
+                            id,
+                            &RuntimePropertyKey::String("length".into()),
+                            PropertyAttributes {
+                                writable,
+                                configurable: false,
+                                enumerable: false,
+                            },
+                        )
+                        .unwrap();
+                        core.set_reg(0, Value::Int(17));
+                        core.set_reg(1, Value::Object(id));
+                        core.set_reg(
+                            2,
+                            Value::BuiltinFunction(
+                                InterpreterCore::array_prototype_method(name).unwrap(),
+                            ),
+                        );
+                        core.sync_estimated_memory_bytes().unwrap();
+                        let hook = budgeted_hooks();
+                        if monitored {
+                            core.hook = Some(hook.clone());
+                        }
+                        (core, hook)
+                    };
+                    let (mut fast, observed) = make_core();
+                    let (mut slow, reference) = make_core();
+                    assert_eq!(
+                        fast.execute_hoisted_fast_tarjan_quantum(
+                            &module, &program, quantum, &mut None
+                        ),
+                        writable,
+                        "{name}, writable={writable}, monitored={monitored}"
+                    );
+                    assert_eq!(
+                        fast.registers.value[0],
+                        if writable {
+                            Value::Undefined
+                        } else {
+                            Value::Int(17)
+                        }
+                    );
+                    assert_eq!(
+                        fast.run_loop_labeled(&module).unwrap_err(),
+                        slow.run_loop_labeled(&module).unwrap_err()
+                    );
+                    assert_eq!(fast.ip, slow.ip);
+                    assert_eq!(fast.instructions_executed, slow.instructions_executed);
+                    assert_eq!(fast.seed_epoch, slow.seed_epoch);
+                    assert_eq!(fast.estimated_memory_bytes, slow.estimated_memory_bytes);
+                    assert_eq!(observed.tripwire_stats(), reference.tripwire_stats());
+                    assert_eq!(observed.tripwire_stats().unwrap().calls, 0);
+                    assert_eq!(observed.tripwire_stats().unwrap().allocations, 0);
+                    assert_eq!(observed.decision_records(), reference.decision_records());
+                }
+            }
+        }
+    }
+
     #[test]
     fn public_callback_matches_nested_call_at_every_tripwire_sample() {
         use crate::baseline_interpreter::{ClosureValue, EntryModuleIdentity};
-        use crate::expected_loss_selector::LossMatrix;
-        use crate::guardplane_adapter::{GuardplaneAdapter, GuardplaneExtensionContext};
         use crate::ifc_artifacts::Label;
-        use crate::runtime_config::RuntimeConfig;
         use std::sync::Arc;
 
         let module = lower_script("function diff(a, b) { return a - b; } diff;");
@@ -9145,16 +9295,7 @@ mod tests {
             });
             core.record_closure_program_provenance(0, &module);
             core.apply_closures_memory_delta(previous).unwrap();
-            let hook = Arc::new(GuardplaneAdapter::budgeted_tripwires_from_runtime_config(
-                GuardplaneExtensionContext::new(
-                    "ext:callback",
-                    Default::default(),
-                    Default::default(),
-                ),
-                LossMatrix::balanced(),
-                &RuntimeConfig::default(),
-                SecurityEpoch::from_raw(1),
-            ));
+            let hook = budgeted_hooks();
             core.hook = Some(hook.clone());
             (core, hook)
         };

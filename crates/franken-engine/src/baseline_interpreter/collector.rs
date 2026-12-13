@@ -1406,25 +1406,16 @@ impl InterpreterCore {
                 let label_end = clear_end.min(self.register_labels.len());
                 let released_label_bytes =
                     if !self.all_register_labels_public && active_end < label_end {
-                        let has_dirty_label = self.register_labels[active_end..label_end]
-                            .iter()
-                            .any(|label| !matches!(label, Label::Public));
-                        if has_dirty_label {
-                            let released = Self::saturating_sum(
-                                self.register_labels[active_end..label_end]
-                                    .iter()
-                                    .map(Self::estimate_label_bytes),
-                            );
-                            for label in &mut self.register_labels[active_end..label_end] {
-                                if !matches!(label, Label::Public) {
-                                    *label = Label::Public;
-                                }
-                            }
+                        let released = self
+                            .register_labels
+                            .clear_range_returning_released_bytes(active_end..label_end);
+                        if released > 0 {
                             self.adjust_register_labels_bytes(released, 0);
-                            released
-                        } else {
-                            0
                         }
+                        if self.register_labels.is_all_public() {
+                            self.all_register_labels_public = true;
+                        }
+                        released
                     } else {
                         0
                     };
@@ -2234,6 +2225,9 @@ impl InterpreterCore {
             // A flow label, no heap reference.
             entry_flow_label_ceiling: _,
             registers,
+            // Pre-allocated fast-call stack; drained back into `registers`
+            // before any GC safepoint runs.
+            tagged_stack,
             // A byte count of the register file.
             registers_value_bytes: _,
             // A byte count of the register label file.
@@ -2536,6 +2530,10 @@ impl InterpreterCore {
         #[cfg(not(test))]
         let drop_execution_roots = false;
         if !drop_execution_roots {
+            debug_assert!(
+                tagged_stack.is_empty(),
+                "tagged_stack must be materialized into registers before GC root marking"
+            );
             let active_register_end = self.gc_active_register_end();
             registers[..active_register_end]
                 .iter()

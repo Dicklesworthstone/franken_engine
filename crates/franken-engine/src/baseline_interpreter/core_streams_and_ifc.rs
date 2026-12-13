@@ -7186,8 +7186,7 @@ impl InterpreterCore {
         // Refusal above is atomic. On success, release the old attacker-sized
         // name before cloning a dominant callback context so the physical peak
         // never contains both the dead destination name and its replacement.
-        let previous_label =
-            std::mem::replace(&mut self.register_labels[actual_reg], Label::Public);
+        let previous_label = self.register_labels.set(actual_reg, Label::Public);
         drop(previous_label);
         let next_label = if context_dominates {
             drop(label);
@@ -7198,7 +7197,7 @@ impl InterpreterCore {
             label
         };
         let is_public = matches!(&next_label, Label::Public);
-        self.register_labels[actual_reg] = next_label;
+        let _ = self.register_labels.set(actual_reg, next_label);
         if is_public {
             self.seeded_register_labels.remove(&actual_reg);
         } else {
@@ -7925,7 +7924,7 @@ impl InterpreterCore {
 
         if let Some(final_label) = final_label {
             self.note_register_written(actual_array_register);
-            let Some(target_label) = self.register_labels.get_mut(actual_array_register) else {
+            if actual_array_register >= self.register_labels.len() {
                 self.mutate_heap(|heap| {
                     if let Some(target) = heap.get_mut(heap_index) {
                         *target = array_snapshot;
@@ -7939,11 +7938,13 @@ impl InterpreterCore {
                     register: array,
                     max: self.config.max_registers,
                 });
-            };
+            }
             let is_public = matches!(&final_label, Label::Public);
-            let previous_label = std::mem::replace(target_label, Label::Public);
+            let previous_label = self
+                .register_labels
+                .set(actual_array_register, Label::Public);
             drop(previous_label);
-            *target_label = final_label;
+            let _ = self.register_labels.set(actual_array_register, final_label);
             if !is_public {
                 self.all_register_labels_public = false;
             }
@@ -10465,7 +10466,7 @@ impl InterpreterCore {
         let accounted_bytes = self.charge_module_execution_snapshot()?;
         let registers = self.registers.to_vec();
         let register_bytes = self.registers_memory_bytes();
-        let register_labels = self.register_labels.clone();
+        let register_labels = self.register_labels.to_vec();
         let register_label_bytes = self.register_labels_memory_bytes();
         Ok(self.module_execution_snapshot(
             accounted_bytes,
@@ -10487,16 +10488,20 @@ impl InterpreterCore {
     ) -> Result<ModuleExecutionSnapshot, InterpreterError> {
         let accounted_bytes = self.charge_module_execution_snapshot()?;
         // The spare files are cleared throughout (bd-9vouw.500).
-        let (mut fresh_registers, mut fresh_labels) =
+        let (mut fresh_registers, _spare_labels) =
             self.take_spare_register_files(self.config.max_registers as usize);
         fresh_registers.resize(self.config.max_registers as usize, Value::Undefined);
-        fresh_labels.resize(self.register_labels.len(), Label::Public);
+        let label_len = self.register_labels.len();
         let register_bytes = self.registers_memory_bytes();
         let registers = std::mem::replace(&mut self.registers.value, fresh_registers);
         // `Undefined` carries no bytes beyond its slot.
         self.registers_value_bytes.set(Some(0));
         let register_label_bytes = self.register_labels_memory_bytes();
-        let register_labels = std::mem::replace(&mut self.register_labels, fresh_labels);
+        let previous_labels = std::mem::replace(
+            &mut self.register_labels,
+            RegisterTaintBitset::new(label_len),
+        );
+        let register_labels = previous_labels.to_vec();
         self.all_register_labels_public = true;
         // A Public label owns no bytes beyond its slot.
         self.register_labels_bytes.set(Some(0));

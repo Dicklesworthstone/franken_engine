@@ -45,7 +45,7 @@ mod delegated_hostcall_scratch_frame_tests_bd_z1peg3 {
     fn register_snapshot(core: &InterpreterCore, count: usize) -> (Vec<Value>, Vec<Label>) {
         (
             core.registers[..count].to_vec(),
-            core.register_labels[..count].to_vec(),
+            core.register_labels.to_vec_range(0..count),
         )
     }
 
@@ -56,11 +56,14 @@ mod delegated_hostcall_scratch_frame_tests_bd_z1peg3 {
             registers[0] = Value::str("occupant-zero");
             registers[1] = Value::Int(41);
         });
-        core.register_labels[0] = Label::Custom {
-            name: "occupant-label-with-a-distinct-name".to_string(),
-            level: 3,
-        };
-        core.register_labels[1] = Label::Secret;
+        core.register_labels.set(
+            0,
+            Label::Custom {
+                name: "occupant-label-with-a-distinct-name".to_string(),
+                level: 3,
+            },
+        );
+        core.register_labels.set(1, Label::Secret);
         core.all_register_labels_public = false;
         // A direct write of the label file, as the production writers'
         // cache maintenance would leave it (bd-9vouw.376).
@@ -262,7 +265,7 @@ mod delegated_hostcall_scratch_frame_tests_bd_z1peg3 {
         core.mutate_registers(|registers| {
             registers[0] = Value::str("survives-truncation");
         });
-        core.register_labels[0] = Label::Secret;
+        core.register_labels.set(0, Label::Secret);
         core.all_register_labels_public = false;
         core.sync_estimated_memory_bytes().expect("baseline sync");
         let original_len = core.registers.len();

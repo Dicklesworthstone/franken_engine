@@ -34,9 +34,9 @@ use super::{
     CompactLoopQuantum, CompactTier1Program, DenseIndexOverwrite, Float64, HeapObject,
     InterpreterCore, InterpreterError, Ir3Module, Label, MAX_SAFE_INTEGER,
     MEMORY_ESTIMATE_CALL_FRAME_BASE_BYTES, MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES,
-    MEMORY_ESTIMATE_SCOPE_FRAME_BASE_BYTES, MIN_SAFE_INTEGER, ObjectId, RuntimePropertyKey, Value,
-    estimate_index_property_entry_bytes, js_int_add, js_int_mod, js_int_mul, js_int_sub,
-    register_file_slot_limit,
+    MEMORY_ESTIMATE_SCOPE_FRAME_BASE_BYTES, MIN_SAFE_INTEGER, ObjectId, RuntimePropertyKey,
+    TaggedVal, Value, estimate_index_property_entry_bytes, js_int_add, js_int_mod, js_int_mul,
+    js_int_sub, register_file_slot_limit,
 };
 
 /// Verified metadata for a function eligible to run on the flat register-window
@@ -3003,10 +3003,26 @@ impl InterpreterCore {
             .hook
             .as_ref()
             .is_some_and(|hook| hook.call_hooks_enabled());
+        let mut unsampled_calls_remaining = if call_hooks_enabled {
+            self.hook
+                .as_ref()
+                .map_or(0, |hook| hook.neutral_calls_before_sample())
+        } else {
+            u64::MAX
+        };
+        let mut unsampled_calls_consumed = 0u64;
         let allocation_hooks_enabled = self
             .hook
             .as_ref()
             .is_some_and(|hook| hook.allocation_hooks_enabled());
+        let mut unsampled_allocs_remaining = if allocation_hooks_enabled {
+            self.hook
+                .as_ref()
+                .map_or(0, |hook| hook.neutral_allocations_before_sample())
+        } else {
+            u64::MAX
+        };
+        let mut unsampled_allocs_consumed = 0u64;
         let Some(max_base_mem) = self.fast_quantum_max_base_mem(self.config.max_total_memory_bytes)
         else {
             return false;
@@ -3869,7 +3885,7 @@ impl InterpreterCore {
                     ip += 1;
                 }
                 Op::Call => {
-                    if call_hooks_enabled {
+                    if call_hooks_enabled && unsampled_calls_remaining == 0 {
                         break;
                     }
                     let dst = op.dst;
@@ -4029,6 +4045,12 @@ impl InterpreterCore {
                         }
                     }
                     total_writes += copy_count as u64;
+                    if call_hooks_enabled {
+                        if unsampled_calls_remaining != u64::MAX {
+                            unsampled_calls_remaining -= 1;
+                        }
+                        unsampled_calls_consumed += 1;
+                    }
 
                     fast_frames.push(FastFrame {
                         return_ip: ip + 1,
@@ -4059,7 +4081,9 @@ impl InterpreterCore {
                     ip = meta.entry as usize;
                 }
                 Op::Construct => {
-                    if call_hooks_enabled || allocation_hooks_enabled {
+                    if (call_hooks_enabled && unsampled_calls_remaining == 0)
+                        || (allocation_hooks_enabled && unsampled_allocs_remaining == 0)
+                    {
                         break;
                     }
                     let dst = op.dst;
@@ -4226,6 +4250,18 @@ impl InterpreterCore {
                         instance_shape_id,
                     );
                     est_mem = est_mem.saturating_add(obj_bytes);
+                    if call_hooks_enabled {
+                        if unsampled_calls_remaining != u64::MAX {
+                            unsampled_calls_remaining -= 1;
+                        }
+                        unsampled_calls_consumed += 1;
+                    }
+                    if allocation_hooks_enabled {
+                        if unsampled_allocs_remaining != u64::MAX {
+                            unsampled_allocs_remaining -= 1;
+                        }
+                        unsampled_allocs_consumed += 1;
+                    }
                     let this_id = ObjectId(id_u32);
                     // Tier-R Construct performs 2 mutate_heap calls:
                     // alloc_object_with_prototype (+1) + setting constructor_function (+1).
@@ -5318,7 +5354,7 @@ impl InterpreterCore {
                     }
                 }
                 Op::NewObject => {
-                    if allocation_hooks_enabled {
+                    if allocation_hooks_enabled && unsampled_allocs_remaining == 0 {
                         break;
                     }
                     let dst = usize::from(op.dst);
@@ -5349,6 +5385,12 @@ impl InterpreterCore {
                         op.payload as usize,
                     );
                     est_mem = next_mem;
+                    if allocation_hooks_enabled {
+                        if unsampled_allocs_remaining != u64::MAX {
+                            unsampled_allocs_remaining -= 1;
+                        }
+                        unsampled_allocs_consumed += 1;
+                    }
                     // +1 seed_epoch for mutate_heap, +1 inside write_object_reg!
                     total_writes += 1;
                     write_object_reg!(dst, ObjectId(id_u32));
@@ -5356,7 +5398,7 @@ impl InterpreterCore {
                     ip += 1;
                 }
                 Op::NewArray => {
-                    if allocation_hooks_enabled {
+                    if allocation_hooks_enabled && unsampled_allocs_remaining == 0 {
                         break;
                     }
                     let dst = usize::from(op.dst);
@@ -5382,6 +5424,12 @@ impl InterpreterCore {
                         .value
                         .push_plain_empty(None, None, true, empty_array_shape_id);
                     est_mem = next_mem;
+                    if allocation_hooks_enabled {
+                        if unsampled_allocs_remaining != u64::MAX {
+                            unsampled_allocs_remaining -= 1;
+                        }
+                        unsampled_allocs_consumed += 1;
+                    }
                     // +1 seed_epoch for mutate_heap, +1 inside write_object_reg!
                     total_writes += 1;
                     write_object_reg!(dst, ObjectId(id_u32));
@@ -6333,6 +6381,16 @@ impl InterpreterCore {
         if let Some(guard) = checkpoint_guard.as_mut() {
             guard.advance_steps(tier_i_ops);
         }
+        if unsampled_calls_consumed > 0
+            && let Some(hook) = self.hook.as_ref()
+        {
+            hook.record_unsampled_neutral_calls(unsampled_calls_consumed);
+        }
+        if unsampled_allocs_consumed > 0
+            && let Some(hook) = self.hook.as_ref()
+        {
+            hook.record_unsampled_neutral_allocations(unsampled_allocs_consumed);
+        }
 
         self.ip = ip;
         self.instructions_executed = exec_ticks;
@@ -6385,6 +6443,1334 @@ impl InterpreterCore {
         if !fast_frames.is_empty() {
             self.materialize_fast_frames(&fast_frames, base, cur_width);
         }
+        true
+    }
+
+    /// Hoisted fast-call quantum executor over a pre-allocated contiguous
+    /// 8-byte `Vec<TaggedVal>` value stack (`RC-1210-4A`,
+    /// `bd-rc-2026-12-10-epic-jjbob.7`).
+    ///
+    /// Triggered directly at `FastOpcode::Call` (including non-loop recursive
+    /// entry points like `fib(28)` and deep closure call chains), executing
+    /// verified `fast_call_fn` frames on `self.tagged_stack` with zero per-call
+    /// heap allocation, zero `Value` drop glue, and bit-exact Tier-R parity on
+    /// `instructions_executed`, `seed_epoch`, `deterministic_witness`,
+    /// `jit_function_call_counts`, `tripwire_calls`, `estimated_memory_bytes`,
+    /// and mid-recursion bailout materialization.
+    pub(super) fn execute_hoisted_fast_call_quantum(
+        &mut self,
+        module: &Ir3Module,
+        program: &CompactTier1Program,
+        checkpoint_guard: &mut Option<crate::checkpoint::CheckpointGuard>,
+    ) -> bool {
+        #[derive(Clone, Copy)]
+        struct TaggedFastFrame {
+            fast_frame: FastFrame,
+            caller_sp: usize,
+            phys_base: usize,
+            width: usize,
+        }
+
+        let (gc_no_stress, _gc_safe_at_depth, _gc_trigger_objects, _gc_trigger_bytes) =
+            self.fast_quantum_gc_params();
+        let checkpoint_density = self.config.checkpoint_density;
+        if checkpoint_guard
+            .as_ref()
+            .is_some_and(|guard| guard.is_cancel_pending() || checkpoint_density <= 3)
+        {
+            return false;
+        }
+        if !self.all_register_labels_public
+            || !self.pending_lazy_seeds.is_empty()
+            || self.pending_exception.is_some()
+            || self.pending_return.is_some()
+            || self.active_execution_context_label().is_some()
+            || self.active_inline_callback_context_label.is_some()
+            || self.pending_hostcall_result_label.is_some()
+            || self.legacy_regexp_read_label.is_some()
+            || !self.object_mutation_labels.is_empty()
+            || !self.seeded_register_labels.is_empty()
+            || !self.mapped_argument_bindings.is_empty()
+            || self.active_generated_function_artifact.is_some()
+            || !self.all_host_property_tables_empty()
+            || !gc_no_stress
+            || self
+                .hook
+                .as_ref()
+                .is_some_and(|hook| hook.instruction_hooks_enabled())
+        {
+            return false;
+        }
+        let call_hooks_enabled = self
+            .hook
+            .as_ref()
+            .is_some_and(|hook| hook.call_hooks_enabled());
+        let mut unsampled_calls_remaining = if call_hooks_enabled {
+            self.hook
+                .as_ref()
+                .map_or(0, |hook| hook.neutral_calls_before_sample())
+        } else {
+            u64::MAX
+        };
+        if call_hooks_enabled && unsampled_calls_remaining == 0 {
+            return false;
+        }
+        let Some(max_base_mem) = self.fast_quantum_max_base_mem(self.config.max_total_memory_bytes)
+        else {
+            return false;
+        };
+        if self.estimated_memory_bytes > max_base_mem {
+            return false;
+        }
+
+        let budget_limit = self.config.instruction_budget;
+        let initial_exec_ticks = self.instructions_executed;
+        if initial_exec_ticks.saturating_add(4) > budget_limit {
+            return false;
+        }
+
+        let fast_ops = program.fast_ops_slice();
+        let entry_ip = self.ip;
+        let Some(&entry_op) = fast_ops.get(entry_ip) else {
+            return false;
+        };
+        if entry_op.opcode != FastOpcode::Call {
+            return false;
+        }
+
+        let max_registers = self.config.max_registers as usize;
+        let reg_slot_limit = register_file_slot_limit(self.config.max_call_depth, max_registers);
+        let max_call_depth = self.config.max_call_depth;
+        let max_scope_depth = self.config.max_scope_depth as usize;
+        let base_call_depth = self.effective_call_depth();
+        let base_scope_depth = self.scope_chain.depth();
+        let root_base = self.register_base;
+        let root_width = self.register_width;
+        let root_frame_limit = self
+            .registers
+            .value
+            .len()
+            .saturating_sub(root_base)
+            .min(max_registers)
+            .min(self.register_labels.len().saturating_sub(root_base));
+
+        let entry_dst = entry_op.dst;
+        let entry_callee_reg = usize::from(entry_op.lhs);
+        let entry_args_start = usize::from(entry_op.rhs);
+        let entry_args_count = entry_op.payload as usize;
+        if usize::from(entry_dst) >= root_frame_limit || entry_callee_reg >= root_frame_limit {
+            return false;
+        }
+
+        let mut special_closure_meta_mask = 0u8;
+        if !self.closure_generated_function_artifacts.is_empty() {
+            special_closure_meta_mask |= SPECIAL_CLOSURE_GENERATED;
+        }
+        if !self.closure_method_metadata.is_empty() {
+            special_closure_meta_mask |= SPECIAL_CLOSURE_METHOD;
+        }
+        if !self.closure_lexical_super_metadata.is_empty() {
+            special_closure_meta_mask |= SPECIAL_CLOSURE_LEXICAL_SUPER;
+        }
+        if !self.arrow_lexical_this.is_empty() {
+            special_closure_meta_mask |= SPECIAL_CLOSURE_ARROW_THIS;
+        }
+        if !self.arrow_derived_this.is_empty() {
+            special_closure_meta_mask |= SPECIAL_CLOSURE_ARROW_DERIVED;
+        }
+        if self.closure_module_origins.len() > 64
+            || self
+                .closure_module_origins
+                .values()
+                .any(|origin| origin != &module.header.source_label)
+        {
+            special_closure_meta_mask |= SPECIAL_CLOSURE_FOREIGN_ORIGIN;
+        }
+
+        let (entry_func_idx, entry_closure_id, entry_base_scope_depth, entry_captured_env_len) =
+            match &self.registers.value[root_base + entry_callee_reg] {
+                Value::Function(idx) => {
+                    if !self.call_stack.is_empty() {
+                        return false;
+                    }
+                    (*idx, None, base_scope_depth, 0)
+                }
+                Value::Closure(cid) => {
+                    if special_closure_meta_mask != 0
+                        && self.closure_has_special_call_meta(
+                            module,
+                            *cid,
+                            special_closure_meta_mask,
+                        )
+                    {
+                        return false;
+                    }
+                    let Some(closure) = self.closures.get(*cid as usize) else {
+                        return false;
+                    };
+                    let env_len = closure.captured_env.len();
+                    (closure.function_index, Some(*cid), env_len, env_len)
+                }
+                _ => return false,
+            };
+        let Some(entry_meta) = program.fast_call_fn(entry_func_idx) else {
+            return false;
+        };
+        if entry_meta.starts_with_sloppy_this
+            || base_call_depth >= max_call_depth
+            || entry_base_scope_depth >= max_scope_depth
+        {
+            return false;
+        }
+        let entry_scope_clone_frames = if entry_meta.scope_inert_leaf {
+            1u64
+        } else {
+            1u64.saturating_add(entry_captured_env_len as u64)
+                .saturating_add(base_scope_depth as u64)
+        };
+        let entry_virtual_stack_bytes = MEMORY_ESTIMATE_CALL_FRAME_BASE_BYTES.saturating_add(
+            entry_scope_clone_frames.saturating_mul(MEMORY_ESTIMATE_SCOPE_FRAME_BASE_BYTES),
+        );
+        let mut est_mem = self.estimated_memory_bytes;
+        if est_mem.saturating_add(entry_virtual_stack_bytes) > max_base_mem {
+            return false;
+        }
+
+        let entry_copy_count = entry_args_count.min(usize::from(entry_meta.arity));
+        if entry_copy_count > 8
+            || entry_args_start.saturating_add(entry_copy_count) > root_width.min(root_frame_limit)
+        {
+            return false;
+        }
+        let mut entry_args_buf = [TaggedVal::UNDEFINED; 8];
+        for (i, slot) in entry_args_buf[..entry_copy_count].iter_mut().enumerate() {
+            let Some(tv) = TaggedVal::try_from_scalar_value(
+                &self.registers.value[root_base + entry_args_start + i],
+            ) else {
+                return false;
+            };
+            *slot = tv;
+        }
+
+        let first_phys_base = root_base.saturating_add(root_width);
+        let first_width = usize::from(entry_meta.frame_size).min(max_registers);
+        let first_physical_end = first_phys_base.saturating_add(max_registers);
+        if first_physical_end > reg_slot_limit || first_width == 0 {
+            return false;
+        }
+
+        // Admission succeeded — take pre-allocated contiguous TaggedVal stack
+        // and module IC table for the duration of this fast-call burst.
+        let mut stack = std::mem::take(&mut self.tagged_stack);
+        stack.clear();
+        stack.resize(first_width, TaggedVal::UNDEFINED);
+        stack[..entry_copy_count].copy_from_slice(&entry_args_buf[..entry_copy_count]);
+
+        let instr_ptr = module.instructions.as_ptr() as usize;
+        let instr_len = module.instructions.len();
+        let mut ic_table = self.ic_store.take_or_create(instr_ptr, instr_len);
+        let scope_stamp = self.scope_chain.structural_stamp();
+        let global_id = self.name_resolving_global_object();
+        let witness_mode = self.config.witness_mode;
+        let mut det_witness = self.nondeterminism_trace.deterministic_witness;
+        let jit_hot_threshold = self.jit_hot_threshold;
+
+        let mut exec_ticks = initial_exec_ticks + 1;
+        let mut extra_exec_ticks = 0u64;
+        let mut total_writes = 1u64 + entry_copy_count as u64;
+        let mut peak_physical_frame_end = first_physical_end;
+        let mut unsampled_calls_consumed = 0u64;
+        if call_hooks_enabled {
+            if unsampled_calls_remaining != u64::MAX {
+                unsampled_calls_remaining -= 1;
+            }
+            unsampled_calls_consumed = 1;
+        }
+
+        let mut tracked_call_fn_idx = entry_func_idx;
+        let mut tracked_call_base = self
+            .jit_function_call_counts
+            .get(&entry_func_idx)
+            .copied()
+            .unwrap_or(0);
+        let mut tracked_call_delta = 1u64;
+        if tracked_call_base.wrapping_add(1) == jit_hot_threshold {
+            self.instructions_executed = exec_ticks;
+            self.estimated_memory_bytes = est_mem;
+            self.emit_tier_promotion_event(entry_func_idx, jit_hot_threshold);
+            self.emit_tier_promotion_event(entry_func_idx, jit_hot_threshold);
+            est_mem = self.estimated_memory_bytes;
+        }
+
+        let mut tracked_backedge_ip = usize::MAX;
+        let mut tracked_backedge_base = 0u64;
+        let mut tracked_backedge_delta = 0u64;
+
+        let mut next_checkpoint_tick = if checkpoint_guard.is_some() && checkpoint_density > 0 {
+            ((initial_exec_ticks / checkpoint_density) + 1).saturating_mul(checkpoint_density)
+        } else {
+            u64::MAX
+        };
+        let budget_stop_tick = if budget_limit == u64::MAX {
+            u64::MAX
+        } else {
+            budget_limit.saturating_sub(3)
+        };
+        let mut effective_stop_tick = budget_stop_tick.min(next_checkpoint_tick);
+
+        let mut frames: Vec<TaggedFastFrame> = Vec::with_capacity(64);
+        frames.push(TaggedFastFrame {
+            fast_frame: FastFrame {
+                return_ip: entry_ip + 1,
+                return_reg: entry_dst,
+                caller_base: root_base,
+                caller_width: root_width,
+                caller_frame_limit: root_frame_limit,
+                caller_closure_id: None,
+                caller_scope_depth: base_scope_depth,
+                func_idx: entry_func_idx,
+                closure_id: entry_closure_id,
+                scope_inert_leaf: entry_meta.scope_inert_leaf,
+                this_object: None,
+                new_target: None,
+                construct_this: None,
+                super_home_object: None,
+            },
+            caller_sp: usize::MAX,
+            phys_base: first_phys_base,
+            width: first_width,
+        });
+
+        let mut sp = 0usize;
+        let mut phys_base = first_phys_base;
+        let mut cur_width = first_width;
+        let mut active_closure_id = entry_closure_id;
+        let mut cur_scope_depth = if entry_meta.scope_inert_leaf {
+            entry_base_scope_depth
+        } else {
+            entry_base_scope_depth.saturating_add(1)
+        };
+        let mut ip = entry_meta.entry as usize;
+        let mut root_return: Option<(u16, TaggedVal)> = None;
+
+        use FastOpcode as Op;
+        loop {
+            if exec_ticks >= effective_stop_tick {
+                if exec_ticks >= next_checkpoint_tick
+                    && let Some(guard) = checkpoint_guard.as_ref()
+                {
+                    if guard.is_cancel_pending() {
+                        break;
+                    }
+                    next_checkpoint_tick =
+                        ((exec_ticks / checkpoint_density) + 1).saturating_mul(checkpoint_density);
+                    effective_stop_tick = budget_stop_tick.min(next_checkpoint_tick);
+                    if exec_ticks >= effective_stop_tick {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+            let Some(&op) = fast_ops.get(ip) else {
+                break;
+            };
+            match op.opcode {
+                Op::LoadInt => {
+                    let dst = usize::from(op.dst);
+                    if dst >= cur_width {
+                        break;
+                    }
+                    let value = op.payload as i64;
+                    let tv = if (MIN_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(&value) {
+                        TaggedVal::from_js_int(value)
+                    } else {
+                        TaggedVal::from_f64(value as f64)
+                    };
+                    stack[sp + dst] = tv;
+                    total_writes += 1;
+                    exec_ticks += 1;
+                    ip += 1;
+                }
+                Op::LoadFloat => {
+                    let dst = usize::from(op.dst);
+                    if dst >= cur_width {
+                        break;
+                    }
+                    let f = f64::from_bits(op.payload);
+                    if f.is_nan() && op.payload != super::CANONICAL_NAN_BITS {
+                        break;
+                    }
+                    stack[sp + dst] = TaggedVal::from_f64(f);
+                    total_writes += 1;
+                    exec_ticks += 1;
+                    ip += 1;
+                }
+                Op::LoadBool => {
+                    let dst = usize::from(op.dst);
+                    if dst >= cur_width {
+                        break;
+                    }
+                    stack[sp + dst] = TaggedVal::from_bool(op.payload != 0);
+                    total_writes += 1;
+                    exec_ticks += 1;
+                    ip += 1;
+                }
+                Op::LoadNull => {
+                    let dst = usize::from(op.dst);
+                    if dst >= cur_width {
+                        break;
+                    }
+                    stack[sp + dst] = TaggedVal::NULL;
+                    total_writes += 1;
+                    exec_ticks += 1;
+                    ip += 1;
+                }
+                Op::LoadUndefined => {
+                    let dst = usize::from(op.dst);
+                    if dst >= cur_width {
+                        break;
+                    }
+                    stack[sp + dst] = TaggedVal::UNDEFINED;
+                    total_writes += 1;
+                    exec_ticks += 1;
+                    ip += 1;
+                }
+                Op::Move => {
+                    let dst = usize::from(op.dst);
+                    let src = usize::from(op.lhs);
+                    if dst >= cur_width || src >= cur_width {
+                        break;
+                    }
+                    stack[sp + dst] = stack[sp + src];
+                    total_writes += 1;
+                    exec_ticks += 1;
+                    ip += 1;
+                }
+                Op::Add => {
+                    let dst = usize::from(op.dst);
+                    let lhs = usize::from(op.lhs);
+                    let rhs = usize::from(op.rhs);
+                    if dst >= cur_width || lhs >= cur_width || rhs >= cur_width {
+                        break;
+                    }
+                    let Some(res) = stack[sp + lhs].fast_num_add(stack[sp + rhs]) else {
+                        break;
+                    };
+                    stack[sp + dst] = res;
+                    total_writes += 1;
+                    exec_ticks += 1;
+                    ip += 1;
+                }
+                Op::Sub => {
+                    let dst = usize::from(op.dst);
+                    let lhs = usize::from(op.lhs);
+                    let rhs = usize::from(op.rhs);
+                    if dst >= cur_width || lhs >= cur_width || rhs >= cur_width {
+                        break;
+                    }
+                    let Some(res) = stack[sp + lhs].fast_num_sub(stack[sp + rhs]) else {
+                        break;
+                    };
+                    stack[sp + dst] = res;
+                    total_writes += 1;
+                    exec_ticks += 1;
+                    ip += 1;
+                }
+                Op::Mul => {
+                    let dst = usize::from(op.dst);
+                    let lhs = usize::from(op.lhs);
+                    let rhs = usize::from(op.rhs);
+                    if dst >= cur_width || lhs >= cur_width || rhs >= cur_width {
+                        break;
+                    }
+                    let Some(res) = stack[sp + lhs].fast_num_mul(stack[sp + rhs]) else {
+                        break;
+                    };
+                    stack[sp + dst] = res;
+                    total_writes += 1;
+                    exec_ticks += 1;
+                    ip += 1;
+                }
+                Op::Div => {
+                    let dst = usize::from(op.dst);
+                    let lhs = usize::from(op.lhs);
+                    let rhs = usize::from(op.rhs);
+                    if dst >= cur_width || lhs >= cur_width || rhs >= cur_width {
+                        break;
+                    }
+                    let (Some(a), Some(b)) = (
+                        stack[sp + lhs].to_number_f64(),
+                        stack[sp + rhs].to_number_f64(),
+                    ) else {
+                        break;
+                    };
+                    let res = a / b;
+                    if res.is_nan() {
+                        break;
+                    }
+                    stack[sp + dst] = TaggedVal::from_js_number(res);
+                    total_writes += 1;
+                    exec_ticks += 1;
+                    ip += 1;
+                }
+                Op::Mod => {
+                    let dst = usize::from(op.dst);
+                    let lhs = usize::from(op.lhs);
+                    let rhs = usize::from(op.rhs);
+                    if dst >= cur_width || lhs >= cur_width || rhs >= cur_width {
+                        break;
+                    }
+                    let res = if let (Some(a), Some(b)) =
+                        (stack[sp + lhs].as_smi(), stack[sp + rhs].as_smi())
+                    {
+                        if b == 0 {
+                            break;
+                        }
+                        if let Some(rem) = a.checked_rem(b) {
+                            if a < 0 && rem == 0 {
+                                TaggedVal::from_f64(-0.0)
+                            } else {
+                                TaggedVal::from_smi(rem)
+                            }
+                        } else {
+                            // i32::MIN % -1 == -0.0
+                            TaggedVal::from_f64(-0.0)
+                        }
+                    } else {
+                        let (Some(a), Some(b)) = (
+                            stack[sp + lhs].to_number_f64(),
+                            stack[sp + rhs].to_number_f64(),
+                        ) else {
+                            break;
+                        };
+                        let r = a % b;
+                        if r.is_nan() {
+                            break;
+                        }
+                        TaggedVal::from_js_number(r)
+                    };
+                    stack[sp + dst] = res;
+                    total_writes += 1;
+                    exec_ticks += 1;
+                    ip += 1;
+                }
+                Op::Inc | Op::Dec => {
+                    let dst = usize::from(op.dst);
+                    let src = usize::from(op.lhs);
+                    if dst >= cur_width || src >= cur_width {
+                        break;
+                    }
+                    let delta = if op.opcode == Op::Inc { 1i32 } else { -1i32 };
+                    let Some(res) = stack[sp + src].fast_num_add(TaggedVal::from_smi(delta)) else {
+                        break;
+                    };
+                    stack[sp + dst] = res;
+                    total_writes += 1;
+                    exec_ticks += 1;
+                    ip += 1;
+                }
+                Op::UnaryNeg => {
+                    let dst = usize::from(op.dst);
+                    let src = usize::from(op.lhs);
+                    if dst >= cur_width || src >= cur_width {
+                        break;
+                    }
+                    let Some(a) = stack[sp + src].to_number_f64() else {
+                        break;
+                    };
+                    let neg = -a;
+                    if neg.is_nan() {
+                        break;
+                    }
+                    stack[sp + dst] = TaggedVal::from_js_number(neg);
+                    total_writes += 1;
+                    exec_ticks += 1;
+                    ip += 1;
+                }
+                Op::UnaryPlus => {
+                    let dst = usize::from(op.dst);
+                    let src = usize::from(op.lhs);
+                    if dst >= cur_width || src >= cur_width {
+                        break;
+                    }
+                    let tv = stack[sp + src];
+                    if tv.as_smi().is_none() && !tv.is_f64() {
+                        break;
+                    }
+                    stack[sp + dst] = tv;
+                    total_writes += 1;
+                    exec_ticks += 1;
+                    ip += 1;
+                }
+                Op::LogicalNot => {
+                    let dst = usize::from(op.dst);
+                    let src = usize::from(op.lhs);
+                    if dst >= cur_width || src >= cur_width {
+                        break;
+                    }
+                    let Some(truthy) = stack[sp + src].is_truthy_scalar() else {
+                        break;
+                    };
+                    stack[sp + dst] = TaggedVal::from_bool(!truthy);
+                    total_writes += 1;
+                    exec_ticks += 1;
+                    ip += 1;
+                }
+                Op::BitNot => {
+                    let dst = usize::from(op.dst);
+                    let src = usize::from(op.lhs);
+                    if dst >= cur_width || src >= cur_width {
+                        break;
+                    }
+                    let Some(a) = stack[sp + src].as_smi() else {
+                        break;
+                    };
+                    stack[sp + dst] = TaggedVal::from_smi(!a);
+                    total_writes += 1;
+                    exec_ticks += 1;
+                    ip += 1;
+                }
+                Op::Void => {
+                    let dst = usize::from(op.dst);
+                    let src = usize::from(op.lhs);
+                    if dst >= cur_width || src >= cur_width {
+                        break;
+                    }
+                    stack[sp + dst] = TaggedVal::UNDEFINED;
+                    total_writes += 1;
+                    exec_ticks += 1;
+                    ip += 1;
+                }
+                Op::Lt | Op::Lte | Op::Gt | Op::Gte => {
+                    let dst = usize::from(op.dst);
+                    let lhs = usize::from(op.lhs);
+                    let rhs = usize::from(op.rhs);
+                    if dst >= cur_width || lhs >= cur_width || rhs >= cur_width {
+                        break;
+                    }
+                    let a_tv = stack[sp + lhs];
+                    let b_tv = stack[sp + rhs];
+                    let cmp = if let (Some(a), Some(b)) = (a_tv.as_smi(), b_tv.as_smi()) {
+                        match op.opcode {
+                            Op::Lt => a < b,
+                            Op::Lte => a <= b,
+                            Op::Gt => a > b,
+                            Op::Gte => a >= b,
+                            _ => unreachable!(),
+                        }
+                    } else {
+                        let (Some(a), Some(b)) = (a_tv.to_number_f64(), b_tv.to_number_f64())
+                        else {
+                            break;
+                        };
+                        match op.opcode {
+                            Op::Lt => a < b,
+                            Op::Lte => a <= b,
+                            Op::Gt => a > b,
+                            Op::Gte => a >= b,
+                            _ => unreachable!(),
+                        }
+                    };
+                    stack[sp + dst] = TaggedVal::from_bool(cmp);
+                    total_writes += 1;
+                    exec_ticks += 1;
+                    ip += 1;
+                }
+                Op::StrictEq | Op::StrictNotEq => {
+                    let dst = usize::from(op.dst);
+                    let lhs = usize::from(op.lhs);
+                    let rhs = usize::from(op.rhs);
+                    if dst >= cur_width || lhs >= cur_width || rhs >= cur_width {
+                        break;
+                    }
+                    let a_tv = stack[sp + lhs];
+                    let b_tv = stack[sp + rhs];
+                    let eq = if let (Some(a), Some(b)) = (a_tv.as_smi(), b_tv.as_smi()) {
+                        a == b
+                    } else if let (Some(a), Some(b)) = (a_tv.to_number_f64(), b_tv.to_number_f64())
+                    {
+                        a == b
+                    } else if a_tv.to_number_f64().is_some() || b_tv.to_number_f64().is_some() {
+                        false
+                    } else if a_tv.is_inline_str()
+                        || b_tv.is_inline_str()
+                        || a_tv.as_string_id().is_some()
+                        || b_tv.as_string_id().is_some()
+                        || a_tv.as_bigint_id().is_some()
+                        || b_tv.as_bigint_id().is_some()
+                        || a_tv.as_side_table().is_some()
+                        || b_tv.as_side_table().is_some()
+                    {
+                        break;
+                    } else {
+                        a_tv.to_bits() == b_tv.to_bits()
+                    };
+                    let res = if op.opcode == Op::StrictNotEq {
+                        !eq
+                    } else {
+                        eq
+                    };
+                    stack[sp + dst] = TaggedVal::from_bool(res);
+                    total_writes += 1;
+                    exec_ticks += 1;
+                    ip += 1;
+                }
+                Op::Eq | Op::NotEq => {
+                    let dst = usize::from(op.dst);
+                    let lhs = usize::from(op.lhs);
+                    let rhs = usize::from(op.rhs);
+                    if dst >= cur_width || lhs >= cur_width || rhs >= cur_width {
+                        break;
+                    }
+                    let a_tv = stack[sp + lhs];
+                    let b_tv = stack[sp + rhs];
+                    let eq = if let (Some(a), Some(b)) = (a_tv.as_smi(), b_tv.as_smi()) {
+                        a == b
+                    } else if let (Some(a), Some(b)) = (a_tv.to_number_f64(), b_tv.to_number_f64())
+                    {
+                        a == b
+                    } else if a_tv.is_nullish() && b_tv.is_nullish() {
+                        true
+                    } else if let (Some(a), Some(b)) = (a_tv.as_bool(), b_tv.as_bool()) {
+                        a == b
+                    } else {
+                        break;
+                    };
+                    let res = if op.opcode == Op::NotEq { !eq } else { eq };
+                    stack[sp + dst] = TaggedVal::from_bool(res);
+                    total_writes += 1;
+                    exec_ticks += 1;
+                    ip += 1;
+                }
+                Op::BitAnd | Op::BitOr | Op::BitXor | Op::Shl | Op::Shr | Op::Ushr => {
+                    let dst = usize::from(op.dst);
+                    let lhs = usize::from(op.lhs);
+                    let rhs = usize::from(op.rhs);
+                    if dst >= cur_width || lhs >= cur_width || rhs >= cur_width {
+                        break;
+                    }
+                    let (Some(a), Some(b)) = (stack[sp + lhs].as_smi(), stack[sp + rhs].as_smi())
+                    else {
+                        break;
+                    };
+                    let res = match op.opcode {
+                        Op::BitAnd => TaggedVal::from_smi(a & b),
+                        Op::BitOr => TaggedVal::from_smi(a | b),
+                        Op::BitXor => TaggedVal::from_smi(a ^ b),
+                        Op::Shl => TaggedVal::from_smi(a.wrapping_shl((b as u32) & 0x1F)),
+                        Op::Shr => TaggedVal::from_smi(a.wrapping_shr((b as u32) & 0x1F)),
+                        Op::Ushr => TaggedVal::from_js_int(i64::from(
+                            (a as u32).wrapping_shr((b as u32) & 0x1F),
+                        )),
+                        _ => unreachable!(),
+                    };
+                    stack[sp + dst] = res;
+                    total_writes += 1;
+                    exec_ticks += 1;
+                    ip += 1;
+                }
+                Op::Jump => {
+                    let target = op.payload as usize;
+                    exec_ticks += 1;
+                    if target <= ip {
+                        if tracked_backedge_ip != target {
+                            if tracked_backedge_delta > 0 {
+                                self.jit_loop_iteration_counts
+                                    .add_count(tracked_backedge_ip, tracked_backedge_delta);
+                            }
+                            tracked_backedge_ip = target;
+                            tracked_backedge_base = self.jit_loop_iteration_counts.get(target);
+                            tracked_backedge_delta = 0;
+                        }
+                        tracked_backedge_delta += 1;
+                        if tracked_backedge_base.wrapping_add(tracked_backedge_delta)
+                            == jit_hot_threshold
+                        {
+                            self.instructions_executed = exec_ticks;
+                            self.estimated_memory_bytes = est_mem;
+                            self.emit_tier_promotion_event(target as u32, jit_hot_threshold);
+                            est_mem = self.estimated_memory_bytes;
+                        }
+                    }
+                    ip = target;
+                }
+                Op::JumpIf | Op::JumpIfNot => {
+                    let cond = usize::from(op.lhs);
+                    if cond >= cur_width {
+                        break;
+                    }
+                    let Some(truthy) = stack[sp + cond].is_truthy_scalar() else {
+                        break;
+                    };
+                    let taken = if op.opcode == Op::JumpIf {
+                        truthy
+                    } else {
+                        !truthy
+                    };
+                    exec_ticks += 1;
+                    if taken {
+                        let target = op.payload as usize;
+                        if target <= ip {
+                            if tracked_backedge_ip != target {
+                                if tracked_backedge_delta > 0 {
+                                    self.jit_loop_iteration_counts
+                                        .add_count(tracked_backedge_ip, tracked_backedge_delta);
+                                }
+                                tracked_backedge_ip = target;
+                                tracked_backedge_base = self.jit_loop_iteration_counts.get(target);
+                                tracked_backedge_delta = 0;
+                            }
+                            tracked_backedge_delta += 1;
+                            if tracked_backedge_base.wrapping_add(tracked_backedge_delta)
+                                == jit_hot_threshold
+                            {
+                                self.instructions_executed = exec_ticks;
+                                self.estimated_memory_bytes = est_mem;
+                                self.emit_tier_promotion_event(target as u32, jit_hot_threshold);
+                                est_mem = self.estimated_memory_bytes;
+                            }
+                        }
+                        ip = target;
+                    } else {
+                        ip += 1;
+                    }
+                }
+                Op::JumpIfNullish => {
+                    let cond = usize::from(op.lhs);
+                    if cond >= cur_width {
+                        break;
+                    }
+                    let taken = stack[sp + cond].is_nullish();
+                    exec_ticks += 1;
+                    if taken {
+                        let target = op.payload as usize;
+                        if target <= ip {
+                            if tracked_backedge_ip != target {
+                                if tracked_backedge_delta > 0 {
+                                    self.jit_loop_iteration_counts
+                                        .add_count(tracked_backedge_ip, tracked_backedge_delta);
+                                }
+                                tracked_backedge_ip = target;
+                                tracked_backedge_base = self.jit_loop_iteration_counts.get(target);
+                                tracked_backedge_delta = 0;
+                            }
+                            tracked_backedge_delta += 1;
+                            if tracked_backedge_base.wrapping_add(tracked_backedge_delta)
+                                == jit_hot_threshold
+                            {
+                                self.instructions_executed = exec_ticks;
+                                self.estimated_memory_bytes = est_mem;
+                                self.emit_tier_promotion_event(target as u32, jit_hot_threshold);
+                                est_mem = self.estimated_memory_bytes;
+                            }
+                        }
+                        ip = target;
+                    } else {
+                        ip += 1;
+                    }
+                }
+                Op::LoadName => {
+                    let dst = usize::from(op.dst);
+                    if dst >= cur_width {
+                        break;
+                    }
+                    let Some(gid) = global_id else {
+                        break;
+                    };
+                    let ic_slot = &mut ic_table.slots[ip];
+                    let hit = match ic_slot {
+                        IpIcSlot::GlobalName {
+                            global_id: cached_gid,
+                            global_shape_id,
+                            scope_stamp: cached_stamp,
+                            closure_id: cached_cid,
+                            slot,
+                            witness,
+                            ..
+                        } if *cached_gid == gid
+                            && *cached_stamp == scope_stamp
+                            && *cached_cid == active_closure_id =>
+                        {
+                            if let Some((cur_shape, obj)) =
+                                self.heap.value.get_with_shape(gid.0 as usize)
+                                && cur_shape == *global_shape_id
+                                && let Some(v) = obj.properties.get_ordinary_slot(*slot)
+                                && let Some(tv) = TaggedVal::try_from_scalar_value(v)
+                            {
+                                witness.fold_into_mode(witness_mode, &mut det_witness);
+                                Some(tv)
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    };
+                    let tv = if let Some(tv) = hit {
+                        tv
+                    } else {
+                        let mut read_witness = det_witness;
+                        let Some(val) = self.fast_load_name_ic_miss(
+                            module,
+                            ic_slot,
+                            FastGlobalNameKey {
+                                gid,
+                                pool_idx: op.payload as u32,
+                                scope_stamp,
+                                active_closure_id,
+                            },
+                            &mut read_witness,
+                        ) else {
+                            break;
+                        };
+                        let Some(tv) = TaggedVal::try_from_scalar_value(&val) else {
+                            break;
+                        };
+                        det_witness = read_witness;
+                        tv
+                    };
+                    stack[sp + dst] = tv;
+                    total_writes += 1;
+                    exec_ticks += 3;
+                    extra_exec_ticks += 2;
+                    ip += 1;
+                }
+                Op::LoadScoped => {
+                    let dst = usize::from(op.dst);
+                    if dst >= cur_width {
+                        break;
+                    }
+                    let ic_slot = &mut ic_table.slots[ip];
+                    let rc_opt = match ic_slot {
+                        IpIcSlot::ScopedCell {
+                            closure_id: cached_cid,
+                            scope_stamp: cached_stamp,
+                            cell,
+                            ..
+                        } if *cached_cid == active_closure_id && *cached_stamp == scope_stamp => {
+                            cell.upgrade()
+                        }
+                        _ => None,
+                    };
+                    let rc = if let Some(rc) = rc_opt {
+                        rc
+                    } else {
+                        let Some(populated) = self.populate_scoped_cell_ic(
+                            module,
+                            op.payload as u32,
+                            active_closure_id,
+                            scope_stamp,
+                        ) else {
+                            break;
+                        };
+                        let IpIcSlot::ScopedCell { ref cell, .. } = populated else {
+                            break;
+                        };
+                        let Some(rc) = cell.upgrade() else {
+                            break;
+                        };
+                        *ic_slot = populated;
+                        rc
+                    };
+                    let tv = {
+                        let Ok(state) = rc.try_borrow() else {
+                            break;
+                        };
+                        if !state.initialized || !matches!(state.label, Label::Public) {
+                            break;
+                        }
+                        let Some(tv) = TaggedVal::try_from_scalar_value(&state.value) else {
+                            break;
+                        };
+                        tv
+                    };
+                    stack[sp + dst] = tv;
+                    total_writes += 1;
+                    exec_ticks += 1;
+                    ip += 1;
+                }
+                Op::StoreScoped => {
+                    let src = usize::from(op.lhs);
+                    if src >= cur_width {
+                        break;
+                    }
+                    let Some(val) = stack[sp + src].try_to_scalar_value() else {
+                        break;
+                    };
+                    let ic_slot = &mut ic_table.slots[ip];
+                    let rc_opt = match ic_slot {
+                        IpIcSlot::ScopedCell {
+                            closure_id: cached_cid,
+                            scope_stamp: cached_stamp,
+                            cell,
+                            immutable: false,
+                        } if *cached_cid == active_closure_id && *cached_stamp == scope_stamp => {
+                            cell.upgrade()
+                        }
+                        _ => None,
+                    };
+                    let rc = if let Some(rc) = rc_opt {
+                        rc
+                    } else {
+                        let Some(populated) = self.populate_scoped_cell_ic(
+                            module,
+                            op.payload as u32,
+                            active_closure_id,
+                            scope_stamp,
+                        ) else {
+                            break;
+                        };
+                        let IpIcSlot::ScopedCell {
+                            ref cell,
+                            immutable: false,
+                            ..
+                        } = populated
+                        else {
+                            break;
+                        };
+                        let Some(rc) = cell.upgrade() else {
+                            break;
+                        };
+                        *ic_slot = populated;
+                        rc
+                    };
+                    let stored = {
+                        let Ok(mut state) = rc.try_borrow_mut() else {
+                            break;
+                        };
+                        if !state.initialized
+                            || state.live_export.is_some()
+                            || !matches!(state.label, Label::Public)
+                            || !Self::static_register_value(&state.value)
+                        {
+                            false
+                        } else {
+                            state.value = val;
+                            true
+                        }
+                    };
+                    if !stored {
+                        break;
+                    }
+                    exec_ticks += 1;
+                    ip += 1;
+                }
+                Op::Call => {
+                    if call_hooks_enabled && unsampled_calls_remaining == 0 {
+                        break;
+                    }
+                    let dst = op.dst;
+                    let callee_reg = usize::from(op.lhs);
+                    let args_start = usize::from(op.rhs);
+                    let args_count = op.payload as usize;
+                    if usize::from(dst) >= cur_width || callee_reg >= cur_width {
+                        break;
+                    }
+                    let callee_tv = stack[sp + callee_reg];
+                    let (func_idx, callee_closure_id, callee_base_scope_depth, captured_env_len) =
+                        if let Some(cid) = callee_tv.as_closure() {
+                            if special_closure_meta_mask != 0
+                                && self.closure_has_special_call_meta(
+                                    module,
+                                    cid,
+                                    special_closure_meta_mask,
+                                )
+                            {
+                                break;
+                            }
+                            let Some(closure) = self.closures.get(cid as usize) else {
+                                break;
+                            };
+                            let env_len = closure.captured_env.len();
+                            (closure.function_index, Some(cid), env_len, env_len)
+                        } else if let Some(idx) = callee_tv.as_function() {
+                            if active_closure_id.is_some() {
+                                break;
+                            }
+                            (idx, None, cur_scope_depth, 0)
+                        } else {
+                            break;
+                        };
+                    let Some(meta) = program.fast_call_fn(func_idx) else {
+                        break;
+                    };
+                    if meta.starts_with_sloppy_this
+                        || base_call_depth.saturating_add(frames.len()) >= max_call_depth
+                        || callee_base_scope_depth >= max_scope_depth
+                    {
+                        break;
+                    }
+                    let scope_clone_frames = if meta.scope_inert_leaf {
+                        1u64
+                    } else {
+                        1u64.saturating_add(captured_env_len as u64)
+                            .saturating_add(cur_scope_depth as u64)
+                    };
+                    let virtual_stack_bytes = ((frames.len() + 1) as u64).saturating_mul(
+                        MEMORY_ESTIMATE_CALL_FRAME_BASE_BYTES.saturating_add(
+                            scope_clone_frames
+                                .saturating_mul(MEMORY_ESTIMATE_SCOPE_FRAME_BASE_BYTES),
+                        ),
+                    );
+                    if est_mem.saturating_add(virtual_stack_bytes) > max_base_mem {
+                        break;
+                    }
+                    let copy_count = args_count.min(usize::from(meta.arity));
+                    if copy_count > 8 || args_start.saturating_add(copy_count) > cur_width {
+                        break;
+                    }
+                    let next_phys_base = phys_base.saturating_add(cur_width);
+                    let callee_width = usize::from(meta.frame_size).min(max_registers);
+                    let physical_frame_end = next_phys_base.saturating_add(max_registers);
+                    if physical_frame_end > reg_slot_limit || callee_width == 0 {
+                        break;
+                    }
+
+                    // Record JIT function call count (matching Tier-R double promote event).
+                    if tracked_call_fn_idx != func_idx {
+                        if tracked_call_delta > 0 {
+                            *self
+                                .jit_function_call_counts
+                                .entry(tracked_call_fn_idx)
+                                .or_insert(0) += tracked_call_delta;
+                        }
+                        tracked_call_fn_idx = func_idx;
+                        tracked_call_base = self
+                            .jit_function_call_counts
+                            .get(&func_idx)
+                            .copied()
+                            .unwrap_or(0);
+                        tracked_call_delta = 0;
+                    }
+                    tracked_call_delta += 1;
+                    let total_calls = tracked_call_base.wrapping_add(tracked_call_delta);
+                    if total_calls == jit_hot_threshold {
+                        self.instructions_executed = exec_ticks + 1;
+                        self.estimated_memory_bytes = est_mem;
+                        self.emit_tier_promotion_event(func_idx, total_calls);
+                        self.emit_tier_promotion_event(func_idx, total_calls);
+                        est_mem = self.estimated_memory_bytes;
+                    }
+
+                    if physical_frame_end > peak_physical_frame_end {
+                        peak_physical_frame_end = physical_frame_end;
+                    }
+                    let next_sp = sp + cur_width;
+                    let next_end = next_sp + callee_width;
+                    if next_end > stack.len() {
+                        stack.resize(next_end, TaggedVal::UNDEFINED);
+                    }
+                    // Clear callee window and copy 8-byte TaggedVal args directly.
+                    stack[next_sp..next_end].fill(TaggedVal::UNDEFINED);
+                    for i in 0..copy_count {
+                        stack[next_sp + i] = stack[sp + args_start + i];
+                    }
+                    total_writes += 1 + copy_count as u64;
+                    if call_hooks_enabled {
+                        if unsampled_calls_remaining != u64::MAX {
+                            unsampled_calls_remaining -= 1;
+                        }
+                        unsampled_calls_consumed += 1;
+                    }
+
+                    frames.push(TaggedFastFrame {
+                        fast_frame: FastFrame {
+                            return_ip: ip + 1,
+                            return_reg: dst,
+                            caller_base: phys_base,
+                            caller_width: cur_width,
+                            caller_frame_limit: cur_width,
+                            caller_closure_id: active_closure_id,
+                            caller_scope_depth: cur_scope_depth,
+                            func_idx,
+                            closure_id: callee_closure_id,
+                            scope_inert_leaf: meta.scope_inert_leaf,
+                            this_object: None,
+                            new_target: None,
+                            construct_this: None,
+                            super_home_object: None,
+                        },
+                        caller_sp: sp,
+                        phys_base: next_phys_base,
+                        width: callee_width,
+                    });
+                    sp = next_sp;
+                    phys_base = next_phys_base;
+                    cur_width = callee_width;
+                    active_closure_id = callee_closure_id;
+                    cur_scope_depth = if meta.scope_inert_leaf {
+                        callee_base_scope_depth
+                    } else {
+                        callee_base_scope_depth.saturating_add(1)
+                    };
+                    exec_ticks += 1;
+                    ip = meta.entry as usize;
+                }
+                Op::Return | Op::ReturnUndefined => {
+                    let is_undef = op.opcode == Op::ReturnUndefined;
+                    let val_reg = usize::from(op.lhs);
+                    if !is_undef && val_reg >= cur_width {
+                        break;
+                    }
+                    let ret_tv = if is_undef {
+                        TaggedVal::UNDEFINED
+                    } else {
+                        stack[sp + val_reg]
+                    };
+                    let Some(tframe) = frames.pop() else {
+                        break;
+                    };
+                    exec_ticks += 1;
+                    total_writes += 1;
+                    ip = tframe.fast_frame.return_ip;
+                    if frames.is_empty() {
+                        root_return = Some((tframe.fast_frame.return_reg, ret_tv));
+                        break;
+                    }
+                    sp = tframe.caller_sp;
+                    phys_base = tframe.fast_frame.caller_base;
+                    cur_width = tframe.fast_frame.caller_width;
+                    active_closure_id = tframe.fast_frame.caller_closure_id;
+                    cur_scope_depth = tframe.fast_frame.caller_scope_depth;
+                    stack[sp + usize::from(tframe.fast_frame.return_reg)] = ret_tv;
+                }
+                _ => break,
+            }
+        }
+
+        // Epilogue: restore module IC table and commit all batched VM state ONCE.
+        self.ic_store.restore(instr_ptr, instr_len, ic_table);
+        let tier_i_ops = exec_ticks - initial_exec_ticks - extra_exec_ticks;
+        if let Some(guard) = checkpoint_guard.as_mut() {
+            guard.advance_steps(tier_i_ops);
+        }
+        if unsampled_calls_consumed > 0
+            && let Some(hook) = self.hook.as_ref()
+        {
+            hook.record_unsampled_neutral_calls(unsampled_calls_consumed);
+        }
+
+        self.ip = ip;
+        self.instructions_executed = exec_ticks;
+        self.tier_i_instructions_executed =
+            self.tier_i_instructions_executed.saturating_add(tier_i_ops);
+        self.tier_i_specialized_instructions_executed = self
+            .tier_i_specialized_instructions_executed
+            .saturating_add(tier_i_ops);
+        self.last_post_run_epoch = None;
+        self.seed_epoch = self.seed_epoch.wrapping_add(total_writes);
+        self.estimated_memory_bytes = est_mem;
+        self.nondeterminism_trace.deterministic_witness = det_witness;
+        if tracked_backedge_delta > 0 {
+            self.jit_loop_iteration_counts
+                .add_count(tracked_backedge_ip, tracked_backedge_delta);
+        }
+        if tracked_call_delta > 0 {
+            *self
+                .jit_function_call_counts
+                .entry(tracked_call_fn_idx)
+                .or_insert(0) += tracked_call_delta;
+        }
+
+        // Preserve legacy fixed-stride physical register/label extent for exact
+        // snapshot memory-budget parity.
+        if peak_physical_frame_end > self.registers.value.len() {
+            self.registers
+                .value
+                .resize(peak_physical_frame_end, Value::Undefined);
+        }
+        if peak_physical_frame_end > self.register_labels.len() {
+            self.register_labels.resize_public(peak_physical_frame_end);
+        }
+
+        let mut reg_bytes_released = 0u64;
+        if let Some((ret_reg, ret_tv)) = root_return {
+            // Root call returned cleanly: scrub any pre-existing dirty tail above
+            // the caller's window so `register_dirty_end` stays exact, then write
+            // the returned scalar into the caller's destination slot.
+            let root_window_end = root_base.saturating_add(root_width);
+            let old_dirty = self.register_dirty_end.min(self.registers.value.len());
+            if old_dirty > root_window_end {
+                for slot in &mut self.registers.value[root_window_end..old_dirty] {
+                    if !matches!(slot, Value::Undefined) {
+                        if Self::static_register_value(slot) {
+                            std::mem::forget(std::mem::replace(slot, Value::Undefined));
+                        } else {
+                            let old_bytes = Self::estimate_value_bytes(slot);
+                            reg_bytes_released = reg_bytes_released.saturating_add(old_bytes);
+                            *slot = Value::Undefined;
+                        }
+                    }
+                }
+            }
+            let dst_phys = root_base + usize::from(ret_reg);
+            let ret_val = ret_tv
+                .try_to_scalar_value()
+                .expect("fast-call stack holds only scalar TaggedVals");
+            let slot = &mut self.registers.value[dst_phys];
+            if Self::static_register_value(slot) {
+                std::mem::forget(std::mem::replace(slot, ret_val));
+            } else {
+                let old_bytes = Self::estimate_value_bytes(slot);
+                reg_bytes_released = reg_bytes_released.saturating_add(old_bytes);
+                *slot = ret_val;
+            }
+            self.register_dirty_end = (dst_phys + 1).max(old_dirty.min(root_window_end));
+        } else {
+            // Mid-recursion bailout: materialize every live TaggedVal frame back
+            // into its exact physical register slice and push CallFrames so Tier-R
+            // resumes seamlessly at exact IP.
+            let mut max_live_end = root_base.saturating_add(root_width);
+            let mut cur_stack_offset = 0usize;
+            for tframe in &frames {
+                let dst_slice =
+                    &mut self.registers.value[tframe.phys_base..tframe.phys_base + tframe.width];
+                let src_slice = &stack[cur_stack_offset..cur_stack_offset + tframe.width];
+                for (dst_slot, &tv) in dst_slice.iter_mut().zip(src_slice.iter()) {
+                    let val = tv
+                        .try_to_scalar_value()
+                        .expect("fast-call stack holds only scalar TaggedVals");
+                    if Self::static_register_value(dst_slot) {
+                        std::mem::forget(std::mem::replace(dst_slot, val));
+                    } else {
+                        let old_bytes = Self::estimate_value_bytes(dst_slot);
+                        reg_bytes_released = reg_bytes_released.saturating_add(old_bytes);
+                        *dst_slot = val;
+                    }
+                }
+                cur_stack_offset += tframe.width;
+                max_live_end = max_live_end.max(tframe.phys_base + tframe.width);
+            }
+            let old_dirty = self.register_dirty_end.min(self.registers.value.len());
+            if old_dirty > max_live_end {
+                for slot in &mut self.registers.value[max_live_end..old_dirty] {
+                    if !matches!(slot, Value::Undefined) {
+                        if Self::static_register_value(slot) {
+                            std::mem::forget(std::mem::replace(slot, Value::Undefined));
+                        } else {
+                            let old_bytes = Self::estimate_value_bytes(slot);
+                            reg_bytes_released = reg_bytes_released.saturating_add(old_bytes);
+                            *slot = Value::Undefined;
+                        }
+                    }
+                }
+            }
+            self.register_dirty_end = max_live_end;
+            let fast_frames: Vec<FastFrame> = frames.iter().map(|f| f.fast_frame).collect();
+            self.materialize_fast_frames(&fast_frames, phys_base, cur_width);
+        }
+
+        if reg_bytes_released != 0 {
+            self.estimated_memory_bytes = self
+                .estimated_memory_bytes
+                .saturating_sub(reg_bytes_released);
+            let cached = self.registers_value_bytes.get();
+            self.registers_value_bytes
+                .set(cached.map(|bytes| bytes.saturating_sub(reg_bytes_released)));
+        }
+
+        stack.clear();
+        self.tagged_stack = stack;
         true
     }
 

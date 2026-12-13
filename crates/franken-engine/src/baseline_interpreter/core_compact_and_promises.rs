@@ -894,7 +894,7 @@ impl InterpreterCore {
             if !matches!(&label, Label::Public) {
                 self.all_register_labels_public = false;
             }
-            self.register_labels[actual_dst] = label;
+            let _ = self.register_labels.set(actual_dst, label);
         }
         true
     }
@@ -911,7 +911,7 @@ impl InterpreterCore {
         self.note_register_written(actual_reg);
         self.mutate_registers_by_bytes(0, 0, |registers| registers[actual_reg] = value);
         if !self.all_register_labels_public {
-            self.register_labels[actual_reg] = Label::Public;
+            let _ = self.register_labels.set(actual_reg, Label::Public);
         }
     }
 

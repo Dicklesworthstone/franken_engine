@@ -41,9 +41,9 @@ fn is_native_type_error(error: &OrchestratorError) -> bool {
     )
 }
 
+#[track_caller]
 fn assert_script_output(source: &str, expected: &[&str]) {
-    let actual =
-        run(source, ParseGoal::Script).unwrap_or_else(|error| panic!("Script failed: {error}"));
+    let actual = run(source, ParseGoal::Script).expect("Script failed");
     assert_eq!(actual, expected);
 }
 
@@ -254,6 +254,102 @@ console.log(globalThis.Date, readMaterializedGlobals().join(','));
             "10 20 30 10,20,30",
             "40 40,20,30",
         ],
+    );
+}
+
+#[test]
+fn live_globals_follow_replacements_and_preserve_intrinsic_identity() {
+    let source = r#"
+const D=Date, M=Math, P=Promise;
+function live(){return [new Date().getTime(), Math.t, Promise.t].join(':')}
+globalThis.Date = class extends D {constructor(){super(9000)}};
+globalThis.Math = {t: 7}; globalThis.Promise={t: 8};
+console.log(Date===globalThis.Date, Math===globalThis.Math, Promise===globalThis.Promise, live());
+Date=D; Math=M; Promise=P;
+console.log(globalThis.Date===D, globalThis.Math===M, globalThis.Promise===P, new D(1).constructor===D);
+console.log((function(Date,Math,Promise){return Date+Math+Promise})(40,1,1));
+"#;
+    for goal in [ParseGoal::Script, ParseGoal::Module] {
+        assert_eq!(
+            run(source, goal).expect("materialized global replacements"),
+            ["true true true 9000:7:8", "true true true true", "42"]
+        );
+    }
+}
+
+#[test]
+fn live_globals_observe_accessors_and_reference_replacement() {
+    assert_script_output(
+        r#"
+const events=[];
+function read(){return Math}
+Object.defineProperty(globalThis,'Math',{ configurable:true, get(){events.push('g');return 3}, set(x){events.push('s'+x)} });
+Math+=2;
+console.log(read(),events.join(','));
+Object.defineProperty(globalThis,'Promise',{get(){throw 42}, configurable:true});
+try{void Promise}catch(x){console.log('caught',x)}
+Object.defineProperty(globalThis,'Date',{configurable:true, writable:false, value:9});
+try{(function(){'use strict'; Date = 4})();}catch(e){console.log(e.name)}
+console.log(Date,globalThis.Date);
+"#,
+        &["3 g,s5,g", "caught 42", "TypeError", "9 9"],
+    );
+    assert_script_output(
+        r#"
+const seen=[];
+function rhs(){Object.defineProperty(globalThis, 'Date', {configurable:true,set(x){seen.push(x)}}); return 42;}
+Date=rhs();
+console.log(typeof Date, seen.join(','));
+Object.defineProperty(globalThis,'Date',{configurable:true, value:55});
+console.log(Date);
+"#,
+        &["undefined 42", "55"],
+    );
+}
+
+#[test]
+fn live_globals_delete_the_property_and_do_not_resurrect_the_seed() {
+    assert_script_output(
+        r#"
+const D=Date;
+console.log(delete globalThis.Date,typeof Date, 'Date' in globalThis);
+try{Date}catch(e){console.log(e.name)}
+Date = D;
+console.log(globalThis.Date===D,Date===D);
+console.log(delete Promise, typeof Promise, 'Promise' in globalThis);
+console.log(delete Math, typeof Math, 'Math' in globalThis);
+"#,
+        &[
+            "true undefined false",
+            "ReferenceError",
+            "true true",
+            "true undefined false",
+            "true undefined false",
+        ],
+    );
+}
+
+#[test]
+fn live_globals_remain_live_across_loop_iterations() {
+    // The getter returns distinct objects. The two identifier reads no
+    // longer agree by identity once the data property has become an accessor.
+    assert_script_output(
+        r#"
+let n = 0;
+function read() { return Math === globalThis.Math ? Math.x : -1; }
+globalThis.Math = {x: 1};
+for (let i = 0; i < 128; i++) {
+    if (i === 64) {
+        Object.defineProperty(globalThis, "Math", {
+            get() { return {x: 9}; },
+            configurable: true
+        });
+    }
+    n += read();
+}
+console.log(n);
+"#,
+        &["0"],
     );
 }
 

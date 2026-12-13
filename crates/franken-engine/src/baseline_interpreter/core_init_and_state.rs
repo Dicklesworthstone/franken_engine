@@ -30,12 +30,22 @@ impl InterpreterCore {
                     .as_ref()
                     .and_then(|globals| globals.get(name))
                     .cloned()
-            } else if !self.realm_dynamic_globals.is_empty() {
-                self.realm_dynamic_globals.get(name).cloned()
             } else {
-                None
+                self.dynamic_global_binding(name).cloned()
             }
         })
+    }
+
+    /// Once the global object exists, these cells retain the original intrinsics
+    /// for the realm (including Promise species checks). They no longer define
+    /// identifier references. A property can be replaced, deleted, inherited, or
+    /// changed into a getter without touching the intrinsic.
+    #[inline]
+    fn dynamic_global_binding(&self, name: &str) -> Option<&ScopeBinding> {
+        if self.realm_global_object.is_some() && matches!(name, "Math" | "Date" | "Promise") {
+            return None;
+        }
+        self.realm_dynamic_globals.get(name)
     }
 
     fn runtime_declarative_name_binding(&self, name: &str) -> Option<ScopeBinding> {
@@ -280,8 +290,7 @@ impl InterpreterCore {
                 .cloned()
                 .map(RuntimeNameReference::Resolved)
                 .unwrap_or(RuntimeNameReference::Unresolvable)
-        } else if (!self.realm_dynamic_globals.is_empty()
-            && self.realm_dynamic_globals.contains_key(name))
+        } else if self.dynamic_global_binding(name).is_some()
             || self.has_fast_ordinary_global_own_property(name)
             || self.global_object_binding(None, name)?.is_some()
         {
@@ -337,8 +346,24 @@ impl InterpreterCore {
         name: &str,
         allow_missing: bool,
     ) -> Result<Value, InterpreterError> {
-        self.load_runtime_name_labeled(name, allow_missing)
-            .map(|(value, _label)| value)
+        // The data-only consumer cannot execute getters. Guest LoadName uses
+        // load_runtime_name_labeled followed by load_global_object_name, which
+        // also observes accessors, inherited properties and returned labels.
+        match self.load_runtime_name_labeled(name, false) {
+            Err(error @ InterpreterError::UndefinedBinding { .. }) => {
+                if matches!(name, "Math" | "Date" | "Promise")
+                    && let Some(data) = self.global_object_data_property(name)
+                {
+                    return Ok(data);
+                }
+                if allow_missing {
+                    Ok(Value::Undefined)
+                } else {
+                    Err(error)
+                }
+            }
+            result => result.map(|(value, _label)| value),
+        }
     }
 
     /// [`Self::load_runtime_name`] with the label the binding's cell holds
@@ -357,6 +382,24 @@ impl InterpreterCore {
                 });
             }
             return Ok((state.value.clone(), state.label.clone()));
+        }
+
+        // Keep the original public binding's replay footprint only while
+        // GetBindingValue is provably that same own, public data value.
+        // Replacements (including a labelled write of the very same value)
+        // take the ordinary, observation-scoped property read below LoadName.
+        if matches!(name, "Math" | "Date" | "Promise")
+            && let Some(global) = self.name_resolving_global_object()
+            && let Some(intrinsic) = self.realm_dynamic_globals.get(name)
+            && !self.object_mutation_labels.contains_key(&global)
+            && let Some(object) = self.heap.get(global.0 as usize)
+            && object.property_labels_is_empty()
+            && !object.properties.has_exact_only_keys()
+            && let Some(value) = object.properties.get_value(name)
+            && !matches!(value, Value::Accessor { .. })
+            && value == intrinsic.state()?.value
+        {
+            return Ok((value, Label::Public));
         }
 
         // These are immutable global-object value properties, not mutable
@@ -869,7 +912,7 @@ impl InterpreterCore {
                 .as_ref()
                 .is_some_and(|globals| globals.contains_key(name))
         } else {
-            self.realm_dynamic_globals.contains_key(name)
+            self.dynamic_global_binding(name).is_some()
         };
         if !present {
             // A global-object binding deletes the property ([[Delete]]: an
@@ -930,9 +973,7 @@ impl InterpreterCore {
         // replaced this property after the Reference was captured, it is still
         // the property this PutValue updates; a newly appearing lexical binding
         // must not steal the write.
-        if !self.realm_dynamic_globals.is_empty()
-            && let Some(binding) = self.realm_dynamic_globals.get(name).cloned()
-        {
+        if let Some(binding) = self.dynamic_global_binding(name).cloned() {
             return self.put_resolved_runtime_name_binding(name, binding, value);
         }
         // Once the realm has its global object, a sloppy global is a property
@@ -16363,4 +16404,32 @@ pub(super) struct WritableState {
     pub(super) deferred_final_tick_sequence: Option<u64>,
     pub(super) inside_write_invocation: bool,
     pub(super) lifecycle_label: Label,
+}
+
+#[test]
+fn live_globals_do_not_hide_classified_writes_of_the_original_intrinsic() {
+    let mut config = InterpreterConfig::quickjs_defaults();
+    config.granted_capabilities = RuntimeCapability::ALL.into_iter().collect();
+    for name in ["Date", "Math", "Promise"] {
+        let mut core = InterpreterCore::new(config.clone(), "classified-global");
+        core.inject_runtime_globals().expect("seed realm");
+        let (original, label) = core.load_runtime_name_labeled(name, false).unwrap();
+        assert_eq!(label, Label::Public);
+        core.put_runtime_name_labeled(None, name, original.clone(), &Label::Secret, true)
+            .expect("write original value through a classified reference");
+        // The guest dispatcher's fast identifier lookup must defer to the
+        // observation-scoped property read, even when identity did not change.
+        assert!(matches!(
+            core.load_runtime_name_labeled(name, false),
+            Err(InterpreterError::UndefinedBinding { .. })
+        ));
+        assert_eq!(
+            core.load_global_object_name(None, name).unwrap(),
+            Some((original, Label::Secret))
+        );
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+    }
 }

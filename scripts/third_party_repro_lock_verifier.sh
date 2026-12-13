@@ -14,7 +14,7 @@ export LANGUAGE=C
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 readonly ROOT_DIR
-cd "${ROOT_DIR}"
+cd "${ROOT_DIR}" || exit 1
 
 readonly REPORT_SCHEMA_VERSION="franken-engine.third-party-repro-lock-verifier-report.v1"
 readonly COMPONENT="third_party_repro_lock_verifier"
@@ -149,6 +149,29 @@ run_locked_command() {
   else
     env -u CARGO_ENCODED_RUSTFLAGS \
       CARGO_INCREMENTAL=0 RUSTFLAGS="${REPLAY_RUSTFLAGS}" "${command_argv[@]}"
+  fi
+}
+
+verify_locked_step() {
+  local command_text="$1"
+  if [[ "$command_text" == cargo\ test\ * ]] && jq -e '.expected_outputs | objects | has("passed_tests")' "$lock_path" >/dev/null; then
+    # Keep target headers and test results ordered. Preserve both the live
+    # transcript and Cargo's exit code via pipefail.
+    run_locked_command "$command_text" 2>&1 | python3 -c '
+import json, sys
+from pathlib import Path
+from scripts.reemit_evidence_receipts import check_replayed_tests
+lines = []
+for line in sys.stdin:
+    sys.stdout.write(line)
+    lines.append(line)
+try:
+    check_replayed_tests(json.loads(Path(sys.argv[1]).read_bytes()), sys.argv[2], "".join(lines))
+except (KeyError, ValueError, TypeError, OSError) as exc:
+    sys.exit(f"locked test verification failed: {exc}")
+' "$lock_path" "$command_text"
+  else
+    run_locked_command "$command_text"
   fi
 }
 
@@ -289,7 +312,7 @@ while IFS= read -r -d '' command_text; do
   if [[ -z "${command_text}" ]]; then
     continue
   fi
-  if ! run_locked_command "${command_text}"; then
+  if ! verify_locked_step "${command_text}"; then
     failed_command="${command_text}"
     write_report "fail" 1 "${failed_command}" "${commands_json}" "${source_commit}" "${schema_version}" "${determinism_ok}" "${command_count}" "${executed_count}" >/dev/null
     echo "replay command failed: ${command_text}" >&2

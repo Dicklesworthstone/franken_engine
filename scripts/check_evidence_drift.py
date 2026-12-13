@@ -43,6 +43,7 @@ import json
 import os
 import platform
 import re
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -50,6 +51,123 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 MATRIX = REPO / "docs" / "claim_to_proof_matrix_v1.json"
 EVIDENCE_DIR = REPO / "docs" / "evidence"
+
+# Direct Cargo integration lanes in the observed matrix. Their claim cannot
+# be refreshed by a wrapper that accidentally drops a --test or a name filter.
+INTEGRATION_TARGETS = {
+    "FE-CLAIM-001": {"execution_orchestrator", "baseline_interpreter_conformance"},
+    "FE-CLAIM-003": {"deterministic_replay_integration", "counterfactual_replay_engine_integration"},
+    "FE-CLAIM-013": {"deterministic_replay_integration"},
+    "FE-CLAIM-025": {"claim_evidence_adversarial_corpus"},
+}
+TEST_BINDING = "franken-engine.cargo-test-selection.v1"
+
+
+def required_paths(claim_id: str) -> set[str]:
+    """Include actual consumers even when the previous receipt named only a document."""
+    if claim_id not in INTEGRATION_TARGETS:
+        return set()
+    paths = {"Cargo.lock", "Cargo.toml", "rust-toolchain.toml", "crates/franken-engine/Cargo.toml",
+             "crates/franken-engine/build.rs", "scripts/reemit_evidence_receipts.py",
+             "scripts/check_evidence_drift.py", "scripts/third_party_repro_lock_verifier.sh"}
+    for target in INTEGRATION_TARGETS[claim_id]:
+        paths.add(f"crates/franken-engine/tests/{target}.rs")
+    if claim_id == "FE-CLAIM-025":
+        paths.add("crates/franken-engine/src/claim_evidence_lattice.rs")
+    else:
+        paths.update({"crates/franken-core/src", "crates/franken-core/Cargo.toml"})
+        paths.update("crates/franken-engine/src/" + name for name in (
+            "baseline_interpreter.rs", "baseline_interpreter", "execution_orchestrator.rs",
+            "guardplane_adapter.rs", "evidence_ledger.rs", "lowering_pipeline.rs", "lowering_pipeline",
+        ))
+    if claim_id in ("FE-CLAIM-003", "FE-CLAIM-013"):
+        paths.add("crates/franken-engine/src/bin/frankenctl.rs")
+    if claim_id == "FE-CLAIM-003":
+        paths.add("crates/franken-engine/src/counterfactual_replay_engine.rs")
+    if claim_id == "FE-CLAIM-013":
+        paths.update({"scripts/replay_coverage.py", "scripts/run_replay_coverage_metric_gate.sh",
+                      "scripts/lib/proof_artifact_contract.sh"})
+    return paths
+
+
+def integration_recipe(claim_id: str, command: str) -> tuple[list[str], str | None]:
+    """Strip transport and build-directory settings, preserve exact Cargo arguments."""
+    steps = command.split(" && ")
+    args = shlex.split(steps.pop())
+    if steps != (["./scripts/run_replay_coverage_metric_gate.sh ci"] if claim_id == "FE-CLAIM-013" else []):
+        raise ValueError("unexpected verification steps")
+    cargo = args[args.index("cargo"):]
+    if cargo[:4] != ["cargo", "test", "-p", "frankenengine-engine"]:
+        raise ValueError("expected engine integration tests")
+    names = []
+    selected = None
+    i = 4
+    while i < len(cargo):
+        if cargo[i] == "--no-default-features":
+            i += 1
+        elif cargo[i] in ("--features", "--test") and i + 1 < len(cargo):
+            if cargo[i] == "--test":
+                names.append(cargo[i + 1])
+            i += 2
+        elif i == len(cargo) - 1 and re.fullmatch(r"[a-zA-Z0-9_:]+", cargo[i]):
+            selected = cargo[i]
+            i += 1
+        else:
+            raise ValueError(f"unsupported test argument {cargo[i]!r}")
+    if sorted(names) != sorted(INTEGRATION_TARGETS[claim_id]):
+        raise ValueError("integration target set changed")
+    if (claim_id == "FE-CLAIM-013") != bool(selected):
+        raise ValueError("unexpected or absent named test filter")
+    if not all(re.fullmatch(r"[a-zA-Z0-9_.,:-]+", arg) for arg in cargo):
+        raise ValueError("test command cannot be replayed as bare argv")
+    return [*steps, " ".join(cargo)], selected
+
+
+def validate_selection(claim_id: str, selection: dict, selected: str | None) -> None:
+    if not isinstance(selection, dict) or set(selection) != INTEGRATION_TARGETS[claim_id]:
+        raise ValueError("missing or unexpected executed targets")
+    for target, names in selection.items():
+        if (not isinstance(names, list) or not names or not all(isinstance(n, str) and n for n in names)
+                or len(names) != len(set(names))):
+            raise ValueError(f"{target}: missing or duplicate passing tests")
+        if selected and names != [selected]:
+            raise ValueError(f"{target}: exact named test did not pass")
+
+
+def test_binding_error(claim: dict, manifest: dict, lock_path: Path) -> str | None:
+    """A missing selection or a lock for another build is a material mismatch."""
+    cid = claim["claim_id"]
+    if cid not in INTEGRATION_TARGETS:
+        return None
+    try:
+        if manifest["schema_version"] != "frankenengine.reproducibility.manifest.v1" or manifest["claim"]["id"] != cid:
+            return "receipt schema or identity mismatch"
+        outputs = manifest["outputs"]
+        binding = outputs.get("test_selection")
+        if not binding or binding.get("schema_version") != TEST_BINDING:
+            return "missing or unsupported test selection evidence"
+        sequence, selected = integration_recipe(cid, claim["verification_command"])
+        if integration_recipe(cid, outputs["verification_command"])[0] != sequence:
+            return "executed feature set or test recipe differs from the matrix"
+        validate_selection(cid, binding["passed"], selected)
+        if not required_paths(cid).issubset(manifest["inputs"]["source_files"]):
+            return "receipt omits runtime or test sources"
+        raw = lock_path.read_bytes()
+        if binding["lock_sha256"] != hashlib.sha256(raw).hexdigest():
+            return "repro.lock digest differs from the tested recipe"
+        lock = json.loads(raw)
+        if (lock["schema_version"] != "frankenengine.reproducibility.lock.v1"
+                or lock["manifest_id"] != manifest["manifest_id"]
+                or lock["source_commit"] != manifest["source_revision"]["commit"]
+                or lock["inputs"]["source_files"] != manifest["inputs"]["source_files"]
+                or lock["commands"]["verification"] != claim["verification_command"]
+                or lock["replay"]["command_sequence"] != sequence
+                or lock["expected_outputs"]["claim_id"] != cid
+                or lock["expected_outputs"]["passed_tests"] != binding["passed"]):
+            return "repro.lock does not identify the tested revision, recipe and tests"
+    except (OSError, KeyError, TypeError, AttributeError, ValueError) as error:
+        return f"unverifiable test selection: {error}"
+    return None
 
 ENVIRONMENT_FINGERPRINT_SCHEMA = "franken-engine.evidence-environment-fingerprint.v1"
 
@@ -204,11 +322,13 @@ def observed_claims(only: set[str]) -> list[dict]:
     return claims
 
 
-def source_drift(manifest: dict) -> dict:
+def source_drift(manifest: dict, claim: dict | None = None) -> dict:
     """Has any covered path changed since the receipt's recorded revision?"""
     source_revision = manifest.get("source_revision") or {}
     recorded = source_revision.get("commit") or ""
     covered = (manifest.get("inputs") or {}).get("source_files") or []
+    if claim:
+        covered = sorted(set(covered) | required_paths(claim["claim_id"]))
 
     # A receipt produced while its covered paths were modified-but-uncommitted is
     # not attributable to any commit: a third party checking out `recorded` gets
@@ -255,7 +375,7 @@ def source_drift(manifest: dict) -> dict:
         }
 
     code, out = _run(
-        ["git", "log", "--oneline", f"{recorded}..HEAD", "--"] + covered, timeout=60
+        ["git", "--literal-pathspecs", "log", "--oneline", f"{recorded}..HEAD", "--", *covered], timeout=60
     )
     if code != 0:
         return {
@@ -415,7 +535,12 @@ def main() -> int:
             print(f"error: {claim_id}: unreadable receipt: {exc}", file=sys.stderr)
             return 2
 
-        src = source_drift(manifest)
+        src = source_drift(manifest, claim)
+        problem = test_binding_error(claim, manifest, manifest_path.with_name("repro.lock"))
+        if problem:
+            src["test_selection_error"] = problem
+            src["reason"] = "; ".join(filter(None, [src.get("reason"), problem]))
+            src["status"] = "drifted"
         env = environment_drift(manifest, current)
         statuses = {src["status"], env["status"]}
         if "drifted" in statuses:

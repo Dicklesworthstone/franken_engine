@@ -677,20 +677,7 @@ A recurring motif across every wave of the project: any time a content hash mixe
 - `strict` replay status (not `validate`-only)
 - complete evidence fields (no NULLs in required positions)
 
-Run `./scripts/run_replay_coverage_metric_gate.sh ci` with a trusted
-`target/release/frankenctl` or set `FRANKENCTL_BIN` to its path. This captures
-an allowed file read, a denied write and a guardplane escalation, then repeats
-strict replay with a wrong trust pin for the read as a negative control.
-Keep the printed inventory SHA-256 separately from the evidence directory.
-To recheck the same captures with the same executable and checkout revision, run
-
-```bash
-REPLAY_COVERAGE_INVENTORY_SHA256="$retained_sha256" \
-  ./scripts/run_replay_coverage_metric_gate.sh pass "$run_dir/live/inventory.json"
-```
-
-Only use a digest retained from a trusted capture. A digest supplied alongside
-an untrusted report cannot establish who produced it.
+Run `./scripts/run_replay_coverage_metric_gate.sh ci`. See [rechecking a captured inventory](#rechecking-a-captured-inventory) for the trust and executable requirements.
 
 The CLI surface for replay is `frankenctl replay run --mode strict|best-effort|validate --trace <path> [--compare-trace <path>]`. Without `--compare-trace`, it re-executes a captured run report; with that flag, it compares two nondeterminism traces. `strict` mode fails on divergence; the other modes report divergences for triage.
 
@@ -1561,25 +1548,7 @@ curl -fsSL https://raw.githubusercontent.com/Dicklesworthstone/franken_engine/ma
 irm https://raw.githubusercontent.com/Dicklesworthstone/franken_engine/main/install.ps1 | iex
 ```
 
-The installers download a matching `frankenctl` release asset, verify its `SHA256` sidecar (and a cosign signature when present), and install to `~/.local/bin` (`%USERPROFILE%\.local\bin` on Windows). Published releases (`v0.1.0` / `v0.2.0`) include prebuilt binaries for **Linux x86_64**, **macOS Apple Silicon (arm64)**, and **Windows x86_64**; on other platforms the bash installer falls back to a standalone source build that requires no `/dp` checkout. Pass `--help` (bash) / `-EasyMode` (PowerShell adds the dir to PATH) for options.
-
-For the operator tools on Unix, use `bash install.sh --method source --ref main --verify`.
-The installer selects the CLI and four helpers from one Cargo build. A full
-offline archive can also supply those binaries together with the relative
-paths in `OPERATOR_DATA` in [install.sh](install.sh). The installer stages
-each set in a private directory and switches the `frankenctl` symlink after
-verification. Older CLI-only archives still install the CLI alone.
-
-The packaged Test262 default executes six pinned case vectors. Supply
-`--suite-path` for a Test262 checkout. Lockstep needs Node and Bun on
-`PATH`. To use the packaged parser catalog from another directory, run
-
-```bash
-operator_dir="$(dirname "$(realpath "$(command -v frankenctl)")")"
-frankenctl reports parser-oracle \
-  --fixture-catalog "$operator_dir/crates/franken-engine/tests/fixtures/parser_phase0_semantic_fixtures.json" \
-  --out parser-report.json
-```
+The installers download a matching `frankenctl` release asset, verify its `SHA256` sidecar (and a cosign signature when present), and install to `~/.local/bin` (`%USERPROFILE%\.local\bin` on Windows). Published releases (`v0.1.0` / `v0.2.0`) include prebuilt binaries for **Linux x86_64**, **macOS Apple Silicon (arm64)**, and **Windows x86_64**; on other platforms the bash installer falls back to a standalone source build that requires no `/dp` checkout. Pass `--help` (bash) / `-EasyMode` (PowerShell adds the dir to PATH) for options. For Test262, lockstep and release gates, see [Unix operator tools](#unix-operator-tools).
 
 ### Build from source
 
@@ -2132,21 +2101,7 @@ Three additional discipline layers:
 - **Performance Regression Gate** (`scripts/run_rgc_performance_regression_gate.sh ci`) ranks culprit deltas, applies statistical significance and waiver policy, and emits a replayable `regression_report.json`.
 - **Benchmark Freshness Gate** (`scripts/run_*.sh` family, see `feature_parity_tracker.rs`) immediately downgrades stale claims and enforces sample floors.
 
-Today, hot-path workloads are real (`scripts/run_real_hot_path_proof.sh smoke` emits genuine `real_runtime_hot_paths` artifacts under rch). `FE-CLAIM-010` remains **TARGETED**: the preserved June bundle is a dirty-worktree, unweighted, asymmetric-lifecycle historical observation whose lock reproduces correctness rather than timings; it is not the plan's weighted denominator proof.
-
-`frankenctl benchmark verify` checks the calculator's result, including a
-correctly scored loss. For a publication decision, run
-`FE_CLAIM_010_SCORE_PATH=/path/to/score.json ./scripts/run_fe_claim_010_promotion_gate.sh ci`.
-Keep the original input, score and sibling `score.bundle` together. Use the same
-environment with `verify <promotion_decision.json>` to recompute the decision.
-The gate checks the [15 required workloads](docs/extension_heavy_workload_matrix_v1.json)
-and [expected behavior](docs/extension_heavy_golden_outputs_v1.json) on both baselines.
-Its [verifier](scripts/verify_section14_score.py) also requires the original
-`section_14` measurements and an independently trusted Ed25519 public key
-(`FE_CLAIM_010_PUBLIC_KEY_HEX`, with Python `cryptography`). The detached
-`repro.lock.sig` covers the bytes `FE-CLAIM-010/v1` followed by a zero byte and
-the raw SHA-256 digests of the lock and the original input, in that order.
-The calculator alone does not produce this signed measurement evidence.
+Today, hot-path workloads are real (`scripts/run_real_hot_path_proof.sh smoke` emits genuine `real_runtime_hot_paths` artifacts under rch). `FE-CLAIM-010` remains **TARGETED**: the preserved June bundle is a dirty-worktree, unweighted, asymmetric-lifecycle historical observation whose lock reproduces correctness rather than timings; it is not the plan's weighted denominator proof. See [checking a benchmark score for publication](#checking-a-benchmark-score-for-publication).
 
 The benchmark surface is split across three categories:
 
@@ -2875,6 +2830,63 @@ python3 scripts/check_external_trust_auditor_drill_truth_gate.py --drill-dir /tm
 ```
 
 These commands are advisory proof-readers: they do not establish runtime or certificate soundness, do not execute replay runs, and do not promote claims from transport-only evidence. Normative receipt schemas and reason codes live in [`docs/EXTERNAL_TRUST_ARTIFACT_UX_CONTRACT_V1.md`](./docs/EXTERNAL_TRUST_ARTIFACT_UX_CONTRACT_V1.md), operator triage steps (including validation transport blocker states) live in [`runbooks/external_trust_artifact_ux.md`](./runbooks/external_trust_artifact_ux.md), and documentation wording is checked by `python3 scripts/check_external_trust_docs_truth_gate.py`.
+
+---
+
+## Operator verification commands
+
+### Unix operator tools
+
+For the operator tools on Unix, use `bash install.sh --method source --ref main --verify`.
+The installer selects the CLI and four helpers from one Cargo build. A full
+offline archive can also supply those binaries together with the relative
+paths in `OPERATOR_DATA` in [install.sh](install.sh). The installer stages
+each set in a private directory and switches the `frankenctl` symlink after
+verification. Older CLI-only archives still install the CLI alone.
+
+The packaged Test262 default executes six pinned case vectors. Supply
+`--suite-path` for a Test262 checkout. Lockstep needs Node and Bun on
+`PATH`. To use the packaged parser catalog from another directory, run
+
+```bash
+operator_dir="$(dirname "$(realpath "$(command -v frankenctl)")")"
+frankenctl reports parser-oracle \
+  --fixture-catalog "$operator_dir/crates/franken-engine/tests/fixtures/parser_phase0_semantic_fixtures.json" \
+  --out parser-report.json
+```
+
+### Rechecking a captured inventory
+
+Run `./scripts/run_replay_coverage_metric_gate.sh ci` with a trusted
+`target/release/frankenctl` or set `FRANKENCTL_BIN` to its path. This captures
+an allowed file read, a denied write and a guardplane escalation, then repeats
+strict replay with a wrong trust pin for the read as a negative control.
+Keep the printed inventory SHA-256 separately from the evidence directory.
+To recheck the same captures with the same executable and checkout revision, run
+
+```bash
+REPLAY_COVERAGE_INVENTORY_SHA256="$retained_sha256" \
+  ./scripts/run_replay_coverage_metric_gate.sh pass "$run_dir/live/inventory.json"
+```
+
+Only use a digest retained from a trusted capture. A digest supplied alongside
+an untrusted report cannot establish who produced it.
+
+### Checking a benchmark score for publication
+
+`frankenctl benchmark verify` checks the calculator's result, including a
+correctly scored loss. For a publication decision, run
+`FE_CLAIM_010_SCORE_PATH=/path/to/score.json ./scripts/run_fe_claim_010_promotion_gate.sh ci`.
+Keep the original input, score and sibling `score.bundle` together. Use the same
+environment with `verify <promotion_decision.json>` to recompute the decision.
+The gate checks the [15 required workloads](docs/extension_heavy_workload_matrix_v1.json)
+and [expected behavior](docs/extension_heavy_golden_outputs_v1.json) on both baselines.
+Its [verifier](scripts/verify_section14_score.py) also requires the original
+`section_14` measurements and an independently trusted Ed25519 public key
+(`FE_CLAIM_010_PUBLIC_KEY_HEX`, with Python `cryptography`). The detached
+`repro.lock.sig` covers the bytes `FE-CLAIM-010/v1` followed by a zero byte and
+the raw SHA-256 digests of the lock and the original input, in that order.
+The calculator alone does not produce this signed measurement evidence.
 
 ---
 

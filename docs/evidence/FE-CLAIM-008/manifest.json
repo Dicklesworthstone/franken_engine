@@ -18,14 +18,18 @@
     "scope": "operations",
     "state": "observed"
   },
-  "generated_at_utc": "2026-12-07T19:00:40.936682+00:00",
+  "generated_at_utc": "2026-12-13T02:22:11.140384+00:00",
   "inputs": {
     "dependencies": [
       "frankenengine-engine",
       "franken-extension-host"
     ],
     "source_files": [
-      "README.md"
+      "README.md",
+      "docs/claim_to_proof_matrix_v1.json",
+      "scripts/check_evidence_drift.py",
+      "scripts/lib/proof_artifact_contract.sh",
+      "scripts/run_claim_to_proof_matrix_gate.sh"
     ]
   },
   "manifest_id": "manifest-fe-claim-008-20260521",
@@ -46,9 +50,10 @@
     },
     "execution_trace": "deterministic",
     "exit_code": 0,
+    "repro_lock_sha256": "sha256:2fff9ada306a285d642630a067da61df28d9bdb303597035a3ebd2ae5b785eaa",
     "verification_command": "./scripts/run_claim_to_proof_matrix_gate.sh ci",
     "verification_result": "passed",
-    "verified_at_utc": "2026-12-07T19:00:40.936682+00:00"
+    "verified_at_utc": "2026-12-13T02:22:11.140384+00:00"
   },
   "provenance": {
     "audit_source": "bd-cixqu.4.1",
@@ -60,11 +65,11 @@
     "immutable": true,
     "policy": "permanent"
   },
-  "schema_hash": "sha256:cc72d3ff977875a778e5d0e98d5e27187e596aa4e16e1d9ce9155925585ae79a",
+  "schema_hash": "sha256:e34af257883c967ead9b532abf6833643fa98b2ce23b144707e9af18e6ad0742",
   "schema_version": "frankenengine.reproducibility.manifest.v1",
   "source_revision": {
     "branch": "main",
-    "commit": "628367b19ced7abf82326f1eb6b0b06fc8748438",
+    "commit": "f6b4f01cb2a8112f7b50e79d77d9d828509eae8c",
     "repository": "franken_engine",
     "worktree_dirty": false
   },

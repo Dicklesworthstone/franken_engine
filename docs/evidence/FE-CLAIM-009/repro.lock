@@ -11,12 +11,13 @@
     "seed_control": "fixed"
   },
   "expected_outputs": {
+    "claim_id": "FE-CLAIM-009",
     "deterministic_trace": true,
     "evidence_generated": true,
     "exit_code": 0,
     "verification_success": true
   },
-  "generated_at_utc": "2026-05-21T20:50:00.000000+00:00",
+  "generated_at_utc": "2026-12-13T02:22:16.112194+00:00",
   "inputs": {
     "dependencies": [
       "docs/claim_to_proof_matrix_v1.json",
@@ -25,10 +26,20 @@
       "scripts/e2e/claim_to_proof_matrix_repro_lock_smoke.sh"
     ],
     "primary_artifact": {
-      "hash": "sha256:gate-script-content-hash-pinned-at-bundle-time",
+      "hash": "d0ed4d85cdaede00214c194338b4058001408ce7036d1cfb4e5e9ed1789242d2",
       "path": "scripts/run_claim_to_proof_matrix_gate.sh",
-      "size_bytes": 26200
-    }
+      "size_bytes": 43035
+    },
+    "source_files": [
+      "README.md",
+      "docs/REPRODUCIBILITY_CONTRACT.md",
+      "docs/claim_to_proof_matrix_v1.json",
+      "scripts/check_evidence_drift.py",
+      "scripts/e2e/claim_to_proof_matrix_repro_lock_smoke.sh",
+      "scripts/lib/proof_artifact_contract.sh",
+      "scripts/run_claim_to_proof_matrix_gate.sh",
+      "scripts/testdata/claim_to_proof_matrix_repro_lock/claim_to_proof_matrix_fixture.json"
+    ]
   },
   "lock_id": "lock-fe-claim-009-20260521205000",
   "manifest_id": "manifest-fe-claim-009-20260521",
@@ -39,13 +50,13 @@
     ],
     "environment_vars": {
       "CARGO_INCREMENTAL": "0",
-      "RUSTFLAGS": "-C linker=cc"
+      "RUSTFLAGS": "-Clinker-features=-lld"
     },
-    "working_directory": "/data/projects/franken_engine"
+    "working_directory": "."
   },
-  "schema_hash": "sha256:9f0a1b2c3d4e5f6789abcdef0123456789abcdef0123456789abcdef01234567",
+  "schema_hash": "sha256:6ea1110a96cc72012a866ce03418588dd550edd88e524415e4fb78e9b97c1153",
   "schema_version": "frankenengine.reproducibility.lock.v1",
-  "source_commit": "284e79be7bb929530151603aaabd5cbfa438685c",
+  "source_commit": "f6b4f01cb2a8112f7b50e79d77d9d828509eae8c",
   "verification": {
     "freshness_check": "required",
     "hash_algorithm": "sha256",

@@ -10487,19 +10487,16 @@ impl InterpreterCore {
     ) -> Result<ModuleExecutionSnapshot, InterpreterError> {
         let accounted_bytes = self.charge_module_execution_snapshot()?;
         // The spare files are cleared throughout (bd-9vouw.500).
-        let (mut fresh_registers, _spare_labels) =
+        let (mut fresh_registers, mut fresh_labels) =
             self.take_spare_register_files(self.config.max_registers as usize);
         fresh_registers.resize(self.config.max_registers as usize, Value::Undefined);
-        let label_len = self.register_labels.len();
+        fresh_labels.resize_public(self.register_labels.len());
         let register_bytes = self.registers_memory_bytes();
         let registers = std::mem::replace(&mut self.registers.value, fresh_registers);
         // `Undefined` carries no bytes beyond its slot.
         self.registers_value_bytes.set(Some(0));
         let register_label_bytes = self.register_labels_memory_bytes();
-        let previous_labels = std::mem::replace(
-            &mut self.register_labels,
-            RegisterTaintBitset::new(label_len),
-        );
+        let previous_labels = std::mem::replace(&mut self.register_labels, fresh_labels);
         let register_labels = previous_labels.to_vec();
         self.all_register_labels_public = true;
         // A Public label owns no bytes beyond its slot.

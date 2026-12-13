@@ -10848,18 +10848,16 @@ impl InterpreterCore {
             .iter_mut()
             .map(|value| std::mem::replace(value, Value::Undefined))
             .collect();
-        let register_labels: Vec<Label> = if self.all_register_labels_public {
-            vec![Label::Public; live.min(register_label_len)]
-        } else {
-            self.register_labels
-                .take_prefix_as_vec(live.min(register_label_len))
-        };
+        // A parked activation owns just its live labels. Moving them out
+        // clears the matching bits, so the spare can keep its packed window
+        // across steps without allocating a dense, all-Public tail.
+        let register_labels = self.register_labels.take_prefix_as_vec(live);
         let registers_value_bytes = self.registers_value_bytes.replace(Some(0));
         let register_labels_bytes = self.register_labels_bytes.replace(Some(0));
         let cleared_registers = std::mem::take(&mut self.registers.value);
-        self.register_labels.clear();
+        let cleared_labels = std::mem::take(&mut self.register_labels);
         self.all_register_labels_public = true;
-        self.keep_spare_register_files(cleared_registers, vec![Label::Public; register_label_len]);
+        self.keep_spare_register_files(cleared_registers, cleared_labels);
         let (call_stack, call_stack_derived_this_bindings) = self
             .call_stack
             .take_with_derived_this_bindings(&mut self.closures.cold_cells);
@@ -10905,14 +10903,24 @@ impl InterpreterCore {
     /// Keep `registers` and `labels`, every slot cleared, as spare files
     /// (`spare_register_files`) unless they are longer than the cap; the
     /// oldest spare goes once there are more than SPARE_REGISTER_FILES.
-    pub(super) fn keep_spare_register_files(&mut self, registers: Vec<Value>, labels: Vec<Label>) {
+    pub(super) fn keep_spare_register_files(
+        &mut self,
+        registers: Vec<Value>,
+        labels: RegisterTaintBitset,
+    ) {
         let cap = SPARE_REGISTER_FILE_WINDOWS.saturating_mul(self.config.max_registers as usize);
         if registers.len() <= cap && labels.len() <= cap {
-            debug_assert_eq!(
-                live_register_prefix_len_by_walk(&registers, &labels),
-                0,
+            debug_assert!(
+                registers
+                    .iter()
+                    .all(|value| matches!(value, Value::Undefined))
+                    && labels.is_all_public()
+                    && labels.taint_words().iter().all(|&word| word == 0),
                 "a spare register file holds a value or a label (bd-9vouw.500)"
             );
+            if !labels.is_all_public() {
+                return;
+            }
             self.spare_register_files.push((registers, labels));
             if self.spare_register_files.len() > SPARE_REGISTER_FILES {
                 self.spare_register_files.remove(0);
@@ -10925,7 +10933,10 @@ impl InterpreterCore {
     /// a step takes one file and installs one, so a spare handed out for
     /// the wrong length was cut or regrown on every install, and the pool
     /// never held one of each length (bd-9vouw.500).
-    pub(super) fn take_spare_register_files(&mut self, len: usize) -> (Vec<Value>, Vec<Label>) {
+    pub(super) fn take_spare_register_files(
+        &mut self,
+        len: usize,
+    ) -> (Vec<Value>, RegisterTaintBitset) {
         self.spare_register_files
             .iter()
             .position(|(registers, _)| registers.len() == len)
@@ -11350,21 +11361,25 @@ impl InterpreterCore {
             execution.register_len,
             Value::Undefined,
         );
-        let label_prefix_len = execution.register_labels.len();
-        refill_cleared_file(
-            &mut register_labels,
-            execution.register_labels,
-            execution.register_label_len,
-            Label::Public,
+        // Spare selection matches the value file. Isolated wrappers can
+        // pair that file with a different logical label length.
+        register_labels.resize_public(
+            execution
+                .register_label_len
+                .max(execution.register_labels.len()),
         );
+        for (index, label) in execution.register_labels.into_iter().enumerate() {
+            if !matches!(label, Label::Public) {
+                register_labels.set(index, label);
+            }
+        }
         self.registers.value = registers;
         self.registers_value_bytes
             .set(execution.registers_value_bytes);
-        self.install_register_labels(
-            register_labels,
-            execution.register_labels_bytes,
-            label_prefix_len,
-        );
+        self.all_register_labels_public = register_labels.is_all_public();
+        self.register_labels = register_labels;
+        self.register_labels_bytes
+            .set(execution.register_labels_bytes);
         self.register_dirty_end = execution.register_dirty_end;
         self.generator_delegation = execution.delegation;
         self.active_inline_callback_context_label = execution.active_inline_callback_context_label;

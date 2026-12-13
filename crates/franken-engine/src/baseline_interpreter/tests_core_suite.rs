@@ -2306,7 +2306,7 @@ fn module_execution_restore_keeps_the_parked_dirty_end_bd_9vouw_500() {
 fn spare_register_files_are_matched_by_length_bd_9vouw_500() {
     let mut core = quickjs_test_core();
     let window = core.config.max_registers as usize;
-    let cleared = |len: usize| (vec![Value::Undefined; len], vec![Label::Public; len]);
+    let cleared = |len: usize| (vec![Value::Undefined; len], RegisterTaintBitset::new(len));
     let (short_values, short_labels) = cleared(window);
     let (long_values, long_labels) = cleared(2 * window);
     let short_address = short_values.as_ptr();
@@ -2316,10 +2316,10 @@ fn spare_register_files_are_matched_by_length_bd_9vouw_500() {
 
     let (values, _) = core.take_spare_register_files(window);
     assert_eq!(values.as_ptr(), short_address);
-    core.keep_spare_register_files(values, vec![Label::Public; window]);
+    core.keep_spare_register_files(values, RegisterTaintBitset::new(window));
     let (values, _) = core.take_spare_register_files(2 * window);
     assert_eq!(values.as_ptr(), long_address);
-    core.keep_spare_register_files(values, vec![Label::Public; 2 * window]);
+    core.keep_spare_register_files(values, RegisterTaintBitset::new(2 * window));
 
     // No spare of the length: new empty files, and the spares stay.
     let (values, labels) = core.take_spare_register_files(3 * window);
@@ -2368,6 +2368,7 @@ fn parked_activation_files_are_moved_out_and_refilled_bd_9vouw_500() {
     assert!(value_bytes > 0);
     let register_len = core.registers.len();
     let label_len = core.register_labels.len();
+    let label_allocation = core.register_labels.taint_words().as_ptr();
     assert!(register_len >= max_registers);
 
     let execution = core.take_generator_execution();
@@ -2388,13 +2389,20 @@ fn parked_activation_files_are_moved_out_and_refilled_bd_9vouw_500() {
     assert_eq!(spare_values.len(), register_len);
     assert_eq!(spare_labels.len(), label_len);
     assert!(spare_values.iter().all(|value| *value == Value::Undefined));
-    assert!(spare_labels.iter().all(|label| *label == Label::Public));
+    assert_eq!(spare_labels.taint_words().as_ptr(), label_allocation);
+    assert!(spare_labels.is_all_public());
+    assert!(spare_labels.taint_words().iter().all(|&word| word == 0));
+    assert!((0..label_len).all(|slot| spare_labels[slot] == Label::Public));
     let spare_address = spare_values.as_ptr();
 
     core.install_generator_execution(execution);
     // Refilled in place: no allocation, no padding pass.
     assert!(core.spare_register_files.is_empty());
     assert_eq!(core.registers.as_ptr(), spare_address);
+    assert_eq!(
+        core.register_labels.taint_words().as_ptr(),
+        label_allocation
+    );
     assert_eq!(core.registers.len(), register_len);
     assert_eq!(core.register_labels.len(), label_len);
     assert_eq!(core.read_reg(1).expect("string register"), text);
@@ -2823,6 +2831,64 @@ fn parked_activation_preserves_unequal_files_and_dirty_bound_bd_9vouw_500() {
             assert_eq!(core.estimated_memory_bytes(), total_bytes);
             assert_eq!(core.recompute_estimated_memory_bytes(), total_bytes);
         }
+    }
+}
+
+#[test]
+fn parked_label_words_are_isolated_across_unequal_windows_bd_9vouw_500() {
+    let mut core = quickjs_test_core();
+    let owned = Label::Custom {
+        name: "yielded label".into(),
+        level: 23,
+    };
+    for (index, label) in [
+        (63, Label::Secret),
+        (64, Label::Confidential),
+        (129, owned.clone()),
+    ] {
+        core.set_register_label(index, label).expect("label only");
+    }
+    let original = core.register_labels.to_vec();
+    let bytes = core.register_labels_memory_bytes();
+    assert_eq!(bytes, InterpreterCore::estimate_label_bytes(&owned));
+    assert!(bytes > 0);
+    let total = core.recompute_estimated_memory_bytes();
+    let mut other = quickjs_test_core();
+    // Same value-file size, so the two activations exchange packed
+    // storage. The short file ends exactly on a word boundary.
+    other.register_labels.truncate(64);
+    other
+        .write_reg(2, Value::Int(17))
+        .expect("short activation");
+    let mut short = other.take_generator_execution();
+    for _ in 0..3 {
+        let long = core.take_generator_execution();
+        assert_eq!(long.register_labels, original[..130]);
+        assert_eq!(
+            InterpreterCore::snapshot_register_files_bytes(&long),
+            InterpreterCore::estimate_value_vec_bytes(&long.registers)
+                + InterpreterCore::estimate_label_vec_bytes(&long.register_labels)
+        );
+        core.install_generator_execution(short);
+        assert_eq!(core.register_labels.taint_words(), &[0u64]);
+        assert_eq!(core.register_labels.len(), 64);
+        assert!(core.all_register_labels_public);
+        assert_eq!(core.register_labels_memory_bytes(), 0);
+        assert_eq!(core.read_reg(2), Ok(Value::Int(17)));
+        short = core.take_generator_execution();
+        assert_eq!(short.register_labels, vec![Label::Public; 3]);
+        core.install_generator_execution(long);
+        assert_eq!(core.read_reg(2), Ok(Value::Undefined));
+        assert_eq!(core.register_labels.to_vec(), original);
+        assert_eq!(core.register_labels.tainted_count(), 3);
+        assert_eq!(
+            &core.register_labels.taint_words()[..3],
+            &[1u64 << 63, 1, 2]
+        );
+        assert!(!core.all_register_labels_public);
+        assert_eq!(core.register_labels_memory_bytes(), bytes);
+        assert_eq!(core.estimated_memory_bytes(), total);
+        assert_eq!(core.recompute_estimated_memory_bytes(), total);
     }
 }
 

@@ -19293,7 +19293,7 @@ pub struct InterpreterCore {
     /// (bd-9vouw.500). Engine capacity of at most `SPARE_REGISTER_FILES`
     /// pairs of at most `SPARE_REGISTER_FILE_WINDOWS` windows a file, not
     /// charged.
-    spare_register_files: Vec<(Vec<Value>, Vec<Label>)>,
+    spare_register_files: Vec<(Vec<Value>, RegisterTaintBitset)>,
     /// The bytes of the last found-property witness event, kept so a
     /// property read folds its event without allocating a buffer. Engine
     /// capacity (at most PROPERTY_WITNESS_SCRATCH_MAX_CAPACITY bytes kept),

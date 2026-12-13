@@ -68,12 +68,11 @@ impl InterpreterCore {
 
     pub(super) fn generic_sort_properties(
         &mut self,
-        module: &Ir3Module,
+        m: Option<&Ir3Module>,
         kind: BuiltinFunctionKind,
         object: ObjectId,
         args: RegRange,
     ) -> Result<Value, InterpreterError> {
-        let m = Some(module);
         let comparator = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
         if !matches!(comparator, Value::Undefined) && !comparator.is_callable() {
             return Err(InterpreterError::TypeError {
@@ -88,6 +87,7 @@ impl InterpreterCore {
         let in_place = kind == BuiltinFunctionKind::ArraySort;
         if in_place
             && !matches!(comparator, Value::Undefined)
+            && let Some(module) = m
             && let Some(sorted) =
                 self.try_fast_generic_sort_dense_leaf(module, object, len, &comparator)?
         {

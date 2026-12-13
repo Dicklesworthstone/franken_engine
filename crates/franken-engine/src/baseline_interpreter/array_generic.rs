@@ -22,7 +22,8 @@
 //! observes a guest-defined length getter or conversion, while the native
 //! TypedArray.prototype methods retain their internal-slot length. A function
 //! `this` runs here over its own properties (bd-9vouw.285). `flat`, `flatMap` and
-//! `toSpliced` run here too (bd-9vouw.354).
+//! `toSpliced` run here too (bd-9vouw.354). `toSorted` shares one stable
+//! sort with borrowed calls, including observable conversions and holes.
 
 use super::*;
 
@@ -185,9 +186,13 @@ impl InterpreterCore {
                     // Flattening must also share the observable walker:
                     // nested arrays, species writes and proxy results cannot
                     // be handled by a separate direct-storage recursion.
-                    let generic = matches!(kind, K::ArraySplice | K::ArrayFlat | K::ArrayFlatMap)
-                        || (kind == K::ArrayConcat
-                            && self.concat_spreads_generically(object_id, args)?)
+                    // Copying sort must read every index, including holes,
+                    // before calling a comparator or converting any sort key.
+                    let generic = matches!(
+                        kind,
+                        K::ArraySplice | K::ArrayFlat | K::ArrayFlatMap | K::ArrayToSorted
+                    ) || (kind == K::ArrayConcat
+                        && self.concat_spreads_generically(object_id, args)?)
                         || self.converts_object_argument(kind, args)?
                         || length_locked
                         || self.array_mutation_requires_generic(object_id, kind, args)?
@@ -459,6 +464,46 @@ impl InterpreterCore {
         }
         // Exhausting the bounded proof is not proof that the symbol is absent.
         Ok(current.is_some())
+    }
+
+    /// IR3 builtin 299 supplies `this` as its first argument. Route the
+    /// remaining registers through the same comparator checks, capture,
+    /// observation and stable ordering as a property-resolved call.
+    pub(super) fn array_to_sorted_hostcall(
+        &mut self,
+        module: Option<&Ir3Module>,
+        args: RegRange,
+    ) -> Result<Value, InterpreterError> {
+        let receiver = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
+        let tail = RegRange {
+            start: args.start.saturating_add(1),
+            count: args.count.saturating_sub(1),
+        };
+        if let Some(module) = module {
+            return self.dispatch_builtin_function(
+                module,
+                &BuiltinFunction::array_to_sorted(),
+                tail,
+                Some(receiver),
+                Some(args.start),
+            );
+        }
+        // Standalone builtin calls have no owner program for guest callbacks.
+        // Plain data still uses the metered sorter, including read-through holes.
+        let object = match receiver {
+            Value::Object(object) => object,
+            Value::Null | Value::Undefined => {
+                return Err(InterpreterError::TypeError {
+                    expected: "object-coercible receiver for Array.prototype.toSorted".to_owned(),
+                    got: receiver.type_name().to_owned(),
+                });
+            }
+            other => self.alloc_primitive_wrapper(other)?,
+        };
+        self.gc_nested_request = None;
+        self.generic_species_scope(|core| {
+            core.generic_sort_properties(None, BuiltinFunctionKind::ArrayToSorted, object, tail)
+        })
     }
 
     /// The result of the Array.prototype method `kind` called on `object`
@@ -1004,9 +1049,7 @@ impl InterpreterCore {
                 }
                 accumulator
             }
-            K::ArraySort | K::ArrayToSorted => {
-                self.generic_sort_properties(module, kind, o, args)?
-            }
+            K::ArraySort | K::ArrayToSorted => self.generic_sort_properties(m, kind, o, args)?,
             K::ArrayToReversed => {
                 let len = self.generic_length(m, o)?;
                 self.observe_scoped_callback_result()?;

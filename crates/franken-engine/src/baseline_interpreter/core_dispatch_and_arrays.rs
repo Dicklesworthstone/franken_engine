@@ -3249,90 +3249,11 @@ impl InterpreterCore {
                 )?;
                 Ok(Value::Object(result))
             }
-            BuiltinFunctionKind::ArrayToSorted => {
-                // ES2023 23.1.3.34: return a sorted COPY using the same ordering
-                // as `sort` (optional comparator); receiver unchanged (bd-ib0ue).
-                // Step 1: a comparator that is neither undefined nor callable
-                // is a TypeError before the receiver's length is read; an
-                // empty or one-element array never called it, so
-                // `[].toSorted(null)` returned [] (bd-9vouw.456).
-                let comparator = match self.builtin_arg(args, 0)? {
-                    Some(Value::Undefined) | None => None,
-                    Some(callback) if callback.is_callable() => Some(callback),
-                    Some(other) => {
-                        return Err(InterpreterError::TypeError {
-                            expected: "a function or undefined comparator for Array.prototype.toSorted"
-                                .to_string(),
-                            got: format!("{} is not a function", other.type_name()),
-                        });
-                    }
-                };
-                let receiver = receiver.unwrap_or(Value::Undefined);
-                let Value::Object(arr_id) = receiver else {
-                    return Err(InterpreterError::TypeError {
-                        expected: "array receiver for Array.prototype.toSorted".to_string(),
-                        got: receiver.type_name().to_string(),
-                    });
-                };
-                let len = self.array_like_length(arr_id)?;
-                let mut sort_label = self
-                    .binary_storage_label_ref(arr_id)
-                    .cloned()
-                    .unwrap_or(Label::Public);
-                let mut elements = self.element_buffer(len)?;
-                for index in 0..len {
-                    elements.push(
-                        self.array_index_get(Some(module), arr_id, index)?
-                            .unwrap_or(Value::Undefined),
-                    );
-                    if let Some(label) = self.pending_hostcall_result_label.as_ref() {
-                        sort_label = sort_label.join(label);
-                    }
-                    let elem_key = RuntimePropertyKey::String(JsString::from(index.to_string()));
-                    sort_label = sort_label.join(&self.runtime_property_label(arr_id, &elem_key));
-                }
-                if let Some(comparator) = comparator {
-                    // Insertion sort: keep the comparator's re-entrant call
-                    // outside any closure borrowing `self` (mirrors `sort`).
-                    for i in 1..elements.len() {
-                        let mut j = i;
-                        while j > 0 {
-                            let ordering = self.sort_compare(
-                                module,
-                                &comparator,
-                                &elements[j - 1],
-                                &elements[j],
-                                &sort_label,
-                            )?;
-                            if let Some(label) = self.pending_hostcall_result_label.as_ref() {
-                                sort_label = sort_label.join(label);
-                            }
-                            if ordering == std::cmp::Ordering::Greater {
-                                elements.swap(j - 1, j);
-                                j -= 1;
-                            } else {
-                                break;
-                            }
-                        }
-                    }
-                } else {
-                    elements.sort_by_cached_key(Self::sort_utf16_key);
-                }
-                let result = self.alloc_array_with_prototype(None)?;
-                for (index, element) in elements.into_iter().enumerate() {
-                    self.set_object_property(result, index.to_string(), element)?;
-                }
-                self.set_object_property(
-                    result,
-                    "length".to_string(),
-                    Value::Int(i64::try_from(len).unwrap_or(i64::MAX)),
-                )?;
-                if sort_label != Label::Public {
-                    self.join_object_mutation_label(result, &sort_label)?;
-                    self.join_into_pending_hostcall_result_label(Some(sort_label))?;
-                }
-                Ok(Value::Object(result))
-            }
+            // Every coercible receiver was handled by generic_sort_properties.
+            BuiltinFunctionKind::ArrayToSorted => Err(InterpreterError::TypeError {
+                expected: "object-coercible receiver for Array.prototype.toSorted".to_owned(),
+                got: receiver.unwrap_or(Value::Undefined).type_name().to_owned(),
+            }),
             BuiltinFunctionKind::ArrayWith => {
                 // ES2023 23.1.3.39: return a COPY with index `i` replaced by
                 // `value`; negative `i` counts from the end; out-of-range throws

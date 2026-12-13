@@ -3855,6 +3855,91 @@ pub(in crate::baseline_interpreter) mod active_builtin_regressions {
     }
 
     #[test]
+    fn copying_sort_builtin_uses_the_caller_module_and_never_mutates_input() {
+        let mut core = test_core();
+        let mut module = halted_test_module();
+        module.instructions = vec![
+            Ir3Instruction::Sub {
+                dst: 2,
+                lhs: 1,
+                rhs: 0,
+            },
+            Ir3Instruction::Return { value: 2 },
+        ];
+        module
+            .function_table
+            .push(crate::ir_contract::Ir3FunctionDesc {
+                entry: 0,
+                arity: 2,
+                frame_size: 3,
+                name: Some("descending".to_string()),
+                is_generator: false,
+                rest_param_index: None,
+            });
+        let source = [
+            Value::Int(2),
+            Value::Undefined,
+            Value::Int(10),
+            Value::Int(3),
+        ];
+        let array = core.alloc_array_from_values(&source).unwrap();
+        core.set_reg(3, Value::Object(array));
+        core.set_reg(4, Value::Function(0));
+        let args = RegRange { start: 3, count: 2 };
+        let builtin = core.builtin_name_from_id(299).unwrap();
+        assert_eq!(builtin, "builtin:ArrayPrototypeToSorted");
+        let before = core.native_hole_reads.get();
+        let Value::Object(copy) = core
+            .dispatch_builtin_hostcall(&builtin, args, Some(&module))
+            .unwrap()
+        else {
+            panic!("toSorted must return an Array")
+        };
+        assert_ne!(copy, array);
+        assert!(core.native_hole_reads.get() > before);
+        assert_eq!(
+            core.read_array_like_values(copy),
+            [
+                Value::Int(10),
+                Value::Int(3),
+                Value::Int(2),
+                Value::Undefined
+            ]
+        );
+        assert_eq!(core.read_array_like_values(array), source);
+
+        // A standalone data-only call has no guest module. It must still move
+        // undefined to the end and include each missing index in the result.
+        let sparse = core
+            .alloc_object_with_properties(&[("length", Value::Int(3)), ("1", Value::str("zzz"))])
+            .unwrap();
+        core.set_reg(3, Value::Object(sparse));
+        let Value::Object(dense) = core
+            .call_builtin_by_id(299, RegRange { start: 3, count: 1 })
+            .unwrap()
+        else {
+            panic!("expected a dense result")
+        };
+        assert_eq!(
+            core.read_array_like_values(dense),
+            [Value::str("zzz"), Value::Undefined, Value::Undefined]
+        );
+        assert_eq!(
+            core.heap[dense.0 as usize].properties.get("2"),
+            Some(&Value::Undefined)
+        );
+        core.set_reg(4, Value::Null);
+        let empty = core.alloc_array_from_values(&[]).unwrap();
+        core.set_reg(3, Value::Object(empty));
+        for module in [None, Some(&module)] {
+            assert!(matches!(
+                core.dispatch_builtin_hostcall(&builtin, args, module),
+                Err(InterpreterError::TypeError { .. })
+            ));
+        }
+    }
+
+    #[test]
     fn array_prototype_sort_builtin_dispatch_deduplication_regression() {
         for builtin_id in [28_u32, 248_u32, 385_u32] {
             let mut core = test_core();

@@ -8521,6 +8521,7 @@ impl InterpreterCore {
                 // every Reflect reentry; keep GC and telemetry in this wrapper.
                 "builtin:ReflectApply" => self.reflect_invocation_builtin(module, args, false),
                 "builtin:ReflectConstruct" => self.reflect_invocation_builtin(module, args, true),
+                "builtin:ArrayPrototypeToSorted" => self.array_to_sorted_hostcall(module, args),
                 // Input provenance must be active before getters, setters,
                 // Proxy traps or iterator/adder callbacks, including on an abrupt exit.
                 "builtin:Map"
@@ -16729,97 +16730,6 @@ impl InterpreterCore {
             // StringPrototypeToUpperCase: Removed duplicate dispatch arm (use first occurrence at line 8136)
 
             // Removed duplicate MathHypot - implementation at line ~11456 is more complete
-            "builtin:ArrayPrototypeToSorted" => {
-                // Array.prototype.toSorted([compareFunction]) implementation (ES2023)
-                let this_val = self.read_reg(args.start)?;
-                let array_id = match this_val {
-                    Value::Object(id) => id,
-                    _ => {
-                        // Non-objects can't be arrays, return empty array
-                        let empty_array_id = self.alloc_array_with_prototype(None)?;
-                        self.set_object_property(
-                            empty_array_id,
-                            "length".to_string(),
-                            Value::Int(0),
-                        )?;
-                        return Ok(Value::Object(empty_array_id));
-                    }
-                };
-
-                // Get array length
-                let length = if let Some(obj) = self.heap.get(array_id.0 as usize) {
-                    match obj.properties.get("length") {
-                        Some(Value::Int(len)) => *len as usize,
-                        Some(Value::Float(len)) => len.inner() as usize,
-                        _ => 0,
-                    }
-                } else {
-                    0
-                };
-
-                // Create result array (immutable operation)
-                let result_array_id = self.alloc_array_with_prototype(None)?;
-
-                // Copy and sort elements (simplified string-based sorting).
-                let mut elements_with_indices =
-                    if let Some(obj) = self.heap.get(array_id.0 as usize) {
-                        (0..length)
-                            .map(|i| {
-                                let element = obj
-                                    .properties
-                                    .get(&i.to_string())
-                                    .cloned()
-                                    .unwrap_or(Value::Undefined);
-                                (i, element)
-                            })
-                            .collect::<Vec<_>>()
-                    } else {
-                        Vec::new()
-                    };
-
-                // Simple string-based sort (like default Array.sort)
-                elements_with_indices.sort_by(|(_i1, a), (_i2, b)| {
-                    let a_str = match a {
-                        Value::Str(s) => s.to_string(),
-                        Value::Int(n) => n.to_string(),
-                        Value::Float(f) => f.to_string(),
-                        Value::Bool(b) => b.to_string(),
-                        Value::Null => "null".to_string(),
-                        Value::Undefined => "undefined".to_string(),
-                        _ => "[object Object]".to_string(),
-                    };
-                    let b_str = match b {
-                        Value::Str(s) => s.to_string(),
-                        Value::Int(n) => n.to_string(),
-                        Value::Float(f) => f.to_string(),
-                        Value::Bool(b) => b.to_string(),
-                        Value::Null => "null".to_string(),
-                        Value::Undefined => "undefined".to_string(),
-                        _ => "[object Object]".to_string(),
-                    };
-                    a_str.cmp(&b_str)
-                });
-
-                // Set sorted elements in result array
-                for (new_index, (_original_index, element)) in
-                    elements_with_indices.iter().enumerate()
-                {
-                    self.set_object_property(
-                        result_array_id,
-                        new_index.to_string(),
-                        element.clone(),
-                    )?;
-                }
-
-                self.set_object_property(
-                    result_array_id,
-                    "length".to_string(),
-                    Value::Int(length as i64),
-                )?;
-
-                Ok(Value::Object(result_array_id))
-            }
-
             // Removed duplicate ObjectPropertyIsEnumerable - implementation at line 12025 (builtin:ObjectPrototypePropertyIsEnumerable) is identical
 
             // StringPrototypeTrimStart: Removed duplicate dispatch arm (use first occurrence instead)

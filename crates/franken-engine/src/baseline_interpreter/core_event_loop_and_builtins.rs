@@ -15882,6 +15882,15 @@ impl InterpreterCore {
         arguments: Vec<Value>,
         argument_label: Option<Label>,
     ) -> Result<(Value, Label), InterpreterError> {
+        if argument_label
+            .as_ref()
+            .is_none_or(|label| *label == Label::Public)
+            && let Some(module) = module
+            && let Some(value) =
+                self.try_fast_public_callback(module, &callee, &receiver, &arguments)
+        {
+            return Ok((value, Label::Public));
+        }
         self.invoke_inline_method_call_with_labels_preflighted(
             module,
             callee,

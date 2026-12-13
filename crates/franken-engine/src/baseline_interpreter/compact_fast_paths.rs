@@ -1257,6 +1257,45 @@ const _: () = {
 };
 
 impl FastScalar {
+    /// Evaluate only operations with no coercion hooks or heap effects.
+    /// Returning None must leave the entire invocation available to Tier-R,
+    /// including the choice of NaN payload in the canonical number operator.
+    #[inline]
+    fn callback_binary(self, opcode: FastOpcode, rhs: Self) -> Option<Self> {
+        use FastOpcode as Op;
+        if matches!(opcode, Op::StrictEq | Op::StrictNotEq) {
+            let equal = InterpreterCore::strict_eq_values(&self.into_value(), &rhs.into_value());
+            return Some(Self::Bool(equal != (opcode == Op::StrictNotEq)));
+        }
+        let number = |value| match value {
+            Self::Int(n) => Some(n as f64),
+            Self::Float(f) => Some(f.inner()),
+            _ => None,
+        };
+        let (a, b) = (number(self)?, number(rhs)?);
+        match opcode {
+            Op::Lt => Some(Self::Bool(a < b)),
+            Op::Lte => Some(Self::Bool(a <= b)),
+            Op::Gt => Some(Self::Bool(a > b)),
+            Op::Gte => Some(Self::Bool(a >= b)),
+            Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Mod => {
+                let value = match (self, opcode, rhs) {
+                    (Self::Int(x), Op::Add, Self::Int(y)) => fast_js_int_add(x, y),
+                    (Self::Int(x), Op::Sub, Self::Int(y)) => fast_js_int_sub(x, y),
+                    (Self::Int(x), Op::Mul, Self::Int(y)) => fast_js_int_mul(x, y),
+                    (Self::Int(x), Op::Mod, Self::Int(y)) => fast_js_int_mod(x, y),
+                    (_, Op::Add, _) => fast_js_number_to_scalar(a + b),
+                    (_, Op::Sub, _) => fast_js_number_to_scalar(a - b),
+                    (_, Op::Mul, _) => fast_js_number_to_scalar(a * b),
+                    (_, Op::Div, _) => fast_js_number_to_scalar(a / b),
+                    _ => fast_js_number_to_scalar(a % b),
+                };
+                (!matches!(value, Self::Float(f) if f.is_nan())).then_some(value)
+            }
+            _ => None,
+        }
+    }
+
     #[inline(always)]
     fn from_value(value: &Value) -> Option<Self> {
         match *value {
@@ -7774,6 +7813,236 @@ impl InterpreterCore {
         true
     }
 
+    /// Evaluate a bounded, same-program leaf before opening a native callback
+    /// boundary. Until Return, the only writes are to a private register window.
+    /// A miss therefore runs CallMethod at the original IP with the original
+    /// arguments, hook counters, budget, GC request and caller state.
+    ///
+    /// The caller has already admitted the isolated call site and snapshot.
+    /// Keep both physical register windows, even though no Rust frame needs to
+    /// wait for the guest. Later snapshot and collection preflights observe them.
+    pub(super) fn try_fast_public_callback(
+        &mut self,
+        module: &Ir3Module,
+        callee: &Value,
+        receiver: &Value,
+        arguments: &[Value],
+    ) -> Option<Value> {
+        use FastOpcode as Op;
+        const MAX_REGISTERS: usize = 8;
+        const MAX_STEPS: usize = 32;
+
+        let (identity, program) = self.top_level_compact_tier1.as_ref()?;
+        if !identity.matches(module)
+            || !self.all_register_labels_public
+            || !self.pc_label_stack.is_empty()
+            || !self.pending_lazy_seeds.is_empty()
+            || !self.seeded_register_labels.is_empty()
+            || !self.mapped_argument_bindings.is_empty()
+            || self.profiling_data.is_some()
+            || self.state_capture_tick.is_some()
+            || self.active_generated_function_artifact.is_some()
+            || self.pending_exception.is_some()
+            || self.pending_exception_label != Label::Public
+            || self.pending_return.is_some()
+            || self.pending_finally_entry.is_some()
+            || self.pending_hostcall_result_label.is_some()
+            || self.generator_delegation.is_some()
+            || self
+                .active_execution_context_label()
+                .is_some_and(|label| *label != Label::Public)
+            || self.effective_call_depth().saturating_add(1) >= self.config.max_call_depth
+            || self.native_run_loop_depth
+                > self
+                    .config
+                    .max_call_depth
+                    .min(super::MAX_NATIVE_RUN_LOOP_DEPTH)
+            || arguments.len() > MAX_REGISTERS
+            || !Self::static_register_value(receiver)
+            || !arguments.iter().all(Self::static_register_value)
+        {
+            return None;
+        }
+        let (function_index, environment) = match callee {
+            Value::Function(index) => (*index, None),
+            Value::Closure(id) => {
+                if self
+                    .closure_module_origins
+                    .get(id)
+                    .is_some_and(|origin| origin != &module.header.source_label)
+                    || self.closure_generated_function_artifacts.contains_key(id)
+                    || self.closure_method_metadata.contains_key(id)
+                    || self.closure_lexical_super_metadata.contains_key(id)
+                    || self.arrow_derived_this.contains_key(id)
+                    || self
+                        .arrow_lexical_this
+                        .get(id)
+                        .is_some_and(|(value, label)| {
+                            *label != Label::Public || !Self::static_register_value(value)
+                        })
+                {
+                    return None;
+                }
+                let closure = self.closures.get(*id as usize)?;
+                (
+                    closure.function_index,
+                    Some(closure.captured_env.as_slice()),
+                )
+            }
+            _ => return None,
+        };
+        let meta = program.fast_call_fn(function_index)?;
+        let width = usize::from(meta.frame_size);
+        let max_regs = self.config.max_registers as usize;
+        let wrapper_width = 2 + arguments.len();
+        if !meta.scope_inert_leaf || width > MAX_REGISTERS || width.max(wrapper_width) > max_regs {
+            return None;
+        }
+        let hook = self.hook.as_ref();
+        if hook.is_some_and(|h| h.instruction_hooks_enabled()) {
+            return None;
+        }
+        let call_hook = hook.filter(|h| h.call_hooks_enabled());
+        if call_hook.is_some_and(|h| h.neutral_calls_before_sample() == 0) {
+            return None;
+        }
+
+        // Reuse storage warmed by an ordinary callback. Any growth, dirty tail
+        // or dynamically charged old payload goes through the normal clears.
+        let wrapper_base = self.register_base.checked_add(self.register_width)?;
+        let frame_base = wrapper_base.checked_add(wrapper_width)?;
+        let physical_end = frame_base.checked_add(max_regs)?;
+        let end = frame_base + width;
+        if physical_end > register_file_slot_limit(self.config.max_call_depth, max_regs)
+            || physical_end > self.registers.len().min(self.register_labels.len())
+            || self.register_dirty_end > end
+            || !self.registers[wrapper_base..end]
+                .iter()
+                .all(Self::static_register_value)
+        {
+            return None;
+        }
+
+        // No dynamic values/labels in either frame. Conservatively bound both
+        // scope copies, both frame headers, the empty callee scope and the
+        // CallMethod/Halt site simultaneously. Near a limit, let the ordinary
+        // path decide the precise refusal point and collect at its safe points.
+        let scope_depth =
+            environment.map_or_else(|| self.scope_chain.depth(), |frames| frames.len());
+        if scope_depth >= self.config.max_scope_depth as usize {
+            return None;
+        }
+        let frame_bytes =
+            MEMORY_ESTIMATE_CALL_FRAME_BASE_BYTES + std::mem::size_of::<Option<ObjectId>>() as u64;
+        let extra = Self::isolated_call_site_bytes()
+            .saturating_add(2 * frame_bytes + MEMORY_ESTIMATE_SCOPE_FRAME_BASE_BYTES)
+            .saturating_add(environment.map_or(0, Self::estimate_scope_chain_bytes))
+            .saturating_add(Self::estimate_scope_chain_bytes(&self.scope_chain.frames));
+        let peak = self.estimated_memory_bytes.checked_add(extra)?;
+        let (no_stress, _, objects, bytes) = self.fast_quantum_gc_params();
+        if !no_stress
+            || self.heap.live_len() >= objects
+            || peak >= bytes
+            || self.memory_request_exceeds_budget(peak, self.config.max_total_memory_bytes)
+        {
+            return None;
+        }
+
+        let mut locals = [FastScalar::Undefined; MAX_REGISTERS];
+        let copied = arguments.len().min(usize::from(meta.arity));
+        for (reg, arg) in locals[..copied].iter_mut().zip(arguments) {
+            *reg = FastScalar::from_value(arg)?;
+        }
+        let body = program.fast_ops_slice().get(meta.entry as usize..)?;
+        let mut result = None;
+        for (offset, op) in body.iter().take(MAX_STEPS).enumerate() {
+            let lhs = || locals[usize::from(op.lhs)];
+            let value = match op.opcode {
+                Op::Return | Op::ReturnUndefined => {
+                    let value = if op.opcode == Op::Return {
+                        lhs()
+                    } else {
+                        FastScalar::Undefined
+                    };
+                    result = Some((value, (offset + 1) as u64));
+                    break;
+                }
+                Op::LoadInt => {
+                    let n = op.payload as i64;
+                    if (MIN_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(&n) {
+                        FastScalar::Int(n)
+                    } else {
+                        FastScalar::Float(Float64::new(n as f64))
+                    }
+                }
+                Op::LoadFloat => FastScalar::Float(Float64::new(f64::from_bits(op.payload))),
+                Op::LoadBool => FastScalar::Bool(op.payload != 0),
+                Op::LoadNull => FastScalar::Null,
+                Op::LoadUndefined => FastScalar::Undefined,
+                Op::Move => lhs(),
+                Op::Add
+                | Op::Sub
+                | Op::Mul
+                | Op::Div
+                | Op::Mod
+                | Op::Lt
+                | Op::Lte
+                | Op::Gt
+                | Op::Gte
+                | Op::StrictEq
+                | Op::StrictNotEq => {
+                    lhs().callback_binary(op.opcode, locals[usize::from(op.rhs)])?
+                }
+                _ => return None,
+            };
+            locals[usize::from(op.dst)] = value;
+        }
+        let (value, body_steps) = result?;
+        let steps = body_steps + 2; // The same CallMethod and Halt as the trampoline.
+        let next = self.instructions_executed.checked_add(steps)?;
+        if next > self.config.instruction_budget
+            || self
+                .config
+                .cancellation_token
+                .as_ref()
+                .is_some_and(|token| {
+                    token.is_cancelled()
+                        || self.config.checkpoint_density == 0
+                        || self.instructions_executed / self.config.checkpoint_density
+                            != next / self.config.checkpoint_density
+                })
+        {
+            return None;
+        }
+
+        // Commit once. Every body op but Return writes one slot. Return
+        // supplies the wrapper result write. CallMethod has no Call hotness.
+        if let Some(hook) = call_hook {
+            hook.record_unsampled_neutral_calls(1);
+        }
+        self.mark_inline_callback_started();
+        self.gc_nested_request = None;
+        self.mutate_registers_by_bytes(0, 0, |registers| {
+            value.write_into_static(&mut registers[wrapper_base]);
+            registers[wrapper_base + 1] = callee.clone();
+            registers[wrapper_base + 2..frame_base].clone_from_slice(arguments);
+            for (slot, scalar) in registers[frame_base..end].iter_mut().zip(locals) {
+                scalar.write_into_static(slot);
+            }
+        });
+        self.register_dirty_end = end;
+        // Two clears, wrapper inputs, formal arguments, and body writes.
+        // mutate_registers_by_bytes has already advanced the epoch once.
+        let writes = 2 + (wrapper_width + copied) as u64 + body_steps;
+        self.seed_epoch = self.seed_epoch.wrapping_add(writes - 1);
+        self.instructions_executed = next;
+        self.tier_i_instructions_executed = self.tier_i_instructions_executed.saturating_add(steps);
+        self.tier_i_specialized_instructions_executed = self
+            .tier_i_specialized_instructions_executed
+            .saturating_add(steps);
+        Some(value.into_value())
+    }
+
     /// Whether `comparator` is a verified pure scope-inert leaf function/closure
     /// whose body consists exclusively of side-effect-free scalar/branch/return
     /// FastOps with register indices strictly within `frame_size`.
@@ -8753,6 +9022,272 @@ mod tests {
             core_i.tier_i_specialized_instructions_executed > 0,
             "expected specialized Tier-I execution for:\n{source}"
         );
+    }
+
+    #[test]
+    fn public_callback_matches_nested_call_at_every_tripwire_sample() {
+        use crate::baseline_interpreter::{ClosureValue, EntryModuleIdentity};
+        use crate::expected_loss_selector::LossMatrix;
+        use crate::guardplane_adapter::{GuardplaneAdapter, GuardplaneExtensionContext};
+        use crate::ifc_artifacts::Label;
+        use crate::runtime_config::RuntimeConfig;
+        use std::sync::Arc;
+
+        let module = lower_script("function diff(a, b) { return a - b; } diff;");
+        let plan = Arc::new(CompactTier1Program::compile(&module).unwrap());
+        let make_core = || {
+            let mut config = InterpreterConfig::quickjs_defaults();
+            config.granted_capabilities = test_capabilities();
+            config.max_registers = 32;
+            let mut core = InterpreterCore::new(config, "callback-parity");
+            core.top_level_compact_tier1 =
+                Some((EntryModuleIdentity::new(&module, None), Arc::clone(&plan)));
+            let previous = core.closures_memory_bytes();
+            core.closures.push(ClosureValue {
+                function_index: 1,
+                captured_env: core.scope_chain.snapshot(),
+            });
+            core.record_closure_program_provenance(0, &module);
+            core.apply_closures_memory_delta(previous).unwrap();
+            let hook = Arc::new(GuardplaneAdapter::budgeted_tripwires_from_runtime_config(
+                GuardplaneExtensionContext::new(
+                    "ext:callback",
+                    Default::default(),
+                    Default::default(),
+                ),
+                LossMatrix::balanced(),
+                &RuntimeConfig::default(),
+                SecurityEpoch::from_raw(1),
+            ));
+            core.hook = Some(hook.clone());
+            (core, hook)
+        };
+        let (mut fast, observed) = make_core();
+        let (mut reference, expected) = make_core();
+        let callee = Value::Closure(0);
+        for i in 1..=2051 {
+            let (a, label) = match i {
+                11 => (Value::str("31"), None),
+                12 => (Value::Float(Float64::new(-0.0)), None),
+                13 => (Value::Float(Float64::new(f64::INFINITY)), None),
+                42 => (Value::Int(i), Some(Label::Secret)),
+                43 => (Value::Int(i), Some(Label::Public)),
+                _ => (Value::Int(i), None),
+            };
+            let args = vec![a, Value::Int(i / 2), Value::Int(123)];
+            let before = fast.tier_i_specialized_instructions_executed;
+            let (result, started) = fast.invoke_inline_method_call_tracking_callback_start(
+                Some(&module),
+                callee.clone(),
+                Value::Undefined,
+                args.clone(),
+                label.clone(),
+            );
+            reference
+                .preflight_inline_method_call_with_argument_label(
+                    Some(&module),
+                    &callee,
+                    args.len(),
+                    label.as_ref(),
+                )
+                .unwrap();
+            let canonical = reference.invoke_inline_method_call_with_labels_preflighted(
+                Some(&module),
+                callee.clone(),
+                Value::Undefined,
+                args,
+                label,
+                None,
+            );
+            assert!(started);
+            assert_eq!(result, canonical, "call {i}");
+            if i == 2 {
+                assert_eq!(result.unwrap(), (Value::Int(1), Label::Public));
+                // Exercised the fused CallMethod, Sub, Return and Halt.
+                assert_eq!(fast.tier_i_specialized_instructions_executed - before, 4);
+            } else if i == 42 {
+                assert_eq!(result.unwrap(), (Value::Int(21), Label::Secret));
+            }
+            assert_eq!(fast.instructions_executed, reference.instructions_executed);
+            assert_eq!(fast.seed_epoch, reference.seed_epoch, "call {i}");
+            assert_eq!(fast.register_dirty_end, reference.register_dirty_end);
+            assert_eq!(fast.registers.value, reference.registers.value);
+            assert_eq!(fast.register_labels, reference.register_labels);
+            assert_eq!(
+                fast.estimated_memory_bytes,
+                reference.estimated_memory_bytes
+            );
+            assert_eq!(
+                fast.jit_function_call_counts,
+                reference.jit_function_call_counts
+            );
+        }
+        let stats = observed.tripwire_stats().unwrap();
+        assert_eq!(stats.calls, 2051);
+        assert!(stats.observations >= 3);
+        assert_eq!(observed.tripwire_stats(), expected.tripwire_stats());
+        assert_eq!(observed.decision_records(), expected.decision_records());
+    }
+
+    #[test]
+    fn public_callback_numeric_edges_match_the_unfused_trampoline_bit_for_bit() {
+        use crate::baseline_interpreter::EntryModuleIdentity;
+        use std::sync::Arc;
+
+        for expr in [
+            "a+b", "a-b", "a*b", "a/b", "a%b", "a===b", "a!==b", "a<b", "a<=b", "a>b", "a>=b",
+        ] {
+            let module = lower_script(&format!("function f(a,b) {{ return {expr}; }} f;"));
+            let plan = Arc::new(CompactTier1Program::compile(&module).unwrap());
+            let make_core = || {
+                let mut config = InterpreterConfig::quickjs_defaults();
+                config.max_registers = 32;
+                config.granted_capabilities = test_capabilities();
+                let mut core = InterpreterCore::new(config, "callback-edges");
+                core.top_level_compact_tier1 =
+                    Some((EntryModuleIdentity::new(&module, None), Arc::clone(&plan)));
+                core
+            };
+            let (mut fast, mut ordinary) = (make_core(), make_core());
+            let float = |f| Value::Float(Float64::new(f));
+            let pairs = [
+                (Value::Int(7), Value::Int(3)),
+                (Value::Int(-4), Value::Int(2)),
+                (Value::Int(MAX_SAFE_INTEGER), Value::Int(2)),
+                (Value::Int(MIN_SAFE_INTEGER), Value::Int(-1)),
+                (float(-0.0), Value::Int(-3)),
+                (Value::Int(-1), float(0.0)),
+                (Value::Int(0), Value::Int(0)),
+                (float(f64::INFINITY), float(f64::NEG_INFINITY)),
+                (float(f64::from_bits(0x7ff8_0000_0000_0123)), Value::Int(0)),
+                (float(2.5), Value::Int(2)),
+                (Value::Bool(true), Value::Int(1)),
+                (Value::Null, Value::Undefined),
+            ];
+            let callee = Value::Function(1);
+            for (ix, (a, b)) in pairs.into_iter().enumerate() {
+                let args = vec![a, b];
+                let before = fast.tier_i_specialized_instructions_executed;
+                let actual = fast
+                    .invoke_inline_method_call_with_argument_label(
+                        Some(&module),
+                        callee.clone(),
+                        Value::Undefined,
+                        args.clone(),
+                        None,
+                    )
+                    .unwrap();
+                ordinary
+                    .preflight_inline_method_call_with_argument_label(
+                        Some(&module),
+                        &callee,
+                        args.len(),
+                        None,
+                    )
+                    .unwrap();
+                let expected = ordinary
+                    .invoke_inline_method_call_with_labels_preflighted(
+                        Some(&module),
+                        callee.clone(),
+                        Value::Undefined,
+                        args,
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                assert_eq!(actual, expected, "{expr}, pair {ix}");
+                if let (Value::Float(a), Value::Float(b)) = (&actual.0, &expected.0) {
+                    assert_eq!(
+                        a.inner().to_bits(),
+                        b.inner().to_bits(),
+                        "{expr}, pair {ix}"
+                    );
+                }
+                if ix == 1 {
+                    assert_eq!(
+                        fast.tier_i_specialized_instructions_executed - before,
+                        4,
+                        "{expr}"
+                    );
+                }
+                assert_eq!(fast.instructions_executed, ordinary.instructions_executed);
+                assert_eq!(fast.seed_epoch, ordinary.seed_epoch, "{expr}, pair {ix}");
+                assert_eq!(
+                    fast.registers.value, ordinary.registers.value,
+                    "{expr}, pair {ix}"
+                );
+                assert_eq!(fast.estimated_memory_bytes, ordinary.estimated_memory_bytes);
+            }
+        }
+    }
+
+    #[test]
+    fn public_callback_miss_never_partially_commits() {
+        use crate::baseline_interpreter::EntryModuleIdentity;
+        use crate::ifc_artifacts::Label;
+        use std::sync::Arc;
+
+        let module = lower_script("function compute(a, b) { return a * 3 + b; } compute;");
+        let plan = Arc::new(CompactTier1Program::compile(&module).unwrap());
+        let mut config = InterpreterConfig::quickjs_defaults();
+        config.granted_capabilities = test_capabilities();
+        let mut core = InterpreterCore::new(config, "callback-admission");
+        core.top_level_compact_tier1 = Some((EntryModuleIdentity::new(&module, None), plan));
+        let callee = Value::Function(1);
+        let args = [Value::Int(3), Value::Int(5)];
+        // Warm both physical windows on the ordinary path.
+        let result = core
+            .invoke_inline_method_call_with_argument_label(
+                Some(&module),
+                callee.clone(),
+                Value::Undefined,
+                args.to_vec(),
+                None,
+            )
+            .unwrap();
+        assert_eq!(result, (Value::Int(14), Label::Public));
+        let cost = core.instructions_executed;
+        let epoch = core.seed_epoch;
+        let original = core.registers.value.clone();
+        let invoke = |vm: &mut InterpreterCore, args: &[Value]| {
+            vm.try_fast_public_callback(&module, &callee, &Value::Undefined, args)
+        };
+        core.gc_nested_request = Some(vec![Value::Int(91)]);
+        for remaining in 0..cost {
+            core.config.instruction_budget = cost + remaining;
+            assert_eq!(invoke(&mut core, &args), None);
+        }
+        core.config.instruction_budget = cost * 2;
+        assert_eq!(invoke(&mut core, &[Value::Int(3), Value::str("!")]), None);
+        core.active_inline_callback_context_label = Some(Label::Secret);
+        assert_eq!(invoke(&mut core, &args), None);
+        core.active_inline_callback_context_label = None;
+        let token = crate::checkpoint::CancellationToken::new();
+        core.config.cancellation_token = Some(token.clone());
+        core.config.checkpoint_density = 1;
+        assert_eq!(invoke(&mut core, &args), None);
+        core.config.checkpoint_density = 1_000;
+        token.cancel();
+        assert_eq!(invoke(&mut core, &args), None);
+        core.config.cancellation_token = None;
+        core.set_gc_stress_interval(Some(1));
+        assert_eq!(invoke(&mut core, &args), None);
+        core.set_gc_stress_interval(None);
+        let memory_limit = core.config.max_total_memory_bytes;
+        core.config.max_total_memory_bytes = core.estimated_memory_bytes;
+        assert_eq!(invoke(&mut core, &args), None);
+        core.config.max_total_memory_bytes = memory_limit;
+        let max_depth = core.config.max_call_depth;
+        core.config.max_call_depth = 1;
+        assert_eq!(invoke(&mut core, &args), None);
+        core.config.max_call_depth = max_depth;
+        assert_eq!(core.instructions_executed, cost);
+        assert_eq!(core.seed_epoch, epoch);
+        assert_eq!(core.registers.value, original);
+        assert_eq!(core.gc_nested_request, Some(vec![Value::Int(91)]));
+        assert_eq!(invoke(&mut core, &args), Some(Value::Int(14)));
+        assert_eq!(core.instructions_executed, 2 * cost);
+        assert!(core.gc_nested_request.is_none());
     }
 
     #[test]

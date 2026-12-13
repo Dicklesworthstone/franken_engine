@@ -16,6 +16,8 @@
 //! - IFC non-interference (strictly Public-only admission; any taint/accessor/proxy/miss bails at exact IP)
 //! - `#![forbid(unsafe_code)]`, zero `#[allow]`.
 
+mod leaf_loop;
+
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -3612,6 +3614,45 @@ impl InterpreterCore {
                     {
                         break;
                     }
+                } else if ip == header_ip
+                    && (!gc_safe_at_depth || self.heap.value.live_len() < gc_trigger_objects)
+                    && let Some(batch) = leaf_loop::attempt(
+                        self,
+                        module,
+                        program,
+                        quantum,
+                        leaf_loop::Limits {
+                            iterations: initial_iters_left.min(unsampled_calls_remaining),
+                            // Leave the entire last iteration and any poll
+                            // or budget boundary to ordinary dispatch.
+                            ticks: next_checkpoint_tick
+                                .min(budget_limit)
+                                .saturating_sub(exec_ticks)
+                                .saturating_sub(max_iter_cost.max(8)),
+                            bytes: if gc_safe_at_depth {
+                                max_base_mem.min(gc_trigger_bytes.saturating_sub(1))
+                            } else {
+                                max_base_mem
+                            },
+                            special_closures: special_closure_meta_mask,
+                        },
+                    )
+                {
+                    // Enter only at the first header. The next instruction
+                    // remains that header. Share the ordinary accounting
+                    // epilogue for the complete, non-observable iterations.
+                    iters_left -= batch.iterations;
+                    tracked_backedge_ip = header_ip + 1;
+                    tracked_backedge_delta = batch.iterations;
+                    tracked_call_fn_idx = batch.function;
+                    tracked_call_delta = batch.iterations;
+                    if call_hooks_enabled {
+                        unsampled_calls_consumed = batch.iterations;
+                    }
+                    total_writes = batch.writes;
+                    max_reg_written_end = batch.dirty_end;
+                    exec_ticks += batch.ticks;
+                    break;
                 }
             }
             let Some(&op) = fast_ops.get(ip) else {
@@ -9643,6 +9684,193 @@ mod tests {
             &RuntimeConfig::default(),
             SecurityEpoch::from_raw(1),
         ))
+    }
+
+    #[test]
+    fn fast_tarjan_leaf_batch_keeps_the_complete_last_frame() {
+        use super::{InterpreterError, leaf_loop};
+        let module = lower_script(
+            "function run(n) {
+                function add(x,y) { return x+y; }
+                let sum=4; for(let i=0;i<n;++i) sum+=add(i,1);
+                return sum;
+             } run(20000);",
+        );
+        let program = CompactTier1Program::compile(&module).unwrap();
+        let at_header = || {
+            let mut cfg = InterpreterConfig::quickjs_defaults();
+            cfg.granted_capabilities = test_capabilities();
+            cfg.instruction_budget = 300;
+            let mut core = InterpreterCore::new(cfg, "leaf-batch");
+            core.prepare_execution(&module).unwrap();
+            loop {
+                assert!(matches!(
+                    core.run_loop_labeled_with_compact_tier1(&module, None),
+                    Err(InterpreterError::BudgetExhausted { .. })
+                ));
+                if program.fast_loop_quantum_at(core.ip).is_some() {
+                    break;
+                }
+                assert!(core.config.instruction_budget < 350);
+                core.config.instruction_budget = core.instructions_executed + 1;
+            }
+            core
+        };
+        let mut fast = at_header();
+        let mut reference = at_header();
+        let header = fast.ip;
+        let quantum = program.fast_loop_quantum_at(header).unwrap();
+        let start = fast.instructions_executed;
+        let epoch = fast.seed_epoch;
+        let original = fast.registers.value.clone();
+        for (iters, ticks, bytes) in [
+            (7, u64::MAX, u64::MAX),
+            (128, 7, u64::MAX),
+            (128, u64::MAX, fast.estimated_memory_bytes),
+        ] {
+            assert!(
+                leaf_loop::attempt(
+                    &mut fast,
+                    &module,
+                    &program,
+                    quantum,
+                    leaf_loop::Limits {
+                        iterations: iters,
+                        ticks,
+                        bytes,
+                        special_closures: u8::MAX
+                    },
+                )
+                .is_none()
+            );
+            assert_eq!(fast.registers.value, original);
+        }
+        let batch = leaf_loop::attempt(
+            &mut fast,
+            &module,
+            &program,
+            quantum,
+            leaf_loop::Limits {
+                iterations: 113,
+                ticks: u64::MAX,
+                bytes: u64::MAX,
+                special_closures: u8::MAX,
+            },
+        )
+        .expect("warm arithmetic call and overlapping source/result window");
+        assert_eq!(batch.iterations, 113);
+        assert_eq!(fast.ip, header);
+        assert_eq!(fast.instructions_executed, start);
+        assert_eq!(fast.seed_epoch, epoch);
+        reference.config.instruction_budget = start + batch.ticks;
+        assert!(matches!(
+            reference.run_loop_labeled_with_compact_tier1(&module, None),
+            Err(InterpreterError::BudgetExhausted { .. })
+        ));
+        assert_eq!(reference.ip, header);
+        assert_eq!(reference.instructions_executed, start + batch.ticks);
+        assert_eq!(reference.seed_epoch, epoch + batch.writes);
+        assert_eq!(reference.register_dirty_end, batch.dirty_end);
+        assert_eq!(reference.registers.value, fast.registers.value);
+        assert_eq!(reference.register_labels, fast.register_labels);
+        assert_eq!(
+            reference.estimated_memory_bytes,
+            fast.estimated_memory_bytes
+        );
+        assert_eq!(reference.nondeterminism_trace, fast.nondeterminism_trace);
+        assert_eq!(
+            reference
+                .jit_function_call_counts
+                .get(&batch.function)
+                .copied()
+                .unwrap(),
+            fast.jit_function_call_counts
+                .get(&batch.function)
+                .copied()
+                .unwrap_or(0)
+                + batch.iterations
+        );
+    }
+
+    #[test]
+    fn fast_tarjan_leaf_loop_matches_hook_budgets_and_promotions() {
+        let module = lower_script(
+            "function run(n) {
+                function fold(x,i) { return ((x+i)*73)%10000001; }
+                let sum=4; for(let i=0;i<n;++i) sum=fold(sum,i);
+                return sum;
+             } run(2051);",
+        );
+        let program = CompactTier1Program::compile(&module).unwrap();
+        for budget in [
+            250, 251, 252, 253, 254, 255, 256, 257, 258, 259, 260, 261, 262, 263, 264, 265, 266,
+            267, 3001, 10302, 100000,
+        ] {
+            let run = |plan| {
+                let mut config = InterpreterConfig::quickjs_defaults();
+                config.granted_capabilities = test_capabilities();
+                config.instruction_budget = budget;
+                let mut core = InterpreterCore::new(config, "leaf-tripwires");
+                core.jit_hot_threshold = 24;
+                let hook = budgeted_hooks();
+                core.hook = Some(hook.clone());
+                let result = core
+                    .execute_with_trace_handoff(&module, plan, TraceHandoff::RetainInCore)
+                    .map(|result| result.value);
+                (core, hook, result)
+            };
+            let (fast, observed, actual) = run(Some(&program));
+            let (ordinary, reference, expected) = run(None);
+            assert_eq!(actual, expected, "budget {budget}");
+            assert_eq!(fast.instructions_executed, ordinary.instructions_executed);
+            assert_eq!(fast.seed_epoch, ordinary.seed_epoch, "budget {budget}");
+            assert_eq!(fast.estimated_memory_bytes, ordinary.estimated_memory_bytes);
+            assert_eq!(fast.registers.value, ordinary.registers.value);
+            assert_eq!(fast.register_labels, ordinary.register_labels);
+            assert_eq!(fast.register_dirty_end, ordinary.register_dirty_end);
+            assert_eq!(
+                fast.gc_get_remembered_set(),
+                ordinary.gc_get_remembered_set()
+            );
+            assert_eq!(fast.nondeterminism_trace, ordinary.nondeterminism_trace);
+            assert_eq!(
+                fast.jit_function_call_counts,
+                ordinary.jit_function_call_counts
+            );
+            assert_eq!(fast.events, ordinary.events);
+            assert_eq!(observed.tripwire_stats(), reference.tripwire_stats());
+            assert_eq!(observed.decision_records(), reference.decision_records());
+            if budget == 100000 {
+                let reference_sum = (0_i64..2051).fold(4, |a, b| ((a + b) * 73) % 10000001);
+                assert_eq!(actual, Ok(Value::Int(reference_sum)));
+                assert_eq!(observed.tripwire_stats().unwrap().calls, 2052);
+            } else {
+                assert!(matches!(
+                    actual,
+                    Err(super::InterpreterError::BudgetExhausted { .. })
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn fast_tarjan_leaf_loop_deoptimizes_before_numeric_or_dynamic_effects() {
+        for (function, initial, expected) in [
+            ("return x+1;", "9007199254740892", "9007199254740992"),
+            ("return (74-i)*0;", "1", "0"),
+            ("return (73-i)%3;", "1", "-2"),
+            ("return i===81?'x':x+1;", "1", "'x111111111111111111'"),
+            ("return (x<<1)^i;", "1", "1886424659"),
+        ] {
+            let source = format!(
+                "function loop(n) {{
+                    function change(x,i) {{ {function} }}
+                    let result={initial}; for(let i=0;i<n;++i) result=change(result,i);
+                    return result;
+                 }} loop(100) === {expected};"
+            );
+            assert_fast_matches_tier_r(&source, Value::Bool(true), 50000);
+        }
     }
 
     #[test]

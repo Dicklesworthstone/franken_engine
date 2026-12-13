@@ -7912,10 +7912,41 @@ impl InterpreterCore {
         ) {
             return None;
         }
-        let value = FastScalar::from_public_prop(
-            target.properties.get_exact(key)?,
-            &self.closure_method_metadata,
-        )?;
+        // A borrowed map lookup can build a cold projection of the entire
+        // object (including unrelated array elements). Resolve the live slot
+        // once. The fallback map already owns its values and can lend one
+        // directly, without cloning dynamic payloads on a rejected read.
+        let properties = &target.properties;
+        let decode = |tagged: TaggedVal| {
+            if tagged.is_inline_str() {
+                return None;
+            }
+            FastScalar::from_public_prop(
+                &tagged.try_to_scalar_value()?,
+                &self.closure_method_metadata,
+            )
+        };
+        let value = if let Some(slot) = properties.ordinary_slot_of(name) {
+            if properties.is_shaped() {
+                decode(properties.get_ordinary_slot_tagged(slot)?)?
+            } else {
+                FastScalar::from_public_prop(
+                    properties.get_ordinary_slot(slot)?,
+                    &self.closure_method_metadata,
+                )?
+            }
+        } else {
+            let index = Self::canonical_array_index_key(name)?;
+            if let Some(tagged) = properties.get_index_tagged(index) {
+                decode(tagged)?
+            } else {
+                // No packed slot. Sparse entries live in the map.
+                FastScalar::from_public_prop(
+                    properties.get_index(index)?,
+                    &self.closure_method_metadata,
+                )?
+            }
+        };
         fold_own_string_property_found_mode(self.config.witness_mode, witness, name, id);
         Some(value)
     }
@@ -10161,6 +10192,82 @@ mod tests {
         core.record_closure_program_provenance(0, module);
         core.apply_scope_closure_call_stack_memory_delta(old_scope, old_closures, old_stack)
             .unwrap();
+    }
+
+    #[test]
+    fn public_callback_field_reads_leave_cold_shapes_and_indices_unmaterialized() {
+        use super::{FastScalar, JsString};
+        use crate::ifc_artifacts::Label;
+
+        let module = lower_script("const f=x=>x.id; f;");
+        let mut core = callback_with_capture(&module, Default::default());
+        let row = core
+            .alloc_object_with_properties(&[
+                ("id", Value::Int(17)),
+                ("name", Value::str("a string in overflow")),
+                ("live", Value::Bool(true)),
+                ("longerThanTwelveBytes", Value::Int(42)),
+            ])
+            .unwrap();
+        let array = core
+            .alloc_array_from_values(&[
+                Value::Int(6),
+                Value::Object(row),
+                Value::str("x"),
+                Value::str("side table"),
+            ])
+            .unwrap();
+        core.mutate_heap(|heap| {
+            for id in [row, array] {
+                let properties = &mut heap[id.0 as usize].properties;
+                *properties = properties.clone();
+            }
+        });
+        assert!(core.heap[row.0 as usize].properties.is_shaped());
+        assert!(
+            core.heap[array.0 as usize]
+                .properties
+                .get_index_tagged(1)
+                .is_some()
+        );
+        let mut witness = core.nondeterminism_trace.deterministic_witness;
+        for (id, name, expected) in [
+            (row, "id", Some(Value::Int(17))),
+            (row, "live", Some(Value::Bool(true))),
+            (row, "longerThanTwelveBytes", Some(Value::Int(42))),
+            (row, "absent", None),
+            (row, "name", None),
+            (array, "0", Some(Value::Int(6))),
+            (array, "1", Some(Value::Object(row))),
+            (array, "2", None),
+            (array, "3", None),
+            (array, "01", None),
+            (array, "4294967295", None),
+        ] {
+            let before = witness;
+            let actual = core.callback_own_field(
+                FastScalar::Object(id),
+                &JsString::from(name),
+                &mut witness,
+            );
+            assert_eq!(actual.map(FastScalar::into_value), expected, "{name}");
+            if expected.is_none() {
+                assert_eq!(witness, before);
+            }
+            assert!(
+                !core.heap[id.0 as usize]
+                    .properties
+                    .is_materialized_view_cached()
+            );
+        }
+        core.set_own_property_label(row, "id", &Label::Secret)
+            .unwrap();
+        let before = witness;
+        assert!(
+            core.callback_own_field(FastScalar::Object(row), &JsString::from("id"), &mut witness,)
+                .is_none()
+        );
+        assert_eq!(witness, before);
     }
 
     #[test]

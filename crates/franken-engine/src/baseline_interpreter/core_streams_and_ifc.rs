@@ -15821,7 +15821,17 @@ impl InterpreterCore {
         &mut self,
         module: &Ir3Module,
         root: ObjectId,
+        label: Label,
+    ) -> Result<Label, InterpreterError> {
+        self.walk_native_builtin_state(module, root, label, None)
+    }
+
+    fn walk_native_builtin_state(
+        &mut self,
+        module: &Ir3Module,
+        root: ObjectId,
         mut label: Label,
+        fs_exports: Option<ObjectId>,
     ) -> Result<Label, InterpreterError> {
         // Only the root and its prototype chain can supply properties read
         // during the namespace snapshot. Nested accessors remain deferred
@@ -15967,6 +15977,25 @@ impl InterpreterCore {
                 )?;
             }
             for value in object.properties.all_data_values() {
+                // Only the two original filesystem constructor slots can be
+                // read during this snapshot. Compare the borrowed map entry
+                // itself so copying a getter to another key cannot qualify.
+                // Its storage, receivers, mutations and labels still count.
+                if fs_exports == Some(object_id)
+                    && let Value::Accessor {
+                        get: Some(getter),
+                        set: None,
+                    } = value
+                    && let Some(key) = self.fs_constructor_getter_key(getter)
+                    && object
+                        .properties
+                        .get(key)
+                        .is_some_and(|entry| std::ptr::eq(entry, value))
+                {
+                    opaque |=
+                        self.queue_native_builtin_value(module, getter, false, &mut pending)?;
+                    continue;
+                }
                 opaque |=
                     self.queue_native_builtin_value(module, value, !snapshot_lookup, &mut pending)?;
             }
@@ -16106,114 +16135,163 @@ impl InterpreterCore {
             .map(|object| (*object, true)))
     }
 
-    /// Identify the narrowly audited deferred accessors in immutable native
-    /// factory programs. The guest-visible function name is not authority.
-    /// In particular, util.promisify/deprecate create closures in the same
-    /// program that capture guest callbacks; their code is not an accessor.
-    pub(super) fn is_deferred_native_factory_accessor(
+    /// Authenticate code retained by a native factory. Guest-visible names
+    /// and Function#toString output cannot establish this identity.
+    fn native_factory_function(
         &self,
         function: &Value,
-        setter: bool,
-    ) -> bool {
+    ) -> Option<(
+        NativeBuiltinModule,
+        &crate::ir_contract::Ir3FunctionDesc,
+        Option<&str>,
+    )> {
         let Value::Closure(closure_id) = function else {
-            return false;
+            return None;
         };
         if self
             .closure_generated_function_artifacts
             .get(closure_id)
             .is_some()
         {
-            return false;
+            return None;
         }
-        let Some(origin) = self.closure_module_origins.get(closure_id) else {
-            return false;
-        };
-        let provider = match origin.as_str() {
-            "\0franken-engine/native-util" => 0,
-            "\0franken-engine/native-string_decoder" => 1,
-            "\0franken-engine/native-timers/promises" => 2,
-            "\0franken-engine/native-stream" => 3,
-            "\0franken-engine/native-buffer" => 4,
-            "\0franken-engine/native-stream/web" => 5,
-            "\0franken-engine/native-diagnostics_channel" => 6,
-            _ => return false,
-        };
-        static FACTORY_HASHES: OnceLock<[ContentHash; 7]> = OnceLock::new();
-        let hashes = FACTORY_HASHES.get_or_init(|| {
-            [
-                NativeBuiltinModule::Util
-                    .record("\0franken-engine/native-util")
-                    .canonical_hash(),
-                NativeBuiltinModule::StringDecoder
-                    .record("\0franken-engine/native-string_decoder")
-                    .canonical_hash(),
-                NativeBuiltinModule::TimersPromises
-                    .record("\0franken-engine/native-timers/promises")
-                    .canonical_hash(),
-                NativeBuiltinModule::Stream
-                    .record("\0franken-engine/native-stream")
-                    .canonical_hash(),
-                NativeBuiltinModule::Buffer
-                    .record("\0franken-engine/native-buffer")
-                    .canonical_hash(),
-                NativeBuiltinModule::StreamWeb
-                    .record("\0franken-engine/native-stream/web")
-                    .canonical_hash(),
-                NativeBuiltinModule::DiagnosticsChannel
-                    .record("\0franken-engine/native-diagnostics_channel")
-                    .canonical_hash(),
-            ]
-        });
-        let Some(record) = self.module_state.modules.get(origin) else {
-            return false;
-        };
+        let origin = self.closure_module_origins.get(closure_id)?;
+        const FACTORIES: [(NativeBuiltinModule, &str); 8] = [
+            (NativeBuiltinModule::Util, "\0franken-engine/native-util"),
+            (
+                NativeBuiltinModule::StringDecoder,
+                "\0franken-engine/native-string_decoder",
+            ),
+            (
+                NativeBuiltinModule::TimersPromises,
+                "\0franken-engine/native-timers/promises",
+            ),
+            (
+                NativeBuiltinModule::Stream,
+                "\0franken-engine/native-stream",
+            ),
+            (
+                NativeBuiltinModule::Buffer,
+                "\0franken-engine/native-buffer",
+            ),
+            (
+                NativeBuiltinModule::StreamWeb,
+                "\0franken-engine/native-stream/web",
+            ),
+            (
+                NativeBuiltinModule::DiagnosticsChannel,
+                "\0franken-engine/native-diagnostics_channel",
+            ),
+            (NativeBuiltinModule::Fs, "\0franken-engine/native-fs"),
+        ];
+        let provider = FACTORIES
+            .iter()
+            .position(|(_, id)| *id == origin.as_str())?;
+        static FACTORY_HASHES: OnceLock<[ContentHash; FACTORIES.len()]> = OnceLock::new();
+        let hashes = FACTORY_HASHES
+            .get_or_init(|| FACTORIES.map(|(native, id)| native.record(id).canonical_hash()));
+        let record = self.module_state.modules.get(origin)?;
         if record.resolved_source_hash != Some(hashes[provider])
             || !matches!(record.status, ModuleRuntimeStatus::Evaluated)
         {
-            return false;
+            return None;
         }
-        let Some(program) = record.compiled_module.as_ref() else {
-            return false;
-        };
+        let program = record.compiled_module.as_ref()?;
         if program.header.source_label != *origin {
-            return false;
+            return None;
         }
-        let Some(closure) = self.closures.get(*closure_id as usize) else {
-            return false;
-        };
-        let Some(code) = program.function_table.get(closure.function_index as usize) else {
-            return false;
-        };
+        let closure = self.closures.get(*closure_id as usize)?;
+        let code = program
+            .function_table
+            .get(closure.function_index as usize)?;
         if code.is_generator || code.rest_param_index.is_some() {
-            return false;
+            return None;
         }
-        if provider == 6 {
+        let source = program
+            .function_sources
+            .get(&closure.function_index)
+            .map(|source| source.as_str().trim());
+        Some((FACTORIES[provider].0, code, source))
+    }
+
+    fn fs_constructor_getter_key(&self, function: &Value) -> Option<&'static str> {
+        let (NativeBuiltinModule::Fs, code, Some(source)) =
+            self.native_factory_function(function)?
+        else {
+            return None;
+        };
+        match (code.arity, source) {
+            (0, "get ReadStream() { return streamClasses().ReadStream; }") => Some("ReadStream"),
+            (0, "get WriteStream() { return streamClasses().WriteStream; }") => Some("WriteStream"),
+            _ => None,
+        }
+    }
+
+    /// Identify the narrowly audited deferred accessors in immutable native
+    /// factory programs. In particular, util.promisify/deprecate create
+    /// closures in the same program that capture guest callbacks.
+    pub(super) fn is_deferred_native_factory_accessor(
+        &self,
+        function: &Value,
+        setter: bool,
+    ) -> bool {
+        let Some((provider, code, source)) = self.native_factory_function(function) else {
+            return false;
+        };
+        if provider == NativeBuiltinModule::Fs {
+            // These prototype getters read receiver state only when called.
+            // Exclude the FileHandle closure over a live descriptor and the
+            // two lazy constructor getters evaluated during an ESM snapshot.
+            return !setter
+                && code.arity == 0
+                && matches!(
+                    (code.name.as_deref(), source),
+                    (
+                        Some("path"),
+                        Some("get path() { return owner(this).path; }")
+                    ) | (
+                        Some("pending"),
+                        Some("get pending() { return this.fd === null; }")
+                    ) | (
+                        Some("bytesRead"),
+                        Some("get bytesRead() { return stateOf(this).bytes; }")
+                    ) | (
+                        Some("bytesWritten"),
+                        Some("get bytesWritten() { return stateOf(this).bytes; }")
+                    ) | (
+                        Some("fd"),
+                        Some(
+                            "get fd() {\n        var state = stateOf(this);\n        if (state.owner === undefined) { return null; }\n        var fd = state.descriptor();\n        return fd < 0 ? null : fd;\n      }"
+                        )
+                    )
+                );
+        }
+        if provider == NativeBuiltinModule::DiagnosticsChannel {
             // These two immutable prototype getters inspect private channel
             // state only when called on a receiver. Namespace publication
             // never invokes them. A guest getter, even with the same name,
             // must retain the ordinary fail-high path.
-            let Some(source) = program.function_sources.get(&closure.function_index) else {
+            let Some(source) = source else {
                 return false;
             };
             return !setter
                 && code.arity == 0
                 && code.name.as_deref() == Some("hasSubscribers")
                 && matches!(
-                    source.as_str().trim(),
+                    source,
                     "get hasSubscribers() {\n      const s = state(this);\n      return s.subscribers.length !== 0 || s.storeCount !== 0;\n    }"
                         | "get hasSubscribers() {\n      for (let i = 0; i < eventNames.length; i++) if (this[eventNames[i]].hasSubscribers) return true;\n      return false;\n    }"
                 );
         }
-        if provider == 5 {
+        if provider == NativeBuiltinModule::StreamWeb {
             // Web Stream accessors are deferred receiver operations over the
             // factory's private WeakMaps. Reading an export never invokes one.
             // Authenticate the entire retained getter against the immutable
             // embedded sources; a same-named guest function or a callback
             // created by a stream algorithm cannot acquire this admission.
-            let Some(source) = program.function_sources.get(&closure.function_index) else {
+            let Some(source) = source else {
                 return false;
             };
-            let source = source.as_str().trim();
             return !setter
                 && code.arity == 0
                 && source.starts_with("get ")
@@ -16221,15 +16299,11 @@ impl InterpreterCore {
                     || include_str!("../lowering_pipeline/web_text_stream_module.js")
                         .contains(source));
         }
-        if provider == 4 {
+        if provider == NativeBuiltinModule::Buffer {
             // File's two metadata getters are deferred until an actual File
             // receiver is read. Authenticate their complete immutable bodies;
             // the same program also contains lazy Web Stream accessors and
             // ordinary callbacks that must not inherit this admission.
-            let source = program
-                .function_sources
-                .get(&closure.function_index)
-                .map(|source| source.as_str().trim());
             return !setter
                 && code.arity == 0
                 && matches!(
@@ -16243,7 +16317,7 @@ impl InterpreterCore {
                     )
                 );
         }
-        if provider == 3 {
+        if provider == NativeBuiltinModule::Stream {
             // Only stream's receiver-owned state accessors are deferred here.
             // The same retained program contains the lazy Web factory, whose
             // class getters can have identical names and arities (notably
@@ -16254,12 +16328,10 @@ impl InterpreterCore {
             let Some(name) = code.name.as_deref() else {
                 return false;
             };
-            let Some(source) = program.function_sources.get(&closure.function_index) else {
+            let Some(source) = source else {
                 return false;
             };
             if !source
-                .as_str()
-                .trim_start()
                 .strip_prefix(name)
                 .is_some_and(|tail| tail.starts_with('('))
             {
@@ -16296,12 +16368,21 @@ impl InterpreterCore {
         matches!(
             (provider, setter, code.name.as_deref(), code.arity),
             (
-                0,
+                NativeBuiltinModule::Util,
                 false,
                 Some("get" | "type" | "subtype" | "essence" | "params"),
                 0
-            ) | (0, true, Some("set" | "type" | "subtype"), 1)
-                | (1 | 2, false, Some("get"), 0)
+            ) | (
+                NativeBuiltinModule::Util,
+                true,
+                Some("set" | "type" | "subtype"),
+                1
+            ) | (
+                NativeBuiltinModule::StringDecoder | NativeBuiltinModule::TimersPromises,
+                false,
+                Some("get"),
+                0
+            )
         )
     }
 
@@ -16463,6 +16544,69 @@ impl InterpreterCore {
         }
     }
 
+    /// The two lazy fs constructors extend Stream.Readable and Stream.Writable.
+    /// Check the exact same authority as the private Stream intrinsic before
+    /// loading it. A previous require() may have replaced either base with a
+    /// guest getter, proxy or function. Inspect data descriptors without Get
+    /// and check all reachable labels before evaluating either class.
+    fn check_fs_stream_snapshot_inputs(
+        &mut self,
+        module: &Ir3Module,
+        exports: ObjectId,
+        bound: &Label,
+    ) -> Result<(), InterpreterError> {
+        let object = self
+            .heap
+            .get(exports.0 as usize)
+            .ok_or(InterpreterError::ObjectNotFound { id: exports.0 })?;
+        if !["ReadStream", "WriteStream"].iter().any(|key| {
+            matches!(
+                object.properties.get(key),
+                Some(Value::Accessor { get: Some(_), .. })
+            )
+        }) {
+            return Ok(());
+        }
+        let stream = NativeBuiltinModule::Stream;
+        let specifier = stream.canonical_specifier();
+        if let Some(missing) = stream
+            .record(specifier)
+            .required_capabilities
+            .difference(&self.config.granted_capabilities)
+            .next()
+        {
+            return Err(InterpreterError::CapabilityDenied {
+                capability: missing.to_string(),
+            });
+        }
+        let constructor = self.source_builtin_module(module, stream, Some(bound))?;
+        Self::check_import_flow_bound(specifier, &self.json_parse_context_label()?, Some(bound))?;
+        let backing = self
+            .function_own_property_object(module, &constructor)?
+            .ok_or_else(|| InterpreterError::InternalError {
+                details: "Stream constructor has no export storage".to_string(),
+            })?;
+        let ceiling = self.native_builtin_state_label(module, backing)?;
+        Self::check_import_flow_bound(specifier, &ceiling, Some(bound))?;
+        for name in ["Readable", "Writable"] {
+            let base = self
+                .heap
+                .get(backing.0 as usize)
+                .and_then(|storage| storage.properties.get(name))
+                .and_then(|function| self.native_factory_function(function));
+            if !matches!(base, Some((NativeBuiltinModule::Stream, code, Some(_))) if code.name.as_deref() == Some(name) && code.arity == 1)
+            {
+                return Err(InterpreterError::ModuleLoweringFailed {
+                    specifier: specifier.to_string(),
+                    error: format!(
+                        "bounded filesystem import requires the authenticated Stream.{name} constructor"
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn native_builtin_namespace(
         &mut self,
         module: &Ir3Module,
@@ -16530,8 +16674,21 @@ impl InterpreterCore {
                 });
             }
         }
+        // The resolver already authenticated the provider. Bind snapshot
+        // permission to its private retained exports object as well. A copied
+        // getter, another native module, or an ordinary state scan gets no
+        // permission to execute a getter.
+        let fs_exports = (native == NativeBuiltinModule::Fs
+            && self
+                .builtin_prototypes
+                .get("\0franken-engine/native-fs")
+                .and_then(|carrier| self.heap.get(carrier.0 as usize))
+                .and_then(|carrier| carrier.properties.get("exports"))
+                == Some(&Value::Object(object)))
+        .then_some(object);
         if import_bound.is_some() {
-            let ceiling = self.native_builtin_state_label(module, object)?;
+            let ceiling =
+                self.walk_native_builtin_state(module, object, Label::Internal, fs_exports)?;
             Self::check_import_flow_bound(request_specifier, &ceiling, import_bound)?;
         }
         if let Some(record) = self.module_state.modules.get(specifier) {
@@ -16553,7 +16710,12 @@ impl InterpreterCore {
                 {
                     let namespace = record.namespace_object;
                     if import_bound.is_some() {
-                        let ceiling = self.native_builtin_state_label(module, namespace)?;
+                        let ceiling = self.walk_native_builtin_state(
+                            module,
+                            namespace,
+                            Label::Internal,
+                            fs_exports,
+                        )?;
                         Self::check_import_flow_bound(request_specifier, &ceiling, import_bound)?;
                     }
                     return Ok(Value::Object(namespace));
@@ -16593,6 +16755,9 @@ impl InterpreterCore {
                 // Opening the scope saved and cleared the pending result.
                 // The provider reference still labels every published export.
                 self.json_observe_label(selected_label)?;
+                if let (Some(exports), Some(bound)) = (fs_exports, import_bound) {
+                    self.check_fs_stream_snapshot_inputs(module, exports, bound)?;
+                }
                 for name in Self::native_builtin_export_names(native) {
                     let key = RuntimePropertyKey::String(JsString::from(name));
                     let member =
@@ -16621,7 +16786,12 @@ impl InterpreterCore {
                 self.set_own_runtime_property_label(namespace, &key, &default_label)?;
                 self.sort_module_namespace_keys(specifier)?;
                 if import_bound.is_some() {
-                    let ceiling = self.native_builtin_state_label(module, namespace)?;
+                    let ceiling = self.walk_native_builtin_state(
+                        module,
+                        namespace,
+                        Label::Internal,
+                        fs_exports,
+                    )?;
                     Self::check_import_flow_bound(request_specifier, &ceiling, import_bound)?;
                 }
                 self.seal_object(namespace)?;

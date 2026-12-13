@@ -4699,6 +4699,111 @@ mod function_prototype_call_apply_tests_current {
     }
 
     #[test]
+    fn native_fs_bounded_namespace_checks_live_getters_and_constructor_bases() {
+        let stack_bytes = interpreter_execution_stack_bytes(
+            test_config().max_call_depth.min(MAX_NATIVE_RUN_LOOP_DEPTH),
+        )
+        .unwrap();
+        std::thread::Builder::new()
+            .name("bounded-filesystem-namespace".into())
+            .stack_size(stack_bytes)
+            .spawn(|| {
+                let caller = test_module_with_functions(Vec::new(), Vec::new());
+                let setup = || {
+                    let mut core = test_interpreter();
+                    core.config.instruction_budget = DEFAULT_V8_BUDGET;
+                    core.config
+                        .granted_capabilities
+                        .extend([RuntimeCapability::ModuleLoad, RuntimeCapability::Timer]);
+                    let Value::Object(exports) = core
+                        .source_builtin_module(&caller, NativeBuiltinModule::Fs, None)
+                        .unwrap()
+                    else {
+                        panic!("expected filesystem exports");
+                    };
+                    (core, exports)
+                };
+                let import = |core: &mut InterpreterCore| {
+                    core.load_ordinary_native_builtin_namespace(
+                        &caller,
+                        "node:fs",
+                        NativeBuiltinModule::Fs,
+                        Some(&Label::Internal),
+                    )
+                };
+                let key = RuntimePropertyKey::String(JsString::from("ReadStream"));
+                let (mut core, exports) = setup();
+                let accessor = core.heap[exports.0 as usize]
+                    .own_runtime_property_value(&key)
+                    .expect("real lazy constructor");
+                assert!(matches!(accessor, Value::Accessor { .. }));
+                // Generic state scans have no permission to invoke getters.
+                assert_eq!(
+                    core.native_builtin_state_label(&caller, exports).unwrap(),
+                    Label::TopSecret
+                );
+                let namespace = import(&mut core).expect("bounded native ESM snapshot");
+                assert_eq!(import(&mut core).unwrap(), namespace);
+                let class = core.get_v(&caller, &namespace, &key).unwrap();
+                let live = core.get_v(&caller, &Value::Object(exports), &key).unwrap();
+                assert!(class.is_callable());
+                assert_eq!(class, live);
+                core.set_own_runtime_property_label(exports, &key, &Label::Secret)
+                    .unwrap();
+                assert!(matches!(
+                    import(&mut core),
+                    Err(InterpreterError::ModuleLoweringFailed { error, .. })
+                        if error.contains("Secret") && error.contains("bounded-import contract")
+                ));
+
+                let (mut core, exports) = setup();
+                let accessor = core.heap[exports.0 as usize]
+                    .own_runtime_property_value(&key)
+                    .unwrap();
+                core.set_object_runtime_property(
+                    exports,
+                    RuntimePropertyKey::String(JsString::from("other")),
+                    accessor,
+                )
+                .unwrap();
+                assert!(matches!(
+                    import(&mut core),
+                    Err(InterpreterError::ModuleLoweringFailed { error, .. })
+                        if error.contains("TopSecret")
+                ));
+
+                let (mut core, _) = setup();
+                let stream = core
+                    .source_builtin_module(&caller, NativeBuiltinModule::Stream, None)
+                    .unwrap();
+                let backing = core
+                    .function_own_property_object(&caller, &stream)
+                    .unwrap()
+                    .unwrap();
+                let wrong = core.prototype_chain_get(backing, "Writable").unwrap();
+                core.set_object_property(backing, "Readable".into(), wrong)
+                    .unwrap();
+                assert!(matches!(
+                    import(&mut core),
+                    Err(InterpreterError::ModuleLoweringFailed { error, .. })
+                        if error.contains("authenticated Stream.Readable")
+                ));
+
+                let (mut core, _) = setup();
+                core.config
+                    .granted_capabilities
+                    .remove(&RuntimeCapability::Timer);
+                assert!(matches!(
+                    import(&mut core),
+                    Err(InterpreterError::CapabilityDenied { .. })
+                ));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
     fn native_stream_accessor_admission_keeps_origins_and_nested_labels() {
         let stack_bytes = interpreter_execution_stack_bytes(
             test_config().max_call_depth.min(MAX_NATIVE_RUN_LOOP_DEPTH),

@@ -925,9 +925,11 @@
   function streamClasses() {
     if (fileStreamClasses !== undefined) { return fileStreamClasses; }
     var streams = require('stream');
-    var states = new NativeWeakMap();
+    // Namespace publication reads the two class getters. Allocate receiver
+    // state only when a caller actually constructs a file stream.
+    var states;
     function stateOf(stream) {
-      var state = apply(getHandle, states, [stream]);
+      var state = states === undefined ? undefined : apply(getHandle, states, [stream]);
       if (state === undefined) { throw argumentError('stream receiver'); }
       return state;
     }
@@ -1084,6 +1086,7 @@
       });
     }
     function initialize(stream, path, options) {
+      if (states === undefined) { states = new NativeWeakMap(); }
       var state = { path: path, options: options, owner: undefined,
         inflight: 0, bytes: 0, offset: options.start, forceClose: false,
         destroyCallback: undefined, destroyError: null, destroyFinished: false };

@@ -17,7 +17,7 @@
     "exit_code": 0,
     "verification_success": true
   },
-  "generated_at_utc": "2026-12-13T04:00:35.965991+00:00",
+  "generated_at_utc": "2026-12-13T04:35:03.463963+00:00",
   "inputs": {
     "dependencies": [
       "docs/claim_to_proof_matrix_v1.json",
@@ -54,9 +54,9 @@
     },
     "working_directory": "."
   },
-  "schema_hash": "sha256:76c6533a3fc1aa6b7d5d16349dd65c11540ca13c040c9d71cab77ed150552fe4",
+  "schema_hash": "sha256:488b5a4914976950ffd595588062188b5a65789fef70cc44bb5d5c55ba8cb894",
   "schema_version": "frankenengine.reproducibility.lock.v1",
-  "source_commit": "3480478a84efb23d94e7c49c89150932743866c1",
+  "source_commit": "580a57e4f67ff3778592dfad8786b653b685aaaa",
   "verification": {
     "freshness_check": "required",
     "hash_algorithm": "sha256",

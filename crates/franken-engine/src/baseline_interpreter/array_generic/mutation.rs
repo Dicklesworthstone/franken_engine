@@ -1338,6 +1338,129 @@ mod tests {
     }
 
     #[test]
+    fn packed_set_tests_descriptors_and_updates_length_without_a_projection() {
+        let (_, mut core) = bd_ojvo1_test_core();
+        let id = core
+            .alloc_array_from_values(&vec![Value::Int(21); 1024])
+            .unwrap();
+        let slot = id.0 as usize;
+        core.mutate_heap(|heap| {
+            let properties = &mut heap[slot].properties;
+            *properties = properties.clone();
+        });
+        core.active_inline_callback_context_label = Some(Label::Public);
+        let start = core.instructions_executed;
+        let epoch = core.seed_epoch;
+        let memory = core.estimated_memory_bytes;
+        core.gc_clear_remembered_set();
+        for n in 0..1024_u32 {
+            let index = 1023 - n;
+            let key = InterpreterCore::generic_index_key(u64::from(index));
+            let value = Value::Int(i64::from(n));
+            assert!(
+                core.proxy_aware_set_runtime_property(
+                    None,
+                    id,
+                    &key,
+                    value.clone(),
+                    Value::Object(id),
+                    0,
+                )
+                .unwrap()
+            );
+            let object = &core.heap[slot];
+            assert_eq!(object.properties.get_index_value(index), Some(value));
+            assert_eq!(object.properties.get_ordinary_int("length"), Some(1024));
+            assert_eq!(object.cached_dense_length, Some(1024));
+            assert!(!object.properties.is_materialized_view_cached());
+        }
+        // One observation and three mutation admissions. The store and
+        // dense-length maintenance each advance the seed epoch.
+        assert_eq!(core.instructions_executed - start, 4 * 1024);
+        assert_eq!(core.seed_epoch - epoch, 2 * 1024);
+        assert_eq!(core.estimated_memory_bytes, memory);
+        assert!(core.gc_is_remembered(id));
+        let key = InterpreterCore::generic_index_key(13);
+        let mut attrs = core.heap[slot].own_property_attributes(&key);
+        attrs.writable = false;
+        core.set_own_property_attributes(id, &key, attrs).unwrap();
+        let prior = core.heap[slot].properties.get_index_value(13);
+        assert!(
+            !core
+                .proxy_aware_set_runtime_property(
+                    None,
+                    id,
+                    &key,
+                    Value::Int(4),
+                    Value::Object(id),
+                    0,
+                )
+                .unwrap()
+        );
+        assert_eq!(core.heap[slot].properties.get_index_value(13), prior);
+        assert!(!core.heap[slot].properties.is_materialized_view_cached());
+        for index in [1024_u32, 1031] {
+            let key = InterpreterCore::generic_index_key(u64::from(index));
+            assert!(
+                core.proxy_aware_set_runtime_property(
+                    None,
+                    id,
+                    &key,
+                    Value::Int(6),
+                    Value::Object(id),
+                    0,
+                )
+                .unwrap()
+            );
+            let length = index + 1;
+            assert_eq!(
+                core.heap[slot].properties.get_ordinary_int("length"),
+                Some(i64::from(length))
+            );
+            assert_eq!(
+                core.heap[slot].cached_dense_length,
+                (index == 1024).then_some(length)
+            );
+        }
+    }
+
+    #[test]
+    fn packed_set_respects_getter_only_and_distinct_receiver_accessors() {
+        let (_, mut core) = bd_ojvo1_test_core();
+        let id = core.alloc_array_from_values(&[Value::Int(8)]).unwrap();
+        let receiver = core.alloc_array_from_values(&[Value::Int(2)]).unwrap();
+        let key = InterpreterCore::generic_index_key(0);
+        let accessor = Value::Accessor {
+            get: None,
+            set: None,
+        };
+        core.set_object_property(receiver, "0".into(), accessor.clone())
+            .unwrap();
+        for owner in [id, receiver] {
+            assert!(
+                !core
+                    .proxy_aware_set_runtime_property(
+                        None,
+                        owner,
+                        &key,
+                        Value::Int(-1),
+                        Value::Object(receiver),
+                        0,
+                    )
+                    .unwrap()
+            );
+            assert_eq!(
+                core.heap[receiver.0 as usize].own_runtime_property_value(&key),
+                Some(accessor.clone())
+            );
+            assert_eq!(
+                core.heap[id.0 as usize].properties.get_index_value(0),
+                Some(Value::Int(8))
+            );
+        }
+    }
+
+    #[test]
     fn packed_mutation_and_iteration_guards_never_build_an_ordered_view() {
         use BuiltinFunctionKind as K;
         const LEN: u32 = 4096;

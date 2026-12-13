@@ -10300,6 +10300,17 @@ impl InterpreterCore {
         }
     }
 
+    /// Descriptor selection for OrdinarySet. The caller tests presence
+    /// separately. An accessor without a setter still rejects the write.
+    fn own_accessor_for_set(object: &HeapObject, key: &RuntimePropertyKey) -> Option<Value> {
+        match key {
+            RuntimePropertyKey::String(name) => object.properties.get_exact_accessor(name).cloned(),
+            RuntimePropertyKey::Symbol(_) => object
+                .own_runtime_property_value(key)
+                .filter(|value| matches!(value, Value::Accessor { .. })),
+        }
+    }
+
     pub(super) fn proxy_aware_set_runtime_property(
         &mut self,
         module: Option<&Ir3Module>,
@@ -10450,8 +10461,8 @@ impl InterpreterCore {
                     let slot = key
                         .as_str()
                         .is_some_and(|name| Self::binary_slot_key(object, name));
-                    if !slot && let Some(property) = object.own_runtime_property_value(key) {
-                        if matches!(&property, Value::Accessor { .. }) {
+                    if !slot && object.contains_own_runtime_property(key) {
+                        if let Some(property) = Self::own_accessor_for_set(object, key) {
                             return self.resolve_accessor_set(module, property, receiver, value);
                         }
                         // ES2020 9.1.9.2 OrdinarySetWithOwnDescriptor: an own or
@@ -10606,10 +10617,7 @@ impl InterpreterCore {
                     && !receiver_object.contains_own_runtime_property(key))
                 || (receiver_object.contains_own_runtime_property(key)
                     && !receiver_object.own_property_attributes(key).writable)
-                || matches!(
-                    receiver_object.own_runtime_property_value(key),
-                    Some(Value::Accessor { .. })
-                )
+                || Self::own_accessor_for_set(receiver_object, key).is_some()
             {
                 // OrdinarySetWithOwnDescriptor does not invoke or overwrite
                 // an accessor on a distinct receiver of a data-property write.

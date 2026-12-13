@@ -1985,6 +1985,18 @@ impl ObjectProperties {
         }
     }
 
+    /// Only the fallback map can hold accessor descriptors. Installing one
+    /// on a shaped slot or packed index promotes that storage before the
+    /// write. A [[Set]] descriptor check never needs the old data payload.
+    #[inline]
+    pub(super) fn get_exact_accessor(&self, key: &JsString) -> Option<&Value> {
+        let OrdinaryProps::Fallback(map) = &self.ordinary else {
+            return None;
+        };
+        let value = map.get_exact(key)?;
+        matches!(value, Value::Accessor { .. }).then_some(value)
+    }
+
     #[inline]
     pub fn get(&self, key: &str) -> Option<&Value> {
         if !self.contains_key(key) {

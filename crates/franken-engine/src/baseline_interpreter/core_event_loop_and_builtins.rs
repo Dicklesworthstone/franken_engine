@@ -9851,10 +9851,14 @@ impl InterpreterCore {
         // the visible entry (bd-b12xs.5).
         let grown_length = match self.heap.get(arr_index) {
             Some(object) if object.is_array => {
-                let current_len = match object.properties.get("length") {
-                    Some(Value::Int(n)) if *n >= 0 => *n as u64,
-                    _ => 0,
-                };
+                // The preceding store invalidated the borrowed property
+                // view. Rebuilding it here copies every array element for
+                // each index written by sort, fill or a guest loop.
+                let current_len = object
+                    .properties
+                    .get_ordinary_int("length")
+                    .unwrap_or(0)
+                    .max(0) as u64;
                 if u64::from(index) >= current_len {
                     let grown =
                         i64::try_from(u64::from(index).saturating_add(1)).unwrap_or(i64::MAX);

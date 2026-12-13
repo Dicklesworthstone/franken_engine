@@ -1993,6 +1993,13 @@ pub trait Es2020Parser {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct CanonicalEs2020Parser;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SourceKind {
+    Input,
+    ModuleFile,
+    NativeFactory,
+}
+
 impl CanonicalEs2020Parser {
     pub fn parse_with_options<I>(
         &self,
@@ -2012,6 +2019,30 @@ impl CanonicalEs2020Parser {
         })
     }
 
+    /// Parse a CommonJS or ES module file. ECMAScript permits a file with
+    /// no statements. Its source bytes and spans still count, including
+    /// whitespace. Standalone parser requests keep the empty-input diagnostic.
+    pub fn parse_module_file_with_options<I>(
+        &self,
+        input: I,
+        goal: ParseGoal,
+        options: &ParserOptions,
+    ) -> ParseResult<SyntaxTree>
+    where
+        I: ParserInput,
+    {
+        let source = input.into_source()?;
+        with_provisioned_parse_stack(options, || {
+            parse_source_with_kind(
+                &source.text,
+                &source.label,
+                goal,
+                options,
+                SourceKind::ModuleFile,
+            )
+        })
+    }
+
     /// Preserve immutable source ranges for the authenticated runtime factory.
     /// This is metadata retention, not native authority. Public parsing and
     /// legacy builtin facades retain their existing native-display policy.
@@ -2026,7 +2057,13 @@ impl CanonicalEs2020Parser {
     {
         let source = input.into_source()?;
         with_provisioned_parse_stack(options, || {
-            parse_source_with_native_sources(&source.text, &source.label, goal, options, true)
+            parse_source_with_kind(
+                &source.text,
+                &source.label,
+                goal,
+                options,
+                SourceKind::NativeFactory,
+            )
         })
     }
 
@@ -4500,17 +4537,17 @@ fn parse_source(
     goal: ParseGoal,
     options: &ParserOptions,
 ) -> ParseResult<SyntaxTree> {
-    parse_source_with_native_sources(text, source_label, goal, options, false)
+    parse_source_with_kind(text, source_label, goal, options, SourceKind::Input)
 }
 
-fn parse_source_with_native_sources(
+fn parse_source_with_kind(
     text: &str,
     source_label: &str,
     goal: ParseGoal,
     options: &ParserOptions,
-    retain_native_sources: bool,
+    kind: SourceKind,
 ) -> ParseResult<SyntaxTree> {
-    if text.trim().is_empty() {
+    if kind != SourceKind::ModuleFile && text.trim().is_empty() {
         return Err(ParseError::new(
             ParseErrorCode::EmptySource,
             "source is empty after whitespace normalization",
@@ -4572,6 +4609,16 @@ fn parse_source_with_native_sources(
         ));
     }
 
+    // Rust trim includes NEXT LINE, which cannot form an ECMAScript
+    // whitespace-only module. Never turn that input into an empty success.
+    if kind == SourceKind::ModuleFile && text.trim().is_empty() && text.contains('\u{85}') {
+        return Err(ParseError::new(
+            ParseErrorCode::InvalidSyntax,
+            "unexpected NEXT LINE character outside a token",
+            source_label.to_string(),
+            None,
+        ));
+    }
     let (stripped, unterminated_comment) = strip_comments_to_whitespace_for_goal(text, goal);
     if unterminated_comment {
         return Err(ParseError::new(
@@ -4591,7 +4638,7 @@ fn parse_source_with_native_sources(
     // placeholder names lowering renames (`__franken_util_format`).
     // The private runtime factory also needs these exact ranges for its
     // immutable accessor audit. Its public display still uses NativeFunction.
-    if retain_native_sources || !source_label.starts_with("franken:") {
+    if kind == SourceKind::NativeFactory || !source_label.starts_with("franken:") {
         context.function_sources.original = Some(std::sync::Arc::from(text));
         context.function_sources.blanked = Some((stripped.as_ptr() as usize, stripped.len()));
         context.function_sources.line_terminators = source_line_terminators.clone();

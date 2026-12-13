@@ -335,6 +335,42 @@ fn module_import_forms_are_supported() {
 // -----------------------------------------------------------------------
 
 #[test]
+fn module_file_parser_keeps_empty_spans_and_charges_the_original_input() {
+    let parser = CanonicalEs2020Parser;
+    for goal in [ParseGoal::Script, ParseGoal::Module] {
+        for source in ["", " ", "\t\r\n", ";", "/* empty */", "// line\n"] {
+            let mut options = ParserOptions::default();
+            options.budget.max_source_bytes = source.len() as u64;
+            let tree = parser
+                .parse_module_file_with_options(source, goal, &options)
+                .unwrap();
+            assert!(tree.body.is_empty());
+            assert_eq!(tree.goal, goal);
+            assert_eq!(tree.span.start_offset, 0);
+            assert_eq!(tree.span.end_offset, source.len() as u64);
+            if !source.is_empty() {
+                options.budget.max_source_bytes -= 1;
+                let error = parser
+                    .parse_module_file_with_options(source, goal, &options)
+                    .unwrap_err();
+                assert_eq!(error.code, ParseErrorCode::BudgetExceeded);
+                assert!(error.witness.is_some());
+            }
+        }
+        for source in ["/*", " \u{85} "] {
+            let error = parser
+                .parse_module_file_with_options(source, goal, &ParserOptions::default())
+                .unwrap_err();
+            assert_eq!(error.code, ParseErrorCode::InvalidSyntax);
+        }
+        assert_eq!(
+            parser.parse("", goal).unwrap_err().code,
+            ParseErrorCode::EmptySource
+        );
+    }
+}
+
+#[test]
 fn empty_source_is_rejected() {
     let parser = CanonicalEs2020Parser;
     let err = parser

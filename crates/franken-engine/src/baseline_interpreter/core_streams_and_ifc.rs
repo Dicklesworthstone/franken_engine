@@ -13673,7 +13673,7 @@ impl InterpreterCore {
             let (parse_goal, parsed) = match declared_goal {
                 Some(goal) => (
                     goal,
-                    CanonicalEs2020Parser.parse_with_options(
+                    CanonicalEs2020Parser.parse_module_file_with_options(
                         ParserSource {
                             label: resolved.to_string(),
                             text: source,
@@ -13684,8 +13684,8 @@ impl InterpreterCore {
                 ),
                 None => {
                     // Reuse a successful detection AST for CommonJS lowering.
-                    // A budget failure or empty source is not evidence of ESM.
-                    let script = CanonicalEs2020Parser.parse_with_options(
+                    // Budget failures cannot trigger a second parse as ESM.
+                    let script = CanonicalEs2020Parser.parse_module_file_with_options(
                         ParserSource {
                             label: resolved.to_string(),
                             text: source.clone(),
@@ -13696,14 +13696,12 @@ impl InterpreterCore {
                     if script.as_ref().is_err_and(|error| {
                         !matches!(
                             error.code,
-                            ParseErrorCode::BudgetExceeded
-                                | ParseErrorCode::SourceTooLarge
-                                | ParseErrorCode::EmptySource
+                            ParseErrorCode::BudgetExceeded | ParseErrorCode::SourceTooLarge
                         )
                     }) {
                         (
                             ParseGoal::Module,
-                            CanonicalEs2020Parser.parse_with_options(
+                            CanonicalEs2020Parser.parse_module_file_with_options(
                                 ParserSource {
                                     label: resolved.to_string(),
                                     text: source,
@@ -13725,15 +13723,6 @@ impl InterpreterCore {
             // syntax and every policy refusal stay uncatchable.
             let mut syntax_tree = match parsed {
                 Ok(syntax_tree) => syntax_tree,
-                // An empty file, or one holding only comments, white space or
-                // TypeScript declarations, is a module with no code and no
-                // exports, which Node and Bun load (bd-9vouw.430); the parser
-                // reports it as an empty source.
-                Err(error) if error.code == ParseErrorCode::EmptySource => crate::ast::SyntaxTree {
-                    goal: parse_goal,
-                    body: Vec::new(),
-                    span: crate::ast::SourceSpan::new(0, 0, 1, 1, 1, 1),
-                },
                 Err(error) => {
                     return Err(
                         // InvalidGoal: an import or export declaration in a
@@ -13757,22 +13746,11 @@ impl InterpreterCore {
                     );
                 }
             };
-            // An empty file (or one holding only comments) is a module with no
-            // code and no exports, which Node loads; lowering refuses an empty
-            // body, so it lowers as one empty block.
             if is_cjs {
                 self.collect_cjs_export_names(resolved, &mut syntax_tree.body)
                     .inspect_err(|error| self.fail_module_record(resolved, &error.to_string()))?;
             }
-            if syntax_tree.body.is_empty() {
-                syntax_tree
-                    .body
-                    .push(crate::ast::Statement::Block(crate::ast::BlockStatement {
-                        body: Vec::new(),
-                        span: syntax_tree.span,
-                    }));
-            }
-            let mut ir0 = Ir0Module::from_syntax_tree(syntax_tree, resolved);
+            let mut ir0 = Ir0Module::from_module_file(syntax_tree, resolved);
             ir0.script_strict = Some(parse_goal == ParseGoal::Module || source_has_use_strict);
             // Dependencies execute in this same admitted cell. Preserve its
             // explicit process-shape grant and effective host/replay provenance

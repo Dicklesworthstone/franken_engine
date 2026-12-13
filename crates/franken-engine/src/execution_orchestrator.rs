@@ -4540,7 +4540,7 @@ impl ExecutionOrchestrator {
         &mut self,
         package: &ExtensionPackage,
     ) -> Result<PreparedRuntimeFlowGuards, OrchestratorError> {
-        Self::validate_package(package)?;
+        self.validate_package(package)?;
         self.ensure_containment_admission(&package.extension_id)?;
         let reserved = self.reserve_execution_context(package)?;
         let prepared = match self.prepare_lowering_output(
@@ -4876,7 +4876,7 @@ impl ExecutionOrchestrator {
             .as_ref()
             .map(|attempt| attempt.authority.clone());
         // Step 0: Validate.
-        Self::validate_package(package)?;
+        self.validate_package(package)?;
         self.ensure_not_cancelled()?;
         // A new cell must not resurrect a previously contained extension with
         // its original grants. Check before lowering, attempt identifiers,
@@ -6034,8 +6034,18 @@ impl ExecutionOrchestrator {
         }
     }
 
-    fn validate_package(package: &ExtensionPackage) -> Result<(), OrchestratorError> {
-        if package.source.trim().is_empty() {
+    /// Only a host-selected module goal can admit a file with no code.
+    /// A source label alone cannot turn an empty extension into a program.
+    fn file_module_entry(&self, package: &ExtensionPackage) -> bool {
+        (self.config.parse_goal == ParseGoal::Module || self.commonjs_entry())
+            && package
+                .source_file
+                .as_deref()
+                .is_some_and(|name| !name.trim().is_empty())
+    }
+
+    fn validate_package(&self, package: &ExtensionPackage) -> Result<(), OrchestratorError> {
+        if package.source.trim().is_empty() && !self.file_module_entry(package) {
             return Err(OrchestratorError::EmptySource);
         }
         if package.extension_id.trim().is_empty() {
@@ -6176,11 +6186,20 @@ impl ExecutionOrchestrator {
             label: effective_source_label.to_string(),
             text: parse_source,
         };
-        let syntax_tree = self.parser.parse_with_options(
-            parser_source,
-            self.config.parse_goal,
-            &self.config.parser_options,
-        )?;
+        let file_module = self.file_module_entry(package);
+        let syntax_tree = if file_module {
+            self.parser.parse_module_file_with_options(
+                parser_source,
+                self.config.parse_goal,
+                &self.config.parser_options,
+            )
+        } else {
+            self.parser.parse_with_options(
+                parser_source,
+                self.config.parse_goal,
+                &self.config.parser_options,
+            )
+        }?;
         // A module entry, ESM or host-declared CommonJS, is labelled with its
         // own path so relative specifiers resolve from the entry's directory.
         let commonjs_entry = self.commonjs_entry();
@@ -6221,7 +6240,11 @@ impl ExecutionOrchestrator {
         } else {
             &source_label
         };
-        let mut ir0 = Ir0Module::from_syntax_tree(syntax_tree, ir0_source_label);
+        let mut ir0 = if file_module {
+            Ir0Module::from_module_file(syntax_tree, ir0_source_label)
+        } else {
+            Ir0Module::from_syntax_tree(syntax_tree, ir0_source_label)
+        };
         ir0.script_strict = Some(script_strict);
         // bd-9vouw.115: with no external provider, recorder, or process-spawn
         // attempt installed, nothing outside the engine can supply a hostcall's
@@ -11528,6 +11551,71 @@ mod tests {
             orch.last_cumulative_llr_by_extension.get(&pkg.extension_id),
             Some(&3_800_000)
         );
+    }
+
+    #[test]
+    fn file_modules_with_no_statements_still_cross_the_execution_boundary() {
+        let root = tempfile::tempdir().unwrap();
+        for (name, goal) in [
+            ("empty.cjs", ParseGoal::Script),
+            ("empty.mjs", ParseGoal::Module),
+        ] {
+            let path = root.path().join(name);
+            for source in ["", " \t\r\n", "/* no body */", ";", "#! interpreter\n"] {
+                std::fs::write(&path, source).unwrap();
+                let package = ExtensionPackage {
+                    source_file: Some(path.display().to_string()),
+                    module_root: Some(root.path().display().to_string()),
+                    ..package_with_source(source)
+                };
+                let mut orchestrator = ExecutionOrchestrator::new(OrchestratorConfig {
+                    parse_goal: goal,
+                    commonjs_entry: goal == ParseGoal::Script,
+                    ..OrchestratorConfig::default()
+                });
+                let prepared = orchestrator
+                    .prepare_next_runtime_flow_guards(&package)
+                    .unwrap();
+                let result = orchestrator.execute(&package).unwrap();
+                assert_eq!(result.trace_id, prepared.trace_id);
+                assert!(!result.lowering_witnesses.is_empty());
+                assert!(!result.evidence_entries.is_empty());
+                assert!(result.console_output.is_empty());
+                assert_eq!(result.execution_value, "undefined");
+                if source.is_empty() {
+                    assert_eq!(
+                        result.source_ingestion.original_source_hash,
+                        "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn file_modules_do_not_admit_empty_extensions_or_bypass_source_budgets() {
+        let mut package = package_with_source("  ");
+        package.source_file = Some("label.cjs".into());
+        assert!(matches!(
+            ExecutionOrchestrator::with_defaults().execute(&package),
+            Err(OrchestratorError::EmptySource)
+        ));
+        let mut config = OrchestratorConfig {
+            commonjs_entry: true,
+            ..OrchestratorConfig::default()
+        };
+        config.parser_options.budget.max_source_bytes = 1;
+        let mut orchestrator = ExecutionOrchestrator::new(config);
+        assert!(matches!(
+            orchestrator.execute(&package),
+            Err(OrchestratorError::Parse(error))
+                if error.code == crate::parser::ParseErrorCode::BudgetExceeded
+        ));
+        package.source_file = None;
+        assert!(matches!(
+            orchestrator.execute(&package),
+            Err(OrchestratorError::EmptySource)
+        ));
     }
 
     #[test]

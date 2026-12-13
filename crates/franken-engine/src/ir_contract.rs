@@ -174,6 +174,21 @@ pub struct Ir0Module {
 }
 
 impl Ir0Module {
+    /// A parsed module with no executable statements completes normally.
+    /// Give lowering a single empty block spanning the file, as for an
+    /// imported module. Keep standalone IR0 validation and the original
+    /// source bytes (including a zero-length file) independent of this step.
+    pub(crate) fn from_module_file(mut tree: SyntaxTree, source_label: impl Into<String>) -> Self {
+        if tree.body.is_empty() {
+            tree.body
+                .push(crate::ast::Statement::Block(crate::ast::BlockStatement {
+                    body: Vec::new(),
+                    span: tree.span,
+                }));
+        }
+        Self::from_syntax_tree(tree, source_label)
+    }
+
     /// Create an IR0 module from a parsed syntax tree.
     pub fn from_syntax_tree(tree: SyntaxTree, source_label: impl Into<String>) -> Self {
         Self {

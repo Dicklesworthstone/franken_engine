@@ -3015,6 +3015,20 @@ impl InterpreterCore {
         }
     }
 
+    /// A public [[HomeObject]] contributes the identity to every label join.
+    /// The frame stays live, so a dynamic super lookup can still resume in
+    /// the interpreter. Inline callbacks meter property observations even at
+    /// Public, and branch labels must reconverge at dispatch boundaries.
+    #[inline]
+    fn public_quantum_context(&self) -> bool {
+        self.active_inline_callback_context_label.is_none()
+            && self.pc_label_stack.is_empty()
+            && self
+                .call_stack
+                .super_label_winner()
+                .is_none_or(|label| matches!(label, Label::Public))
+    }
+
     /// Hoisted Tarjan SCC fast loop quantum executor.
     ///
     /// Executes up to 4096 verified single-entry acyclic-body loop iterations
@@ -3044,8 +3058,7 @@ impl InterpreterCore {
         // Loop-invariant admission guards (checked ONCE per up to 4096 iterations).
         if !self.all_register_labels_public
             || !self.pending_lazy_seeds.is_empty()
-            || self.active_execution_context_label().is_some()
-            || self.active_inline_callback_context_label.is_some()
+            || !self.public_quantum_context()
             || self.pending_hostcall_result_label.is_some()
             || self.legacy_regexp_read_label.is_some()
             || !self.object_mutation_labels.is_empty()
@@ -5725,6 +5738,18 @@ impl InterpreterCore {
                         }
                         _ => break,
                     };
+                    // The dispatcher's dense mutation path requires an
+                    // absent execution context. A public method still has
+                    // a context, so let its ordinary Set/Delete steps run.
+                    if matches!(
+                        builtin_kind,
+                        BuiltinFunctionKind::ArrayPush
+                            | BuiltinFunctionKind::ArrayPop
+                            | BuiltinFunctionKind::ArrayShift
+                    ) && self.call_stack.super_label_winner().is_some()
+                    {
+                        break;
+                    }
                     match builtin_kind {
                         BuiltinFunctionKind::ArrayPush if args_count == 1 => {
                             let Value::Object(arr_id) = self.registers.value[base + recv_reg]
@@ -6540,8 +6565,7 @@ impl InterpreterCore {
             || !self.pending_lazy_seeds.is_empty()
             || self.pending_exception.is_some()
             || self.pending_return.is_some()
-            || self.active_execution_context_label().is_some()
-            || self.active_inline_callback_context_label.is_some()
+            || !self.public_quantum_context()
             || self.pending_hostcall_result_label.is_some()
             || self.legacy_regexp_read_label.is_some()
             || !self.object_mutation_labels.is_empty()
@@ -9263,6 +9287,140 @@ mod tests {
             &RuntimeConfig::default(),
             SecurityEpoch::from_raw(1),
         ))
+    }
+
+    #[test]
+    fn fast_method_public_home_admits_loops_and_direct_calls_only_at_neutral_boundaries() {
+        use super::{FastOpcode, Label};
+        use crate::baseline_interpreter::InterpreterError;
+
+        let module = lower_script(
+            r#"
+            function inc(n) { return n + 1; }
+            const receiver = { go(n) {
+                let total = 0;
+                for (let i=0; i<n; i++) total = inc(total);
+                return total;
+            }};
+            receiver.go(5000);
+        "#,
+        );
+        let program = CompactTier1Program::compile(&module).unwrap();
+        for at_call in [false, true] {
+            // Stop the ordinary interpreter at a real method instruction.
+            // This preserves the callee's registers, scopes and home object.
+            let mut cfg = InterpreterConfig::quickjs_defaults();
+            cfg.granted_capabilities = test_capabilities();
+            cfg.instruction_budget = 300;
+            let mut core = InterpreterCore::new(cfg, "public-method-entry");
+            core.prepare_execution(&module).unwrap();
+            loop {
+                assert!(matches!(
+                    core.run_loop_labeled_with_compact_tier1(&module, None),
+                    Err(InterpreterError::BudgetExhausted { .. })
+                ));
+                if core
+                    .call_stack
+                    .last()
+                    .is_some_and(|frame| frame.super_home_object.is_some())
+                    && if at_call {
+                        program.fast_ops_slice()[core.ip].opcode == FastOpcode::Call
+                    } else {
+                        program.fast_loop_quantum_at(core.ip).is_some()
+                    }
+                {
+                    break;
+                }
+                assert!(core.config.instruction_budget < 500);
+                core.config.instruction_budget = core
+                    .config
+                    .instruction_budget
+                    .max(core.instructions_executed)
+                    + 1;
+            }
+            let entry = (core.ip, core.instructions_executed, core.seed_epoch);
+            let admit = |core: &mut InterpreterCore| {
+                if at_call {
+                    core.execute_hoisted_fast_call_quantum(&module, &program, &mut None)
+                } else {
+                    core.execute_hoisted_fast_tarjan_quantum(
+                        &module,
+                        &program,
+                        program.fast_loop_quantum_at(entry.0).unwrap(),
+                        &mut None,
+                    )
+                }
+            };
+            assert!(!admit(&mut core));
+            core.config.instruction_budget = 1_000_000;
+            core.call_stack.last_mut().unwrap().super_label = Label::Secret;
+            assert!(!admit(&mut core));
+            core.call_stack.last_mut().unwrap().super_label = Label::Public;
+            core.active_inline_callback_context_label = Some(Label::Public);
+            assert!(!admit(&mut core));
+            core.active_inline_callback_context_label = None;
+            assert_eq!(
+                entry,
+                (core.ip, core.instructions_executed, core.seed_epoch)
+            );
+            assert!(admit(&mut core), "at_call={at_call}");
+            assert!(core.instructions_executed > entry.1);
+        }
+    }
+
+    #[test]
+    fn fast_method_public_home_keeps_nested_hook_samples_and_dynamic_super() {
+        let module = lower_script(
+            r#"
+            function inc(n) { return n + 1; }
+            class Base { get offset() { return 7; } }
+            class Counter extends Base {
+                go(n) {
+                    let total = 0;
+                    for (let i=0; i<n; i++) total = inc(total);
+                    return total + super.offset;
+                }
+            }
+            const c = new Counter();
+            const first = c.go(2051);
+            Object.setPrototypeOf(Counter.prototype, {offset: 13});
+            first + c.go(2051);
+        "#,
+        );
+        let program = CompactTier1Program::compile(&module).unwrap();
+        for budget in [300, 301, 302, 307, 10_000, 1_000_000] {
+            let run = |plan| {
+                let mut config = InterpreterConfig::quickjs_defaults();
+                config.granted_capabilities = test_capabilities();
+                config.instruction_budget = budget;
+                let mut core = InterpreterCore::new(config, "public-method-hook");
+                let hook = budgeted_hooks();
+                core.hook = Some(hook.clone());
+                let outcome = core
+                    .execute_with_trace_handoff(&module, plan, TraceHandoff::RetainInCore)
+                    .map(|result| result.value);
+                (core, hook, outcome)
+            };
+            let (fast, observed, actual) = run(Some(&program));
+            let (slow, reference, expected) = run(None);
+            if budget == 1_000_000 {
+                assert_eq!(expected, Ok(Value::Int(4122)));
+                assert!(observed.tripwire_stats().unwrap().calls >= 4102);
+            } else {
+                assert!(matches!(
+                    expected,
+                    Err(crate::baseline_interpreter::InterpreterError::BudgetExhausted { .. })
+                ));
+            }
+            assert_eq!(actual, expected, "budget={budget}");
+            assert_eq!(fast.instructions_executed, slow.instructions_executed);
+            assert_eq!(fast.seed_epoch, slow.seed_epoch);
+            assert_eq!(fast.estimated_memory_bytes(), slow.estimated_memory_bytes());
+            assert_eq!(fast.register_labels, slow.register_labels);
+            assert_eq!(fast.nondeterminism_trace, slow.nondeterminism_trace);
+            assert_eq!(observed.tripwire_stats(), reference.tripwire_stats());
+            assert_eq!(observed.decision_records(), reference.decision_records());
+        }
     }
 
     #[test]

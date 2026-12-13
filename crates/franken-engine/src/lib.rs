@@ -2551,35 +2551,50 @@ fn prepare_eval_source(
     trace_scope: &str,
     goal: Option<ParseGoal>,
 ) -> EvalResult<PreparedEvalSource> {
+    prepare_eval_input(source, trace_scope, goal, false).map_err(|failure| failure.error)
+}
+
+fn prepare_eval_input(
+    source: &str,
+    trace_scope: &str,
+    goal: Option<ParseGoal>,
+    test262: bool,
+) -> Result<PreparedEvalSource, Box<EvalDiagnostic>> {
     if source.trim().is_empty() {
-        return Err(EvalError::empty_source());
+        return Err(EvalError::empty_source().into());
     }
     let source_hash = ContentHash::compute(source.as_bytes()).to_hex();
     let trace_suffix = &source_hash[..16];
     let trace_id = format!("eval-{trace_scope}-{trace_suffix}");
     let decision_id = format!("eval-decision-{trace_suffix}");
     let policy_id = format!("eval-policy-{trace_scope}");
-    let source_label = match classify_source_language(None, source) {
-        crate::ts_normalization::SourceLanguage::JavaScript => "<eval>",
-        crate::ts_normalization::SourceLanguage::TypeScript => "<eval.ts>",
-    };
-    let prepared = prepare_source_entry_for_public_entrypoints(
-        source,
-        source_label,
-        trace_id.as_str(),
-        decision_id.as_str(),
-        policy_id.as_str(),
-    )
-    .map_err(|error| {
-        let eval_error = EvalError::parse_failure(error.to_string());
-        let eval_error = annotate_error_stage(eval_error, "ts_normalization", None);
-        attach_eval_correlation(
-            eval_error,
+    // Test262 has already selected ECMAScript. TypeScript erasure could
+    // turn invalid syntax into a passing program, including in a helper.
+    let prepared = if test262 {
+        ts_normalization::prepare_javascript_entry(source, "<test262>")
+    } else {
+        let source_label = match classify_source_language(None, source) {
+            crate::ts_normalization::SourceLanguage::JavaScript => "<eval>",
+            crate::ts_normalization::SourceLanguage::TypeScript => "<eval.ts>",
+        };
+        prepare_source_entry_for_public_entrypoints(
+            source,
+            source_label,
             trace_id.as_str(),
             decision_id.as_str(),
             policy_id.as_str(),
         )
-    })?;
+        .map_err(|error| {
+            let eval_error = EvalError::parse_failure(error.to_string());
+            let eval_error = annotate_error_stage(eval_error, "ts_normalization", None);
+            attach_eval_correlation(
+                eval_error,
+                trace_id.as_str(),
+                decision_id.as_str(),
+                policy_id.as_str(),
+            )
+        })?
+    };
     let (parse_goal, preparsed_syntax_tree) = match goal {
         Some(goal) => (goal, None),
         None => infer_parse_goal_with_tree(&prepared.prepared_source),
@@ -2724,6 +2739,13 @@ type AsyncCompletionSink =
 pub(crate) struct EvalObservation {
     exception_name: EvalExceptionSink,
     async_completion: Option<AsyncCompletionSink>,
+    setup: Option<std::sync::Arc<Test262Setup>>,
+}
+
+#[derive(Debug)]
+struct Test262Setup {
+    scripts: Vec<Ir3Module>,
+    failed: std::sync::OnceLock<usize>,
 }
 
 /// Evaluate through the trusted frontend and retain the identity of a known
@@ -2733,7 +2755,7 @@ pub fn eval_with_diagnostics(
     goal: Option<ParseGoal>,
     lane: Option<LaneChoice>,
 ) -> Result<EvalOutcome, Box<EvalDiagnostic>> {
-    eval_observed_with_diagnostics(source, goal, lane, None)
+    eval_observed_with_diagnostics(source, goal, lane, None, None)
 }
 
 /// Evaluate a Test262 async case with the realm's native `$DONE` callback.
@@ -2744,7 +2766,8 @@ pub fn eval_async_test262_with_diagnostics(
     lane: Option<LaneChoice>,
 ) -> Result<(EvalOutcome, baseline_interpreter::Test262AsyncCompletion), Box<EvalDiagnostic>> {
     let completion = AsyncCompletionSink::default();
-    let outcome = eval_observed_with_diagnostics(source, goal, lane, Some(completion.clone()))?;
+    let outcome =
+        eval_observed_with_diagnostics(source, goal, lane, Some(completion.clone()), None)?;
     let state = completion
         .get()
         .copied()
@@ -2752,18 +2775,85 @@ pub fn eval_async_test262_with_diagnostics(
     Ok((outcome, state))
 }
 
+/// Run ordered harness Scripts and the guest in one fresh realm. Each Script
+/// has its own declaration instantiation and directive prologue. A setup
+/// failure can never supply the guest exception for a negative test.
+pub fn eval_test262_with_setup(
+    sources: &test262_harness::Test262ExecutionSources<'_>,
+    goal: Option<ParseGoal>,
+    lane: Option<LaneChoice>,
+    asynchronous: bool,
+) -> Result<
+    (
+        EvalOutcome,
+        Option<baseline_interpreter::Test262AsyncCompletion>,
+    ),
+    Box<EvalDiagnostic>,
+> {
+    let completion = asynchronous.then(AsyncCompletionSink::default);
+    let outcome = eval_observed_with_diagnostics(
+        &sources.test,
+        goal,
+        lane,
+        completion.clone(),
+        Some(&sources.setup),
+    )?;
+    Ok((
+        outcome,
+        completion.map(|sink| {
+            sink.get()
+                .copied()
+                .unwrap_or(baseline_interpreter::Test262AsyncCompletion::Pending)
+        }),
+    ))
+}
+
+fn test262_setup_error(label: &str, mut error: EvalError) -> Box<EvalDiagnostic> {
+    error.message = format!("Test262 setup {label}: {}", error.message);
+    // Preserve the actual error class and location. Only guest execution
+    // may populate the exception and completion used by the case matcher.
+    annotate_error_stage(error, "test262_setup", None).into()
+}
+
 fn eval_observed_with_diagnostics(
     source: &str,
     goal: Option<ParseGoal>,
     lane: Option<LaneChoice>,
     async_completion: Option<AsyncCompletionSink>,
+    test262: Option<&[(&str, &str)]>,
 ) -> Result<EvalOutcome, Box<EvalDiagnostic>> {
     let scope = match lane {
         Some(LaneChoice::QuickJs) => "quickjs",
         Some(LaneChoice::V8) => "v8",
         None => "hybrid",
     };
-    let source = prepare_eval_source(source, scope, goal)?;
+    let helpers = test262.unwrap_or_default();
+    let setup = if helpers.is_empty() {
+        None
+    } else {
+        let mut scripts = Vec::with_capacity(helpers.len());
+        for (index, &(name, script)) in helpers.iter().enumerate() {
+            // An empty Script has no declarations or side effects.
+            if script
+                .chars()
+                .all(|ch| matches!(ch, ' ' | '\t' | '\r' | '\n'))
+            {
+                continue;
+            }
+            let label = format!("<test262:{index}:{name}>");
+            let mut input = prepare_eval_input(script, scope, Some(ParseGoal::Script), true)
+                .map_err(|failure| test262_setup_error(&label, failure.error))?;
+            scripts.push(
+                lower_prepared_eval(&mut input, &label, true)
+                    .map_err(|failure| test262_setup_error(&label, failure.error))?,
+            );
+        }
+        Some(std::sync::Arc::new(Test262Setup {
+            scripts,
+            failed: Default::default(),
+        }))
+    };
+    let source = prepare_eval_input(source, scope, goal, test262.is_some())?;
     let (lane, reason) = if let Some(lane) = lane {
         (lane, RouteReason::DirectEngineInvocation)
     } else {
@@ -2783,7 +2873,7 @@ fn eval_observed_with_diagnostics(
         };
         (lane, reason)
     };
-    let prepared = compile_prepared_eval_detailed(source, reason)?;
+    let prepared = compile_prepared_eval_detailed(source, reason, setup.is_some())?;
     let captured = EvalExceptionSink::default();
     let output = execute_prepared_eval(
         &prepared,
@@ -2794,9 +2884,19 @@ fn eval_observed_with_diagnostics(
         Some(EvalObservation {
             exception_name: captured.clone(),
             async_completion: async_completion.clone(),
+            setup: setup.clone(),
         }),
-    )
-    .map_err(|error| {
+    );
+    if let Some(setup) = setup
+        && let Some(&index) = setup.failed.get()
+    {
+        let label = &setup.scripts[index].header.source_label;
+        let error = output.err().unwrap_or_else(|| {
+            EvalError::invariant_violation("setup stopped before guest execution")
+        });
+        return Err(test262_setup_error(label, error));
+    }
+    let output = output.map_err(|error| {
         Box::new(EvalDiagnostic {
             error,
             exception_name: captured.get().copied(),
@@ -2897,17 +2997,18 @@ fn compile_prepared_eval_source(
     prepared: PreparedEvalSource,
     route_reason: RouteReason,
 ) -> EvalResult<PreparedHybridEval> {
-    compile_prepared_eval_detailed(prepared, route_reason).map_err(|failure| failure.error)
+    compile_prepared_eval_detailed(prepared, route_reason, false).map_err(|failure| failure.error)
 }
 
-fn compile_prepared_eval_detailed(
-    prepared: PreparedEvalSource,
-    route_reason: RouteReason,
-) -> Result<PreparedHybridEval, Box<EvalDiagnostic>> {
+fn lower_prepared_eval(
+    prepared: &mut PreparedEvalSource,
+    label: &str,
+    script_realm: bool,
+) -> Result<Ir3Module, Box<EvalDiagnostic>> {
     let syntax_tree = checked_syntax_tree(
         &prepared.prepared_source,
         prepared.parse_goal,
-        prepared.preparsed_syntax_tree,
+        prepared.preparsed_syntax_tree.take(),
     )
     .map_err(|mut failure| {
         failure.error = attach_eval_correlation(
@@ -2943,9 +3044,14 @@ fn compile_prepared_eval_detailed(
     .with_host_io_exception_provenance(
         frankenengine_extension_host::host_io::HostIoExceptionProvenance::ProviderInternal,
     )
-    .with_typed_hostcall_annotations(prepared.typed_hostcall_annotations);
+    .with_typed_hostcall_annotations(prepared.typed_hostcall_annotations.take());
+    let lowering_context = if script_realm {
+        lowering_context.with_script_realm_lexicals()
+    } else {
+        lowering_context
+    };
     let ir0 =
-        Ir0Module::from_syntax_tree_with_source(syntax_tree, "<eval>", &prepared.prepared_source);
+        Ir0Module::from_syntax_tree_with_source(syntax_tree, label, &prepared.prepared_source);
     let lowering_output = lower_ir0_to_ir3(&ir0, &lowering_context)
         .map_err(map_lowering_error)
         .map_err(|error| {
@@ -2957,11 +3063,19 @@ fn compile_prepared_eval_detailed(
             )
         })?;
 
+    Ok(lowering_output.ir3)
+}
+
+fn compile_prepared_eval_detailed(
+    mut prepared: PreparedEvalSource,
+    route_reason: RouteReason,
+    script_realm: bool,
+) -> Result<PreparedHybridEval, Box<EvalDiagnostic>> {
+    let mut ir3 = lower_prepared_eval(&mut prepared, "<eval>", script_realm)?;
     // Eval completion semantics: the last expression statement's value should
     // be the return value, but the lowering pipeline inserts Pop (no-op Move)
     // after expression statements. Patch the IR3 so the completion value ends
     // up in register 0 where the interpreter will read it.
-    let mut ir3 = lowering_output.ir3;
     patch_eval_completion_value(&mut ir3);
     let compact_tier1 = baseline_interpreter::CompactTier1Program::compile(&ir3);
 
@@ -2986,7 +3100,11 @@ fn execute_prepared_eval(
     observation: Option<EvalObservation>,
 ) -> EvalResult<NativeEvalOutput> {
     let execution_started = capture_tier_control_evidence.then(std::time::Instant::now);
-    let mut lane_router = eval_lane_router_for_ir3(&prepared.ir3, budgets, lane)
+    let setup = observation
+        .as_ref()
+        .and_then(|obs| obs.setup.as_ref())
+        .map_or(&[][..], |setup| setup.scripts.as_slice());
+    let mut lane_router = eval_lane_router_for_ir3(&prepared.ir3, setup, budgets, lane)
         .map_err(map_interpreter_error)
         .map_err(|error| {
             attach_eval_correlation(
@@ -3103,6 +3221,7 @@ fn execute_prepared_eval(
 
 fn eval_lane_router_for_ir3(
     ir3: &Ir3Module,
+    setup: &[Ir3Module],
     budgets: EngineEvalBudgets,
     lane: LaneChoice,
 ) -> Result<LaneRouter, InterpreterError> {
@@ -3111,7 +3230,11 @@ fn eval_lane_router_for_ir3(
         RuntimeCapability::HeapAllocate,
     ]);
 
-    for capability in &ir3.required_capabilities {
+    let modules = std::iter::once(ir3).chain(setup);
+    for capability in modules
+        .clone()
+        .flat_map(|module| &module.required_capabilities)
+    {
         if let Some(runtime_capability) = RuntimeCapability::from_tag_str(&capability.0)
             && matches!(
                 runtime_capability,
@@ -3136,47 +3259,49 @@ fn eval_lane_router_for_ir3(
     let mut references_builtin_global = false;
     let mut references_console_global = false;
     if need_builtin || need_console {
-        for instruction in &ir3.instructions {
-            let Ir3Instruction::LoadName {
-                name_pool_index, ..
-            } = instruction
-            else {
-                continue;
-            };
-            let Some(name) = ir3
-                .constant_pool
-                .get(*name_pool_index as usize)
-                .and_then(|name| name.as_str())
-            else {
-                continue;
-            };
-            if need_console && name == "console" {
-                references_console_global = true;
-            }
-            if need_builtin
-                && (baseline_interpreter::STANDARD_CONSTRUCTOR_GLOBALS.contains(&name)
-                    || lowering_pipeline::GLOBAL_FUNCTION_VALUE_NAMES.contains(&name)
-                    || matches!(
-                        name,
-                        "Function"
-                            | "Math"
-                            | "Date"
-                            | "Promise"
-                            | "JSON"
-                            | "Reflect"
-                            | "Atomics"
-                            | "Intl"
-                            | "performance"
-                            | "globalThis"
-                            | "global"
-                    ))
-            {
-                references_builtin_global = true;
-            }
-            if (!need_builtin || references_builtin_global)
-                && (!need_console || references_console_global)
-            {
-                break;
+        'modules: for ir3 in modules.clone() {
+            for instruction in &ir3.instructions {
+                let Ir3Instruction::LoadName {
+                    name_pool_index, ..
+                } = instruction
+                else {
+                    continue;
+                };
+                let Some(name) = ir3
+                    .constant_pool
+                    .get(*name_pool_index as usize)
+                    .and_then(|name| name.as_str())
+                else {
+                    continue;
+                };
+                if need_console && name == "console" {
+                    references_console_global = true;
+                }
+                if need_builtin
+                    && (baseline_interpreter::STANDARD_CONSTRUCTOR_GLOBALS.contains(&name)
+                        || lowering_pipeline::GLOBAL_FUNCTION_VALUE_NAMES.contains(&name)
+                        || matches!(
+                            name,
+                            "Function"
+                                | "Math"
+                                | "Date"
+                                | "Promise"
+                                | "JSON"
+                                | "Reflect"
+                                | "Atomics"
+                                | "Intl"
+                                | "performance"
+                                | "globalThis"
+                                | "global"
+                        ))
+                {
+                    references_builtin_global = true;
+                }
+                if (!need_builtin || references_builtin_global)
+                    && (!need_console || references_console_global)
+                {
+                    break 'modules;
+                }
             }
         }
     }
@@ -3203,9 +3328,8 @@ fn eval_lane_router_for_ir3(
         v8_config.max_heap_objects = memory_budget.max_heap_objects;
         v8_config.max_total_memory_bytes = memory_budget.max_total_memory_bytes;
     }
-    let required_registers = ir3
-        .function_table
-        .iter()
+    let required_registers = modules
+        .flat_map(|module| &module.function_table)
         .map(|function| function.frame_size)
         .max()
         .unwrap_or(0);
@@ -3516,7 +3640,7 @@ mod tests {
     fn source_eval_builtin_admission_requires_a_realm_name_reference() {
         for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
             let module = builtin_admission_probe(false, "builtin:MathAbs");
-            let router = eval_lane_router_for_ir3(&module, EngineEvalBudgets::default(), lane)
+            let router = eval_lane_router_for_ir3(&module, &[], EngineEvalBudgets::default(), lane)
                 .expect("construct restricted router");
             let error = router
                 .execute(&module, "unadmitted-builtin", Some(lane))
@@ -3527,7 +3651,7 @@ mod tests {
             );
 
             let module = builtin_admission_probe(true, "builtin:MathAbs");
-            let router = eval_lane_router_for_ir3(&module, EngineEvalBudgets::default(), lane)
+            let router = eval_lane_router_for_ir3(&module, &[], EngineEvalBudgets::default(), lane)
                 .expect("construct source-eval router");
             let result = router
                 .execute(&module, "admitted-builtin", Some(lane))
@@ -3569,8 +3693,9 @@ mod tests {
                 module
                     .required_capabilities
                     .push(ir_contract::CapabilityTag(requested_authority.to_string()));
-                let router = eval_lane_router_for_ir3(&module, EngineEvalBudgets::default(), lane)
-                    .expect("construct source-eval router");
+                let router =
+                    eval_lane_router_for_ir3(&module, &[], EngineEvalBudgets::default(), lane)
+                        .expect("construct source-eval router");
                 let error = router
                     .execute(&module, "unadmitted-host-effect", Some(lane))
                     .expect_err("host effect must remain denied");

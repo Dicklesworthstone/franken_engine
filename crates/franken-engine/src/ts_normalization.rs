@@ -290,6 +290,8 @@ pub enum TsNormalizationError {
     UnsupportedSyntax { feature: &'static str },
     #[error("unsupported compiler option: {option}={value}")]
     UnsupportedCompilerOption { option: &'static str, value: String },
+    #[error("cannot serialize compiler options for the normalization witness: {0}")]
+    CompilerOptionsEncoding(String),
 }
 
 pub fn classify_source_language(source_label: Option<&str>, source: &str) -> SourceLanguage {
@@ -435,6 +437,29 @@ fn code_contains_typed_hostcall_marker(source: &str) -> bool {
     })
 }
 
+pub(crate) fn prepare_javascript_entry(source: &str, source_label: &str) -> PreparedSourceEntry {
+    let original_source_hash = sha256_hex(source);
+    let (prepared_source, normalization_applied) = normalize_hashbang_for_es2020_parser(source);
+    let normalized_source_hash = if normalization_applied {
+        sha256_hex(&prepared_source)
+    } else {
+        original_source_hash.clone()
+    };
+    PreparedSourceEntry {
+        source_label: source_label.to_string(),
+        prepared_source,
+        source_ingestion: SourceIngestionSummary {
+            source_language: SourceLanguage::JavaScript,
+            normalization_applied,
+            original_source_hash,
+            normalized_source_hash,
+            ts_decision_count: 0,
+            ts_capability_intent_count: 0,
+        },
+        normalization_output: None,
+    }
+}
+
 pub fn prepare_source_entry_for_public_entrypoints(
     source: &str,
     source_label: &str,
@@ -443,31 +468,11 @@ pub fn prepare_source_entry_for_public_entrypoints(
     policy_id: &str,
 ) -> Result<PreparedSourceEntry, TsNormalizationError> {
     let source_language = classify_source_language(Some(source_label), source);
-    let original_source_hash = sha256_hex(source);
-    let (hashbang_prepared_source, hashbang_normalized) =
-        normalize_hashbang_for_es2020_parser(source);
     match source_language {
-        SourceLanguage::JavaScript => {
-            let normalized_source_hash = if hashbang_normalized {
-                sha256_hex(&hashbang_prepared_source)
-            } else {
-                original_source_hash.clone()
-            };
-            Ok(PreparedSourceEntry {
-                source_label: source_label.to_string(),
-                prepared_source: hashbang_prepared_source,
-                source_ingestion: SourceIngestionSummary {
-                    source_language,
-                    normalization_applied: hashbang_normalized,
-                    original_source_hash,
-                    normalized_source_hash,
-                    ts_decision_count: 0,
-                    ts_capability_intent_count: 0,
-                },
-                normalization_output: None,
-            })
-        }
+        SourceLanguage::JavaScript => Ok(prepare_javascript_entry(source, source_label)),
         SourceLanguage::TypeScript => {
+            let original_source_hash = sha256_hex(source);
+            let (hashbang_prepared_source, _) = normalize_hashbang_for_es2020_parser(source);
             // `<T>value` is a type assertion in a `.ts` file and a JSX element
             // in a `.tsx` one, so only the file's name decides (bd-9vouw.426).
             let assertion_free_source = if has_angle_assertion_syntax(source_label) {
@@ -814,9 +819,9 @@ pub fn normalize_typescript_to_es2020(
         source_hash: sha256_hex(&normalized_newlines),
         normalized_hash: sha256_hex(&normalized_source),
         compiler_options_hash: sha256_hex(
-            // CompilerOptions derives Serialize and has no non-serializable fields.
-            &serde_json::to_string(&config.compiler_options)
-                .unwrap_or_else(|e| panic!("failed to serialize compiler_options: {}", e)),
+            &serde_json::to_string(&config.compiler_options).map_err(|error| {
+                TsNormalizationError::CompilerOptionsEncoding(error.to_string())
+            })?,
         ),
         decisions,
         capability_intents: capability_intents.clone(),
@@ -4488,7 +4493,35 @@ abstract class Base { }"#;
         assert_eq!(output.witness.policy_id, "policy-1");
         assert!(output.witness.source_hash.starts_with("sha256:"));
         assert!(output.witness.normalized_hash.starts_with("sha256:"));
-        assert!(output.witness.compiler_options_hash.starts_with("sha256:"));
+        assert_eq!(
+            output.witness.compiler_options_hash,
+            sha256_hex(r#"{"strict":true,"target":"es2020","module":"esnext","jsx":"react-jsx"}"#)
+        );
+    }
+
+    #[test]
+    fn javascript_only_entry_preserves_typescript_syntax_for_the_parser_to_reject() {
+        let text = "const n: number = 1;";
+        let js = prepare_javascript_entry(text, "<test262>");
+        assert_eq!(js.prepared_source, text);
+        assert_eq!(
+            js.source_ingestion.source_language,
+            SourceLanguage::JavaScript
+        );
+        assert!(!js.source_ingestion.normalization_applied);
+        let ts = prepare_source_entry_for_public_entrypoints(
+            text,
+            "fixture.ts",
+            "trace",
+            "decision",
+            "policy",
+        )
+        .unwrap();
+        assert_eq!(
+            ts.source_ingestion.source_language,
+            SourceLanguage::TypeScript
+        );
+        assert!(!ts.prepared_source.contains(": number"));
     }
 
     #[test]

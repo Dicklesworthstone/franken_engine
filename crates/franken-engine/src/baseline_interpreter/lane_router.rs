@@ -2227,18 +2227,28 @@ pub(super) fn execute_lane_with_provisioned_stack(
         if let Some(collector) = &profiling_collector {
             core.profiling_data = Some(collector.start_execution());
         }
-        let async_completion = match &execution_observation {
-            Some(ExecutionObservation::Diagnostics(observation)) => {
-                observation.async_completion.as_ref()
-            }
+        let diagnostics = match &execution_observation {
+            Some(ExecutionObservation::Diagnostics(observation)) => Some(observation),
             _ => None,
         };
+        let async_completion = diagnostics.and_then(|obs| obs.async_completion.as_ref());
         if async_completion.is_some() {
             core.enable_test262_async_completion();
         }
-        let execution = match compact_tier1.as_ref() {
-            Some(program) => core.execute_ephemeral_with_compact_tier1(&module, program),
-            None => core.execute_ephemeral(&module),
+        let execution = if let Some(setup) = diagnostics.and_then(|obs| obs.setup.as_ref()) {
+            core.execute_ephemeral_with_test262_setup(
+                &module,
+                compact_tier1.as_ref(),
+                &setup.scripts,
+                |index| {
+                    let _ = setup.failed.set(index);
+                },
+            )
+        } else {
+            match compact_tier1.as_ref() {
+                Some(program) => core.execute_ephemeral_with_compact_tier1(&module, program),
+                None => core.execute_ephemeral(&module),
+            }
         };
         // Publish before any success/error handoff drops this ephemeral core.
         // Recording stays local during execution; only this merge takes a lock.

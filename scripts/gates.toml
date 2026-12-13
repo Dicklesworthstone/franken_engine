@@ -55,9 +55,9 @@ needs_rch = true
 
 [gates.test262_conformance_runner]
 name = "test262_conformance_runner"
-description = "Test262 JavaScript conformance testing gate"
+description = "Test262 library tests for harness, release policy and execution coverage. Use run_test262_es2020_gate.sh for live conformance cases."
 artifact_root = "artifacts/test262_conformance"
-cargo_command = "cargo test -p frankenengine-engine --lib test262_conformance"
+cargo_command = "cargo test -p frankenengine-engine --lib test262_"
 needs_rch = true
 rch_timeout_seconds = 1800
 

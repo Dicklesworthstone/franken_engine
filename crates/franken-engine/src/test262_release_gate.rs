@@ -303,7 +303,8 @@ impl Test262WaiverSet {
         Ok(())
     }
 
-    fn find_active(&self, test_id: &str, run_date: &str) -> Option<&Test262Waiver> {
+    /// Resolve the same waiver for the gate and the live case log.
+    pub fn find_active(&self, test_id: &str, run_date: &str) -> Option<&Test262Waiver> {
         let canonical_id = test_id.strip_suffix("#strict").unwrap_or(test_id);
         self.waivers.iter().find(|waiver| {
             (waiver.test_id == test_id || waiver.test_id == canonical_id)

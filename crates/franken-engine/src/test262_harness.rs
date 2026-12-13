@@ -86,7 +86,7 @@ pub struct Test262TestCase {
     /// Test description from frontmatter
     pub description: String,
 
-    /// JavaScript body, or the complete original file for a Test262 raw case.
+    /// Complete original file, including comments, BOM and line endings.
     pub source: String,
 
     /// Expected test outcome
@@ -129,6 +129,8 @@ pub struct Test262Negative {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Test262CaseVector {
     pub test_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant: Option<Test262Variant>,
     pub es2020_clause: String,
     pub source: String,
     /// Boundaries between independently evaluated Scripts in the serialized source.
@@ -145,6 +147,17 @@ pub struct Test262CaseVector {
     pub runtime_lane: String,
     #[serde(default)]
     pub deterministic_seed: u64,
+}
+
+/// Execution mode chosen from frontmatter. An unsuffixed ID alone cannot
+/// distinguish onlyStrict, noStrict, raw and module inputs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Test262Variant {
+    Strict,
+    NonStrict,
+    Raw,
+    Module,
 }
 
 const STRICT_DIRECTIVE: &str = "\"use strict\";\n";
@@ -288,6 +301,10 @@ impl Test262Harness {
             &["checkout", "--quiet", "--detach", pin],
         ] {
             let result = Command::new("git")
+                .env(
+                    "GIT_HTTP_USER_AGENT",
+                    "franken_engine-agent (+https://github.com/Dicklesworthstone/franken_engine)",
+                )
                 .args(args)
                 .current_dir(stage.path())
                 .output()
@@ -312,14 +329,40 @@ impl Test262Harness {
 
     /// Extract all Test262 test cases matching the profile.
     pub fn extract_test_cases(&self) -> Result<Vec<Test262TestCase>, Test262HarnessError> {
+        self.extract_selected_cases(None, None)
+    }
+
+    /// Apply the path-sorted file cap before expanding variants. A one-case
+    /// replay still verifies the pin, but only parses its selected input.
+    pub fn extract_selected_cases(
+        &self,
+        limit: Option<usize>,
+        test_id: Option<&str>,
+    ) -> Result<Vec<Test262TestCase>, Test262HarnessError> {
         self.ensure_test262_suite()?;
+        self.read_selected_cases(&self.test262_path.join("test"), limit, test_id)
+    }
 
-        let mut test_cases = Vec::new();
-
-        let test_root = self.test262_path.join("test");
-        self.walk_test_directory(&test_root, &test_root, &mut test_cases)?;
-        test_cases.sort_by(|a, b| a.file_path.cmp(&b.file_path));
-        Ok(test_cases)
+    fn read_selected_cases(
+        &self,
+        root: &Path,
+        limit: Option<usize>,
+        test_id: Option<&str>,
+    ) -> Result<Vec<Test262TestCase>, Test262HarnessError> {
+        let mut paths = Vec::new();
+        self.walk_test_directory(root, root, &mut paths)?;
+        paths.sort_unstable();
+        if let Some(limit) = limit {
+            paths.truncate(limit);
+        }
+        if let Some(id) = test_id {
+            let file = id.strip_suffix("#strict").unwrap_or(id);
+            paths.retain(|path| path == file);
+        }
+        paths
+            .into_iter()
+            .map(|name| self.parse_test_file(&root.join(&name), name))
+            .collect()
     }
 
     /// Convert Test262 test cases to case vectors for franken_test262_runner.
@@ -383,21 +426,38 @@ impl Test262Harness {
         })
     }
 
-    /// Verify repository is at the correct pinned commit.
+    /// HEAD alone does not establish a denominator. A sparse checkout can
+    /// have a clean status and still be missing most of the selected tests.
     fn verify_commit(&self, checkout: &Path) -> Result<(), Test262HarnessError> {
-        let output = Command::new("git")
-            .args(["--git-dir=.git", "rev-parse", "--verify", "HEAD^{commit}"])
-            .current_dir(checkout)
-            .output()
-            .map_err(|e| Test262HarnessError::GitError(e.to_string()))?;
-
-        if !output.status.success() {
+        if !checkout.join(".git").is_dir() {
             return Err(Test262HarnessError::GitError(
-                "Failed to get current commit".to_string(),
+                "expected a standalone Test262 checkout".into(),
             ));
         }
-
-        let current_commit = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .args([
+                    "--no-optional-locks",
+                    "--git-dir=.git",
+                    "-c",
+                    "core.fsmonitor=false",
+                ])
+                .env("GIT_NO_REPLACE_OBJECTS", "1")
+                .args(args)
+                .current_dir(checkout)
+                .output()
+                .map_err(|e| Test262HarnessError::GitError(e.to_string()))?;
+            if !output.status.success() {
+                return Err(Test262HarnessError::GitError(format!(
+                    "git {} failed: {}",
+                    args[0],
+                    String::from_utf8_lossy(&output.stderr)
+                )));
+            }
+            Ok(output.stdout)
+        };
+        let head = git(&["rev-parse", "--verify", "HEAD^{commit}"])?;
+        let current_commit = String::from_utf8_lossy(&head).trim().to_string();
         if current_commit != self.pins.test262_commit {
             return Err(Test262HarnessError::CommitMismatch {
                 expected: self.pins.test262_commit.clone(),
@@ -405,15 +465,43 @@ impl Test262Harness {
             });
         }
 
+        let index = git(&["ls-files", "-v", "-z", "--", "test", "harness"])?;
+        if index.is_empty()
+            || index
+                .split(|&byte| byte == 0)
+                .any(|entry| !entry.is_empty() && !entry.starts_with(b"H "))
+        {
+            return Err(Test262HarnessError::GitError(
+                "sparse or hidden Test262 inputs, use a full checkout".into(),
+            ));
+        }
+        let changes = git(&[
+            "status",
+            "--porcelain",
+            "--ignored",
+            "--untracked-files=all",
+            "--",
+            "test",
+            "harness",
+        ])?;
+        if !changes.is_empty() {
+            return Err(Test262HarnessError::GitError(format!(
+                "modified or extra Test262 inputs: {}",
+                String::from_utf8_lossy(&changes)
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+            )));
+        }
         Ok(())
     }
 
-    /// Recursively walk Test262 test directory and parse .js files.
+    /// Enumerate profile paths without interpreting unselected source.
     fn walk_test_directory(
         &self,
         test_root: &Path,
         dir: &Path,
-        test_cases: &mut Vec<Test262TestCase>,
+        paths: &mut Vec<String>,
     ) -> Result<(), Test262HarnessError> {
         let entries = fs::read_dir(dir).map_err(|e| Test262HarnessError::IoError(e.to_string()))?;
 
@@ -423,7 +511,7 @@ impl Test262Harness {
 
             if path.is_dir() {
                 // Recurse into subdirectories
-                self.walk_test_directory(test_root, &path, test_cases)?;
+                self.walk_test_directory(test_root, &path, paths)?;
             } else if path.extension().and_then(|s| s.to_str()) == Some("js") {
                 let relative_path = path
                     .strip_prefix(test_root)
@@ -431,12 +519,14 @@ impl Test262Harness {
                     .and_then(Path::to_str)
                     .ok_or_else(|| Test262HarnessError::PathError(path.display().to_string()))?
                     .replace(std::path::MAIN_SEPARATOR, "/");
-                if relative_path.ends_with("_FIXTURE.js")
+                if path
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().contains("_FIXTURE"))
                     || self.profile.classify(&relative_path) != ProfileDecision::Included
                 {
                     continue;
                 }
-                test_cases.push(self.parse_test_file(&path, relative_path)?);
+                paths.push(relative_path);
             }
         }
 
@@ -451,7 +541,7 @@ impl Test262Harness {
     ) -> Result<Test262TestCase, Test262HarnessError> {
         let content = fs::read_to_string(file_path)
             .map_err(|e| Test262HarnessError::IoError(format!("{relative_path}: {e}")))?;
-        let (frontmatter, source) = self
+        let (frontmatter, _) = self
             .split_frontmatter(&content)
             .map_err(|e| Test262HarnessError::ParseError(format!("{relative_path}: {e}")))?;
         let metadata = self
@@ -459,12 +549,6 @@ impl Test262Harness {
             .map_err(|e| Test262HarnessError::ParseError(format!("{relative_path}: {e}")))?;
 
         let flags = self.parse_list_field(&metadata, "flags");
-        let source = if flags.iter().any(|flag| flag == "raw") {
-            content
-        } else {
-            source
-        };
-
         Ok(Test262TestCase {
             file_path: relative_path,
             es_clause: metadata
@@ -474,7 +558,7 @@ impl Test262Harness {
                 .cloned()
                 .unwrap_or_else(|| "unknown".to_string()),
             description: metadata.get("description").cloned().unwrap_or_default(),
-            source,
+            source: content,
             expected_outcome: self.determine_expected_outcome(&metadata),
             features: self.parse_list_field(&metadata, "features"),
             flags,
@@ -1291,7 +1375,8 @@ impl Test262Harness {
             .filter(|name| !matches!(*name, "sta.js" | "assert.js"))
             // The engine provides $DONE and observes it after the last job.
             .filter(|name| !(is_async && *name == "doneprintHandle.js"));
-        for name in ["sta.js", "assert.js"].into_iter().chain(includes) {
+        // Order specified by the pinned INTERPRETING.md, Test262-Defined Bindings.
+        for name in ["assert.js", "sta.js"].into_iter().chain(includes) {
             if !helpers.contains_key(name) {
                 let path = Path::new(name);
                 let fail = |detail: &str| {
@@ -1377,6 +1462,13 @@ impl Test262Harness {
         if is_raw || is_module || no_strict {
             let id = test.file_path.clone();
             vec![Test262CaseVector {
+                variant: Some(if is_raw {
+                    Test262Variant::Raw
+                } else if is_module {
+                    Test262Variant::Module
+                } else {
+                    Test262Variant::NonStrict
+                }),
                 deterministic_seed: Self::deterministic_seed_for_id(&id),
                 test_id: id,
                 es2020_clause: test.es_clause.clone(),
@@ -1390,6 +1482,7 @@ impl Test262Harness {
         } else if only_strict {
             let id = test.file_path.clone();
             vec![Test262CaseVector {
+                variant: Some(Test262Variant::Strict),
                 deterministic_seed: Self::deterministic_seed_for_id(&id),
                 test_id: id,
                 es2020_clause: test.es_clause.clone(),
@@ -1405,6 +1498,7 @@ impl Test262Harness {
             let strict_id = format!("{}#strict", test.file_path);
             vec![
                 Test262CaseVector {
+                    variant: Some(Test262Variant::NonStrict),
                     deterministic_seed: Self::deterministic_seed_for_id(&sloppy_id),
                     test_id: sloppy_id,
                     es2020_clause: test.es_clause.clone(),
@@ -1416,6 +1510,7 @@ impl Test262Harness {
                     runtime_lane: "hybrid".to_string(),
                 },
                 Test262CaseVector {
+                    variant: Some(Test262Variant::Strict),
                     deterministic_seed: Self::deterministic_seed_for_id(&strict_id),
                     test_id: strict_id,
                     es2020_clause: test.es_clause.clone(),
@@ -1579,7 +1674,8 @@ mod tests {
         )
         .unwrap();
         let test = h.parse_test_file(&file, "case.js".into()).unwrap();
-        let body = test.source.clone();
+        let body = fs::read_to_string(&file).unwrap();
+        assert_eq!(test.source, body);
         let cases = h.generate_case_vectors(&[test]).unwrap();
         for (index, vector) in cases.iter().enumerate() {
             let wire = serde_json::to_string(vector).unwrap();
@@ -1592,7 +1688,7 @@ mod tests {
                     .iter()
                     .map(|(name, _)| *name)
                     .collect::<Vec<_>>(),
-                ["$262", "sta.js", "assert.js", "extra.js"]
+                ["$262", "assert.js", "sta.js", "extra.js"]
             );
             assert_eq!(parts.setup[3].1, helper);
             assert_eq!(
@@ -1714,7 +1810,11 @@ mod tests {
         };
         git(&["init", "--quiet"]);
         fs::write(origin.join("marker"), "pinned").unwrap();
-        git(&["add", "marker"]);
+        fs::create_dir(origin.join("test")).unwrap();
+        fs::create_dir(origin.join("harness")).unwrap();
+        fs::write(origin.join("test/example.js"), "1;").unwrap();
+        fs::write(origin.join("harness/assert.js"), "function assert() {}").unwrap();
+        git(&["add", "marker", "test", "harness"]);
         git(&["commit", "-qm", "pinned suite"]);
         let pin = git(&["rev-parse", "HEAD"]);
         fs::write(origin.join("marker"), "latest").unwrap();
@@ -1739,6 +1839,28 @@ mod tests {
         assert_eq!(fs::read_to_string(&marker).unwrap(), "pinned");
         fs::write(&marker, "local edit").unwrap();
         h.ensure_suite_from("unused").unwrap();
+        let pinned = |flag: &str| {
+            assert!(
+                Command::new("git")
+                    .current_dir(&h.test262_path)
+                    .args(["update-index", flag, "test/example.js"])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        pinned("--skip-worktree");
+        assert!(matches!(h.ensure_suite_from("unused"),
+            Err(Test262HarnessError::GitError(msg)) if msg.contains("sparse")));
+        pinned("--no-skip-worktree");
+        h.ensure_suite_from("unused").unwrap();
+        fs::write(h.test262_path.join("harness/assert.js"), "throw 1;").unwrap();
+        assert!(matches!(h.ensure_suite_from("unused"),
+            Err(Test262HarnessError::GitError(msg)) if msg.contains("assert.js")));
+        assert_eq!(
+            fs::read_to_string(h.test262_path.join("harness/assert.js")).unwrap(),
+            "throw 1;"
+        );
         h.pins.test262_commit = latest.clone();
         assert!(matches!(h.ensure_suite_from("unused"),
             Err(Test262HarnessError::CommitMismatch { expected, actual })
@@ -1846,7 +1968,7 @@ mod tests {
         for vector in generate().unwrap() {
             assert!(
                 vector.source.contains(
-                    "// sta helper\n// assert helper\n// first helper\n// second helper\n"
+                    "// assert helper\n// sta helper\n// first helper\n// second helper\n"
                 )
             );
         }
@@ -1880,19 +2002,28 @@ mod tests {
         }];
         fs::write(language.join("valid.js"), "/*---\nesid: example\n---*/\n1;").unwrap();
         fs::write(language.join("helper_FIXTURE.js"), [0xff]).unwrap();
+        fs::write(language.join("helper_FIXTURE_2.js"), [0xff]).unwrap();
         fs::write(root.join("unselected.js"), [0xff]).unwrap();
 
-        let discover = || {
-            let mut cases = Vec::new();
-            h.walk_test_directory(&root, &root, &mut cases)?;
-            Ok::<_, Test262HarnessError>(cases)
-        };
+        let discover = || h.read_selected_cases(&root, None, None);
         let cases = discover().unwrap();
         assert_eq!(cases.len(), 1);
         assert_eq!(cases[0].file_path, "language/valid.js");
 
         let broken = language.join("broken.js");
         fs::write(&broken, [0xff]).unwrap();
+        let id = Some("language/valid.js#strict");
+        assert_eq!(h.read_selected_cases(&root, None, id).unwrap(), cases);
+        assert!(
+            h.read_selected_cases(&root, Some(1), id)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            h.read_selected_cases(&root, None, Some("../valid.js"))
+                .unwrap()
+                .is_empty()
+        );
         assert!(matches!(
             discover(), Err(Test262HarnessError::IoError(e)) if e.contains("language/broken.js")
         ));

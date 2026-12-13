@@ -1175,18 +1175,18 @@ The policy itself is a content-hashed object (`ObjectDomain::PolicyObject`) so a
 
 ### `test262_release_gate.rs`
 
-This is the *release-time* Test262 gate, separate from the runner (`test262_conformance_runner.rs`) and the harness (`test262_harness.rs`):
+For a conformance result, follow [`franken_test262_runner`](crates/franken-engine/src/bin/franken_test262_runner.rs) from the selected inputs to the release gate. The [operator example](#reproducing-a-test262-case) shows how to inspect a particular failure.
 
 | Module | Role |
 |---|---|
-| `test262_harness.rs` | The library-level harness that wraps a single Test262 case. |
-| `test262_conformance_runner.rs` | The orchestrator that runs a corpus of cases through the harness. |
-| `test262_release_gate.rs` | The release-time aggregator that decides whether the corpus passing rate (and the specific failing cases) satisfy the release contract. |
+| `test262_harness.rs` | Verifies the pinned checkout and converts frontmatter, helper Scripts and source into executable cases. |
+| `test262_conformance_runner.rs` | Measures execution coverage for the coverage frontier. Its negative cases can count any error, so these counts cannot establish conformance. |
+| `test262_release_gate.rs` | Classifies the observed cases under the profile, applies the waiver policy and decides whether the run blocks release. |
 | `conformance_harness.rs` | The cross-suite conformance harness that wraps Test262 alongside other conformance vectors. |
 | `conformance_catalog.rs` | The catalog of which vectors back which capability claims. |
 | `conformance_vector_gen.rs` | Vector generation for new conformance lanes. |
 
-The release gate is the load-bearing surface: a Test262 case can pass or fail in isolation, but releases require *the corpus* to meet a threshold AND the explicitly-allowlisted failing cases to be the only failures (no silent regressions). The April 2026 work that replaced fake test data with real JavaScript execution (`21b485a0`) and replaced hardcoded fake results with actual runner output (`d21262af`) is what made this gate trustworthy.
+One unwaived failure, timeout or crash blocks the run regardless of the pass percentage. With a previous high-water mark, a drop in the pass count also requires explicit acknowledgement. Acknowledging a drop leaves every failing case in force. The gate can judge only the observations it receives, so the corpus measurement separately checks which cases ran.
 
 The corpus snapshots themselves land under `crates/franken-engine/tests/artifacts/test262_release_gate/` with names like `collector-<pid>-<unix_ns>/test262-<sha>/`, anchored to the upstream Test262 commit they were collected against.
 
@@ -2869,6 +2869,98 @@ frankenctl reports parser-oracle \
   --fixture-catalog "$operator_dir/crates/franken-engine/tests/fixtures/parser_phase0_semantic_fixtures.json" \
   --out parser-report.json
 ```
+
+### Reproducing a Test262 case
+
+Suppose a test expects a runtime `TypeError`. A helper throws that exact
+error before the test starts. Matching the constructor alone would give
+the engine credit for code it never ran. The case log distinguishes
+setup, parse, resolution and runtime failures so you can locate the first
+failure before investigating the JavaScript operation under test.
+
+From the source checkout, use Bash, Git, Python 3.11 or later and the
+release build of `franken_test262_runner`. This example requests ten files
+and then runs one strict variant of a Boolean addition test separately.
+The test exercises numeric addition with primitive and boxed Booleans.
+
+```bash
+source scripts/lib/test262_pinned_tree.sh
+pins=crates/franken-engine/tests/test262_conformance_pins.toml
+suite="$(TEST262_FETCH=1 test262_pinned_tree "${TEST262_SUITE_PATH:-/data/projects/test262_corpus}" "$pins")" || exit 2
+TEST262_SUITE_PATH="$suite" TEST262_SAMPLE_COUNT=10 bash scripts/run_test262_real_corpus_pass_rate.sh
+
+out="$(mktemp -d)" || exit 2
+target/release/franken_test262_runner --suite-path "$suite" \
+  --single-test-id 'language/expressions/addition/S11.6.1_A3.1_T1.1.js#strict' \
+  --output-root "$out"
+```
+
+`TEST262_FETCH=1` permits fetching the exact commit from tc39 into an
+independent cache. For offline use, omit that assignment and set
+`TEST262_SUITE_PATH` to a standalone checkout containing the commit.
+The resolver can populate its cache from local Git objects without moving
+the supplied checkout. A matching HEAD alone cannot establish coverage.
+Git can report a clean status while sparse checkout leaves thousands of
+tests absent. The resolver checks the index flags and rejects modified or
+extra inputs under `test/` and `harness/`, including ignored files.
+
+#### From a filename to a result
+
+1. The [profile](crates/franken-engine/tests/test262_es2020_profile.toml)
+   selects paths. The harness excludes filenames containing `_FIXTURE`,
+   sorts the paths and applies the file cap. A small prefix tends to
+   concentrate on a single group of built-ins.
+2. An ordinary Script produces two cases. The unmodified case keeps its
+   path and the strict case appends `#strict` to the ID. A file marked
+   `onlyStrict`, `noStrict`, `module` or `raw` keeps a single unsuffixed ID.
+   Read the `variant` field before inferring strictness from a filename.
+3. For an ordinary positive case, the host bindings, `assert.js`, `sta.js`
+   and declared helpers run as separate Scripts in the guest's fresh
+   realm. Byte lengths in the vector delimit each helper even when its
+   text contains multibyte characters or lacks a final newline. The guest
+   can call a helper, but its own hoisted functions are invisible during
+   setup. A strict directive on the guest applies only to the guest.
+4. Raw inputs bypass the helpers. Parse and early negatives go through
+   frontend validation without running the body. A negative case must
+   match both the expected phase and the exception constructor. Async
+   cases require one successful `$DONE` after accounting for queued jobs.
+
+For example, one ordinary Script and one module give two selected files
+and three executions. If both Script variants pass and the module has an
+eligible waiver, the score is still `floor(2 × 1,000,000 / 3) = 666666`
+millionths. The waiver explains why the module does not block the run.
+It contributes no pass.
+
+#### Reading the run directory
+
+The measurement script prints the directory under
+`artifacts/test262_real_corpus/`. Start with `runner.log`, then join
+`test262_case_execution.jsonl` to `test262_evidence.jsonl` by `test_id`.
+The evidence file starts with a summary and orders its case rows by ID.
+The execution file records the expectation, observation, any applicable
+waiver's tracking bead and the command to reproduce that variant. Run
+the command from the original directory so relative paths resolve the
+same way. It uses a fresh output directory and the same runner path.
+For suite inputs, compare `original_source_sha256` with the file on disk.
+The `guest_source_sha256` digest covers the guest text before parsing,
+including any inserted strict directive and excluding the helpers.
+Reduced vectors can omit the upstream digest.
+Keep the directory path as well as the run ID. The ID depends on the
+pin, profile, waivers and date, so several selections can share it.
+
+The runner returns a failure status when the release gate blocks. The
+measurement script can still succeed if the case records account for
+every selected variant and explain the block. Check `blocked_failures`
+in the report. An incomplete run or inconsistent evidence yields exit
+code 2 and leaves the previous measurement intact.
+
+Samples keep `test262_real_corpus_pass_rate_v1.json` in their own run
+directory. With no file cap, the destination defaults to
+`docs/test262_real_corpus_pass_rate_v1.json`. Set `TEST262_OUT_ARTIFACT`
+to a scratch path to compare a full profile run with that measurement.
+The profile selects directories that also contain newer language features,
+and isolated realms through `$262.createRealm` remain unsupported. Even an
+uncapped profile run leaves `full_suite_claim_allowed` false.
 
 ### How the installed CLI finds its inputs
 

@@ -3,17 +3,19 @@
 
 This is an end-to-end CLI diagnostic, not a steady-state VM throughput claim.
 FrankenEngine includes parse/lower, execution, policy and report serialization;
-Node and QuickJS include their own startup, execution and shutdown. No runtime
+Node, QuickJS and Bun include their own startup, execution and shutdown. No runtime
 is linked into or used to execute a FrankenEngine guest. See bd-9vouw.16.
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import math
 import os
 import platform
+import random
 import re
 import shutil
 import signal
@@ -28,6 +30,8 @@ from typing import Any
 NAMES = ("frankenengine", "node", "quickjs")
 OPTIONAL_NAMES = ("bun",)
 ALL_NAMES = NAMES + OPTIONAL_NAMES
+COLD_NAMES = ("frankenengine", "node", "bun")
+COLD_CV_LIMIT = 0.15
 MAX_OUTPUT = 16 * 1024 * 1024
 
 
@@ -38,6 +42,17 @@ def digest_file(path: Path) -> str:
 
 def output_digest(stdout: bytes, stderr: bytes) -> str:
     return hashlib.sha256(len(stdout).to_bytes(8, "big") + stdout + stderr).hexdigest()
+
+
+def failure_streams(stdout: bytes, stderr: bytes) -> dict[str, Any]:
+    # A CLI orchestration failure includes a structured diagnostic on
+    # stdout. A 4 KiB prefix can silently turn it into invalid JSON.
+    truncated = len(stdout) + len(stderr) > MAX_OUTPUT
+    limit = 4096 if truncated else MAX_OUTPUT
+    return {"stdout": stdout[:limit].decode("utf-8", "replace"),
+            "stderr": stderr[:limit].decode("utf-8", "replace"),
+            "stdout_bytes": len(stdout), "stderr_bytes": len(stderr),
+            "output_truncated": truncated, "output_sha256": output_digest(stdout, stderr)}
 
 
 def execute(command: list[str], timeout: float, accepted_exit_codes: tuple[int, ...] = (0,)) -> dict[str, Any]:
@@ -58,18 +73,19 @@ def execute(command: list[str], timeout: float, accepted_exit_codes: tuple[int, 
         else:
             process.kill()
         stdout, stderr = process.communicate()
-        return {"status": "timeout", "elapsed_ns": time.perf_counter_ns() - start,
+        return {"status": "timeout", "pid": process.pid, "exit_code": process.returncode,
+                "elapsed_ns": time.perf_counter_ns() - start,
                 "timeout_seconds": timeout, "command": command,
-                "stderr": stderr[:4096].decode("utf-8", "replace")}
+                **failure_streams(stdout, stderr)}
     elapsed = time.perf_counter_ns() - start
     result: dict[str, Any] = {"status": "ok" if process.returncode in accepted_exit_codes else "exit_error",
-                             "elapsed_ns": elapsed, "exit_code": process.returncode,
+                             "elapsed_ns": elapsed, "exit_code": process.returncode, "pid": process.pid,
                              "command": command, "stdout_bytes": len(stdout),
                              "stderr_bytes": len(stderr)}
     if len(stdout) + len(stderr) > MAX_OUTPUT:
         result.update(status="output_limit", detail="captured output exceeds diagnostic limit")
     if result["status"] != "ok":
-        result["stderr"] = stderr[:4096].decode("utf-8", "replace")
+        result.update(failure_streams(stdout, stderr))
         return result
     result.update(stdout=stdout, stderr=stderr)
     return result
@@ -97,6 +113,8 @@ def decode_observable(name: str, raw: dict[str, Any]) -> dict[str, Any]:
             if containment_action not in ("allow", "challenge"):
                 raise ValueError("execution was not allowed to complete normally")
             entries = report["console_output"]
+            if report.get("dropped_console_entries", 0):
+                raise ValueError("execution dropped console output")
             if not isinstance(entries, list):
                 raise ValueError("console_output is not an array")
             out, err = [], []
@@ -143,7 +161,9 @@ def runtime(name: str, binary: str, expected_sha256: str) -> dict[str, Any]:
         return dict(result, status="checksum_mismatch")
     version_args = {
         "frankenengine": ["version"],
-        "node": ["-p", "JSON.stringify({release:process.release.name,versions:process.versions})"],
+        # Bun 1.1.43 interprets Node's -p as --port. Probe with syntax
+        # both accept so a swapped executable is identified explicitly.
+        "node": ["-e", "console.log(JSON.stringify({release:process.release.name,versions:process.versions}))"],
         "quickjs": ["--help"],
         "bun": [
             "-e",
@@ -272,23 +292,30 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
-    for name in NAMES:
-        parser.add_argument("--" + name, required=True)
-        parser.add_argument("--" + name + "-sha256", required=True)
-    for name in OPTIONAL_NAMES:
+    parser.add_argument("--paired-cold", action="store_true",
+                        help="matched fresh processes for FrankenEngine, Node and Bun (requires NumPy and SciPy)")
+    parser.add_argument("--order-seed", type=int, default=42)
+    for name in ALL_NAMES:
         parser.add_argument("--" + name)
         parser.add_argument("--" + name + "-sha256")
     parser.add_argument("--case", action="append", default=[])
     parser.add_argument("--category", action="append", default=[])
     parser.add_argument("--warmups", type=int, default=2)
-    parser.add_argument("--samples", type=int, default=10)
+    parser.add_argument("--samples", type=int)
     parser.add_argument("--timeout", type=float, default=30)
     parser.add_argument("--instruction-budget", type=int, default=2_000_000_000)
     parser.add_argument("--max-heap-objects", type=int)
     parser.add_argument("--max-heap-bytes", type=int)
     parser.add_argument("--cpu", type=int)
     args = parser.parse_args(argv)
-    for name in OPTIONAL_NAMES:
+    if args.samples is None:
+        args.samples = 30 if args.paired_cold else 10
+    for name in COLD_NAMES if args.paired_cold else NAMES:
+        if not getattr(args, name) or not getattr(args, name + "_sha256"):
+            parser.error(f"--{name} and --{name}-sha256 are required")
+    if args.paired_cold and (args.quickjs or args.quickjs_sha256):
+        parser.error("--paired-cold uses exactly FrankenEngine, Node and Bun")
+    for name in ALL_NAMES:
         if bool(getattr(args, name)) != bool(getattr(args, name + "_sha256")):
             parser.error(f"--{name} and --{name}-sha256 must be provided together")
     if args.warmups < 0 or args.samples < 2 or not math.isfinite(args.timeout) or args.timeout <= 0:
@@ -301,6 +328,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def active_names(args: argparse.Namespace) -> tuple[str, ...]:
+    if args.paired_cold:
+        return COLD_NAMES
     extra = tuple(name for name in OPTIONAL_NAMES if getattr(args, name, None))
     return NAMES + extra
 
@@ -324,11 +353,88 @@ def summarize_geomeans(comparable: list[dict[str, Any]], names: tuple[str, ...])
     return geomeans
 
 
+def cold_blocks(samples, rounds, warmups):
+    """Reconstruct matched process blocks by key, independent of JSONL order."""
+    if rounds < 2 or warmups < 0:
+        raise ValueError("invalid round count")
+    for s in samples:
+        if (s.get("status") != "ok" or type(s.get("exit_code")) is not int or s["exit_code"] != 0
+                or not s.get("benchmark_id") or type(s.get("iteration")) is not int
+                or type(s.get("pid")) is not int or s["pid"] <= 0
+                or type(s.get("elapsed_ns")) is not int or s["elapsed_ns"] <= 0
+                or any(not isinstance(s.get(key), str) or not re.fullmatch(r"[a-f0-9]{64}", s[key])
+                       for key in ("observable_sha256", "source_sha256"))):
+            raise ValueError("failed or invalid observation")
+    expected = {(phase, i, name)
+                for phase, count in (("preflight", 1), ("warmup", warmups), ("measured", rounds))
+                for i in range(count) for name in COLD_NAMES}
+    keyed = {(s.get("phase"), s["iteration"], s.get("runtime")): s for s in samples}
+    if len(samples) != len(expected) or keyed.keys() != expected:
+        raise ValueError("missing, extra or duplicate observation")
+    if (len({s["benchmark_id"] for s in samples}) != 1 or len({s.get("source_sha256") for s in samples}) != 1
+            or len({s.get("pid") for s in samples}) != len(expected)):
+        raise ValueError("mixed cases or reused process")
+    if len({s["observable_sha256"] for s in samples}) != 1:
+        raise ValueError("different output streams")
+    return {name: [keyed["measured", i, name]["elapsed_ns"] for i in range(rounds)] for name in COLD_NAMES}
+
+
+def load_bootstrap():
+    """Keep the original comparison usable without the scientific Python stack."""
+    path = Path(__file__).resolve().parents[1] / "perf" / "bootstrap_ci.py"
+    spec = importlib.util.spec_from_file_location("bootstrap_ci", path)
+    if spec is None or spec.loader is None:
+        raise ValueError(f"cannot load paired bootstrap from {path}")
+    module = importlib.util.module_from_spec(spec)
+    try:
+        spec.loader.exec_module(module)
+    except ImportError as error:
+        raise ValueError("--paired-cold requires NumPy and SciPy") from error
+    return module.bca_ci
+
+
+def paired_estimates(blocks, bootstrap):
+    """Resample whole paired rounds, never loop iterations within one guest."""
+    import numpy as np
+    result = {}
+    engine = blocks["frankenengine"]
+    for name in ("node", "bun"):
+        estimate, lower, upper = bootstrap(
+            engine, blocks[name], lambda a, b: np.mean(np.log(b) - np.log(a)))
+        result[name] = {"throughput_ratio": math.exp(estimate),
+                        "bca_95": [math.exp(lower), math.exp(upper)],
+                        "independent_pairs": len(engine)}
+    return result
+
+
+def cold_case(row, args, bootstrap):
+    try:
+        blocks = cold_blocks(row["samples"], args.samples, args.warmups)
+    except ValueError as error:
+        row.update(status="not_comparable", reason=str(error))
+        return
+    row["paired_estimates"] = paired_estimates(blocks, bootstrap)
+    noisy = []
+    for name, times in blocks.items():
+        stats = row["stats"][name]
+        stats["p95_ms"] = sorted(times)[math.ceil(len(times) * .95) - 1] / 1e6
+        stats["processes_per_second"] = 1e9 / statistics.mean(times)
+        if stats["cv"] > COLD_CV_LIMIT:
+            noisy.append(name)
+    row["noisy_runtimes"] = noisy
+    row["status"] = "noisy" if noisy else "comparable"
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     if args.out.exists():
         raise ValueError("output directory already exists; choose a new path to preserve prior runs")
     cases = load_cases(args.manifest.resolve(), args.case, args.category)
+    if args.paired_cold:
+        bca_ci = load_bootstrap()
+        document = json.loads(args.manifest.read_bytes())
+        pins = document["runtime_pins"]
+        order = random.Random(args.order_seed)
     if args.cpu is not None:
         if not hasattr(os, "sched_setaffinity") or args.cpu not in os.sched_getaffinity(0):
             raise ValueError("requested CPU affinity is unavailable")
@@ -336,6 +442,12 @@ def main(argv: list[str] | None = None) -> int:
     args.out.mkdir(parents=True)
     names = active_names(args)
     specs = {name: runtime(name, getattr(args, name), getattr(args, name + "_sha256")) for name in names}
+    if args.paired_cold:
+        for name, pin in (("node", "node_lts"), ("bun", "bun_stable")):
+            spec = specs[name]
+            spec["manifest_version"] = pins[pin]
+            if spec["status"] == "ready" and spec["versions"].get(name) != pins[pin]:
+                spec["status"] = "version_mismatch"
     report: dict[str, Any] = {
         "schema_version": "franken-engine.external-cli-comparison.v1",
         "started_at": datetime.now(timezone.utc).isoformat(),
@@ -354,6 +466,12 @@ def main(argv: list[str] | None = None) -> int:
                      "order": "runtime order rotates each round; one fresh process per sample"},
         "manifest_sha256": digest_file(args.manifest), "runtimes": specs,
         "environment_start": environment(), "selection": [case["benchmark_id"] for case in cases], "cases": []}
+    if args.paired_cold:
+        report["protocol"].update(order="seeded shuffle per matched round", seed=args.order_seed,
+                                  cv_limit=COLD_CV_LIMIT, unit="one complete fresh process",
+                                  intervals="paired log throughput ratio, BCa 95%, 10000 replicates, seed 42",
+                                  manifest_policy=document["fairness_policy"])
+        report["publication_allowed"] = False
     result_path = args.out / "report.json"
 
     def save() -> None:
@@ -364,6 +482,9 @@ def main(argv: list[str] | None = None) -> int:
         for case in cases:
             row: dict[str, Any] = dict(case, samples=[], status="running")
             report["cases"].append(row)
+            if args.paired_cold:
+                row["started_at"] = datetime.now(timezone.utc).isoformat()
+                row["host_load"] = os.getloadavg() if hasattr(os, "getloadavg") else None
             source = Path(case["source"])
             if digest_file(source) != case["source_sha256"]:
                 row.update(status="source_changed")
@@ -376,8 +497,10 @@ def main(argv: list[str] | None = None) -> int:
             for phase, rounds in (("preflight", 1), ("warmup", args.warmups), ("measured", args.samples)):
                 for iteration in range(rounds):
                     failed = False
-                    for offset in range(len(names)):
-                        name = names[(offset + iteration) % len(names)]
+                    sequence = [names[(offset + iteration) % len(names)] for offset in range(len(names))]
+                    if args.paired_cold:
+                        order.shuffle(sequence)
+                    for position, name in enumerate(sequence):
                         spec = specs[name]
                         if spec["status"] != "ready":
                             sample = {"status": spec["status"]}
@@ -386,6 +509,8 @@ def main(argv: list[str] | None = None) -> int:
                         else:
                             sample = decode_observable(name, execute(command_for(name, spec, str(source), args), args.timeout))
                         sample.update(runtime=name, phase=phase, iteration=iteration, benchmark_id=case["benchmark_id"])
+                        if args.paired_cold:
+                            sample.update(position=position, source_sha256=case["source_sha256"])
                         if sample["status"] == "ok":
                             actual = sample["observable_sha256"]
                             if expected is None:
@@ -402,7 +527,9 @@ def main(argv: list[str] | None = None) -> int:
                 if row["status"] == "not_comparable":
                     break
             row["stats"] = summarize(row["samples"], names)
-            if row["status"] == "running":
+            if args.paired_cold and row["status"] == "running":
+                cold_case(row, args, bca_ci)
+            elif row["status"] == "running":
                 row["status"] = "comparable"
                 elapsed = row["stats"]["frankenengine"]["median_ms"]
                 row["frankenengine_elapsed_ratio"] = {
@@ -412,7 +539,8 @@ def main(argv: list[str] | None = None) -> int:
                 }
             save()
             print(json.dumps({"case": case["benchmark_id"], "status": row["status"],
-                              "stats": row["stats"], "ratios": row.get("frankenengine_elapsed_ratio")}), flush=True)
+                              "stats": row["stats"], "ratios": row.get("frankenengine_elapsed_ratio"),
+                              "paired": row.get("paired_estimates")}), flush=True)
     for spec in specs.values():
         if spec["status"] == "ready":
             try:
@@ -428,10 +556,16 @@ def main(argv: list[str] | None = None) -> int:
     report["coverage"] = {"selected": len(cases), "comparable": len(comparable),
                           "not_comparable": len(cases) - len(comparable)}
     if report["status"] != "complete":
+        for row in report["cases"]:
+            row.pop("paired_estimates", None)
         for row in comparable:
             row["status"] = "invalid_runtime"
             row.pop("frankenengine_elapsed_ratio", None)
         report["coverage"] = {"selected": len(cases), "comparable": 0, "not_comparable": len(cases)}
+    elif args.paired_cold:
+        # Never construct a geomean from a survivor subset, or mix a CLI
+        # lifecycle with an in-process throughput campaign.
+        report["status"] = "complete" if len(comparable) == len(cases) else "degraded"
     elif comparable:
         report["summary"] = {
             "geomean_frankenengine_elapsed_ratio": summarize_geomeans(comparable, names),

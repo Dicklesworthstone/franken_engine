@@ -5522,6 +5522,90 @@ fn readable_enqueue_peak_is_exact_atomic_and_ifc_preserving_bd_71jw4() {
 }
 
 #[test]
+fn readable_raw_chunk_boundaries_preserve_identity_views_and_metering() {
+    let fixture = || {
+        let mut core = test_interpreter();
+        core.config.preserve_readable_chunks = true;
+        let Value::Object(readable) = core
+            .construct_stream_readable(RegRange { start: 0, count: 0 })
+            .unwrap()
+        else {
+            panic!("expected Readable");
+        };
+        for bytes in [b"ab", b"cd", b"ef"] {
+            let id = core.alloc_buffer_from_bytes(bytes).unwrap();
+            core.write_reg_with_label(0, Value::Object(id), Label::Secret)
+                .unwrap();
+            core.readable_push(Value::Object(readable), RegRange { start: 0, count: 1 })
+                .unwrap();
+        }
+        core.write_reg(1, Value::Int(3)).unwrap();
+        (core, readable)
+    };
+    let read = |core: &mut InterpreterCore, id| {
+        core.readable_read(Value::Object(id), RegRange { start: 1, count: 1 })
+    };
+    let peak = calibrate_readable_memory_ceiling(fixture, read);
+    let (mut core, id) = fixture();
+    let original = core.readable_from_streams[&id].clone();
+    let heap = core.heap.len();
+    let committed = core.estimated_memory_bytes();
+    let scheduled = core.pending_readable_from_pumps.clone();
+    core.config.max_total_memory_bytes = peak - 1;
+    assert!(matches!(
+        read(&mut core, id),
+        Err(InterpreterError::MemoryBudgetExceeded { requested_bytes, .. }) if requested_bytes == peak
+    ));
+    assert_eq!(core.readable_from_streams[&id], original);
+    assert_eq!(core.pending_readable_from_pumps, scheduled);
+    assert_eq!(core.heap.len(), heap);
+    assert_eq!(core.estimated_memory_bytes(), committed);
+
+    core.config.max_total_memory_bytes = peak;
+    let prefix = read(&mut core, id).expect("exact prefix and split-tail peak");
+    let first = core.buffer_like_view(&prefix).unwrap();
+    assert_eq!(core.typed_array_view_bytes(&first).unwrap(), b"abc");
+    let state = &core.readable_from_streams[&id];
+    assert_eq!(state.buffered_length, 3);
+    assert_eq!(state.buffer.len(), 2);
+    assert_eq!(state.buffer[0].label, Label::Secret);
+    assert_eq!(state.buffer[1], original.buffer[2]);
+    let second = core.buffer_like_view(&original.buffer[1].value).unwrap();
+    let suffix = core.buffer_like_view(&state.buffer[0].value).unwrap();
+    assert_eq!(suffix.buffer, second.buffer);
+    assert_eq!(suffix.byte_offset, second.byte_offset + 1);
+    assert_eq!(core.typed_array_view_bytes(&suffix).unwrap(), b"d");
+    assert_eq!(
+        core.estimated_memory_bytes(),
+        core.recompute_estimated_memory_bytes()
+    );
+}
+
+#[test]
+fn readable_raw_unsized_read_reuses_only_the_front_buffer() {
+    let mut core = test_interpreter();
+    core.config.preserve_readable_chunks = true;
+    let readable = core
+        .construct_stream_readable(RegRange { start: 0, count: 0 })
+        .unwrap();
+    let a = Value::Object(core.alloc_buffer_from_bytes(b"first").unwrap());
+    let b = Value::Object(core.alloc_buffer_from_bytes(b"second").unwrap());
+    for value in [Value::str(""), a.clone(), b.clone()] {
+        core.write_reg(0, value).unwrap();
+        core.readable_push(readable.clone(), RegRange { start: 0, count: 1 })
+            .unwrap();
+    }
+    let heap = core.heap.len();
+    for expected in [a, b, Value::Null] {
+        let result = core
+            .readable_read(readable.clone(), RegRange { start: 0, count: 0 })
+            .unwrap();
+        assert_eq!(result, expected);
+        assert_eq!(core.heap.len(), heap);
+    }
+}
+
+#[test]
 fn readable_raw_read_coalescing_peak_is_exact_atomic_and_labeled_bd_71jw4() {
     let fixture = || {
         let mut core = test_interpreter();

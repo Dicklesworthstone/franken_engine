@@ -108,6 +108,11 @@ pub struct ExecutionConfig {
     /// each profile's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_console_entries: Option<usize>,
+    /// Preserve queued byte boundaries on unsized Readable.read() calls
+    /// (Node 26 and Bun). Node 24 coalesces pending bytes instead. The host
+    /// chooses once for both lanes and records the choice with replay input.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub preserve_readable_chunks: bool,
 }
 
 impl Default for ExecutionConfig {
@@ -122,6 +127,7 @@ impl Default for ExecutionConfig {
             max_heap_objects: None,
             max_total_memory_bytes: None,
             max_console_entries: None,
+            preserve_readable_chunks: false,
         }
     }
 }
@@ -1179,9 +1185,11 @@ grace_period_ns = 1000000000
         assert_eq!(execution.max_heap_objects, None);
         assert_eq!(execution.max_total_memory_bytes, None);
         assert_eq!(execution.max_console_entries, None);
+        assert!(!execution.preserve_readable_chunks);
         // Unset overrides serialize to nothing, so configs written before the
         // fields existed keep their exact bytes.
         let json = serde_json::to_string(&execution).expect("serialize");
+        assert!(!json.contains("preserve_readable_chunks"), "{json}");
         assert!(!json.contains("max_heap_objects"), "{json}");
         assert!(!json.contains("max_total_memory_bytes"), "{json}");
     }
@@ -1193,11 +1201,13 @@ grace_period_ns = 1000000000
 max_heap_objects = 2000000
 max_total_memory_bytes = 1073741824
 max_console_entries = 50000
+preserve_readable_chunks = true
 "#;
         let config = RuntimeConfig::from_toml(toml_str).expect("valid overrides");
         assert_eq!(config.execution.max_heap_objects, Some(2_000_000));
         assert_eq!(config.execution.max_total_memory_bytes, Some(1_073_741_824));
         assert_eq!(config.execution.max_console_entries, Some(50_000));
+        assert!(config.execution.preserve_readable_chunks);
     }
 
     #[test]

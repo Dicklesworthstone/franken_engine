@@ -2268,6 +2268,11 @@ impl InterpreterCore {
         }
         let units = bytes.len();
         drop(bytes);
+        if units == 0 && self.config.preserve_readable_chunks {
+            // An empty byte write never produces a zero-length read or
+            // hides the next nonempty chunk behind it.
+            return Ok(None);
+        }
         Ok(Some((value, units)))
     }
 
@@ -3127,8 +3132,22 @@ impl InterpreterCore {
             return Ok(Value::Null);
         }
 
-        let (result, raw_allocation_checkpoint) =
-            self.readable_take_buffered_value(&mut projected, requested_size)?;
+        let (result, raw_allocation_checkpoint) = if self.config.preserve_readable_chunks
+            && !projected.object_mode
+            && !projected.decode_utf8
+        {
+            let checkpoint = (self.heap.len(), self.estimated_memory_bytes);
+            match self.readable_take_byte_prefix(&mut projected, requested_size) {
+                Ok(result) => (result, Some(checkpoint)),
+                Err(error) => {
+                    self.rollback_heap_to_len(checkpoint.0);
+                    self.estimated_memory_bytes = checkpoint.1;
+                    return Err(error);
+                }
+            }
+        } else {
+            self.readable_take_buffered_value(&mut projected, requested_size)?
+        };
         if !projected.flowing && self.active_readable_listener_target == Some(object_id) {
             projected.nonflowing_read_consumed = true;
         }
@@ -3147,6 +3166,112 @@ impl InterpreterCore {
             let _ = self.readable_pull_source_chunk(object_id)?;
         }
         Ok(result)
+    }
+
+    /// An unsized raw read returns the front chunk. A sized read joins only
+    /// the requested prefix, retaining every untouched boundary and Buffer.
+    /// The caller owns a budgeted projection and rolls back all new objects
+    /// if either allocation or scheduling fails.
+    fn readable_take_byte_prefix(
+        &mut self,
+        projected: &mut ReadableFromState,
+        requested: Option<usize>,
+    ) -> Result<Value, InterpreterError> {
+        let first = projected.buffer.front().expect("non-empty Readable queue");
+        let count = requested
+            .unwrap_or(first.units)
+            .min(projected.buffered_length);
+        let joins_chunks = count > first.units;
+        let mut temporary = Self::estimate_readable_from_state_bytes(projected);
+        let mut remaining = count;
+        let mut bytes = Vec::new();
+        if joins_chunks {
+            let target = u64::try_from(count).unwrap_or(u64::MAX);
+            self.check_temporary_memory_budget(temporary.saturating_add(target))?;
+            bytes
+                .try_reserve_exact(count)
+                .map_err(|_| self.memory_budget_error(u64::MAX, self.heap_object_count_u32()))?;
+            temporary =
+                temporary.saturating_add(u64::try_from(bytes.capacity()).unwrap_or(u64::MAX));
+            self.check_temporary_memory_budget(temporary)?;
+        }
+        while let Some(mut chunk) = projected.buffer.pop_front() {
+            let take = remaining.min(chunk.units);
+            let result = if joins_chunks {
+                let source = match &chunk.value {
+                    Value::Str(text) => text.as_bytes(),
+                    value => self.typed_array_view_bytes(&self.buffer_like_view(value)?)?,
+                };
+                bytes.extend_from_slice(source.get(..take).ok_or_else(|| {
+                    InterpreterError::RangeError {
+                        message: "Readable chunk lost buffered bytes".to_string(),
+                    }
+                })?);
+                None
+            } else {
+                Some(self.readable_buffer_part(&chunk.value, 0..take, temporary)?)
+            };
+            if take < chunk.units {
+                chunk.value =
+                    self.readable_buffer_part(&chunk.value, take..chunk.units, temporary)?;
+                chunk.units -= take;
+                chunk.label = projected.lifecycle_label.clone();
+                projected.buffer.push_front(chunk);
+            }
+            remaining -= take;
+            if remaining == 0 {
+                projected.buffered_length -= count;
+                return match result {
+                    Some(value) => Ok(value),
+                    None => self
+                        .alloc_buffer_from_bytes_with_temporary(&bytes, temporary)
+                        .map(Value::Object),
+                };
+            }
+        }
+        Err(InterpreterError::RangeError {
+            message: "Readable queue shorter than its recorded byte length".to_string(),
+        })
+    }
+
+    /// Buffer reads alias the original storage, including a split tail. Raw
+    /// strings need real byte buffers, since a split may bisect UTF-8.
+    fn readable_buffer_part(
+        &mut self,
+        value: &Value,
+        range: std::ops::Range<usize>,
+        temporary: u64,
+    ) -> Result<Value, InterpreterError> {
+        let invalid = || InterpreterError::RangeError {
+            message: "Readable chunk lost buffered bytes".to_string(),
+        };
+        if let Value::Str(text) = value {
+            let part = text.as_bytes().get(range).ok_or_else(invalid)?;
+            return self
+                .alloc_buffer_from_bytes_with_temporary(part, temporary)
+                .map(Value::Object);
+        }
+        let view = self.buffer_like_view(value)?;
+        self.typed_array_view_bytes(&view)?
+            .get(range.clone())
+            .ok_or_else(invalid)?;
+        if view.is_buffer && range == (0..view.byte_length) {
+            return Ok(value.clone());
+        }
+        let offset = view
+            .byte_offset
+            .checked_add(range.start)
+            .ok_or_else(invalid)?;
+        // The view allocator charges its heap object. Reserve the live
+        // projection and any joined bytes for the same transaction.
+        self.check_temporary_memory_budget(temporary)?;
+        self.estimated_memory_bytes = self
+            .estimated_memory_bytes
+            .checked_add(temporary)
+            .ok_or_else(|| self.memory_budget_error(u64::MAX, self.heap_object_count_u32()))?;
+        let result = self.alloc_buffer_view_object(view.buffer, offset, range.len());
+        self.estimated_memory_bytes -= temporary;
+        result.map(Value::Object)
     }
 
     /// Take one object-mode chunk, or an unsized/sized byte-mode read, from

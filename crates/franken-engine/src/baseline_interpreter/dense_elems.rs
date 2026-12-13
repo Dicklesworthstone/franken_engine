@@ -250,6 +250,20 @@ pub(crate) fn decode_packed_f64(f: f64) -> Value {
     Value::Float(Float64::new(f))
 }
 
+/// A small integral f64 in packed numeric storage came from Value::Int.
+/// TaggedVal deliberately keeps a small integral double as Value::Float,
+/// so canonicalize it here exactly as the untagged read would. Comparing
+/// bits distinguishes -0 from the integer zero.
+#[inline]
+fn tag_packed_f64(value: f64) -> TaggedVal {
+    let integer = value as i32;
+    if f64::from(integer).to_bits() == value.to_bits() {
+        TaggedVal::from_smi(integer)
+    } else {
+        TaggedVal::from_f64(value)
+    }
+}
+
 /// Encode `value` into an inline 8-byte [`TaggedVal`] ONLY when decoding via
 /// `TaggedVal::try_to_scalar_value` is guaranteed bit-for-bit identical to `value`.
 #[inline]
@@ -469,7 +483,7 @@ impl DenseElems {
         match self {
             Self::Empty | Self::Sparse => None,
             Self::PackedSmi(v) => v.get(idx).map(|&n| TaggedVal::from_smi(n)),
-            Self::PackedF64(v) => v.get(idx).map(|&f| TaggedVal::from_f64(f)),
+            Self::PackedF64(v) => v.get(idx).copied().map(tag_packed_f64),
             Self::PackedVal(p) => p.values.get(idx).copied(),
         }
     }
@@ -501,7 +515,7 @@ impl DenseElems {
             Self::PackedF64(floats) => {
                 let mut out = Vec::with_capacity(floats.len().saturating_add(1));
                 for f in floats {
-                    out.push(TaggedVal::from_f64(f));
+                    out.push(tag_packed_f64(f));
                 }
                 out
             }
@@ -2556,6 +2570,45 @@ impl<'de> Deserialize<'de> for ObjectProperties {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dense_elems_numeric_widening_preserves_the_original_value_and_bits() {
+        let expected = [
+            Value::Int(0),
+            Value::Int(-1),
+            Value::Int(i64::from(i32::MIN)),
+            Value::Int(i64::from(i32::MAX)),
+            Value::Float(Float64::new(-0.0)),
+            Value::Float(Float64::new(0.125)),
+            Value::Int(i64::from(i32::MAX) + 1),
+            Value::Int(MIN_SAFE_INTEGER),
+            Value::Int(MAX_SAFE_INTEGER),
+            Value::Float(Float64::new(f64::INFINITY)),
+        ];
+        let mut elements = DenseElems::Empty;
+        for value in &expected {
+            elements.push_value(value.clone()).unwrap();
+        }
+        for kind in [DenseElementKind::PackedF64, DenseElementKind::PackedVal] {
+            assert_eq!(elements.kind(), kind);
+            for (index, original) in expected.iter().enumerate() {
+                let tagged = elements.get_tagged(index as u32).unwrap();
+                let decoded = tagged.try_to_scalar_value().unwrap();
+                assert_eq!(elements.get_value(index as u32).as_ref(), Some(original));
+                assert_eq!(&decoded, original);
+                if let Value::Int(_) = original {
+                    assert!(matches!(decoded, Value::Int(_)));
+                } else if let Value::Float(value) = original {
+                    assert!(
+                        matches!(decoded, Value::Float(f) if f.0.to_bits() == value.0.to_bits())
+                    );
+                }
+            }
+            if kind == DenseElementKind::PackedF64 {
+                elements.push_value(Value::Bool(true)).unwrap();
+            }
+        }
+    }
 
     #[test]
     fn dense_elems_monotone_lattice_transitions_and_exact_neg_zero() {

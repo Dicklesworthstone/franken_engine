@@ -424,12 +424,14 @@ fn estimate_entry_bytes(program: &CompiledNativeProgram) -> u64 {
         .saturating_add(std::mem::size_of::<[usize; 2]>() as u64)
 }
 
-pub(super) fn get(key: &NativeProgramKey, allow_disk: bool) -> Option<CompiledNativeProgram> {
+pub(super) fn get(key: &NativeProgramKey, allow_reuse: bool) -> Option<CompiledNativeProgram> {
+    // Process-wide entries may themselves have come from disk. An offline
+    // interpreter must not inherit them from a previous, unrelated run.
+    if !allow_reuse {
+        return None;
+    }
     if let Some(hit) = PROGRAMS.lock().ok().and_then(|mut cache| cache.get(key)) {
         return Some(hit);
-    }
-    if !allow_disk {
-        return None;
     }
     let exe_fingerprint = executable_build_fingerprint()?;
     let cache_dir = resolve_persistent_cache_dir()?;
@@ -441,18 +443,19 @@ pub(super) fn get(key: &NativeProgramKey, allow_disk: bool) -> Option<CompiledNa
     Some(loaded)
 }
 
-pub(super) fn insert(key: NativeProgramKey, program: CompiledNativeProgram, allow_disk: bool) {
-    let bytes = estimate_entry_bytes(&program);
+pub(super) fn insert(key: &NativeProgramKey, program: &CompiledNativeProgram, allow_reuse: bool) {
+    if !allow_reuse {
+        return;
+    }
+    let bytes = estimate_entry_bytes(program);
     if let Ok(mut cache) = PROGRAMS.lock() {
         cache.insert(key.clone(), program.clone(), bytes);
     }
-    if allow_disk
-        && let (Some(exe_fingerprint), Some(cache_dir)) = (
-            executable_build_fingerprint(),
-            resolve_persistent_cache_dir(),
-        )
-    {
-        store_to_disk_in_dir(&cache_dir, &key, &program, &exe_fingerprint);
+    if let (Some(exe_fingerprint), Some(cache_dir)) = (
+        executable_build_fingerprint(),
+        resolve_persistent_cache_dir(),
+    ) {
+        store_to_disk_in_dir(&cache_dir, key, program, &exe_fingerprint);
     }
 }
 
@@ -750,6 +753,22 @@ mod tests {
         assert!(Arc::ptr_eq(&hit.module, &compiled.module));
         assert_eq!(hit.module.as_ref(), &fresh.ir3);
         assert_eq!(hit.flow_ceiling, Label::Internal);
+    }
+
+    #[test]
+    fn offline_replay_can_neither_consume_nor_publish_shared_programs() {
+        let fresh_key = key("const disallowPublication = 11;");
+        let existing_key = key("const disallowReuse = 17;");
+        let compiled = program();
+        insert(&fresh_key, &compiled, false);
+        {
+            let mut programs = PROGRAMS.lock().unwrap();
+            assert!(programs.get(&fresh_key).is_none());
+            programs.insert(existing_key.clone(), compiled.clone(), 1024);
+        }
+        assert!(get(&existing_key, false).is_none());
+        let shared = get(&existing_key, true).expect("ordinary interpreter can still reuse code");
+        assert!(Arc::ptr_eq(&compiled.module, &shared.module));
     }
 
     #[test]

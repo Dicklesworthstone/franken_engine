@@ -13443,7 +13443,7 @@ impl InterpreterCore {
         } else {
             AmbientAuthorityGrant::DenyAll
         };
-        let allow_persistent_native_cache = !self.config.disable_persistent_native_cache;
+        let allow_native_reuse = !self.config.disable_persistent_native_cache;
         let (is_cjs, cache_key, compiled) = if let (Some(native), Some(delivered_native)) = (
             native_provider.filter(|_| native_path || native_factory.is_some()),
             delivered.as_ref(),
@@ -13499,7 +13499,7 @@ impl InterpreterCore {
             );
             let compiled = match cache_key
                 .as_ref()
-                .and_then(|key| native_program_cache::get(key, allow_persistent_native_cache))
+                .and_then(|key| native_program_cache::get(key, allow_native_reuse))
             {
                 Some(compiled) => {
                     if is_cjs {
@@ -13597,11 +13597,7 @@ impl InterpreterCore {
                     if let Some(key) = cache_key.as_ref() {
                         // Failed compilations never enter the cache. Live
                         // admission/evaluation failures remain local to this realm.
-                        native_program_cache::insert(
-                            key.clone(),
-                            compiled.clone(),
-                            allow_persistent_native_cache,
-                        );
+                        native_program_cache::insert(key, &compiled, allow_native_reuse);
                     }
                     compiled
                 }

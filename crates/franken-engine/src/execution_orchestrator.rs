@@ -2517,6 +2517,9 @@ pub struct ExecutionOrchestrator {
     /// Regime saved when `set_safe_mode(true)` overrides `adaptive_router.active_regime`,
     /// so `set_safe_mode(false)` restores the prior router regime cleanly.
     pre_safe_mode_regime: Option<RegimeKind>,
+    /// Host restriction on compiled factory reuse. Unlike safe mode, offline
+    /// replay must keep the original execution lane and witness settings.
+    native_program_cache_disabled: bool,
     /// Optional sandboxed host-I/O provider (+ recorder) installed into the
     /// interpreter lane so authorized host effects perform and record real I/O
     /// (bd-f5b04.2.7). `None` keeps the fail-closed baseline (no host effects).
@@ -2913,6 +2916,7 @@ impl ExecutionOrchestrator {
             profiling_session: None,
             safe_mode: false,
             pre_safe_mode_regime: None,
+            native_program_cache_disabled: false,
             host_io: None,
             host_io_recorder: None,
             host_io_journal: None,
@@ -3012,6 +3016,14 @@ impl ExecutionOrchestrator {
     #[must_use]
     pub fn safe_mode_enabled(&self) -> bool {
         self.safe_mode
+    }
+
+    /// Compile embedded native factories locally for the remainder of this
+    /// orchestrator's lifetime. This also excludes process-wide entries that
+    /// another invocation may have loaded from disk. No environment mutation
+    /// or change to routing, metering, or runtime module identity is involved.
+    pub fn disable_native_program_cache(&mut self) {
+        self.native_program_cache_disabled = true;
     }
 
     /// Install a data-contract IFC ingress binding (bd-fqlfw.8.2). The next
@@ -6460,7 +6472,8 @@ impl ExecutionOrchestrator {
         };
         quickjs_config.restrict_codegen_to_caller_grants = true;
         quickjs_config.witness_mode = effective_witness_mode;
-        quickjs_config.disable_persistent_native_cache = self.safe_mode;
+        quickjs_config.disable_persistent_native_cache =
+            self.safe_mode || self.native_program_cache_disabled;
         if let Some((root, canonical_root)) = module_root.as_ref() {
             quickjs_config.module_root = Some(root.clone());
             quickjs_config.canonical_module_root = canonical_root.clone();
@@ -6484,7 +6497,7 @@ impl ExecutionOrchestrator {
             self.ambient_authority_grant == AmbientAuthorityGrant::TrustedProcessShape;
         v8_config.restrict_codegen_to_caller_grants = true;
         v8_config.witness_mode = effective_witness_mode;
-        v8_config.disable_persistent_native_cache = self.safe_mode;
+        v8_config.disable_persistent_native_cache = quickjs_config.disable_persistent_native_cache;
         if let Some((root, canonical_root)) = module_root {
             v8_config.module_root = Some(root);
             v8_config.canonical_module_root = canonical_root;

@@ -71,6 +71,7 @@ pub(super) const BUILTIN_FUNCTION_LENGTHS: &[(&str, &str, u8)] = &[
     ("Atomics", "load", 2),
     ("Atomics", "notify", 3),
     ("Atomics", "or", 3),
+    ("Atomics", "pause", 0),
     ("Atomics", "store", 3),
     ("Atomics", "sub", 3),
     ("Atomics", "wait", 4),

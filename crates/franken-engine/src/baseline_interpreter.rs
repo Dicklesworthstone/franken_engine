@@ -208,7 +208,7 @@ use crate::object_model::{SymbolId, WellKnownSymbol};
 use crate::parser::{
     CanonicalEs2020Parser, ParseError, ParseErrorCode, ParserOptions, ParserSource,
 };
-use crate::runtime_config::ExecutionConfig;
+use crate::runtime_config::{ExecutionConfig, NodeBuiltinTarget};
 use crate::runtime_observability::{
     CapabilityDenialReason, RuntimeSecurityMetrics, RuntimeSecurityObservability,
     SecurityEventContext,
@@ -16578,10 +16578,9 @@ pub struct InterpreterConfig {
     /// (`RC-1210-5B`).
     #[serde(default)]
     pub disable_persistent_native_cache: bool,
-    /// Keep raw Readable.read() byte boundaries in both execution lanes.
-    /// Decoded strings and object-mode reads use their own unit rules.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub preserve_readable_chunks: bool,
+    /// Version-sensitive behavior of the built-in objects in this realm.
+    #[serde(default, skip_serializing_if = "NodeBuiltinTarget::is_default")]
+    pub node_builtins: NodeBuiltinTarget,
 }
 
 impl PartialEq for InterpreterConfig {
@@ -16612,7 +16611,7 @@ impl PartialEq for InterpreterConfig {
                 == other.trusted_declassification_authorizers
             && self.witness_mode == other.witness_mode
             && self.disable_persistent_native_cache == other.disable_persistent_native_cache
-            && self.preserve_readable_chunks == other.preserve_readable_chunks
+            && self.node_builtins == other.node_builtins
         // Note: cancellation_token is intentionally excluded from comparison
     }
 }
@@ -16647,7 +16646,7 @@ impl InterpreterConfig {
             trusted_declassification_authorizers: Vec::new(),
             witness_mode: crate::deterministic_replay::WitnessMode::default(),
             disable_persistent_native_cache: false,
-            preserve_readable_chunks: false,
+            node_builtins: NodeBuiltinTarget::default(),
             granted_capabilities: BTreeSet::new(),
             sandbox_policy: crate::containment_executor::SandboxPolicy::default(),
             extension_id: None,
@@ -16683,7 +16682,7 @@ impl InterpreterConfig {
             trusted_declassification_authorizers: Vec::new(),
             witness_mode: crate::deterministic_replay::WitnessMode::default(),
             disable_persistent_native_cache: false,
-            preserve_readable_chunks: false,
+            node_builtins: NodeBuiltinTarget::default(),
             granted_capabilities: BTreeSet::new(),
             sandbox_policy: crate::containment_executor::SandboxPolicy::default(),
             extension_id: None,
@@ -16725,7 +16724,7 @@ impl InterpreterConfig {
             trusted_declassification_authorizers: Vec::new(),
             witness_mode: crate::deterministic_replay::WitnessMode::default(),
             disable_persistent_native_cache: false,
-            preserve_readable_chunks: config.preserve_readable_chunks,
+            node_builtins: config.node_builtins,
             granted_capabilities: BTreeSet::new(),
             sandbox_policy: crate::containment_executor::SandboxPolicy::default(),
             extension_id: None,
@@ -16767,7 +16766,7 @@ impl InterpreterConfig {
             trusted_declassification_authorizers: Vec::new(),
             witness_mode: crate::deterministic_replay::WitnessMode::default(),
             disable_persistent_native_cache: false,
-            preserve_readable_chunks: config.preserve_readable_chunks,
+            node_builtins: config.node_builtins,
             granted_capabilities: BTreeSet::new(),
             sandbox_policy: crate::containment_executor::SandboxPolicy::default(),
             extension_id: None,

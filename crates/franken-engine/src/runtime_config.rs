@@ -78,6 +78,35 @@ pub struct ConfigValidationError {
 // ExecutionConfig
 // ---------------------------------------------------------------------------
 
+/// Version-sensitive built-in behavior chosen by the embedding host.
+/// This selects only the differences implemented by the engine. It does
+/// not inspect an installed Node executable or change capability grants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NodeBuiltinTarget {
+    /// Coalescing byte reads and the original Atomics namespace.
+    #[default]
+    Node22,
+    /// Coalescing byte reads and Atomics.pause.
+    Node24,
+    /// Chunk-preserving byte reads and Atomics.pause.
+    Node26,
+}
+
+impl NodeBuiltinTarget {
+    pub(crate) fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub(crate) fn preserve_readable_chunks(self) -> bool {
+        matches!(self, Self::Node26)
+    }
+
+    pub(crate) fn has_atomics_pause(self) -> bool {
+        matches!(self, Self::Node24 | Self::Node26)
+    }
+}
+
 /// Execution budget and limit configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -108,11 +137,9 @@ pub struct ExecutionConfig {
     /// each profile's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_console_entries: Option<usize>,
-    /// Preserve queued byte boundaries on unsized Readable.read() calls
-    /// (Node 26 and Bun). Node 24 coalesces pending bytes instead. The host
-    /// chooses once for both lanes and records the choice with replay input.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub preserve_readable_chunks: bool,
+    /// Shared by both execution lanes and carried in replay input.
+    #[serde(default, skip_serializing_if = "NodeBuiltinTarget::is_default")]
+    pub node_builtins: NodeBuiltinTarget,
 }
 
 impl Default for ExecutionConfig {
@@ -127,7 +154,7 @@ impl Default for ExecutionConfig {
             max_heap_objects: None,
             max_total_memory_bytes: None,
             max_console_entries: None,
-            preserve_readable_chunks: false,
+            node_builtins: NodeBuiltinTarget::default(),
         }
     }
 }
@@ -1185,11 +1212,11 @@ grace_period_ns = 1000000000
         assert_eq!(execution.max_heap_objects, None);
         assert_eq!(execution.max_total_memory_bytes, None);
         assert_eq!(execution.max_console_entries, None);
-        assert!(!execution.preserve_readable_chunks);
+        assert_eq!(execution.node_builtins, NodeBuiltinTarget::Node22);
         // Unset overrides serialize to nothing, so configs written before the
         // fields existed keep their exact bytes.
         let json = serde_json::to_string(&execution).expect("serialize");
-        assert!(!json.contains("preserve_readable_chunks"), "{json}");
+        assert!(!json.contains("node_builtins"), "{json}");
         assert!(!json.contains("max_heap_objects"), "{json}");
         assert!(!json.contains("max_total_memory_bytes"), "{json}");
     }
@@ -1201,13 +1228,13 @@ grace_period_ns = 1000000000
 max_heap_objects = 2000000
 max_total_memory_bytes = 1073741824
 max_console_entries = 50000
-preserve_readable_chunks = true
+node_builtins = "node26"
 "#;
         let config = RuntimeConfig::from_toml(toml_str).expect("valid overrides");
         assert_eq!(config.execution.max_heap_objects, Some(2_000_000));
         assert_eq!(config.execution.max_total_memory_bytes, Some(1_073_741_824));
         assert_eq!(config.execution.max_console_entries, Some(50_000));
-        assert!(config.execution.preserve_readable_chunks);
+        assert_eq!(config.execution.node_builtins, NodeBuiltinTarget::Node26);
     }
 
     #[test]

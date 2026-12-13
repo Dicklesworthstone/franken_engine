@@ -5525,7 +5525,7 @@ fn readable_enqueue_peak_is_exact_atomic_and_ifc_preserving_bd_71jw4() {
 fn readable_raw_chunk_boundaries_preserve_identity_views_and_metering() {
     let fixture = || {
         let mut core = test_interpreter();
-        core.config.preserve_readable_chunks = true;
+        core.config.node_builtins = NodeBuiltinTarget::Node26;
         let Value::Object(readable) = core
             .construct_stream_readable(RegRange { start: 0, count: 0 })
             .unwrap()
@@ -5584,7 +5584,7 @@ fn readable_raw_chunk_boundaries_preserve_identity_views_and_metering() {
 #[test]
 fn readable_raw_unsized_read_reuses_only_the_front_buffer() {
     let mut core = test_interpreter();
-    core.config.preserve_readable_chunks = true;
+    core.config.node_builtins = NodeBuiltinTarget::Node26;
     let readable = core
         .construct_stream_readable(RegRange { start: 0, count: 0 })
         .unwrap();

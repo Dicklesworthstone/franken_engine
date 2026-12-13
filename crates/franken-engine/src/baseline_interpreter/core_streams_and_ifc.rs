@@ -2271,7 +2271,7 @@ impl InterpreterCore {
         }
         let units = bytes.len();
         drop(bytes);
-        if units == 0 && self.config.preserve_readable_chunks {
+        if units == 0 && self.config.node_builtins.preserve_readable_chunks() {
             // An empty byte write never produces a zero-length read or
             // hides the next nonempty chunk behind it.
             return Ok(None);
@@ -3135,10 +3135,10 @@ impl InterpreterCore {
             return Ok(Value::Null);
         }
 
-        let (result, raw_allocation_checkpoint) = if self.config.preserve_readable_chunks
+        let keep_chunks = self.config.node_builtins.preserve_readable_chunks()
             && !projected.object_mode
-            && !projected.decode_utf8
-        {
+            && !projected.decode_utf8;
+        let (result, raw_allocation_checkpoint) = if keep_chunks {
             let checkpoint = (self.heap.len(), self.estimated_memory_bytes);
             match self.readable_take_byte_prefix(&mut projected, requested_size) {
                 Ok(result) => (result, Some(checkpoint)),
@@ -11832,21 +11832,26 @@ impl InterpreterCore {
             ),
         ])?;
         self.mark_builtin_members_non_enumerable(json)?;
-        self.set_object_runtime_property(
-            json,
-            RuntimePropertyKey::Symbol(WellKnownSymbol::ToStringTag.id()),
-            Value::str("JSON"),
-        )?;
+        self.set_namespace_tag(json, "JSON")?;
+        Ok(json)
+    }
+
+    pub(super) fn set_namespace_tag(
+        &mut self,
+        object: ObjectId,
+        name: &'static str,
+    ) -> Result<(), InterpreterError> {
+        let tag = RuntimePropertyKey::Symbol(WellKnownSymbol::ToStringTag.id());
+        self.set_object_runtime_property(object, tag.clone(), Value::str(name))?;
         self.set_own_property_attributes(
-            json,
-            &RuntimePropertyKey::Symbol(WellKnownSymbol::ToStringTag.id()),
+            object,
+            &tag,
             PropertyAttributes {
                 writable: false,
                 enumerable: false,
                 configurable: true,
             },
-        )?;
-        Ok(json)
+        )
     }
 
     /// `Reflect` as a first-class namespace object, like `JSON`: direct
@@ -11875,6 +11880,7 @@ impl InterpreterCore {
             reflect_keys,
             NON_ENUMERABLE_DATA_ATTRIBUTES,
         )?;
+        self.set_namespace_tag(reflect, "Reflect")?;
         Ok(reflect)
     }
 

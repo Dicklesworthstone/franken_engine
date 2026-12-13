@@ -2,6 +2,87 @@
 use super::*;
 use crate::promise_model::{PromiseHandle, PromiseState};
 
+fn lower_pause_script(source: &str) -> Ir3Module {
+    let tree = crate::parser_api_stability::parse_script(source).unwrap();
+    lower_ir0_to_ir3(
+        &Ir0Module::from_syntax_tree(tree, "pause.js"),
+        &LoweringContext::new("pause", "pause", "builtin-only"),
+    )
+    .unwrap()
+    .ir3
+}
+
+#[test]
+fn atomics_pause_is_versioned_in_both_lanes_and_leaves_waiters_alone() {
+    let module = lower_pause_script(
+        r#"
+        let result = typeof Atomics.pause;
+        if (result === 'function') {
+            let coercions = 0;
+            let caught = 0;
+            const pause = Atomics.pause;
+            try { pause({ valueOf() { ++coercions; return 2; } }); }
+            catch (e) { if (e instanceof TypeError) ++caught; }
+            try { pause(1.25); } catch (e) { if (e instanceof TypeError) ++caught; }
+            try { new pause(); } catch (e) { if (e instanceof TypeError) ++caught; }
+            result = [pause.name, pause.length, pause() === undefined,
+                pause(-10) === undefined, pause(Number.MAX_VALUE) === undefined,
+                coercions, caught, Object.prototype.toString.call(Reflect)].join('|');
+        }
+        result;
+        "#,
+    );
+    let available = "pause|0|true|true|true|0|3|[object Reflect]";
+    for (target, expected) in [
+        (NodeBuiltinTarget::Node22, "undefined"),
+        (NodeBuiltinTarget::Node24, available),
+        (NodeBuiltinTarget::Node26, available),
+    ] {
+        let execution = ExecutionConfig {
+            node_builtins: target,
+            ..ExecutionConfig::default()
+        };
+        for mut config in [
+            InterpreterConfig::deterministic_from_config(&execution),
+            InterpreterConfig::throughput_from_config(&execution),
+        ] {
+            config.granted_capabilities = [
+                RuntimeCapability::VmDispatch,
+                RuntimeCapability::HeapAllocate,
+                RuntimeCapability::Builtin,
+            ]
+            .into_iter()
+            .collect();
+            let mut core = InterpreterCore::new(config, "pause");
+            let outcome = core.execute(&module).unwrap();
+            assert_eq!(outcome.value, Value::str(expected), "{target:?}");
+            assert!(core.atomics_async_waiters.is_empty());
+        }
+    }
+}
+
+#[test]
+fn atomics_pause_observes_argument_labels_even_on_type_error() {
+    let (mut core, _, _) = fixture(false);
+    core.config.node_builtins = NodeBuiltinTarget::Node26;
+    let pause = BuiltinFunction::atomics_method("pause").unwrap();
+    let module = lower_pause_script("Atomics.pause();");
+    for (value, succeeds) in [(Value::Int(3), true), (Value::str("3"), false)] {
+        core.write_reg_with_label(1, value, Label::Secret).unwrap();
+        core.clear_pending_hostcall_result_label();
+        let result = core.atomics_method_call(&module, &pause, RegRange { start: 1, count: 1 });
+        if succeeds {
+            assert_eq!(result.unwrap(), Value::Undefined);
+        } else {
+            assert!(matches!(result, Err(InterpreterError::TypeError { .. })));
+        }
+        assert_eq!(
+            core.take_pending_hostcall_result_label(),
+            Some(Label::Secret)
+        );
+    }
+}
+
 fn fixture(throughput: bool) -> (InterpreterCore, TypedArrayView, TypedArrayView) {
     let tree = crate::parser_api_stability::parse_script(
         "({ a: new Int32Array(new SharedArrayBuffer(32)), b: new Int32Array(new SharedArrayBuffer(32)) });",

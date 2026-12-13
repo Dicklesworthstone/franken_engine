@@ -250,7 +250,7 @@ fn execution_config_json_serde_roundtrip() {
         max_heap_objects: Some(1_000),
         max_total_memory_bytes: Some(1 << 20),
         max_console_entries: Some(5),
-        preserve_readable_chunks: true,
+        node_builtins: NodeBuiltinTarget::Node26,
     };
     let json = serde_json::to_string(&cfg).unwrap();
     let decoded: ExecutionConfig = serde_json::from_str(&json).unwrap();

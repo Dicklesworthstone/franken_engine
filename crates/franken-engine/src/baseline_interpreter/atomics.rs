@@ -31,8 +31,8 @@ use super::*;
 #[cfg(test)]
 mod tests;
 
-/// The members of the `Atomics` namespace, in Node v22.2.0's order.
-pub(super) const ATOMICS_METHODS: [&str; 13] = [
+/// Node 22 order, with Node 24 and 26's additional method last.
+pub(super) const ATOMICS_METHODS: [&str; 14] = [
     "load",
     "store",
     "add",
@@ -46,6 +46,7 @@ pub(super) const ATOMICS_METHODS: [&str; 13] = [
     "wait",
     "waitAsync",
     "notify",
+    "pause",
 ];
 
 /// The memory charged for one recorded `waitAsync` waiter.
@@ -84,6 +85,7 @@ impl InterpreterCore {
     pub(super) fn alloc_atomics_global(&mut self) -> Result<ObjectId, InterpreterError> {
         let members: Vec<(&str, Value)> = ATOMICS_METHODS
             .iter()
+            .filter(|&&name| name != "pause" || self.config.node_builtins.has_atomics_pause())
             .filter_map(|name| {
                 BuiltinFunction::atomics_method(name)
                     .map(|method| (*name, Value::BuiltinFunction(method)))
@@ -91,17 +93,7 @@ impl InterpreterCore {
             .collect();
         let atomics = self.alloc_object_with_properties(&members)?;
         self.mark_builtin_members_non_enumerable(atomics)?;
-        let tag = RuntimePropertyKey::Symbol(WellKnownSymbol::ToStringTag.id());
-        self.set_object_runtime_property(atomics, tag.clone(), Value::str("Atomics"))?;
-        self.set_own_property_attributes(
-            atomics,
-            &tag,
-            PropertyAttributes {
-                writable: false,
-                enumerable: false,
-                configurable: true,
-            },
-        )?;
+        self.set_namespace_tag(atomics, "Atomics")?;
         Ok(atomics)
     }
 
@@ -112,15 +104,31 @@ impl InterpreterCore {
         builtin: &BuiltinFunction,
         args: RegRange,
     ) -> Result<Value, InterpreterError> {
-        let method = builtin
-            .module_specifier
-            .0
-            .as_deref()
-            .unwrap_or_default()
-            .to_string();
+        let method = builtin.module_specifier.0.as_deref().unwrap_or_default();
         let mut observed_label = self.join_arg_range_label(args)?;
         if let Some(exec_ctx) = self.active_execution_context_label() {
             observed_label = observed_label.join(exec_ctx);
+        }
+        if method == "pause" {
+            // Node 24/26 and Bun accept an omitted hint, undefined or an
+            // integral Number, without invoking any coercion hooks. A single
+            // bounded processor hint never schedules work, waits on memory
+            // or advances the deterministic clock.
+            if observed_label != Label::Public {
+                self.replace_pending_hostcall_result_label(Some(observed_label))?;
+            }
+            match self.builtin_arg(args, 0)? {
+                None | Some(Value::Undefined | Value::Int(_)) => {}
+                Some(Value::Float(value)) if value.inner().fract() == 0.0 => {}
+                Some(other) => {
+                    return Err(InterpreterError::TypeError {
+                        expected: "an integer Number or undefined for Atomics.pause".to_string(),
+                        got: other.type_name().to_string(),
+                    });
+                }
+            }
+            std::hint::spin_loop();
+            return Ok(Value::Undefined);
         }
         if method == "isLockFree" {
             // V8 reports 1, 2, 4 and 8 byte accesses as lock-free.
@@ -134,9 +142,9 @@ impl InterpreterCore {
             }
             return Ok(Value::Bool(matches!(size, 1.0 | 2.0 | 4.0 | 8.0)));
         }
-        let waitable = matches!(method.as_str(), "wait" | "waitAsync" | "notify");
+        let waitable = matches!(method, "wait" | "waitAsync" | "notify");
         let (view, shared) = self.atomics_typed_array(args, waitable)?;
-        if matches!(method.as_str(), "wait" | "waitAsync") && !shared {
+        if matches!(method, "wait" | "waitAsync") && !shared {
             return Err(InterpreterError::TypeError {
                 expected: format!("a shared typed array for Atomics.{method}"),
                 got: format!(
@@ -151,12 +159,12 @@ impl InterpreterCore {
             observed_label = observed_label.join(&index_label);
         }
         let result =
-            self.atomics_operation(module, &method, args, &view, index, &mut observed_label)?;
+            self.atomics_operation(module, method, args, &view, index, &mut observed_label)?;
         // IFC, after any guest conversion code has run: a write joins every
         // argument, coercion, and active-branch label into the bytes, and an
         // answer read from (or compared against) the element carries the
         // bytes' label, as the typed array element paths do.
-        if !matches!(method.as_str(), "load" | "wait" | "waitAsync" | "notify")
+        if !matches!(method, "load" | "wait" | "waitAsync" | "notify")
             && observed_label != Label::Public
         {
             self.join_binary_storage_label(view.buffer, &observed_label)?;

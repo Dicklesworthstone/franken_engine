@@ -16,7 +16,7 @@
 set -euo pipefail
 
 root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-cd "$root_dir"
+cd "$root_dir" || exit 1
 
 gate_script="${root_dir}/scripts/run_claim_to_proof_matrix_gate.sh"
 fixture_root="${root_dir}/scripts/testdata/claim_to_proof_matrix_repro_lock"
@@ -44,7 +44,7 @@ run_check() {
   bash -n "$gate_script"
   bash -n "${BASH_SOURCE[0]}"
   if command -v shellcheck >/dev/null 2>&1; then
-    shellcheck -x "$gate_script" "${BASH_SOURCE[0]}" 2>/dev/null || true
+    shellcheck -x "$gate_script" "${BASH_SOURCE[0]}"
   fi
 
   jq empty "$matrix_json" \
@@ -70,6 +70,36 @@ run_check() {
     || record_failure "gate script must define repro_lock_committed (bd-sde5e.2.3)"
 
   record_pass "fixture shape and gate-script wiring"
+}
+
+# Hold the tracked lock and source constant. A provisional receipt is a
+# warning in development and a refusal in the published release bundle.
+run_publication_check() {
+  local out="$1" matrix mode code report
+  matrix="${out}/locked.json"
+  jq '.claims |= map(select(.claim_id == "REPRO-LOCK-WITH"))' "$matrix_json" >"$matrix"
+  for mode in ci release; do
+    code=0
+    CLAIM_TO_PROOF_MATRIX_PATH="$matrix" \
+      CLAIM_TO_PROOF_MATRIX_ARTIFACT_ROOT="${out}/publication" \
+      "$gate_script" "$mode" >"${out}/${mode}.log" 2>"${out}/${mode}.err" || code=$?
+    report="$(sed -n 's/^claim_to_proof_matrix_gate_report=//p' "${out}/${mode}.log")"
+    if [[ -f "$report" ]] && jq -e --arg mode "$mode" --argjson exit_code "$code" \
+      --slurpfile manifest "$(dirname "$report")/manifest.json" \
+      --slurpfile contract "$(dirname "$report")/report.json" '
+      (if $mode == "release" then "fail" else "pass" end) as $expected
+      | .mode == $mode and .claim_count == 1 and .structural_failures == 0
+        and .events[0].freshness_status == "stale"
+        and .events[0].status == $expected and .verdict == $expected
+        and $manifest[0].status == $expected and $contract[0].status == $expected
+        and .failures == $exit_code and $contract[0].failure_count == $exit_code
+        and $exit_code == (if $mode == "release" then 1 else 0 end)
+    ' "$report" >/dev/null; then
+      record_pass "locked stale proof in $mode agrees with exit $code and saved verdict"
+    else
+      record_failure "unexpected $mode publication result (exit=$code, report=$report)"
+    fi
+  done
 }
 
 # bd-sde5e.2.3 (CEI-B.3): prove the gate requires a COMMITTED (git-tracked)
@@ -198,6 +228,7 @@ case "${1:-check}" in
       output_dir="${2:-$(mktemp -d "${TMPDIR:-/tmp}/claim-repro-lock-smoke.XXXXXX")}"
       run_smoke "$output_dir"
       run_committed_check "$output_dir"
+      run_publication_check "$output_dir"
       printf 'claim_to_proof_matrix_repro_lock_smoke_artifacts=%s\n' "$output_dir"
     fi
     ;;

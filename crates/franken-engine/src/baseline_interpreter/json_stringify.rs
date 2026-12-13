@@ -1217,12 +1217,14 @@ impl InterpreterCore {
                                         let Some(len) = obj.cached_dense_length else {
                                             break;
                                         };
-                                        let length_matches = match obj.properties.get_ordinary_int("length") {
-                                            Some(cur) => cur == i64::from(len),
-                                            None => {
-                                                len == 0 && !obj.properties.contains_key("length")
-                                            }
-                                        };
+                                        let length_matches =
+                                            match obj.properties.get_ordinary_int("length") {
+                                                Some(cur) => cur == i64::from(len),
+                                                None => {
+                                                    len == 0
+                                                        && !obj.properties.contains_key("length")
+                                                }
+                                            };
                                         if !length_matches {
                                             break;
                                         }
@@ -1262,61 +1264,64 @@ impl InterpreterCore {
                                                     return None;
                                                 }
                                                 let mut bound = 2usize; // "{}"
-                                                let mut check_entry = |k: &str, v: &Value| -> bool {
-                                                    if v.is_callable() {
-                                                        return false;
-                                                    }
-                                                    let val_bound = match v {
-                                                        Value::Undefined | Value::Symbol(_) => {
-                                                            return true;
+                                                let mut check_entry =
+                                                    |k: &str, v: &Value| -> bool {
+                                                        if v.is_callable() {
+                                                            return false;
                                                         }
-                                                        Value::Null | Value::Bool(_) => 5usize,
-                                                        Value::Int(_) | Value::Float(_) => 32usize,
-                                                        Value::Str(s)
-                                                            if s.is_well_formed()
-                                                                && s.concat_parts().nodes == 0 =>
-                                                        {
-                                                            let Some(text) = s.as_str() else {
-                                                                return false;
-                                                            };
-                                                            let Some(b) = text
-                                                                .len()
-                                                                .checked_mul(6)
-                                                                .and_then(|n| n.checked_add(2))
-                                                            else {
-                                                                return false;
-                                                            };
-                                                            b
-                                                        }
-                                                        _ => return false,
+                                                        let val_bound = match v {
+                                                            Value::Undefined | Value::Symbol(_) => {
+                                                                return true;
+                                                            }
+                                                            Value::Null | Value::Bool(_) => 5usize,
+                                                            Value::Int(_) | Value::Float(_) => {
+                                                                32usize
+                                                            }
+                                                            Value::Str(s)
+                                                                if s.is_well_formed()
+                                                                    && s.concat_parts().nodes
+                                                                        == 0 =>
+                                                            {
+                                                                let Some(text) = s.as_str() else {
+                                                                    return false;
+                                                                };
+                                                                let Some(b) = text
+                                                                    .len()
+                                                                    .checked_mul(6)
+                                                                    .and_then(|n| n.checked_add(2))
+                                                                else {
+                                                                    return false;
+                                                                };
+                                                                b
+                                                            }
+                                                            _ => return false,
+                                                        };
+                                                        let Some(key_bound) = k
+                                                            .len()
+                                                            .checked_mul(6)
+                                                            .and_then(|n| n.checked_add(4))
+                                                        else {
+                                                            return false;
+                                                        };
+                                                        let Some(next) = bound
+                                                            .checked_add(key_bound)
+                                                            .and_then(|n| n.checked_add(val_bound))
+                                                        else {
+                                                            return false;
+                                                        };
+                                                        bound = next;
+                                                        bound <= 4096
                                                     };
-                                                    let Some(key_bound) = k
-                                                        .len()
-                                                        .checked_mul(6)
-                                                        .and_then(|n| n.checked_add(4))
-                                                    else {
-                                                        return false;
+                                                let all_ok =
+                                                    match obj.properties.try_for_each_shaped_entry(
+                                                        |k, v| check_entry(k, &v),
+                                                    ) {
+                                                        Some(ok) => ok,
+                                                        None => obj
+                                                            .properties
+                                                            .iter()
+                                                            .all(|(k, v)| check_entry(k, v)),
                                                     };
-                                                    let Some(next) = bound
-                                                        .checked_add(key_bound)
-                                                        .and_then(|n| n.checked_add(val_bound))
-                                                    else {
-                                                        return false;
-                                                    };
-                                                    bound = next;
-                                                    bound <= 4096
-                                                };
-                                                let all_ok = match obj
-                                                    .properties
-                                                    .try_for_each_shaped_entry(|k, v| {
-                                                        check_entry(k, &v)
-                                                    }) {
-                                                    Some(ok) => ok,
-                                                    None => obj
-                                                        .properties
-                                                        .iter()
-                                                        .all(|(k, v)| check_entry(k, v)),
-                                                };
                                                 if all_ok
                                                     && out.len().checked_add(bound)?
                                                         <= max_string_size

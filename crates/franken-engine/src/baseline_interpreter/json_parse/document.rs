@@ -178,7 +178,9 @@ impl InterpreterCore {
                             let predicted_delta = self
                                 .heap
                                 .get(object.0 as usize)
-                                .and_then(|obj| obj.properties.predict_dense_push_delta(&value, false))
+                                .and_then(|obj| {
+                                    obj.properties.predict_dense_push_delta(&value, false)
+                                })
                                 .unwrap_or_else(|| {
                                     estimate_index_property_entry_bytes(
                                         idx,
@@ -219,10 +221,8 @@ impl InterpreterCore {
                             if self.memory_request_exceeds_budget(check_mem, max_mem) {
                                 return Ok(None);
                             }
-                            let Ok((old_bytes, new_bytes)) = self
-                                .heap
-                                .value
-                                .json_insert_plain_object_property(
+                            let Ok((old_bytes, new_bytes)) =
+                                self.heap.value.json_insert_plain_object_property(
                                     object.0 as usize,
                                     key,
                                     value,

@@ -143,7 +143,6 @@ use reflect_invocation::ReflectPropertyOperation;
 
 use frankenengine_core::object_model::{
     BaselineSymbolProperty, OrderedStringMap, SymbolId as CoreSymbolId, canonical_array_index,
-    static_length_key,
 };
 use frankenengine_extension_host::host_effect_journal::InMemoryHostEffectJournal;
 use frankenengine_extension_host::host_io::{
@@ -2852,6 +2851,12 @@ impl Float64 {
     /// Create a new Float64 from an f64.
     pub fn new(v: f64) -> Self {
         Self(v)
+    }
+
+    /// Return the underlying raw IEEE-754 `f64`.
+    #[inline]
+    pub const fn to_f64(self) -> f64 {
+        self.0
     }
 
     /// Check if this is NaN.
@@ -9785,16 +9790,14 @@ impl Heap {
         new_entry_bytes: u64,
         expected_slot: usize,
         to_shape_id: u32,
-    ) -> bool {
-        let Some(slot) = self
+    ) -> Option<(u64, u64)> {
+        let slot = self
             .chunks
             .get_mut(index / HEAP_CHUNK_SLOTS)
             .and_then(Option::as_mut)
             .and_then(|chunk| chunk.slots.get_mut(index % HEAP_CHUNK_SLOTS))
-            .and_then(Option::as_deref_mut)
-        else {
-            return false;
-        };
+            .and_then(Option::as_deref_mut)?;
+        let before_bytes = slot.object.properties.estimated_bytes();
         let next_shape = if to_shape_id != shape_ic::SHAPE_ID_UNVERIFIED {
             let inserted_slot = slot
                 .object
@@ -9809,15 +9812,25 @@ impl Heap {
             slot.object.properties.insert(key.to_string(), value);
             shape_ic::SHAPE_ID_UNVERIFIED
         };
+        let _ = new_entry_bytes;
+        let after_bytes = slot.object.properties.estimated_bytes();
         if !slot.dirty.get() {
-            let slot_bytes = slot.measured_bytes.get().saturating_add(new_entry_bytes);
+            let slot_bytes = slot
+                .measured_bytes
+                .get()
+                .saturating_sub(before_bytes)
+                .saturating_add(after_bytes);
             slot.measured_bytes.set(slot_bytes);
-            let total_bytes = self.measured_bytes.get().saturating_add(new_entry_bytes);
+            let total_bytes = self
+                .measured_bytes
+                .get()
+                .saturating_sub(before_bytes)
+                .saturating_add(after_bytes);
             self.measured_bytes.set(total_bytes);
         }
         slot.dense_moves_plain.set(None);
         slot.shape_id.set(next_shape);
-        true
+        Some((before_bytes, after_bytes))
     }
 
     /// Insert a brand-new well-formed own data property onto an existing plain
@@ -9883,16 +9896,13 @@ impl Heap {
         new_entry_bytes: u64,
         expected_slot: usize,
         to_shape_id: u32,
-    ) -> bool {
-        let Some(slot) = self
+    ) -> Option<(u64, u64)> {
+        let slot = self
             .chunks
             .get_mut(index / HEAP_CHUNK_SLOTS)
             .and_then(Option::as_mut)
             .and_then(|chunk| chunk.slots.get_mut(index % HEAP_CHUNK_SLOTS))
-            .and_then(Option::as_deref_mut)
-        else {
-            return false;
-        };
+            .and_then(Option::as_deref_mut)?;
         let before = slot.object.properties.estimated_bytes();
         let next_shape = if to_shape_id != shape_ic::SHAPE_ID_UNVERIFIED {
             let inserted_slot = slot
@@ -9928,7 +9938,7 @@ impl Heap {
         }
         slot.dense_moves_plain.set(None);
         slot.shape_id.set(next_shape);
-        true
+        Some((before, after))
     }
 
     /// Append a new element at `elem_index == cached_dense_length` on a plain
@@ -10166,7 +10176,11 @@ impl Heap {
             || slot.object.cached_dense_length != Some(expected_len)
             || slot.object.properties.has_exact_only_keys()
             || !slot.object.property_labels_exact_empty()
-            || slot.object.properties.get_index_value(expected_len).is_some()
+            || slot
+                .object
+                .properties
+                .get_index_value(expected_len)
+                .is_some()
             || !slot.object.property_attributes().is_none_or(|attrs| {
                 attrs.iter().all(|(k, attrs)| {
                     if k.as_str() == Some("length") {
@@ -10416,7 +10430,7 @@ impl Heap {
     /// object in Public context using `ShapeTransitionTree` (`8 B/prop`),
     /// returning the exact `(old_bytes, new_bytes)` delta.
     #[inline]
-    pub(super) fn json_insert_plain_object_property(
+    fn json_insert_plain_object_property(
         &mut self,
         index: usize,
         key: String,
@@ -20294,9 +20308,9 @@ mod core_math_and_registers;
 mod core_objects_and_descriptors;
 mod core_streams_and_ifc;
 mod crypto_signatures;
+mod dense_elems;
 mod lane_router;
 mod shape_ic;
-mod dense_elems;
 mod tagged_val;
 
 pub use dense_elems::{DenseElementKind, DenseElems, ObjectProperties, ShapeDescriptor};

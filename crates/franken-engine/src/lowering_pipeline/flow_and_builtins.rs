@@ -9311,7 +9311,7 @@ pub(super) fn lower_member_property_key_to_ir1(
     property: &Expression,
     computed: bool,
     ops: &mut Vec<Ir1Op>,
-    bindings: &mut Vec<ResolvedBinding>,
+    bindings: &mut LoweringBindings,
     binding_lookup: &mut BTreeMap<String, BindingId>,
     binding_index: &mut BindingId,
     root_scope_id: ScopeId,
@@ -19052,7 +19052,7 @@ pub(super) fn name_class_field_initializer(
 pub(super) fn try_lower_arrow_expression_to_ir1(
     expression: &Expression,
     ops: &mut Vec<Ir1Op>,
-    bindings: &mut Vec<ResolvedBinding>,
+    bindings: &mut LoweringBindings,
     binding_lookup: &mut BTreeMap<String, BindingId>,
     binding_index: &mut BindingId,
     root_scope_id: ScopeId,
@@ -19069,7 +19069,7 @@ pub(super) fn try_lower_arrow_expression_to_ir1(
     };
 
     let mut body_ops = Vec::new();
-    let mut body_bindings = Vec::new();
+    let mut body_bindings = LoweringBindings::default();
     let mut body_lookup = BTreeMap::new();
     seed_timers_module_alias_sentinels(&mut body_lookup, binding_lookup);
     seed_zlib_module_alias_sentinels(&mut body_lookup, binding_lookup);
@@ -19309,7 +19309,7 @@ pub(super) fn sequence_iife_operands(expression: &Expression) -> Option<&[Expres
 pub(super) fn try_lower_sequence_iife_to_ir1(
     expression: &Expression,
     ops: &mut Vec<Ir1Op>,
-    bindings: &mut Vec<ResolvedBinding>,
+    bindings: &mut LoweringBindings,
     binding_lookup: &mut BTreeMap<String, BindingId>,
     binding_index: &mut BindingId,
     root_scope_id: ScopeId,
@@ -19358,7 +19358,7 @@ pub(super) fn try_lower_sequence_iife_to_ir1(
 pub(super) fn try_lower_simple_binary_expression_to_ir1(
     expression: &Expression,
     ops: &mut Vec<Ir1Op>,
-    bindings: &mut Vec<ResolvedBinding>,
+    bindings: &mut LoweringBindings,
     binding_lookup: &mut BTreeMap<String, BindingId>,
     binding_index: &mut BindingId,
     root_scope_id: ScopeId,
@@ -19440,7 +19440,7 @@ pub(super) fn try_lower_simple_binary_expression_to_ir1(
 pub(super) fn try_lower_net_expression_to_ir1(
     expression: &Expression,
     ops: &mut Vec<Ir1Op>,
-    bindings: &mut Vec<ResolvedBinding>,
+    bindings: &mut LoweringBindings,
     binding_lookup: &mut BTreeMap<String, BindingId>,
     binding_index: &mut BindingId,
     root_scope_id: ScopeId,
@@ -19521,7 +19521,7 @@ pub(super) fn try_lower_net_expression_to_ir1(
 pub(super) fn try_lower_logical_expression_to_ir1(
     expression: &Expression,
     ops: &mut Vec<Ir1Op>,
-    bindings: &mut Vec<ResolvedBinding>,
+    bindings: &mut LoweringBindings,
     binding_lookup: &mut BTreeMap<String, BindingId>,
     binding_index: &mut BindingId,
     root_scope_id: ScopeId,
@@ -19645,7 +19645,7 @@ const MAX_SHORT_CIRCUIT_BRANCH_DEPTH: usize = 64;
 /// `do-while`, `?:`) directly into short-circuit branch jumps.
 pub(super) struct BranchLowerCtx<'a> {
     pub(super) ops: &'a mut Vec<Ir1Op>,
-    pub(super) bindings: &'a mut Vec<ResolvedBinding>,
+    pub(super) bindings: &'a mut LoweringBindings,
     pub(super) binding_lookup: &'a mut BTreeMap<String, BindingId>,
     pub(super) binding_index: &'a mut BindingId,
     pub(super) scope_id: ScopeId,
@@ -20124,7 +20124,7 @@ pub(super) struct ShadowedPrivateNames(Vec<(String, Option<BindingId>)>);
 pub(super) fn declare_class_private_names(
     body: &[crate::ast::MethodDefinition],
     ops: &mut Vec<Ir1Op>,
-    bindings: &mut Vec<ResolvedBinding>,
+    bindings: &mut LoweringBindings,
     binding_lookup: &mut BTreeMap<String, BindingId>,
     binding_index: &mut BindingId,
     scope_id: ScopeId,

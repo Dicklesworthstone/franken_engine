@@ -481,7 +481,7 @@ fn unshadowed_global_value(
 /// this deterministic bridge; `collect_free_vars` later connects it to the
 /// enclosing cell. Truly unresolved names never reach this helper.
 fn materialize_source_binding_id(
-    bindings: &mut Vec<ResolvedBinding>,
+    bindings: &mut LoweringBindings,
     binding_lookup: &mut BTreeMap<String, BindingId>,
     binding_index: &mut BindingId,
     scope_id: ScopeId,
@@ -1682,7 +1682,7 @@ fn lower_ir0_to_ir1_on_current_stack(
         });
     }
     typed_hostcall_guard.validate_sites(&ir0.tree.body)?;
-    let mut bindings = Vec::<ResolvedBinding>::with_capacity(estimated_bindings);
+    let mut bindings = LoweringBindings::with_capacity(estimated_bindings);
     let mut binding_lookup = BTreeMap::<String, BindingId>::new();
     if preserve_all_runtime_module_loads {
         binding_lookup.insert(PRESERVE_RUNTIME_MODULE_LOADS_SENTINEL.to_string(), 0);
@@ -2120,7 +2120,7 @@ fn lower_ir0_to_ir1_on_current_stack(
                 }
                 let alloc_import_binding =
                     |name: &str,
-                     bindings: &mut Vec<ResolvedBinding>,
+                     bindings: &mut LoweringBindings,
                      binding_lookup: &mut BTreeMap<String, BindingId>,
                      binding_index: &mut u32|
                      -> Result<BindingId, LoweringPipelineError> {
@@ -2137,7 +2137,7 @@ fn lower_ir0_to_ir1_on_current_stack(
 
                 let make_temp_binding =
                     |synthetic_import_index: &mut u32,
-                     bindings: &mut Vec<ResolvedBinding>,
+                     bindings: &mut LoweringBindings,
                      binding_lookup: &mut BTreeMap<String, BindingId>,
                      binding_index: &mut u32|
                      -> Result<BindingId, LoweringPipelineError> {
@@ -3006,7 +3006,7 @@ fn lower_ir0_to_ir1_on_current_stack(
         } else {
             root_scope_kind
         },
-        bindings,
+        bindings: bindings.ordered,
     });
     // bd-j8f7q: a bounded unit declares its import contract first, so the
     // contract is part of the IR (and runs before any effect of the unit).
@@ -4329,7 +4329,7 @@ fn parse_named_export_clause_bindings(clause: &str) -> Vec<(String, String)> {
 }
 
 fn alloc_pattern_primary_binding(
-    bindings: &mut Vec<ResolvedBinding>,
+    bindings: &mut LoweringBindings,
     binding_lookup: &mut BTreeMap<String, BindingId>,
     binding_index: &mut BindingId,
     scope_id: ScopeId,
@@ -4384,7 +4384,7 @@ struct PreparedDynamicNameStatus {
 
 fn prepare_destructuring_target_status(
     ops: &mut Vec<Ir1Op>,
-    bindings: &mut Vec<ResolvedBinding>,
+    bindings: &mut LoweringBindings,
     binding_lookup: &mut BTreeMap<String, BindingId>,
     binding_index: &mut BindingId,
     scope_id: ScopeId,
@@ -4492,7 +4492,7 @@ impl DestructuringIteratorScope {
     fn begin(
         source_bid: BindingId,
         ops: &mut Vec<Ir1Op>,
-        bindings: &mut Vec<ResolvedBinding>,
+        bindings: &mut LoweringBindings,
         binding_lookup: &mut BTreeMap<String, BindingId>,
         binding_index: &mut BindingId,
         scope_id: ScopeId,
@@ -4635,7 +4635,7 @@ impl DestructuringIteratorScope {
     fn rest(
         &self,
         ops: &mut Vec<Ir1Op>,
-        bindings: &mut Vec<ResolvedBinding>,
+        bindings: &mut LoweringBindings,
         binding_lookup: &mut BTreeMap<String, BindingId>,
         binding_index: &mut BindingId,
         scope_id: ScopeId,
@@ -4745,7 +4745,7 @@ fn lower_destructuring_to_ir1(
     pattern: &BindingPattern,
     source_bid: BindingId,
     ops: &mut Vec<Ir1Op>,
-    bindings: &mut Vec<ResolvedBinding>,
+    bindings: &mut LoweringBindings,
     binding_lookup: &mut BTreeMap<String, BindingId>,
     binding_index: &mut BindingId,
     scope_id: ScopeId,
@@ -5189,7 +5189,7 @@ fn lower_destructuring_assignment_element_to_ir1(
     value_ops: Vec<Ir1Op>,
     assignment_strictness: AssignmentStrictness,
     ops: &mut Vec<Ir1Op>,
-    bindings: &mut Vec<ResolvedBinding>,
+    bindings: &mut LoweringBindings,
     binding_lookup: &mut BTreeMap<String, BindingId>,
     binding_index: &mut BindingId,
     scope_id: ScopeId,
@@ -5418,7 +5418,7 @@ fn lower_array_assignment_pattern_to_ir1(
     source_bid: BindingId,
     assignment_strictness: AssignmentStrictness,
     ops: &mut Vec<Ir1Op>,
-    bindings: &mut Vec<ResolvedBinding>,
+    bindings: &mut LoweringBindings,
     binding_lookup: &mut BTreeMap<String, BindingId>,
     binding_index: &mut BindingId,
     scope_id: ScopeId,
@@ -5494,7 +5494,7 @@ fn lower_object_assignment_pattern_to_ir1(
     source_bid: BindingId,
     assignment_strictness: AssignmentStrictness,
     ops: &mut Vec<Ir1Op>,
-    bindings: &mut Vec<ResolvedBinding>,
+    bindings: &mut LoweringBindings,
     binding_lookup: &mut BTreeMap<String, BindingId>,
     binding_index: &mut BindingId,
     scope_id: ScopeId,
@@ -5684,7 +5684,7 @@ fn push_param_slot<'a>(
 
 fn allocate_destructure_param_bindings(
     destructure_params: &[(String, &BindingPattern)],
-    bindings: &mut Vec<ResolvedBinding>,
+    bindings: &mut LoweringBindings,
     binding_lookup: &mut BTreeMap<String, BindingId>,
     binding_index: &mut BindingId,
     scope_id: ScopeId,
@@ -5759,7 +5759,7 @@ fn lower_function_parameter_prologue(
     is_arrow: bool,
     outer_lookup: &BTreeMap<String, BindingId>,
     body_ops: &mut Vec<Ir1Op>,
-    body_bindings: &mut Vec<ResolvedBinding>,
+    body_bindings: &mut LoweringBindings,
     parameter_lookup: &BTreeMap<String, BindingId>,
     body_binding_index: &mut BindingId,
     body_scope: ScopeId,
@@ -5877,7 +5877,7 @@ fn rest_param_index_of(params: &[crate::ast::FunctionParam]) -> Option<u32> {
 fn lower_statement_to_ir1(
     statement: &Statement,
     ops: &mut Vec<Ir1Op>,
-    bindings: &mut Vec<ResolvedBinding>,
+    bindings: &mut LoweringBindings,
     binding_lookup: &mut BTreeMap<String, BindingId>,
     binding_index: &mut BindingId,
     scope_id: ScopeId,
@@ -6026,7 +6026,7 @@ fn nested_statement_scope(scope_id: ScopeId) -> ScopeId {
 fn lower_finalizer_body_isolated(
     finalizer: &BlockStatement,
     ops: &mut Vec<Ir1Op>,
-    bindings: &mut Vec<ResolvedBinding>,
+    bindings: &mut LoweringBindings,
     binding_lookup: &mut BTreeMap<String, BindingId>,
     binding_index: &mut BindingId,
     scope_id: ScopeId,
@@ -6065,7 +6065,7 @@ fn lower_finalizer_body_isolated(
 fn lower_statement_to_ir1_with_flow(
     statement: &Statement,
     ops: &mut Vec<Ir1Op>,
-    bindings: &mut Vec<ResolvedBinding>,
+    bindings: &mut LoweringBindings,
     binding_lookup: &mut BTreeMap<String, BindingId>,
     binding_index: &mut BindingId,
     scope_id: ScopeId,
@@ -8126,7 +8126,7 @@ fn lower_statement_to_ir1_with_flow(
             let estimated_body_ops = func.body.body.len().saturating_mul(2).max(8);
             let mut body_ops = Vec::with_capacity(estimated_body_ops);
             // H6.1 audit: function body variable declarations typically 5-50, using 32 as reasonable default
-            let mut body_bindings = Vec::with_capacity(32);
+            let mut body_bindings = LoweringBindings::with_capacity(32);
             let mut body_lookup = BTreeMap::new();
             // bd-suwvw: keep timers-module alias recognition working inside
             // this function body (sentinel keys only; see
@@ -8320,7 +8320,7 @@ fn lower_statement_to_ir1_with_flow(
                 .unwrap_or(8);
             let mut body_ops = Vec::with_capacity(estimated_body_ops);
             // H6.1 audit: constructor body variable declarations, using 32 as reasonable default
-            let mut body_bindings = Vec::with_capacity(32);
+            let mut body_bindings = LoweringBindings::with_capacity(32);
             let mut body_lookup = BTreeMap::new();
             // bd-suwvw: keep timers-module alias recognition working inside
             // this function body (sentinel keys only; see
@@ -8595,7 +8595,7 @@ fn lower_statement_to_ir1_with_flow(
                 }
                 let m_rest_param_index = rest_param_index_of(&method.params);
                 let mut m_body_ops = Vec::new();
-                let mut m_bindings = Vec::new();
+                let mut m_bindings = LoweringBindings::default();
                 let mut m_lookup = BTreeMap::new();
                 // bd-suwvw: see the body_lookup seeding above.
                 seed_timers_module_alias_sentinels(&mut m_lookup, binding_lookup);
@@ -8836,7 +8836,7 @@ fn lower_statement_to_ir1_with_flow(
 fn lower_switch_to_ir1(
     switch_stmt: &crate::ast::SwitchStatement,
     ops: &mut Vec<Ir1Op>,
-    bindings: &mut Vec<ResolvedBinding>,
+    bindings: &mut LoweringBindings,
     binding_lookup: &mut BTreeMap<String, BindingId>,
     binding_index: &mut BindingId,
     scope_id: ScopeId,
@@ -15743,8 +15743,61 @@ fn check_binding_conflict(existing_kind: BindingKind, new_kind: BindingKind) -> 
     }
 }
 
+/// The IR preserves declaration order, while conflict checks need the kind
+/// of a particular ID. A name reserved by the hoisting pass can still have
+/// no declaration. Scanning every earlier declaration to prove that absence
+/// made a flat list of n variables take n(n-1)/2 comparisons.
+#[derive(Default)]
+struct LoweringBindings {
+    ordered: Vec<ResolvedBinding>,
+    // In the usual case the ID is already the vector index. Only out-of-order
+    // declarations or removed forward references need a separate index.
+    by_id: Option<BTreeMap<BindingId, BindingKind>>,
+}
+
+impl LoweringBindings {
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            ordered: Vec::with_capacity(capacity),
+            by_id: None,
+        }
+    }
+
+    fn kind(&self, id: BindingId) -> Option<BindingKind> {
+        match &self.by_id {
+            None => self.ordered.get(id as usize).map(|binding| binding.kind),
+            Some(index) => index.get(&id).copied(),
+        }
+    }
+
+    fn index(&mut self) -> &mut BTreeMap<BindingId, BindingKind> {
+        self.by_id.get_or_insert_with(|| {
+            self.ordered
+                .iter()
+                .map(|binding| (binding.binding_id, binding.kind))
+                .collect()
+        })
+    }
+
+    fn push(&mut self, binding: ResolvedBinding) {
+        if self.by_id.is_some() || binding.binding_id as usize != self.ordered.len() {
+            // Preserve first-match behavior. Even an invalid duplicate must
+            // reach the ordinary IR1 uniqueness check in its original order.
+            self.index()
+                .entry(binding.binding_id)
+                .or_insert(binding.kind);
+        }
+        self.ordered.push(binding);
+    }
+
+    fn demote(&mut self, id: BindingId) {
+        self.index().remove(&id);
+        self.ordered.retain(|binding| binding.binding_id != id);
+    }
+}
+
 fn alloc_binding(
-    bindings: &mut Vec<ResolvedBinding>,
+    bindings: &mut LoweringBindings,
     binding_lookup: &mut BTreeMap<String, BindingId>,
     binding_index: &mut BindingId,
     scope: ScopeId,
@@ -15752,13 +15805,7 @@ fn alloc_binding(
     kind: BindingKind,
 ) -> Result<BindingId, SemanticError> {
     if let Some(existing_id) = binding_lookup.get(name) {
-        // Find existing binding to check its kind.
-        let existing_kind = bindings
-            .iter()
-            .find(|b| b.binding_id == *existing_id)
-            .map(|b| b.kind);
-
-        if let Some(existing_kind) = existing_kind {
+        if let Some(existing_kind) = bindings.kind(*existing_id) {
             match check_binding_conflict(existing_kind, kind) {
                 BindingConflict::None => {
                     // Legal re-declaration; reuse existing binding.
@@ -15814,7 +15861,7 @@ fn alloc_binding(
 fn demote_forward_ref_phantom(
     name: &str,
     ops: &[Ir1Op],
-    bindings: &mut Vec<ResolvedBinding>,
+    bindings: &mut LoweringBindings,
     binding_lookup: &BTreeMap<String, BindingId>,
 ) {
     let Some(&id) = binding_lookup.get(name) else {
@@ -15823,10 +15870,10 @@ fn demote_forward_ref_phantom(
     // Only a lexically-kinded placeholder can trigger the duplicate-let/const
     // conflict; a pure reservation has no `ResolvedBinding` entry and is already
     // claimable, while var/function/parameter bindings are handled elsewhere.
-    let is_lexical_placeholder = bindings
-        .iter()
-        .any(|b| b.binding_id == id && matches!(b.kind, BindingKind::Let | BindingKind::Const));
-    if !is_lexical_placeholder {
+    if !matches!(
+        bindings.kind(id),
+        Some(BindingKind::Let | BindingKind::Const)
+    ) {
         return;
     }
     // A real prior declaration of this id always emits a `StoreBinding` for its
@@ -15846,11 +15893,11 @@ fn demote_forward_ref_phantom(
     // Demote the placeholder to a pure reservation: drop its `ResolvedBinding`
     // (ids are unique per the IR1 scope-graph invariant, so there is at most
     // one) while keeping the reserved id in `binding_lookup`.
-    bindings.retain(|b| b.binding_id != id);
+    bindings.demote(id);
 }
 
 fn alloc_shadow_binding(
-    bindings: &mut Vec<ResolvedBinding>,
+    bindings: &mut LoweringBindings,
     binding_lookup: &mut BTreeMap<String, BindingId>,
     binding_index: &mut BindingId,
     scope: ScopeId,
@@ -15885,7 +15932,7 @@ fn append_free_var_capture(
     body_id: BindingId,
     names: &mut Vec<String>,
     ids: &mut Vec<BindingId>,
-    outer_bindings: &mut Vec<ResolvedBinding>,
+    outer_bindings: &mut LoweringBindings,
     outer_lookup: &mut BTreeMap<String, BindingId>,
     outer_binding_index: &mut BindingId,
     outer_scope: ScopeId,
@@ -15938,7 +15985,7 @@ fn append_free_var_capture(
 fn collect_free_vars(
     body_lookup: &BTreeMap<String, BindingId>,
     pre_lower_names: &BTreeSet<String>,
-    outer_bindings: &mut Vec<ResolvedBinding>,
+    outer_bindings: &mut LoweringBindings,
     outer_lookup: &mut BTreeMap<String, BindingId>,
     outer_binding_index: &mut BindingId,
     outer_scope: ScopeId,
@@ -15978,7 +16025,7 @@ fn append_parameter_prologue_captures(
     excluded_name: Option<&str>,
     names: &mut Vec<String>,
     ids: &mut Vec<BindingId>,
-    outer_bindings: &mut Vec<ResolvedBinding>,
+    outer_bindings: &mut LoweringBindings,
     outer_lookup: &mut BTreeMap<String, BindingId>,
     outer_binding_index: &mut BindingId,
     outer_scope: ScopeId,
@@ -16045,7 +16092,7 @@ fn collect_child_captured_locals(
 /// so the read throws a ReferenceError. The binding itself stays `var`, so a
 /// body `var a` still redeclares it.
 fn collect_function_local_lexical_bindings(
-    bindings: &[ResolvedBinding],
+    bindings: &LoweringBindings,
     free_var_ids: &[BindingId],
     runtime_global_loads: &[(String, BindingId)],
     destructure_params: &[(String, &BindingPattern)],
@@ -16067,6 +16114,7 @@ fn collect_function_local_lexical_bindings(
         .collect::<BTreeSet<_>>();
 
     bindings
+        .ordered
         .iter()
         .filter_map(|binding| {
             if is_internal_lowering_binding(&binding.name)
@@ -16142,7 +16190,7 @@ fn lower_super_member_assignment(
     right: &Expression,
     strict: bool,
     ops: &mut Vec<Ir1Op>,
-    bindings: &mut Vec<ResolvedBinding>,
+    bindings: &mut LoweringBindings,
     binding_lookup: &mut BTreeMap<String, BindingId>,
     binding_index: &mut BindingId,
     root_scope_id: ScopeId,
@@ -16150,7 +16198,7 @@ fn lower_super_member_assignment(
     span_table: &mut Ir1SpanCollector,
 ) -> Result<(), LoweringPipelineError> {
     let temporary = |purpose: &str,
-                     bindings: &mut Vec<ResolvedBinding>,
+                     bindings: &mut LoweringBindings,
                      binding_lookup: &mut BTreeMap<String, BindingId>,
                      binding_index: &mut BindingId| {
         alloc_internal_binding(
@@ -16614,7 +16662,7 @@ fn rewrite_unresolved_function_body_loads(
 }
 
 fn alloc_internal_binding(
-    bindings: &mut Vec<ResolvedBinding>,
+    bindings: &mut LoweringBindings,
     binding_lookup: &mut BTreeMap<String, BindingId>,
     binding_index: &mut BindingId,
     scope: ScopeId,
@@ -16738,7 +16786,7 @@ fn is_benign_process_shape_member(member: &str) -> bool {
 fn lower_typeof_operand_suppressing_ambient(
     argument: &Expression,
     ops: &mut Vec<Ir1Op>,
-    bindings: &mut Vec<ResolvedBinding>,
+    bindings: &mut LoweringBindings,
     binding_lookup: &mut BTreeMap<String, BindingId>,
     binding_index: &mut BindingId,
     root_scope_id: ScopeId,
@@ -16929,7 +16977,7 @@ fn lower_spread_apply_hostcall_to_ir1(
     leading_arguments: &[Expression],
     arguments: &[Expression],
     ops: &mut Vec<Ir1Op>,
-    bindings: &mut Vec<ResolvedBinding>,
+    bindings: &mut LoweringBindings,
     binding_lookup: &mut BTreeMap<String, BindingId>,
     binding_index: &mut BindingId,
     root_scope_id: ScopeId,
@@ -17320,7 +17368,7 @@ fn lower_console_call_to_ir1(
     capability: &str,
     arguments: &[Expression],
     ops: &mut Vec<Ir1Op>,
-    bindings: &mut Vec<ResolvedBinding>,
+    bindings: &mut LoweringBindings,
     binding_lookup: &mut BTreeMap<String, BindingId>,
     binding_index: &mut BindingId,
     root_scope_id: ScopeId,
@@ -17530,7 +17578,7 @@ fn lower_member_call_to_ir1(
     computed: bool,
     arguments: &[Expression],
     ops: &mut Vec<Ir1Op>,
-    bindings: &mut Vec<ResolvedBinding>,
+    bindings: &mut LoweringBindings,
     binding_lookup: &mut BTreeMap<String, BindingId>,
     binding_index: &mut BindingId,
     root_scope_id: ScopeId,
@@ -17625,7 +17673,7 @@ fn lower_member_spread_call_to_reflect_apply(
     computed: bool,
     arguments: &[Expression],
     ops: &mut Vec<Ir1Op>,
-    bindings: &mut Vec<ResolvedBinding>,
+    bindings: &mut LoweringBindings,
     binding_lookup: &mut BTreeMap<String, BindingId>,
     binding_index: &mut BindingId,
     root_scope_id: ScopeId,
@@ -17697,7 +17745,7 @@ fn lower_optional_member_spread_call_to_reflect_apply(
     computed: bool,
     arguments: &[Expression],
     ops: &mut Vec<Ir1Op>,
-    bindings: &mut Vec<ResolvedBinding>,
+    bindings: &mut LoweringBindings,
     binding_lookup: &mut BTreeMap<String, BindingId>,
     binding_index: &mut BindingId,
     root_scope_id: ScopeId,
@@ -17852,7 +17900,7 @@ fn try_lower_optional_chain_to_ir1(
     expression: &Expression,
     delete_last: bool,
     ops: &mut Vec<Ir1Op>,
-    bindings: &mut Vec<ResolvedBinding>,
+    bindings: &mut LoweringBindings,
     binding_lookup: &mut BTreeMap<String, BindingId>,
     binding_index: &mut BindingId,
     root_scope_id: ScopeId,
@@ -18150,7 +18198,7 @@ fn try_lower_optional_chain_to_ir1(
 
 struct PostfixChainLowerCtx<'a> {
     ops: &'a mut Vec<Ir1Op>,
-    bindings: &'a mut Vec<ResolvedBinding>,
+    bindings: &'a mut LoweringBindings,
     binding_lookup: &'a mut BTreeMap<String, BindingId>,
     binding_index: &'a mut BindingId,
     root_scope_id: ScopeId,
@@ -18620,7 +18668,7 @@ fn try_lower_postfix_chain_to_ir1(
 fn lower_expression_to_ir1(
     expression: &Expression,
     ops: &mut Vec<Ir1Op>,
-    bindings: &mut Vec<ResolvedBinding>,
+    bindings: &mut LoweringBindings,
     binding_lookup: &mut BTreeMap<String, BindingId>,
     binding_index: &mut BindingId,
     root_scope_id: ScopeId,
@@ -18815,7 +18863,7 @@ fn try_lower_environment_read_to_ir1(
 fn lower_expression_to_ir1_inner(
     expression: &Expression,
     ops: &mut Vec<Ir1Op>,
-    bindings: &mut Vec<ResolvedBinding>,
+    bindings: &mut LoweringBindings,
     binding_lookup: &mut BTreeMap<String, BindingId>,
     binding_index: &mut BindingId,
     root_scope_id: ScopeId,
@@ -23105,7 +23153,7 @@ fn lower_expression_to_ir1_inner(
         } => {
             // Same as ArrowFunction but with a BlockStatement body and optional name.
             let mut body_ops = Vec::new();
-            let mut body_bindings = Vec::new();
+            let mut body_bindings = LoweringBindings::default();
             let mut body_lookup = BTreeMap::new();
             // bd-suwvw: keep timers-module alias recognition working inside
             // this function body (sentinel keys only; see
@@ -23728,7 +23776,7 @@ fn lower_expression_to_ir1_inner(
             }
             let rest_param_index = constructor.and_then(|c| rest_param_index_of(&c.params));
             let mut body_ops = Vec::new();
-            let mut body_bindings = Vec::new();
+            let mut body_bindings = LoweringBindings::default();
             let mut body_lookup = BTreeMap::new();
             // bd-suwvw: keep timers-module alias recognition working inside
             // this function body (sentinel keys only; see
@@ -24005,7 +24053,7 @@ fn lower_expression_to_ir1_inner(
                 }
                 let m_rest_param_index = rest_param_index_of(&method.params);
                 let mut m_body_ops = Vec::new();
-                let mut m_bindings = Vec::new();
+                let mut m_bindings = LoweringBindings::default();
                 let mut m_lookup = BTreeMap::new();
                 // bd-suwvw: see the body_lookup seeding above.
                 seed_timers_module_alias_sentinels(&mut m_lookup, binding_lookup);

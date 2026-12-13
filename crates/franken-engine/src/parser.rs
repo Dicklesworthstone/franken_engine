@@ -2003,8 +2003,13 @@ impl CanonicalEs2020Parser {
     where
         I: ParserInput,
     {
-        let (result, _event_ir) = self.parse_with_event_ir(input, goal, options);
-        result
+        let source = input.into_source()?;
+        // Callers requesting a tree never observe the per-statement event
+        // hashes. Keep the same parser, source label, budget and stack as
+        // parse_with_event_ir without materializing a second representation.
+        with_provisioned_parse_stack(options, || {
+            parse_source(&source.text, &source.label, goal, options)
+        })
     }
 
     /// Preserve immutable source ranges for the authenticated runtime factory.
@@ -2019,8 +2024,10 @@ impl CanonicalEs2020Parser {
     where
         I: ParserInput,
     {
-        self.parse_with_event_ir_and_native_sources(input, goal, options, true)
-            .0
+        let source = input.into_source()?;
+        with_provisioned_parse_stack(options, || {
+            parse_source_with_native_sources(&source.text, &source.label, goal, options, true)
+        })
     }
 
     /// Parse input while emitting a deterministic Parse Event IR stream.
@@ -2036,30 +2043,11 @@ impl CanonicalEs2020Parser {
     where
         I: ParserInput,
     {
-        self.parse_with_event_ir_and_native_sources(input, goal, options, false)
-    }
-
-    fn parse_with_event_ir_and_native_sources<I>(
-        &self,
-        input: I,
-        goal: ParseGoal,
-        options: &ParserOptions,
-        retain_native_sources: bool,
-    ) -> (ParseResult<SyntaxTree>, ParseEventIr)
-    where
-        I: ParserInput,
-    {
         match input.into_source() {
             // bd-rucba: tree parse AND event-IR construction both recurse over
             // the tree, so run them together on one budget-provisioned stack.
             Ok(source) => with_provisioned_parse_stack(options, || {
-                match parse_source_with_native_sources(
-                    &source.text,
-                    &source.label,
-                    goal,
-                    options,
-                    retain_native_sources,
-                ) {
+                match parse_source(&source.text, &source.label, goal, options) {
                     Ok(tree) => {
                         let event_ir = ParseEventIr::from_parse_source(
                             &tree,

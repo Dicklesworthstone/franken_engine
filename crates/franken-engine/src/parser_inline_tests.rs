@@ -4,6 +4,52 @@ use std::io::Cursor;
 use super::*;
 
 #[test]
+fn tree_only_parsing_preserves_labels_spans_errors_and_event_provenance() {
+    let parser = CanonicalEs2020Parser;
+    let options = ParserOptions::default();
+    for (goal, text) in [
+        (ParseGoal::Script, "var café = 1;\r\ncafé += 2;"),
+        (ParseGoal::Module, "import 'pkg'; export default 42;"),
+    ] {
+        let input = ParserSource {
+            text: text.into(),
+            label: "real/μ.js".into(),
+        };
+        let direct = parser
+            .parse_with_options(input.clone(), goal, &options)
+            .unwrap();
+        let (witnessed, ir) = parser.parse_with_event_ir(input, goal, &options);
+        assert_eq!(direct, witnessed.unwrap());
+        assert_eq!(direct.goal, goal);
+        assert_eq!(direct.body.len(), 2);
+        assert_eq!(ir.events.len(), 4);
+        assert!(ir.events.iter().all(|e| e.source_label == "real/μ.js"));
+        assert_eq!(ir.events[1].span.as_ref(), Some(direct.body[0].span()));
+        assert_eq!(ir.events[2].span.as_ref(), Some(direct.body[1].span()));
+        assert_eq!(ir.events[3].kind, ParseEventKind::ParseCompleted);
+    }
+
+    for (bytes, limit, code) in [
+        (&b"/*"[..], 16, ParseErrorCode::InvalidSyntax),
+        (b"\xFF", 16, ParseErrorCode::InvalidUtf8),
+        (b"foo;", 3, ParseErrorCode::BudgetExceeded),
+        (b"", 16, ParseErrorCode::EmptySource),
+    ] {
+        let mut options = ParserOptions::default();
+        options.budget.max_source_bytes = limit;
+        let input = || StreamInput::new(Cursor::new(bytes), "stream.js");
+        let direct = parser
+            .parse_with_options(input(), ParseGoal::Script, &options)
+            .unwrap_err();
+        let (witnessed, ir) = parser.parse_with_event_ir(input(), ParseGoal::Script, &options);
+        assert_eq!(direct, witnessed.unwrap_err());
+        assert_eq!(direct.source_label, "stream.js");
+        assert_eq!(direct.code, code);
+        assert_eq!(ir.events.last().unwrap().kind, ParseEventKind::ParseFailed);
+    }
+}
+
+#[test]
 fn native_runtime_source_ranges_preserve_public_policy_and_parse_budgets() {
     fn method_source(tree: &SyntaxTree) -> Option<&str> {
         tree.body.iter().find_map(|statement| {

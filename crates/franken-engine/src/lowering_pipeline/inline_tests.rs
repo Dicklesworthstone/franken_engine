@@ -3956,6 +3956,99 @@ fn alien2_ir3_output_is_byte_identical_golden() {
 }
 
 #[test]
+fn lowering_bindings_preserve_hoisted_ids_and_sparse_declaration_order() {
+    let scope = ScopeId { depth: 0, index: 0 };
+    let mut bindings = LoweringBindings::default();
+    let mut lookup = BTreeMap::new();
+    let mut next = 0;
+    for name in ["x", "y", "z"] {
+        reserve_binding_id(&mut lookup, &mut next, name);
+    }
+    let mut declare = |bindings: &mut LoweringBindings, name: &str, kind| {
+        alloc_binding(bindings, &mut lookup, &mut next, scope, name, kind)
+    };
+    assert_eq!(declare(&mut bindings, "x", BindingKind::Var).unwrap(), 0);
+    assert_eq!(bindings.kind(1), None);
+    assert_eq!(declare(&mut bindings, "z", BindingKind::Const).unwrap(), 2);
+    assert_eq!(bindings.kind(1), None);
+    assert_eq!(declare(&mut bindings, "y", BindingKind::Var).unwrap(), 1);
+    assert_eq!(declare(&mut bindings, "x", BindingKind::Var).unwrap(), 0);
+    assert_eq!(
+        declare(&mut bindings, "z", BindingKind::Var)
+            .unwrap_err()
+            .code,
+        SemanticErrorCode::LexicalConflictsWithVar
+    );
+    assert_eq!(
+        bindings
+            .ordered
+            .iter()
+            .map(|b| b.binding_id)
+            .collect::<Vec<_>>(),
+        [0, 2, 1]
+    );
+    assert_eq!(next, 3);
+}
+
+#[test]
+fn lowering_bindings_reclaim_forward_reference_without_losing_real_declarations() {
+    let scope = ScopeId { depth: 0, index: 0 };
+    let mut bindings = LoweringBindings::default();
+    let mut lookup = BTreeMap::new();
+    let mut next = 0;
+    for name in ["first", "second"] {
+        alloc_binding(
+            &mut bindings,
+            &mut lookup,
+            &mut next,
+            scope,
+            name,
+            BindingKind::Let,
+        )
+        .unwrap();
+    }
+    let ops = [Ir1Op::StoreBinding { binding_id: 1 }];
+    demote_forward_ref_phantom("first", &ops, &mut bindings, &lookup);
+    demote_forward_ref_phantom("second", &ops, &mut bindings, &lookup);
+    assert_eq!(bindings.kind(0), None);
+    assert_eq!(bindings.kind(1), Some(BindingKind::Let));
+    let id = alloc_binding(
+        &mut bindings,
+        &mut lookup,
+        &mut next,
+        scope,
+        "first",
+        BindingKind::Const,
+    )
+    .unwrap();
+    assert_eq!(id, 0);
+    assert_eq!(bindings.kind(0), Some(BindingKind::Const));
+    assert_eq!(bindings.ordered[0].name, "second");
+    assert_eq!(bindings.ordered[1].name, "first");
+    assert_eq!(bindings.kind(BindingId::MAX), None);
+}
+
+#[test]
+fn lowering_bindings_handle_a_long_flat_script_and_legal_redeclarations() {
+    use std::fmt::Write as _;
+    let mut source = String::new();
+    for i in 0..1024 {
+        writeln!(source, "var v{i};").unwrap();
+    }
+    source.push_str("var v0 = 21; var v1023 = 21; v0 + v1023;");
+    let tree = crate::parser_api_stability::parse_script(&source).unwrap();
+    let ir0 = Ir0Module::from_syntax_tree(tree, "declarations.js");
+    let lowered = lower_ir0_to_ir1(&ir0).unwrap();
+    let declarations = &lowered.module.scopes[0].bindings;
+    assert_eq!(declarations.len(), 1024);
+    for (i, binding) in declarations.iter().enumerate() {
+        assert_eq!(binding.binding_id as usize, i);
+        assert_eq!(binding.name, format!("v{i}"));
+        assert_eq!(binding.kind, BindingKind::Var);
+    }
+}
+
+#[test]
 fn empty_ir0_body_fails_deterministically() {
     let tree = SyntaxTree {
         goal: ParseGoal::Script,

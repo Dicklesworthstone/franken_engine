@@ -3402,27 +3402,9 @@ fn reserve_hoisted_var_bindings(
     declared
 }
 
-fn source_lexical_marker_snapshot(
-    binding_lookup: &BTreeMap<String, BindingId>,
-) -> BTreeSet<String> {
-    binding_lookup
-        .keys()
-        .filter(|name| name.starts_with(LEXICAL_BINDING_SENTINEL_PREFIX))
-        .cloned()
-        .collect()
-}
-
-fn restore_source_lexical_markers(
-    binding_lookup: &mut BTreeMap<String, BindingId>,
-    snapshot: &BTreeSet<String>,
-) {
-    binding_lookup.retain(|name, _| {
-        !name.starts_with(LEXICAL_BINDING_SENTINEL_PREFIX) || snapshot.contains(name)
-    });
-}
-
 fn reserve_and_mark_source_scope_bindings(
     statements: &[Statement],
+    bindings: &mut LoweringBindings,
     binding_lookup: &mut BTreeMap<String, BindingId>,
     binding_index: &mut BindingId,
 ) {
@@ -3437,7 +3419,7 @@ fn reserve_and_mark_source_scope_bindings(
     suppress_child_process_module_sentinels(binding_lookup, &lexical_names);
     suppress_events_module_sentinels(binding_lookup, &lexical_names);
     for name in reserve_root_scope_bindings(statements, binding_lookup, binding_index) {
-        binding_lookup.insert(lexical_binding_sentinel(&name), 0);
+        bindings.set_scope_marker(binding_lookup, lexical_binding_sentinel(&name));
         let binding_id = *binding_lookup
             .get(&name)
             .expect("reserved source binding must have an exact id");
@@ -3453,6 +3435,7 @@ fn reserve_and_mark_source_scope_bindings(
 
 fn mark_pre_reserved_source_scope_bindings(
     statements: &[Statement],
+    bindings: &mut LoweringBindings,
     binding_lookup: &mut BTreeMap<String, BindingId>,
     binding_index: &mut BindingId,
 ) {
@@ -3464,7 +3447,7 @@ fn mark_pre_reserved_source_scope_bindings(
     suppress_child_process_module_sentinels(binding_lookup, &reserved);
     suppress_events_module_sentinels(binding_lookup, &reserved);
     for name in reserved {
-        binding_lookup.insert(lexical_binding_sentinel(&name), 0);
+        bindings.set_scope_marker(binding_lookup, lexical_binding_sentinel(&name));
         let binding_id = *binding_lookup
             .get(&name)
             .expect("reserved source binding must have an exact id");
@@ -6035,11 +6018,16 @@ fn lower_finalizer_body_isolated(
     control_flow: ControlFlowTargets,
     label_ctx: &LabelContext,
 ) -> Result<(), LoweringPipelineError> {
-    let lexical_marker_snapshot = source_lexical_marker_snapshot(binding_lookup);
+    bindings.enter_source_scope();
     let mut lexical_names = BTreeSet::new();
     collect_finalizer_lexical_names(&finalizer.body, &mut lexical_names);
     let saved = binding_entry_snapshot(binding_lookup, &lexical_names);
-    reserve_and_mark_source_scope_bindings(&finalizer.body, binding_lookup, binding_index);
+    reserve_and_mark_source_scope_bindings(
+        &finalizer.body,
+        bindings,
+        binding_lookup,
+        binding_index,
+    );
     emit_fresh_block_bindings(&finalizer.body, ops, binding_lookup, control_flow);
     let inner_scope = nested_statement_scope(scope_id);
     for inner in hoisted_statement_order(&finalizer.body) {
@@ -6057,7 +6045,7 @@ fn lower_finalizer_body_isolated(
         )?;
     }
     restore_binding_entries(binding_lookup, saved);
-    restore_source_lexical_markers(binding_lookup, &lexical_marker_snapshot);
+    bindings.leave_source_scope(binding_lookup);
     Ok(())
 }
 
@@ -6138,7 +6126,7 @@ fn lower_statement_to_ir1_with_flow(
             }
             for d in &vd.declarations {
                 for name in d.pattern.binding_names() {
-                    binding_lookup.insert(lexical_binding_sentinel(name), 0);
+                    bindings.set_scope_marker(binding_lookup, lexical_binding_sentinel(name));
                 }
                 // bd-8enww.4.3 (YTBG-D3): a `let`/`const` name read earlier in
                 // this scope created a read-only forward-reference placeholder
@@ -6281,12 +6269,16 @@ fn lower_statement_to_ir1_with_flow(
                 if let Some(init) = &d.initializer {
                     if expr_is_global_object_ref(init, binding_lookup) {
                         if let BindingPattern::Identifier(alias) = &d.pattern {
-                            binding_lookup.insert(global_object_alias_sentinel(alias), 0);
+                            bindings.set_scope_marker(
+                                binding_lookup,
+                                global_object_alias_sentinel(alias),
+                            );
                         } else {
                             check_global_object_destructuring_pattern(
                                 &d.pattern,
                                 scope_id,
                                 Some(d.span),
+                                bindings,
                                 binding_lookup,
                             )?;
                         }
@@ -6295,7 +6287,10 @@ fn lower_statement_to_ir1_with_flow(
                         VariableDeclarationKind::Let | VariableDeclarationKind::Const
                     ) && let BindingPattern::Identifier(alias) = &d.pattern
                     {
-                        binding_lookup.remove(&global_object_alias_sentinel(alias));
+                        bindings.remove_scope_marker(
+                            binding_lookup,
+                            global_object_alias_sentinel(alias),
+                        );
                     }
                     // bd-1xl17.a: when `<id> = require('fs')` aliases the fs module
                     // AND the alias was confirmed at pre-scan (used as an fs host
@@ -6538,10 +6533,15 @@ fn lower_statement_to_ir1_with_flow(
             }
         }
         Statement::Block(block) => {
-            let lexical_marker_snapshot = source_lexical_marker_snapshot(binding_lookup);
+            bindings.enter_source_scope();
             let lexical_names = direct_lexical_binding_names(&block.body);
             let lexical_binding_snapshot = binding_entry_snapshot(binding_lookup, &lexical_names);
-            reserve_and_mark_source_scope_bindings(&block.body, binding_lookup, binding_index);
+            reserve_and_mark_source_scope_bindings(
+                &block.body,
+                bindings,
+                binding_lookup,
+                binding_index,
+            );
             emit_fresh_block_bindings(&block.body, ops, binding_lookup, control_flow);
             // ES2020 13.2.14 BlockDeclarationInstantiation creates a block's
             // function objects on entry, so a call that precedes the
@@ -6562,7 +6562,7 @@ fn lower_statement_to_ir1_with_flow(
                 )?;
             }
             restore_binding_entries(binding_lookup, lexical_binding_snapshot);
-            restore_source_lexical_markers(binding_lookup, &lexical_marker_snapshot);
+            bindings.leave_source_scope(binding_lookup);
         }
         Statement::If(if_stmt) => {
             // bd-9vouw.486: short-circuit boolean conditions (`&&`, `||`, `!`,
@@ -6620,7 +6620,7 @@ fn lower_statement_to_ir1_with_flow(
             ops.push(Ir1Op::Label { id: end_label });
         }
         Statement::For(for_stmt) => {
-            let lexical_marker_snapshot = source_lexical_marker_snapshot(binding_lookup);
+            bindings.enter_source_scope();
             let lexical_names = for_stmt
                 .init
                 .as_deref()
@@ -6630,6 +6630,7 @@ fn lower_statement_to_ir1_with_flow(
             if let Some(initializer) = for_stmt.init.as_deref() {
                 reserve_and_mark_source_scope_bindings(
                     std::slice::from_ref(initializer),
+                    bindings,
                     binding_lookup,
                     binding_index,
                 );
@@ -6755,7 +6756,7 @@ fn lower_statement_to_ir1_with_flow(
             }
             ops.push(Ir1Op::Label { id: end_label });
             restore_binding_entries(binding_lookup, lexical_binding_snapshot);
-            restore_source_lexical_markers(binding_lookup, &lexical_marker_snapshot);
+            bindings.leave_source_scope(binding_lookup);
         }
         Statement::ForIn(for_in_stmt) => {
             // Lowering: for (let k in obj) { body }
@@ -6769,7 +6770,7 @@ fn lower_statement_to_ir1_with_flow(
             //   8. Jump → loop_label
             //   9. end_label:
             //  10. IteratorClose (break path wired through control_flow)
-            let lexical_marker_snapshot = source_lexical_marker_snapshot(binding_lookup);
+            bindings.enter_source_scope();
             let lexical_names = if matches!(
                 for_in_stmt.binding_kind,
                 Some(VariableDeclarationKind::Let | VariableDeclarationKind::Const)
@@ -6797,7 +6798,7 @@ fn lower_statement_to_ir1_with_flow(
                     } else {
                         reserve_fresh_binding_id(binding_lookup, binding_index, name)
                     };
-                    binding_lookup.insert(lexical_binding_sentinel(name), 0);
+                    bindings.set_scope_marker(binding_lookup, lexical_binding_sentinel(name));
                     binding_lookup.insert(capture_origin_sentinel(name), binding_id);
                 }
             }
@@ -6981,7 +6982,7 @@ fn lower_statement_to_ir1_with_flow(
             });
             ops.push(Ir1Op::Label { id: end_label });
             restore_binding_entries(binding_lookup, lexical_binding_snapshot);
-            restore_source_lexical_markers(binding_lookup, &lexical_marker_snapshot);
+            bindings.leave_source_scope(binding_lookup);
         }
         Statement::ForOf(for_of_stmt) => {
             // Lowering: for (let v of iterable) { body }
@@ -6994,7 +6995,7 @@ fn lower_statement_to_ir1_with_flow(
             //   7. body (break path calls IteratorClose)
             //   8. Jump → loop_label
             //   9. end_label:
-            let lexical_marker_snapshot = source_lexical_marker_snapshot(binding_lookup);
+            bindings.enter_source_scope();
             let lexical_names = if matches!(
                 for_of_stmt.binding_kind,
                 Some(VariableDeclarationKind::Let | VariableDeclarationKind::Const)
@@ -7022,7 +7023,7 @@ fn lower_statement_to_ir1_with_flow(
                     } else {
                         reserve_fresh_binding_id(binding_lookup, binding_index, name)
                     };
-                    binding_lookup.insert(lexical_binding_sentinel(name), 0);
+                    bindings.set_scope_marker(binding_lookup, lexical_binding_sentinel(name));
                     binding_lookup.insert(capture_origin_sentinel(name), binding_id);
                 }
             }
@@ -7367,7 +7368,7 @@ fn lower_statement_to_ir1_with_flow(
             ops.push(Ir1Op::EndFinally);
             ops.push(Ir1Op::Label { id: end_label });
             restore_binding_entries(binding_lookup, lexical_binding_snapshot);
-            restore_source_lexical_markers(binding_lookup, &lexical_marker_snapshot);
+            bindings.leave_source_scope(binding_lookup);
         }
         Statement::With(with_stmt) => {
             // `with_statement::rewrite_with_statements` removed every `with`
@@ -7591,10 +7592,15 @@ fn lower_statement_to_ir1_with_flow(
             } else {
                 finally_label.unwrap_or_else(|| alloc_label(label_counter))
             };
-            let try_lexical_marker_snapshot = source_lexical_marker_snapshot(binding_lookup);
+            bindings.enter_source_scope();
             let try_lexical_names = direct_lexical_binding_names(&tc.block.body);
             let try_binding_snapshot = binding_entry_snapshot(binding_lookup, &try_lexical_names);
-            reserve_and_mark_source_scope_bindings(&tc.block.body, binding_lookup, binding_index);
+            reserve_and_mark_source_scope_bindings(
+                &tc.block.body,
+                bindings,
+                binding_lookup,
+                binding_index,
+            );
             ops.push(Ir1Op::BeginTry {
                 catch_label,
                 finally_label,
@@ -7616,7 +7622,7 @@ fn lower_statement_to_ir1_with_flow(
                 )?;
             }
             restore_binding_entries(binding_lookup, try_binding_snapshot);
-            restore_source_lexical_markers(binding_lookup, &try_lexical_marker_snapshot);
+            bindings.leave_source_scope(binding_lookup);
             let has_try_abrupt_exit_forwarders = !try_break_finally_forwarders.is_empty()
                 || !try_continue_finally_forwarders.is_empty();
             let normal_try_complete_label =
@@ -7699,8 +7705,7 @@ fn lower_statement_to_ir1_with_flow(
                     });
                 }
                 if let Some(handler) = &tc.handler {
-                    let catch_lexical_marker_snapshot =
-                        source_lexical_marker_snapshot(binding_lookup);
+                    bindings.enter_source_scope();
                     let mut catch_lexical_names = direct_lexical_binding_names(&handler.body.body);
                     if let Some(parameter) = &handler.parameter {
                         catch_lexical_names.insert(parameter.clone());
@@ -7715,6 +7720,7 @@ fn lower_statement_to_ir1_with_flow(
                     suppress_events_module_sentinels(binding_lookup, &catch_lexical_names);
                     reserve_and_mark_source_scope_bindings(
                         &handler.body.body,
+                        bindings,
                         binding_lookup,
                         binding_index,
                     );
@@ -7725,7 +7731,7 @@ fn lower_statement_to_ir1_with_flow(
                         control_flow,
                     );
                     if let Some(param) = &handler.parameter {
-                        binding_lookup.insert(lexical_binding_sentinel(param), 0);
+                        bindings.set_scope_marker(binding_lookup, lexical_binding_sentinel(param));
                         // ES2020 B.3.5: a `var` of a simple catch parameter's
                         // name in the catch block is no early error, and its
                         // initializer assigns the parameter
@@ -7781,7 +7787,7 @@ fn lower_statement_to_ir1_with_flow(
                         )?;
                     }
                     restore_binding_entries(binding_lookup, catch_binding_snapshot);
-                    restore_source_lexical_markers(binding_lookup, &catch_lexical_marker_snapshot);
+                    bindings.leave_source_scope(binding_lookup);
                 }
                 if catch_requires_finally_guard {
                     let has_catch_finally_forwarders = !catch_break_finally_forwarders.is_empty()
@@ -8091,7 +8097,7 @@ fn lower_statement_to_ir1_with_flow(
         }
         Statement::FunctionDeclaration(func) => {
             if let Some(source_name) = &func.name {
-                binding_lookup.insert(lexical_binding_sentinel(source_name), 0);
+                bindings.set_scope_marker(binding_lookup, lexical_binding_sentinel(source_name));
             }
             let name = func.name.clone().unwrap_or_else(|| "anonymous".to_string());
             let bid = alloc_binding(
@@ -8287,7 +8293,7 @@ fn lower_statement_to_ir1_with_flow(
         }
         Statement::ClassDeclaration(cls) => {
             if let Some(source_name) = &cls.name {
-                binding_lookup.insert(lexical_binding_sentinel(source_name), 0);
+                bindings.set_scope_marker(binding_lookup, lexical_binding_sentinel(source_name));
             }
             let private_names = declare_class_private_names(
                 &cls.body,
@@ -8855,7 +8861,7 @@ fn lower_switch_to_ir1(
         label_counter,
         span_table,
     )?;
-    let lexical_marker_snapshot = source_lexical_marker_snapshot(binding_lookup);
+    bindings.enter_source_scope();
     let mut lexical_names = BTreeSet::new();
     for case in &switch_stmt.cases {
         lexical_names.extend(direct_lexical_binding_names(&case.consequent));
@@ -8869,11 +8875,16 @@ fn lower_switch_to_ir1(
     suppress_events_module_sentinels(binding_lookup, &lexical_names);
     for name in &lexical_names {
         let binding_id = reserve_fresh_binding_id(binding_lookup, binding_index, name);
-        binding_lookup.insert(lexical_binding_sentinel(name), 0);
+        bindings.set_scope_marker(binding_lookup, lexical_binding_sentinel(name));
         binding_lookup.insert(capture_origin_sentinel(name), binding_id);
     }
     for case in &switch_stmt.cases {
-        mark_pre_reserved_source_scope_bindings(&case.consequent, binding_lookup, binding_index);
+        mark_pre_reserved_source_scope_bindings(
+            &case.consequent,
+            bindings,
+            binding_lookup,
+            binding_index,
+        );
     }
     let discriminant_binding_name =
         make_internal_binding_name("switch_discriminant", *binding_index);
@@ -9002,7 +9013,7 @@ fn lower_switch_to_ir1(
 
     ops.push(Ir1Op::Label { id: end_label });
     restore_binding_entries(binding_lookup, lexical_binding_snapshot);
-    restore_source_lexical_markers(binding_lookup, &lexical_marker_snapshot);
+    bindings.leave_source_scope(binding_lookup);
     Ok(())
 }
 
@@ -15753,13 +15764,66 @@ struct LoweringBindings {
     // In the usual case the ID is already the vector index. Only out-of-order
     // declarations or removed forward references need a separate index.
     by_id: Option<BTreeMap<BindingId, BindingKind>>,
+    // Key -> membership before the first change in this scope. Top-level
+    // and fresh-function setup need no log. Temporary class name shadows
+    // have their own save/restore pairs.
+    scope_markers: Vec<BTreeMap<String, bool>>,
 }
 
 impl LoweringBindings {
     fn with_capacity(capacity: usize) -> Self {
         Self {
             ordered: Vec::with_capacity(capacity),
-            by_id: None,
+            ..Self::default()
+        }
+    }
+
+    fn enter_source_scope(&mut self) {
+        self.scope_markers.push(BTreeMap::new());
+    }
+
+    fn set_scope_marker(&mut self, lookup: &mut BTreeMap<String, BindingId>, key: String) {
+        use std::collections::btree_map::Entry;
+
+        debug_assert!(key.starts_with(LEXICAL_BINDING_SENTINEL_PREFIX));
+        match lookup.entry(key) {
+            Entry::Occupied(mut entry) => {
+                entry.insert(0);
+            }
+            Entry::Vacant(entry) => {
+                if let Some(changes) = self.scope_markers.last_mut() {
+                    changes.entry(entry.key().clone()).or_insert(false);
+                }
+                entry.insert(0);
+            }
+        }
+    }
+
+    fn remove_scope_marker(&mut self, lookup: &mut BTreeMap<String, BindingId>, key: String) {
+        debug_assert!(key.starts_with(LEXICAL_BINDING_SENTINEL_PREFIX));
+        if lookup.remove(&key).is_some()
+            && let Some(changes) = self.scope_markers.last_mut()
+        {
+            changes.entry(key).or_insert(true);
+        }
+    }
+
+    /// Retain the intersection of entry and exit marker names, leaving
+    /// ordinary bindings and all other sentinel families alone. In particular
+    /// a global alias invalidated in a nested scope must stay invalidated.
+    /// Work depends on the markers changed in this block, not all outer names.
+    fn leave_source_scope(&mut self, lookup: &mut BTreeMap<String, BindingId>) {
+        let changes = self.scope_markers.pop().expect("paired source scope");
+        for (key, present_on_entry) in changes {
+            if !present_on_entry {
+                lookup.remove(&key);
+            } else if let Some(parent) = self.scope_markers.last_mut()
+                && !lookup.contains_key(&key)
+            {
+                // Remember an inherited removal in case the parent adds the
+                // key again. A parent-local addition keeps its original false.
+                parent.entry(key).or_insert(true);
+            }
         }
     }
 
@@ -17206,6 +17270,7 @@ fn check_global_object_destructuring_pattern(
     pattern: &BindingPattern,
     scope_id: ScopeId,
     span: Option<crate::ast::SourceSpan>,
+    bindings: &mut LoweringBindings,
     binding_lookup: &mut BTreeMap<String, BindingId>,
 ) -> Result<(), LoweringPipelineError> {
     match pattern {
@@ -17268,13 +17333,17 @@ fn check_global_object_destructuring_pattern(
                 if matches!(key_name.as_str(), "globalThis" | "global") {
                     match &prop.value {
                         BindingPattern::Identifier(alias) => {
-                            binding_lookup.insert(global_object_alias_sentinel(alias), 0);
+                            bindings.set_scope_marker(
+                                binding_lookup,
+                                global_object_alias_sentinel(alias),
+                            );
                         }
                         other => {
                             check_global_object_destructuring_pattern(
                                 other,
                                 scope_id,
                                 span,
+                                bindings,
                                 binding_lookup,
                             )?;
                         }
@@ -17284,7 +17353,13 @@ fn check_global_object_destructuring_pattern(
             Ok(())
         }
         BindingPattern::AssignmentPattern { left, .. } => {
-            check_global_object_destructuring_pattern(left, scope_id, span, binding_lookup)
+            check_global_object_destructuring_pattern(
+                left,
+                scope_id,
+                span,
+                bindings,
+                binding_lookup,
+            )
         }
         _ => Ok(()),
     }
@@ -17293,6 +17368,7 @@ fn check_global_object_destructuring_pattern(
 fn check_global_object_assignment_pattern(
     properties: &[crate::ast::ObjectProperty],
     scope_id: ScopeId,
+    bindings: &mut LoweringBindings,
     binding_lookup: &mut BTreeMap<String, BindingId>,
 ) -> Result<(), LoweringPipelineError> {
     for prop in properties {
@@ -17347,10 +17423,15 @@ fn check_global_object_assignment_pattern(
         if matches!(key_name.as_str(), "globalThis" | "global") {
             match &prop.value {
                 Expression::Identifier(alias) => {
-                    binding_lookup.insert(global_object_alias_sentinel(alias), 0);
+                    bindings.set_scope_marker(binding_lookup, global_object_alias_sentinel(alias));
                 }
                 Expression::ObjectLiteral(nested) => {
-                    check_global_object_assignment_pattern(nested, scope_id, binding_lookup)?;
+                    check_global_object_assignment_pattern(
+                        nested,
+                        scope_id,
+                        bindings,
+                        binding_lookup,
+                    )?;
                 }
                 _ => {}
             }
@@ -19481,7 +19562,7 @@ fn lower_expression_to_ir1_inner(
             }
             if let Expression::Identifier(name) = left.as_ref() {
                 if expr_is_global_object_ref(right, binding_lookup) {
-                    binding_lookup.insert(global_object_alias_sentinel(name), 0);
+                    bindings.set_scope_marker(binding_lookup, global_object_alias_sentinel(name));
                 }
                 let resolved_binding_id = if has_source_lexical_binding(binding_lookup, name) {
                     Some(materialize_source_binding_id(
@@ -20201,6 +20282,7 @@ fn lower_expression_to_ir1_inner(
                     check_global_object_assignment_pattern(
                         properties,
                         root_scope_id,
+                        bindings,
                         binding_lookup,
                     )?;
                 }

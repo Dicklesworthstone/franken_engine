@@ -4029,6 +4029,79 @@ fn lowering_bindings_reclaim_forward_reference_without_losing_real_declarations(
 }
 
 #[test]
+fn lowering_bindings_scoped_marks_match_full_snapshot_intersection() {
+    let markers = [
+        lexical_binding_sentinel("λ"),
+        global_object_alias_sentinel("alias"),
+    ];
+    let initial = BTreeMap::from([
+        ("ordinary".to_string(), 9),
+        (capture_origin_sentinel("λ"), 12),
+        (script_global_binding_sentinel("alias"), 15),
+        (markers[1].clone(), 0),
+    ]);
+
+    // Enumerate six writes or removals, two in the enclosing scope, two
+    // in the nested one and two back in the enclosing scope. In particular
+    // cover removing an inherited marker and adding it back after unwinding.
+    for sequence in 0_usize..4096 {
+        let mut actual = initial.clone();
+        let mut expected = initial.clone();
+        let mut bindings = LoweringBindings::default();
+        let mut snapshots = Vec::new();
+        for step in 0..6 {
+            if matches!(step, 0 | 2) {
+                bindings.enter_source_scope();
+                snapshots.push(expected.keys().cloned().collect::<BTreeSet<_>>());
+            }
+            let operation = (sequence >> (step * 2)) & 3;
+            let key = &markers[operation / 2];
+            if operation & 1 == 0 {
+                bindings.set_scope_marker(&mut actual, key.clone());
+                expected.insert(key.clone(), 0);
+            } else {
+                bindings.remove_scope_marker(&mut actual, key.clone());
+                expected.remove(key);
+            }
+            if matches!(step, 3 | 5) {
+                // Ordinary names introduced inside a scope must survive.
+                actual.insert(format!("captured{step}"), 16);
+                expected.insert(format!("captured{step}"), 16);
+                bindings.leave_source_scope(&mut actual);
+                let before = snapshots.pop().unwrap();
+                expected.retain(|name, _| {
+                    !name.starts_with(LEXICAL_BINDING_SENTINEL_PREFIX) || before.contains(name)
+                });
+            }
+            assert_eq!(actual, expected, "sequence {sequence}, step {step}");
+        }
+        assert!(bindings.scope_markers.is_empty());
+    }
+}
+
+#[test]
+fn lowering_bindings_repeated_sibling_scopes_get_distinct_local_ids() {
+    let mut source = String::from("let sum = 0;\n");
+    for _ in 0..64 {
+        source.push_str("{ const local = 1; { let local = 2; sum += local; } sum += local; }\n");
+    }
+    let tree = crate::parser_api_stability::parse_script(&source).unwrap();
+    let ir0 = Ir0Module::from_syntax_tree(tree, "siblings.js");
+    let lowered = lower_ir0_to_ir1(&ir0).unwrap();
+    let names = &lowered.module.scopes[0].bindings;
+    let local_ids = names
+        .iter()
+        .filter(|binding| binding.name == "local")
+        .map(|binding| binding.binding_id)
+        .collect::<BTreeSet<_>>();
+    assert_eq!(local_ids.len(), 128);
+    assert_eq!(
+        names.iter().filter(|binding| binding.name == "sum").count(),
+        1
+    );
+}
+
+#[test]
 fn lowering_bindings_handle_a_long_flat_script_and_legal_redeclarations() {
     use std::fmt::Write as _;
     let mut source = String::new();

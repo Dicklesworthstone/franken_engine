@@ -2168,10 +2168,13 @@ pub(super) fn confirmed_crypto_object_aliases(
     binding_lookup: &BTreeMap<String, BindingId>,
 ) -> BTreeMap<String, LoweringOnlyModuleAliasSurface> {
     let mut confirmed: BTreeMap<String, LoweringOnlyModuleAliasSurface> = BTreeMap::new();
+    // The first pass has no extra aliases. Most blocks finish there. Only
+    // materialize a private lookup if a subsequent pass needs new markers.
+    // Confirmed names never change surface once inserted.
+    let mut augmented_lookup = std::borrow::Cow::Borrowed(binding_lookup);
     loop {
-        let mut augmented_lookup = binding_lookup.clone();
         for (alias, surface) in &confirmed {
-            insert_crypto_object_alias_sentinel(&mut augmented_lookup, alias, *surface);
+            insert_crypto_object_alias_sentinel(augmented_lookup.to_mut(), alias, *surface);
         }
 
         let mut discovered = Vec::new();

@@ -122,12 +122,15 @@ impl InterpreterCore {
         if !object.is_array || object.typed_array.is_some() {
             return false;
         }
-        let Some(Value::Int(length)) = object.properties.get("length") else {
+        let Some(length) = super::mutation::mutation_length(object) else {
             return false;
         };
-        let Ok(length) = u32::try_from(*length) else {
+        if u64::from(length) < MIN_SPARSE_INTERVAL {
             return false;
-        };
+        }
+        if !object.properties.is_dense_sparse() {
+            return u64::from(length) > u64::from(object.properties.dense_elems_len()) * 8;
+        }
         // The canonical indexed iterator reports its retained entry count in
         // O(1) for packed, holey and dictionary storage. Never count by walking
         // it, or include unrelated named/symbol/exact-string properties. A
@@ -136,7 +139,7 @@ impl InterpreterCore {
             return false;
         };
         let count = u64::try_from(count).unwrap_or(u64::MAX);
-        u64::from(length) >= MIN_SPARSE_INTERVAL && u64::from(length) > count.saturating_mul(8)
+        u64::from(length) > count.saturating_mul(8)
     }
 
     /// Find the nearest currently present property without executing guest
@@ -156,10 +159,14 @@ impl InterpreterCore {
         // do not rescan a large ordinary dense prefix. This selects a PROBE;
         // the caller's real Has/Get still observes proxies and provenance.
         if edge < u64::from(u32::MAX)
-            && self
-                .heap
-                .get(receiver.0 as usize)
-                .is_some_and(|object| object.properties.get_index(edge as u32).is_some())
+            && self.heap.get(receiver.0 as usize).is_some_and(|object| {
+                let index = edge as u32;
+                object
+                    .properties
+                    .probe_index_key(index..index + 1, false)
+                    .0
+                    .is_some()
+            })
         {
             return Ok((NextIndex::Probe, 0));
         }

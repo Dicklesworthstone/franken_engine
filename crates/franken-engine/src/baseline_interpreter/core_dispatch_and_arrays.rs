@@ -1444,11 +1444,8 @@ impl InterpreterCore {
                             && obj.properties.exact_len() == obj.properties.len()
                             && obj.property_labels_exact_empty()
                             && obj.all_property_attributes_writable()
-                            && match obj.properties.get("length") {
-                                Some(Value::Int(cur)) => *cur == i64::from(start_u32),
-                                None => start_u32 == 0,
-                                _ => false,
-                            }
+                            && (obj.properties.get_ordinary_int("length") == Some(i64::from(start_u32))
+                                || (start_u32 == 0 && !obj.properties.contains_key("length")))
                     })
                 {
                     let needs_length_init = self

@@ -9416,12 +9416,7 @@ impl InterpreterCore {
         self.heap.get(array_id.0 as usize).is_some_and(|object| {
             object.is_array
                 && object.cached_dense_length == Some(cached_length)
-                && matches!(
-                    object.properties.get("length"),
-                    Some(Value::Int(visible_length))
-                        if usize::try_from(*visible_length)
-                            .is_ok_and(|visible_length| visible_length == length)
-                )
+                && object.properties.get_ordinary_int("length") == Some(i64::from(cached_length))
         })
     }
 
@@ -9456,27 +9451,26 @@ impl InterpreterCore {
             || object.is_frozen
             || old_length.checked_sub(1) != Some(new_length)
             || object.properties.exact_len() != object.properties.len()
-            || object.properties.get(removed_tail_key).is_some()
+            || object.properties.contains_key(removed_tail_key)
             || boundary_index_key
                 .as_ref()
-                .is_some_and(|key| object.properties.get(key).is_some())
-            || !matches!(
-                object.properties.get("length"),
-                Some(Value::Int(visible_length))
-                    if usize::try_from(*visible_length)
-                        .is_ok_and(|visible_length| visible_length == old_length)
-            )
+                .is_some_and(|key| object.properties.contains_key(key))
         {
             return Ok(false);
         }
 
+        let Some(visible_length) = object.properties.get_ordinary_int("length") else {
+            return Ok(false);
+        };
+        if usize::try_from(visible_length) != Ok(old_length) {
+            return Ok(false);
+        }
         let Ok(cached_length) = u32::try_from(new_length) else {
             return Ok(false);
         };
         let new_length_value = Value::Int(i64::from(cached_length));
-        let previous_bytes = object.properties.get("length").map_or(0, |previous| {
-            Self::estimate_property_entry_bytes("length", previous)
-        });
+        let previous_bytes =
+            Self::estimate_property_entry_bytes("length", &Value::Int(visible_length));
         let new_bytes = Self::estimate_property_entry_bytes("length", &new_length_value);
         self.apply_memory_component_delta(previous_bytes, new_bytes)?;
         self.mutate_heap(|heap| {
@@ -9530,10 +9524,11 @@ impl InterpreterCore {
             || object
                 .property_labels()
                 .is_some_and(OrderedStringMap::has_index_keys)
-            || object
-                .properties
-                .index_values()
-                .any(|value| matches!(value, Value::Accessor { .. })));
+            || (object.properties.is_dense_sparse()
+                && object
+                    .properties
+                    .index_values()
+                    .any(|value| matches!(value, Value::Accessor { .. }))));
         slot.dense_moves_plain.set(Some(plain));
         Ok(plain)
     }

@@ -126,11 +126,8 @@ impl InterpreterCore {
     }
 }
 
-fn mutation_length(object: &HeapObject) -> Option<u32> {
-    let Value::Int(length) = object.properties.get("length")? else {
-        return None;
-    };
-    u32::try_from(*length).ok()
+pub(super) fn mutation_length(object: &HeapObject) -> Option<u32> {
+    u32::try_from(object.properties.get_ordinary_int("length")?).ok()
 }
 
 fn primitive_index(value: Option<Value>, length: u32, default: u32) -> Option<u32> {
@@ -182,16 +179,32 @@ fn range_with_keys(
     // allocating a property name per element. Decorated objects retain point
     // lookups: even a one-element fill must not scan a huge named dictionary.
     let default_attributes = object.property_attributes_is_empty();
-    (start..end).all(|index| match object.properties.get_index(index) {
-        None => {
+    // Packed elements occupy precisely 0..packed_len. An accessor or a
+    // hole within that prefix forces a transition to sparse storage. Even
+    // a single borrowed get_index inside the prefix would build a map of
+    // *all* elements, then discard it on the next write.
+    let packed_len =
+        (!object.properties.is_dense_sparse()).then(|| object.properties.dense_elems_len());
+    if default_attributes && let Some(len) = packed_len {
+        return allow_holes || end <= len;
+    }
+    (start..end).all(|index| {
+        let present = if let Some(len) = packed_len {
+            index < len
+        } else {
+            match object.properties.get_index(index) {
+                Some(Value::Accessor { .. }) => return false,
+                value => value.is_some(),
+            }
+        };
+        if present {
+            default_attributes || object.own_property_attributes(&key(index)).writable
+        } else {
             allow_holes
-                && (default_attributes
-                    || !object
-                        .property_attributes()
-                        .is_some_and(|attrs| attrs.contains_key(&key(index))))
+                && !object
+                    .property_attributes()
+                    .is_some_and(|attrs| attrs.contains_key(&key(index)))
         }
-        Some(Value::Accessor { .. }) => false,
-        Some(_) => default_attributes || object.own_property_attributes(&key(index)).writable,
     })
 }
 
@@ -200,6 +213,9 @@ fn append_targets_absent(object: &HeapObject, length: u32, count: u32) -> bool {
         // Keep the spec's partial writes and final invalid-length exception.
         return false;
     };
+    if !object.properties.is_dense_sparse() {
+        return count == 0 || length >= object.properties.dense_elems_len();
+    }
     (length..end).all(|index| object.properties.get_index(index).is_none())
 }
 
@@ -207,10 +223,15 @@ fn pop_can_use_storage(object: &HeapObject, length: u32) -> bool {
     let Some(last) = length.checked_sub(1) else {
         return true;
     };
-    if matches!(
-        object.properties.get_index(last),
-        None | Some(Value::Accessor { .. })
-    ) {
+    let data = if object.properties.is_dense_sparse() {
+        !matches!(
+            object.properties.get_index(last),
+            None | Some(Value::Accessor { .. })
+        )
+    } else {
+        last < object.properties.dense_elems_len()
+    };
+    if !data {
         return false;
     }
     // Pop reads and deletes, but does not write this index. A non-writable
@@ -1207,6 +1228,110 @@ mod tests {
             core.estimated_memory_bytes(),
             core.recompute_estimated_memory_bytes()
         );
+    }
+
+    #[test]
+    fn packed_mutation_and_iteration_guards_never_build_an_ordered_view() {
+        use BuiltinFunctionKind as K;
+        const LEN: u32 = 4096;
+        for (kind, last) in [
+            (DenseElementKind::PackedSmi, Value::Int(-3)),
+            (
+                DenseElementKind::PackedF64,
+                Value::Float(Float64::new(-0.0)),
+            ),
+            (
+                DenseElementKind::PackedVal,
+                Value::str("a non-inline string"),
+            ),
+        ] {
+            let (_, mut core) = bd_ojvo1_test_core();
+            let mut values = vec![Value::Int(17); LEN as usize];
+            values[LEN as usize - 1] = last;
+            let id = core.alloc_array_from_values(&values).unwrap();
+            let slot = id.0 as usize;
+            core.mutate_heap(|heap| {
+                let object = &mut heap[slot];
+                object.properties = object.properties.clone();
+            });
+            let object = &core.heap[slot];
+            assert_eq!(object.properties.dense_kind(), kind);
+            assert!(!object.properties.is_materialized_view_cached());
+            assert_eq!(mutation_length(object), Some(LEN));
+            assert!(append_targets_absent(object, LEN, 3));
+            assert!(!append_targets_absent(object, LEN - 1, 3));
+            assert!(pop_can_use_storage(object, LEN));
+            assert!(!pop_can_use_storage(object, LEN + 1));
+            assert!(plain_writable_range(object, 0, LEN));
+            assert!(!plain_writable_range(object, 0, LEN + 1));
+            assert!(plain_writable_or_absent_range(
+                object,
+                LEN - 1,
+                LEN + 1,
+                true
+            ));
+            assert!(core.array_has_dense_data_elements(id));
+            assert!(core.array_cache_matches_visible_length(id, LEN as usize));
+            assert!(core.dense_array_moves_are_plain(id, LEN as usize).unwrap());
+            assert!(!core.sparse_array_iteration_requires_generic(id, K::ArrayMap));
+            assert!(!object.properties.is_materialized_view_cached());
+
+            let key = InterpreterCore::generic_index_key(u64::from(LEN - 1));
+            let mut attrs = object.own_property_attributes(&key);
+            attrs.writable = false;
+            attrs.configurable = false;
+            core.mutate_heap(|heap| {
+                heap[slot].property_attributes_mut().insert(key, attrs);
+            });
+            let object = &core.heap[slot];
+            assert!(!pop_can_use_storage(object, LEN));
+            assert!(!core.array_has_dense_data_elements(id));
+            assert!(plain_writable_range(object, 0, LEN - 1));
+            assert!(!object.properties.is_materialized_view_cached());
+        }
+    }
+
+    #[test]
+    fn queued_range_guard_requires_current_coverage_and_no_overrides() {
+        let (_, mut core) = bd_ojvo1_test_core();
+        let id = core
+            .alloc_array_from_values(&[Value::Int(1), Value::Int(2), Value::Int(3)])
+            .unwrap();
+        let index = id.0 as usize;
+        core.mutate_heap(|heap| {
+            heap[index].properties.materialize_all_to_fallback_mut();
+        });
+        assert!(core.heap[index].properties.is_dense_sparse());
+        assert!(core.dense_array_moves_are_plain(id, 3).unwrap());
+        assert!(core.array_has_dense_data_elements(id));
+        // A low-level write can leave the visible length and cached
+        // length unchanged. The live count alone cannot prove density.
+        core.mutate_heap(|heap| {
+            let props = &mut heap[index].properties;
+            props.remove_index(1);
+            props.insert_index(3, Value::Int(4));
+        });
+        assert!(core.dense_array_moves_are_plain(id, 3).unwrap());
+        assert!(!core.array_has_dense_data_elements(id));
+        core.mutate_heap(|heap| {
+            let props = &mut heap[index].properties;
+            props.remove_index(3);
+            props.insert_index(
+                1,
+                Value::Accessor {
+                    get: None,
+                    set: None,
+                },
+            );
+        });
+        assert!(!core.dense_array_moves_are_plain(id, 3).unwrap());
+        assert!(!core.array_has_dense_data_elements(id));
+        core.mutate_heap(|heap| {
+            let object = &mut heap[index];
+            object.properties.insert_index(1, Value::Int(1));
+            object.is_frozen = true;
+        });
+        assert!(!core.array_has_dense_data_elements(id));
     }
 
     #[test]

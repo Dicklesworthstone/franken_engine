@@ -395,13 +395,32 @@ impl InterpreterCore {
     /// an accessor (its getter and setter run) or a read-only element (a
     /// TypeError) takes the generic path (bd-9vouw.276).
     fn array_has_dense_data_elements(&self, array_id: ObjectId) -> bool {
-        let Some(object) = self.heap.get(array_id.0 as usize) else {
+        let Some(slot) = self.heap.slot(array_id.0 as usize) else {
             return false;
         };
-        let Some(Value::Int(length)) = object.properties.get("length") else {
+        let object = &slot.object;
+        let Some(length) = mutation::mutation_length(object) else {
             return false;
         };
-        u32::try_from(*length).is_ok_and(|length| mutation::plain_writable_range(object, 0, length))
+        // A queue has moved out of the packed carrier. Reuse its accessor
+        // proof after a successful shift, but recheck both the lower bound
+        // on the live count and the absence of keys past the end. Together
+        // these prove coverage of 0..length even with a stale length cache.
+        if object.properties.is_dense_sparse()
+            && object.cached_dense_length == Some(length)
+            && !object.is_frozen
+            && object.property_attributes_is_empty()
+            && slot.dense_moves_plain.get() == Some(true)
+            && object.properties.index_values().size_hint().0 >= length as usize
+            && object
+                .properties
+                .probe_index_key(length..u32::MAX, false)
+                .0
+                .is_none()
+        {
+            return true;
+        }
+        mutation::plain_writable_range(object, 0, length)
     }
 
     /// Whether concat on the Array `receiver` must spread generically: an

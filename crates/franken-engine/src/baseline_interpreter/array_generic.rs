@@ -225,6 +225,63 @@ impl InterpreterCore {
         }
     }
 
+    /// Budget a plain push before the first guest-visible store. Use only
+    /// the in-frame slice here. Overflow arguments, symbols and exotic
+    /// receivers need the ordinary observable dispatch path.
+    pub(super) fn array_append_delta(
+        &self,
+        array_id: ObjectId,
+        start: u32,
+        args: RegRange,
+    ) -> Option<u64> {
+        let end = args.start.checked_add(args.count)?;
+        if end > self.config.max_registers || start.checked_add(args.count)? >= u32::MAX - 1 {
+            return None;
+        }
+        self.array_append_proto_steps(array_id)?;
+        let object = self.heap.get(array_id.0 as usize)?;
+        let properties = &object.properties;
+        // The prototype walk checked the array, extensibility, labels
+        // and attributes. The heap primitive also requires these two.
+        if object.brand().is_some() || object.cached_dense_length != Some(start) {
+            return None;
+        }
+        let init = match properties.get_ordinary_int("length") {
+            Some(length) if length == i64::from(start) => 0u64,
+            None if start == 0
+                && properties.ordinary_len() == 0
+                && !properties.is_ordinary_fallback() =>
+            {
+                8
+            }
+            _ => return None,
+        };
+        let values = self.registers.value.get(
+            self.register_base.checked_add(args.start as usize)?
+                ..self.register_base.checked_add(end as usize)?,
+        )?;
+        if values
+            .iter()
+            .any(|value| matches!(value, Value::Symbol(_) | Value::Accessor { .. }))
+        {
+            return None;
+        }
+        if properties.is_dense_sparse() {
+            return Some(Self::saturating_sum(values.iter().enumerate().map(
+                |(i, value)| {
+                    super::estimate_index_property_entry_bytes(
+                        start + i as u32,
+                        Self::estimate_value_bytes(value),
+                    )
+                },
+            )));
+        }
+        if properties.dense_elems_len() != start {
+            return None;
+        }
+        Some(init.saturating_add(properties.dense_elems.predict_extend_delta(values)?))
+    }
+
     /// Whether an Array receiver's method must run generically because an
     /// argument it ToNumbers (an index, a length, a count) or ToStrings
     /// (join's separator) is an object: the element-storage paths convert

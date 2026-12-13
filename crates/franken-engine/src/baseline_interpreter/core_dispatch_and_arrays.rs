@@ -1426,122 +1426,59 @@ impl InterpreterCore {
                 }
                 // Fast dense array push: bypass `next_index.to_string()` and
                 // `"length".to_string()` allocations on plain Public dense arrays.
+                let mut written = 0;
                 if args.count > 0
                     && self.all_register_labels_public
                     && self.active_execution_context_label().is_none()
                     && self.mapped_argument_bindings.is_empty()
                     && self.object_mutation_labels.is_empty()
                     && let Ok(start_u32) = u32::try_from(next_index)
-                    && start_u32
-                        .checked_add(args.count)
-                        .is_some_and(|end| end < u32::MAX - 1)
-                    && self.array_append_proto_steps(arr_id).is_some()
-                    && self.heap.get(arr_id.0 as usize).is_some_and(|obj| {
-                        obj.is_array
-                            && !obj.is_frozen
-                            && obj.extensible()
-                            && obj.cached_dense_length == Some(start_u32)
-                            && obj.properties.exact_len() == obj.properties.len()
-                            && obj.property_labels_exact_empty()
-                            && obj.all_property_attributes_writable()
-                            && (obj.properties.get_ordinary_int("length") == Some(i64::from(start_u32))
-                                || (start_u32 == 0 && !obj.properties.contains_key("length")))
-                    })
+                    && let Some(delta) = self.array_append_delta(arr_id, start_u32, args)
                 {
-                    let needs_length_init = self
-                        .heap
-                        .get(arr_id.0 as usize)
-                        .is_some_and(|obj| !obj.properties.contains_key("length"));
-                    let mut fast_elems_ok = true;
-                    let mut total_added_bytes = if needs_length_init { 8u64 } else { 0u64 };
-                    for i in 0..args.count {
-                        let reg = args.start.checked_add(i).ok_or(
-                            InterpreterError::RegisterOutOfBounds {
-                                register: args.start,
-                                max: self.config.max_registers,
-                            },
-                        )?;
-                        let Some(val) = self
-                            .registers
-                            .value
-                            .get(self.register_base + reg as usize)
-                            .filter(|_| reg < self.config.max_registers)
-                        else {
-                            fast_elems_ok = false;
+                    let requested_bytes = self.estimated_memory_bytes.saturating_add(delta);
+                    if self.memory_request_exceeds_budget(
+                        requested_bytes,
+                        self.config.max_total_memory_bytes,
+                    ) {
+                        return Err(self.memory_budget_error(
+                            requested_bytes,
+                            self.heap_object_count_u32(),
+                        ));
+                    }
+                    self.before_seed_surface_write();
+                    let array_shapes = (
+                        self.shape_table.empty_array_shape_id(),
+                        self.shape_table.dense_array_with_length_shape_id(),
+                    );
+                    let dense_len_desc = self.shape_table.dense_array_with_length_descriptor();
+                    while written < args.count {
+                        let element = self.read_reg(args.start + written)?;
+                        let max_delta = self.config.max_total_memory_bytes
+                            .saturating_sub(self.estimated_memory_bytes);
+                        let Ok(added) = self.heap.value.append_plain_dense_index_or_init(
+                            arr_id.0 as usize,
+                            start_u32 + written,
+                            element,
+                            max_delta,
+                            dense_len_desc.clone(),
+                            array_shapes,
+                        ) else {
                             break;
                         };
-                        if matches!(val, Value::Symbol(_) | Value::Accessor { .. }) {
-                            fast_elems_ok = false;
-                            break;
-                        }
-                        let elem_delta = self
-                            .heap
-                            .get(arr_id.0 as usize)
-                            .and_then(|obj| obj.properties.predict_dense_push_delta(val, false))
-                            .unwrap_or_else(|| {
-                                super::estimate_index_property_entry_bytes(
-                                    start_u32 + i,
-                                    Self::estimate_value_bytes(val),
-                                )
-                            });
-                        total_added_bytes = total_added_bytes.saturating_add(elem_delta);
+                        self.estimated_memory_bytes = self.estimated_memory_bytes.saturating_add(added);
+                        written += 1;
                     }
-                    if fast_elems_ok {
-                        let requested_bytes = self
-                            .estimated_memory_bytes
-                            .saturating_add(total_added_bytes);
-                        if self.memory_request_exceeds_budget(
-                            requested_bytes,
-                            self.config.max_total_memory_bytes,
-                        ) {
-                            return Err(self.memory_budget_error(
-                                requested_bytes,
-                                self.heap_object_count_u32(),
-                            ));
-                        }
-                        self.before_seed_surface_write();
-                        let array_shapes = (
-                            self.shape_table.empty_array_shape_id(),
-                            self.shape_table.dense_array_with_length_shape_id(),
-                        );
-                        let dense_len_desc =
-                            self.shape_table.dense_array_with_length_descriptor();
-                        let mut cur_idx = start_u32;
-                        let mut pushed_all = true;
-                        for i in 0..args.count {
-                            let reg = args.start + i;
-                            let element = self.read_reg(reg)?;
-                            let max_delta = self
-                                .config
-                                .max_total_memory_bytes
-                                .saturating_sub(self.estimated_memory_bytes);
-                            match self.heap.value.append_plain_dense_index_or_init(
-                                arr_id.0 as usize,
-                                cur_idx,
-                                element,
-                                max_delta,
-                                dense_len_desc.clone(),
-                                array_shapes,
-                            ) {
-                                Ok(added) => {
-                                    self.estimated_memory_bytes =
-                                        self.estimated_memory_bytes.saturating_add(added);
-                                    cur_idx += 1;
-                                }
-                                Err(_) => {
-                                    pushed_all = false;
-                                    break;
-                                }
-                            }
-                        }
-                        if pushed_all {
-                            self.gc_write_barrier(arr_id);
-                            return Ok(Value::Int(i64::from(cur_idx)));
-                        }
-                        next_index = cur_idx as usize;
+                    if written > 0 {
+                        self.gc_write_barrier(arr_id);
+                        next_index += written as usize;
+                    }
+                    if written == args.count {
+                        return Ok(Value::Int(i64::from(start_u32 + written)));
                     }
                 }
-                for i in 0..args.count {
+                // A failed append leaves this prefix committed, including
+                // its length. Never replay those arguments on fallback.
+                for i in written..args.count {
                     let reg =
                         args.start
                             .checked_add(i)

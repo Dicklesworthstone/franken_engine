@@ -1231,6 +1231,80 @@ mod tests {
     }
 
     #[test]
+    fn packed_push_charges_one_widening_before_any_store() {
+        let half = Value::Float(Float64::new(0.5));
+        let text = Value::str("a string that cannot be stored inline");
+        let dynamic = 32 + InterpreterCore::estimate_value_bytes(&text);
+        for (incoming, delta) in [
+            (vec![Value::Int(3), Value::Int(4)], 8),
+            // The first new integer widens with the original two.
+            (vec![Value::Int(3), half.clone()], 24),
+            // A second wide argument must not widen the prefix twice.
+            (vec![half.clone(), half.clone()], 24),
+            (vec![half, text, Value::Int(4)], 32 + dynamic),
+        ] {
+            for denied in [true, false] {
+                let (module, mut core) = bd_ojvo1_test_core();
+                let original = [Value::Int(1), Value::Int(2)];
+                let id = core.alloc_array_from_values(&original).unwrap();
+                let args = RegRange {
+                    start: 5,
+                    count: incoming.len() as u32,
+                };
+                for (offset, value) in incoming.iter().enumerate() {
+                    core.write_reg_with_label(
+                        args.start + offset as u32,
+                        value.clone(),
+                        Label::Public,
+                    )
+                    .unwrap();
+                }
+                assert_eq!(core.array_append_delta(id, 2, args), Some(delta));
+                let before = core.estimated_memory_bytes();
+                core.config.max_total_memory_bytes = before + delta - u64::from(denied);
+                let result = core.dispatch_builtin_function_inner(
+                    &module,
+                    &BuiltinFunction::new_kind(BuiltinFunctionKind::ArrayPush),
+                    args,
+                    Some(Value::Object(id)),
+                    None,
+                );
+                let mut expected = original.to_vec();
+                if denied {
+                    assert!(matches!(
+                        result,
+                        Err(InterpreterError::MemoryBudgetExceeded { .. })
+                    ));
+                    assert_eq!(core.estimated_memory_bytes(), before);
+                } else {
+                    expected.extend_from_slice(&incoming);
+                    assert_eq!(result, Ok(Value::Int(expected.len() as i64)));
+                    assert_eq!(core.estimated_memory_bytes(), before + delta);
+                }
+                assert_eq!(core.array_like_length(id), Ok(expected.len()));
+                let object = &core.heap[id.0 as usize];
+                assert_eq!(object.cached_dense_length, Some(expected.len() as u32));
+                for (index, item) in expected.iter().enumerate() {
+                    assert_eq!(
+                        object.properties.get_index_value(index as u32).as_ref(),
+                        Some(item)
+                    );
+                }
+                assert!(
+                    object
+                        .properties
+                        .get_index_value(expected.len() as u32)
+                        .is_none()
+                );
+                assert_eq!(
+                    core.estimated_memory_bytes(),
+                    core.recompute_estimated_memory_bytes()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn packed_mutation_and_iteration_guards_never_build_an_ordered_view() {
         use BuiltinFunctionKind as K;
         const LEN: u32 = 4096;

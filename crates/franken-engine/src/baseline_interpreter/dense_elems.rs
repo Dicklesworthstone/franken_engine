@@ -742,50 +742,40 @@ impl DenseElems {
     /// Predict the exact byte increase of pushing `value` onto `self` without mutating.
     #[inline]
     pub fn predict_push_delta(&self, value: &Value) -> Option<u64> {
-        if matches!(value, Value::Accessor { .. })
-            || self.is_sparse()
-            || self.dense_len() >= DENSE_INDEX_LIMIT as usize
-        {
+        self.predict_extend_delta(std::slice::from_ref(value))
+    }
+
+    /// Project the final width once for the whole argument list. A mixed
+    /// push can widen the old prefix only once, and *all* new elements use
+    /// the final width, even the integers before the first wide value.
+    #[inline]
+    pub(super) fn predict_extend_delta(&self, values: &[Value]) -> Option<u64> {
+        let len = self.dense_len();
+        if self.is_sparse() || len.checked_add(values.len())? > DENSE_INDEX_LIMIT as usize {
             return None;
         }
-        let len = self.dense_len() as u64;
-        let is_smi = matches!(*value, Value::Int(n) if i32::try_from(n).is_ok());
-        let is_f64 = value_as_packed_f64(value).is_some();
-        let val_extra = if try_encode_lossless_inline_tagged(value).is_some() {
-            0
-        } else {
-            32u64.saturating_add(InterpreterCore::estimate_value_bytes(value))
-        };
-        match self {
-            Self::Empty => {
-                if is_smi {
-                    Some(4)
-                } else if is_f64 {
-                    Some(8)
-                } else {
-                    Some(8u64.saturating_add(val_extra))
-                }
+        let narrow = matches!(self, Self::Empty | Self::PackedSmi(_));
+        let mut wide = !narrow;
+        let mut overflow = 0u64;
+        for value in values {
+            if matches!(value, Value::Int(n) if i32::try_from(*n).is_ok()) {
+                continue;
             }
-            Self::PackedSmi(_) => {
-                if is_smi {
-                    Some(4)
-                } else if is_f64 {
-                    // Widens len elements from 4B -> 8B plus new 8B element.
-                    Some(len.saturating_mul(4).saturating_add(8))
-                } else {
-                    Some(len.saturating_mul(4).saturating_add(8).saturating_add(val_extra))
-                }
+            if matches!(value, Value::Accessor { .. }) {
+                return None;
             }
-            Self::PackedF64(_) => {
-                if is_f64 {
-                    Some(8)
-                } else {
-                    Some(8u64.saturating_add(val_extra))
-                }
+            wide = true;
+            // Every value admissible to PackedF64 also fits a tagged
+            // slot. Only non-inline PackedVal entries need extra storage.
+            if try_encode_lossless_inline_tagged(value).is_none() {
+                overflow = overflow
+                    .saturating_add(32)
+                    .saturating_add(InterpreterCore::estimate_value_bytes(value));
             }
-            Self::PackedVal(_) => Some(8u64.saturating_add(val_extra)),
-            Self::Sparse => None,
         }
+        let widened = if wide && narrow { len as u64 * 4 } else { 0 };
+        let added = values.len() as u64 * if wide { 8 } else { 4 };
+        Some(overflow.saturating_add(widened + added))
     }
 
     /// Overwrite an existing dense element from a borrowed `&Value` WITHOUT

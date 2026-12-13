@@ -2560,7 +2560,9 @@ fn prepare_eval_input(
     goal: Option<ParseGoal>,
     test262: bool,
 ) -> Result<PreparedEvalSource, Box<EvalDiagnostic>> {
-    if source.trim().is_empty() {
+    // An eval request must supply source. Host-selected Test262 files are
+    // ECMAScript Scripts or Modules and may have an empty statement list.
+    if !test262 && source.trim().is_empty() {
         return Err(EvalError::empty_source().into());
     }
     let source_hash = ContentHash::compute(source.as_bytes()).to_hex();
@@ -2833,13 +2835,6 @@ fn eval_observed_with_diagnostics(
     } else {
         let mut scripts = Vec::with_capacity(helpers.len());
         for (index, &(name, script)) in helpers.iter().enumerate() {
-            // An empty Script has no declarations or side effects.
-            if script
-                .chars()
-                .all(|ch| matches!(ch, ' ' | '\t' | '\r' | '\n'))
-            {
-                continue;
-            }
             let label = format!("<test262:{index}:{name}>");
             let mut input = prepare_eval_input(script, scope, Some(ParseGoal::Script), true)
                 .map_err(|failure| test262_setup_error(&label, failure.error))?;
@@ -2915,15 +2910,6 @@ pub fn validate_javascript(
     goal: Option<ParseGoal>,
 ) -> Result<(), Box<EvalDiagnostic>> {
     let (source, _) = ts_normalization::normalize_hashbang_for_es2020_parser(source);
-    // Empty and whitespace-only programs are valid ECMAScript. The eval
-    // interface separately rejects empty requests as an API-level error.
-    if source.len() as u64 <= ParserOptions::default().budget.max_source_bytes
-        && source
-            .chars()
-            .all(|ch| (ch.is_whitespace() && ch != '\u{0085}') || ch == '\u{feff}')
-    {
-        return Ok(());
-    }
     let (goal, tree) = match goal {
         Some(goal) => (goal, None),
         None => infer_parse_goal_with_tree(&source),
@@ -2939,7 +2925,7 @@ fn checked_syntax_tree(
     let syntax_tree = match tree {
         Some(tree) => tree,
         None => CanonicalEs2020Parser
-            .parse_with_options(source, goal, &ParserOptions::default())
+            .parse_module_file_with_options(source, goal, &ParserOptions::default())
             .map_err(|error| {
                 let exception_name = matches!(
                     error.code,
@@ -3050,8 +3036,14 @@ fn lower_prepared_eval(
     } else {
         lowering_context
     };
-    let ir0 =
-        Ir0Module::from_syntax_tree_with_source(syntax_tree, label, &prepared.prepared_source);
+    // Comments, empty statements and an empty file can all yield an empty
+    // statement list. Only normalize after parsing and early-error checks.
+    // This leaves the invariant on externally supplied IR0 intact.
+    let ir0 = if syntax_tree.body.is_empty() {
+        Ir0Module::from_module_file(syntax_tree, label)
+    } else {
+        Ir0Module::from_syntax_tree_with_source(syntax_tree, label, &prepared.prepared_source)
+    };
     let lowering_output = lower_ir0_to_ir3(&ir0, &lowering_context)
         .map_err(map_lowering_error)
         .map_err(|error| {
@@ -4136,6 +4128,41 @@ mod tests {
         let prepared = prepare_eval_source(&displaced, "test", None).unwrap();
         assert!(!prepared.source_ingestion.normalization_applied);
         assert_eq!(prepared.prepared_source, displaced);
+    }
+
+    #[test]
+    fn test262_empty_programs_complete_normally_after_full_syntax_checks() {
+        for goal in [ParseGoal::Script, ParseGoal::Module] {
+            for source in [
+                "",
+                "\t\r\n",
+                "\u{feff}\u{a0}",
+                ";",
+                "// no newline",
+                "/* π */\n;",
+            ] {
+                let sources = test262_harness::Test262ExecutionSources {
+                    setup: vec![("empty.js", ""), ("comments.js", "// a\n/* b */")],
+                    test: source.into(),
+                };
+                validate_javascript(source, Some(goal)).unwrap();
+                let (result, completion) =
+                    eval_test262_with_setup(&sources, Some(goal), None, false).unwrap();
+                assert_eq!(result.completion_type.as_deref(), Some("undefined"));
+                assert_eq!(result.value, "undefined");
+                assert!(result.console_output.is_empty());
+                assert!(completion.is_none());
+            }
+            for invalid in ["/*", " \u{85} ", "/* valid */ let broken = ;"] {
+                let failure = validate_javascript(invalid, Some(goal)).unwrap_err();
+                assert_eq!(failure.exception_name, Some("SyntaxError"), "{invalid:?}");
+            }
+        }
+        let mut router = HybridRouter::default();
+        for source in [";", "// no newline", "/* π */"] {
+            let result = router.eval(source).unwrap();
+            assert_eq!(result.completion_type.as_deref(), Some("undefined"));
+        }
     }
 
     #[test]

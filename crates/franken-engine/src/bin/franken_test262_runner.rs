@@ -1558,6 +1558,41 @@ mod tests {
     }
 
     #[test]
+    fn test262_comment_only_helpers_preserve_setup_order_and_guest_failures() {
+        let helpers = [
+            "let seen = 1;",
+            "// deprecated helper\n/*---\ndescription: names defined elsewhere\n---*/",
+            "seen += 2;",
+        ];
+        for lane in [RuntimeLane::Hybrid, RuntimeLane::QuickJs, RuntimeLane::V8] {
+            for strict in [false, true] {
+                for (body, expected) in [
+                    ("if (seen !== 3) throw 1;", Test262ObservedOutcome::Pass),
+                    (
+                        "if (seen === 3) throw new RangeError();",
+                        Test262ObservedOutcome::Fail,
+                    ),
+                ] {
+                    let mut case = setup_vector(&helpers, body, strict);
+                    case.runtime_lane = lane;
+                    let (result, artifact) = execute_case_vector(&case, "rerun".into());
+                    assert_eq!(result.outcome, expected, "{artifact:?}");
+                    if expected == Test262ObservedOutcome::Fail {
+                        assert_eq!(artifact.observed_exception, Some("RangeError"));
+                        assert_eq!(artifact.observed_phase, "runtime");
+                    }
+                }
+                let mut malformed = setup_vector(&["/* ok */", "/*"], "throw 1;", strict);
+                malformed.runtime_lane = lane;
+                let (result, artifact) = execute_case_vector(&malformed, "rerun".into());
+                assert_eq!(result.outcome, Test262ObservedOutcome::Fail);
+                assert_eq!(artifact.observed_phase, "setup");
+                assert!(artifact.error_detail.unwrap().contains("helper-1.js"));
+            }
+        }
+    }
+
+    #[test]
     fn setup_never_satisfies_a_guest_throw_or_async_completion() {
         for lane in [RuntimeLane::Hybrid, RuntimeLane::QuickJs, RuntimeLane::V8] {
             for helper in ["throw new TypeError('setup');", "let x; let x;", "$DONE();"] {

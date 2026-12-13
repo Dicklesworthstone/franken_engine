@@ -117,7 +117,11 @@ pub(super) fn decode_wtf8_code_point(bytes: &[u8], at: usize) -> (u32, usize) {
 }
 
 enum RegExpCarrier<'a> {
-    Utf8(Cow<'a, str>),
+    Borrowed {
+        subject: &'a JsString,
+        text: &'a str,
+    },
+    Encoded(String),
     Wtf8(Vec<u8>),
 }
 
@@ -131,13 +135,7 @@ pub(super) struct RegExpInput<'a> {
 
 impl<'a> RegExpInput<'a> {
     pub(super) fn needs_encoding(input: &JsString, full_unicode: bool) -> bool {
-        if full_unicode {
-            !input.is_well_formed()
-        } else {
-            !input.is_ascii()
-                && (!input.is_well_formed()
-                    || input.as_utf8_projection().bytes().any(|byte| byte >= 0xF0))
-        }
+        !input.is_well_formed() || (!full_unicode && input.has_supplementary_code_point())
     }
 
     fn required_bytes(input: &JsString, full_unicode: bool) -> u64 {
@@ -175,11 +173,25 @@ impl<'a> RegExpInput<'a> {
         out
     }
 
+    #[cfg(test)]
     pub(super) fn new(input: &'a JsString, full_unicode: bool) -> Self {
-        let carrier = if full_unicode && !input.is_well_formed() {
+        Self::from_size(
+            input,
+            full_unicode,
+            Self::required_bytes(input, full_unicode),
+        )
+    }
+
+    fn from_size(input: &'a JsString, full_unicode: bool, bytes: u64) -> Self {
+        let carrier = if bytes == 0 {
+            RegExpCarrier::Borrowed {
+                subject: input,
+                text: input.as_utf8_projection(),
+            }
+        } else if full_unicode {
             RegExpCarrier::Wtf8(Self::encode_wtf8(input))
         } else {
-            RegExpCarrier::Utf8(Self::encode(input, full_unicode))
+            RegExpCarrier::Encoded(Self::encode_units(input, bytes))
         };
         Self {
             carrier,
@@ -189,16 +201,22 @@ impl<'a> RegExpInput<'a> {
         }
     }
 
+    fn encode_units(input: &JsString, bytes: u64) -> String {
+        let capacity =
+            usize::try_from(bytes).expect("an admitted string's encoded length fits usize");
+        let mut text = String::with_capacity(capacity);
+        text.extend(input.encode_utf16().map(encode_code_unit));
+        text
+    }
+
     pub(super) fn encode(input: &JsString, full_unicode: bool) -> Cow<'_, str> {
-        if !full_unicode && Self::needs_encoding(input, false) {
-            let capacity = usize::try_from(Self::required_bytes(input, false))
-                .expect("an admitted string's encoded length fits usize");
-            let mut text = String::with_capacity(capacity);
-            text.extend(input.encode_utf16().map(encode_code_unit));
-            Cow::Owned(text)
-        } else {
-            Cow::Borrowed(input.as_utf8_projection())
+        if !full_unicode {
+            let bytes = Self::required_bytes(input, false);
+            if bytes != 0 {
+                return Cow::Owned(Self::encode_units(input, bytes));
+            }
         }
+        Cow::Borrowed(input.as_utf8_projection())
     }
 
     #[cfg(test)]
@@ -208,7 +226,8 @@ impl<'a> RegExpInput<'a> {
 
     pub(super) fn as_bytes(&self) -> &[u8] {
         match &self.carrier {
-            RegExpCarrier::Utf8(text) => text.as_bytes(),
+            RegExpCarrier::Borrowed { text, .. } => text.as_bytes(),
+            RegExpCarrier::Encoded(text) => text.as_bytes(),
             RegExpCarrier::Wtf8(bytes) => bytes.as_slice(),
         }
     }
@@ -219,24 +238,21 @@ impl<'a> RegExpInput<'a> {
 
     pub(super) fn utf8_text(&self) -> Option<&str> {
         match &self.carrier {
-            RegExpCarrier::Utf8(text) => Some(text),
+            RegExpCarrier::Borrowed { text, .. } => Some(text),
+            RegExpCarrier::Encoded(text) => Some(text),
             RegExpCarrier::Wtf8(_) => None,
         }
     }
 
     pub(super) fn text(&self) -> &str {
-        match &self.carrier {
-            RegExpCarrier::Utf8(text) => text,
-            RegExpCarrier::Wtf8(_) => {
-                unreachable!("WTF-8 RegExpInput must be matched through byte-aware APIs")
-            }
-        }
+        self.utf8_text()
+            .expect("WTF-8 RegExpInput must be matched through byte-aware APIs")
     }
 
     pub(super) fn retained_bytes(&self) -> u64 {
         match &self.carrier {
-            RegExpCarrier::Utf8(Cow::Borrowed(_)) => 0,
-            RegExpCarrier::Utf8(Cow::Owned(text)) => text.capacity() as u64,
+            RegExpCarrier::Borrowed { .. } => 0,
+            RegExpCarrier::Encoded(text) => text.capacity() as u64,
             RegExpCarrier::Wtf8(bytes) => bytes.capacity() as u64,
         }
     }
@@ -244,6 +260,10 @@ impl<'a> RegExpInput<'a> {
     pub(super) fn unit_index(&self, byte: usize) -> usize {
         if self.ascii {
             byte
+        } else if let RegExpCarrier::Borrowed { subject, .. } = &self.carrier
+            && let Some(unit) = subject.utf16_offset_for_byte(byte)
+        {
+            unit
         } else {
             self.unit_length_bytes(&self.as_bytes()[..byte])
         }
@@ -263,6 +283,9 @@ impl<'a> RegExpInput<'a> {
         let bytes = self.as_bytes();
         if self.ascii {
             return index.min(bytes.len());
+        }
+        if let RegExpCarrier::Borrowed { subject, .. } = &self.carrier {
+            return subject.utf8_byte_offset(index);
         }
         let mut units = 0usize;
         let mut offset = 0usize;
@@ -658,7 +681,7 @@ impl InterpreterCore {
     ) -> Result<RegExpInput<'a>, InterpreterError> {
         let bytes = RegExpInput::required_bytes(input, full_unicode);
         let mut charge = self.reserve_regexp_temporary(bytes)?;
-        let mut prepared = RegExpInput::new(input, full_unicode);
+        let mut prepared = RegExpInput::from_size(input, full_unicode, bytes);
         self.reconcile_regexp_capacity(&mut charge, prepared.retained_bytes())?;
         prepared.temporary_charge = charge;
         Ok(prepared)
@@ -674,6 +697,57 @@ mod tests {
         let mut config = InterpreterConfig::quickjs_defaults();
         config.granted_capabilities = [RuntimeCapability::HeapAllocate].into_iter().collect();
         InterpreterCore::new(config, "regexp-temporary-reservations")
+    }
+
+    #[test]
+    fn borrowed_matcher_boundaries_round_trip_in_both_directions_at_zero_budget() {
+        let mut core = core();
+        let before = core.estimated_memory_bytes();
+        core.config.max_total_memory_bytes = before;
+        for (subject, full_unicode) in [
+            (JsString::from("aβ字".repeat(600)), false),
+            (
+                JsString::from(format!("{}😀{}", "a".repeat(63), "é😀".repeat(500))),
+                true,
+            ),
+        ] {
+            let input = core.prepare_regexp_input(&subject, full_unicode).unwrap();
+            assert_eq!(input.retained_bytes(), 0);
+            assert_eq!(input.text().as_ptr(), subject.as_utf8_projection().as_ptr());
+            let mut offsets = Vec::new();
+            for (byte, ch) in input.text().char_indices() {
+                let expected = offsets.len();
+                offsets.extend(std::iter::repeat_n((byte, expected), ch.len_utf16()));
+            }
+            offsets.push((input.byte_len(), subject.utf16_len()));
+            for (unit, &(byte, expected)) in offsets.iter().enumerate().rev() {
+                assert_eq!(input.byte_index(unit), byte);
+                assert_eq!(input.unit_index(byte), expected);
+                assert_eq!(input.unit_length_bytes(&input.as_bytes()[..byte]), expected);
+            }
+            assert_eq!(core.estimated_memory_bytes(), before);
+        }
+    }
+
+    #[test]
+    fn encoded_matcher_coordinates_do_not_alias_the_subject_index() {
+        let mut core = core();
+        let before = core.estimated_memory_bytes();
+        let subject = JsString::from("é😀".repeat(600));
+        let bytes = 600 * (2 + 4 + 4);
+        core.config.max_total_memory_bytes = before + bytes - 1;
+        assert!(matches!(
+            core.prepare_regexp_input(&subject, false),
+            Err(InterpreterError::MemoryBudgetExceeded { .. })
+        ));
+        assert_eq!(core.estimated_memory_bytes(), before);
+        core.config.max_total_memory_bytes = before + bytes;
+        let input = core.prepare_regexp_input(&subject, false).unwrap();
+        assert_eq!(input.retained_bytes(), bytes);
+        assert_eq!(input.byte_index(1799), 5996);
+        assert_eq!(input.unit_index(5996), 1799);
+        drop(input);
+        assert_eq!(core.estimated_memory_bytes(), before);
     }
 
     #[test]
@@ -818,10 +892,7 @@ mod tests {
         let input = JsString::from("a😀\u{F0000}b");
         let encoded = RegExpInput::new(&input, false);
         let scalar = RegExpInput::new(&input, true);
-        assert!(matches!(
-            scalar.carrier,
-            RegExpCarrier::Utf8(Cow::Borrowed(_))
-        ));
+        assert!(matches!(scalar.carrier, RegExpCarrier::Borrowed { .. }));
         for index in 0..=input.utf16_len() {
             assert_eq!(encoded.unit_index(encoded.byte_index(index)), index);
         }
@@ -838,7 +909,7 @@ mod tests {
             let text = JsString::from(text);
             assert!(matches!(
                 RegExpInput::new(&text, false).carrier,
-                RegExpCarrier::Utf8(Cow::Borrowed(_))
+                RegExpCarrier::Borrowed { .. }
             ));
         }
     }

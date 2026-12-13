@@ -263,7 +263,7 @@ impl Text {
         if text.len() == utf16_len {
             return Self::Ascii(text);
         }
-        // Mirror `access::SparseIndex::for_text`: short/copy-sized and
+        // Mirror `access::SparseIndex::supports_text`: short/copy-sized and
         // pure 3-byte BMP strings never allocate a sparse UTF-16 index.
         if text.len() <= CONCAT_COPY_MAX_BYTES
             || utf16_len < 512
@@ -279,15 +279,15 @@ impl Text {
 
     #[cold]
     fn well_formed_slow(text: Arc<str>, utf16_len: usize) -> Self {
-        let index = access::SparseIndex::for_text(&text, utf16_len);
-        if !index.enabled() {
+        if !access::SparseIndex::supports_text(&text, utf16_len) {
             return Self::Complex(Arc::new(ComplexText::NonAscii {
                 utf8: text,
                 utf16_len,
             }));
         }
         let byte_len = text.len();
-        let index_bytes = CONCAT_NODE_BYTES.saturating_add(index.reserved_bytes());
+        let index_bytes = CONCAT_NODE_BYTES
+            .saturating_add(access::SparseIndex::reserved_bytes(byte_len, utf16_len));
         Self::Complex(Arc::new(ComplexText::Concat {
             node: Concat {
                 parts: Mutex::new(None),
@@ -298,7 +298,7 @@ impl Text {
                     piece_bytes: byte_len,
                 },
                 joined: OnceLock::from(text),
-                index,
+                index: access::SparseIndex::default(),
                 index_bytes,
             },
             utf16_len,
@@ -504,8 +504,7 @@ impl Ord for JsString {
 impl Concat {
     fn new(left: JsString, right: JsString) -> Self {
         let byte_len = left.utf8.len() + right.utf8.len();
-        let index =
-            access::SparseIndex::for_lengths(byte_len, left.utf16_len() + right.utf16_len());
+        let units = left.utf16_len() + right.utf16_len();
         // Joining releases owned children before this node builds its index.
         // A maximum reserves both retained states without charging a future
         // table at every ancestor of a skewed append chain.
@@ -513,13 +512,13 @@ impl Concat {
             .utf8
             .index_bytes()
             .saturating_add(right.utf8.index_bytes())
-            .max(index.reserved_bytes());
+            .max(access::SparseIndex::reserved_bytes(byte_len, units));
         Self {
             byte_len,
             tree: ConcatParts::joining(&left, &right),
             parts: Mutex::new(Some([left, right])),
             joined: OnceLock::new(),
-            index,
+            index: access::SparseIndex::default(),
             index_bytes,
         }
     }

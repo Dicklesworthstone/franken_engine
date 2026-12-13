@@ -34,9 +34,18 @@ fn ascii_middle_boundary(text: &str, length: usize, position: usize) -> Option<u
     if position < ASCII_MIDDLE_MIN_DISTANCE || length - position < ASCII_MIDDLE_MIN_DISTANCE {
         return None;
     }
+    ascii_middle_prefix_excess(text, length).map(|extra| position + extra)
+}
+
+/// When the middle is ASCII, a single displacement converts both ways.
+/// The caller still has to check that its position lies between the fringes.
+fn ascii_middle_prefix_excess(text: &str, length: usize) -> Option<usize> {
+    if length < 2 * ASCII_MIDDLE_MIN_DISTANCE {
+        return None;
+    }
     let excess = text.len() - length;
     if excess == 0 {
-        return Some(position);
+        return Some(0);
     }
     // Dense Unicode cannot fit in the fringes; do not scan them speculatively.
     if excess > 2 * ASCII_FRINGE_BYTES {
@@ -53,7 +62,7 @@ fn ascii_middle_boundary(text: &str, length: usize, position: usize) -> Option<u
     // Round INWARD so the proof never charges a partial scalar's excess.
     let prefix_excess = prefix_end - text[..prefix_end].encode_utf16().count();
     let suffix_excess = text.len() - suffix_start - text[suffix_start..].encode_utf16().count();
-    (prefix_excess + suffix_excess == excess).then_some(position + prefix_excess)
+    (prefix_excess + suffix_excess == excess).then_some(prefix_excess)
 }
 
 /// A checkpoint every 64 UTF-16 code units bounds each indexed read to a
@@ -69,59 +78,49 @@ struct Checkpoint {
 
 /// Immutable lookup metadata. Its full eventual allocation is reserved at
 /// construction; queries can initialize the table but cannot grow it.
+#[derive(Default)]
 pub(super) struct SparseIndex {
-    units: usize,
+    // The string already stores its UTF-16 length. Use that space for
+    // the answer shared by repeated non-Unicode RegExp executions.
+    supplementary: OnceLock<bool>,
     checkpoints: OnceLock<Box<[Checkpoint]>>,
 }
 
 impl SparseIndex {
-    pub(super) fn for_lengths(bytes: usize, units: usize) -> Self {
-        let enabled =
-            units >= INDEX_MIN_UNITS && bytes != units && units.checked_mul(3) != Some(bytes);
-        Self {
-            units: if enabled { units } else { 0 },
-            checkpoints: OnceLock::new(),
-        }
+    fn enabled(bytes: usize, units: usize) -> bool {
+        units >= INDEX_MIN_UNITS && bytes != units && units.checked_mul(3) != Some(bytes)
     }
 
-    pub(super) fn for_text(text: &str, units: usize) -> Self {
-        let mut index = Self::for_lengths(text.len(), units);
+    pub(super) fn supports_text(text: &str, units: usize) -> bool {
         // Copy-sized leaves are repeatedly replaced while appends coalesce
         // pieces. Their scans are bounded already, so avoid allocating an
         // index carrier for each intermediate leaf. Fringe proofs likewise
         // bound strings whose few Unicode scalars are confined to the ends.
-        if index.enabled()
-            && (text.len() <= super::CONCAT_COPY_MAX_BYTES
-                || ascii_middle_boundary(text, units, units / 2).is_some())
-        {
-            index.units = 0;
-        }
-        index
+        Self::enabled(text.len(), units)
+            && text.len() > super::CONCAT_COPY_MAX_BYTES
+            && ascii_middle_boundary(text, units, units / 2).is_none()
     }
 
-    pub(super) fn enabled(&self) -> bool {
-        self.units != 0
-    }
-
-    pub(super) fn reserved_bytes(&self) -> usize {
-        if self.units == 0 {
+    pub(super) fn reserved_bytes(bytes: usize, units: usize) -> usize {
+        if !Self::enabled(bytes, units) {
             0
         } else {
-            ((self.units - 1) / INDEX_STRIDE + 1).saturating_mul(std::mem::size_of::<Checkpoint>())
+            ((units - 1) / INDEX_STRIDE + 1).saturating_mul(std::mem::size_of::<Checkpoint>())
         }
     }
 
     fn boundary(
         &self,
         text: &str,
+        units: usize,
         position: usize,
         release_parts: impl FnOnce(),
     ) -> Option<(usize, bool)> {
-        if !self.enabled() {
+        if !Self::enabled(text.len(), units) {
             return None;
         }
-        debug_assert!(position <= self.units);
-        if position == self.units {
+        debug_assert!(position <= units);
+        if position == units {
             return Some((text.len(), false));
         }
         if position == 0 {
@@ -129,33 +128,12 @@ impl SparseIndex {
         }
         // A cold read near either edge is already bounded by the stride.
         // Preserve that path instead of scanning the whole string to index it.
-        if (position <= INDEX_STRIDE || self.units - position <= INDEX_STRIDE)
+        if (position <= INDEX_STRIDE || units - position <= INDEX_STRIDE)
             && self.checkpoints.get().is_none()
         {
             return None;
         }
-        let checkpoints = self.checkpoints.get_or_init(|| {
-            // Publication can precede the publishing thread's child release.
-            // Retire owned children even in that race before allocating here.
-            release_parts();
-            let count = (self.units - 1) / INDEX_STRIDE + 1;
-            let mut checkpoints = Vec::with_capacity(count);
-            let mut unit = 0;
-            let mut next = 0;
-            for (byte, scalar) in text.char_indices() {
-                let width = scalar.len_utf16();
-                if next < unit + width {
-                    // Record the scalar's start, not a byte inside it. When
-                    // next bisects a pair, unit is exactly one less than next.
-                    checkpoints.push(Checkpoint { byte, unit });
-                    next += INDEX_STRIDE;
-                }
-                unit += width;
-            }
-            debug_assert_eq!(unit, self.units);
-            debug_assert_eq!(checkpoints.len(), count);
-            checkpoints.into_boxed_slice()
-        });
+        let checkpoints = self.table(text, units, release_parts);
         let checkpoint = checkpoints[position / INDEX_STRIDE];
         let mut offset = position - checkpoint.unit;
         for (byte, scalar) in text[checkpoint.byte..].char_indices() {
@@ -170,18 +148,48 @@ impl SparseIndex {
         }
         unreachable!("checkpoint and cached UTF-16 length must agree")
     }
+
+    fn table(&self, text: &str, units: usize, release_parts: impl FnOnce()) -> &[Checkpoint] {
+        debug_assert!(Self::enabled(text.len(), units));
+        self.checkpoints.get_or_init(|| {
+            // Publication can precede the publishing thread's child release.
+            // Retire owned children even in that race before allocating here.
+            release_parts();
+            let count = (units - 1) / INDEX_STRIDE + 1;
+            let mut checkpoints = Vec::with_capacity(count);
+            let mut unit = 0;
+            let mut next = 0;
+            for (byte, scalar) in text.char_indices() {
+                let width = scalar.len_utf16();
+                if next < unit + width {
+                    // Record the scalar's start, not a byte inside it. When
+                    // next bisects a pair, unit is exactly one less than next.
+                    checkpoints.push(Checkpoint { byte, unit });
+                    next += INDEX_STRIDE;
+                }
+                unit += width;
+            }
+            debug_assert_eq!(unit, units);
+            debug_assert_eq!(checkpoints.len(), count);
+            checkpoints.into_boxed_slice()
+        })
+    }
 }
 
 impl Text {
-    fn indexed_boundary(&self, text: &str, position: usize) -> Option<(usize, bool)> {
-        match self.concat_node() {
-            None => None,
-            Some(node) => node.index.boundary(text, position, || node.release_parts()),
-        }
+    fn indexed_boundary(
+        &self,
+        text: &str,
+        length: usize,
+        position: usize,
+    ) -> Option<(usize, bool)> {
+        let node = self.concat_node()?;
+        node.index
+            .boundary(text, length, position, || node.release_parts())
     }
 
     fn utf16_boundary(&self, text: &str, length: usize, position: usize) -> (usize, bool) {
-        self.indexed_boundary(text, position)
+        self.indexed_boundary(text, length, position)
             .unwrap_or_else(|| utf16_boundary(text, length, position))
     }
 
@@ -200,14 +208,14 @@ impl Text {
         // when its joined contents admit a bounded fringe proof. Keep those
         // cold searches allocation-free; populated indices remain the hot path.
         if let Some(node) = self.concat_node()
-            && node.index.enabled()
+            && SparseIndex::enabled(text.len(), length)
             && node.index.checkpoints.get().is_none()
             && let Some(byte) = ascii_middle_boundary(text, length, position)
                 .or_else(|| fixed_width::three_byte_boundary(text, length, position))
         {
             return (byte, false);
         }
-        self.indexed_boundary(text, position)
+        self.indexed_boundary(text, length, position)
             .unwrap_or_else(|| utf16_search_boundary(text, length, position))
     }
 }
@@ -293,6 +301,81 @@ fn utf16_boundary_impl<const PROBE_ASCII: bool>(
 }
 
 impl JsString {
+    /// True if the string contains a paired high and low surrogate. Unpaired
+    /// units project to U+FFFD and never produce a four-byte UTF-8 lead.
+    pub fn has_supplementary_code_point(&self) -> bool {
+        let units = self.utf16_len();
+        if self.len() == units || units.checked_mul(3) == Some(self.len()) {
+            return false;
+        }
+        let text = self.as_utf8_projection();
+        let scan = || text.bytes().any(|byte| byte >= 0xF0);
+        if let Some(node) = self.utf8.concat_node() {
+            return *node.index.supplementary.get_or_init(scan);
+        }
+        // Long, unindexed leaves can also have non-ASCII text confined
+        // to the ends. Their interior need never be scanned.
+        if ascii_middle_prefix_excess(text, units).is_some() {
+            let bytes = text.as_bytes();
+            return bytes[..ASCII_FRINGE_BYTES]
+                .iter()
+                .chain(&bytes[bytes.len() - ASCII_FRINGE_BYTES..])
+                .any(|&byte| byte >= 0xF0);
+        }
+        scan()
+    }
+
+    /// Byte offset in the UTF-8 projection of the scalar containing `unit`.
+    /// Both halves of a surrogate pair select its first byte. Positions past
+    /// the last unit select the end of the projection.
+    pub fn utf8_byte_offset(&self, unit: usize) -> usize {
+        let length = self.utf16_len();
+        let position = unit.min(length);
+        if self.is_ascii() {
+            return position;
+        }
+        self.utf8
+            .utf16_search_boundary(self.as_utf8_projection(), length, position)
+            .0
+    }
+
+    /// Convert a character boundary in the UTF-8 projection to a UTF-16
+    /// position. Repeated matches share the table used for string indexing.
+    pub fn utf16_offset_for_byte(&self, byte: usize) -> Option<usize> {
+        let text = self.as_utf8_projection();
+        if !text.is_char_boundary(byte) {
+            return None;
+        }
+        let units = self.utf16_len();
+        if text.len() == units {
+            return Some(byte);
+        }
+        if units.checked_mul(3) == Some(text.len()) {
+            return Some(byte / 3);
+        }
+        let remaining = text.len() - byte;
+        if byte.min(remaining) > INDEX_STRIDE {
+            if let Some(extra) = ascii_middle_prefix_excess(text, units) {
+                return Some(byte - extra);
+            }
+            if let Some(node) = self.utf8.concat_node()
+                && SparseIndex::enabled(text.len(), units)
+            {
+                let table = node.index.table(text, units, || node.release_parts());
+                // The first checkpoint is (0, 0). A checkpoint that bisects
+                // a pair names the scalar's start in both coordinate systems.
+                let next = table.partition_point(|entry| entry.byte <= byte);
+                let base = table[next - 1];
+                return Some(base.unit + text[base.byte..byte].encode_utf16().count());
+            }
+        }
+        if byte <= remaining {
+            Some(text[..byte].encode_utf16().count())
+        } else {
+            Some(units - text[byte..].encode_utf16().count())
+        }
+    }
+
     /// Read at an in-range UTF-16 offset in a leaf or an already joined node.
     /// Concatenation children are well-formed, so a surrogate pair cannot
     /// straddle their boundary. CodePointAt can therefore read both halves
@@ -502,7 +585,7 @@ impl JsString {
                 let skipped = usize::from(second);
                 let (stop, split_end) = self
                     .utf8
-                    .indexed_boundary(text, end)
+                    .indexed_boundary(text, utf16_len, end)
                     .map(|(stop, split)| (stop - byte, split))
                     .unwrap_or_else(|| {
                         utf16_boundary(rest, utf16_len - start + skipped, count + skipped)
@@ -549,6 +632,75 @@ impl JsString {
 mod tests {
     use super::*;
     use crate::js_string::CONCAT_COPY_MAX_BYTES;
+
+    fn check_projection_offsets(value: &JsString) {
+        let retained = value.retained_bytes(16);
+        let text = value.as_utf8_projection();
+        let has_pair = text.chars().any(|ch| ch.len_utf16() == 2);
+        assert_eq!(value.has_supplementary_code_point(), has_pair);
+        let mut unit = 0;
+        for (byte, ch) in text.char_indices() {
+            assert_eq!(value.utf16_offset_for_byte(byte), Some(unit));
+            for interior in 1..ch.len_utf8() {
+                assert_eq!(value.utf16_offset_for_byte(byte + interior), None);
+            }
+            for _ in 0..ch.len_utf16() {
+                assert_eq!(value.utf8_byte_offset(unit), byte);
+                unit += 1;
+            }
+        }
+        assert_eq!(unit, value.utf16_len());
+        assert_eq!(value.utf16_offset_for_byte(text.len()), Some(unit));
+        assert_eq!(value.utf16_offset_for_byte(usize::MAX), None);
+        assert_eq!(value.utf8_byte_offset(unit), text.len());
+        assert_eq!(value.utf8_byte_offset(usize::MAX), text.len());
+        assert_eq!(value.retained_bytes(16), retained);
+    }
+
+    #[test]
+    fn matcher_offsets_cover_projection_edges_fringe_and_mixed_width_text() {
+        for text in [
+            String::new(),
+            "a".repeat(1025),
+            "é".repeat(512),
+            "中".repeat(2050),
+            format!("é{}字", "a".repeat(512)),
+            format!("𐀀ต{}😀", "a".repeat(1800)),
+            format!("{}😀{}é", "x".repeat(30), "a".repeat(1400)),
+            "a\u{301}β中".repeat(333),
+        ] {
+            check_projection_offsets(&JsString::from(text));
+        }
+        check_projection_offsets(&JsString::from_code_units(&[0xD800, 65, 0xDFFF]));
+        check_projection_offsets(&JsString::from_code_units(&[
+            0xD800, 0xD83D, 0xDE00, 0xDFFF,
+        ]));
+    }
+
+    #[test]
+    fn matcher_offsets_share_the_string_index_across_clones_and_pair_splits() {
+        let left = format!("{}😀{}", "x".repeat(63), "β😀a".repeat(400));
+        let right = "aé日".repeat(500);
+        for value in [
+            JsString::from(format!("{left}{right}")),
+            JsString::from(left.as_str()).concat(&JsString::from(right)),
+        ] {
+            let node = value.utf8.concat_node().unwrap();
+            let shared = value.clone();
+            assert!(node.index.checkpoints.get().is_none());
+            assert!(value.has_supplementary_code_point());
+            assert_eq!(node.index.supplementary.get(), Some(&true));
+            assert_eq!(value.utf16_offset_for_byte(63), Some(63));
+            assert!(node.index.checkpoints.get().is_none());
+            // First build the inverse lookup, where the 64th unit splits a pair.
+            assert_eq!(value.utf16_offset_for_byte(67), Some(65));
+            let first = node.index.checkpoints.get().unwrap().as_ptr();
+            assert_eq!(shared.utf8_byte_offset(64), 63);
+            check_projection_offsets(&shared);
+            let other = shared.utf8.concat_node().unwrap();
+            assert_eq!(other.index.checkpoints.get().unwrap().as_ptr(), first);
+        }
+    }
 
     #[test]
     fn cold_edge_reads_do_not_build_a_whole_string_index() {
@@ -657,7 +809,7 @@ mod tests {
                 panic!("fixture requires a published concatenation");
             };
             assert!(node.joined.get().is_some());
-            assert!(node.index.enabled());
+            assert!(SparseIndex::enabled(node.byte_len, units.len()));
             assert!(node.index.checkpoints.get().is_none());
             let retained = value.retained_bytes(16);
             let needle = JsString::from(needle);

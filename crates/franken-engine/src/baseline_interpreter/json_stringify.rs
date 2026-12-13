@@ -847,7 +847,7 @@ impl InterpreterCore {
                 return Ok(None);
             };
             if proto.brand() == Some(PROXY_TYPE_TAG)
-                || proto.properties.get("toJSON").is_some()
+                || proto.properties.contains_key("toJSON")
                 || !proto.property_labels_exact_empty()
                 || self.object_mutation_labels.contains_key(&proto_id)
                 || proto.prototype.is_some()
@@ -860,7 +860,7 @@ impl InterpreterCore {
                 return Ok(None);
             };
             if proto.brand() == Some(PROXY_TYPE_TAG)
-                || proto.properties.get("toJSON").is_some()
+                || proto.properties.contains_key("toJSON")
                 || !proto.property_labels_exact_empty()
                 || self.object_mutation_labels.contains_key(&proto_id)
                 || (proto.prototype.is_some() && proto.prototype != object_proto)
@@ -1206,7 +1206,7 @@ impl InterpreterCore {
                                         || !self.object_is_free_of_host_tables(oid)
                                         || (!self.mapped_argument_bindings.is_empty()
                                             && self.mapped_argument_bindings.contains_key(&oid))
-                                        || obj.properties.get("toJSON").is_some()
+                                        || obj.properties.contains_key("toJSON")
                                     {
                                         break;
                                     }
@@ -1217,10 +1217,11 @@ impl InterpreterCore {
                                         let Some(len) = obj.cached_dense_length else {
                                             break;
                                         };
-                                        let length_matches = match obj.properties.get("length") {
-                                            Some(Value::Int(cur)) => *cur == i64::from(len),
-                                            None => len == 0,
-                                            _ => false,
+                                        let length_matches = match obj.properties.get_ordinary_int("length") {
+                                            Some(cur) => cur == i64::from(len),
+                                            None => {
+                                                len == 0 && !obj.properties.contains_key("length")
+                                            }
                                         };
                                         if !length_matches {
                                             break;
@@ -1261,13 +1262,13 @@ impl InterpreterCore {
                                                     return None;
                                                 }
                                                 let mut bound = 2usize; // "{}"
-                                                for (k, v) in obj.properties.iter() {
+                                                let mut check_entry = |k: &str, v: &Value| -> bool {
                                                     if v.is_callable() {
-                                                        return None;
+                                                        return false;
                                                     }
                                                     let val_bound = match v {
                                                         Value::Undefined | Value::Symbol(_) => {
-                                                            continue;
+                                                            return true;
                                                         }
                                                         Value::Null | Value::Bool(_) => 5usize,
                                                         Value::Int(_) | Value::Float(_) => 32usize,
@@ -1275,23 +1276,50 @@ impl InterpreterCore {
                                                             if s.is_well_formed()
                                                                 && s.concat_parts().nodes == 0 =>
                                                         {
-                                                            let text = s.as_str()?;
-                                                            text.len()
-                                                                .checked_mul(6)?
-                                                                .checked_add(2)?
+                                                            let Some(text) = s.as_str() else {
+                                                                return false;
+                                                            };
+                                                            let Some(b) = text
+                                                                .len()
+                                                                .checked_mul(6)
+                                                                .and_then(|n| n.checked_add(2))
+                                                            else {
+                                                                return false;
+                                                            };
+                                                            b
                                                         }
-                                                        _ => return None,
+                                                        _ => return false,
                                                     };
-                                                    let key_bound =
-                                                        k.len().checked_mul(6)?.checked_add(4)?;
-                                                    bound = bound
-                                                        .checked_add(key_bound)?
-                                                        .checked_add(val_bound)?;
-                                                    if bound > 4096 {
-                                                        return None;
-                                                    }
-                                                }
-                                                if out.len().checked_add(bound)? <= max_string_size
+                                                    let Some(key_bound) = k
+                                                        .len()
+                                                        .checked_mul(6)
+                                                        .and_then(|n| n.checked_add(4))
+                                                    else {
+                                                        return false;
+                                                    };
+                                                    let Some(next) = bound
+                                                        .checked_add(key_bound)
+                                                        .and_then(|n| n.checked_add(val_bound))
+                                                    else {
+                                                        return false;
+                                                    };
+                                                    bound = next;
+                                                    bound <= 4096
+                                                };
+                                                let all_ok = match obj
+                                                    .properties
+                                                    .try_for_each_shaped_entry(|k, v| {
+                                                        check_entry(k, &v)
+                                                    }) {
+                                                    Some(ok) => ok,
+                                                    None => obj
+                                                        .properties
+                                                        .iter()
+                                                        .all(|(k, v)| check_entry(k, v)),
+                                                };
+                                                if all_ok
+                                                    && out.len().checked_add(bound)?
+                                                        <= max_string_size
                                                 {
                                                     Some(bound)
                                                 } else {
@@ -1308,10 +1336,10 @@ impl InterpreterCore {
                                             };
                                             out.push(b'{');
                                             let mut emitted = false;
-                                            for (k, v) in obj.properties.iter() {
+                                            let mut emit_entry = |k: &str, v: &Value| {
                                                 if matches!(v, Value::Undefined | Value::Symbol(_))
                                                 {
-                                                    continue;
+                                                    return;
                                                 }
                                                 if emitted {
                                                     out.push(b',');
@@ -1350,6 +1378,18 @@ impl InterpreterCore {
                                                     _ => unreachable!(
                                                         "leaf object values validated above"
                                                     ),
+                                                }
+                                            };
+                                            if obj
+                                                .properties
+                                                .try_for_each_shaped_entry(|k, v| {
+                                                    emit_entry(k, &v);
+                                                    true
+                                                })
+                                                .is_none()
+                                            {
+                                                for (k, v) in obj.properties.iter() {
+                                                    emit_entry(k, v);
                                                 }
                                             }
                                             out.push(b'}');
@@ -1417,8 +1457,7 @@ impl InterpreterCore {
                             let Some(elem) = self
                                 .heap
                                 .get(object.0 as usize)
-                                .and_then(|o| o.properties.get_index(idx))
-                                .cloned()
+                                .and_then(|o| o.properties.get_index_value(idx))
                             else {
                                 return Ok(());
                             };

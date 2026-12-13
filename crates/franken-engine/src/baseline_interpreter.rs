@@ -7962,42 +7962,65 @@ fn static_hostcall_name(tag: &str) -> Option<&'static str> {
     static_hostcall_owner_and_name(tag).map(|(_, name)| name)
 }
 
+type StaticHostcallIndex = BTreeMap<&'static str, (&'static str, &'static str)>;
+
+/// Reverse the lowering tables once. A static function's name and length can
+/// be observed on every call in a hot loop. Only the spelling is immutable.
+/// The function object, receiver, property descriptors and authority are
+/// still resolved in the active realm.
+fn static_hostcall_index() -> &'static StaticHostcallIndex {
+    static INDEX: OnceLock<StaticHostcallIndex> = OnceLock::new();
+    INDEX.get_or_init(|| {
+        use crate::lowering_pipeline as lowering;
+
+        let mut index = StaticHostcallIndex::new();
+        // Keep the first match in the same order as the forward tables.
+        // Number.parseInt and globalThis.parseInt share a tag, for example.
+        let mut add = |tag: Option<&'static str>, owner: &'static str, member: &'static str| {
+            if let Some(tag) = tag {
+                index.entry(tag).or_insert((owner, member));
+            }
+        };
+        for owner in SLOT0_STATIC_GLOBALS {
+            for member in SLOT0_STATIC_MEMBERS {
+                add(
+                    lowering::slot0_static_member_capability(owner, member),
+                    owner,
+                    member,
+                );
+            }
+        }
+        for name in GLOBAL_FUNCTION_VALUES {
+            add(
+                lowering::global_function_capability(name),
+                "globalThis",
+                name,
+            );
+        }
+        for name in REFLECT_MEMBERS {
+            add(lowering::reflect_member_capability(name), "Reflect", name);
+        }
+        for name in lowering::OBJECT_RECEIVER_STATIC_MEMBERS {
+            add(
+                lowering::object_receiver_static_member_capability(name),
+                "Object",
+                name,
+            );
+        }
+        add(Some("builtin:ProcessNextTick"), "process", "nextTick");
+        add(Some("builtin:Eval"), "globalThis", "eval");
+        index
+    })
+}
+
 /// Owner (`"Object"`, `"globalThis"`, `"Reflect"`, ...) and member name of a
 /// first-class static builtin tag.
 fn static_hostcall_owner_and_name(tag: &str) -> Option<(&'static str, &'static str)> {
-    slot0_static_owner_and_member(tag)
-        .or_else(|| {
-            GLOBAL_FUNCTION_VALUES
-                .iter()
-                .copied()
-                .find(|name| {
-                    crate::lowering_pipeline::global_function_capability(name) == Some(tag)
-                })
-                .map(|name| ("globalThis", name))
-        })
-        .or_else(|| {
-            REFLECT_MEMBERS
-                .iter()
-                .copied()
-                .find(|member| {
-                    crate::lowering_pipeline::reflect_member_capability(member) == Some(tag)
-                })
-                .map(|member| ("Reflect", member))
-        })
-        .or_else(|| {
-            crate::lowering_pipeline::OBJECT_RECEIVER_STATIC_MEMBERS
-                .iter()
-                .copied()
-                .find(|member| {
-                    crate::lowering_pipeline::object_receiver_static_member_capability(member)
-                        == Some(tag)
-                })
-                .map(|member| ("Object", member))
-        })
-        // `process.nextTick` read as a value (bd-9vouw.186).
-        .or_else(|| (tag == "builtin:ProcessNextTick").then_some(("process", "nextTick")))
-        // `eval` read as a value (bd-9vouw.191).
-        .or_else(|| (tag == "builtin:Eval").then_some(("globalThis", "eval")))
+    static_hostcall_index()
+        .get(tag)
+        .copied()
+        // Module members have observable names too, but are never accepted
+        // by canonical_static_hostcall_tag for global static reconstruction.
         // `require('events').once` (bd-9vouw.210).
         .or_else(|| (tag == "builtin:EventsOnce").then_some(("events", "once")))
         // Native `Readable.from` kernel read as a static hostcall value (bd-305gi.2).
@@ -8039,17 +8062,6 @@ fn static_hostcall_owner_and_name(tag: &str) -> Option<(&'static str, &'static s
                 .find(|name| crate::lowering_pipeline::os_method_capability(name) == Some(tag))
                 .map(|name| ("os", name))
         })
-        // The members of `require('querystring')` (bd-9vouw.439): `parse`
-        // and `stringify` before their `decode`/`encode` aliases.
-        .or_else(|| {
-            crate::lowering_pipeline::QUERYSTRING_METHOD_NAMES
-                .iter()
-                .copied()
-                .find(|name| {
-                    crate::lowering_pipeline::querystring_method_capability(name) == Some(tag)
-                })
-                .map(|name| ("querystring", name))
-        })
         .or_else(|| {
             crate::lowering_pipeline::CRYPTO_METHOD_NAMES
                 .iter()
@@ -8087,35 +8099,9 @@ const REFLECT_MEMBERS: [&str; 13] = [
 /// The `'static` spelling of a first-class static builtin tag, or `None` if
 /// the shared lowering tables cannot produce it.
 fn canonical_static_hostcall_tag(tag: &str) -> Option<&'static str> {
-    SLOT0_STATIC_GLOBALS
-        .iter()
-        .flat_map(|global| {
-            SLOT0_STATIC_MEMBERS.iter().filter_map(move |member| {
-                crate::lowering_pipeline::slot0_static_member_capability(global, member)
-            })
-        })
-        .chain(
-            GLOBAL_FUNCTION_VALUES
-                .iter()
-                .filter_map(|name| crate::lowering_pipeline::global_function_capability(name)),
-        )
-        .chain(
-            REFLECT_MEMBERS
-                .iter()
-                .filter_map(|member| crate::lowering_pipeline::reflect_member_capability(member)),
-        )
-        .chain(
-            crate::lowering_pipeline::OBJECT_RECEIVER_STATIC_MEMBERS
-                .iter()
-                .filter_map(|member| {
-                    crate::lowering_pipeline::object_receiver_static_member_capability(member)
-                }),
-        )
-        // `process.nextTick` read as a value (bd-9vouw.186).
-        .chain(std::iter::once("builtin:ProcessNextTick"))
-        // `eval` read as a value (bd-9vouw.191).
-        .chain(std::iter::once("builtin:Eval"))
-        .find(|candidate| *candidate == tag)
+    static_hostcall_index()
+        .get_key_value(tag)
+        .map(|(&canonical, _)| canonical)
 }
 
 /// Where a collection constructor reads its seed values from.
@@ -8202,22 +8188,6 @@ const SLOT0_STATIC_MEMBERS: [&str; 46] = [
     "isBuffer",
     "isEncoding",
 ];
-
-/// Owner global and member name for a slot-0 static hostcall tag, for
-/// `Function.prototype.name` style display and `length` lookup. Only tags the
-/// shared lowering table can produce resolve.
-fn slot0_static_owner_and_member(tag: &str) -> Option<(&'static str, &'static str)> {
-    SLOT0_STATIC_GLOBALS.iter().copied().find_map(|global| {
-        SLOT0_STATIC_MEMBERS
-            .iter()
-            .copied()
-            .find(|member| {
-                crate::lowering_pipeline::slot0_static_member_capability(global, member)
-                    == Some(tag)
-            })
-            .map(|member| (global, member))
-    })
-}
 
 impl Value {
     pub fn str(value: impl Into<JsString>) -> Self {

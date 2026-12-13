@@ -1,6 +1,51 @@
 #[allow(unused_imports)]
 use super::*;
 
+#[test]
+fn static_hostcall_index_preserves_name_precedence_and_exact_tag_scope() {
+    for (tag, owner, member) in [
+        ("builtin:StringFromCharCode", "String", "fromCharCode"),
+        ("builtin:DecodeURI", "globalThis", "decodeURI"),
+        ("builtin:parseInt", "Number", "parseInt"),
+        ("builtin:parseFloat", "Number", "parseFloat"),
+        ("builtin:ReflectOwnKeys", "Reflect", "ownKeys"),
+        ("builtin:ObjectIs", "Object", "is"),
+        ("builtin:ProcessNextTick", "process", "nextTick"),
+        ("builtin:Eval", "globalThis", "eval"),
+    ] {
+        let owned = tag.to_owned();
+        assert_eq!(
+            static_hostcall_owner_and_name(&owned),
+            Some((owner, member))
+        );
+        assert_eq!(canonical_static_hostcall_tag(&owned), Some(tag));
+    }
+
+    // A module function can have a display name without becoming a global
+    // constructor that may be reconstituted from a static-factory tag.
+    for (tag, owner, member) in [
+        ("builtin:EventsOnce", "events", "once"),
+        ("builtin:StreamReadableFrom", "Readable", "from"),
+        ("builtin:QuerystringEscape", "querystring", "qsEscape"),
+        ("builtin:QuerystringParse", "querystring", "parse"),
+        ("builtin:UrlFormat", "url", "format"),
+    ] {
+        assert_eq!(static_hostcall_owner_and_name(tag), Some((owner, member)));
+        assert_eq!(canonical_static_hostcall_tag(tag), None);
+    }
+    for tag in [
+        "",
+        "builtin:",
+        "builtin:DecodeUri",
+        "builtin:DecodeURI\0",
+        "builtin:builtin:Eval",
+        "builtin:ProcessNextTick.extra",
+    ] {
+        assert_eq!(static_hostcall_owner_and_name(tag), None);
+        assert_eq!(canonical_static_hostcall_tag(tag), None);
+    }
+}
+
 #[cfg(test)]
 mod function_prototype_call_apply_tests_current {
     #[allow(unused_imports)]

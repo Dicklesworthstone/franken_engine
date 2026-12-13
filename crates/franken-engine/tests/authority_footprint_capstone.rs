@@ -402,3 +402,188 @@ fn diff_behavior_reports_added_authority_ifc_and_boundary_signal() {
         "bundle events should include ambient-authority additions"
     );
 }
+
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+/// Run both renderers against real packages and check the on-disk report
+/// before inspecting individual events. Each comparison gets a fresh bundle.
+fn compare_packages(
+    before: &std::path::Path,
+    after: &std::path::Path,
+    exit: i32,
+) -> TestResult<(serde_json::Value, Vec<serde_json::Value>, String)> {
+    let bundle = tempdir()?;
+    let mut args = vec![
+        "diff-behavior",
+        before.to_str().ok_or("non-UTF-8 base path")?,
+        after.to_str().ok_or("non-UTF-8 candidate path")?,
+    ];
+    let human = run_frankenctl(&args);
+    assert_eq!(human.status.code(), Some(exit), "{}", stderr_string(&human));
+    args.extend([
+        "--format",
+        "json",
+        "--out",
+        bundle.path().to_str().ok_or("non-UTF-8 output path")?,
+    ]);
+    let output = run_frankenctl(&args);
+    assert_eq!(
+        output.status.code(),
+        Some(exit),
+        "{}",
+        stderr_string(&output)
+    );
+    let report = parse_stdout_json(&output);
+    let read = |file: &str| -> TestResult<serde_json::Value> {
+        Ok(serde_json::from_slice(&fs::read(
+            bundle.path().join(file),
+        )?)?)
+    };
+    assert_eq!(read("behavior_diff_report.json")?, report);
+    for side in ["before", "after"] {
+        let intake = read(&format!("{side}_intake_report.json"))?;
+        assert_content_hash(&intake, "report_sha256");
+        assert_eq!(intake["report_sha256"], report[side]["report_sha256"]);
+    }
+    let events = fs::read_to_string(bundle.path().join("events.jsonl"))?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((report, events, stdout_string(&human)))
+}
+
+#[test]
+fn diff_behavior_explains_medium_requirements_and_records_removals() -> TestResult {
+    let dir = tempdir()?;
+    let plain = dir.path().join("plain.js");
+    let reader = dir.path().join("reader.js");
+    fs::write(&plain, "export const label = \"demo\";\n")?;
+    fs::write(
+        &reader,
+        "export const label = hostcall<\"fs_read\">(\"label.txt\");\n",
+    )?;
+    let (report, added, human) = compare_packages(&plain, &reader, 1)?;
+    assert_eq!(report["severity"], "medium");
+    assert_eq!(report["delta_count"], 1);
+    assert!(
+        report["severity_rationale"][0]
+            .as_str()
+            .is_some_and(|reason| reason.contains("fs_read"))
+    );
+    assert!(!human.contains("no behavioral delta"));
+    assert_eq!(added.len(), 1);
+    assert_eq!(added[0]["event"], "diff_behavior.capability_added");
+    assert_eq!(added[0]["capability_tag"], "fs_read");
+    assert_eq!(added[0]["sites"], serde_json::json!(["reader.js@L1:22"]));
+    let (_, removed, _) = compare_packages(&reader, &plain, 1)?;
+    assert_eq!(removed.len(), 1);
+    assert_eq!(removed[0]["event"], "diff_behavior.capability_removed");
+    assert_eq!(removed[0]["sites"], added[0]["sites"]);
+    Ok(())
+}
+
+#[test]
+fn diff_behavior_preserves_the_removed_declassification_site() -> TestResult {
+    let dir = tempdir()?;
+    let plain = dir.path().join("plain.js");
+    let audit = dir.path().join("audit.js");
+    fs::write(&plain, "const token = \"secret_token\";\n")?;
+    fs::write(
+        &audit,
+        "const token = \"secret_token\";\nhostcall<\"declassify.audit\">(token);\n",
+    )?;
+    let (report, events, human) = compare_packages(&audit, &plain, 1)?;
+    assert_eq!(report["delta_count"], 2);
+    assert_eq!(events.len(), 2);
+    assert!(human.contains("removed declassification: audit.js"));
+    let finding = events
+        .iter()
+        .find(|e| e["event"] == "diff_behavior.required_declassification_removed")
+        .ok_or("missing declassification removal alongside the capability removal")?;
+    assert_eq!(finding["module"], "audit.js");
+    assert_eq!(finding["location"]["start_line"], 2);
+    assert_eq!(
+        finding["location"],
+        report["ifc_delta"]["removed_required_declassifications"][0]["location"]
+    );
+    Ok(())
+}
+
+#[test]
+fn diff_behavior_uses_coverage_and_analyzability_even_without_item_deltas() -> TestResult {
+    let dir = tempdir()?;
+    let full = dir.path().join("full");
+    let missing = dir.path().join("missing");
+    for root in [&full, &missing] {
+        fs::create_dir(root)?;
+        fs::write(
+            root.join("index.js"),
+            "import { label } from \"./label.js\";\nexport const title = label;\n",
+        )?;
+    }
+    fs::write(full.join("label.js"), "export const label = \"demo\";\n")?;
+    for (before, after, from, to, severity) in [
+        (&full, &missing, "complete", "bounded", "medium"),
+        (&missing, &full, "bounded", "complete", "low"),
+    ] {
+        let (report, events, human) = compare_packages(before, after, 1)?;
+        assert_eq!(report["delta_count"], 0);
+        assert_eq!(report["boundary_delta"]["completeness_changed"], true);
+        assert_eq!(report["severity"], severity);
+        assert!(!human.contains("no behavioral delta"));
+        assert_eq!(
+            events,
+            vec![serde_json::json!({
+                "event": "diff_behavior.completeness_changed", "before": from, "after": to,
+            })]
+        );
+    }
+
+    let unreadable = dir.path().join("invalid.js");
+    fs::write(&unreadable, [0xff, 0xfe])?;
+    let (failed, events, _) = compare_packages(&unreadable, &unreadable, 2)?;
+    assert_eq!(failed["delta_count"], 0);
+    assert_eq!(failed["severity"], "high");
+    assert_eq!(
+        events,
+        vec![serde_json::json!({
+            "event": "diff_behavior.unanalyzable", "before_analyzable": false, "after_analyzable": false,
+        })]
+    );
+
+    let (same, events, _) = compare_packages(&full, &full, 0)?;
+    assert_eq!(same["severity"], "none");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["event"], "diff_behavior.unchanged");
+    assert_eq!(events[0]["before"], same["before"]["report_sha256"]);
+    assert_eq!(events[0]["after"], same["after"]["report_sha256"]);
+    Ok(())
+}
+
+#[test]
+fn diff_behavior_reports_a_removed_external_dependency_without_other_deltas() -> TestResult {
+    let dir = tempdir()?;
+    let external = dir.path().join("external");
+    let local = dir.path().join("local");
+    fs::create_dir(&external)?;
+    fs::create_dir(&local)?;
+    fs::write(
+        external.join("index.js"),
+        "import { label } from \"tags\";\nexport const title = label;\n",
+    )?;
+    fs::write(
+        local.join("index.js"),
+        "import { label } from \"./label.js\";\nexport const title = label;\n",
+    )?;
+    fs::write(local.join("label.js"), "export const label = \"demo\";\n")?;
+    let (report, events, human) = compare_packages(&external, &local, 1)?;
+    assert_eq!(report["delta_count"], 1);
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        events[0]["event"],
+        "diff_behavior.external_dependency_removed"
+    );
+    assert_eq!(events[0]["specifier"], "tags");
+    assert!(human.contains("removed external dependency: tags"));
+    Ok(())
+}

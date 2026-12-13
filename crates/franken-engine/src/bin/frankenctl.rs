@@ -20,7 +20,9 @@ use frankenengine_engine::authority_footprint::{
 use frankenengine_engine::baseline_interpreter::{
     ConsoleEntry, InterpreterConfig, InterpreterError,
 };
-use frankenengine_engine::behavioral_diff::{BehavioralDiffReport, diff_package_behavior};
+use frankenengine_engine::behavioral_diff::{
+    BehavioralDiffOutcome, BehavioralDiffReport, diff_package_behavior,
+};
 use frankenengine_engine::benchmark_denominator::{
     PublicationContext, PublicationGateInput, evaluate_publication_gate,
 };
@@ -6320,81 +6322,111 @@ fn render_onboard_events_jsonl(report: &PackageIntakeReport) -> Result<String, S
 }
 
 fn render_diff_behavior_events_jsonl(report: &BehavioralDiffReport) -> Result<String, String> {
-    let mut lines = String::new();
-    let mut push = |value: serde_json::Value| -> Result<(), String> {
-        let encoded = serde_json::to_string(&value)
+    // Preserve the sites and locations in each report record, in both
+    // directions. The event name identifies the kind of change.
+    #[derive(Serialize)]
+    struct Event<'a, T> {
+        event: &'a str,
+        #[serde(flatten)]
+        details: &'a T,
+    }
+
+    fn emit<T: Serialize>(lines: &mut String, event: &str, details: &T) -> Result<(), String> {
+        let encoded = serde_json::to_string(&Event { event, details })
             .map_err(|error| format!("failed to encode diff-behavior event: {error}"))?;
         lines.push_str(&encoded);
         lines.push('\n');
         Ok(())
-    };
+    }
 
-    for capability in &report.capability_delta.added {
-        push(serde_json::json!({
-            "event": "diff_behavior.capability_added",
-            "capability_tag": &capability.capability_tag,
-            "capability": capability.capability,
-            "sites": &capability.sites,
-        }))?;
+    fn changes<T: Serialize>(
+        lines: &mut String,
+        kind: &str,
+        added: &[T],
+        removed: &[T],
+    ) -> Result<(), String> {
+        for (action, items) in [("added", added), ("removed", removed)] {
+            if items.is_empty() {
+                continue;
+            }
+            let event = format!("diff_behavior.{kind}_{action}");
+            for item in items {
+                emit(lines, &event, item)?;
+            }
+        }
+        Ok(())
     }
-    for capability in &report.capability_delta.removed {
-        push(serde_json::json!({
-            "event": "diff_behavior.capability_removed",
-            "capability_tag": &capability.capability_tag,
-            "capability": capability.capability,
-        }))?;
+
+    let mut lines = String::new();
+    let caps = &report.capability_delta;
+    let ambient = &report.ambient_authority_delta;
+    let ifc = &report.ifc_delta;
+    let boundary = &report.boundary_delta;
+    changes(&mut lines, "capability", &caps.added, &caps.removed)?;
+    changes(
+        &mut lines,
+        "ambient_authority",
+        &ambient.added,
+        &ambient.removed,
+    )?;
+    changes(
+        &mut lines,
+        "required_declassification",
+        &ifc.added_required_declassifications,
+        &ifc.removed_required_declassifications,
+    )?;
+    changes(
+        &mut lines,
+        "unsupported_flow",
+        &ifc.added_unsupported_flows,
+        &ifc.removed_unsupported_flows,
+    )?;
+    changes(
+        &mut lines,
+        "external_dependency",
+        &boundary.added_external_dependencies,
+        &boundary.removed_external_dependencies,
+    )?;
+    changes(
+        &mut lines,
+        "unanalyzable_module",
+        &boundary.added_unanalyzable_modules,
+        &boundary.removed_unanalyzable_modules,
+    )?;
+    changes(
+        &mut lines,
+        "resolution_divergence",
+        &boundary.added_resolution_divergences,
+        &boundary.removed_resolution_divergences,
+    )?;
+    if boundary.completeness_changed {
+        emit(
+            &mut lines,
+            "diff_behavior.completeness_changed",
+            &serde_json::json!({
+                "before": report.before.completeness,
+                "after": report.after.completeness,
+            }),
+        )?;
     }
-    for finding in &report.ambient_authority_delta.added {
-        push(serde_json::json!({
-            "event": "diff_behavior.ambient_authority_added",
-            "module": &finding.module,
-            "accessor": &finding.accessor,
-            "implied_capability": finding.implied_capability,
-            "message": &finding.message,
-        }))?;
-    }
-    for finding in &report.ifc_delta.added_required_declassifications {
-        push(serde_json::json!({
-            "event": "diff_behavior.required_declassification_added",
-            "module": &finding.module,
-            "message": &finding.message,
-        }))?;
-    }
-    for finding in &report.ifc_delta.added_unsupported_flows {
-        push(serde_json::json!({
-            "event": "diff_behavior.unsupported_flow_added",
-            "module": &finding.module,
-            "message": &finding.message,
-        }))?;
-    }
-    for dep in &report.boundary_delta.added_external_dependencies {
-        push(serde_json::json!({
-            "event": "diff_behavior.external_dependency_added",
-            "specifier": &dep.specifier,
-            "sites": &dep.sites,
-        }))?;
-    }
-    for module in &report.boundary_delta.added_unanalyzable_modules {
-        push(serde_json::json!({
-            "event": "diff_behavior.unanalyzable_module_added",
-            "module": &module.module,
-            "reason": &module.reason,
-        }))?;
-    }
-    for edge in &report.boundary_delta.added_resolution_divergences {
-        push(serde_json::json!({
-            "event": "diff_behavior.resolution_divergence_added",
-            "from_module": &edge.from_module,
-            "specifier": &edge.specifier,
-            "outcomes": &edge.outcomes,
-        }))?;
-    }
-    if report.delta_count == 0 {
-        push(serde_json::json!({
-            "event": "diff_behavior.unchanged",
-            "before": &report.before.report_sha256,
-            "after": &report.after.report_sha256,
-        }))?;
+    match report.outcome() {
+        BehavioralDiffOutcome::Unchanged => emit(
+            &mut lines,
+            "diff_behavior.unchanged",
+            &serde_json::json!({
+                "before": &report.before.report_sha256,
+                "after": &report.after.report_sha256,
+            }),
+        )?,
+        BehavioralDiffOutcome::Unanalyzable => emit(
+            &mut lines,
+            "diff_behavior.unanalyzable",
+            &serde_json::json!({
+                "before_analyzable": report.before.analyzable,
+                "after_analyzable": report.after.analyzable,
+            }),
+        )?,
+        BehavioralDiffOutcome::DeltasPresent => {}
     }
     Ok(lines)
 }

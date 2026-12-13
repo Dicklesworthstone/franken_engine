@@ -195,6 +195,11 @@ impl BehavioralDiffReport {
             self.before.label, self.after.label
         ));
         out.push_str(&format!("  ({})\n", self.disclaimer));
+        out.push_str(&format!(
+            "  analysis coverage: {} -> {}\n",
+            self.before.completeness.as_str(),
+            self.after.completeness.as_str()
+        ));
         out.push_str(&format!("  severity: {}\n", self.severity.as_str()));
         for rationale in &self.severity_rationale {
             out.push_str(&format!("  rationale: {rationale}\n"));
@@ -519,9 +524,7 @@ fn classify_severity(
 
     if !before.analyzable || !after.analyzable {
         severity = severity.max(BehavioralDiffSeverity::High);
-        rationale.push(
-            "one side is unanalyzable; the diff is a fail-closed boundary signal".to_string(),
-        );
+        rationale.push("at least one package could not be analyzed".to_string());
     }
 
     for capability in &capability_delta.added {
@@ -540,6 +543,10 @@ fn classify_severity(
             }
             Some(_) | None => {
                 severity = severity.max(BehavioralDiffSeverity::Medium);
+                rationale.push(format!(
+                    "new capability requirement `{}`",
+                    capability.capability_tag
+                ));
             }
         }
     }
@@ -559,6 +566,16 @@ fn classify_severity(
     if boundary_delta.boundary_grew {
         severity = severity.max(BehavioralDiffSeverity::Medium);
         rationale.push("unanalyzed or mode-fragile surface grew".to_string());
+    }
+    // Resolving a missing import can restore coverage without adding or
+    // removing any capability. The diff outcome still reports a change.
+    if boundary_delta.completeness_changed {
+        severity = severity.max(BehavioralDiffSeverity::Low);
+        rationale.push(format!(
+            "analysis coverage changed from {} to {}",
+            before.completeness.as_str(),
+            after.completeness.as_str()
+        ));
     }
     if delta_count > 0 && severity == BehavioralDiffSeverity::None {
         severity = BehavioralDiffSeverity::Low;
@@ -647,17 +664,30 @@ fn render_ifc_delta(out: &mut String, delta: &IfcDelta) {
         out.push_str("  IFC delta: none\n");
         return;
     }
-    for finding in &delta.added_required_declassifications {
-        out.push_str(&format!(
-            "  added declassification: {} {}\n",
-            finding.module, finding.message
-        ));
-    }
-    for finding in &delta.added_unsupported_flows {
-        out.push_str(&format!(
-            "  added unsupported flow: {} {}\n",
-            finding.module, finding.message
-        ));
+    for (action, declassifications, flows) in [
+        (
+            "added",
+            &delta.added_required_declassifications,
+            &delta.added_unsupported_flows,
+        ),
+        (
+            "removed",
+            &delta.removed_required_declassifications,
+            &delta.removed_unsupported_flows,
+        ),
+    ] {
+        for finding in declassifications {
+            out.push_str(&format!(
+                "  {action} declassification: {} {}\n",
+                finding.module, finding.message
+            ));
+        }
+        for finding in flows {
+            out.push_str(&format!(
+                "  {action} unsupported flow: {} {}\n",
+                finding.module, finding.message
+            ));
+        }
     }
 }
 
@@ -676,20 +706,38 @@ fn render_boundary_delta(out: &mut String, delta: &BoundaryDelta) {
     if delta.completeness_changed {
         out.push_str("  boundary delta: completeness changed\n");
     }
-    for dep in &delta.added_external_dependencies {
-        out.push_str(&format!("  added external dependency: {}\n", dep.specifier));
-    }
-    for module in &delta.added_unanalyzable_modules {
-        out.push_str(&format!(
-            "  added unanalyzable module: {} ({})\n",
-            module.module, module.reason
-        ));
-    }
-    for edge in &delta.added_resolution_divergences {
-        out.push_str(&format!(
-            "  added resolution divergence: {} imports `{}`\n",
-            edge.from_module, edge.specifier
-        ));
+    for (action, deps, modules, edges) in [
+        (
+            "added",
+            &delta.added_external_dependencies,
+            &delta.added_unanalyzable_modules,
+            &delta.added_resolution_divergences,
+        ),
+        (
+            "removed",
+            &delta.removed_external_dependencies,
+            &delta.removed_unanalyzable_modules,
+            &delta.removed_resolution_divergences,
+        ),
+    ] {
+        for dep in deps {
+            out.push_str(&format!(
+                "  {action} external dependency: {}\n",
+                dep.specifier
+            ));
+        }
+        for module in modules {
+            out.push_str(&format!(
+                "  {action} unanalyzable module: {} ({})\n",
+                module.module, module.reason
+            ));
+        }
+        for edge in edges {
+            out.push_str(&format!(
+                "  {action} resolution divergence: {} imports `{}`\n",
+                edge.from_module, edge.specifier
+            ));
+        }
     }
 }
 

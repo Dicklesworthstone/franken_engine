@@ -2925,6 +2925,405 @@ The calculator alone does not produce this signed measurement evidence.
 
 ---
 
+## Reviewing a package before granting it authority
+
+A library supplies the title shown above a report. One version ships the
+title as a constant. Another reads it from a file. Both could display
+exactly the same string, but the second one needs a way to ask the host
+for data. A test that compares rendered titles would miss that distinction.
+
+FrankenEngine can inspect the difference without evaluating either version.
+Three commands give the reviewer different views of the same code.
+
+| Review question | Command | Start with |
+|---|---|---|
+| Which expression needs permission, and does this policy grant it? | `check` | `required_capabilities`, `capability_policy`, `findings` |
+| Which files can the entry reach, and what would they need together? | `onboard` | `manifest_proposal`, `capability_profile_proposal`, `completeness_notes` |
+| What would accepting this update add or remove? | `diff-behavior` | `capability_delta`, `ifc_delta`, `boundary_delta`, `severity_rationale` |
+
+### Two versions with the same entry point
+
+Run the following blocks in one Bash session from the repository root.
+They use `jq` and a release build of `frankenctl`. The two package
+directories have identical `index.js` files. Only the implementation
+of `label.js` differs. Leave `label.txt` absent throughout the exercise.
+
+```bash
+set -euo pipefail
+review="$(mktemp -d)"
+printf 'Review directory %s\n' "$review"
+mkdir "$review/base" "$review/candidate"
+for pkg in base candidate; do
+  printf '%s\n' 'import { label } from "./label.js";' 'export const title = label;' \
+    >> "$review/$pkg/index.js"
+done
+printf '%s\n' 'export const label = "demo";' >> "$review/base/label.js"
+printf '%s\n' 'export const label = hostcall<"fs_read">("label.txt");' \
+  >> "$review/candidate/label.js"
+```
+
+The angle brackets on `hostcall<"fs_read">` give the lowering pass a
+specific operation to resolve. The [authority analyzer](crates/franken-engine/src/authority_footprint.rs)
+collects capability requirements from lowered operations and associates
+them with source spans. The file checker then compares the requirements
+with the selected policy. This is why a report can be both completely
+analyzed and denied by policy.
+
+```bash
+check_status=0
+./target/release/frankenctl check "$review/candidate/label.js" --goal module \
+  --format json --out "$review/file" |
+  jq '{analysis_completeness, required_capabilities,
+       policy: .capability_policy.policy_id, findings}' || check_status=$?
+
+test "$check_status" -eq 1
+jq -e '.analysis_completeness == "complete" and
+       any(.findings[]; .error_code == "FE-CAP-0004" and
+           .accessor == "fs_read" and .location.start_line == 1)' \
+  "$review/file/run_manifest.json"
+```
+
+The default policy does not grant `FsRead`. The diagnostic points at
+line 1, column 22, where the call begins. There is no reason to create a
+file or grant access to the filesystem to investigate this finding. The
+first design question is whether the caller could pass the title as a
+value, keeping file selection and access in the host.
+
+### Follow the import to its source
+
+```bash
+./target/release/frankenctl onboard "$review/candidate/index.js" --goal module \
+  --format json --out "$review/package" |
+  jq '{completeness, manifest_proposal,
+       requirements: .capability_profile_proposal.capabilities}'
+
+jq -e '.completeness == "complete" and
+       .manifest_proposal.modules == ["index.js", "label.js"] and
+       any(.capability_profile_proposal.capabilities[];
+           .capability_tag == "fs_read" and .sites[0].module == "label.js")' \
+  "$review/package/run_manifest.json"
+```
+
+Here `onboard` exits zero even though `check` returned one. The package
+command can build a complete proposal with no denied ambient access or
+flow findings. The proposal includes both `module.import` and `fs_read`.
+It grants neither. The file command applied a particular policy to the
+read operation. Keep both reports if the reviewer needs to justify the
+scope of a grant.
+
+The [intake implementation](crates/franken-engine/src/package_intake.rs)
+separates file discovery, reachability and authority analysis.
+
+1. **Discover candidate modules.** The directory walk uses sorted entries,
+   skips dot entries, symbolic links and `node_modules`, and collects up
+   to 1,024 source files. A truncated walk appears in the coverage notes.
+   Discovery makes a source available for resolution. A test file lying
+   next to `index.js` does not automatically acquire a place in its graph.
+2. **Walk from the entry.** A first-in, first-out queue holds modules to
+   visit. A visited set stops cycles and repeated visits to a shared
+   dependency. For each local import the resolver tries Native, NodeCompat
+   and BunCompat and follows every distinct target that resolves. These
+   are resolver modes inside FrankenEngine. No external runtime is needed.
+3. **Aggregate the reachable sites.** An ordered map groups requirements
+   by capability tag. An ordered set retains distinct sites for each tag.
+   If two files both read data, the proposal needs one `fs_read` entry
+   with evidence from both files. That lets a reviewer see where the
+   grant would be used without counting one permission twice.
+
+### Count import paths and call sites separately
+
+Consider a package with two ways to reach the same file. Each branch
+uses a shared label, and the label module contains one read expression.
+
+```text
+              index.js
+              /      \
+          left.js   right.js
+              \      /
+              label.js     fs_read
+```
+
+There are four reachable files, four local import edges, two importers
+of `label.js` and one source site requiring `fs_read`. You can check
+each count against the package report.
+
+```bash
+mkdir "$review/shared"
+printf '%s\n' 'import { left } from "./left.js";' 'import { right } from "./right.js";' \
+  'export const both = [left, right];' >> "$review/shared/index.js"
+for side in left right; do
+  printf '%s\n' 'import { label } from "./label.js";' "export const $side = label;" \
+    >> "$review/shared/$side.js"
+done
+printf '%s\n' 'export const label = hostcall<"fs_read">("label.txt");' \
+  >> "$review/shared/label.js"
+
+./target/release/frankenctl onboard "$review/shared/index.js" --goal module \
+  --format json --out "$review/shared-report" |
+  jq -e '(.manifest_proposal.module_count == 4) and
+         ([.module_resolution_report.edges[] | select(.specifier == "./label.js")]
+          | length == 2) and
+         ([.capability_profile_proposal.capabilities[] |
+           select(.capability_tag == "fs_read") | .sites[].module] == ["label.js"])'
+```
+
+The queue starts with `index.js`. Processing it makes both branches
+reachable. Each branch contributes an edge to `label.js`. The visited
+set prevents a second traversal of its outgoing edges. The same rule
+terminates a cycle when a later import points back to an earlier file.
+
+For a graph with `V` reachable modules and `E` recorded local import
+edges, the walk expands at most `V` modules and submits three resolution
+requests per local edge. That is a count of resolver calls. A single
+request may probe several filenames, and the initial directory walk
+can discover files that are never reached. Neither an edge count nor
+a count of source sites predicts how many reads a running program will
+perform. One call inside a loop can be enough to exhaust an I/O budget.
+
+The graph includes static imports, supported re-exports and selected
+top-level `require` calls with literal specifiers. A computed argument
+in one of those calls leaves the intake bounded. A loader invoked through
+an alias or inside a function can escape this extraction entirely.
+Check the code that constructs module names before treating a short
+dependency list as evidence about runtime loading.
+
+### Compare the proposed grant sets
+
+Use stable labels for the two inputs. The labels also become part of the
+reports, so a name such as `candidate` is easier to reproduce than a
+random temporary directory.
+
+```bash
+diff_status=0
+./target/release/frankenctl diff-behavior \
+  "$review/base/index.js" "$review/candidate/index.js" \
+  --before-label base --after-label candidate --format json --out "$review/diff" |
+  jq '{severity, delta_count, capability_delta, boundary_delta}' || diff_status=$?
+
+test "$diff_status" -eq 1
+jq -e '.before.completeness == "complete" and .after.completeness == "complete" and
+       .severity == "medium" and .delta_count == 1 and
+       [.capability_delta.added[].capability_tag] == ["fs_read"] and
+       [.capability_delta.unchanged[].capability_tag] == ["module.import"]' \
+  "$review/diff/behavior_diff_report.json"
+```
+
+Call the base set of tags `A` and the candidate set `B`. The
+[comparison](crates/franken-engine/src/behavioral_diff.rs) reports the
+set differences in both directions and the intersection.
+
+| Operation | Tags in this example | What to inspect |
+|---|---|---|
+| `B ∖ A` | `fs_read` | The candidate site `label.js@L1:22` |
+| `A ∖ B` | Empty | Grants that could be retired if no other code needs them |
+| `A ∩ B` | `module.import` | The import in the entry module |
+
+Capability identity is the tag. Moving a call to another line or adding
+a second use of an existing tag need not increase `delta_count`. The
+`unchanged` list shows the candidate's sites. Compare the two intake
+reports to find uses that moved or disappeared. For example, this query
+prints one row per tag per version, with all the contributing sites.
+
+```bash
+jq -r '.package_root as $version |
+       .capability_profile_proposal.capabilities[] |
+       [$version, .capability_tag,
+        ([.sites[] | .module + "@" + ((.location.start_line // "?") | tostring)]
+         | join(", "))] | @tsv' \
+  "$review/diff/before_intake_report.json" "$review/diff/after_intake_report.json"
+```
+
+A question mark means no line was recorded for that site. The import
+edge can still have a location in `module_resolution_report.edges`.
+Preserve that distinction when linking a finding to an editor.
+
+### How to read severity and exit status
+
+Severity is the highest applicable review priority. Ten medium findings
+do not by themselves become a critical finding. A single added
+`NetworkEgress` or `ProcessSpawn` requirement is critical. An added
+`EnvRead` requirement, a new signed declassification obligation or a
+new denied information flow is high. A new `FsRead` requirement is
+medium. Removing that requirement alone is low. These levels help
+order a review queue. They do not predict the probability of abuse.
+
+| Exit | `check` | `onboard` | `diff-behavior` |
+|---|---|---|---|
+| 0 | No findings | Complete local intake without blocking findings | No difference in the compared items or completeness |
+| 1 | At least one finding | Findings or bounded coverage | The reports differ in an item or completeness |
+| 2 | Cannot analyze the file | Cannot ingest the entry | At least one side cannot be analyzed |
+
+Invocation and input errors can also return 2. Check stderr and the
+presence of a report before reading an exit code as an analysis result.
+An unchanged diff between two bounded reports still leaves code outside
+the comparison. Even two complete reports can describe different output
+values using identical capabilities.
+
+### Three ways an import can look harmless
+
+A dependency review can go wrong even if the reviewer reads every added
+capability. Look at resolution, coverage and external dependencies as
+separate questions.
+
+* **An extensionless import.** Give the resolver `./label` when only
+  `label.js` exists. The three modes can disagree on whether an extension
+  may be inferred. The package can include `label.js` in the proposed
+  manifest while still being unreachable under a stricter mode.
+* **A missing target.** Give all three modes `./label.js` in a directory
+  where the file is absent. All three can agree on failure. In that case
+  `modes_agree` is true and `divergent_edge_count` is zero, yet the graph
+  is bounded. Look at the actual targets as well as the agreement flag.
+* **A bare import.** A specifier such as `tags` goes into
+  `external_dependencies`. The local graph can be complete while that
+  package remains unexamined. Review the dependency separately before
+  extrapolating from the local result.
+
+Try the first case with a separate directory so the original inputs and
+their reports remain available.
+
+```bash
+mkdir "$review/short"
+printf '%s\n' 'import { label } from "./label";' 'export const title = label;' \
+  >> "$review/short/index.js"
+printf '%s\n' 'export const label = "demo";' >> "$review/short/label.js"
+
+short_status=0
+./target/release/frankenctl onboard "$review/short/index.js" --goal module \
+  --format json --out "$review/resolution" |
+  jq '.module_resolution_report.edges[] |
+      {specifier, modes_agree,
+       attempts: [.outcomes[] | {mode, probe_sequence, resolved_path, error_code}]}' \
+  || short_status=$?
+test "$short_status" -eq 1
+jq -e '.completeness == "bounded" and
+       .module_resolution_report.divergent_edge_count == 1' \
+  "$review/resolution/run_manifest.json"
+```
+
+The probe sequence explains the result. For this tree, Native and
+NodeCompat try `label`. BunCompat tries `label`, then `label.mjs`, then
+`label.js` and succeeds. Including the extension in the import removes
+the dependency on that search order. A probe list is also useful when
+two files could satisfy the same specifier. It shows which file won
+and which names the resolver tried first.
+
+### Why the first denial can hide a second requirement
+
+A file with an ambient access can stop lowering before the analyzer sees
+a later operation. Compare these two inputs. The first takes a value from
+the process environment. The second uses a literal in the same position.
+Both contain the same file-read request on line 2.
+
+```bash
+printf '%s\n' 'export const token = process.env;' \
+  'export const data = hostcall<"fs_read">("data");' >> "$review/ambient.js"
+printf '%s\n' 'export const token = "demo";' \
+  'export const data = hostcall<"fs_read">("data");' >> "$review/explicit.js"
+
+for name in ambient explicit; do
+  status=0
+  ./target/release/frankenctl check "$review/$name.js" --goal module \
+    --format json --out "$review/$name-check" |
+    jq '{analysis_completeness, tags: [.required_capabilities[].capability_tag],
+         diagnostics: [.findings[] | {error_code, accessor, location}]}' \
+    || status=$?
+  test "$status" -eq 1
+done
+```
+
+Both commands find a problem, for different reasons. The ambient case
+reports `bounded_at_first_violation` at `process.env`. The explicit case
+reaches the file read and reports `complete` with a policy denial.
+The absence of `fs_read` in the first report tells you where analysis
+stopped. It does not show that the code can run without that permission.
+
+| Diagnostic | Question to resolve |
+|---|---|
+| `FE-CAP-0001` | Can the caller supply the value explicitly in place of ambient access? |
+| `FE-CAP-0002` | Which information flow did the analyzer reject, and can the sink avoid consuming that data? |
+| `FE-CAP-0003` | Which release of information requires a signed declassification receipt? |
+| `FE-CAP-0004` | Which required operation lacks a grant under this policy, or lacks a known capability contract? |
+
+Permission to invoke an operation and permission to release information
+are separate decisions. For instance, a typed `declassify.audit` call
+can produce both `FE-CAP-0003` and `FE-CAP-0004`. Granting access to the
+operation alone would leave the receipt obligation outstanding. See the
+[analyzed subset](docs/AUTHORITY_FOOTPRINT_ANALYZED_SUBSET_V1.md) and
+[CLI examples under test](crates/franken-engine/tests/authority_footprint_capstone.rs)
+for the boundary of these findings.
+
+### Read a diff bundle without running the package
+
+A review tool can start with `behavior_diff_report.json` and follow the
+two `report_sha256` references to `before_intake_report.json` and
+`after_intake_report.json`. Each intake report in turn records the source
+digest of every analyzed module. This gives the reviewer a way to detect
+a report accidentally paired with a file from another checkout.
+
+The report digest covers a compact serialization of the typed body with
+its own `report_sha256` field set to the empty string. Nested report
+digests remain populated. The source digest covers the UTF-8 bytes of
+the source, including the final newline. Hashing a pretty-printed JSON
+file will therefore give a different number from hashing the report body.
+
+Here is a read-back check for the two local packages above. It uses
+Python 3 and the field order in the files as emitted by the CLI. Keep
+the original output files. A tool that rewrites object keys in sorted
+order can change the bytes this example reconstructs.
+
+```bash
+python3 - "$review" <<'PY'
+import hashlib
+import json
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1])
+bundle = root / "diff"
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+def verify(report, label):
+    body = dict(report, report_sha256="")
+    encoded = json.dumps(body, separators=(",", ":"), ensure_ascii=False).encode()
+    if digest(encoded) != report["report_sha256"]:
+        raise SystemExit(f"report digest mismatch for {label}")
+
+diff = json.loads((bundle / "behavior_diff_report.json").read_bytes())
+verify(diff, "diff")
+for side, name in (("before", "base"), ("after", "candidate")):
+    intake = json.loads((bundle / f"{side}_intake_report.json").read_bytes())
+    verify(intake, side)
+    if intake["report_sha256"] != diff[side]["report_sha256"]:
+        raise SystemExit(f"wrong intake report for {side}")
+    modules = {item["path"]: item["analysis"] for item in intake["modules"]}
+    if len(intake["modules"]) != 2 or set(modules) != {"index.js", "label.js"}:
+        raise SystemExit(f"unexpected module inventory for {side}")
+    for path, analysis in modules.items():
+        verify(analysis, path)
+        if digest((root / name / path).read_bytes()) != analysis["source_sha256"]:
+            raise SystemExit(f"source digest mismatch for {name}/{path}")
+    print(side, name, sorted(modules))
+PY
+```
+
+This checks the internal consistency of this example. A producer able to
+rewrite every input could compute another consistent set of digests. For
+a decision that depends on the producer's identity, retain a trusted
+reference separately and verify the [signed execution](#replay-the-signed-run).
+
+The accompanying `events.jsonl` is useful for consumers that read one
+item at a time. Capability, ambient-authority, flow and dependency records
+describe additions and removals. A change in analysis coverage has its
+own `diff_behavior.completeness_changed` event. It can occur even when
+`delta_count` is zero, for example when restoring an imported file that
+contains only a literal. An unreadable entry can make the comparison
+`unanalyzable`. Only a successful comparison with no reported difference
+qualifies for `diff_behavior.unchanged`.
+
+---
+
 ## Following one decision from JavaScript to replay
 
 Suppose an extension totals incoming credits. A reviewer needs to know which

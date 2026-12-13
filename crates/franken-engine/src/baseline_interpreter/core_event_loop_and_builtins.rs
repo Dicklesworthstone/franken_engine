@@ -15882,9 +15882,9 @@ impl InterpreterCore {
         arguments: Vec<Value>,
         argument_label: Option<Label>,
     ) -> Result<(Value, Label), InterpreterError> {
-        if argument_label
-            .as_ref()
-            .is_none_or(|label| *label == Label::Public)
+        // Even an explicitly Public aggregate opens a new observation
+        // context. Only an inherited context is modeled by the fast path.
+        if argument_label.is_none()
             && let Some(module) = module
             && let Some(value) =
                 self.try_fast_public_callback(module, &callee, &receiver, &arguments)

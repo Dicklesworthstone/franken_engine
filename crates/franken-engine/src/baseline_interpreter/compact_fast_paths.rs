@@ -7813,8 +7813,48 @@ impl InterpreterCore {
         true
     }
 
+    /// A callback may only peek at an ordinary own data field. Consult the
+    /// same native-object exclusions as GetPropertyStatic, and stage the
+    /// witness on the caller's private copy until the whole callback succeeds.
+    fn callback_own_field(
+        &self,
+        object: FastScalar,
+        key: &JsString,
+        witness: &mut DeterministicEventWitness,
+    ) -> Option<FastScalar> {
+        let FastScalar::Object(id) = object else {
+            return None;
+        };
+        let name = key.as_str()?;
+        if name.starts_with("~pk~")
+            || name == "prototype"
+            || self.legacy_regexp_read_label.is_some()
+            || self.object_mutation_labels.contains_key(&id)
+            || self.binary_storage_label_ref(id).is_some()
+            || self.is_module_namespace(id)
+        {
+            return None;
+        }
+        let property = RuntimePropertyKey::String(key.clone());
+        let target = self.ordinary_own_property_read_object(id, &property)?;
+        if !matches!(
+            target
+                .property_labels()
+                .and_then(|labels| labels.get_exact(key)),
+            None | Some(Label::Public)
+        ) {
+            return None;
+        }
+        let value = FastScalar::from_public_prop(
+            target.properties.get_exact(key)?,
+            &self.closure_method_metadata,
+        )?;
+        fold_own_string_property_found_mode(self.config.witness_mode, witness, name, id);
+        Some(value)
+    }
+
     /// Evaluate a bounded, same-program leaf before opening a native callback
-    /// boundary. Until Return, the only writes are to a private register window.
+    /// boundary. Stage the registers, witness and at most one cell update.
     /// A miss therefore runs CallMethod at the original IP with the original
     /// arguments, hook counters, budget, GC request and caller state.
     ///
@@ -7895,7 +7935,7 @@ impl InterpreterCore {
         let width = usize::from(meta.frame_size);
         let max_regs = self.config.max_registers as usize;
         let wrapper_width = 2 + arguments.len();
-        if !meta.scope_inert_leaf || width > MAX_REGISTERS || width.max(wrapper_width) > max_regs {
+        if width > MAX_REGISTERS || width.max(wrapper_width) > max_regs {
             return None;
         }
         let hook = self.hook.as_ref();
@@ -7953,7 +7993,18 @@ impl InterpreterCore {
         for (reg, arg) in locals[..copied].iter_mut().zip(arguments) {
             *reg = FastScalar::from_value(arg)?;
         }
-        let body = program.fast_ops_slice().get(meta.entry as usize..)?;
+        // Frame-width verification applies within this function only. A
+        // fall-through into the next function must resume normal dispatch.
+        let ops = program.fast_ops_slice();
+        let limit = module
+            .function_table
+            .get(function_index as usize + 1)
+            .map_or(ops.len(), |next| next.entry as usize);
+        let body = ops.get(meta.entry as usize..limit)?;
+        let scopes = environment.unwrap_or(&self.scope_chain.frames);
+        let mut witness = self.nondeterminism_trace.deterministic_witness;
+        let mut observations = 0u64;
+        let mut cell_write = None;
         let mut result = None;
         for (offset, op) in body.iter().take(MAX_STEPS).enumerate() {
             let lhs = || locals[usize::from(op.lhs)];
@@ -7980,6 +8031,42 @@ impl InterpreterCore {
                 Op::LoadNull => FastScalar::Null,
                 Op::LoadUndefined => FastScalar::Undefined,
                 Op::Move => lhs(),
+                Op::GetPropertyStatic => {
+                    let key = module.constant_pool.get(op.payload as usize)?;
+                    let value = self.callback_own_field(lhs(), key, &mut witness)?;
+                    // reflect_observe_own_data_property charges one extra unit
+                    // in a callback context, even when both labels are Public.
+                    observations += u64::from(self.active_inline_callback_context_label.is_some());
+                    value
+                }
+                Op::LoadScoped | Op::StoreScoped => {
+                    // The pushed callee scope is empty. Follow the *current*
+                    // captured cells, including per-iteration replacements.
+                    // A second access after a tentative store might alias it.
+                    if cell_write.is_some() {
+                        return None;
+                    }
+                    let name = module.constant_pool.get(op.payload as usize)?.as_str()?;
+                    let binding = scopes.iter().rev().find_map(|frame| frame.get(name))?;
+                    let state = binding.state.try_borrow().ok()?;
+                    if !state.initialized || state.label != Label::Public {
+                        return None;
+                    }
+                    if op.opcode == Op::StoreScoped {
+                        let new = lhs();
+                        if binding.kind.is_immutable()
+                            || state.live_export.is_some()
+                            || !self.mapped_argument_aliases.is_empty()
+                            || !Self::static_register_value(&state.value)
+                            || new.is_object_like()
+                        {
+                            return None;
+                        }
+                        cell_write = Some((&binding.state, new));
+                        continue;
+                    }
+                    FastScalar::from_value(&state.value)?
+                }
                 Op::Add
                 | Op::Sub
                 | Op::Mul
@@ -7999,7 +8086,9 @@ impl InterpreterCore {
         }
         let (value, body_steps) = result?;
         let steps = body_steps + 2; // The same CallMethod and Halt as the trampoline.
-        let next = self.instructions_executed.checked_add(steps)?;
+        let next = self
+            .instructions_executed
+            .checked_add(steps + observations)?;
         if next > self.config.instruction_budget
             || self
                 .config
@@ -8015,8 +8104,15 @@ impl InterpreterCore {
             return None;
         }
 
-        // Commit once. Every body op but Return writes one slot. Return
-        // supplies the wrapper result write. CallMethod has no Call hotness.
+        // Acquiring the cell is the last fallible step. One initialized
+        // Public scalar replaces another, so the shared cell's payload charge
+        // stays zero in every snapshot. No live export or arguments alias can
+        // publish the store. A StoreScoped does not write a register.
+        let body_writes = body_steps - u64::from(cell_write.is_some());
+        if let Some((cell, scalar)) = cell_write {
+            cell.try_borrow_mut().ok()?.value = scalar.into_value();
+        }
+        self.nondeterminism_trace.deterministic_witness = witness;
         if let Some(hook) = call_hook {
             hook.record_unsampled_neutral_calls(1);
         }
@@ -8033,7 +8129,7 @@ impl InterpreterCore {
         self.register_dirty_end = end;
         // Two clears, wrapper inputs, formal arguments, and body writes.
         // mutate_registers_by_bytes has already advanced the epoch once.
-        let writes = 2 + (wrapper_width + copied) as u64 + body_steps;
+        let writes = 2 + (wrapper_width + copied) as u64 + body_writes;
         self.seed_epoch = self.seed_epoch.wrapping_add(writes - 1);
         self.instructions_executed = next;
         self.tier_i_instructions_executed = self.tier_i_instructions_executed.saturating_add(steps);
@@ -9218,6 +9314,226 @@ mod tests {
                 );
                 assert_eq!(fast.estimated_memory_bytes, ordinary.estimated_memory_bytes);
             }
+        }
+    }
+
+    fn callback_with_capture(
+        module: &crate::ir_contract::Ir3Module,
+        mode: crate::deterministic_replay::WitnessMode,
+    ) -> InterpreterCore {
+        use crate::baseline_interpreter::EntryModuleIdentity;
+        use std::sync::Arc;
+        let mut config = InterpreterConfig::quickjs_defaults();
+        config.granted_capabilities = test_capabilities();
+        config.witness_mode = mode;
+        config.max_registers = 32;
+        let mut core = InterpreterCore::new(config, "callback-capture");
+        core.top_level_compact_tier1 = Some((
+            EntryModuleIdentity::new(module, None),
+            Arc::new(CompactTier1Program::compile(module).unwrap()),
+        ));
+        core
+    }
+
+    fn capture_binding(
+        core: &mut InterpreterCore,
+        module: &crate::ir_contract::Ir3Module,
+        name: &str,
+        cell: crate::baseline_interpreter::ScopeBinding,
+    ) {
+        use crate::baseline_interpreter::ClosureValue;
+        let old_scope = core.scope_chain_memory_bytes();
+        let old_closures = core.closures_memory_bytes();
+        let old_stack = core.call_stack_memory_bytes();
+        core.scope_chain
+            .current_mut()
+            .unwrap()
+            .insert_binding(name.to_owned(), cell);
+        core.closures.push(ClosureValue {
+            function_index: 1,
+            captured_env: core.scope_chain.snapshot(),
+        });
+        core.record_closure_program_provenance(0, module);
+        core.apply_scope_closure_call_stack_memory_delta(old_scope, old_closures, old_stack)
+            .unwrap();
+    }
+
+    #[test]
+    fn public_callback_field_reads_stage_witness_context_and_taint_together() {
+        use crate::baseline_interpreter::{BindingKind, RuntimePropertyKey, ScopeBinding};
+        use crate::deterministic_replay::WitnessMode;
+        use crate::ifc_artifacts::Label;
+
+        let module = lower_script("const target={id:1}; const f=x=>x.id===target.id; f;");
+        for mode in [
+            WitnessMode::CanonicalPropertyResolution,
+            WitnessMode::CompactDiagnosticTuple,
+            WitnessMode::BoundaryOnly,
+        ] {
+            for scoped in [false, true] {
+                let make_core = || {
+                    let mut core = callback_with_capture(&module, mode);
+                    core.active_inline_callback_context_label = scoped.then_some(Label::Public);
+                    let left = core
+                        .alloc_object_with_properties(&[("id", Value::Int(7))])
+                        .unwrap();
+                    let right = core
+                        .alloc_object_with_properties(&[("id", Value::Int(7))])
+                        .unwrap();
+                    let binding =
+                        ScopeBinding::with_state(BindingKind::Const, Value::Object(right), true);
+                    capture_binding(&mut core, &module, "target", binding);
+                    (core, left, right)
+                };
+                let (mut fast, left, right) = make_core();
+                let (mut ordinary, other_left, other_right) = make_core();
+                assert_eq!((left, right), (other_left, other_right));
+                let callee = Value::Closure(0);
+                let actual = |vm: &mut InterpreterCore| {
+                    vm.invoke_inline_method_call_with_argument_label(
+                        Some(&module),
+                        callee.clone(),
+                        Value::Undefined,
+                        vec![Value::Object(left)],
+                        None,
+                    )
+                    .unwrap()
+                };
+                let reference = |vm: &mut InterpreterCore| {
+                    vm.preflight_inline_method_call_with_argument_label(
+                        Some(&module),
+                        &callee,
+                        1,
+                        None,
+                    )
+                    .unwrap();
+                    vm.invoke_inline_method_call_with_labels_preflighted(
+                        Some(&module),
+                        callee.clone(),
+                        Value::Undefined,
+                        vec![Value::Object(left)],
+                        None,
+                        None,
+                    )
+                    .unwrap()
+                };
+                let attempt = |vm: &mut InterpreterCore| {
+                    vm.try_fast_public_callback(
+                        &module,
+                        &callee,
+                        &Value::Undefined,
+                        &[Value::Object(left)],
+                    )
+                };
+                // The first call grows both windows. The next is eligible only
+                // with room for both property observations and the final Halt.
+                assert_eq!(actual(&mut fast), reference(&mut ordinary));
+                let cost = fast.instructions_executed;
+                assert_eq!(cost, 7 + 2 * u64::from(scoped));
+                let witness = fast.nondeterminism_trace.deterministic_witness;
+                for remaining in 0..cost {
+                    fast.config.instruction_budget = cost + remaining;
+                    assert_eq!(attempt(&mut fast), None);
+                    assert_eq!(fast.instructions_executed, cost);
+                    assert_eq!(fast.nondeterminism_trace.deterministic_witness, witness);
+                }
+                fast.config.instruction_budget = 2 * cost;
+                assert_eq!(attempt(&mut fast), Some(Value::Bool(true)));
+                assert_eq!(reference(&mut ordinary), (Value::Bool(true), Label::Public));
+                assert_eq!(fast.instructions_executed, ordinary.instructions_executed);
+                assert_eq!(
+                    fast.nondeterminism_trace.deterministic_witness,
+                    ordinary.nondeterminism_trace.deterministic_witness
+                );
+                assert_eq!(fast.registers.value, ordinary.registers.value);
+                assert_eq!(fast.register_labels, ordinary.register_labels);
+                assert_eq!(fast.estimated_memory_bytes, ordinary.estimated_memory_bytes);
+                assert_eq!(fast.seed_epoch, ordinary.seed_epoch);
+
+                fast.config.instruction_budget = 1_000;
+                // The second read is Secret. The tentative first read must be
+                // discarded before the VM performs both real reads.
+                let key = RuntimePropertyKey::String("id".into());
+                for core in [&mut fast, &mut ordinary] {
+                    core.set_own_runtime_property_label(right, &key, &Label::Secret)
+                        .unwrap();
+                }
+                let before = fast.nondeterminism_trace.deterministic_witness;
+                assert_eq!(attempt(&mut fast), None);
+                assert_eq!(fast.nondeterminism_trace.deterministic_witness, before);
+                let result = actual(&mut fast);
+                assert_eq!(result, reference(&mut ordinary));
+                assert_eq!(result.1, Label::Secret);
+                assert_eq!(
+                    fast.nondeterminism_trace.deterministic_witness,
+                    ordinary.nondeterminism_trace.deterministic_witness
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn public_callback_cell_update_commits_only_on_a_complete_return() {
+        use crate::baseline_interpreter::{BindingKind, ScopeBinding};
+        use crate::ifc_artifacts::Label;
+
+        for (src, eligible) in [
+            ("let acc=0; const add=x=>{acc+=x;}; add;", true),
+            ("let acc=0; const put=x=>{acc=x; return acc;}; put;", false),
+        ] {
+            let module = lower_script(src);
+            let make_core = || {
+                let mut core = callback_with_capture(&module, Default::default());
+                let cell = ScopeBinding::with_state(BindingKind::Let, Value::Int(0), true);
+                capture_binding(&mut core, &module, "acc", cell.clone());
+                (core, cell)
+            };
+            let (mut fast, cell) = make_core();
+            let (mut ordinary, other) = make_core();
+            let callee = Value::Closure(0);
+            let invoke = |vm: &mut InterpreterCore| {
+                vm.preflight_inline_method_call_with_argument_label(
+                    Some(&module),
+                    &callee,
+                    1,
+                    None,
+                )
+                .unwrap();
+                vm.invoke_inline_method_call_with_labels_preflighted(
+                    Some(&module),
+                    callee.clone(),
+                    Value::Undefined,
+                    vec![Value::Int(3)],
+                    None,
+                    None,
+                )
+                .unwrap()
+            };
+            let attempt = |vm: &mut InterpreterCore| {
+                vm.try_fast_public_callback(&module, &callee, &Value::Undefined, &[Value::Int(3)])
+            };
+            assert_eq!(invoke(&mut fast), invoke(&mut ordinary));
+            let cost = fast.instructions_executed;
+            fast.config.instruction_budget = 2 * cost - 1;
+            assert_eq!(attempt(&mut fast), None);
+            assert_eq!(cell.state().unwrap().value, Value::Int(3));
+            fast.config.instruction_budget = 2 * cost;
+            if eligible {
+                assert_eq!(attempt(&mut fast), Some(Value::Undefined));
+                assert_eq!(invoke(&mut ordinary), (Value::Undefined, Label::Public));
+                assert_eq!(cell.state().unwrap().value, Value::Int(6));
+            } else {
+                assert_eq!(attempt(&mut fast), None);
+                assert_eq!(cell.state().unwrap().value, Value::Int(3));
+            }
+            assert_eq!(
+                cell.snapshot_state().unwrap(),
+                other.snapshot_state().unwrap()
+            );
+            assert_eq!(fast.seed_epoch, ordinary.seed_epoch);
+            assert_eq!(fast.registers.value, ordinary.registers.value);
+            assert_eq!(fast.instructions_executed, ordinary.instructions_executed);
+            assert_eq!(fast.estimated_memory_bytes, ordinary.estimated_memory_bytes);
         }
     }
 

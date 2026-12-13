@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import tomllib
 import unittest
 
 from scripts.replay_coverage import capture, snapshot_pin
@@ -25,6 +26,27 @@ def read(path):
 
 
 class InstalledOperators(unittest.TestCase):
+    def test_bun_syntax_check_never_runs_the_guest(self):
+        adapter = ROOT / "scripts/lockstep_runtime_adapter_bun.mjs"
+
+        def parse(goal, source):
+            result = subprocess.run(["bun", adapter], text=True, capture_output=True, check=True,
+                                    input=json.dumps({"goal": goal, "source": source}), timeout=10)
+            self.assertEqual(result.stderr, "")
+            return json.loads(result.stdout)["parse"]
+
+        version = subprocess.check_output(["bun", "--version"], text=True).strip()
+        if version in ("1.1.34", "1.1.43"):
+            self.assertEqual(parse("script", "throw new Error('must not execute');"), "unsupported")
+            self.assertEqual(parse("script", "const value = ;"), "unsupported")
+            self.assertEqual(parse("module", "await work"), "unsupported")
+            self.assertEqual(parse("module", "export const x = ;"), "unsupported")
+        else:
+            self.assertEqual(parse("script", "throw new Error('must not execute');"), "ok")
+            self.assertEqual(parse("script", "const value = ;"), "syntax_error")
+            self.assertEqual(parse("module", "await work"), "ok")
+            self.assertEqual(parse("module", "export const x = ;"), "syntax_error")
+
     def test_outside_checkout(self):
         fixture = test_install.InstallerTests()
         fixture.setUp()
@@ -85,8 +107,16 @@ class InstalledOperators(unittest.TestCase):
             self.assertIn("blocked=false", proc.stdout)
             self.assertEqual(proc.returncode, 0)
 
-        invoke("test", "lockstep", "--out", "my lockstep.json")
+        proc = invoke("test", "lockstep", "--out", "my lockstep.json")
         lockstep = read(work / "my lockstep.json")
+        specs = tomllib.loads((inputs / "fixtures/lockstep_runtimes.toml").read_text())
+        for spec in specs["runtimes"]:
+            runtime = spec["command"]
+            version = subprocess.check_output([runtime, "--version"], text=True,
+                                              env={"HOME": str(work), "PATH": path}).strip().lstrip("v")
+            actual = f"{runtime}@{version}"
+            if actual != spec["version_pin"]:
+                self.assertIn(f'declared {spec["version_pin"]}, running {actual}', proc.stderr)
         self.assertEqual(lockstep["fixture_count"], len(lockstep["fixture_results"]))
         self.assertGreater(lockstep["fixture_count"], 0)
         self.assertEqual({e["engine_id"] for e in lockstep["engine_specs"]}, {"franken_canonical", "node", "bun"})

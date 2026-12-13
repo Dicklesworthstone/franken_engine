@@ -389,9 +389,21 @@ case "$name" in
     defaults=(--fixture-catalog "$tests/fixtures/parser_phase0_semantic_fixtures.json" --canon-rules "$tests/fixtures/lockstep_canon_rules.toml")
     # A caller-provided config can refer to scripts relative to their cwd.
     if [[ "${1:-}" == --runtime-specs ]]; then exec "$tool" "${defaults[@]}" "$@"; fi
-    if [[ "${1:-}" == --out && "$2" != /* ]]; then set -- --out "$PWD/$2"; fi
+    if [[ "${1:-}" == --out && $# -ge 2 && "$2" != /* ]]; then set -- --out "$PWD/$2" "${@:3}"; fi
     cd "$base" || exit 1
-    exec "$tool" "${defaults[@]}" --runtime-specs "$tests/fixtures/lockstep_runtimes.toml" "$@" ;;
+    specs="$tests/fixtures/lockstep_runtimes.toml"
+    # The report's version_pin comes from this file, not the executable.
+    # Show the versions resolved in the same directory as the runner.
+    for runtime in node bun; do
+      pin="$(awk -F '"' -v prefix="$runtime@" '$1 ~ /^version_pin *= *$/ && index($2, prefix) == 1 {print $2}' "$specs")"
+      if [[ -z "$pin" ]]; then continue; fi
+      version="$("$runtime" --version)" || { echo "cannot identify $runtime for lockstep" >&2; exit 2; }
+      actual="$runtime@${version#v}"
+      if [[ "$pin" != "$actual" ]]; then
+        printf 'lockstep runtime mismatch: declared %s, running %s. Results do not verify the pinned profile.\n' "$pin" "$actual" >&2
+      fi
+    done
+    exec "$tool" "${defaults[@]}" --runtime-specs "$specs" "$@" ;;
   franken_zero_placeholder_gate)
     args=()
     while (( $# )); do

@@ -32,15 +32,27 @@ function normalizeSource(source) {
 // honestly provide to the lockstep comparison; the source digest is only an
 // input fingerprint, never a substitute for a parse result.
 function syntaxVerdict(goal, source) {
+  const moduleGoal = goal === "module";
+  const compile = moduleGoal
+    ? (text) => new vm.SourceTextModule(text, { identifier: "lockstep-fixture" })
+    : (text) => new vm.Script(text, { filename: "lockstep-fixture.js" });
+  if (moduleGoal && typeof vm.SourceTextModule !== "function") {
+    return { parse: "unsupported" };
+  }
+  // Bun 1.1 exposes a module constructor stub and lazily accepts invalid
+  // scripts. Require real compile-time rejection before trusting either
+  // constructor. Never run the script to force lazy compilation.
   try {
-    if (goal === "module") {
-      if (typeof vm.SourceTextModule !== "function") {
-        return { parse: "unsupported" };
-      }
-      new vm.SourceTextModule(source, { identifier: "lockstep-fixture" });
-    } else {
-      new vm.Script(source, { filename: "lockstep-fixture.js" });
+    compile("const missing = ;");
+    return { parse: "unsupported" };
+  } catch (error) {
+    if (error?.code === "ERR_NOT_IMPLEMENTED") {
+      return { parse: "unsupported" };
     }
+    if (!(error instanceof SyntaxError)) return { parse: "error" };
+  }
+  try {
+    compile(source);
     return { parse: "ok" };
   } catch (error) {
     if (error instanceof SyntaxError) {

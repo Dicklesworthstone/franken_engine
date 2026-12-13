@@ -8246,6 +8246,141 @@ impl InterpreterCore {
         Some(value.into_value())
     }
 
+    /// Predicate methods and forEach snapshot length once, but read a live
+    /// element on each visit. Only the find family and typed-array algorithms
+    /// visit missing indices. A callback can change the next descriptor,
+    /// shorten the array, throw or reenter this same method.
+    pub(super) fn array_callback_scan(
+        &mut self,
+        module: &Ir3Module,
+        builtin: &super::BuiltinFunction,
+        receiver: Option<Value>,
+        args: super::RegRange,
+    ) -> Result<Value, InterpreterError> {
+        use BuiltinFunctionKind as K;
+        let kind = builtin.kind;
+        let typed = Self::is_typed_array_prototype_builtin(builtin);
+        let method = match kind {
+            K::ArrayForEach => "Array.prototype.forEach",
+            K::ArrayFind => "Array.prototype.find",
+            K::ArrayFindIndex => "Array.prototype.findIndex",
+            K::ArrayFindLast => "Array.prototype.findLast",
+            K::ArrayFindLastIndex => "Array.prototype.findLastIndex",
+            K::ArraySome => "Array.prototype.some",
+            K::ArrayEvery => "Array.prototype.every",
+            _ => {
+                return Err(InterpreterError::InternalError {
+                    details: "unexpected array callback scan".into(),
+                });
+            }
+        };
+        let (id, callback, this_arg, len) =
+            self.array_callback_receiver(receiver, args, typed, method)?;
+        let reverse = matches!(kind, K::ArrayFindLast | K::ArrayFindLastIndex);
+        let return_element = matches!(kind, K::ArrayFind | K::ArrayFindLast);
+        let return_index = matches!(kind, K::ArrayFindIndex | K::ArrayFindLastIndex);
+        let visits_holes = typed || return_index || return_element;
+        let predicate = kind != K::ArrayForEach;
+        let mut observed = Label::Public;
+        let mut result = match kind {
+            K::ArraySome => Value::Bool(false),
+            K::ArrayEvery => Value::Bool(true),
+            K::ArrayFindIndex | K::ArrayFindLastIndex => Value::Int(-1),
+            _ => Value::Undefined,
+        };
+        let mut admitted = None;
+        for offset in 0..len {
+            let index = if reverse { len - 1 - offset } else { offset };
+            // Take the proof before any operation which may run guest code.
+            // Only a successful bounded leaf can give it back. The array,
+            // receiver, caller, zero-payload windows and peak snapshot charge
+            // remain unchanged between successes. A captured scalar may
+            // change, so the body must read its current value on every call.
+            let previous = admitted.take();
+            let fast = (|| {
+                let array = self.heap.get(id.0 as usize)?;
+                if previous.is_none()
+                    && (!array.is_array
+                        || array.typed_array.is_some()
+                        || array.brand().is_some()
+                        || !array.property_labels_exact_empty()
+                        || self.object_mutation_labels.contains_key(&id)
+                        || self.binary_storage_label_ref(id).is_some())
+                {
+                    return None;
+                }
+                // A tagged slot proves own presence. Accessors, strings,
+                // side-table entries and holes use ordinary Get and IFC.
+                let n = u32::try_from(index).ok()?;
+                let tagged = array.properties.get_index_tagged(n)?;
+                // Even a zero-arity leaf stages all three arguments. Inline
+                // strings would add a charged payload to the wrapper frame.
+                if tagged.is_inline_str() {
+                    return None;
+                }
+                let element = tagged.try_to_scalar_value()?;
+                debug_assert!(Self::static_register_value(&element));
+                let arguments = [element, Value::Int(i64::from(n)), Value::Object(id)];
+                let window = previous.or_else(|| {
+                    let window =
+                        self.public_callback_window(module, &callback, &this_arg, &arguments)?;
+                    self.preflight_inline_method_call_with_argument_label(
+                        Some(module),
+                        &callback,
+                        arguments.len(),
+                        None,
+                    )
+                    .ok()?;
+                    Some(window)
+                })?;
+                let outcome = self.run_public_callback(module, &callback, &arguments, window)?;
+                admitted = Some(window);
+                let [element, _, _] = arguments;
+                Some((element, outcome))
+            })();
+            let (element, outcome) = if let Some(pair) = fast {
+                pair
+            } else {
+                let element = self.array_loop_element(Some(module), id, index, visits_holes)?;
+                if predicate && let Some(label) = self.pending_hostcall_result_label.as_ref() {
+                    observed = observed.join(label);
+                }
+                let Some(element) = element else { continue };
+                let saved = if return_element {
+                    element.clone()
+                } else {
+                    Value::Undefined
+                };
+                let (outcome, label) = self.invoke_labeled_array_callback(
+                    Some(module),
+                    &callback,
+                    this_arg.clone(),
+                    element,
+                    index,
+                    id,
+                )?;
+                if predicate {
+                    observed = observed.join(&label);
+                }
+                (saved, outcome)
+            };
+            if predicate && outcome.is_truthy() != (kind == K::ArrayEvery) {
+                result = if return_element {
+                    element
+                } else if return_index {
+                    Value::Int(i64::try_from(index).unwrap_or(i64::MAX))
+                } else {
+                    Value::Bool(kind == K::ArraySome)
+                };
+                break;
+            }
+        }
+        if observed != Label::Public {
+            self.join_into_pending_hostcall_result_label(Some(observed))?;
+        }
+        Ok(result)
+    }
+
     /// Only the merge owns this comparison function. It permutes private
     /// indices between calls and cannot change the VM. A successful scalar
     /// leaf leaves the same receiver, caller, zero-payload windows, scope,
@@ -9834,6 +9969,108 @@ mod tests {
             Arc::new(CompactTier1Program::compile(module).unwrap()),
         ));
         core
+    }
+
+    #[test]
+    fn public_callback_scan_checks_each_call_across_payloads_samples_and_refusals() {
+        use crate::baseline_interpreter::{
+            BuiltinFunction, BuiltinFunctionKind, RuntimePropertyKey,
+        };
+        use crate::ifc_artifacts::Label;
+        use crate::ir_contract::RegRange;
+
+        let module = lower_script("function pick(x,i){return i===2050;} pick;");
+        let predicate = Value::Function(1);
+        let builtin = BuiltinFunction::new_kind(BuiltinFunctionKind::ArrayFindIndex);
+        for budget in (0..=45).chain([5118, 5119, 5120, 5121, 5122, 20_000]) {
+            let len = if budget < 50 { 12 } else { 2053 };
+            let mut values: Vec<_> = (0..len as i64).map(Value::Int).collect();
+            values[4] = Value::str("a");
+            values[7] = Value::str("side table");
+            values[8] = Value::Float(Float64::new(-0.0));
+            let make_core = || {
+                let mut core = callback_with_capture(&module, Default::default());
+                core.write_reg(0, predicate.clone()).unwrap();
+                let id = core.alloc_array_from_values(&values).unwrap();
+                assert!(core.heap[id.0 as usize].properties.is_dense_elems_active());
+                if budget == 5121 {
+                    core.set_own_runtime_property_label(
+                        id,
+                        &RuntimePropertyKey::String("6".into()),
+                        &Label::Secret,
+                    )
+                    .unwrap();
+                }
+                core.config.instruction_budget = budget;
+                let hook = budgeted_hooks();
+                core.hook = Some(hook.clone());
+                (core, id, hook)
+            };
+            let (mut scan, id, observed) = make_core();
+            let (mut ordinary, other, reference) = make_core();
+            assert_eq!(id, other);
+            let actual = scan.array_callback_scan(
+                &module,
+                &builtin,
+                Some(Value::Object(id)),
+                RegRange { start: 0, count: 1 },
+            );
+            // Repeat admission, live element selection and label observations
+            // independently at every index, even on adjacent scalar visits.
+            let expected = (|| {
+                for i in 0..len {
+                    let element = ordinary.array_index_get(Some(&module), id, i)?.unwrap();
+                    let (result, _) = ordinary.invoke_labeled_array_callback(
+                        Some(&module),
+                        &predicate,
+                        Value::Undefined,
+                        element,
+                        i,
+                        id,
+                    )?;
+                    if result.is_truthy() {
+                        return Ok(Value::Int(i as i64));
+                    }
+                }
+                Ok::<_, super::InterpreterError>(Value::Int(-1))
+            })();
+            assert_eq!(actual, expected, "budget={budget}");
+            assert_eq!(
+                scan.pending_hostcall_result_label,
+                ordinary.pending_hostcall_result_label
+            );
+            assert_eq!(scan.instructions_executed, ordinary.instructions_executed);
+            assert_eq!(scan.seed_epoch, ordinary.seed_epoch);
+            assert_eq!(scan.register_dirty_end, ordinary.register_dirty_end);
+            assert_eq!(scan.registers.value, ordinary.registers.value);
+            assert_eq!(scan.register_labels, ordinary.register_labels);
+            assert_eq!(scan.estimated_memory_bytes, ordinary.estimated_memory_bytes);
+            assert_eq!(scan.nondeterminism_trace, ordinary.nondeterminism_trace);
+            assert_eq!(observed.tripwire_stats(), reference.tripwire_stats());
+            assert_eq!(observed.decision_records(), reference.decision_records());
+            if budget == 20_000 {
+                assert_eq!(actual, Ok(Value::Int(2050)));
+                assert_eq!(observed.tripwire_stats().unwrap().calls, 2051);
+                assert!(scan.tier_i_specialized_instructions_executed >= 2000 * 4);
+            }
+        }
+    }
+
+    #[test]
+    fn public_callback_scan_uses_live_descriptors_cells_and_direction() {
+        assert_fast_matches_tier_r(
+            "const a=[]; for (let i=0;i<80;i++) a.push(i); let n=0;
+             a.forEach(x=>{n+=x;});
+             Object.defineProperty(a, 6, {get(){delete a[7]; return 300;}});
+             let k=a.findIndex(x=>x===undefined);
+             let last=a.findLast(x=>x===300);
+             let first=a.find(x=>x>200);
+             let end=a.findLastIndex(x=>x===undefined);
+             let extra=a.some(x=>x===300)&&a.every(x=>x>=0)?1:0;
+             n+first+last+k+end+extra;",
+            Value::Int(3775),
+            100_000,
+        );
     }
 
     #[test]

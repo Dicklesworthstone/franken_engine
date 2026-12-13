@@ -1231,6 +1231,39 @@ mod tests {
     }
 
     #[test]
+    fn packed_shift_keeps_memory_and_the_visible_length_in_sync() {
+        for fill in [
+            Value::Int(3),
+            Value::Float(Float64::new(-0.0)),
+            Value::str("a string for the overflow table"),
+        ] {
+            let (_, mut core) = bd_ojvo1_test_core();
+            let id = core
+                .alloc_array_from_values(&vec![fill.clone(); 133])
+                .unwrap();
+            let slot = id.0 as usize;
+            let kind = core.heap[slot].properties.dense_kind();
+            assert_ne!(kind, DenseElementKind::Sparse);
+            core.config.max_total_memory_bytes = core.estimated_memory_bytes();
+            for length in (1..=133).rev() {
+                let before = core.estimated_memory_bytes();
+                assert_eq!(
+                    core.shift_dense_array_in_place(id, length).unwrap(),
+                    Some(fill.clone())
+                );
+                assert_eq!(core.array_like_length(id), Ok(length - 1));
+                assert_eq!(core.heap[slot].properties.dense_kind(), kind);
+                assert!(core.array_cache_matches_visible_length(id, length - 1));
+                assert!(core.estimated_memory_bytes() < before);
+                assert_eq!(
+                    core.estimated_memory_bytes(),
+                    core.recompute_estimated_memory_bytes()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn packed_push_charges_one_widening_before_any_store() {
         let half = Value::Float(Float64::new(0.5));
         let text = Value::str("a string that cannot be stored inline");

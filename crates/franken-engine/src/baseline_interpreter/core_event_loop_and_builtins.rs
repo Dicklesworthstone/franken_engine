@@ -9443,23 +9443,28 @@ impl InterpreterCore {
         // the cache, yet a subsequent shrink must delete that boundary index.
         // Larger out-of-bounds writes do invalidate the cache, so this single
         // lookup closes the only trusted-cache escape without restoring a scan.
-        let boundary_index_key = u32::try_from(old_length)
-            .ok()
-            .filter(|index| *index != u32::MAX)
-            .map(|index| index.to_string());
+        let boundary_present = u32::try_from(old_length).is_ok_and(|index| {
+            index != u32::MAX
+                && object
+                    .properties
+                    .probe_index_key(index..index + 1, false)
+                    .0
+                    .is_some()
+        });
         if !object.is_array
             || object.is_frozen
             || old_length.checked_sub(1) != Some(new_length)
             || object.properties.exact_len() != object.properties.len()
             || object.properties.contains_key(removed_tail_key)
-            || boundary_index_key
-                .as_ref()
-                .is_some_and(|key| object.properties.contains_key(key))
+            || boundary_present
         {
             return Ok(false);
         }
 
-        let Some(visible_length) = object.properties.get_ordinary_int("length") else {
+        let Some(length_slot) = object.properties.ordinary_slot_of("length") else {
+            return Ok(false);
+        };
+        let Some(visible_length) = object.properties.get_ordinary_slot_int(length_slot) else {
             return Ok(false);
         };
         if usize::try_from(visible_length) != Ok(old_length) {
@@ -9473,15 +9478,22 @@ impl InterpreterCore {
             Self::estimate_property_entry_bytes("length", &Value::Int(visible_length));
         let new_bytes = Self::estimate_property_entry_bytes("length", &new_length_value);
         self.apply_memory_component_delta(previous_bytes, new_bytes)?;
-        self.mutate_heap(|heap| {
+        // A mutable map reference would first convert a shaped length to
+        // a dictionary. A u32 length always fits the existing tagged slot.
+        let updated = self.mutate_heap(|heap| {
             let object = &mut heap[heap_index];
-            let length = object
+            if !object
                 .properties
-                .get_mut("length")
-                .expect("visible length was checked immediately before mutation");
-            *length = new_length_value;
+                .set_ordinary_slot_int(length_slot, i64::from(cached_length))
+            {
+                return false;
+            }
             object.cached_dense_length = Some(cached_length);
+            true
         });
+        if !updated {
+            return Ok(false);
+        }
         self.gc_write_barrier(array_id);
         Ok(true)
     }
@@ -9550,21 +9562,27 @@ impl InterpreterCore {
             return Ok(None);
         }
         let heap_index = array_id.0 as usize;
-        let Some(first) = self.heap[heap_index].properties.get_index(0) else {
-            return Ok(None);
-        };
-        let last_key = last.to_string();
-        // Moved, the carrier has lost exactly the entry `last_key` holding
-        // the first value: the estimate is a sum over entries.
-        let removed_bytes = Self::estimate_property_entry_bytes(&last_key, first);
-        let mut shifted = None;
-        self.mutate_heap(|heap| {
-            shifted = heap[heap_index]
+        let properties = &self.heap[heap_index].properties;
+        let packed_before =
+            (!properties.is_dense_sparse()).then(|| properties.dense_elems_estimated_bytes());
+        let shifted = self.mutate_heap(|heap| {
+            heap[heap_index]
                 .properties
-                .shift_dense_index_values(len_u32);
+                .shift_dense_index_values(len_u32)
         });
         let Some(shifted) = shifted else {
             return Ok(None);
+        };
+        let last_key = last.to_string();
+        // A queued dictionary loses the last key and first value. Packed
+        // storage instead loses one slot and any released overflow bytes.
+        let removed_bytes = match packed_before {
+            Some(before) => before.saturating_sub(
+                self.heap[heap_index]
+                    .properties
+                    .dense_elems_estimated_bytes(),
+            ),
+            None => Self::estimate_property_entry_bytes(&last_key, &shifted),
         };
         self.estimated_memory_bytes = self.estimated_memory_bytes.saturating_sub(removed_bytes);
         if !self.set_array_length_after_dense_tail_removal(array_id, len, last, &last_key)? {

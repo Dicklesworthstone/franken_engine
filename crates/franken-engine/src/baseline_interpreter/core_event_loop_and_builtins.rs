@@ -8790,8 +8790,14 @@ impl InterpreterCore {
     }
 
     pub(super) fn array_like_length(&self, array_id: ObjectId) -> Result<usize, InterpreterError> {
-        if self.heap.get(array_id.0 as usize).is_none() {
-            return Err(InterpreterError::ObjectNotFound { id: array_id.0 });
+        let object = self
+            .heap
+            .get(array_id.0 as usize)
+            .ok_or(InterpreterError::ObjectNotFound { id: array_id.0 })?;
+        // Reading an array's own integer length must not expand the
+        // packed elements into an ordered map before the first callback.
+        if let Some(length) = object.properties.get_ordinary_int("length") {
+            return Ok(usize::try_from(length.max(0)).unwrap_or(usize::MAX));
         }
         // ToLength(Get(O, "length")) (ES2020 7.1.20) of a primitive length:
         // a string is StringToNumber (`"2.3E2"`, `"0x0002"`), a boolean 0 or
@@ -8814,15 +8820,11 @@ impl InterpreterCore {
         })
     }
 
-    /// The same own slot as the decimal key, before accessor resolution.
+    /// Validate the receiver and canonical index before probing storage.
     /// A typed array may have shrunk and a proxy may interpose. Leave those,
     /// holes and non-index keys (including 2^32 - 1) to ordinary lookup.
     #[inline]
-    pub(super) fn own_array_element(
-        &self,
-        array_id: ObjectId,
-        index: usize,
-    ) -> Option<(&Value, &Label)> {
+    fn array_index_receiver(&self, array_id: ObjectId, index: usize) -> Option<(&HeapObject, u32)> {
         let index = u32::try_from(index).ok()?;
         let object = self.heap.get(array_id.0 as usize)?;
         if index == u32::MAX
@@ -8831,19 +8833,36 @@ impl InterpreterCore {
         {
             return None;
         }
-        let value = object.properties.get_index(index)?;
-        let label = object
-            .property_labels()
-            .and_then(|labels| labels.get_index(index))
-            .unwrap_or(&Label::Public);
-        Some((value, label))
+        Some((object, index))
+    }
+
+    /// Test presence without decoding a payload or building a borrowed
+    /// view. An own undefined still shadows a labeled inherited value.
+    #[inline]
+    pub(super) fn own_array_element_label(
+        &self,
+        array_id: ObjectId,
+        index: usize,
+    ) -> Option<&Label> {
+        let (object, index) = self.array_index_receiver(array_id, index)?;
+        // array_index_receiver excludes u32::MAX.
+        object
+            .properties
+            .probe_index_key(index..index + 1, false)
+            .0?;
+        Some(
+            object
+                .property_labels()
+                .and_then(|labels| labels.get_index(index))
+                .unwrap_or(&Label::Public),
+        )
     }
 
     /// Re-select after [[Get]]. A getter can delete its own descriptor,
     /// expose a prototype value or change the label in the meantime.
     #[inline]
     pub(super) fn array_element_label(&self, array_id: ObjectId, index: usize) -> Label {
-        if let Some((_, label)) = self.own_array_element(array_id, index) {
+        if let Some(label) = self.own_array_element_label(array_id, index) {
             return label.clone();
         }
         let key = RuntimePropertyKey::String(JsString::from(index.to_string()));
@@ -8855,8 +8874,10 @@ impl InterpreterCore {
         array_id: ObjectId,
         element_index: usize,
     ) -> Result<Option<Value>, InterpreterError> {
-        if let Some((value, _)) = self.own_array_element(array_id, element_index) {
-            return Ok(Some(value.clone()));
+        if let Some((object, index)) = self.array_index_receiver(array_id, element_index)
+            && let Some(value) = object.properties.get_index_value(index)
+        {
+            return Ok(Some(value));
         }
         let key = element_index.to_string();
         if let Some(value) = self.typed_array_indexed_get_property(array_id, &key)? {

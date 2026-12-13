@@ -71,19 +71,19 @@ impl InterpreterCore {
     ) -> Result<Option<Value>, InterpreterError> {
         // Observe descriptor/shape provenance before a getter can run.
         // Missing indices also decide callback count and the final result.
-        let value = if let Some((value, Label::Public)) = self.own_array_element(array, index)
-            && Self::static_register_value(value)
-        {
-            // A plain data slot has no getter and never skips the callback.
-            // The shape and backing store are still observed and charged.
-            let value = value.clone();
+        if matches!(
+            self.own_array_element_label(array, index),
+            Some(Label::Public)
+        ) {
+            // Selection stops at this non-proxy receiver. Observe shape,
+            // backing store and the descriptor label first. The ordinary
+            // element read below still resolves any getter exactly once.
             self.reflect_observe_own_data_property(array, &Label::Public)?;
-            Some(value)
         } else {
             let key = RuntimePropertyKey::String(JsString::from(index.to_string()));
             self.reflect_observe_selected_property(array, &key)?;
-            self.array_loop_element(module, array, index, typed_array_method)?
-        };
+        }
+        let value = self.array_loop_element(module, array, index, typed_array_method)?;
         self.observe_scoped_callback_result()?;
         Ok(value)
     }
@@ -278,20 +278,17 @@ mod tests {
             .unwrap();
         vm.set_own_property_label(array, "4294967295", &Label::Secret)
             .unwrap();
-        assert_eq!(
-            vm.own_array_element(array, 0),
-            Some((&Value::Undefined, &Label::Public))
-        );
+        assert_eq!(vm.own_array_element_label(array, 0), Some(&Label::Public));
         assert_eq!(
             vm.array_index_value(array, 0).unwrap(),
             Some(Value::Undefined)
         );
         assert_eq!(vm.array_element_label(array, 0), Label::Public);
-        assert!(vm.own_array_element(array, 1).is_none());
+        assert!(vm.own_array_element_label(array, 1).is_none());
         assert_eq!(vm.array_index_value(array, 1).unwrap(), Some(Value::Int(5)));
         assert_eq!(vm.array_element_label(array, 1), Label::Confidential);
         let named = u32::MAX as usize;
-        assert!(vm.own_array_element(array, named).is_none());
+        assert!(vm.own_array_element_label(array, named).is_none());
         assert_eq!(
             vm.array_index_value(array, named).unwrap(),
             Some(Value::Int(17))
@@ -308,6 +305,83 @@ mod tests {
         assert_eq!(vm.array_element_label(array, 1), Label::Internal);
         assert_eq!(vm.array_index_value(array, 1).unwrap(), Some(Value::Int(7)));
         assert_eq!(vm.native_hole_reads.get(), 1);
+    }
+
+    #[test]
+    fn array_numeric_index_reads_preserve_packed_storage() {
+        for (kind, elements) in [
+            (
+                DenseElementKind::PackedSmi,
+                vec![Value::Int(-4), Value::Int(7)],
+            ),
+            (
+                DenseElementKind::PackedF64,
+                vec![
+                    Value::Int(1),
+                    Value::Float(Float64::new(-0.0)),
+                    Value::Float(Float64::new(1.25)),
+                ],
+            ),
+            (
+                DenseElementKind::PackedVal,
+                vec![
+                    Value::Bool(true),
+                    Value::Undefined,
+                    Value::str("a string that needs overflow storage"),
+                ],
+            ),
+        ] {
+            let mut vm = core();
+            let array = vm.alloc_array_from_values(&elements).unwrap();
+            let slot = array.0 as usize;
+            // Start with a cold view even if a setup-time memory walk
+            // inspected the properties. Cloning keeps the packed payload.
+            vm.mutate_heap(|heap| {
+                let properties = &mut heap[slot].properties;
+                *properties = properties.clone();
+            });
+            assert_eq!(vm.heap[slot].properties.dense_kind(), kind);
+            assert!(!vm.heap[slot].properties.is_materialized_view_cached());
+            assert_eq!(vm.array_like_length(array), Ok(elements.len()));
+            for (index, expected) in elements.iter().enumerate() {
+                assert_eq!(vm.array_element_label(array, index), Label::Public);
+                let value = vm
+                    .array_reduction_element(None, array, index, false)
+                    .expect("packed read")
+                    .expect("present slot");
+                assert_eq!(&value, expected);
+                if let (Value::Float(actual), Value::Float(input)) = (value, expected) {
+                    assert_eq!(actual.to_f64().to_bits(), input.to_f64().to_bits());
+                }
+            }
+            assert_eq!(vm.heap[slot].properties.dense_kind(), kind);
+            assert!(!vm.heap[slot].properties.is_materialized_view_cached());
+            // A gap changes storage. Retain both the old values and the
+            // distinction between a missing key and an own undefined.
+            let gap = elements.len();
+            vm.set_object_property(array, (gap + 1).to_string(), Value::Undefined)
+                .unwrap();
+            assert_eq!(
+                vm.heap[slot].properties.dense_kind(),
+                DenseElementKind::Sparse
+            );
+            assert_eq!(vm.array_index_value(array, gap), Ok(None));
+            assert_eq!(
+                vm.array_index_value(array, gap + 1),
+                Ok(Some(Value::Undefined))
+            );
+            assert_eq!(vm.own_array_element_label(array, gap), None);
+            assert_eq!(
+                vm.own_array_element_label(array, gap + 1),
+                Some(&Label::Public)
+            );
+            for (index, expected) in elements.iter().enumerate() {
+                assert_eq!(
+                    vm.array_index_value(array, index).unwrap().as_ref(),
+                    Some(expected)
+                );
+            }
+        }
     }
 
     #[test]

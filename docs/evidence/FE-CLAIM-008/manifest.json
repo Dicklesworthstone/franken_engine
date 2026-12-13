@@ -18,7 +18,7 @@
     "scope": "operations",
     "state": "observed"
   },
-  "generated_at_utc": "2026-12-13T02:22:11.140384+00:00",
+  "generated_at_utc": "2026-12-13T03:02:00.894585+00:00",
   "inputs": {
     "dependencies": [
       "frankenengine-engine",
@@ -50,10 +50,10 @@
     },
     "execution_trace": "deterministic",
     "exit_code": 0,
-    "repro_lock_sha256": "sha256:2fff9ada306a285d642630a067da61df28d9bdb303597035a3ebd2ae5b785eaa",
+    "repro_lock_sha256": "sha256:092c14bf4176da5777d5fad4557288de1d242a0daf88baba9d89bf5365c7c53e",
     "verification_command": "./scripts/run_claim_to_proof_matrix_gate.sh ci",
     "verification_result": "passed",
-    "verified_at_utc": "2026-12-13T02:22:11.140384+00:00"
+    "verified_at_utc": "2026-12-13T03:02:00.894585+00:00"
   },
   "provenance": {
     "audit_source": "bd-cixqu.4.1",
@@ -65,11 +65,11 @@
     "immutable": true,
     "policy": "permanent"
   },
-  "schema_hash": "sha256:e34af257883c967ead9b532abf6833643fa98b2ce23b144707e9af18e6ad0742",
+  "schema_hash": "sha256:c131dfcec96ae8ce4e5f583ef437df8ebd04671c611e001b65bf0e4d1ff2c0e2",
   "schema_version": "frankenengine.reproducibility.manifest.v1",
   "source_revision": {
     "branch": "main",
-    "commit": "f6b4f01cb2a8112f7b50e79d77d9d828509eae8c",
+    "commit": "fe951164d9cf113ac1573efb9b7e59af6cd3eb79",
     "repository": "franken_engine",
     "worktree_dirty": false
   },

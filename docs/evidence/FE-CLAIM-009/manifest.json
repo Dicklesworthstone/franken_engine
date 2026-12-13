@@ -18,7 +18,7 @@
     "scope": "evidence",
     "state": "observed"
   },
-  "generated_at_utc": "2026-12-13T02:22:16.112194+00:00",
+  "generated_at_utc": "2026-12-13T03:02:06.225546+00:00",
   "inputs": {
     "dependencies": [
       "scripts/run_claim_to_proof_matrix_gate.sh",
@@ -53,10 +53,10 @@
     },
     "execution_trace": "deterministic",
     "exit_code": 0,
-    "repro_lock_sha256": "sha256:b1f1e7ae7da891e5d210d73f859f35c4f1f773b34137e585a3b966d6076ee394",
+    "repro_lock_sha256": "sha256:d4f6e6ccb1ec3b799b4e582668e5b33f0ede701290d8af42608e4e0b7559176b",
     "verification_command": "./scripts/run_claim_to_proof_matrix_gate.sh ci",
     "verification_result": "passed",
-    "verified_at_utc": "2026-12-13T02:22:16.112194+00:00"
+    "verified_at_utc": "2026-12-13T03:02:06.225546+00:00"
   },
   "provenance": {
     "audit_source": "bd-cixqu.4.4",
@@ -73,11 +73,11 @@
     "immutable": true,
     "policy": "permanent"
   },
-  "schema_hash": "sha256:38532d09d3f1fc323c8c9f50299b12d457d3dbba8271168de9c0b10e68ef600e",
+  "schema_hash": "sha256:46e00123fea070eef97a0d7d4e2f7c9dc9038f5f3c4d2f310bf24dec7090bc8a",
   "schema_version": "frankenengine.reproducibility.manifest.v1",
   "source_revision": {
     "branch": "main",
-    "commit": "f6b4f01cb2a8112f7b50e79d77d9d828509eae8c",
+    "commit": "fe951164d9cf113ac1573efb9b7e59af6cd3eb79",
     "repository": "franken_engine",
     "worktree_dirty": false
   },

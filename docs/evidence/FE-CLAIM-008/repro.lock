@@ -17,7 +17,7 @@
     "exit_code": 0,
     "verification_success": true
   },
-  "generated_at_utc": "2026-12-13T02:22:11.140384+00:00",
+  "generated_at_utc": "2026-12-13T03:02:00.894585+00:00",
   "inputs": {
     "dependencies": [
       "Cargo.toml",
@@ -25,9 +25,9 @@
       "crates/franken-engine/Cargo.toml"
     ],
     "primary_artifact": {
-      "hash": "3287f1973c99383db0f2c6393a5a6d352e2a77dc2f8bc6e1cf32640a74d94ce2",
+      "hash": "c5807475c1a2411b8f4089368464a45d12545b3bd08d32f494883577f8306f6a",
       "path": "README.md",
-      "size_bytes": 251658
+      "size_bytes": 274375
     },
     "source_files": [
       "README.md",
@@ -49,9 +49,9 @@
     },
     "working_directory": "."
   },
-  "schema_hash": "sha256:1d5bad1cd93cc5a61cf4bd1b7a8f43d18aa9798dd61c1739d5e9dea29585119c",
+  "schema_hash": "sha256:1d16ab4eca97183993380e5169fa077a0c3c316323ab0b59f8beca2148ee2fa4",
   "schema_version": "frankenengine.reproducibility.lock.v1",
-  "source_commit": "f6b4f01cb2a8112f7b50e79d77d9d828509eae8c",
+  "source_commit": "fe951164d9cf113ac1573efb9b7e59af6cd3eb79",
   "verification": {
     "freshness_check": "required",
     "hash_algorithm": "sha256",

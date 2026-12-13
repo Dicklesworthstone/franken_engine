@@ -11533,6 +11533,34 @@ fn nan_loose_not_equal_to_itself() {
 }
 
 #[test]
+fn console_preserves_negative_zero_without_changing_string_coercion() {
+    let source = r#"const z = -0; console.log(z, 0, "" + z, 1 / z, z === 0);"#;
+    let tree = CanonicalEs2020Parser
+        .parse(source, ParseGoal::Script)
+        .expect("signed zero script should parse");
+    let module = lower_ir0_to_ir3(
+        &Ir0Module::from_syntax_tree(tree, "signed-zero.js"),
+        &LoweringContext::new("signed-zero", "console", "test"),
+    )
+    .expect("signed zero script should lower")
+    .ir3;
+    for mut config in [
+        InterpreterConfig::quickjs_defaults(),
+        InterpreterConfig::v8_defaults(),
+    ] {
+        config.granted_capabilities.extend([
+            RuntimeCapability::VmDispatch,
+            RuntimeCapability::HeapAllocate,
+        ]);
+        let result = InterpreterCore::new(config, "signed-zero")
+            .execute(&module)
+            .expect("signed zero script should execute");
+        assert_eq!(result.console_output.len(), 1);
+        assert_eq!(result.console_output[0].message, "-0 0 0 -Infinity true");
+    }
+}
+
+#[test]
 fn negative_zero_strict_equals_positive_zero() {
     // -0 === +0
     let neg_zero = Value::Float(Float64::new(-0.0));

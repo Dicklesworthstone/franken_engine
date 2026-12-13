@@ -4552,7 +4552,7 @@ impl ExecutionOrchestrator {
         &mut self,
         package: &ExtensionPackage,
     ) -> Result<PreparedRuntimeFlowGuards, OrchestratorError> {
-        self.validate_package(package)?;
+        self.validate_package(package, None)?;
         self.ensure_containment_admission(&package.extension_id)?;
         let reserved = self.reserve_execution_context(package)?;
         let prepared = match self.prepare_lowering_output(
@@ -4688,6 +4688,16 @@ impl ExecutionOrchestrator {
         }
 
         match record.syntax {
+            ModuleSyntax::Script
+                if self.config.parse_goal != ParseGoal::Script || self.config.commonjs_entry =>
+            {
+                return Err(OrchestratorError::ResolvedEntryRejected {
+                    detail: format!(
+                        "standalone Script '{}' requires Script goal with commonjs_entry = false",
+                        record.id
+                    ),
+                });
+            }
             ModuleSyntax::EsModule if self.config.parse_goal != ParseGoal::Module => {
                 return Err(OrchestratorError::ResolvedEntryRejected {
                     detail: format!(
@@ -4888,7 +4898,7 @@ impl ExecutionOrchestrator {
             .as_ref()
             .map(|attempt| attempt.authority.clone());
         // Step 0: Validate.
-        self.validate_package(package)?;
+        self.validate_package(package, delivered_entry.map(|entry| &entry.module.record))?;
         self.ensure_not_cancelled()?;
         // A new cell must not resurrect a previously contained extension with
         // its original grants. Check before lowering, attempt identifiers,
@@ -6046,18 +6056,29 @@ impl ExecutionOrchestrator {
         }
     }
 
-    /// Only a host-selected module goal can admit a file with no code.
     /// A source label alone cannot turn an empty extension into a program.
-    fn file_module_entry(&self, package: &ExtensionPackage) -> bool {
-        (self.config.parse_goal == ParseGoal::Module || self.commonjs_entry())
+    /// Global scripts need a validated delivery record, since the raw
+    /// extension path uses the same parser goal.
+    fn file_module_entry(
+        &self,
+        package: &ExtensionPackage,
+        delivered: Option<&ModuleRecord>,
+    ) -> bool {
+        (self.config.parse_goal == ParseGoal::Module
+            || self.commonjs_entry()
+            || delivered.is_some_and(|record| record.syntax == ModuleSyntax::Script))
             && package
                 .source_file
                 .as_deref()
                 .is_some_and(|name| !name.trim().is_empty())
     }
 
-    fn validate_package(&self, package: &ExtensionPackage) -> Result<(), OrchestratorError> {
-        if package.source.trim().is_empty() && !self.file_module_entry(package) {
+    fn validate_package(
+        &self,
+        package: &ExtensionPackage,
+        delivered: Option<&ModuleRecord>,
+    ) -> Result<(), OrchestratorError> {
+        if package.source.trim().is_empty() && !self.file_module_entry(package, delivered) {
             return Err(OrchestratorError::EmptySource);
         }
         if package.extension_id.trim().is_empty() {
@@ -6198,7 +6219,7 @@ impl ExecutionOrchestrator {
             label: effective_source_label.to_string(),
             text: parse_source,
         };
-        let file_module = self.file_module_entry(package);
+        let file_module = self.file_module_entry(package, delivered_record);
         let syntax_tree = if file_module {
             self.parser.parse_module_file_with_options(
                 parser_source,
@@ -6247,7 +6268,10 @@ impl ExecutionOrchestrator {
                 },
             )));
         }
-        let ir0_source_label = if self.config.parse_goal == ParseGoal::Module || commonjs_entry {
+        let ir0_source_label = if delivered_record.is_some()
+            || self.config.parse_goal == ParseGoal::Module
+            || commonjs_entry
+        {
             effective_source_label
         } else {
             &source_label
@@ -10199,6 +10223,51 @@ mod tests {
                 error_code: String::new(),
             },
         }
+    }
+
+    #[test]
+    fn delivered_script_uses_global_scope_and_binds_the_goal_to_identity() {
+        let package = package_with_source("throw 'package bytes must not run';");
+        let mut entry = resolved_entry_for_attempt_test();
+        entry.module.record.source =
+            "var n = 42; console.log(this === globalThis, globalThis.n, typeof arguments);".into();
+        entry.module.record.syntax = ModuleSyntax::CommonJs;
+        entry.module.content_hash = entry.module.record.canonical_hash();
+        entry.module.record.syntax = ModuleSyntax::Script;
+        let mut host = ExecutionOrchestrator::with_defaults();
+        assert!(matches!(
+            host.execute_resolved_entry(&package, &entry),
+            Err(OrchestratorError::ResolvedEntryRejected { detail })
+                if detail.contains("canonical content hash")
+        ));
+        entry.module.content_hash = entry.module.record.canonical_hash();
+        for (parse_goal, commonjs_entry) in [(ParseGoal::Module, false), (ParseGoal::Script, true)]
+        {
+            let mut other = ExecutionOrchestrator::new(OrchestratorConfig {
+                parse_goal,
+                commonjs_entry,
+                ..OrchestratorConfig::default()
+            });
+            assert!(matches!(
+                other.execute_resolved_entry(&package, &entry),
+                Err(OrchestratorError::ResolvedEntryRejected { detail })
+                    if detail.contains("standalone Script")
+            ));
+        }
+        let result = host.execute_resolved_entry(&package, &entry).unwrap();
+        assert_eq!(result.console_output.len(), 1);
+        assert_eq!(result.console_output[0].message, "true 42 undefined");
+        entry.module.record.source = "return 42;".into();
+        entry.module.content_hash = entry.module.record.canonical_hash();
+        assert!(matches!(
+            host.execute_resolved_entry(&package, &entry),
+            Err(OrchestratorError::Parse(_))
+        ));
+        entry.module.record.source.clear();
+        entry.module.content_hash = entry.module.record.canonical_hash();
+        let result = host.execute_resolved_entry(&package, &entry).unwrap();
+        assert!(result.console_output.is_empty());
+        assert!(!result.lowering_witnesses.is_empty());
     }
 
     fn resolver_for_attempt_test(entry: &str) -> ExecutionModuleResolver {

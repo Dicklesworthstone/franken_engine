@@ -315,6 +315,33 @@ mod tests {
     }
 
     #[test]
+    fn delivered_script_cannot_be_loaded_as_a_dependency_even_if_already_cached() {
+        let attributes = ImportAttributes::default();
+        let module = caller();
+        let id = "captured:standalone.js";
+        for kind in [
+            ModuleLoadKind::Require,
+            ModuleLoadKind::Import(&attributes),
+            ModuleLoadKind::DynamicImport(&attributes),
+            ModuleLoadKind::Link(&attributes),
+        ] {
+            for cached in [false, true] {
+                let mut core = core();
+                if cached {
+                    core.ensure_module_record(&module, id).unwrap();
+                }
+                let source = delivered_as("throw 'unreachable';", ModuleSyntax::Script, id);
+                assert!(matches!(
+                    core.load_module_resolved(&module, id, kind, None, Some(source)),
+                    Err(InterpreterError::ModuleLoweringFailed { error, .. })
+                        if error.contains("standalone Script")
+                ));
+                assert_eq!(core.module_state.modules.contains_key(id), cached);
+            }
+        }
+    }
+
+    #[test]
     fn declared_format_beats_a_json_looking_source_identity() {
         let mut core = core();
         let module = caller();

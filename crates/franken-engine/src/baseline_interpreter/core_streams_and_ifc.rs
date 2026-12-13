@@ -13356,6 +13356,12 @@ impl InterpreterCore {
             },
             |source| source.record.syntax,
         );
+        if syntax == ModuleSyntax::Script {
+            return Err(InterpreterError::ModuleLoweringFailed {
+                specifier: resolved.to_string(),
+                error: "a standalone Script is an entry, not an import target".to_string(),
+            });
+        }
         // Format requirements apply on every request, before cache hits too.
         // Only dynamic imports turn a format mismatch into a Promise rejection.
         if matches!(load_kind, ModuleLoadKind::DynamicImport(_)) {

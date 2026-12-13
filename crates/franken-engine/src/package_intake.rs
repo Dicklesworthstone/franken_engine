@@ -679,6 +679,7 @@ fn syntax_str(syntax: ModuleSyntax) -> &'static str {
         ModuleSyntax::CommonJs => "common_js",
         ModuleSyntax::Wasm => "wasm",
         ModuleSyntax::Json => "json",
+        ModuleSyntax::Script => "script",
     }
 }
 

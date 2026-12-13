@@ -29,6 +29,9 @@ pub enum ModuleSyntax {
     Wasm,
     /// Original JSON data, initialized by the intrinsic parser without guest code.
     Json,
+    /// An explicitly selected ECMAScript Script entry. It has a global
+    /// environment and cannot be instantiated as an imported module.
+    Script,
 }
 
 impl ModuleSyntax {
@@ -38,6 +41,7 @@ impl ModuleSyntax {
             Self::CommonJs => "cjs",
             Self::Wasm => "wasm",
             Self::Json => "json",
+            Self::Script => "script",
         }
     }
 }

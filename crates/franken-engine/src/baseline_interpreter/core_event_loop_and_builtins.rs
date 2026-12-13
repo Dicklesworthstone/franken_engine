@@ -9245,6 +9245,55 @@ impl InterpreterCore {
         }
     }
 
+    /// Define the next property of a *fresh intrinsic* map/filter result.
+    /// Append proves absence and the ordinary CreateDataProperty descriptor.
+    /// The caller can keep a public callback window only across a true return.
+    /// Custom species may alias visible objects and must always use Define.
+    pub(super) fn define_array_callback_result(
+        &mut self,
+        id: ObjectId,
+        index: usize,
+        value: Value,
+        label: &Label,
+    ) -> Result<bool, InterpreterError> {
+        let slot = id.0 as usize;
+        if label == &Label::Public
+            && Self::static_register_value(&value)
+            && !matches!(value, Value::Symbol(_))
+            && let Ok(n) = u32::try_from(index)
+            && n != u32::MAX
+            && let Some(object) = self.heap.get(slot)
+            && object.is_array
+            && object.typed_array.is_none()
+            && object.brand().is_none()
+            && object.extensible()
+            && !object.is_frozen
+            && object.property_labels_exact_empty()
+            && object.property_attributes_is_empty()
+            && !object.properties.has_exact_only_keys()
+            && !self.mapped_argument_bindings.contains_key(&id)
+            && !self.object_mutation_labels.contains_key(&id)
+            && object.properties.dense_elems_len() == n
+            && let Some(delta) = object.properties.predict_dense_push_delta(&value, false)
+        {
+            // Same preflight as set_object_property_generic. A packed append
+            // has no previous property to release and cannot delete any keys.
+            self.apply_memory_component_delta(0, delta)?;
+            self.mutate_heap(|heap| {
+                let object = &mut heap[slot];
+                if object.cached_dense_length.is_some_and(|len| n > len) {
+                    object.cached_dense_length = None;
+                }
+                let previous = object.properties.insert_index(n, value);
+                debug_assert!(previous.is_none());
+            });
+            self.gc_write_barrier(id);
+            return Ok(true);
+        }
+        self.create_labeled_data_property_or_throw(id, index.to_string(), value, label)?;
+        Ok(false)
+    }
+
     /// Borrow the first owning string property's label with the same shadowing
     /// and traversal bounds as runtime_property_label, without cloning its name.
     pub(super) fn array_string_property_label_ref(

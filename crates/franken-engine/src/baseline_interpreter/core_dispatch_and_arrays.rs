@@ -2077,9 +2077,9 @@ impl InterpreterCore {
                                 arr_id,
                             )
                         })?;
-                    self.create_labeled_data_property_or_throw(
+                    self.define_array_callback_result(
                         result,
-                        index.to_string(),
+                        index,
                         mapped,
                         &mapped_label,
                     )?;
@@ -2155,9 +2155,9 @@ impl InterpreterCore {
                         self.array_result_prefix_label(arr_id, result, &prefix_label)?;
                     self.record_array_result_prefix_label(result, &prefix_label)?;
                     if keep.is_truthy() {
-                        self.create_labeled_data_property_or_throw(
+                        self.define_array_callback_result(
                             result,
-                            out.to_string(),
+                            out,
                             element,
                             &prefix_label,
                         )?;

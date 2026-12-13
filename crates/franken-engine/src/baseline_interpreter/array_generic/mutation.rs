@@ -1264,6 +1264,121 @@ mod tests {
     }
 
     #[test]
+    fn packed_callback_results_match_property_definitions_and_refusals() {
+        for length in [0, 7] {
+            let (_, mut ordinary) = bd_ojvo1_test_core();
+            let (_, mut fast) = bd_ojvo1_test_core();
+            let id = ordinary.alloc_array_with_length(length).unwrap();
+            assert_eq!(fast.alloc_array_with_length(length).unwrap(), id);
+            let slot = id.0 as usize;
+            let values = [
+                Value::Int(1),
+                Value::Int(2),
+                Value::Float(Float64::new(-0.0)),
+                Value::Object(id),
+                Value::Undefined,
+                Value::Bool(true),
+                Value::Null,
+            ];
+            for (index, value) in values.iter().enumerate() {
+                let before = ordinary.estimated_memory_bytes();
+                let delta = if index < 2 {
+                    4
+                } else if index == 2 {
+                    16
+                } else {
+                    8
+                };
+                for denied in [true, false] {
+                    let limit = before + delta - u64::from(denied);
+                    for core in [&mut fast, &mut ordinary] {
+                        core.config.max_total_memory_bytes = limit;
+                        core.gc_clear_remembered_set();
+                    }
+                    let expected = ordinary.create_labeled_data_property_or_throw(
+                        id,
+                        index.to_string(),
+                        value.clone(),
+                        &Label::Public,
+                    );
+                    let actual =
+                        fast.define_array_callback_result(id, index, value.clone(), &Label::Public);
+                    if denied {
+                        assert!(matches!(
+                            expected,
+                            Err(InterpreterError::MemoryBudgetExceeded { .. })
+                        ));
+                        assert_eq!(fast.estimated_memory_bytes(), before);
+                    } else {
+                        assert_eq!(actual, Ok(true));
+                        assert_eq!(fast.estimated_memory_bytes(), before + delta);
+                    }
+                    assert_eq!(actual.map(|_| ()), expected);
+                    assert_eq!(fast.seed_epoch, ordinary.seed_epoch);
+                    assert_eq!(fast.gc_is_remembered(id), !denied);
+                    assert_eq!(
+                        fast.gc_get_remembered_set(),
+                        ordinary.gc_get_remembered_set()
+                    );
+                    assert_eq!(
+                        fast.estimated_memory_bytes(),
+                        ordinary.estimated_memory_bytes()
+                    );
+                    assert_eq!(
+                        fast.estimated_memory_bytes(),
+                        fast.recompute_estimated_memory_bytes()
+                    );
+                    let array = &fast.heap[slot];
+                    let reference = &ordinary.heap[slot];
+                    assert!(!array.properties.is_materialized_view_cached());
+                    assert_eq!(array.cached_dense_length, reference.cached_dense_length);
+                    assert_eq!(
+                        array.properties.get_ordinary_int("length"),
+                        Some(length as i64)
+                    );
+                    for k in 0..=index as u32 {
+                        assert_eq!(
+                            array.properties.get_index_value(k),
+                            reference.properties.get_index_value(k)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn packed_callback_results_fall_back_on_dynamic_labels_gaps_and_overwrites() {
+        let (_, mut core) = bd_ojvo1_test_core();
+        let id = core.alloc_array_with_length(5).unwrap();
+        for (index, value, label) in [
+            (0, Value::str("inline"), Label::Public),
+            (1, Value::Int(25), Label::Secret),
+            (2, Value::Int(53), Label::Public),
+            (1, Value::Bool(false), Label::Public),
+            (4, Value::Int(90), Label::Public),
+        ] {
+            assert_eq!(
+                core.define_array_callback_result(id, index, value.clone(), &label),
+                Ok(false)
+            );
+            assert_eq!(core.own_property_label(id, &index.to_string()), label);
+            assert_eq!(
+                core.heap[id.0 as usize]
+                    .properties
+                    .get_index_value(index as u32),
+                Some(value)
+            );
+            assert_eq!(
+                core.estimated_memory_bytes(),
+                core.recompute_estimated_memory_bytes()
+            );
+        }
+        assert_eq!(core.heap[id.0 as usize].properties.get_index_value(3), None);
+        assert_eq!(core.array_like_length(id), Ok(5));
+    }
+
+    #[test]
     fn packed_push_charges_one_widening_before_any_store() {
         let half = Value::Float(Float64::new(0.5));
         let text = Value::str("a string that cannot be stored inline");

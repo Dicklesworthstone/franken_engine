@@ -351,7 +351,7 @@ mod tests {
                     .expect("present slot");
                 assert_eq!(&value, expected);
                 if let (Value::Float(actual), Value::Float(input)) = (value, expected) {
-                    assert_eq!(actual.to_f64().to_bits(), input.to_f64().to_bits());
+                    assert_eq!(actual.0.to_bits(), input.0.to_bits());
                 }
             }
             assert_eq!(vm.heap[slot].properties.dense_kind(), kind);

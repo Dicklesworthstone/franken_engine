@@ -2623,7 +2623,7 @@ mod tests {
         assert_eq!(elems.kind(), DenseElementKind::PackedF64);
         assert_eq!(elems.estimated_bytes(), 1025 * 8);
         match elems.get_value(1024) {
-            Some(Value::Float(f)) => assert_eq!(f.to_f64().to_bits(), (-0.0f64).to_bits()),
+            Some(Value::Float(f)) => assert_eq!(f.0.to_bits(), (-0.0f64).to_bits()),
             other => panic!("expected Float(-0.0), got {other:?}"),
         }
         assert_eq!(elems.get_value(0), Some(Value::Int(0)));

@@ -842,6 +842,13 @@ pub struct Ir2FlowProofArtifact {
 }
 
 impl Ir2FlowProofArtifact {
+    /// Check the serialized proof's own identity. This does not authenticate
+    /// its producer or repeat flow inference over the IR2 module.
+    pub fn has_valid_id(&self) -> bool {
+        self.schema_version == IFC_FLOW_PROOF_SCHEMA_VERSION
+            && self.artifact_id == compute_ir2_flow_artifact_id(self)
+    }
+
     fn finalize(mut self) -> Self {
         self.proved_flows.sort();
         self.denied_flows.sort();

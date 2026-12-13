@@ -13,7 +13,7 @@
 //! The differential harness executes through the native eval path and compares
 //! captured console output against reference-engine golden fixtures.
 //!
-//! # Not the conformance authority (bd-9vouw.4)
+//! # Deprecated for conformance scoring (bd-9vouw.4)
 //!
 //! This runner measures *execution coverage* for the coverage frontier and the
 //! ES2020 coverage-summary bundle (`coverage_frontier`, `coverage_summary`,

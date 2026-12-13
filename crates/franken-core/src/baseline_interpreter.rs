@@ -16782,7 +16782,12 @@ impl InterpreterCore {
                     max: self.config.max_registers,
                 })?;
             let val = self.read_reg(reg)?;
-            parts.push(self.value_to_string(&val));
+            // Console inspection preserves the sign. Ordinary JS string
+            // coercion also uses value_to_string and must still yield "0".
+            parts.push(match &val {
+                Value::Float(number) if number.is_negative_zero() => "-0".to_string(),
+                _ => self.value_to_string(&val),
+            });
         }
 
         let message = parts.join(" ");

@@ -12,10 +12,12 @@ frankenctl_run_schema="franken-engine.frankenctl.run.v2"
 compile_artifact_schema="franken-engine.frankenctl.compile-artifact.v1"
 fixture_schema="franken-engine.readme-cli-workflow.fixture.v1"
 version_stdout_schema="franken-engine.frankenctl.version.stdout.v1"
-readme_section="README.md#cli-contract"
+readme_section="README.md#quick-start"
+debug_section="README.md#navigating-a-trace-with-the-replay-debugger"
+debug_command="./target/release/frankenctl replay debug --trace ./examples/05_replay_demo/sample_trace.json --script ./examples/05_replay_demo/navigation.jsonl --checkpoint-interval 1 --mode strict"
 
 artifact_root="${README_CLI_WORKFLOW_ARTIFACT_ROOT:-${root_dir}/artifacts/readme_cli_workflow_smoke}"
-run_id="${README_CLI_WORKFLOW_RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)}"
+run_id="${README_CLI_WORKFLOW_RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)-$$}"
 run_dir="${README_CLI_WORKFLOW_RUN_DIR:-${artifact_root}/${run_id}}"
 workspace_dir="${run_dir}/workspace"
 step_logs_dir="${run_dir}/step_logs"
@@ -76,6 +78,10 @@ json_args() {
 
 readme_line_for() {
   local needle="$1"
+  local heading="## Quick Start"
+  if [[ "$needle" == "$debug_command" ]]; then
+    heading="## Navigating a trace with the replay debugger"
+  fi
   # Normalize the needle's internal whitespace to single spaces so the contract
   # match is independent of how the README formats the command.
   needle="$(printf '%s' "$needle" | tr -s '[:space:]' ' ')"
@@ -87,15 +93,26 @@ readme_line_for() {
   # the command is present. This keeps the contract ("the README documents this
   # exact command, modulo shell line-continuation formatting") while matching the
   # form the README actually ships.
-  awk '
-    function flush(){ if(have){ gsub(/[ \t]+/, " ", buf); sub(/^ +/, "", buf); sub(/ +$/, "", buf); print start ":" buf; have=0; buf="" } }
+  # ENVIRON preserves literal backslashes in commands such as printf.
+  README_NEEDLE="$needle" awk -v heading="$heading" '
+    function flush() {
+      if (!have) return
+      gsub(/[ \t]+/, " ", buf)
+      sub(/^ +/, "", buf)
+      sub(/ +$/, "", buf)
+      if (!found && buf == ENVIRON["README_NEEDLE"]) { print start; found=1 }
+      have=0
+      buf=""
+    }
+    /^## / { flush(); active=($0 == heading); next }
+    !active { next }
     { line=$0
       if(!have){ start=NR; have=1 }
       if(line ~ /\\[ \t]*$/){ sub(/\\[ \t]*$/, "", line); buf=buf line " " }
       else { buf=buf line; flush() }
     }
     END{ flush() }
-  ' "$readme_path" | grep -F "$needle" | head -n 1 | cut -d: -f1 || true
+  ' "$readme_path"
 }
 
 resolve_cargo_target_dir() {
@@ -225,6 +242,8 @@ validate_step_artifact() {
   local step_name="$1"
   local artifact_path="$2"
   local stdout_path="$3"
+  local compiled="${workspace_dir}/artifacts/demo.compile.json"
+  local executed="${workspace_dir}/artifacts/demo.run.json"
 
   case "$step_name" in
     setup_demo_source)
@@ -233,23 +252,89 @@ validate_step_artifact() {
     setup_artifacts_dir)
       [[ -d "$artifact_path" ]]
       ;;
-    prepare_replay_trace)
-      jq -e '.session_id and (.events | length > 0)' "$artifact_path" >/dev/null
+    stage_replay_fixture)
+      cmp "$root_dir/examples/05_replay_demo/sample_trace.json" "$artifact_path" &&
+        cmp "$root_dir/examples/05_replay_demo/navigation.jsonl" "$workspace_dir/examples/05_replay_demo/navigation.jsonl"
       ;;
     version)
       grep -Eq '^frankenctl [0-9]+\.[0-9]+\.[0-9]+' "$stdout_path"
       ;;
     compile)
-      jq -e --arg schema "$compile_artifact_schema" '.schema_version == $schema' "$artifact_path" >/dev/null
+      local source_hash
+      source_hash="$(sha256_file "$workspace_dir/demo.js")" || return 1
+      jq -se --arg schema "$compile_artifact_schema" --arg digest "sha256:$source_hash" \
+        --slurpfile summary "$stdout_path" '
+        length == 1 and ($summary | length) == 1 and (.[0] |
+          .schema_version == $schema and .source_path == "./demo.js" and .parse_goal == "script"
+          and .source_ingestion.original_source_hash == $digest
+          and .source_ingestion.normalized_source_hash == $digest
+          and .source_ingestion == $summary[0].source_ingestion
+          and .hashes == $summary[0].hashes
+          and .trace_id == $summary[0].trace_id and .decision_id == $summary[0].decision_id
+          and .policy_id == $summary[0].policy_id
+          and $summary[0].artifact_path == "./artifacts/demo.compile.json"
+        )' "$artifact_path" >/dev/null
       ;;
     verify_compile_artifact)
-      jq -e --arg schema "$frankenctl_schema" '.schema_version == $schema and .passed == true' "$stdout_path" >/dev/null
+      jq -se --arg schema "$frankenctl_schema" --slurpfile compiled "$compiled" '
+        length == 1 and (.[0] |
+          .schema_version == $schema and .passed == true and .errors == []
+          and .artifact_path == "./artifacts/demo.compile.json"
+          and .trace_id == $compiled[0].trace_id and .decision_id == $compiled[0].decision_id
+          and .policy_id == $compiled[0].policy_id
+        )' "$stdout_path" >/dev/null
       ;;
     run)
-      jq -e --arg schema "$frankenctl_run_schema" '.schema_version == $schema and .extension_id == "demo-ext"' "$artifact_path" >/dev/null
+      # The ordinary script run uses an extension label when lowering. Bind
+      # the source to compile, then the executed IR3 to the run's IR4 witness.
+      python3 - "$artifact_path" "$stdout_path" "$compiled" "$workspace_dir/demo.js" "$frankenctl_run_schema" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+report, printed, compiled = (json.loads(Path(p).read_bytes()) for p in sys.argv[1:4])
+inputs = report["replay_input"]
+witness = report["ir4_witness"]
+executed = witness["executed_ir3_hash"]
+valid = (
+    report == printed and report["schema_version"] == sys.argv[5]
+    and report["source_ingestion"] == compiled["source_ingestion"]
+    and report["extension_id"] == inputs["extension_id"] == "demo-ext"
+    and report["parse_goal"] == inputs["parse_goal"] == compiled["parse_goal"]
+    and inputs["source_label"] == compiled["source_path"]
+    and inputs["source"].encode() == Path(sys.argv[4]).read_bytes() == b"const answer = 40 + 2;\n"
+    and report["trace_id"] == inputs["randomness_transcript"]["session_id"]
+    and witness == inputs["unsigned_execution_content"]["ir4_witness"]
+    and witness["header"]["source_hash"] == witness["executed_ir3_hash"]
+    and isinstance(executed, list) and len(executed) == 32
+    and all(type(byte) is int and 0 <= byte <= 255 for byte in executed)
+    and bytes(executed).hex() == inputs["ir3_hash"]
+)
+sys.exit(0 if valid else 1)
+PY
       ;;
     replay_run)
-      jq -e --arg schema "$frankenctl_schema" '.schema_version == $schema and .complete == true' "$artifact_path" >/dev/null
+      jq -se --arg schema "$frankenctl_schema" --slurpfile run "$executed" \
+        --slurpfile printed "$stdout_path" '
+        length == 1 and . == $printed and (.[0] |
+          .schema_version == $schema and .complete == true
+          and .mode == "strict" and .replay_kind == "reexecution"
+          and .session_id == $run[0].trace_id and .trace_path == $run[0].report_path
+          and .ir3_hash_match == true and .unsigned_execution_content_match == true
+          and .decisions_match == true and .randomness_transcript_match == true
+          and .critical_divergences == 0 and .divergence_count == 0
+          and .event_count == ($run[0].replay_input.randomness_transcript.events | length)
+          and .replayed_events == .event_count
+        )' "$artifact_path" >/dev/null
+      ;;
+    replay_debug)
+      # Robot command errors are JSON responses even when the process exits 0.
+      jq -se 'all(.[]; .ok == true and .payload.state.divergence_count == 0)
+        and map(.payload.kind) == ["state","stepped","stepped","stepped","state"]
+        and map(.payload.state.tick) == [0,1,0,1,1]
+        and map(.payload.state.replayed_events) == [0,1,0,1,1]
+        and map(.payload.state.virtual_ts) == [0,1000,0,1000,1000]
+        and map(.payload.state.at_end) == [false,true,false,true,true]' "$artifact_path" >/dev/null
       ;;
     *)
       [[ -s "$artifact_path" || -s "$stdout_path" ]]
@@ -267,6 +352,9 @@ run_step() {
   local executable="$7"
   shift 7
   local exec_args=("$@")
+  if [[ "$step_name" == replay_debug || "$step_name" == stage_replay_fixture ]]; then
+    local readme_section="$debug_section"
+  fi
   local step_prefix
   local stdout_path
   local stderr_path
@@ -393,7 +481,7 @@ write_manifest() {
   # A command can execute without its evidence being recorded. Refuse a green
   # bundle unless the exact workflow completed and every step has valid data.
   if ! jq -se --argjson expected_steps \
-    '["version","setup_artifacts_dir","setup_demo_source","compile","verify_compile_artifact","run","stage_replay_fixture","replay_run"]' \
+    '["version","setup_artifacts_dir","setup_demo_source","compile","verify_compile_artifact","run","stage_replay_fixture","replay_run","replay_debug"]' \
     'map(.step_name) == $expected_steps
      and all(.[];
        .decision == "passed"
@@ -412,6 +500,7 @@ write_manifest() {
     --arg repo_root "$root_dir" \
     --arg readme_path "$readme_path" \
     --arg readme_section "$readme_section" \
+    --arg debug_section "$debug_section" \
     --arg frankenctl_bin "$frankenctl_bin" \
     --arg run_dir "$run_dir" \
     --arg workspace_dir "$workspace_dir" \
@@ -430,6 +519,11 @@ write_manifest() {
           document: $readme_path,
           section: $readme_section,
           claim: "README CLI Contract end-to-end frankenctl workflow"
+        },
+        {
+          document: $readme_path,
+          section: $debug_section,
+          claim: "Replay debugger cursor navigation on the one-event example"
         }
       ],
       artifacts: {
@@ -470,10 +564,16 @@ assert_readme_contains "./target/release/frankenctl compile --input ./demo.js --
 assert_readme_contains "./target/release/frankenctl verify compile-artifact --input ./artifacts/demo.compile.json"
 assert_readme_contains "./target/release/frankenctl run --input ./demo.js --extension-id demo-ext --out ./artifacts/demo.run.json"
 assert_readme_contains "./target/release/frankenctl replay run --trace ./artifacts/demo.run.json --mode strict --out ./artifacts/replay_report.json"
+assert_readme_contains "$debug_command"
 
 frankenctl_bin="$(resolve_frankenctl_bin)"
 
-mkdir -p "$workspace_dir" "$step_logs_dir"
+mkdir -p "$run_dir"
+if [[ -n "$(find "$run_dir" -mindepth 1 -print -quit)" ]]; then
+  echo "README workflow smoke requires a fresh output directory: $run_dir" >&2
+  exit 2
+fi
+mkdir "$workspace_dir" "$step_logs_dir"
 : >"$events_path"
 : >"$commands_path"
 
@@ -519,12 +619,13 @@ run_step 5 run \
   0 \
   "$frankenctl_bin" run --input ./demo.js --extension-id demo-ext --out ./artifacts/demo.run.json
 
+mkdir -p "$workspace_dir/examples/05_replay_demo"
 run_step 6 stage_replay_fixture \
-  "cp ${root_dir}/examples/05_replay_demo/sample_trace.json ./examples/05_replay_demo/sample_trace.json" \
+  "cp ${root_dir}/examples/05_replay_demo/{sample_trace.json,navigation.jsonl} ./examples/05_replay_demo/" \
   "examples/05_replay_demo/sample_trace.json" \
   "$fixture_schema" \
   0 \
-  bash -c "mkdir -p ./examples/05_replay_demo && cp \"${root_dir}/examples/05_replay_demo/sample_trace.json\" ./examples/05_replay_demo/sample_trace.json"
+  cp "$root_dir"/examples/05_replay_demo/{sample_trace.json,navigation.jsonl} ./examples/05_replay_demo/
 
 run_step 7 replay_run \
   "./target/release/frankenctl replay run --trace ./artifacts/demo.run.json --mode strict --out ./artifacts/replay_report.json" \
@@ -532,6 +633,14 @@ run_step 7 replay_run \
   "$frankenctl_schema" \
   0 \
   "$frankenctl_bin" replay run --trace ./artifacts/demo.run.json --mode strict --out ./artifacts/replay_report.json
+
+run_step 8 replay_debug \
+  "$debug_command" \
+  "__stdout__" \
+  "$fixture_schema" \
+  0 \
+  "$frankenctl_bin" replay debug --trace ./examples/05_replay_demo/sample_trace.json \
+    --script ./examples/05_replay_demo/navigation.jsonl --checkpoint-interval 1 --mode strict
 
 write_manifest
 frankenctl_bin_rel="$(proof_contract_repo_relative_path "$frankenctl_bin")"

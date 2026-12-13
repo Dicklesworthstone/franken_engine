@@ -12,9 +12,8 @@ set -euo pipefail
 #   * It reads the live PublicationGateDecision score artifact (the JSON
 #     emitted by `frankenctl benchmark score` /
 #     `benchmark_denominator::evaluate_publication_gate*`).
-#   * It computes the promotion decision: PROMOTE_TO_OBSERVED iff a fresh
-#     live score clears the threshold against BOTH baselines AND carries a
-#     repro.lock; otherwise STAY_TARGET.
+#   * Promotion requires a verified score bundle, both full grids and signed
+#     measurements for the same Section 14 run. See verify_section14_score.py.
 #   * It cross-checks the claim-to-proof matrix entry for FE-CLAIM-010 and
 #     fails closed if the matrix OVER-CLAIMS (state == observed) without a
 #     cleared, reproducible score. Under-claiming (matrix says target while
@@ -25,17 +24,16 @@ set -euo pipefail
 # clears 3.0. If engineering doesn't deliver that number, the matrix stays
 # TARGETED — that's the honest outcome and is preferable to fudging."
 #
-# This gate is pure bash + jq + awk so it is verifiable even while the Rust
-# crate is mid-refactor and cannot link.
+# Use a trusted FRANKENCTL_BIN to check the bundle before qualifying it.
 #
 # Modes:
 #   ci        Evaluate the live tree and emit a decision artifact (default).
-#   verify    Validate an existing decision artifact's schema/bead identity.
+#   verify    Recompute the decision against the selected evidence and matrix.
 #   selftest  Drive synthetic clears/parity/fudge fixtures through `ci` and
 #             assert the decision + fail-closed behaviour in each case.
 
 root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$root_dir"
+cd "$root_dir" || exit 1
 
 mode="${1:-ci}"
 
@@ -60,11 +58,6 @@ if ! command -v jq >/dev/null 2>&1; then
   exit 2
 fi
 
-# float_ge A B  -> exit 0 iff A >= B (decimal compare, no bc dependency)
-float_ge() {
-  awk -v a="$1" -v b="$2" 'BEGIN { exit !(a + 0 >= b + 0) }'
-}
-
 # ── verify mode ───────────────────────────────────────────────────────────
 if [[ "$mode" == "verify" ]]; then
   verify_path="${2:-}"
@@ -72,7 +65,7 @@ if [[ "$mode" == "verify" ]]; then
     echo "Error: verify mode needs an existing decision artifact path" >&2
     exit 1
   fi
-  if ! jq empty <"$verify_path" 2>/dev/null; then
+  if ! jq empty <"$verify_path"; then
     echo "Error: invalid JSON in artifact: $verify_path" >&2
     exit 1
   fi
@@ -87,14 +80,11 @@ if [[ "$mode" == "verify" ]]; then
     echo "Error: identity mismatch. expected $bead_id/$claim_id got $got_bead/$got_claim" >&2
     exit 1
   fi
-  echo "✓ FE-CLAIM-010 promotion decision artifact verified: $verify_path"
-  exit 0
 fi
 
 # ── selftest mode ───────────────────────────────────────────────────────────
 if [[ "$mode" == "selftest" ]]; then
   work="$(mktemp -d "${TMPDIR:-/tmp}/fe-claim-010-selftest.XXXXXX")"
-  trap 'rm -rf "$work"' EXIT
   failures=0
 
   matrix_with_state() {
@@ -149,9 +139,8 @@ if [[ "$mode" == "selftest" ]]; then
     fi
   }
 
-  # A: live score clears 3.0 on both baselines, has repro.lock, matrix already
-  #    observed -> PROMOTE_TO_OBSERVED, consistent, exit 0.
-  run_case "clears-and-observed" observed 3.2 3.5 true 1 PROMOTE_TO_OBSERVED 0
+  # A: a hand-written clearance and a neighboring dummy lock cannot authorize promotion.
+  run_case "clears-and-observed" observed 3.2 3.5 true 1 STAY_TARGET 1
   # B: parity (~1.0x), matrix honestly target -> STAY_TARGET, consistent, exit 0.
   run_case "parity-and-target" target 1.06 1.08 false 0 STAY_TARGET 0
   # C: FUDGE — parity score but matrix says observed -> STAY_TARGET decision,
@@ -168,7 +157,7 @@ if [[ "$mode" == "selftest" ]]; then
   exit 0
 fi
 
-if [[ "$mode" != "ci" ]]; then
+if [[ "$mode" != "ci" && "$mode" != "verify" ]]; then
   echo "Usage: $0 [ci|verify <artifact>|selftest]" >&2
   exit 64
 fi
@@ -179,19 +168,19 @@ if [[ ! -f "$matrix_path" ]]; then
   exit 1
 fi
 
-# Threshold + comparator come from the typed weight contract (E.4); default to
-# the normative >= 3.0 if the contract is absent.
-threshold="3.0"
+# The weight contract cannot lower the normative Section 14 floor.
+threshold=3.0
 comparator=">="
-if [[ -f "$weights_path" ]]; then
-  t="$(jq -r '.gate.threshold // empty' "$weights_path" 2>/dev/null || true)"
-  c="$(jq -r '.gate.comparator // empty' "$weights_path" 2>/dev/null || true)"
-  [[ -n "$t" && "$t" != "null" ]] && threshold="$t"
-  [[ -n "$c" && "$c" != "null" ]] && comparator="$c"
+if ! jq -e '.contract_version == "v1" and .claim == "FE-CLAIM-010" and
+    .gate.threshold == 3 and .gate.comparator == ">=" and .gate.baselines == ["node","bun"]' \
+    "$weights_path" >/dev/null; then
+  echo "Error: incompatible benchmark weight contract" >&2
+  exit 1
 fi
 
 # Locate the FE-CLAIM-010 matrix entry.
-claim_json="$(jq -c --arg id "$claim_id" '.claims[]? | select(.claim_id == $id)' "$matrix_path")"
+claim_json="$(jq -c --arg id "$claim_id" '[.claims[]? | select(.claim_id == $id)] |
+  if length == 1 then .[0] else empty end' "$matrix_path")"
 if [[ -z "$claim_json" ]]; then
   echo "${ERR_MATRIX_SHAPE}: no $claim_id entry in $matrix_path" >&2
   exit 1
@@ -230,43 +219,28 @@ PY
 # Discover the live PublicationGateDecision score artifact.
 if [[ -z "$score_path" && -d "$score_search_root" ]]; then
   while IFS= read -r cand; do
-    if jq -e 'has("score_vs_node") and has("score_vs_bun")' "$cand" >/dev/null 2>&1; then
+    if jq -e 'objects | (.claimed // .) | objects | has("score_vs_node") and has("score_vs_bun")' "$cand" >/dev/null; then
       score_path="$cand"
       break
     fi
   done < <(list_json_files_by_mtime_desc "$score_search_root")
 fi
 
-has_live_score="false"
-score_vs_node="null"
-score_vs_bun="null"
-publish_allowed="false"
-has_repro_lock="false"
-meets_threshold="false"
-
-if [[ -n "$score_path" && -f "$score_path" ]] \
-    && jq -e 'has("score_vs_node") and has("score_vs_bun")' "$score_path" >/dev/null 2>&1; then
-  has_live_score="true"
-  score_vs_node="$(jq -r '.score_vs_node' "$score_path")"
-  score_vs_bun="$(jq -r '.score_vs_bun' "$score_path")"
-  publish_allowed="$(jq -r '.publish_allowed // false' "$score_path")"
-  score_dir="$(dirname "$score_path")"
-  if [[ -f "${score_dir}/repro.lock" ]] \
-      || find "$score_dir" -maxdepth 3 -name repro.lock -type f -print -quit 2>/dev/null | grep -q .; then
-    has_repro_lock="true"
-  fi
-  if float_ge "$score_vs_node" "$threshold" && float_ge "$score_vs_bun" "$threshold"; then
-    meets_threshold="true"
-  fi
+options=()
+if [[ -n "${FE_CLAIM_010_PUBLIC_KEY_HEX:-}" ]]; then
+  options+=(--public-key "$FE_CLAIM_010_PUBLIC_KEY_HEX")
 fi
+live_score="$(python3 scripts/verify_section14_score.py "$score_path" \
+  "${FRANKENCTL_BIN:-target/release/frankenctl}" "${options[@]}")"
+has_repro_lock="$(jq -r '.has_repro_lock' <<<"$live_score")"
 
 # Promotion decision.
 decision="STAY_TARGET"
 decision_reason="No fresh Node/Bun denominator artifact demonstrates S_B ${comparator} ${threshold} against both baselines; FE-CLAIM-010 honestly remains target."
-if [[ "$has_live_score" == "true" && "$meets_threshold" == "true" \
-      && "$publish_allowed" == "true" && "$has_repro_lock" == "true" ]]; then
+if jq -e '.qualified and .bundle_verified and .meets_threshold and .publish_allowed
+    and .has_repro_lock and .blockers == []' <<<"$live_score" >/dev/null; then
   decision="PROMOTE_TO_OBSERVED"
-  decision_reason="Live S_B clears ${threshold} on both baselines (node=${score_vs_node}, bun=${score_vs_bun}) with a reproducible, publish-allowed artifact; promotion to observed is warranted."
+  decision_reason="Both signed 15-cell grids meet the Section 14 threshold and behavior requirements."
 fi
 
 # Fail-closed consistency check against the matrix.
@@ -274,7 +248,7 @@ consistent="true"
 consistency_error=""
 status="pass"
 exit_code=0
-if [[ "$decision" == "STAY_TARGET" && "$matrix_state" == "observed" ]]; then
+if [[ "$decision" == "STAY_TARGET" && ( "$matrix_state" == "observed" || "$matrix_allowed" == "observed" ) ]]; then
   consistent="false"
   consistency_error="$ERR_OVERCLAIM"
   status="fail"
@@ -294,13 +268,7 @@ fi
 
 # Emit the decision artifact.
 timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
-run_dir="${artifact_root}/${timestamp}"
-mkdir -p "$run_dir"
-report_path="${run_dir}/promotion_decision.json"
-commands_path="${run_dir}/commands.txt"
-printf './scripts/run_fe_claim_010_promotion_gate.sh %s\n' "$mode" >"$commands_path"
-
-jq -n \
+expected="$(jq -n \
   --arg schema "$schema_version" \
   --arg bead "$bead_id" \
   --arg claim "$claim_id" \
@@ -310,13 +278,7 @@ jq -n \
   --arg matrix_path "$matrix_path" \
   --arg matrix_state "$matrix_state" \
   --arg matrix_allowed "$matrix_allowed" \
-  --arg score_path "${score_path:-}" \
-  --argjson has_live_score "$has_live_score" \
-  --arg score_vs_node "$score_vs_node" \
-  --arg score_vs_bun "$score_vs_bun" \
-  --argjson publish_allowed "$publish_allowed" \
-  --argjson has_repro_lock "$has_repro_lock" \
-  --argjson meets_threshold "$meets_threshold" \
+  --argjson live "$live_score" \
   --arg decision "$decision" \
   --arg decision_reason "$decision_reason" \
   --argjson consistent "$consistent" \
@@ -332,25 +294,33 @@ jq -n \
     threshold: ($threshold | tonumber),
     comparator: $comparator,
     matrix: { path: $matrix_path, actual_wording_state: $matrix_state, allowed_state: $matrix_allowed },
-    live_score: {
-      present: $has_live_score,
-      path: (if $score_path == "" then null else $score_path end),
-      score_vs_node: (try ($score_vs_node | tonumber) catch null),
-      score_vs_bun: (try ($score_vs_bun | tonumber) catch null),
-      publish_allowed: $publish_allowed,
-      has_repro_lock: $has_repro_lock,
-      meets_threshold: $meets_threshold
-    },
+    live_score: $live,
     decision: $decision,
     decision_reason: $decision_reason,
     consistent: $consistent,
     consistency_error: (if $consistency_error == "" then null else $consistency_error end),
     status: $status
-  }' >"$report_path"
+  }')"
+if [[ "$mode" == "verify" ]]; then
+  if ! jq -es --argjson expected "$expected" 'length == 1 and
+      (.[0].generated_utc | test("^[0-9]{8}T[0-9]{6}Z$")) and
+      (.[0] | del(.generated_utc)) == ($expected | del(.generated_utc))' "$verify_path" >/dev/null; then
+    echo "Error: promotion decision differs from current evidence or matrix" >&2
+    exit 1
+  fi
+  echo "FE-CLAIM-010 decision matches recomputed evidence: $verify_path"
+  exit "$exit_code"
+fi
+mkdir -p "$artifact_root"
+run_dir="$(mktemp -d "$artifact_root/$timestamp.XXXXXXXX")"
+report_path="${run_dir}/promotion_decision.json"
+printf './scripts/run_fe_claim_010_promotion_gate.sh %s\n' "$mode" >"$run_dir/commands.txt"
+printf '%s\n' "$expected" >"$report_path"
 
 echo "fe_claim_010_promotion_gate_report=${report_path}"
 echo "FE-CLAIM-010 promotion decision: ${decision} (matrix state: ${matrix_state}, status: ${status})"
 echo "  ${decision_reason}"
+jq -r '.blockers[] | "  blocker: " + .' <<<"$live_score"
 
 if [[ "$exit_code" -ne 0 ]]; then
   echo "${consistency_error}: matrix over-claims FE-CLAIM-010 relative to live S_B evidence" >&2

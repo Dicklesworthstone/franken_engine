@@ -4,12 +4,14 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 SPEC = importlib.util.spec_from_file_location(
@@ -66,7 +68,8 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(bench.decode_observable("frankenengine", malformed)["status"], "invalid_report")
 
     def test_containment_and_invalid_console_entries_are_refused(self):
-        for raw in [self.report(containment_action="sandbox"),
+        for raw in [self.report(dropped_console_entries=1),
+                    self.report(containment_action="sandbox"),
                     self.report(containment_action="suspend"),
                     self.report(containment_action="terminate"),
                     self.report(containment_action="quarantine"),
@@ -94,6 +97,12 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(failure["status"], "exit_error")
         self.assertEqual(failure["exit_code"], 3)
         self.assertEqual(failure["stderr"], "bad")
+        diagnostic = bench.execute([sys.executable, "-c",
+                                    "import json,sys; print(json.dumps({'error':'x'*12000})); sys.exit(2)"], 5)
+        self.assertEqual(diagnostic["status"], "exit_error")
+        self.assertFalse(diagnostic["output_truncated"])
+        self.assertEqual(json.loads(diagnostic["stdout"]), {"error": "x" * 12000})
+        self.assertEqual(diagnostic["output_sha256"], bench.output_digest(diagnostic["stdout"].encode(), b""))
         timeout = bench.execute([sys.executable, "-c", "import time;time.sleep(10)"], 0.05)
         self.assertEqual(timeout["status"], "timeout")
         self.assertEqual(timeout["timeout_seconds"], 0.05)
@@ -386,6 +395,95 @@ for (const depth of [0, 1, 2, 3, 4, 8, 15]) {
     assert.equal(depthFirstSearch(root).result.length, count);
 }
 """)
+
+
+class PairedColdTests(unittest.TestCase):
+    def observations(self):
+        samples = []
+        for phase, times in (("preflight", [1000]), ("warmup", [1, 2000]), ("measured", [85, 100, 115])):
+            for i, duration in enumerate(times):
+                for factor, name in enumerate(bench.COLD_NAMES, start=1):
+                    samples.append(dict(benchmark_id="constant", runtime=name, phase=phase, iteration=i,
+                                        pid=len(samples) + 1, elapsed_ns=duration * factor * 1_000_000,
+                                        observable_sha256="b" * 64, source_sha256="c" * 64,
+                                        exit_code=0, status="ok"))
+        return samples
+
+    def test_incomplete_or_inconsistent_rounds_rejected(self):
+        samples = self.observations()
+        for invalid in [samples[:-1], samples + samples[-1:], samples[1:] + samples[-1:]]:
+            with self.assertRaises(ValueError):
+                bench.cold_blocks(invalid, 3, 2)
+        for change in (dict(pid=1), dict(iteration=0), dict(phase="warmup"), dict(runtime="quickjs"),
+                       dict(benchmark_id="other"), dict(source_sha256="d" * 64), dict(elapsed_ns=0),
+                       dict(observable_sha256="a" * 64), dict(exit_code=1), dict(status="timeout")):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                bench.cold_blocks(samples[:-1] + [dict(samples[-1], **change)], 3, 2)
+
+    @unittest.skipUnless(importlib.util.find_spec("scipy"), "cold bootstrap requires SciPy")
+    def test_cv_boundary_and_matched_intervals_ignore_preparation_and_log_order(self):
+        bca_ci = bench.load_bootstrap()
+
+        def summarize(samples):
+            row = dict(samples=samples, stats=bench.summarize(samples, bench.COLD_NAMES))
+            bench.cold_case(row, SimpleNamespace(samples=3, warmups=2), bca_ci)
+            return row
+
+        samples = self.observations()
+        row = summarize(samples)
+        self.assertEqual(row["status"], "comparable")
+        self.assertEqual(row["stats"]["frankenengine"]["cv"], 0.15)
+        self.assertEqual(row["stats"]["frankenengine"]["p95_ms"], 115)
+        self.assertEqual(row["paired_estimates"], summarize(samples[::2] + samples[1::2])["paired_estimates"])
+        for peer, ratio in (("node", 2), ("bun", 3)):
+            paired = row["paired_estimates"][peer]
+            self.assertEqual(paired["independent_pairs"], 3)
+            for value in [paired["throughput_ratio"], *paired["bca_95"]]:
+                self.assertAlmostEqual(value, ratio)
+        samples[-3]["elapsed_ns"] += 1
+        noisy = summarize(samples)
+        self.assertEqual(noisy["status"], "noisy")
+        self.assertEqual(noisy["noisy_runtimes"], ["frankenengine"])
+
+    @unittest.skipUnless(importlib.util.find_spec("scipy"), "cold bootstrap requires SciPy")
+    def test_live_state_reset_budget_and_missing_peer(self):
+        binaries = {name: shutil.which(os.getenv("FRANKENCTL_BIN", "frankenctl")
+                                      if name == "frankenengine" else name) for name in bench.COLD_NAMES}
+        if not all(binaries.values()):
+            self.skipTest("requires FRANKENCTL_BIN, Node and Bun")
+        root = Path(tempfile.mkdtemp(prefix="cold-pair-"))
+        source = root / "state.js"
+        source.write_text("var count = (typeof count === 'undefined' ? 0 : count) + 1; console.log(count);\n")
+        manifest = root / "manifest.json"
+        pins = {key: subprocess.check_output([binaries[name], "--version"], text=True).strip().lstrip("v")
+                for name, key in [("node", "node_lts"), ("bun", "bun_stable")]}
+        manifest.write_text(json.dumps({"runtime_pins": pins, "fairness_policy": {},
+                                        "cases": [{"benchmark_id": "state", "program_path": source.name}]}))
+        flags = ["--manifest", str(manifest), "--paired-cold", "--samples", "3", "--warmups", "1"]
+        for name, binary in binaries.items():
+            flags.extend(["--" + name, binary, "--" + name + "-sha256", bench.digest_file(Path(binary))])
+
+        def run(label, *extra):
+            out = root / label
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = bench.main([*flags, "--out", str(out), *extra])
+            report = json.loads((out / "report.json").read_text())
+            self.assertFalse(report["publication_allowed"])
+            self.assertNotIn("summary", report)
+            self.assertEqual(code, 0 if report["status"] == "complete" else 2)
+            return report["cases"][0]
+
+        row = run("state")
+        self.assertIn(row["status"], {"comparable", "noisy"})
+        self.assertEqual(len({s["pid"] for s in row["samples"]}), 15)
+        self.assertEqual({s["observable_sha256"] for s in row["samples"]}, {bench.output_digest(b"1\n", b"")})
+        for label, args, expected in (("budget", ["--instruction-budget", "1"], "exit_error"),
+                                      ("missing", ["--bun", str(root / "absent")], "unavailable")):
+            failed = run(label, *args)
+            self.assertEqual(failed["status"], "not_comparable")
+            self.assertNotIn("paired_estimates", failed)
+            self.assertEqual({s["runtime"] for s in failed["samples"]}, set(bench.COLD_NAMES))
+            self.assertEqual({s["status"] for s in failed["samples"]}, {"ok", expected})
 
 
 if __name__ == "__main__":

@@ -13551,6 +13551,31 @@ fn live_register_prefix_len(
     live
 }
 
+/// Length of the files' live prefix for a [`RegisterTaintBitset`] label file
+/// (`RC-1210-4A`): O(1) when all registers are Public, O(log(tainted)) otherwise.
+fn live_register_prefix_len_bitset(
+    registers: &[Value],
+    register_labels: &RegisterTaintBitset,
+    dirty_end: usize,
+) -> usize {
+    let values_end = registers[..dirty_end.min(registers.len())]
+        .iter()
+        .rposition(|value| !matches!(value, Value::Undefined))
+        .map_or(0, |index| index + 1);
+    let labels_end = register_labels.last_non_public_end(0, dirty_end);
+    let live = values_end.max(labels_end);
+    debug_assert_eq!(
+        live,
+        registers
+            .iter()
+            .rposition(|value| !matches!(value, Value::Undefined))
+            .map_or(0, |index| index + 1)
+            .max(register_labels.last_non_public_end(0, register_labels.len())),
+        "a register past register_dirty_end holds a value or non-Public label (bd-9vouw.500)"
+    );
+    live
+}
+
 /// Full-file oracle for the dirty bound, also used on its bounded prefixes.
 fn live_register_prefix_len_by_walk(registers: &[Value], register_labels: &[Label]) -> usize {
     let values_end = registers
@@ -15776,6 +15801,28 @@ pub trait InterpreterHook: Send + Sync {
     fn allocation_hooks_enabled(&self) -> bool {
         self.instruction_hooks_enabled()
     }
+
+    /// Number of consecutive neutral (non-codegen, non-denied) calls guaranteed
+    /// to return `HookAction::Allow` without recording any observation.
+    /// Defaults to `0` so custom hooks observe every call without bypass.
+    fn neutral_calls_before_sample(&self) -> u64 {
+        0
+    }
+
+    /// Account for `count` neutral calls that ran unsampled inside a Tier-I
+    /// burst, preserving bit-exact tripwire counters against Tier-R.
+    fn record_unsampled_neutral_calls(&self, _count: u64) {}
+
+    /// Number of consecutive neutral object/array allocations guaranteed to
+    /// return `HookAction::Allow` without recording any observation.
+    /// Defaults to `0` so custom hooks observe every allocation without bypass.
+    fn neutral_allocations_before_sample(&self) -> u64 {
+        0
+    }
+
+    /// Account for `count` neutral allocations that ran unsampled inside a
+    /// Tier-I burst, preserving bit-exact tripwire counters against Tier-R.
+    fn record_unsampled_neutral_allocations(&self, _count: u64) {}
 
     /// Frozen compatibility callback for well-formed string property keys.
     ///
@@ -19198,6 +19245,11 @@ pub struct InterpreterCore {
     entry_flow_label_ceiling: Option<Label>,
     /// Register file (flat, indexed by register number). SEED-SURFACE.
     registers: SeedTrackedField<Vec<Value>>,
+    /// Pre-allocated contiguous 8-byte `TaggedVal(u64)` fast-call stack
+    /// (`RC-1210-4A`, `bd-rc-2026-12-10-epic-jjbob.7`). Empty between bursts;
+    /// reused across recursive/closure fast-call quanta to eliminate per-call
+    /// heap allocations while keeping GC root scanning exact at safepoints.
+    tagged_stack: Vec<TaggedVal>,
     /// [`Self::registers_memory_bytes`] of the register file as it stands, or
     /// `None` once a write may have changed it. An isolated callback reads
     /// the sum for its preflight, its snapshot, its setup and its restore;
@@ -19917,8 +19969,9 @@ pub struct InterpreterCore {
     decision_receipts: EvidenceLog,
     /// Nondeterminism trace for deterministic replay.
     nondeterminism_trace: NondeterminismTrace,
-    /// IFC labels for each register (same indexing as registers vec).
-    register_labels: Vec<Label>,
+    /// 1-bit-per-slot Public taint bitset + sparse non-Public `BTreeMap` for
+    /// each register (`RC-1210-4A`, same logical indexing as `registers`).
+    register_labels: RegisterTaintBitset,
     /// Fast-path invariant (`g2vrp.15`): true when every entry in `register_labels`
     /// is `Label::Public`, skipping per-instruction label reads, clones, and
     /// per-call label-window scans on pure-Public compute frames.
@@ -20014,6 +20067,9 @@ mod core_streams_and_ifc;
 mod crypto_signatures;
 mod lane_router;
 mod shape_ic;
+mod tagged_val;
+
+pub use tagged_val::{CANONICAL_NAN_BITS, RegisterTaintBitset, TaggedVal, TaggedValArena};
 
 #[allow(unused_imports)]
 use lane_router::*;

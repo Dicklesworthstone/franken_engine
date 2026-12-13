@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SMOKE = ROOT / "scripts/e2e/readme_cli_workflow_smoke.sh"
 EXPECTED_STEPS = [
     "version", "setup_artifacts_dir", "setup_demo_source", "compile",
-    "verify_compile_artifact", "run", "stage_replay_fixture", "replay_run",
+    "verify_compile_artifact", "run", "stage_replay_fixture", "replay_run", "replay_debug",
 ]
 
 
@@ -83,6 +83,22 @@ class ReadmeWorkflowSmoke(unittest.TestCase):
                 events = [json.loads(line) for line in (run / "events.jsonl").read_text().splitlines()]
                 self.assertEqual([event["step_name"] for event in events], EXPECTED_STEPS)
                 self.assertEqual(manifest["steps"], events)
+                self.assertIsInstance(events[-1]["readme_line"], int)
+                self.assertEqual(events[-1]["readme_section"], "README.md#navigating-a-trace-with-the-replay-debugger")
+                self.assertEqual(events[-2]["readme_section"], "README.md#quick-start")
+                lines = (ROOT / "README.md").read_text().splitlines()
+                for event in events:
+                    if event["step_name"] == "stage_replay_fixture":
+                        continue  # Internal file copy rather than a README command.
+                    line = event["readme_line"]
+                    self.assertIsInstance(line, int)
+                    heading = next(text for text in reversed(lines[:line]) if text.startswith("## "))
+                    self.assertEqual("README.md#" + heading[3:].lower().replace(" ", "-"),
+                                     event["readme_section"])
+                transcript = run / "step_logs/step_008_replay_debug.stdout"
+                replies = [json.loads(line) for line in transcript.read_text().splitlines()]
+                self.assertTrue(all(reply["ok"] for reply in replies))
+                self.assertEqual([r["payload"]["state"]["tick"] for r in replies], [0, 1, 0, 1, 1])
                 self.assertTrue(all(event["decision"] == "passed" for event in events))
                 self.assertTrue(all(event["exit_code"] == event["expected_exit_code"] for event in events))
                 self.assertTrue(all(isinstance(event["duration_ms"], int) and event["duration_ms"] >= 0 for event in events))
@@ -148,6 +164,90 @@ class ReadmeWorkflowSmoke(unittest.TestCase):
         self.assertIn("incomplete or invalid step evidence", stderr)
         self.assertEqual((directory / "run/events.jsonl").read_text(), "")
         self.assert_no_pass(directory)
+
+    def test_inconsistent_successful_commands_cannot_pass(self):
+        # Forward to the real CLI first. Change just one fact in an otherwise
+        # successful result, including both copies when the CLI emits two.
+        original = self.binary
+        for label, command, mutation, step in [
+            ("compile-origin", "compile", 'data["source_ingestion"]["original_source_hash"] = "sha256:" + "0"*64', "compile"),
+            ("verify-policy", "verify", 'data["policy_id"] = "different"', "verify_compile_artifact"),
+            ("run-source", "run", 'data["replay_input"]["source"] = "const answer = 0;"', "run"),
+            ("run-witness", "run", 'data["replay_input"]["ir3_hash"] = "0"*64', "run"),
+            ("replay-id", "replay", 'data["session_id"] = "another-session"', "replay_run"),
+            ("replay-mode", "replay", 'data["mode"] = "validate"', "replay_run"),
+            ("replay-decision", "replay", 'data["decisions_match"] = False', "replay_run"),
+        ]:
+            with self.subTest(label=label):
+                proxy = self.work / (label + ".py")
+                proxy.write_text(
+                    f"#!{sys.executable}\n"
+                    "import json, os, pathlib, subprocess, sys\n"
+                    f"binary = {str(original)!r}\n"
+                    "args = sys.argv[1:]\n"
+                    f"if args[0] != {command!r}:\n"
+                    "    os.execv(binary, [binary, *args])\n"
+                    "data = json.loads(subprocess.check_output([binary, *args]))\n"
+                    f"{mutation}\n"
+                    "if args[0] in ('run', 'replay'):\n"
+                    "    pathlib.Path(args[args.index('--out') + 1]).write_text(json.dumps(data))\n"
+                    "print(json.dumps(data))\n"
+                )
+                proxy.chmod(0o755)
+                self.binary = proxy
+                try:
+                    code, directory, stderr = self.invoke(label)
+                finally:
+                    self.binary = original
+                self.assertNotEqual(code, 0)
+                self.assertIn("failed at step " + step, stderr)
+                event = json.loads((directory / "run/events.jsonl").read_text().splitlines()[-1])
+                self.assertEqual(event["exit_code"], 0)
+                self.assertEqual(event["error_code"], "artifact_validation_failed")
+                self.assert_no_pass(directory)
+
+    def test_debug_command_failure_cannot_hide_behind_exit_zero(self):
+        # Send an extra step at the end of the actual one-event trace.
+        commands = self.work / "past-end.jsonl"
+        commands.write_text('{"cmd":"state"}\n{"cmd":"step"}\n{"cmd":"step"}\n'
+                            '{"cmd":"goto","tick":1}\n{"cmd":"state"}\n')
+        original = self.binary
+        proxy = self.work / "debug-error"
+        proxy.write_text(
+            f"#!{sys.executable}\n"
+            "import os, sys\n"
+            f"binary = {str(original)!r}\n"
+            "args = sys.argv[1:]\n"
+            "if args[:2] == ['replay', 'debug']:\n"
+            f"    args[args.index('--script') + 1] = {str(commands)!r}\n"
+            "os.execv(binary, [binary, *args])\n"
+        )
+        proxy.chmod(0o755)
+        self.binary = proxy
+        try:
+            code, directory, stderr = self.invoke("debug-past-end")
+        finally:
+            self.binary = original
+        self.assertNotEqual(code, 0)
+        self.assertIn("failed at step replay_debug", stderr)
+        event = json.loads((directory / "run/events.jsonl").read_text().splitlines()[-1])
+        self.assertEqual(event["exit_code"], 0)
+        self.assertEqual(event["error_code"], "artifact_validation_failed")
+        self.assert_no_pass(directory)
+
+    def test_nonempty_output_directory_is_preserved(self):
+        run = self.work / "existing"
+        run.mkdir()
+        marker = run / "prior-result"
+        marker.write_text("retained")
+        result = subprocess.run(
+            ["/bin/bash", str(SMOKE)], cwd=ROOT, text=True, capture_output=True, timeout=45,
+            env=dict(os.environ, FRANKENCTL_BIN=str(self.binary), README_CLI_WORKFLOW_RUN_DIR=str(run)),
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("fresh output directory", result.stderr)
+        self.assertEqual(list(run.iterdir()), [marker])
+        self.assertEqual(marker.read_text(), "retained")
 
 
 if __name__ == "__main__":

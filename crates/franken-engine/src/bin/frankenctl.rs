@@ -20,7 +20,9 @@ use frankenengine_engine::authority_footprint::{
 use frankenengine_engine::baseline_interpreter::{
     ConsoleEntry, InterpreterConfig, InterpreterError,
 };
-use frankenengine_engine::behavioral_diff::{BehavioralDiffReport, diff_package_behavior};
+use frankenengine_engine::behavioral_diff::{
+    BehavioralDiffOutcome, BehavioralDiffReport, diff_package_behavior,
+};
 use frankenengine_engine::benchmark_denominator::{
     PublicationContext, PublicationGateInput, evaluate_publication_gate,
 };
@@ -676,8 +678,16 @@ struct ClaimsExplainArgs {
     claim_id: String,
     matrix: PathBuf,
     beads_jsonl: Option<PathBuf>,
+    drift: Option<ClaimDriftInput>,
     format: CheckOutputFormat,
     out: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ClaimDriftInput {
+    report: PathBuf,
+    digest: String,
+    revision: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3677,6 +3687,9 @@ fn parse_claims_explain_command(args: &[String]) -> Result<CommandSpec, String> 
     let mut claim_id: Option<String> = None;
     let mut matrix = PathBuf::from(DEFAULT_CLAIM_MATRIX_PATH);
     let mut beads_jsonl = Some(PathBuf::from(DEFAULT_BEADS_JSONL_PATH));
+    let mut report = None;
+    let mut digest = None;
+    let mut revision = None;
     let mut format = CheckOutputFormat::Human;
     let mut out: Option<PathBuf> = None;
 
@@ -3689,6 +3702,15 @@ fn parse_claims_explain_command(args: &[String]) -> Result<CommandSpec, String> 
                 beads_jsonl = Some(PathBuf::from(next_arg(args, &mut index, "--beads-jsonl")?))
             }
             "--no-beads" => beads_jsonl = None,
+            "--drift-report" => {
+                report = Some(PathBuf::from(next_arg(args, &mut index, "--drift-report")?))
+            }
+            "--expected-drift-sha256" => {
+                digest = Some(next_arg(args, &mut index, "--expected-drift-sha256")?)
+            }
+            "--expected-revision" => {
+                revision = Some(next_arg(args, &mut index, "--expected-revision")?)
+            }
             "--format" => {
                 format = parse_check_output_format(&next_arg(args, &mut index, "--format")?)?
             }
@@ -3703,11 +3725,25 @@ fn parse_claims_explain_command(args: &[String]) -> Result<CommandSpec, String> 
 
     let claim_id = claim_id
         .ok_or_else(|| "claims explain requires <claim-id> or --claim-id <id>".to_string())?;
+    let drift =
+        match (report, digest, revision) {
+            (None, None, None) => None,
+            (Some(report), Some(digest), Some(revision)) => Some(ClaimDriftInput {
+                report,
+                digest,
+                revision,
+            }),
+            _ => return Err(
+                "supply --drift-report, --expected-drift-sha256 and --expected-revision together"
+                    .to_string(),
+            ),
+        };
     Ok(CommandSpec::Claims(ClaimsArgs {
         mode: ClaimsMode::Explain(ClaimsExplainArgs {
             claim_id,
             matrix,
             beads_jsonl,
+            drift,
             format,
             out,
         }),
@@ -6286,81 +6322,111 @@ fn render_onboard_events_jsonl(report: &PackageIntakeReport) -> Result<String, S
 }
 
 fn render_diff_behavior_events_jsonl(report: &BehavioralDiffReport) -> Result<String, String> {
-    let mut lines = String::new();
-    let mut push = |value: serde_json::Value| -> Result<(), String> {
-        let encoded = serde_json::to_string(&value)
+    // Preserve the sites and locations in each report record, in both
+    // directions. The event name identifies the kind of change.
+    #[derive(Serialize)]
+    struct Event<'a, T> {
+        event: &'a str,
+        #[serde(flatten)]
+        details: &'a T,
+    }
+
+    fn emit<T: Serialize>(lines: &mut String, event: &str, details: &T) -> Result<(), String> {
+        let encoded = serde_json::to_string(&Event { event, details })
             .map_err(|error| format!("failed to encode diff-behavior event: {error}"))?;
         lines.push_str(&encoded);
         lines.push('\n');
         Ok(())
-    };
+    }
 
-    for capability in &report.capability_delta.added {
-        push(serde_json::json!({
-            "event": "diff_behavior.capability_added",
-            "capability_tag": &capability.capability_tag,
-            "capability": capability.capability,
-            "sites": &capability.sites,
-        }))?;
+    fn changes<T: Serialize>(
+        lines: &mut String,
+        kind: &str,
+        added: &[T],
+        removed: &[T],
+    ) -> Result<(), String> {
+        for (action, items) in [("added", added), ("removed", removed)] {
+            if items.is_empty() {
+                continue;
+            }
+            let event = format!("diff_behavior.{kind}_{action}");
+            for item in items {
+                emit(lines, &event, item)?;
+            }
+        }
+        Ok(())
     }
-    for capability in &report.capability_delta.removed {
-        push(serde_json::json!({
-            "event": "diff_behavior.capability_removed",
-            "capability_tag": &capability.capability_tag,
-            "capability": capability.capability,
-        }))?;
+
+    let mut lines = String::new();
+    let caps = &report.capability_delta;
+    let ambient = &report.ambient_authority_delta;
+    let ifc = &report.ifc_delta;
+    let boundary = &report.boundary_delta;
+    changes(&mut lines, "capability", &caps.added, &caps.removed)?;
+    changes(
+        &mut lines,
+        "ambient_authority",
+        &ambient.added,
+        &ambient.removed,
+    )?;
+    changes(
+        &mut lines,
+        "required_declassification",
+        &ifc.added_required_declassifications,
+        &ifc.removed_required_declassifications,
+    )?;
+    changes(
+        &mut lines,
+        "unsupported_flow",
+        &ifc.added_unsupported_flows,
+        &ifc.removed_unsupported_flows,
+    )?;
+    changes(
+        &mut lines,
+        "external_dependency",
+        &boundary.added_external_dependencies,
+        &boundary.removed_external_dependencies,
+    )?;
+    changes(
+        &mut lines,
+        "unanalyzable_module",
+        &boundary.added_unanalyzable_modules,
+        &boundary.removed_unanalyzable_modules,
+    )?;
+    changes(
+        &mut lines,
+        "resolution_divergence",
+        &boundary.added_resolution_divergences,
+        &boundary.removed_resolution_divergences,
+    )?;
+    if boundary.completeness_changed {
+        emit(
+            &mut lines,
+            "diff_behavior.completeness_changed",
+            &serde_json::json!({
+                "before": report.before.completeness,
+                "after": report.after.completeness,
+            }),
+        )?;
     }
-    for finding in &report.ambient_authority_delta.added {
-        push(serde_json::json!({
-            "event": "diff_behavior.ambient_authority_added",
-            "module": &finding.module,
-            "accessor": &finding.accessor,
-            "implied_capability": finding.implied_capability,
-            "message": &finding.message,
-        }))?;
-    }
-    for finding in &report.ifc_delta.added_required_declassifications {
-        push(serde_json::json!({
-            "event": "diff_behavior.required_declassification_added",
-            "module": &finding.module,
-            "message": &finding.message,
-        }))?;
-    }
-    for finding in &report.ifc_delta.added_unsupported_flows {
-        push(serde_json::json!({
-            "event": "diff_behavior.unsupported_flow_added",
-            "module": &finding.module,
-            "message": &finding.message,
-        }))?;
-    }
-    for dep in &report.boundary_delta.added_external_dependencies {
-        push(serde_json::json!({
-            "event": "diff_behavior.external_dependency_added",
-            "specifier": &dep.specifier,
-            "sites": &dep.sites,
-        }))?;
-    }
-    for module in &report.boundary_delta.added_unanalyzable_modules {
-        push(serde_json::json!({
-            "event": "diff_behavior.unanalyzable_module_added",
-            "module": &module.module,
-            "reason": &module.reason,
-        }))?;
-    }
-    for edge in &report.boundary_delta.added_resolution_divergences {
-        push(serde_json::json!({
-            "event": "diff_behavior.resolution_divergence_added",
-            "from_module": &edge.from_module,
-            "specifier": &edge.specifier,
-            "outcomes": &edge.outcomes,
-        }))?;
-    }
-    if report.delta_count == 0 {
-        push(serde_json::json!({
-            "event": "diff_behavior.unchanged",
-            "before": &report.before.report_sha256,
-            "after": &report.after.report_sha256,
-        }))?;
+    match report.outcome() {
+        BehavioralDiffOutcome::Unchanged => emit(
+            &mut lines,
+            "diff_behavior.unchanged",
+            &serde_json::json!({
+                "before": &report.before.report_sha256,
+                "after": &report.after.report_sha256,
+            }),
+        )?,
+        BehavioralDiffOutcome::Unanalyzable => emit(
+            &mut lines,
+            "diff_behavior.unanalyzable",
+            &serde_json::json!({
+                "before_analyzable": report.before.analyzable,
+                "after_analyzable": report.after.analyzable,
+            }),
+        )?,
+        BehavioralDiffOutcome::DeltasPresent => {}
     }
     Ok(lines)
 }
@@ -8937,6 +9003,7 @@ fn execute_claims(args: ClaimsArgs) -> Result<i32, String> {
 
 #[derive(Debug, Clone, Deserialize)]
 struct ClaimMatrixDocument {
+    policy_id: Option<String>,
     max_observed_freshness_days: Option<u64>,
     max_authored_freshness_days: Option<u64>,
     stale_threshold_days: Option<u64>,
@@ -9051,6 +9118,12 @@ impl ClaimExplanationOutput {
             ));
             lines.push(format!("  hash_status: {}", artifact.hash_status));
             lines.push(format!("  freshness_status: {}", artifact.freshness_status));
+            if let Some(drift) = &artifact.drift {
+                lines.push(format!("  drift: {}", drift.verdict));
+                lines.push(format!("  source: {}", drift.source_drift));
+                lines.push(format!("  environment: {}", drift.environment_drift));
+                lines.push(format!("  checked_revision: {}", drift.revision));
+            }
             if let Some(days) = artifact.actual_freshness_days {
                 lines.push(format!("  actual_freshness_days: {days}"));
             }
@@ -9102,6 +9175,17 @@ struct ClaimExplanationArtifact {
     freshness_status: String,
     stale_threshold_days: u64,
     max_observed_freshness_days: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    drift: Option<ClaimDrift>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ClaimDrift {
+    revision: String,
+    report_sha256: String,
+    verdict: String,
+    source_drift: serde_json::Value,
+    environment_drift: serde_json::Value,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -9142,11 +9226,15 @@ struct ClaimExplanationRendererBoundary {
 }
 
 fn execute_claims_explain(args: ClaimsExplainArgs) -> Result<i32, String> {
-    let output = build_claim_explanation(
-        args.claim_id.as_str(),
-        &args.matrix,
-        args.beads_jsonl.as_deref(),
-    )?;
+    let output = match args.drift.as_ref() {
+        Some(drift) => explain_claim_at_revision(
+            &args.claim_id,
+            &args.matrix,
+            args.beads_jsonl.as_deref(),
+            Some(drift),
+        ),
+        None => build_claim_explanation(&args.claim_id, &args.matrix, args.beads_jsonl.as_deref()),
+    }?;
     match args.format {
         CheckOutputFormat::Human => {
             let rendered = output.render_human();
@@ -9172,8 +9260,24 @@ fn build_claim_explanation(
     matrix_path: &Path,
     beads_jsonl: Option<&Path>,
 ) -> Result<ClaimExplanationOutput, String> {
-    let matrix_value: serde_json::Value = match load_json_file(matrix_path) {
-        Ok(value) => value,
+    explain_claim_at_revision(claim_id, matrix_path, beads_jsonl, None)
+}
+
+fn explain_claim_at_revision(
+    claim_id: &str,
+    matrix_path: &Path,
+    beads_jsonl: Option<&Path>,
+    drift: Option<&ClaimDriftInput>,
+) -> Result<ClaimExplanationOutput, String> {
+    let loaded = fs::read(matrix_path)
+        .map_err(|error| error.to_string())
+        .and_then(|bytes| {
+            let value = serde_json::from_slice::<serde_json::Value>(&bytes)
+                .map_err(|error| error.to_string())?;
+            Ok((value, sha256_prefixed(&bytes)))
+        });
+    let (matrix_value, matrix_sha256) = match loaded {
+        Ok(pair) => pair,
         Err(error) => {
             return Ok(claim_explanation_fail_closed(
                 claim_id,
@@ -9249,6 +9353,9 @@ fn build_claim_explanation(
 
     let bead = load_bead_status(beads_jsonl, row.owning_bead.as_str())?;
     let freshness_policy = ClaimFreshnessPolicy {
+        drift,
+        matrix_sha256: &matrix_sha256,
+        charter: matrix.policy_id.as_deref() == Some("runtime-charter-claim-language-v1"),
         stale_threshold_days,
         max_observed_freshness_days,
         max_authored_freshness_days,
@@ -9265,6 +9372,9 @@ fn build_claim_explanation(
 }
 
 struct ClaimFreshnessPolicy<'a> {
+    drift: Option<&'a ClaimDriftInput>,
+    matrix_sha256: &'a str,
+    charter: bool,
     stale_threshold_days: u64,
     max_observed_freshness_days: u64,
     max_authored_freshness_days: u64,
@@ -9286,7 +9396,7 @@ fn explain_claim_row(
     let effective_stale_threshold_days = row
         .freshness_days
         .unwrap_or(freshness_policy.stale_threshold_days);
-    let artifact = explain_claim_artifact(
+    let mut artifact = explain_claim_artifact(
         &artifact_path,
         &resolved_artifact_path,
         row.allowed_state.as_str(),
@@ -9294,6 +9404,40 @@ fn explain_claim_row(
         effective_stale_threshold_days,
         freshness_policy.max_observed_freshness_days,
     );
+    if row.allowed_state == "observed" && artifact.present {
+        let manifest_path = resolved_artifact_path.join("manifest.json");
+        let has_execution_receipt = manifest_path.is_file()
+            && load_json_file::<serde_json::Value>(&manifest_path).map_or(true, |m| {
+                m.get("source_revision").is_some()
+                    || m["schema_version"]
+                        .as_str()
+                        .is_some_and(|s| s.starts_with("frankenengine.reproducibility."))
+            });
+        if freshness_policy.charter
+            || has_execution_receipt
+            || freshness_policy.drift.is_some()
+            || artifact_path.starts_with("docs/evidence/")
+        {
+            let drift = read_claim_drift(claim_id, &resolved_artifact_path, &freshness_policy);
+            if drift.verdict != "clean" {
+                if artifact.freshness_status == "fresh" {
+                    artifact.freshness_status = if drift.verdict == "drifted" {
+                        "stale"
+                    } else {
+                        "unknown"
+                    }
+                    .to_string();
+                }
+                push_reason(
+                    &mut reason_codes,
+                    &mut remediation,
+                    "unverified_claim_drift",
+                    "Supply an independently pinned drift report for the exact revision and evidence, or refresh the affected proof.",
+                );
+            }
+            artifact.drift = Some(drift);
+        }
+    }
 
     let missing_fields = claim_row_missing_required_fields(&row);
     if !missing_fields.is_empty() {
@@ -9589,6 +9733,97 @@ fn claim_explanation_fail_closed(
     output
 }
 
+// The explainer is an offline reader. It must not run a verification command,
+// probe a different checkout, or source a trust anchor from the evidence.
+fn read_claim_drift(
+    claim_id: &str,
+    directory: &Path,
+    policy: &ClaimFreshnessPolicy<'_>,
+) -> ClaimDrift {
+    let unknown = |reason: &str| {
+        let detail = serde_json::json!({"status": "unknown", "reason": reason});
+        ClaimDrift {
+            revision: "unverified".to_string(),
+            report_sha256: String::new(),
+            verdict: "unknown".to_string(),
+            source_drift: detail.clone(),
+            environment_drift: detail,
+        }
+    };
+    let Some(input) = policy.drift else {
+        return unknown("no pinned report");
+    };
+    let Ok(bytes) = fs::read(&input.report) else {
+        return unknown("unreadable report");
+    };
+    if sha256_prefixed(&bytes) != input.digest {
+        return unknown("report digest mismatch");
+    }
+    let Ok(report) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return unknown("malformed report");
+    };
+    if report["schema_version"] != "franken-engine.evidence-drift-report.v1"
+        || input.revision.len() != 40
+        || !input.revision.bytes().all(|b| b.is_ascii_hexdigit())
+        || report["revision"] != input.revision.as_str()
+        || report["matrix_sha256"] != policy.matrix_sha256
+    {
+        return unknown("unsupported report or mismatched revision or matrix");
+    }
+    let Some(rows) = report["results"].as_array() else {
+        return unknown("missing results");
+    };
+    let mut matching = rows.iter().filter(|row| row["claim_id"] == claim_id);
+    let Some(row) = matching.next() else {
+        return unknown("missing claim result");
+    };
+    if matching.next().is_some() {
+        return unknown("duplicate claim result");
+    }
+    for (name, field) in [
+        ("manifest.json", "manifest_sha256"),
+        ("repro.lock", "lock_sha256"),
+    ] {
+        let Ok(raw) = fs::read(directory.join(name)) else {
+            return unknown("missing receipt or lock");
+        };
+        if row[field] != sha256_prefixed(&raw).as_str() {
+            return unknown("receipt or lock was replaced");
+        }
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+            return unknown("malformed receipt or lock");
+        };
+        if name == "manifest.json" {
+            if value["schema_version"] != "frankenengine.reproducibility.manifest.v1"
+                || value["claim"]["id"] != claim_id
+                || value["outputs"]["verification_result"] != "passed"
+                || value["source_revision"]["commit"] != row["source_drift"]["recorded_revision"]
+            {
+                return unknown("unsupported or unrelated receipt");
+            }
+        } else if value["schema_version"] != "frankenengine.reproducibility.lock.v1" {
+            return unknown("unsupported lock schema");
+        }
+    }
+    let source = &row["source_drift"];
+    let environment = &row["environment_drift"];
+    let verdict = match (source["status"].as_str(), environment["status"].as_str()) {
+        (Some("clean"), Some("clean")) => "clean",
+        (Some("drifted"), _) | (_, Some("drifted")) => "drifted",
+        _ => "unknown",
+    };
+    if row["verdict"] != verdict {
+        return unknown("inconsistent drift verdict");
+    }
+    ClaimDrift {
+        revision: input.revision.clone(),
+        report_sha256: input.digest.clone(),
+        verdict: verdict.to_string(),
+        source_drift: source.clone(),
+        environment_drift: environment.clone(),
+    }
+}
+
 fn explain_claim_artifact(
     path: &str,
     resolved_path: &Path,
@@ -9637,6 +9872,7 @@ fn explain_claim_artifact(
         }
     };
     ClaimExplanationArtifact {
+        drift: None,
         path: if path.is_empty() {
             String::new()
         } else {
@@ -9660,25 +9896,15 @@ fn resolve_claim_artifact_path(matrix_path: &Path, artifact_path: &str) -> PathB
     if artifact_path.trim().is_empty() || path.is_absolute() {
         return path.to_path_buf();
     }
-    if let Some(matrix_relative) = matrix_path
-        .parent()
-        .map(|parent| parent.join(path))
-        .filter(|candidate| candidate.exists())
+    let parent = matrix_path.parent().unwrap_or(Path::new("."));
+    let local = parent.join(path);
+    if !local.exists()
+        && parent.ends_with("docs")
+        && let Some(root) = parent.parent()
     {
-        return matrix_relative;
+        return root.join(path);
     }
-    if let Some(repo_relative) = matrix_path
-        .parent()
-        .and_then(Path::parent)
-        .map(|parent| parent.join(path))
-        .filter(|candidate| candidate.exists())
-    {
-        return repo_relative;
-    }
-    if path.exists() {
-        return path.to_path_buf();
-    }
-    path.to_path_buf()
+    local
 }
 
 fn claim_row_missing_required_fields(row: &ClaimMatrixRow) -> Vec<&'static str> {
@@ -9887,29 +10113,7 @@ fn validate_claim_source_ref(matrix_path: &Path, row: &ClaimMatrixRow) -> ClaimS
 }
 
 fn resolve_claim_source_path(matrix_path: &Path, source_path: &str) -> PathBuf {
-    let path = Path::new(source_path);
-    if source_path.trim().is_empty() || path.is_absolute() {
-        return path.to_path_buf();
-    }
-    if let Some(matrix_relative) = matrix_path
-        .parent()
-        .map(|parent| parent.join(path))
-        .filter(|candidate| candidate.exists())
-    {
-        return matrix_relative;
-    }
-    if let Some(repo_relative) = matrix_path
-        .parent()
-        .and_then(Path::parent)
-        .map(|parent| parent.join(path))
-        .filter(|candidate| candidate.exists())
-    {
-        return repo_relative;
-    }
-    if path.exists() {
-        return path.to_path_buf();
-    }
-    path.to_path_buf()
+    resolve_claim_artifact_path(matrix_path, source_path)
 }
 
 fn select_claim_source_span_text(contents: &str, start_line: u64, end_line: u64) -> String {
@@ -10268,6 +10472,7 @@ fn claim_explanation_decision(allowed_state: &str, reason_codes: &[String]) -> S
                 | "mock_contaminated"
                 | "invalid_source_span"
                 | "stale_artifact"
+                | "unverified_claim_drift"
                 | "stale_tracker_state"
                 | "source_path_missing"
                 | "source_path_unreadable"
@@ -18434,6 +18639,131 @@ fn build_react_cli_compilation_output(
     }
 }
 
+// A digest per module detects edits to that module. A verifier also needs
+// to reject a different, internally consistent module and its matching digest.
+fn validate_compile_chain(
+    artifact: &CompileArtifact,
+    hashes: &[ContentHash; 4],
+    errors: &mut Vec<String>,
+) {
+    use frankenengine_engine::ir_contract::{
+        IrLevel, verify_ir1_source, verify_ir3_specialization, verify_schema_version,
+    };
+
+    let ir0 = &artifact.ir0;
+    let lowering = &artifact.lowering;
+    if artifact.parse_goal != ir0.tree.goal.as_str() {
+        errors.push("parse_goal differs from the IR0 syntax tree".to_string());
+    }
+    // Parser provenance is separate from the caller's lowering context.
+    // Materialize from the saved tree without reopening the named path.
+    if let Err(error) = artifact
+        .parse_event_ir
+        .materialize_from_syntax_tree(&ir0.tree)
+    {
+        errors.push(format!("parse_event_ir does not describe IR0: {error}"));
+    }
+
+    for (header, level, parent) in [
+        (&ir0.header, IrLevel::Ir0, None),
+        (&lowering.ir1.header, IrLevel::Ir1, Some(hashes[0])),
+        (&lowering.ir2.header, IrLevel::Ir2, Some(hashes[1])),
+        (&lowering.ir3.header, IrLevel::Ir3, Some(hashes[2])),
+    ] {
+        if header.level != level || header.source_label != artifact.source_path {
+            errors.push(format!("{level:?} level or source label mismatch"));
+        }
+        if header.source_hash != parent {
+            errors.push(format!("{level:?} predecessor hash mismatch"));
+        }
+    }
+    for result in [
+        verify_schema_version(&ir0.header),
+        verify_ir1_source(&lowering.ir1, &hashes[0]),
+        verify_schema_version(&lowering.ir2.header),
+        verify_ir3_specialization(&lowering.ir3),
+    ] {
+        if let Err(error) = result {
+            errors.push(format!("invalid compile IR: {error}"));
+        }
+    }
+
+    let proof = &lowering.ir2_flow_proof_artifact;
+    if !proof.has_valid_id()
+        || proof.module_id != artifact.source_path
+        || proof.trace_id != artifact.trace_id
+        || proof.decision_id != artifact.decision_id
+        || proof.policy_id != artifact.policy_id
+    {
+        errors.push("IR2 flow proof identity or context mismatch".to_string());
+    }
+
+    // Missing checks must not turn a failed pass into an empty success.
+    let passes: [(&str, &[&str]); 3] = [
+        (
+            "ir0_to_ir1",
+            &["source_hash_linkage", "scope_binding_ids_unique"],
+        ),
+        (
+            "ir1_to_ir2",
+            &[
+                "source_hash_linkage",
+                "hostcall_capability_required",
+                "ir2_flow_metrics_consistent",
+                "ir2_static_flow_coverage_ratio",
+            ],
+        ),
+        (
+            "ir2_to_ir3",
+            &[
+                "source_hash_linkage",
+                "function_table_present",
+                "terminal_halt_instruction",
+                "resolved_control_flow_targets",
+            ],
+        ),
+    ];
+    if lowering.witnesses.len() != passes.len() || lowering.isomorphism_ledger.len() != passes.len()
+    {
+        errors.push("expected one witness and ledger entry per lowering pass".to_string());
+        return;
+    }
+    let counts = [
+        ir0.tree.body.len(),
+        lowering.ir1.ops.len(),
+        lowering.ir2.ops.len(),
+        lowering.ir3.instructions.len(),
+    ];
+    let digests = hashes
+        .each_ref()
+        .map(|hash| format!("sha256:{}", hash.to_hex()));
+    for (i, (pass, checks)) in passes.into_iter().enumerate() {
+        let witness = &lowering.witnesses[i];
+        let entry = &lowering.isomorphism_ledger[i];
+        if witness.pass_id != pass
+            || witness.input_hash != digests[i]
+            || witness.output_hash != digests[i + 1]
+            || witness.rollback_token != digests[i]
+            || witness.invariant_checks.len() != checks.len()
+            || witness
+                .invariant_checks
+                .iter()
+                .zip(checks)
+                .any(|(check, name)| !check.passed || check.name != *name)
+        {
+            errors.push(format!("{pass} witness mismatch or failed invariant"));
+        }
+        if entry.pass_id != pass
+            || entry.input_hash != digests[i]
+            || entry.output_hash != digests[i + 1]
+            || entry.input_op_count != counts[i] as u64
+            || entry.output_op_count != counts[i + 1] as u64
+        {
+            errors.push(format!("{pass} ledger mismatch"));
+        }
+    }
+}
+
 fn validate_compile_artifact(artifact: &CompileArtifact) -> Vec<String> {
     let mut errors = Vec::new();
 
@@ -18473,36 +18803,28 @@ fn validate_compile_artifact(artifact: &CompileArtifact) -> Vec<String> {
         ));
     }
 
-    let expected_ir0_hash = artifact.ir0.content_hash().to_string();
-    if artifact.hashes.ir0 != expected_ir0_hash {
-        errors.push(format!(
-            "ir0 hash mismatch: expected `{expected_ir0_hash}`, got `{}`",
-            artifact.hashes.ir0
-        ));
-    }
-
-    let expected_ir1_hash = artifact.lowering.ir1.content_hash().to_string();
-    if artifact.hashes.ir1 != expected_ir1_hash {
-        errors.push(format!(
-            "ir1 hash mismatch: expected `{expected_ir1_hash}`, got `{}`",
-            artifact.hashes.ir1
-        ));
-    }
-
-    let expected_ir2_hash = artifact.lowering.ir2.content_hash().to_string();
-    if artifact.hashes.ir2 != expected_ir2_hash {
-        errors.push(format!(
-            "ir2 hash mismatch: expected `{expected_ir2_hash}`, got `{}`",
-            artifact.hashes.ir2
-        ));
-    }
-
-    let expected_ir3_hash = artifact.lowering.ir3.content_hash().to_string();
-    if artifact.hashes.ir3 != expected_ir3_hash {
-        errors.push(format!(
-            "ir3 hash mismatch: expected `{expected_ir3_hash}`, got `{}`",
-            artifact.hashes.ir3
-        ));
+    let hashes = [
+        artifact.ir0.content_hash(),
+        artifact.lowering.ir1.content_hash(),
+        artifact.lowering.ir2.content_hash(),
+        artifact.lowering.ir3.content_hash(),
+    ];
+    validate_compile_chain(artifact, &hashes, &mut errors);
+    for (level, recorded) in [
+        &artifact.hashes.ir0,
+        &artifact.hashes.ir1,
+        &artifact.hashes.ir2,
+        &artifact.hashes.ir3,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let expected = hashes[level].to_string();
+        if recorded != &expected {
+            errors.push(format!(
+                "ir{level} hash mismatch: expected `{expected}`, got `{recorded}`"
+            ));
+        }
     }
 
     for event in &artifact.parse_event_ir.events {
@@ -18517,17 +18839,29 @@ fn validate_compile_artifact(artifact: &CompileArtifact) -> Vec<String> {
         }
     }
 
-    for event in &artifact.lowering.events {
-        if event.trace_id.trim().is_empty()
-            || event.decision_id.trim().is_empty()
-            || event.policy_id.trim().is_empty()
-            || event.component.trim().is_empty()
-            || event.event.trim().is_empty()
-            || event.outcome.trim().is_empty()
-        {
-            errors.push("lowering event contains missing structured fields".to_string());
-            break;
-        }
+    let expected_events = [
+        "ir0_to_ir1_lowered",
+        "ir1_to_ir2_lowered",
+        "ir2_flow_check_completed",
+        "ir2_to_ir3_lowered",
+    ];
+    if artifact.lowering.events.len() != expected_events.len()
+        || artifact
+            .lowering
+            .events
+            .iter()
+            .zip(expected_events)
+            .any(|(event, name)| {
+                event.trace_id != artifact.trace_id
+                    || event.decision_id != artifact.decision_id
+                    || event.policy_id != artifact.policy_id
+                    || event.component != "lowering_pipeline"
+                    || event.event != name
+                    || event.outcome != "pass"
+                    || event.error_code.is_some()
+            })
+    {
+        errors.push("lowering event sequence, context or outcome mismatch".to_string());
     }
 
     errors
@@ -19529,6 +19863,8 @@ fn claims_explain_usage() -> String {
         "claims explain usage:",
         "  frankenctl claims explain <FE-CLAIM-NNN> [--matrix docs/claim_to_proof_matrix_v1.json]",
         "      [--beads-jsonl .beads/issues.jsonl|--no-beads]",
+        "      [--drift-report <json> --expected-drift-sha256 sha256:<hex> --expected-revision <commit>]",
+        "      Charter receipts need a separately pinned snapshot from scripts/check_evidence_drift.py.",
         "      [--format human|json] [--out <path>]",
         "",
         "  Decisions: supported, not_promotable, degraded, unsupported, fail_closed.",

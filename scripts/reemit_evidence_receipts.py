@@ -4,9 +4,8 @@
 Replaces the `backfill_reproducibility_bundles.py` output (which stamped every
 OBSERVED claim's manifest with ``verification_result = "pending"`` /
 ``generated_by = "backfill..."``) with receipts produced by actually running each
-claim's ``verification_command``. A receipt is written ONLY when the command exits
-zero; on any non-zero exit the existing receipt is left untouched and the claim is
-reported as failed.
+claim's ``verification_command``. Direct Cargo tests must also produce a nonempty
+passing selection for each target, bound to the exact replay command and lock.
 
 A non-zero exit is reported as one of *two* distinct states, never one (bd-566x4).
 ADR-0012 §5 separates regression from staleness but names only those two outcomes;
@@ -60,6 +59,7 @@ import json
 import hashlib
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -73,7 +73,10 @@ REPO = Path(__file__).resolve().parent.parent
 # `python3 scripts/reemit_evidence_receipts.py`. Add it explicitly so the import
 # also works when the script is invoked through a symlink or from a wrapper.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from check_evidence_drift import environment_fingerprint  # noqa: E402
+from check_evidence_drift import (  # noqa: E402
+    INTEGRATION_TARGETS, TEST_BINDING, check_claim_lock, environment_fingerprint, integration_recipe,
+    primary_fingerprint, required_paths, script_recipe, sealed_hash, sha256, source_drift, validate_selection,
+)
 
 # bd-...tu32j.20.18 (BRIDGE-19.18) / ADR-0012: the agent id and warm-target path
 # used to be hardcoded to "icydeer" -- the agent who first wrote this script.
@@ -110,7 +113,7 @@ RETRY_MIN_FREE_GB = int(os.environ.get("REEMIT_RETRY_MIN_FREE_GB") or "60")
 
 def head_commit() -> str:
     out = subprocess.run(
-        ["git", "-C", str(REPO), "rev-parse", "HEAD"], capture_output=True, text=True
+        ["git", "-C", str(REPO), "rev-parse", "HEAD"], capture_output=True, text=True, timeout=30
     )
     return out.stdout.strip() if out.returncode == 0 else "unknown"
 
@@ -133,9 +136,10 @@ def dirty_covered_paths(covered: list[str]) -> list[str]:
     if not covered:
         return []
     out = subprocess.run(
-        ["git", "-C", str(REPO), "status", "--porcelain", "--"] + covered,
+        ["git", "-C", str(REPO), "--literal-pathspecs", "status", "--porcelain", "--", *covered],
         capture_output=True,
         text=True,
+        timeout=60,
     )
     if out.returncode != 0:
         # Cannot prove clean, so do not claim clean. Naming the whole covered set
@@ -168,7 +172,9 @@ def load_covered_paths(claim_id: str) -> list[str]:
         manifest = json.loads(manifest_path.read_text())
     except (OSError, json.JSONDecodeError):
         return []
-    return (manifest.get("inputs") or {}).get("source_files") or []
+    declared = (manifest.get("inputs") or {}).get("source_files") or []
+    command = next(c["verification_command"] for c in observed_claims() if c["claim_id"] == claim_id)
+    return sorted(set(declared) | required_paths(claim_id, command))
 
 
 def pinned_toolchain() -> str:
@@ -225,18 +231,18 @@ def substitute(command: str, use_rch: bool = False, commit: str | None = None) -
         # Neutralize rch: run the cargo locally with the wrapper bypassed.
         cmd = cmd.replace("rch exec -- env ", "")
         cmd = cmd.replace("rch exec -- ", "")
-        cmd = cmd.replace(f"/tmp/rch_target_{AGENT}", WARM_TARGET)
+        cmd = cmd.replace(f"/tmp/rch_target_{AGENT}", shlex.quote(WARM_TARGET))
         # FE-CLAIM-001 embeds `/data/projects/franken_engine/target_<agent>`; rewrite
         # it to WARM_TARGET so GitHub-hosted runners and alternate checkouts never
         # fail trying to create `/data/projects/franken_engine` (bd-pa12f).
-        cmd = cmd.replace(f"/data/projects/franken_engine/target_{AGENT}", WARM_TARGET)
+        cmd = cmd.replace(f"/data/projects/franken_engine/target_{AGENT}", shlex.quote(WARM_TARGET))
     # Only redirect a binary path if the redirected binary actually exists.
     # Rewriting it unconditionally is how a present-and-working frankenctl gets
     # replaced by a path that was never built, turning a passing claim into a
     # spurious "regression" (BRIDGE-19.18).
     warm_ctl = Path(WARM_TARGET) / "debug" / "frankenctl"
     if warm_ctl.is_file() and os.access(warm_ctl, os.X_OK):
-        cmd = cmd.replace("target/debug/frankenctl", str(warm_ctl))
+        cmd = cmd.replace("target/debug/frankenctl", shlex.quote(str(warm_ctl)))
     return cmd
 
 
@@ -300,9 +306,82 @@ def free_gb(path: str) -> float:
         return 0.0
 
 
+def passing_tests(cid: str, output: str, selected: str | None) -> dict[str, list[str]]:
+    """Require each libtest summary and all its actual passing test names."""
+    transcript = re.sub(r"\x1b\[[0-9;]*m", "", output)
+    headers = list(re.finditer(r"(?m)^\s*Running (?:\S*/)?tests/([\w-]+)\.rs \(", transcript))
+    passed = {}
+    for i, header in enumerate(headers):
+        target = header[1]
+        end = headers[i + 1].start() if i + 1 < len(headers) else len(transcript)
+        section = transcript[header.end():end]
+        names = re.findall(r"(?m)^test (\S+) \.\.\. ok\s*$", section)
+        summaries = re.findall(r"(?m)^test result: ok\. (\d+) passed; 0 failed;", section)
+        if target in passed or summaries != [str(len(names))] or not names:
+            raise ValueError(f"{target}: zero, repeated or incomplete libtest results")
+        passed[target] = sorted(names)
+    validate_selection(cid, passed, selected)
+    return passed
+
+
+def check_replayed_tests(lock: dict, command: str, output: str) -> None:
+    """Neutral verifier entry point for locks emitted with a libtest selection."""
+    expected = lock["expected_outputs"]["passed_tests"]
+    cid = lock["expected_outputs"]["claim_id"]
+    sequence, selected = integration_recipe(cid, lock["commands"]["verification"])
+    if sequence != lock["replay"]["command_sequence"] or command != sequence[-1]:
+        raise ValueError("replay command changed")
+    # Allow a subsequent receipt-only commit and require unchanged code and tests.
+    inputs = lock["inputs"]
+    covered = inputs["source_files"]
+    drift = source_drift({"source_revision": {"commit": lock["source_commit"]}, "inputs": inputs})
+    if (not required_paths(cid).issubset(covered) or drift["status"] != "clean"
+            or dirty_covered_paths(covered)):
+        raise ValueError("replay requires clean inputs from the recorded revision")
+    if passing_tests(cid, output, selected) != expected:
+        raise ValueError("passing test names differ from the recorded selection")
+
+
+def command_steps(command: str):
+    """Run the matrix's simple && sequences as literal argv, including leading assignments."""
+    argv = []
+    for token in [*shlex.split(command), "&&"]:
+        if token != "&&":
+            argv.append(token)
+            continue
+        assignments = {}
+        while argv and re.fullmatch(r"[A-Z_][A-Z_0-9]*=.*", argv[0]):
+            key, value = argv.pop(0).split("=", 1)
+            if key not in {"CARGO_TARGET_DIR", "CARGO_INCREMENTAL", "RUSTFLAGS", "FRANKENCTL_BIN"}:
+                raise ValueError(f"unsupported matrix environment key {key}")
+            assignments[key] = value
+        if not argv or not (argv[0] in ("cargo", "rch") or
+                            (re.fullmatch(r"\./scripts/[a-zA-Z0-9_./-]+\.sh", argv[0])
+                             and ".." not in Path(argv[0]).parts)):
+            raise ValueError("unsupported matrix verification executable")
+        yield argv, assignments
+        argv = []
+
+
+def verification_programs(raw: str, use_rch: bool) -> list[str]:
+    """Choose each executable from the unexpanded recipe before applying local settings."""
+    programs = []
+    for words, _ in command_steps(raw):
+        if words[0] in ("cargo", "rch"):
+            programs.append("rch" if use_rch else "cargo")
+        else:
+            script = (REPO / words[0]).resolve()
+            if not script.is_relative_to(REPO / "scripts") or not script.is_file():
+                raise ValueError(f"unavailable verification script: {words[0]}")
+            programs.append(words[0])
+    return programs
+
+
 def run_command(
     command: str,
     timeout: int,
+    *,
+    raw: str,
     target_dir: str | None = None,
     use_rch: bool = False,
     commit: str | None = None,
@@ -371,19 +450,32 @@ def run_command(
                 flush=True,
             )
         env["CARGO_TARGET_DIR"] = chosen
+    output = ""
     try:
-        proc = subprocess.run(
-            command,
-            shell=True,
-            cwd=str(REPO),
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-        )
-        output = proc.stdout + proc.stderr
+        programs = verification_programs(raw, use_rch)
+        steps = list(command_steps(command))
+        if programs != [argv[0] for argv, _ in steps]:
+            raise ValueError("executable sequence differs from the declared recipe")
+        # A caller's alternate matrix must never qualify the canonical matrix
+        # or inject the test-only exemption for an untracked lock.
+        for key in ("CLAIM_TO_PROOF_MATRIX_PATH", "CLAIM_TO_PROOF_BEADS_ISSUES_PATH",
+                    "CLAIM_TO_PROOF_MATRIX_ALLOW_UNTRACKED_REPRO_LOCK"):
+            env.pop(key, None)
+        for index, executable in enumerate(programs):
+            argv, assignments = steps[index]
+            # Cargo emits target names on stderr and test names on stdout.
+            # Combining the streams after exit destroys the association.
+            proc = subprocess.run(
+                [executable, *argv[1:]], cwd=str(REPO), env=env | assignments, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, text=True, timeout=timeout - (time.monotonic() - started),
+            )
+            output += proc.stdout + "\n"
+            if proc.returncode:
+                break
         tail = output.strip().splitlines()[-3:]
         return proc.returncode, "\n".join(tail), time.monotonic() - started, output
+    except (ValueError, OSError) as exc:
+        return 126, str(exc), time.monotonic() - started, output + str(exc)
     except subprocess.TimeoutExpired as exc:
         def _as_text(chunk: str | bytes | None) -> str:
             if chunk is None:
@@ -394,13 +486,64 @@ def run_command(
 
         partial = _as_text(exc.stdout) + _as_text(exc.stderr)
         msg = f"TIMEOUT after {timeout}s"
-        return 124, msg, time.monotonic() - started, f"{partial}\n{msg}"
+        return 124, msg, time.monotonic() - started, f"{output}{partial}\n{msg}"
 
 
-def reemit(claim_id: str, command: str, commit: str, dirty: list[str]) -> None:
+def bind_recipe(manifest: dict, lock: dict, cid: str, raw: str, command: str,
+                commit: str, output: str, now: str) -> bytes:
+    if (manifest["schema_version"] != "frankenengine.reproducibility.manifest.v1"
+            or manifest["claim"]["id"] != cid
+            or lock["schema_version"] != "frankenengine.reproducibility.lock.v1"
+            or lock["manifest_id"] != manifest["manifest_id"]):
+        raise ValueError("unsupported or unrelated manifest and lock")
+    passed = None
+    if cid in INTEGRATION_TARGETS:
+        sequence, selected = integration_recipe(cid, raw)
+        if integration_recipe(cid, command)[0] != sequence:
+            raise ValueError("executed test command differs from the declared one")
+        passed = passing_tests(cid, output, selected)
+    else:
+        sequence = script_recipe(cid, raw)
+        if script_recipe(cid, command) != sequence or command != substitute(raw, True, commit):
+            raise ValueError("executed script differs from the declared one")
+    paths = sorted(set(manifest["inputs"]["source_files"]) | required_paths(cid, raw))
+    if any(not (REPO / path).exists() for path in paths):
+        raise ValueError("missing covered source or test target")
+    primary = lock["inputs"]["primary_artifact"]
+    primary.update(primary_fingerprint(primary["path"], paths))
+    lock["inputs"]["source_files"] = paths
+    lock["generated_at_utc"] = now
+    lock["source_commit"] = commit
+    lock["commands"]["verification"] = raw
+    lock["replay"]["command_sequence"] = sequence
+    lock["replay"]["environment_vars"]["RUSTFLAGS"] = "-Clinker-features=-lld"
+    lock["replay"]["working_directory"] = "."
+    lock["expected_outputs"]["claim_id"] = cid
+    if passed is not None:
+        lock["expected_outputs"]["passed_tests"] = passed
+    if cid == "FE-CLAIM-007":
+        binary = Path(shlex.split(command)[0].split("=", 1)[1])
+        lock["inputs"]["frankenctl_sha256"] = sha256(binary.read_bytes())
+    lock["schema_hash"] = sealed_hash(lock)
+    check_claim_lock(lock, {"claim_id": cid, "verification_command": raw})
+    data = (json.dumps(lock, indent=2, sort_keys=True) + "\n").encode()
+    manifest["inputs"]["source_files"] = paths
+    manifest["outputs"]["repro_lock_sha256"] = sha256(data)
+    if passed is not None:
+        manifest["outputs"]["test_selection"] = dict(
+            schema_version=TEST_BINDING, passed=passed, lock_sha256=hashlib.sha256(data).hexdigest())
+    return data
+
+
+def reemit(claim_id: str, command: str, commit: str, dirty: list[str], raw: str, output: str) -> None:
     manifest_path = EVIDENCE_DIR / claim_id / "manifest.json"
     manifest = json.loads(manifest_path.read_text())
     now = datetime.now(timezone.utc).isoformat()
+    if dirty or commit == "unknown" or head_commit() != commit or dirty_covered_paths(load_covered_paths(claim_id)):
+        raise ValueError("cannot bind verification to a clean, unchanged revision")
+    lock_path = manifest_path.with_name("repro.lock")
+    lock_data = bind_recipe(manifest, json.loads(lock_path.read_bytes()), claim_id, raw, command,
+                            commit, output, now)
 
     outputs = manifest.setdefault("outputs", {})
     outputs["verification_result"] = "passed"
@@ -442,6 +585,8 @@ def reemit(claim_id: str, command: str, commit: str, dirty: list[str]) -> None:
         canonical.encode("utf-8")
     ).hexdigest()
 
+    # A reader seeing a partial update will reject the lock digest.
+    lock_path.write_bytes(lock_data)
     manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
 
 
@@ -524,6 +669,9 @@ def main() -> int:
     claims = observed_claims()
     if only:
         claims = [c for c in claims if c["claim_id"] in only]
+        if {c["claim_id"] for c in claims} != only:
+            print("error: --only must select existing OBSERVED claims", file=sys.stderr)
+            return 2
     if args.tier:
         claims = [c for c in claims if c.get("freshness_tier") == args.tier]
         if not claims:
@@ -558,7 +706,7 @@ def main() -> int:
             )
         print(f"[{cid}] running: {command[:110]}")
         code, tail, duration, output = run_command(
-            command, args.timeout, use_rch=args.use_rch, commit=claim_commit
+            command, args.timeout, raw=raw, use_rch=args.use_rch, commit=claim_commit
         )
         kind, reason = classify_failure(code, output, signatures)
 
@@ -584,6 +732,7 @@ def main() -> int:
                 r_code, r_tail, r_duration, r_output = run_command(
                     command,
                     args.timeout,
+                    raw=raw,
                     target_dir=RETRY_TARGET,
                     use_rch=args.use_rch,
                     commit=claim_commit,
@@ -617,7 +766,16 @@ def main() -> int:
         if retry is not None:
             result["retry"] = retry
         if code == 0:
-            reemit(cid, command, claim_commit, dirty)
+            try:
+                reemit(cid, command, claim_commit, dirty, raw, output)
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                reason = f"receipt not qualified: {exc}"
+                blocked.append((cid, reason))
+                result.update(status="infrastructure", reason=reason,
+                              truth_state="validation_environment_blocker")
+                results.append(result)
+                print(f"[{cid}] BLOCKED {reason}", file=sys.stderr)
+                continue
             passed.append(cid)
             result["status"] = "passed"
             print(f"[{cid}] PASSED -> real receipt written")

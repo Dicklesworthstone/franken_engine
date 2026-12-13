@@ -10,18 +10,28 @@ import copy
 import hashlib
 import json
 import os
-from pathlib import Path
 import signal
 import subprocess
 import tempfile
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
-
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 GATE = ROOT / "scripts/run_claim_to_proof_matrix_gate.sh"
 FIXTURE = ROOT / "scripts/testdata/claim_to_proof_matrix_repro_lock"
+
+
+def read_artifact(path, *, lines=False):
+    with path.open(encoding="utf-8") as stream:
+        try:
+            if lines:
+                return [json.loads(line) for line in stream]
+            return json.load(stream)
+        except json.JSONDecodeError as error:
+            raise AssertionError(f"Invalid JSON in {path}: {error}") from error
 
 
 class ClaimGatePortability(unittest.TestCase):
@@ -36,9 +46,7 @@ class ClaimGatePortability(unittest.TestCase):
         homebrew = Path("/opt/homebrew/bin/bash")
         if homebrew.exists():
             cls.shells.append(homebrew)
-        cls.template = json.loads(
-            (FIXTURE / "claim_to_proof_matrix_fixture.json").read_text()
-        )["claims"][0]
+        cls.template = read_artifact(FIXTURE / "claim_to_proof_matrix_fixture.json")["claims"][0]
 
     def receipt(self, directory, name="run_manifest.json", age=2, **fields):
         directory.mkdir(parents=True, exist_ok=True)
@@ -57,7 +65,7 @@ class ClaimGatePortability(unittest.TestCase):
         row.update(claim_id=name, artifact_path=str(artifact), claim_scope=scope)
         return row
 
-    def invoke(self, shell, matrix, mode, label):
+    def invoke(self, shell, matrix, mode, label, gate=GATE):
         outdir = self.work / label / shell.parent.parent.name / mode
         outdir.mkdir(parents=True, exist_ok=True)
         matrix_path = outdir / "matrix.json"
@@ -70,7 +78,7 @@ class ClaimGatePortability(unittest.TestCase):
                    CLAIM_TO_PROOF_MATRIX_ALLOW_UNTRACKED_REPRO_LOCK="1")
         with (outdir / "stdout.log").open("w") as stdout, \
                 (outdir / "stderr.log").open("w") as stderr:
-            process = subprocess.Popen([str(shell), str(GATE), mode], cwd=ROOT,
+            process = subprocess.Popen([str(shell), str(gate), mode], cwd=ROOT,
                                        env=env, stdout=stdout, stderr=stderr,
                                        start_new_session=True)
             try:
@@ -81,9 +89,117 @@ class ClaimGatePortability(unittest.TestCase):
                 self.fail(f"gate timed out: {shell}; logs: {outdir}")
         reports = list((outdir / "output").glob("*/claim_to_proof_gate_report.json"))
         self.assertEqual(len(reports), 1, f"complete report missing: {outdir}")
-        report = json.loads(reports[0].read_text())
+        report = self.check_bundle(reports[0], code, [row["claim_id"] for row in matrix])
         self.assertEqual(report["claim_count"], len(matrix))
         return code, {event["claim_id"]: event for event in report["events"]}
+
+    def check_bundle(self, path, code, claim_ids):
+        source = read_artifact(path)
+        contract = read_artifact(path.parent / "report.json")
+        manifest = read_artifact(Path(contract["manifest_path"]))
+        summary = Path(contract["report_md_path"]).read_text()
+        verdict = {0: "pass", 1: "fail"}[code]
+        self.assertEqual(source["verdict"], verdict, path)
+        self.assertEqual(contract["status"], verdict)
+        self.assertEqual(manifest["status"], verdict)
+        self.assertEqual(manifest["verifier_outputs"][0]["decision"], verdict)
+        self.assertIn(f"- Status: `{verdict}`", summary)
+        self.assertEqual(Path(contract["source_report_path"]), path)
+        self.assertEqual(contract["bundle_id"], manifest["bundle_id"])
+        self.assertEqual(manifest["claim_ids"], claim_ids)
+        events = read_artifact(Path(source["events_path"]), lines=True)
+        self.assertEqual(events, source["events"])
+        self.assertEqual([e["claim_id"] for e in events], claim_ids)
+        self.assertEqual(contract["event_count"], len(events))
+        failed = sum(e["status"] == "fail" for e in events)
+        self.assertEqual(source["failures"], failed)
+        self.assertEqual(contract["failure_count"], failed)
+        self.assertIn(f"- Failures: `{failed}`", summary)
+        self.assertEqual(code, int(failed > 0))
+        self.assertEqual(source["structural_failures"], sum(
+            e["structural_status"] == "fail" for e in events))
+        self.assertEqual(source["release_blockers"], sum(e["release_blocker"] for e in events))
+        digests = {a["role"]: a["sha256"] for a in manifest["generated_artifacts"]}
+        for role, artifact in [("source_machine_report", path),
+                               ("structured_events", Path(source["events_path"]))]:
+            self.assertEqual(digests[role], hashlib.sha256(artifact.read_bytes()).hexdigest())
+        return source
+
+    def test_release_bundle_counts_failed_rows_once(self):
+        for label, stale, invalid in [
+                ("fresh", set(), set()), ("one", {0}, set()),
+                ("four", {0, 1, 2, 3}, set()), ("all", set(range(5)), set()),
+                ("mixed", {0}, {1}), ("overlap", {0}, {0})]:
+            rows = []
+            for i in range(5):
+                directory = self.work / "bundle-inputs" / label / str(i)
+                self.receipt(directory, age=80 if i in stale else 2)
+                rows.append(self.claim(f"row-{i}", directory, lock=i not in invalid))
+            for shell in self.shells:
+                with self.subTest(shell=shell, label=label):
+                    code, events = self.invoke(shell, rows, "release", label)
+                    self.assertEqual(code, int(bool(stale | invalid)))
+                    for i in range(5):
+                        event = events[f"row-{i}"]
+                        self.assertEqual(event["status"] == "fail", i in stale | invalid)
+                        self.assertEqual(event["structural_status"] == "fail", i in invalid)
+                        self.assertEqual(event["release_blocker"], i in stale)
+                        if i in invalid:
+                            self.assertIn("MissingReproducibilityBundle", event["reason"])
+
+    def test_shared_output_root_isolates_runs_and_early_refusal(self):
+        parent = self.work / "concurrent"
+        parent.mkdir()
+        env = dict(os.environ, CLAIM_TO_PROOF_MATRIX_ARTIFACT_ROOT=str(parent / "output"),
+                   CLAIM_TO_PROOF_MATRIX_ALLOW_UNTRACKED_REPRO_LOCK="1")
+
+        def publish(label, age):
+            directory = parent / label
+            self.receipt(directory, age=age)
+            path = directory / "matrix.json"
+            path.write_text(json.dumps({
+                "schema_version": "franken-engine.claim-to-proof-matrix.v1",
+                "claims": [self.claim(label, directory)],
+            }))
+            with (directory / "stdout.log").open("wb") as out, (directory / "stderr.log").open("wb") as err:
+                return subprocess.run(
+                    ["/bin/bash", str(GATE), "release"], cwd=ROOT, stdout=out, stderr=err,
+                    env=dict(env, CLAIM_TO_PROOF_MATRIX_PATH=str(path)),
+                    timeout=45, check=False).returncode
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            codes = pool.map(publish, ["current", "expired"], [2, 80])
+            self.assertEqual(list(codes), [0, 1])
+        missing = subprocess.run(
+            ["/bin/bash", str(GATE), "release"], cwd=ROOT, capture_output=True, timeout=45, check=False,
+            env=dict(env, CLAIM_TO_PROOF_MATRIX_PATH=str(parent / "missing.json")))
+        self.assertEqual(missing.returncode, 1)
+        self.assertIn(b"missing claim matrix", missing.stderr)
+        self.assertEqual(len(list((parent / "output").iterdir())), 3)
+        reports = list((parent / "output").glob("*/claim_to_proof_gate_report.json"))
+        self.assertEqual(len(reports), 2)
+        for label, code in [("current", 0), ("expired", 1)]:
+            output = (parent / label / "stdout.log").read_text().splitlines()
+            report, = [p for p in reports if f"claim_to_proof_matrix_gate_report={p}" in output]
+            self.check_bundle(report, code, [label])
+
+    def test_missing_drift_probe_is_not_advertised_as_live(self):
+        # A partial installation has the gate and shared library but no drift script.
+        install = self.work / "partial"
+        scripts = install / "scripts"
+        scripts.mkdir(parents=True)
+        (install / "docs").symlink_to(ROOT / "docs")
+        for name in ("testdata", "lib", GATE.name):
+            (scripts / name).symlink_to(ROOT / "scripts" / name)
+        directory = install / "input"
+        self.receipt(directory, age=80)
+        row = self.claim("expired", directory)
+        code, events = self.invoke(Path("/bin/bash"), [row], "release", "drift", scripts / GATE.name)
+        self.assertEqual(code, 1)
+        self.assertEqual(events["expired"]["drift_status"], "unknown")
+        report, = (self.work / "drift").rglob("claim_to_proof_gate_report.json")
+        self.assertEqual(read_artifact(report)["freshness"]["signals_live"], {
+            "time_backstop": True, "source_drift": False, "environment_drift": False})
 
     def test_manifest_discovery_dates_and_file_mtime(self):
         rows, expected = [], {}
@@ -199,6 +315,9 @@ class ClaimGatePortability(unittest.TestCase):
                 release_code, release = self.invoke(shell, [row], "release", "release")
                 self.assertEqual(ci_code, 0)
                 self.assertEqual(release_code, 1)
+                self.assertEqual(ci["stale-release"]["status"], "pass")
+                self.assertFalse(ci["stale-release"]["release_blocker"])
+                self.assertEqual(release["stale-release"]["status"], "fail")
                 for events in (ci, release):
                     self.assertEqual(events["stale-release"]["decision"], "downgrade_stale_proof")
 
@@ -244,12 +363,14 @@ class ClaimGatePortability(unittest.TestCase):
                     env=env,
                     capture_output=True,
                     text=True,
+                    check=False,
                     timeout=45,
                 )
                 self.assertEqual(result.returncode, 1)
                 reports = list((outdir / "output").glob("*/claim_to_proof_gate_report.json"))
                 self.assertEqual(len(reports), 1)
-                report = json.loads(reports[0].read_text())
+                report = self.check_bundle(reports[0], result.returncode, [
+                    closed_row["claim_id"], open_row["claim_id"]])
                 events = {event["claim_id"]: event for event in report["events"]}
                 self.assertEqual(events["FE-CLAIM-UNPROMOTED-CLOSED"]["status"], "fail")
                 self.assertIn(

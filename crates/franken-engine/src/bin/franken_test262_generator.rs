@@ -172,17 +172,9 @@ fn run(args: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
 
     // Extract test cases
     println!("🔍 Extracting Test262 test cases...");
-    let mut test_cases = harness.extract_test_cases()?;
-    println!("  Found {} tests matching profile", test_cases.len());
-
-    // Sample subset if requested
-    if args.sample_only {
-        test_cases.truncate(args.sample_count);
-        println!(
-            "  📝 Using sample of {} tests for development",
-            test_cases.len()
-        );
-    }
+    let test_cases =
+        harness.extract_selected_cases(args.sample_only.then_some(args.sample_count), None)?;
+    println!("  Selected {} files matching profile", test_cases.len());
 
     println!(
         "💾 Writing case vectors to {}...",

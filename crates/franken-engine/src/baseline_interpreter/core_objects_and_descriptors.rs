@@ -9019,13 +9019,10 @@ impl InterpreterCore {
                 .iter()
                 .map(Self::estimate_value_bytes),
         )
-        .saturating_add(Self::saturating_sum(
+        .saturating_add(
             self.register_labels
-                .get(register_base..required_len.min(original_label_len))
-                .unwrap_or(&[])
-                .iter()
-                .map(Self::estimate_label_bytes),
-        ));
+                .range_memory_bytes(register_base..required_len.min(original_label_len)),
+        );
         let next_register_bytes =
             Self::saturating_sum(values.iter().map(Self::estimate_value_bytes)).saturating_add(
                 Self::saturating_sum(labels.iter().map(Self::estimate_label_bytes)),
@@ -9077,8 +9074,7 @@ impl InterpreterCore {
             }
             added_label_bytes =
                 added_label_bytes.saturating_add(Self::estimate_label_bytes(&label));
-            let previous =
-                std::mem::replace(&mut self.register_labels[register_base + offset], label);
+            let previous = self.register_labels.set(register_base + offset, label);
             released_label_bytes =
                 released_label_bytes.saturating_add(Self::estimate_label_bytes(&previous));
             saved_labels.push(previous);
@@ -9143,13 +9139,10 @@ impl InterpreterCore {
                 .iter()
                 .map(Self::estimate_value_bytes),
         )
-        .saturating_add(Self::saturating_sum(
+        .saturating_add(
             self.register_labels
-                .get(register_base..required_len.min(self.register_labels.len()))
-                .unwrap_or(&[])
-                .iter()
-                .map(Self::estimate_label_bytes),
-        ));
+                .range_memory_bytes(register_base..required_len.min(self.register_labels.len())),
+        );
         self.estimated_memory_bytes = self
             .estimated_memory_bytes
             .saturating_sub(current_register_bytes)
@@ -9177,15 +9170,15 @@ impl InterpreterCore {
             }
             added_label_bytes =
                 added_label_bytes.saturating_add(Self::estimate_label_bytes(&label));
-            let previous =
-                std::mem::replace(&mut self.register_labels[register_base + offset], label);
+            let previous = self.register_labels.set(register_base + offset, label);
             released_label_bytes =
                 released_label_bytes.saturating_add(Self::estimate_label_bytes(&previous));
         }
-        if let Some(truncated) = self.register_labels.get(original_label_len..) {
-            released_label_bytes = released_label_bytes.saturating_add(Self::saturating_sum(
-                truncated.iter().map(Self::estimate_label_bytes),
-            ));
+        if original_label_len < self.register_labels.len() {
+            released_label_bytes = released_label_bytes.saturating_add(
+                self.register_labels
+                    .range_memory_bytes(original_label_len..self.register_labels.len()),
+            );
         }
         self.register_labels
             .resize(original_label_len, Label::Public);

@@ -8,14 +8,16 @@ fi
 set -euo pipefail
 
 root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$root_dir"
+cd "$root_dir" || exit 1
 # shellcheck source=scripts/lib/proof_artifact_contract.sh
 source "${root_dir}/scripts/lib/proof_artifact_contract.sh"
 
 mode="${1:-ci}"
 artifact_root="${CLAIM_TO_PROOF_MATRIX_ARTIFACT_ROOT:-artifacts/claim_to_proof_matrix_gate}"
 timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
-run_dir="${artifact_root}/${timestamp}"
+mkdir -p "$artifact_root"
+# Never append to an earlier run's events, even for simultaneous invocations.
+run_dir="$(mktemp -d "${artifact_root}/${timestamp}.XXXXXXXX")"
 events_path="${run_dir}/events.jsonl"
 report_path="${run_dir}/claim_to_proof_gate_report.json"
 commands_path="${run_dir}/commands.txt"
@@ -26,8 +28,6 @@ enforce_bead_owners=0
 if [[ -n "${CLAIM_TO_PROOF_BEADS_ISSUES_PATH:-}" || "$matrix_path" == "docs/claim_to_proof_matrix_v1.json" || "$matrix_path" == "${root_dir}/docs/claim_to_proof_matrix_v1.json" || "$matrix_path" == "crates/franken-engine/docs/claim_to_proof_matrix_v1.json" || "$matrix_path" == "${root_dir}/crates/franken-engine/docs/claim_to_proof_matrix_v1.json" ]]; then
   enforce_bead_owners=1
 fi
-
-mkdir -p "$run_dir"
 
 printf './scripts/run_claim_to_proof_matrix_gate.sh %s\n' "$mode" >"$commands_path"
 
@@ -507,7 +507,7 @@ emit_event() {
   local decision="${10}"
   local reason="${11}"
   local owning_bead="${12}"
-  local status="${13}"
+  local structural_status="${13}"
   local downgrade_text="${14}"
   local actual_freshness_days="${15}"
   local freshness_status="${16}"
@@ -535,7 +535,8 @@ emit_event() {
     --arg decision "$decision" \
     --arg reason "$reason" \
     --arg owning_bead "$owning_bead" \
-    --arg status "$status" \
+    --arg structural_status "$structural_status" \
+    --arg mode "$mode" \
     --arg downgrade_text "$downgrade_text" \
     --arg actual_freshness_days "$actual_freshness_days" \
     --arg freshness_status "$freshness_status" \
@@ -545,12 +546,14 @@ emit_event() {
     --arg freshness_tier "$freshness_tier" \
     --arg effective_threshold_days "$effective_threshold_days" \
     --arg drift_status "$drift_status" \
-    '{
+    '($mode == "release" and $allowed_state == "observed" and $freshness_status == "stale") as $blocked
+    | (if $blocked then "fail" else $structural_status end) as $status
+    | {
       schema_version: "'"$PROOF_ARTIFACT_EVENT_SCHEMA_VERSION"'",
       event_name: "claim_to_proof_matrix.claim_checked",
-      severity: (if $status == "pass" then "info"
+      severity: (if $status == "fail" then "error"
                  elif $freshness_status == "stale" then "warning"
-                 else "error" end),
+                 else "info" end),
       step_id: $claim_id,
       command_id: "claim-to-proof-matrix",
       claim_id: $claim_id,
@@ -573,12 +576,13 @@ emit_event() {
       decision: $decision,
       reason: $reason,
       owning_bead: $owning_bead,
+      structural_status: $structural_status,
+      release_blocker: $blocked,
       status: $status,
       downgrade_text: (if $downgrade_text == "" then null else $downgrade_text end)
     }' >>"$events_path"
 }
 
-failures=0
 claim_count=0
 stale_threshold_days="$(jq -r '.stale_threshold_days // .max_observed_freshness_days // 30' "$matrix_path")"
 # ADR-0012 §3 (BRIDGE-19.18). `max_observed_freshness_days` used to serve two
@@ -591,6 +595,7 @@ max_authored_freshness_days="$(jq -r '.max_authored_freshness_days // .max_obser
 # tier label -> the window it is allowed to mean, so a row cannot claim "frozen"
 # while carrying 30 days. Absent policy leaves the map empty and the check inert.
 tier_policy_json="$(jq -c '.freshness_tier_policy.tiers // {}' "$matrix_path")"
+matrix_policy="$(jq -r '.policy_id // ""' "$matrix_path")"
 
 # ADR-0012 §1 signals 1 and 2 (BRIDGE-19.18). Staleness is the disjunction of
 # source drift, environment drift, and the time backstop. Only the backstop was
@@ -603,7 +608,7 @@ tier_policy_json="$(jq -c '.freshness_tier_policy.tiers // {}' "$matrix_path")"
 # identical answers.
 drift_report_path="${run_dir}/evidence_drift_report.json"
 drift_available=0
-if python3 scripts/check_evidence_drift.py --json "$drift_report_path" --quiet >/dev/null; then
+if python3 scripts/check_evidence_drift.py --matrix "$matrix_path" --json "$drift_report_path" --quiet; then
   drift_available=1
 else
   # Fail-open on the *reporting* of a new signal is acceptable; fail-open on the
@@ -740,6 +745,14 @@ while IFS= read -r claim; do
       fi
       if [[ "$drift_status" == "drifted" ]]; then
         stale_signals+=("drift:${drift_reason}")
+      elif [[ "$drift_status" != "clean" ]] && {
+        [[ "$matrix_policy" == runtime-charter-claim-language-v1 || "$artifact_path" == docs/evidence/* ]] ||
+          { [[ -f "$artifact_path/manifest.json" ]] &&
+            jq -e 'has("source_revision") or (.schema_version // "" | startswith("frankenengine.reproducibility."))' "$artifact_path/manifest.json" >/dev/null; }
+      }; then
+        # Standalone time-only proof artifacts lack a source recipe. An
+        # execution receipt cannot fall back to that weaker evidence class.
+        stale_signals+=("drift:unverifiable execution receipt")
       fi
 
       if [[ "${#stale_signals[@]}" -gt 0 ]]; then
@@ -859,12 +872,10 @@ while IFS= read -r claim; do
     "$freshness_tier" \
     "$effective_threshold_days" \
     "$drift_status"
-
-  if [[ "$status" != "pass" ]]; then
-    failures=$((failures + 1))
-  fi
 done < <(jq -c '.claims[]' "$matrix_path")
 
+# ADR-0012 §4. Count each failing row once even when both checks fail.
+# The final mode-specific verdict must be present before the bundle is hashed.
 jq -n \
   --arg schema_version "franken-engine.claim-to-proof-gate-report.v1" \
   --arg matrix_path "$matrix_path" \
@@ -873,9 +884,14 @@ jq -n \
   --arg commands_path "$commands_path" \
   --arg mode "$mode" \
   --argjson claim_count "$claim_count" \
-  --argjson failures "$failures" \
+  --argjson threshold "$stale_threshold_days" \
+  --argjson drift_available "$drift_available" \
   --slurpfile events "$events_path" \
-  '{
+  'if ($events | length) != $claim_count then error("incomplete claim event stream") else . end
+  | [$events[] | select(.status != "pass")] as $failed
+  | [$events[] | select(.allowed_state == "observed")] as $observed
+  | [$observed[] | select(.freshness_status == "stale")] as $stale
+  | {
     schema_version: $schema_version,
     matrix_path: $matrix_path,
     human_report_path: $human_report_path,
@@ -883,27 +899,12 @@ jq -n \
     commands_path: $commands_path,
     mode: $mode,
     claim_count: $claim_count,
-    failures: $failures,
-    verdict: (if $failures == 0 then "pass" else "fail" end),
-      events: $events
-  }' >"$report_path"
-
-# bd-...tu32j.20.18 (BRIDGE-19.18) — make staleness MACHINE-VISIBLE.
-#
-# Staleness was reported only as a stderr WARNING behind an exit-0 gate, so the
-# erosion of every OBSERVED row to `provisional` was invisible to anything that
-# consumes the report: dashboards, operator status, and CI all saw verdict=pass
-# and nothing else. Anyone reading the JSON could not tell a fully-fresh matrix
-# from one where all 16 OBSERVED claims had decayed.
-#
-# This block folds a `freshness` summary into the report. It is descriptive
-# only: the verdict is untouched, so this changes what is *observable*, not what
-# passes. Whether staleness should ever fail the gate closed is a separate,
-# deliberate decision (BRIDGE-19.18 §4) and is not being smuggled in here.
-freshness_summary="$(jq --argjson threshold "$stale_threshold_days" '
-  [.events[] | select(.allowed_state == "observed")] as $observed
-  | [$observed[] | select(.freshness_status == "stale")] as $stale
-  | {
+    structural_failures: ([$failed[] | select(.structural_status != "pass")] | length),
+    release_blockers: ([$failed[] | select(.release_blocker)] | length),
+    failures: ($failed | length),
+    verdict: (if ($failed | length) == 0 then "pass" else "fail" end),
+    events: $events,
+    freshness: {
       stale_threshold_days: $threshold,
       observed_total: ($observed | length),
       observed_fresh: (($observed | length) - ($stale | length)),
@@ -919,7 +920,7 @@ freshness_summary="$(jq --argjson threshold "$stale_threshold_days" '
       # ADR-0012 §1: which of the three staleness signals are actually live.
       # Published so nobody has to read the source to find out whether the model
       # is risk-weighted yet or still clock-only.
-      signals_live: {time_backstop: true, source_drift: true, environment_drift: true},
+      signals_live: {time_backstop: true, source_drift: ($drift_available == 1), environment_drift: ($drift_available == 1)},
       drift_counts: (
         reduce $observed[] as $c ({};
           .[$c.drift_status // "unknown"] += 1)
@@ -933,12 +934,12 @@ freshness_summary="$(jq --argjson threshold "$stale_threshold_days" '
           owning_bead: .owning_bead
         }
       ]
-    }' "$report_path")"
-jq --argjson freshness "$freshness_summary" '. + {freshness: $freshness}' \
-  "$report_path" >"${report_path}.tmp" && mv "${report_path}.tmp" "$report_path"
+    }
+  }' >"$report_path"
 
 claim_ids_csv="$(jq -r '.claims[].claim_id' "$matrix_path" | paste -sd, -)"
 verdict="$(jq -r '.verdict' "$report_path")"
+failures="$(jq -r '.failures' "$report_path")"
 proof_contract_write_standard_bundle \
   "$run_dir" \
   "claim_to_proof_matrix_gate" \
@@ -956,8 +957,8 @@ echo "claim_to_proof_matrix_events=$events_path"
 echo "claim_to_proof_matrix_manifest=${run_dir}/manifest.json"
 echo "claim_to_proof_matrix_contract_report=${run_dir}/report.json"
 
-# Report stale proofs as warnings (non-failing)
-stale_count="$(jq '[.events[] | select(.freshness_status == "stale")] | length' "$report_path")"
+# Surface the stale rows in both development and publication runs.
+stale_count="$(jq -r '.freshness.observed_stale' "$report_path")"
 if [[ "$stale_count" -gt 0 ]]; then
   echo "WARNING: Found $stale_count claims with stale proof artifacts:" >&2
   jq -r '.events[] | select(.freshness_status == "stale") | "\(.claim_id): age \(.actual_freshness_days)d / window \(.effective_threshold_days // "default")d, tier \(.freshness_tier // "unassigned"), drift \(.drift_status // "unknown")"' "$report_path" >&2
@@ -976,27 +977,9 @@ if [[ "$(jq -r '.freshness.all_observed_provisional' "$report_path")" == "true" 
   echo "WARNING: ALL $(jq -r '.freshness.observed_total' "$report_path") OBSERVED claims are provisional; the matrix currently proves nothing at OBSERVED strength" >&2
 fi
 
-if [[ "$failures" -ne 0 ]]; then
-  jq -r '.events[] | select(.status != "pass") | "\(.claim_id): \(.reason) -> \(.downgrade_text // "no downgrade text")"' "$report_path" >&2
-  exit 1
-fi
-
-# ADR-0012 §4 (BRIDGE-19.18) — fail closed at publication, warn during development.
-#
-# `mode` had been a pure label: echoed into commands.txt, stamped into the report,
-# and never branched on. This is the first branch. The asymmetry is deliberate and
-# is the ADR's reasoning, not an oversight:
-#
-#   development  A stale receipt on an unrelated claim must not block unrelated
-#                work. A gate that does gets bypassed, and a bypassed gate protects
-#                nothing. Staleness stays a warning.
-#   release      An OBSERVED claim whose evidence is provisional is a claim the
-#                matrix cannot currently back at OBSERVED strength. Publishing it
-#                is precisely the documentation-drift failure Charter §7 forbids.
-#
-# Invoke as: ./scripts/run_claim_to_proof_matrix_gate.sh release
-if [[ "$mode" == "release" ]]; then
-  provisional="$(jq -r '.freshness.observed_stale // 0' "$report_path")"
+if [[ "$verdict" != "pass" ]]; then
+  jq -r '.events[] | select(.structural_status != "pass") | "\(.claim_id): \(.reason) -> \(.downgrade_text // "no downgrade text")"' "$report_path" >&2
+  provisional="$(jq -r '.release_blockers' "$report_path")"
   if [[ "$provisional" -gt 0 ]]; then
     {
       echo "RELEASE GATE FAILED: ${provisional} OBSERVED claim(s) are provisional."
@@ -1007,7 +990,9 @@ if [[ "$mode" == "release" ]]; then
       echo "Refresh them with: ./scripts/run_evidence_refresh_schedule.sh <tier>"
       echo "or per claim:      python3 scripts/reemit_evidence_receipts.py --only <CLAIM_ID>"
     } >&2
-    exit 1
   fi
+  exit 1
+fi
+if [[ "$mode" == "release" ]]; then
   echo "claim_to_proof_matrix_release_gate=pass provisional=0"
 fi

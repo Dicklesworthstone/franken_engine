@@ -891,6 +891,30 @@ impl GuardplaneAdapter {
         }
     }
 
+    /// Exact number of consecutive neutral (non-security-relevant) events
+    /// strictly before the next sampled count in `observe_tripwire`, or
+    /// `u64::MAX` once `counter` has passed the final periodic sample.
+    fn unsampled_neutral_events_remaining(counter: &AtomicU64) -> u64 {
+        let cur = counter.load(Ordering::Relaxed);
+        if cur == 0 {
+            // Event #1 is always sampled.
+            return 0;
+        }
+        let limit = TRIPWIRE_SAMPLE_INTERVAL.saturating_mul(TRIPWIRE_NEUTRAL_SAMPLES_PER_KIND);
+        if cur >= limit {
+            return u64::MAX;
+        }
+        let next_sample =
+            (cur / TRIPWIRE_SAMPLE_INTERVAL + 1).saturating_mul(TRIPWIRE_SAMPLE_INTERVAL);
+        if next_sample >= limit {
+            // `observe_tripwire` requires strict `count < limit`, so no
+            // further neutral event will ever trigger periodic sampling.
+            u64::MAX
+        } else {
+            next_sample.saturating_sub(1).saturating_sub(cur)
+        }
+    }
+
     fn lock_state(&self, operation: &'static str) -> MutexGuard<'_, GuardplaneAdapterState> {
         match self.state.lock() {
             Ok(state) => state,
@@ -1348,6 +1372,60 @@ impl InterpreterHook for GuardplaneAdapter {
         self.hook_scope != GuardplaneHookScope::HostEffects
     }
 
+    fn neutral_calls_before_sample(&self) -> u64 {
+        match self.hook_scope {
+            GuardplaneHookScope::HostEffects => u64::MAX,
+            GuardplaneHookScope::InstructionsAndHostEffects => 0,
+            GuardplaneHookScope::BudgetedAllocationAndCallTripwires => {
+                let op = GuardplaneOperation::Call {
+                    callee_name: None,
+                    arg_count: 0,
+                };
+                if self.capability_penalty_millionths(&op) != 0 {
+                    0
+                } else {
+                    Self::unsampled_neutral_events_remaining(&self.tripwire_calls)
+                }
+            }
+        }
+    }
+
+    fn record_unsampled_neutral_calls(&self, count: u64) {
+        if count > 0 && self.hook_scope == GuardplaneHookScope::BudgetedAllocationAndCallTripwires {
+            saturating_add_atomic(&self.tripwire_calls, count);
+        }
+    }
+
+    fn neutral_allocations_before_sample(&self) -> u64 {
+        match self.hook_scope {
+            GuardplaneHookScope::HostEffects => u64::MAX,
+            GuardplaneHookScope::InstructionsAndHostEffects => 0,
+            GuardplaneHookScope::BudgetedAllocationAndCallTripwires => {
+                let obj_op = GuardplaneOperation::Allocation {
+                    kind: AllocKind::Object,
+                    size_hint: 0,
+                };
+                let arr_op = GuardplaneOperation::Allocation {
+                    kind: AllocKind::Array,
+                    size_hint: 0,
+                };
+                if self.capability_penalty_millionths(&obj_op) != 0
+                    || self.capability_penalty_millionths(&arr_op) != 0
+                {
+                    0
+                } else {
+                    Self::unsampled_neutral_events_remaining(&self.tripwire_allocations)
+                }
+            }
+        }
+    }
+
+    fn record_unsampled_neutral_allocations(&self, count: u64) {
+        if count > 0 && self.hook_scope == GuardplaneHookScope::BudgetedAllocationAndCallTripwires {
+            saturating_add_atomic(&self.tripwire_allocations, count);
+        }
+    }
+
     fn pre_property_access(
         &self,
         ctx: &HookContext,
@@ -1517,6 +1595,12 @@ fn saturating_increment(counter: &AtomicU64) -> u64 {
         })
         .expect("saturating counter updates always succeed")
         .saturating_add(1)
+}
+
+fn saturating_add_atomic(counter: &AtomicU64, delta: u64) {
+    let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+        Some(value.saturating_add(delta))
+    });
 }
 
 fn metadata_lookup<'a>(metadata: &'a BTreeMap<String, String>, keys: &[&str]) -> Option<&'a str> {

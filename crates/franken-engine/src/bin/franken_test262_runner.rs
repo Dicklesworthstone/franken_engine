@@ -10,18 +10,22 @@ use std::time::Instant;
 use chrono::{NaiveDate, Utc};
 use frankenengine_engine::ast::ParseGoal;
 use frankenengine_engine::baseline_interpreter::{LaneChoice, Test262AsyncCompletion};
-use frankenengine_engine::test262_harness::{Test262Harness, restore_legacy_async_source};
+use frankenengine_engine::test262_harness::{
+    Test262ExecutionSources, Test262Harness, Test262HarnessLayout, Test262Variant,
+    restore_legacy_async_source,
+};
 use frankenengine_engine::test262_release_gate::{
     Test262EvidenceCollector, Test262GateRunner, Test262HighWaterMark, Test262ObservedResult,
-    Test262PinSet, Test262Profile, Test262RunnerConfig, Test262WaiverSet, next_high_water_mark,
+    Test262Outcome, Test262PinSet, Test262Profile, Test262RunnerConfig, Test262WaiverSet,
+    next_high_water_mark,
 };
 use frankenengine_engine::{
-    EvalDiagnostic, EvalErrorClass, eval_async_test262_with_diagnostics, eval_with_diagnostics,
-    validate_javascript,
+    EvalDiagnostic, EvalError, EvalErrorClass, eval_test262_with_setup, validate_javascript,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
-const LIVE_HARNESS_VERSION: &str = "franken-engine.test262-live-harness.v1";
+const LIVE_HARNESS_VERSION: &str = "franken-engine.test262-live-harness.v2";
 const FE_T262_EXPECTED_VALUE_MISMATCH: &str = "FE-T262-1011";
 const FE_T262_UNEXPECTED_PASS: &str = "FE-T262-1012";
 const FE_T262_CASE_VECTOR_INVALID: &str = "FE-T262-1013";
@@ -40,6 +44,7 @@ const DEVELOPMENT_SAMPLE_TEST_IDS: &[&str] = &[
 
 #[derive(Debug, Clone)]
 struct CliArgs {
+    rerun_executable: PathBuf,
     pins_path: PathBuf,
     profile_path: PathBuf,
     waivers_path: PathBuf,
@@ -236,6 +241,12 @@ where
     if allow_precomputed_observed && observed_results_path.is_none() {
         observed_results_path = Some(default_observed_results_path());
     }
+    if allow_precomputed_observed && (suite_path.is_some() || single_test_id.is_some()) {
+        return Err("precomputed observations cannot select a live suite or test".into());
+    }
+    if sample_count.is_some() && (suite_path.is_none() || sample_count == Some(0)) {
+        return Err("--sample-count requires --suite-path and a positive file count".into());
+    }
 
     if let Some(test_id) = single_test_id.as_ref()
         && test_id.trim().is_empty()
@@ -244,6 +255,7 @@ where
     }
 
     Ok(CliArgs {
+        rerun_executable: rerun_executable(std::env::current_exe().map_err(|e| e.to_string())?),
         pins_path,
         profile_path,
         waivers_path,
@@ -304,6 +316,10 @@ impl RuntimeLane {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Test262CaseVector {
     test_id: String,
+    #[serde(default)]
+    variant: Option<Test262Variant>,
+    #[serde(default)]
+    harness_layout: Option<Test262HarnessLayout>,
     es2020_clause: String,
     source: String,
     expected_value: String,
@@ -325,6 +341,18 @@ struct Test262CaseVector {
     origin_url: Option<String>,
 }
 
+impl Test262CaseVector {
+    fn execution_sources(&self) -> Result<Test262ExecutionSources<'_>, &'static str> {
+        match &self.harness_layout {
+            Some(layout) => layout.split(&self.source),
+            None => Ok(Test262ExecutionSources {
+                setup: Vec::new(),
+                test: self.source.as_str().into(),
+            }),
+        }
+    }
+}
+
 // An absent flag identifies a historical wire format. An explicit flag must be
 // a boolean, including on legacy-shaped sources whose metadata says otherwise.
 fn deserialize_async_flag<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
@@ -337,6 +365,13 @@ where
 #[derive(Debug, Clone, Serialize)]
 struct Test262CaseExecutionArtifact {
     test_id: String,
+    variant: Option<Test262Variant>,
+    original_source_sha256: Option<String>,
+    guest_source_sha256: Option<String>,
+    expected_value: String,
+    observed_phase: &'static str,
+    observed_exception: Option<&'static str>,
+    waiver_id: Option<String>,
     es2020_clause: String,
     runtime_lane: String,
     deterministic_seed: u64,
@@ -447,7 +482,34 @@ fn validate_case_vectors(
 
     let mut seen = BTreeSet::new();
     for vector in &mut vectors {
-        if vector.async_test.is_none() {
+        if let Some(layout) = &vector.harness_layout {
+            layout.split(&vector.source).map_err(|detail| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "{FE_T262_CASE_VECTOR_INVALID}: {}: {detail}",
+                        vector.test_id
+                    ),
+                )
+            })?;
+            let expected = vector.expected_value.trim();
+            if expected == "PARSE_ERROR"
+                || expected.starts_with("NEGATIVE:parse:")
+                || expected.starts_with("NEGATIVE:early:")
+                || vector.variant == Some(Test262Variant::Raw)
+                || vector.variant.is_some_and(|variant| {
+                    (variant == Test262Variant::Strict) != layout.strict_prefix
+                })
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "{FE_T262_CASE_VECTOR_INVALID}: {}: incompatible harness layout",
+                        vector.test_id
+                    ),
+                ));
+            }
+        } else if vector.async_test.is_none() {
             vector.async_test = Some(restore_legacy_async_source(&mut vector.source));
         }
         if vector.test_id.trim().is_empty() {
@@ -551,15 +613,41 @@ fn shell_quote(value: &str) -> String {
     }
 }
 
+fn rerun_executable(executable: PathBuf) -> PathBuf {
+    // Installed binaries sit under libexec. Go through the same launcher
+    // again to recheck the package, including its resource digests.
+    if let Some(dir) = executable.parent()
+        && dir.ends_with("libexec")
+        && let Some(base) = dir.parent()
+        && base.join("resources.sha256").is_file()
+    {
+        return base.join("franken_test262_runner");
+    }
+    executable
+}
+
 fn rerun_command_for_case(args: &CliArgs, test_id: &str) -> String {
+    let input = match &args.suite_path {
+        Some(path) => format!("--suite-path {}", shell_quote(&path.display().to_string())),
+        None => format!(
+            "--case-vectors {}",
+            shell_quote(&args.case_vectors_path.display().to_string())
+        ),
+    };
     format!(
-        "cargo run -p frankenengine-engine --bin franken_test262_runner -- --pins {} --profile {} --waivers {} --case-vectors {} --single-test-id {} --output-root {} --run-date {} --worker-count {} --trace-prefix {} --policy-id {}",
+        "out=$(mktemp -d {}) && {} --pins {} --profile {} --waivers {} {input} --single-test-id {} --output-root \"$out\" --run-date {} --worker-count {} --trace-prefix {} --policy-id {}",
+        shell_quote(
+            &args
+                .output_root
+                .join("rerun.XXXXXXXX")
+                .display()
+                .to_string()
+        ),
+        shell_quote(&args.rerun_executable.display().to_string()),
         shell_quote(&args.pins_path.display().to_string()),
         shell_quote(&args.profile_path.display().to_string()),
         shell_quote(&args.waivers_path.display().to_string()),
-        shell_quote(&args.case_vectors_path.display().to_string()),
         shell_quote(test_id),
-        shell_quote(&args.output_root.display().to_string()),
         shell_quote(&args.run_date),
         args.worker_count,
         shell_quote(&args.trace_prefix),
@@ -574,23 +662,30 @@ enum CaseCompletion {
     AsyncFailure(&'static str),
 }
 
-fn evaluate_case_vector(case: &Test262CaseVector) -> Result<CaseCompletion, Box<EvalDiagnostic>> {
+fn evaluate_case_vector(
+    case: &Test262CaseVector,
+    sources: &Test262ExecutionSources<'_>,
+) -> Result<CaseCompletion, Box<EvalDiagnostic>> {
     let lane = match case.runtime_lane {
         RuntimeLane::Hybrid => None,
         RuntimeLane::QuickJs => Some(LaneChoice::QuickJs),
         RuntimeLane::V8 => Some(LaneChoice::V8),
     };
-    if case.async_test == Some(true) {
-        let (result, completion) =
-            match eval_async_test262_with_diagnostics(&case.source, case.parse_goal, lane) {
-                Ok((outcome, completion)) => (Ok(outcome), completion),
-                Err(diagnostic) => {
-                    let completion = diagnostic
-                        .test262_async_completion
-                        .unwrap_or(Test262AsyncCompletion::Pending);
-                    (Err(diagnostic), completion)
-                }
-            };
+    let asynchronous = case.async_test == Some(true);
+    let evaluation = eval_test262_with_setup(sources, case.parse_goal, lane, asynchronous);
+    if asynchronous {
+        let (result, completion) = match evaluation {
+            Ok((outcome, completion)) => (
+                Ok(outcome),
+                completion.unwrap_or(Test262AsyncCompletion::Pending),
+            ),
+            Err(diagnostic) => {
+                let completion = diagnostic
+                    .test262_async_completion
+                    .unwrap_or(Test262AsyncCompletion::Pending);
+                (Err(diagnostic), completion)
+            }
+        };
         return match completion {
             Test262AsyncCompletion::Complete => {
                 result.map(|outcome| CaseCompletion::Returned(outcome.value))
@@ -606,8 +701,7 @@ fn evaluate_case_vector(case: &Test262CaseVector) -> Result<CaseCompletion, Box<
             )),
         };
     }
-    eval_with_diagnostics(&case.source, case.parse_goal, lane)
-        .map(|outcome| CaseCompletion::Returned(outcome.value))
+    evaluation.map(|(outcome, _)| CaseCompletion::Returned(outcome.value))
 }
 
 fn negative_error_matches(
@@ -646,13 +740,31 @@ fn execute_case_vector(
     } else {
         expected.strip_prefix("THROW:").map(|name| (None, name))
     };
-    let eval_result = if matches!(negative, Some((Some("parse" | "early"), _))) {
-        validate_javascript(&case.source, case.parse_goal).map(|()| CaseCompletion::Parsed)
-    } else {
-        evaluate_case_vector(case)
+    let sources = case.execution_sources();
+    let eval_result = match &sources {
+        Err(detail) => Err(EvalError::invariant_violation(*detail).into()),
+        Ok(parts) if matches!(negative, Some((Some("parse" | "early"), _))) => {
+            validate_javascript(&parts.test, case.parse_goal).map(|()| CaseCompletion::Parsed)
+        }
+        Ok(parts) => evaluate_case_vector(case, parts),
     };
     let elapsed_us = start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
 
+    let (observed_phase, observed_exception) = match &eval_result {
+        Ok(CaseCompletion::Parsed) => ("parse", None),
+        Ok(CaseCompletion::AsyncFailure(_)) => ("async_completion", None),
+        Ok(CaseCompletion::Returned(_)) => ("runtime", None),
+        Err(failure)
+            if failure
+                .error
+                .stack_frames
+                .iter()
+                .any(|frame| frame.stage == "test262_setup") =>
+        {
+            ("setup", None)
+        }
+        Err(failure) => (failure.error.class().stable_label(), failure.exception_name),
+    };
     let (outcome, observed_value, error_class, error_code, error_detail) = match eval_result {
         Ok(CaseCompletion::Parsed) => (
             frankenengine_engine::test262_release_gate::Test262ObservedOutcome::Fail,
@@ -697,7 +809,7 @@ fn execute_case_vector(
                     Some("assertion_mismatch".to_string()),
                     Some(FE_T262_EXPECTED_VALUE_MISMATCH.to_string()),
                     Some(format!(
-                        "{FE_T262_UNEXPECTED_PASS}: expected `{expected}`, observed `{trimmed_observed}`",
+                        "{FE_T262_EXPECTED_VALUE_MISMATCH}: expected `{expected}`, observed `{trimmed_observed}`",
                     )),
                 )
             }
@@ -742,8 +854,26 @@ fn execute_case_vector(
         error_detail: error_detail.clone(),
     };
 
+    // The guest input excludes all helpers. Reduced historical vectors do
+    // not carry enough information to reconstruct the upstream file.
+    let guest: Option<&str> = sources.as_ref().ok().map(|parts| parts.test.as_ref());
+    let original = match case.variant {
+        Some(Test262Variant::Strict) => {
+            guest.and_then(|text| text.strip_prefix("\"use strict\";\n"))
+        }
+        Some(_) => guest,
+        None => None,
+    };
+    let digest = |text: &str| format!("{:x}", Sha256::digest(text.as_bytes()));
     let artifact = Test262CaseExecutionArtifact {
         test_id: case.test_id.clone(),
+        variant: case.variant,
+        original_source_sha256: original.map(digest),
+        guest_source_sha256: guest.map(digest),
+        expected_value: case.expected_value.clone(),
+        observed_phase,
+        observed_exception,
+        waiver_id: None,
         es2020_clause: case.es2020_clause.clone(),
         runtime_lane: case.runtime_lane.as_str().to_string(),
         deterministic_seed: case.deterministic_seed,
@@ -778,13 +908,10 @@ fn execute_case_vector(
 fn vectors_from_suite(suite: &Path, args: &CliArgs) -> io::Result<Vec<Test262CaseVector>> {
     let pins = Test262PinSet::load_toml(&args.pins_path)?;
     let profile = Test262Profile::load_toml(&args.profile_path)?;
-    let harness = Test262Harness::new(suite.to_path_buf(), pins, profile);
-    let mut cases = harness
-        .extract_test_cases()
+    let harness = Test262Harness::new(suite.to_path_buf(), pins.clone(), profile);
+    let cases = harness
+        .extract_selected_cases(args.sample_count, args.single_test_id.as_deref())
         .map_err(|err| io::Error::other(format!("test262 suite extraction failed: {err}")))?;
-    if let Some(limit) = args.sample_count {
-        cases.truncate(limit);
-    }
     let harness_vectors = harness
         .generate_case_vectors(&cases)
         .map_err(io::Error::other)?;
@@ -792,6 +919,8 @@ fn vectors_from_suite(suite: &Path, args: &CliArgs) -> io::Result<Vec<Test262Cas
         .into_iter()
         .map(|v| Test262CaseVector {
             test_id: v.test_id,
+            variant: v.variant,
+            harness_layout: v.harness_layout,
             es2020_clause: v.es2020_clause,
             source: v.source,
             expected_value: v.expected_value,
@@ -801,7 +930,7 @@ fn vectors_from_suite(suite: &Path, args: &CliArgs) -> io::Result<Vec<Test262Cas
             // by its own default (hybrid) and the gate records it per case.
             runtime_lane: RuntimeLane::default(),
             deterministic_seed: v.deterministic_seed,
-            origin_commit: None,
+            origin_commit: Some(pins.test262_commit.clone()),
             origin_url: None,
         })
         .collect();
@@ -919,20 +1048,20 @@ fn main() -> Result<(), Box<dyn Error>> {
     let pins = Test262PinSet::load_toml(&args.pins_path)?;
     let profile = Test262Profile::load_toml(&args.profile_path)?;
     let waivers = Test262WaiverSet::load_toml(&args.waivers_path)?;
-    let (observed, execution_mode, case_execution_artifacts) = if args.allow_precomputed_observed {
-        let observed_path = args
-            .observed_results_path
-            .as_ref()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing observed path"))?;
-        (
-            load_observed_results(observed_path)?,
-            "precomputed_observed_results",
-            Vec::new(),
-        )
-    } else {
-        let (observed, case_artifacts) = execute_live_case_vectors(&args)?;
-        (observed, "live_case_vectors", case_artifacts)
-    };
+    let (observed, execution_mode, mut case_execution_artifacts) =
+        if args.allow_precomputed_observed {
+            let observed_path = args.observed_results_path.as_ref().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "missing observed path")
+            })?;
+            (
+                load_observed_results(observed_path)?,
+                "precomputed_observed_results",
+                Vec::new(),
+            )
+        } else {
+            let (observed, case_artifacts) = execute_live_case_vectors(&args)?;
+            (observed, "live_case_vectors", case_artifacts)
+        };
 
     let previous_hwm = match args.high_water_mark_path.as_ref() {
         Some(path) => Test262HighWaterMark::load_json(path)?,
@@ -953,6 +1082,21 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
 
     let run = runner.run(&pins, &profile, &waivers, &observed, previous_hwm.as_ref())?;
+    // The gate sorts and applies the profile. Join by ID, never by row order.
+    let waived: BTreeSet<_> = run
+        .logs
+        .iter()
+        .filter(|log| log.outcome == Test262Outcome::Waived)
+        .map(|log| log.test_id.as_str())
+        .collect();
+    for case in &mut case_execution_artifacts {
+        if waived.contains(case.test_id.as_str()) {
+            let waiver = waivers
+                .find_active(&case.test_id, &runner.config.run_date)
+                .ok_or_else(|| io::Error::other("waived result without a matching waiver"))?;
+            case.waiver_id = Some(waiver.tracking_bead.clone());
+        }
+    }
 
     let next_hwm = next_high_water_mark(&run, previous_hwm.as_ref());
     let collector = Test262EvidenceCollector::new(&args.output_root)?;
@@ -1252,6 +1396,221 @@ mod tests {
         let args = parse_cli_args(&[]).expect("default args");
         let cmd = rerun_command_for_case(&args, "language/foo'bar.js");
         assert!(cmd.contains("--single-test-id 'language/foo'\"'\"'bar.js'"));
+        assert!(cmd.contains("--case-vectors "));
+        let suite = parse_cli_args(&["--suite-path", "test suite", "--sample-count", "3"]).unwrap();
+        let cmd = rerun_command_for_case(&suite, "language/a.js#strict");
+        assert!(cmd.contains("rerun.XXXXXXXX) && "));
+        assert!(!cmd.contains("cargo run"));
+        assert!(cmd.contains("--output-root \"$out\""));
+        assert!(cmd.contains("--suite-path 'test suite' --single-test-id 'language/a.js#strict'"));
+        assert!(!cmd.contains("--case-vectors"));
+        assert!(
+            parse_cli_args(&["--suite-path", "suite", "--allow-precomputed-observed"]).is_err()
+        );
+        assert!(
+            parse_cli_args(&["--single-test-id", "id", "--allow-precomputed-observed"]).is_err()
+        );
+        assert!(parse_cli_args(&["--sample-count", "1"]).is_err());
+        assert!(parse_cli_args(&["--suite-path", "suite", "--sample-count", "0"]).is_err());
+    }
+
+    fn setup_vector(helpers: &[&str], body: &str, strict: bool) -> Test262CaseVector {
+        let mut source = if strict {
+            "\"use strict\";\n".to_string()
+        } else {
+            String::new()
+        };
+        let mut scripts = Vec::new();
+        for (index, helper) in helpers.iter().enumerate() {
+            scripts.push(
+                serde_json::json!({"name": format!("helper-{index}.js"), "byte_len": helper.len()}),
+            );
+            source.push_str(helper);
+            source.push('\n');
+        }
+        source.push_str(body);
+        let json = serde_json::json!({
+            "test_id":"language/setup.js", "es2020_clause":"sec-scripts",
+            "source":source, "expected_value":"TEST262_PASS", "parse_goal":"Script",
+            "variant": if strict { "strict" } else { "non_strict" },
+            "harness_layout":{"strict_prefix":strict, "scripts":scripts},
+        });
+        parse_case_vectors(&json.to_string())
+            .unwrap()
+            .pop()
+            .unwrap()
+    }
+
+    #[test]
+    fn packaged_rerun_uses_the_launcher_and_quotes_its_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("an installed build");
+        fs::create_dir_all(base.join("libexec")).unwrap();
+        fs::write(base.join("resources.sha256"), "").unwrap();
+        let mut args = parse_cli_args(&[]).unwrap();
+        args.rerun_executable = rerun_executable(base.join("libexec/franken_test262_runner"));
+        let command = rerun_command_for_case(&args, "language/test.js");
+        assert!(command.contains("an installed build/franken_test262_runner' --pins"));
+        assert!(!command.contains("/libexec/"));
+    }
+
+    #[test]
+    fn generated_vectors_execute_in_helper_order_without_guest_hoisting() {
+        use frankenengine_engine::test262_harness::{Test262ExpectedOutcome, Test262TestCase};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("harness");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("assert.js"), "var order = typeof guest;").unwrap();
+        fs::write(dir.join("sta.js"), "order += ':sta';").unwrap();
+        fs::write(dir.join("extra.js"), "order += ':é'; // no newline").unwrap();
+        let harness = Test262Harness::new(
+            tmp.path().to_owned(),
+            Test262PinSet::load_toml(default_pins_path()).unwrap(),
+            Test262Profile::load_toml(default_profile_path()).unwrap(),
+        );
+        let test = Test262TestCase {
+            file_path: "language/order.js".into(),
+            es_clause: "sec-scripts".into(),
+            description: "Cross-script order".into(),
+            source: "function guest() {} if (order !== 'undefined:sta:é') throw order;".into(),
+            expected_outcome: Test262ExpectedOutcome::Pass,
+            features: vec![],
+            flags: vec![],
+            includes: vec!["extra.js".into()],
+            negative: None,
+        };
+        let original = test.source.clone();
+        let generated = harness.generate_case_vectors(&[test]).unwrap();
+        let cases = parse_case_vectors(&serde_json::to_string(&generated).unwrap()).unwrap();
+        assert_eq!(cases.len(), 2);
+        assert_eq!(cases[0].variant, Some(Test262Variant::NonStrict));
+        assert_eq!(cases[1].variant, Some(Test262Variant::Strict));
+        for case in cases {
+            let (result, artifact) = execute_case_vector(&case, "rerun".into());
+            assert_eq!(result.outcome, Test262ObservedOutcome::Pass, "{artifact:?}");
+            let body = if case.variant == Some(Test262Variant::Strict) {
+                format!("\"use strict\";\n{original}")
+            } else {
+                original.clone()
+            };
+            assert_eq!(
+                artifact.original_source_sha256.unwrap(),
+                format!("{:x}", Sha256::digest(original.as_bytes()))
+            );
+            assert_eq!(
+                artifact.guest_source_sha256.unwrap(),
+                format!("{:x}", Sha256::digest(body.as_bytes()))
+            );
+        }
+    }
+
+    #[test]
+    fn separate_setup_preserves_hoisting_directives_cells_and_fresh_realms() {
+        for lane in [RuntimeLane::Hybrid, RuntimeLane::QuickJs, RuntimeLane::V8] {
+            for mut case in [
+                setup_vector(
+                    &["var seen = typeof guest;"],
+                    "function guest() {} if (seen !== 'undefined') throw 'hoisted';",
+                    false,
+                ),
+                setup_vector(
+                    &["with ({}) {} var name = 'café';"],
+                    "if (name !== 'café') throw 'text';",
+                    true,
+                ),
+                setup_vector(
+                    &["var x = 1;"],
+                    "\"use strict\"; if ((function(){ return this; })() !== undefined) throw 'sloppy';",
+                    false,
+                ),
+                setup_vector(
+                    &["let n = 1; function inc() { n++; }", "inc();"],
+                    "if (n !== 2 || 'n' in globalThis) throw 'lexical';",
+                    false,
+                ),
+            ] {
+                case.runtime_lane = lane;
+                for _ in 0..2 {
+                    let (result, artifact) = execute_case_vector(&case, "rerun".into());
+                    assert_eq!(
+                        result.outcome,
+                        Test262ObservedOutcome::Pass,
+                        "{lane:?} {artifact:?}"
+                    );
+                    assert_eq!(artifact.variant, case.variant);
+                    assert_eq!(artifact.observed_phase, "runtime");
+                }
+            }
+            let mut module = setup_vector(
+                &["let value = 5; function read() { return value; }"],
+                "let value = 4; if (read() !== 5 || value !== 4) throw 'shadow';",
+                false,
+            );
+            module.parse_goal = Some(ParseGoal::Module);
+            module.variant = Some(Test262Variant::Module);
+            module.runtime_lane = lane;
+            assert_eq!(
+                execute_case_vector(&module, "rerun".into()).0.outcome,
+                Test262ObservedOutcome::Pass
+            );
+        }
+    }
+
+    #[test]
+    fn setup_never_satisfies_a_guest_throw_or_async_completion() {
+        for lane in [RuntimeLane::Hybrid, RuntimeLane::QuickJs, RuntimeLane::V8] {
+            for helper in ["throw new TypeError('setup');", "let x; let x;", "$DONE();"] {
+                let mut case = setup_vector(&[helper], "throw new TypeError('guest');", false);
+                case.runtime_lane = lane;
+                case.async_test = Some(helper == "$DONE();");
+                case.expected_value = if helper.starts_with("let") {
+                    "THROW:SyntaxError".into()
+                } else {
+                    "NEGATIVE:runtime:TypeError".into()
+                };
+                let (result, artifact) = execute_case_vector(&case, "rerun".into());
+                assert_eq!(result.outcome, Test262ObservedOutcome::Fail, "{artifact:?}");
+                assert_eq!(artifact.observed_exception, None);
+                assert_eq!(artifact.observed_phase, "setup");
+                assert!(artifact.error_detail.unwrap().contains("helper-0.js"));
+            }
+            let mut guest = setup_vector(&["var x = 1;"], "throw new TypeError('guest');", false);
+            guest.runtime_lane = lane;
+            guest.expected_value = "NEGATIVE:runtime:TypeError".into();
+            let (result, artifact) = execute_case_vector(&guest, "rerun".into());
+            assert_eq!(result.outcome, Test262ObservedOutcome::Pass);
+            assert_eq!(artifact.observed_exception, Some("TypeError"));
+            assert_eq!(artifact.observed_phase, "runtime");
+            guest.expected_value = "NEGATIVE:runtime:RangeError".into();
+            assert_eq!(
+                execute_case_vector(&guest, "rerun".into()).0.outcome,
+                Test262ObservedOutcome::Fail
+            );
+            let mut asynchronous =
+                setup_vector(&["function finish() { $DONE(); }"], "finish();", false);
+            asynchronous.async_test = Some(true);
+            asynchronous.runtime_lane = lane;
+            assert_eq!(
+                execute_case_vector(&asynchronous, "rerun".into()).0.outcome,
+                Test262ObservedOutcome::Pass
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_layout_is_not_treated_as_a_guest_syntax_error() {
+        let mut case = setup_vector(&["var x='é';"], "1;", false);
+        case.expected_value = "NEGATIVE:parse:SyntaxError".into();
+        assert!(validate_case_vectors(vec![case.clone()]).is_err());
+        case.expected_value = "TEST262_PASS".into();
+        case.harness_layout.as_mut().unwrap().scripts[0].byte_len = 8;
+        assert!(
+            validate_case_vectors(vec![case])
+                .unwrap_err()
+                .to_string()
+                .contains("UTF-8")
+        );
     }
 
     #[test]
@@ -1265,20 +1624,26 @@ mod tests {
             for goal in [None, Some(ParseGoal::Script)] {
                 case.parse_goal = goal;
                 assert!(matches!(
-                    evaluate_case_vector(&case).unwrap(),
+                    evaluate_case_vector(&case, &case.execution_sources().unwrap()).unwrap(),
                     CaseCompletion::Returned(value) if value == "42"
                 ));
             }
             case.parse_goal = Some(ParseGoal::Module);
             assert_eq!(
-                evaluate_case_vector(&case).unwrap_err().error.class(),
+                evaluate_case_vector(&case, &case.execution_sources().unwrap())
+                    .unwrap_err()
+                    .error
+                    .class(),
                 EvalErrorClass::Parse
             );
         }
         case.source = "export default 42;".into();
         case.parse_goal = Some(ParseGoal::Script);
         assert_eq!(
-            evaluate_case_vector(&case).unwrap_err().error.class(),
+            evaluate_case_vector(&case, &case.execution_sources().unwrap())
+                .unwrap_err()
+                .error
+                .class(),
             EvalErrorClass::Parse
         );
     }
@@ -1287,6 +1652,8 @@ mod tests {
     fn execute_case_vector_passes_when_expected_value_matches() {
         let case = Test262CaseVector {
             test_id: "language/pass.js".to_string(),
+            variant: None,
+            harness_layout: None,
             es2020_clause: "13.1".to_string(),
             source: "1 + 1;".to_string(),
             expected_value: "2".to_string(),
@@ -1307,6 +1674,8 @@ mod tests {
     fn execute_case_vector_fails_on_expected_value_mismatch() {
         let case = Test262CaseVector {
             test_id: "language/fail.js".to_string(),
+            variant: None,
+            harness_layout: None,
             es2020_clause: "13.1".to_string(),
             source: "1 + 1;".to_string(),
             expected_value: "5".to_string(),
@@ -1330,6 +1699,8 @@ mod tests {
     fn returning_a_negative_marker_is_an_unexpected_completion() {
         let vector = Test262CaseVector {
             test_id: "language/negative-marker.js".into(),
+            variant: None,
+            harness_layout: None,
             es2020_clause: "test".into(),
             source: "'NEGATIVE:runtime:TypeError';".into(),
             expected_value: "NEGATIVE:runtime:TypeError".into(),
@@ -1640,6 +2011,8 @@ mod tests {
     fn execute_case_vector_matches_suite_pass_and_negative_syntax_and_runtime_errors() {
         let suite_pass = Test262CaseVector {
             test_id: "language/suite_pass.js".to_string(),
+            variant: None,
+            harness_layout: None,
             es2020_clause: "12.8.3".to_string(),
             source: "const x = 40 + 2; x;".to_string(),
             expected_value: "TEST262_PASS".to_string(),
@@ -1655,6 +2028,8 @@ mod tests {
 
         let neg_parse = Test262CaseVector {
             test_id: "language/neg_parse.js".to_string(),
+            variant: None,
+            harness_layout: None,
             es2020_clause: "13.3.1.1".to_string(),
             source: "let x = 1; let x = 2;".to_string(),
             expected_value: "NEGATIVE:parse:SyntaxError".to_string(),
@@ -1670,6 +2045,8 @@ mod tests {
 
         let neg_runtime = Test262CaseVector {
             test_id: "language/neg_runtime.js".to_string(),
+            variant: None,
+            harness_layout: None,
             es2020_clause: "13.3.1.4".to_string(),
             source: "const c = 1; c = 2;".to_string(),
             expected_value: "NEGATIVE:runtime:TypeError".to_string(),
@@ -1686,6 +2063,8 @@ mod tests {
         // `NEGATIVE:runtime:Error` must NOT wildcard-match a `TypeError` (`tu32j.13.2`).
         let neg_error_mismatch = Test262CaseVector {
             test_id: "language/neg_error_not_typeerror.js".to_string(),
+            variant: None,
+            harness_layout: None,
             es2020_clause: "13.3.1.4".to_string(),
             source: "const c = 1; c = 2;".to_string(),
             expected_value: "NEGATIVE:runtime:Error".to_string(),
@@ -1707,6 +2086,8 @@ mod tests {
         // still satisfy `NEGATIVE:runtime:Error`.
         let neg_error_exact = Test262CaseVector {
             test_id: "language/neg_error_exact_message.js".to_string(),
+            variant: None,
+            harness_layout: None,
             es2020_clause: "19.5.1".to_string(),
             source: "throw new Error('expected TypeError message');".to_string(),
             expected_value: "NEGATIVE:runtime:Error".to_string(),

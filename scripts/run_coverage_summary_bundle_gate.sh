@@ -123,7 +123,6 @@ case "$mode" in
     bin="target/release/franken_coverage_frontier"
     [[ -x "$bin" ]] || bin="target/debug/franken_coverage_frontier"
     [[ -x "$bin" ]] || { log "no franken_coverage_frontier binary built; run: cargo build --release -p frankenengine-engine --bin franken_coverage_frontier"; exit 2; } # rch-cargo-allow: remediation diagnostic text, not executable Cargo
-    [[ -d "$corpus" ]] || { log "test262 corpus not found at $corpus (set TEST262_CORPUS)"; exit 2; }
     # shellcheck source=scripts/lib/test262_pinned_tree.sh
     source "$(dirname "${BASH_SOURCE[0]}")/lib/test262_pinned_tree.sh"
     corpus="$(test262_pinned_tree "$corpus" crates/franken-engine/tests/test262_conformance_pins.toml)" \

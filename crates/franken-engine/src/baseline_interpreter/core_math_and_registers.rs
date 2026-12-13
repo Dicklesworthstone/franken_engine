@@ -2725,11 +2725,10 @@ impl InterpreterCore {
             registers[actual_reg] = value;
         });
         if actual_reg >= self.register_labels.len() {
-            self.register_labels.resize(actual_reg + 1, Label::Public);
+            self.register_labels.resize_public(actual_reg + 1);
         }
         if context_dominates {
-            let previous_label =
-                std::mem::replace(&mut self.register_labels[actual_reg], Label::Public);
+            let previous_label = self.register_labels.set(actual_reg, Label::Public);
             drop(previous_label);
             let next_label = self
                 .active_execution_context_label()
@@ -2738,7 +2737,7 @@ impl InterpreterCore {
             if !matches!(&next_label, Label::Public) {
                 self.all_register_labels_public = false;
             }
-            self.register_labels[actual_reg] = next_label;
+            let _ = self.register_labels.set(actual_reg, next_label);
         }
         self.adjust_register_labels_bytes(previous_label_bytes, next_label_bytes);
         self.estimated_memory_bytes = projected;
@@ -2769,7 +2768,7 @@ impl InterpreterCore {
                 if !matches!(&label, Label::Public) {
                     self.all_register_labels_public = false;
                 }
-                self.register_labels[actual_reg] = label;
+                let _ = self.register_labels.set(actual_reg, label);
             }
             return Ok(());
         }
@@ -2822,10 +2821,9 @@ impl InterpreterCore {
             registers[actual_reg] = value;
         });
         if actual_reg >= self.register_labels.len() {
-            self.register_labels.resize(actual_reg + 1, Label::Public);
+            self.register_labels.resize_public(actual_reg + 1);
         }
-        let previous_label =
-            std::mem::replace(&mut self.register_labels[actual_reg], Label::Public);
+        let previous_label = self.register_labels.set(actual_reg, Label::Public);
         drop(previous_label);
         let next_label = if context_dominates {
             drop(label);
@@ -2836,7 +2834,7 @@ impl InterpreterCore {
             label
         };
         let is_public = matches!(&next_label, Label::Public);
-        self.register_labels[actual_reg] = next_label;
+        let _ = self.register_labels.set(actual_reg, next_label);
         if !is_public {
             self.all_register_labels_public = false;
         }
@@ -2936,10 +2934,7 @@ impl InterpreterCore {
                     .all(|value| matches!(value, Value::Undefined))
                     && self
                         .register_labels
-                        .get(clear_end..check_end.min(self.register_labels.len()))
-                        .unwrap_or(&[])
-                        .iter()
-                        .all(|label| matches!(label, Label::Public)),
+                        .is_range_public(clear_end..check_end.min(self.register_labels.len())),
                 "a register past register_dirty_end holds a value (bd-9vouw.499)"
             );
         }
@@ -3031,30 +3026,24 @@ impl InterpreterCore {
                 }
             }
         });
+        if physical_frame_end > self.register_labels.len() {
+            self.register_labels.resize_public(physical_frame_end);
+        }
         let released_label_bytes = if self.all_register_labels_public {
             0
         } else {
-            Self::saturating_sum(
-                self.register_labels
-                    .get(frame_start..frame_end.min(self.register_labels.len()))
-                    .unwrap_or(&[])
-                    .iter()
-                    .map(Self::estimate_label_bytes),
-            )
-        };
-        if physical_frame_end > self.register_labels.len() {
-            self.register_labels
-                .resize(physical_frame_end, Label::Public);
-        }
-        if !self.all_register_labels_public {
             let label_end = frame_end.min(self.register_labels.len());
-            for label in &mut self.register_labels[frame_start..label_end] {
-                if !matches!(label, Label::Public) {
-                    *label = Label::Public;
-                }
+            let released = self
+                .register_labels
+                .clear_range_returning_released_bytes(frame_start..label_end);
+            if released > 0 {
+                self.adjust_register_labels_bytes(released, 0);
             }
-            self.adjust_register_labels_bytes(released_label_bytes, 0);
-        }
+            if self.register_labels.is_all_public() {
+                self.all_register_labels_public = true;
+            }
+            released
+        };
         self.estimated_memory_bytes = self
             .estimated_memory_bytes
             .saturating_sub(released_value_bytes)
@@ -5828,13 +5817,12 @@ impl InterpreterCore {
         if let Some(bytes) = self.register_labels_bytes.get() {
             debug_assert_eq!(
                 bytes,
-                Self::saturating_sum(self.register_labels.iter().map(Self::estimate_label_bytes)),
+                self.register_labels.total_memory_bytes(),
                 "cached register-label bytes went stale: a label write bypassed the cache"
             );
             return bytes;
         }
-        let bytes =
-            Self::saturating_sum(self.register_labels.iter().map(Self::estimate_label_bytes));
+        let bytes = self.register_labels.total_memory_bytes();
         self.register_labels_bytes.set(Some(bytes));
         bytes
     }
@@ -5861,10 +5849,11 @@ impl InterpreterCore {
         public_tail: usize,
     ) {
         self.note_registers_written_to(labels.len());
-        let (prefix, cleared) = labels.split_at(public_tail.min(labels.len()));
+        let (_prefix, cleared) = labels.split_at(public_tail.min(labels.len()));
         debug_assert!(cleared.iter().all(|label| matches!(label, Label::Public)));
-        self.all_register_labels_public = prefix.iter().all(|label| matches!(label, Label::Public));
-        self.register_labels = labels;
+        let bitset = RegisterTaintBitset::from_vec(labels);
+        self.all_register_labels_public = bitset.is_all_public();
+        self.register_labels = bitset;
         self.register_labels_bytes.set(bytes);
     }
 
@@ -6792,10 +6781,7 @@ impl InterpreterCore {
     }
 
     pub(super) fn sync_estimated_memory_bytes(&mut self) -> Result<u64, InterpreterError> {
-        self.all_register_labels_public = self
-            .register_labels
-            .iter()
-            .all(|label| matches!(label, Label::Public));
+        self.all_register_labels_public = self.register_labels.is_all_public();
         let requested_bytes = self.recompute_base_estimated_memory_bytes();
         if self.memory_request_exceeds_budget(requested_bytes, self.config.max_total_memory_bytes) {
             return Err(self.memory_budget_error(requested_bytes, self.heap_object_count_u32()));

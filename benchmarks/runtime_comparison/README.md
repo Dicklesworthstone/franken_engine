@@ -115,3 +115,31 @@ and `generated_at_epoch_seconds` must be inside the accepted freshness window:
   `BUN`.
 - Runtime ratios are valid for this subprocess methodology only. They must not be
   presented as broad VM throughput claims without the emitted artifact bundle.
+
+### Matched cold CLI diagnostic
+
+Use the manifest's exact Node and Bun versions, Python with NumPy and SciPy,
+and SHA-256 pins obtained separately for all three binaries. Choose a fresh
+output path for each run.
+
+```bash
+python3 scripts/benchmarks/compare_external_runtimes.py --paired-cold \
+  --manifest benchmarks/runtime_comparison/manifest.json --out "$OUT" \
+  --frankenengine "$FRANKENCTL_BIN" --frankenengine-sha256 "$FRANKENCTL_SHA256" \
+  --node "$NODE" --node-sha256 "$NODE_SHA256" \
+  --bun "$BUN" --bun-sha256 "$BUN_SHA256" \
+  --warmups 2 --samples 30 --order-seed 42 --timeout 30
+```
+
+Each round shuffles three fresh processes. One preflight and the warmups
+check console streams and exit status but contribute no timings to the
+estimates. Each pair uses the same case and round. A ratio below one means
+the FrankenEngine CLI was slower. The interval resamples paired log ratios
+and includes startup, policy and output serialization in the measurement.
+The comparison only covers the observed output streams and exit status.
+
+Inspect `samples.jsonl` for the individual processes and `report.json` for
+the complete selection and per-case decisions. Exit 2 flags missing peers,
+failed executions, output differences or a sample coefficient of variation
+above 15% for any runtime. Noisy estimates are diagnostic only. This mode
+never computes a suite speedup or qualifies a Section 14 claim.

@@ -754,6 +754,77 @@ fn claim_explainer_resolves_matrix_local_relative_artifact_path() {
 }
 
 #[test]
+fn claim_explainer_binds_offline_drift_to_selected_receipt_and_revision() {
+    let dir = frankenctl_test_temp_dir("claim-pinned-drift");
+    let bundle = dir.join("bundle");
+    fs::create_dir_all(&bundle).unwrap();
+    let id = "FE-CLAIM-DRIFT";
+    let revision = "a".repeat(40);
+    let manifest = serde_json::to_vec(&serde_json::json!({
+        "schema_version": "frankenengine.reproducibility.manifest.v1",
+        "source_revision": {"commit": revision},
+        "generated_at_utc": Utc::now().to_rfc3339(),
+        "claim": {"id": id},
+        "outputs": {"verification_result": "passed"}
+    }))
+    .unwrap();
+    let lock = br#"{"schema_version":"frankenengine.reproducibility.lock.v1"}"#;
+    fs::write(bundle.join("manifest.json"), &manifest).unwrap();
+    fs::write(bundle.join("repro.lock"), lock).unwrap();
+    let matrix = dir.join("matrix.json");
+    let row = claim_row_fixture(id, "observed", "observed", "bundle".to_string(), "bd-cli");
+    write_claim_matrix_fixture(&matrix, serde_json::json!([row]));
+    let missing = build_claim_explanation(id, &matrix, None).unwrap();
+    assert_eq!(missing.decision, "fail_closed");
+    assert_eq!(missing.artifact.unwrap().freshness_status, "unknown");
+    let mut report = serde_json::json!({
+        "schema_version": "franken-engine.evidence-drift-report.v1",
+        "revision": revision, "matrix_sha256": sha256_prefixed(&fs::read(&matrix).unwrap()),
+        "results": [{
+            "claim_id": id, "manifest_sha256": sha256_prefixed(&manifest),
+            "lock_sha256": sha256_prefixed(lock), "verdict": "clean",
+            "source_drift": {"status": "clean", "recorded_revision": revision},
+            "environment_drift": {"status": "clean"}
+        }]
+    });
+    let check = |data: &serde_json::Value, pin: Option<&str>, expected: &str| {
+        let bytes = serde_json::to_vec(data).unwrap();
+        let input = ClaimDriftInput {
+            report: dir.join("drift.json"),
+            digest: pin
+                .map(str::to_string)
+                .unwrap_or_else(|| sha256_prefixed(&bytes)),
+            revision: expected.to_string(),
+        };
+        fs::write(&input.report, bytes).unwrap();
+        explain_claim_at_revision(id, &matrix, None, Some(&input)).unwrap()
+    };
+    let clean = check(&report, None, &revision);
+    assert_eq!(clean.decision, "supported");
+    assert_eq!(clean.exit_code(), 0);
+    assert_eq!(check(&report, Some("wrong"), &revision).exit_code(), 2);
+    assert_eq!(check(&report, None, &"b".repeat(40)).exit_code(), 2);
+    for component in ["source_drift", "environment_drift"] {
+        let mut changed = report.clone();
+        changed["results"][0][component]["status"] = serde_json::json!("drifted");
+        assert_eq!(check(&changed, None, &revision).exit_code(), 2);
+        changed["results"][0]["verdict"] = serde_json::json!("drifted");
+        let stale = check(&changed, None, &revision);
+        assert_eq!(stale.decision, "fail_closed");
+        assert_eq!(stale.artifact.unwrap().freshness_status, "stale");
+    }
+    let duplicate = report["results"][0].clone();
+    report["results"].as_array_mut().unwrap().push(duplicate);
+    assert_eq!(check(&report, None, &revision).exit_code(), 2);
+    report["results"].as_array_mut().unwrap().pop();
+    fs::write(bundle.join("repro.lock"), b"unrelated").unwrap();
+    assert_eq!(check(&report, None, &revision).exit_code(), 2);
+    fs::write(bundle.join("repro.lock"), lock).unwrap();
+    report["matrix_sha256"] = serde_json::json!("stale");
+    assert_eq!(check(&report, None, &revision).exit_code(), 2);
+}
+
+#[test]
 fn claim_explainer_prefers_matrix_local_artifact_over_cwd_match() {
     let dir = frankenctl_test_temp_dir("claim-matrix-local-precedence");
     let bundle_dir = dir.join("bundle");
@@ -4529,6 +4600,95 @@ fn validate_compile_artifact_rejects_schema_and_context_drift() {
 
     let _ = fs::remove_file(source);
     let _ = fs::remove_file(artifact_path);
+}
+
+#[test]
+fn compile_artifact_verifier_links_stages_even_when_their_own_hashes_match() {
+    let dir = tempfile::tempdir().expect("compile workspace");
+    let compile = |name: &str, text: &str, parse_goal| {
+        let input = dir.path().join(name);
+        let out = input.with_extension("json");
+        fs::write(&input, text).expect("write source");
+        execute_compile(CompileArgs {
+            input,
+            out: out.clone(),
+            parse_goal,
+            trace_id: "trace".into(),
+            decision_id: "decision".into(),
+            policy_id: "policy".into(),
+            generated_unix_ns: Some(1),
+        })
+        .expect("compile source");
+        let artifact = load_json_file::<CompileArtifact>(&out).expect("read artifact");
+        assert_eq!(validate_compile_artifact(&artifact), Vec::<String>::new());
+        artifact
+    };
+    compile("typed.ts", "const n: number = 42;", ParseGoal::Script);
+    compile("export.js", "export const n = 42;", ParseGoal::Module);
+    let first = compile("total.js", "const n = 6 * 7;", ParseGoal::Script);
+    let other = compile("total.js", "const n = 6 * 8;", ParseGoal::Script);
+    // Both programs have the same label and context. Verification is offline
+    // and still accepts the first artifact after the source on disk changes.
+    assert!(validate_compile_artifact(&first).is_empty());
+    let rejects = |artifact: &CompileArtifact, reason: &str| {
+        let errors = validate_compile_artifact(artifact);
+        assert!(
+            errors.iter().any(|e| e.contains(reason)),
+            "{reason}: {errors:?}"
+        );
+    };
+    let mut mixed = first.clone();
+    mixed.parse_event_ir = other.parse_event_ir;
+    mixed.hashes.parse_event_ir = other.hashes.parse_event_ir;
+    rejects(&mixed, "parse_event_ir does not describe IR0");
+
+    let mut mixed = first.clone();
+    mixed.ir0 = other.ir0;
+    mixed.hashes.ir0 = other.hashes.ir0;
+    rejects(&mixed, "Ir1 predecessor hash mismatch");
+
+    let mut mixed = first.clone();
+    mixed.lowering.ir1 = other.lowering.ir1;
+    mixed.hashes.ir1 = other.hashes.ir1;
+    rejects(&mixed, "Ir2 predecessor hash mismatch");
+
+    let mut mixed = first.clone();
+    mixed.lowering.ir2 = other.lowering.ir2;
+    mixed.hashes.ir2 = other.hashes.ir2;
+    rejects(&mixed, "Ir3 predecessor hash mismatch");
+
+    let mut mixed = first.clone();
+    mixed.lowering.ir3 = other.lowering.ir3;
+    mixed.hashes.ir3 = other.hashes.ir3;
+    rejects(&mixed, "Ir3 predecessor hash mismatch");
+
+    let mut damaged = first.clone();
+    damaged.parse_goal = "module".into();
+    rejects(&damaged, "parse_goal differs");
+    let mut damaged = first.clone();
+    damaged.lowering.events.clear();
+    rejects(&damaged, "lowering event sequence");
+    let mut damaged = first.clone();
+    damaged.lowering.ir2_flow_proof_artifact.artifact_id.clear();
+    rejects(&damaged, "IR2 flow proof");
+    let mut damaged = first.clone();
+    damaged.policy_id = "other".into();
+    rejects(&damaged, "lowering event sequence");
+    let mut damaged = first.clone();
+    damaged.lowering.witnesses.clear();
+    rejects(&damaged, "one witness");
+    let mut damaged = first.clone();
+    damaged.lowering.witnesses.swap(1, 2);
+    rejects(&damaged, "ir1_to_ir2 witness");
+    let mut damaged = first.clone();
+    damaged.lowering.witnesses[1].invariant_checks[0].passed = false;
+    rejects(&damaged, "failed invariant");
+    let mut damaged = first.clone();
+    damaged.lowering.witnesses[2].invariant_checks.pop();
+    rejects(&damaged, "ir2_to_ir3 witness");
+    let mut damaged = first;
+    damaged.lowering.isomorphism_ledger[2].input_op_count += 1;
+    rejects(&damaged, "ir2_to_ir3 ledger");
 }
 
 #[test]

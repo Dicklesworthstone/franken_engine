@@ -7933,8 +7933,13 @@ impl InterpreterCore {
         let reg_end = self.register_window_live_end(reg_start, window_end);
         let saved_label_bytes = self
             .register_labels
-            .get(reg_start..reg_end)
-            .map(Self::estimate_label_vec_bytes)
+            .checked_range_memory_bytes(reg_start..reg_end)
+            .map(|dynamic_bytes| {
+                u64::try_from(reg_end - reg_start)
+                    .unwrap_or(u64::MAX)
+                    .saturating_mul(std::mem::size_of::<Label>() as u64)
+                    .saturating_add(dynamic_bytes)
+            })
             .ok_or_else(|| InterpreterError::TypeError {
                 expected: "parallel async register-label capacity".to_string(),
                 got: format!(
@@ -7979,7 +7984,8 @@ impl InterpreterCore {
         async_function.saved_register_base = self.register_base;
         async_function.phase = AsyncFunctionPhase::SuspendedAwait;
         async_function.saved_registers = self.registers[reg_start..reg_end].to_vec();
-        async_function.saved_register_labels = self.register_labels[reg_start..reg_end].to_vec();
+        async_function.saved_register_labels =
+            self.register_labels.to_vec_range(reg_start..reg_end);
 
         // Promise reactions resume through the promise returned by `.then()`.
         self.async_resumption_contexts.insert(
@@ -8198,15 +8204,15 @@ impl InterpreterCore {
         let mut previous_label_bytes = 0u64;
         let mut next_label_bytes = 0u64;
         let mut saved_labels = saved_register_labels.into_iter();
-        for slot in &mut self.register_labels[reg_start..window_end] {
+        for idx in reg_start..window_end {
             let label = saved_labels.next().unwrap_or(Label::Public);
             if !matches!(&label, Label::Public) {
                 self.all_register_labels_public = false;
             }
-            previous_label_bytes =
-                previous_label_bytes.saturating_add(Self::estimate_label_bytes(slot));
             next_label_bytes = next_label_bytes.saturating_add(Self::estimate_label_bytes(&label));
-            *slot = label;
+            let previous = self.register_labels.set(idx, label);
+            previous_label_bytes =
+                previous_label_bytes.saturating_add(Self::estimate_label_bytes(&previous));
         }
         self.adjust_register_labels_bytes(previous_label_bytes, next_label_bytes);
         let previous_register_bytes = previous_value_bytes.saturating_add(previous_label_bytes);
@@ -10912,7 +10918,7 @@ impl InterpreterCore {
         // files cleared throughout: they become the spare the next install
         // refills, instead of being truncated, reallocated and padded back
         // to full windows on every step (bd-9vouw.500).
-        let live = live_register_prefix_len(
+        let live = live_register_prefix_len_bitset(
             &self.registers,
             &self.register_labels,
             self.register_dirty_end,
@@ -10924,17 +10930,15 @@ impl InterpreterCore {
         let register_labels: Vec<Label> = if self.all_register_labels_public {
             vec![Label::Public; live.min(register_label_len)]
         } else {
-            self.register_labels[..live.min(register_label_len)]
-                .iter_mut()
-                .map(|label| std::mem::replace(label, Label::Public))
-                .collect()
+            self.register_labels
+                .take_prefix_as_vec(live.min(register_label_len))
         };
         let registers_value_bytes = self.registers_value_bytes.replace(Some(0));
         let register_labels_bytes = self.register_labels_bytes.replace(Some(0));
         let cleared_registers = std::mem::take(&mut self.registers.value);
-        let cleared_labels = std::mem::take(&mut self.register_labels);
+        self.register_labels.clear();
         self.all_register_labels_public = true;
-        self.keep_spare_register_files(cleared_registers, cleared_labels);
+        self.keep_spare_register_files(cleared_registers, vec![Label::Public; register_label_len]);
         let (call_stack, call_stack_derived_this_bindings) = self
             .call_stack
             .take_with_derived_this_bindings(&mut self.closures.cold_cells);
@@ -13594,6 +13598,24 @@ impl InterpreterCore {
                     quantum,
                     checkpoint_guard,
                 )
+            {
+                continue;
+            }
+
+            // [RC-1210-4A] Direct hoisted fast-call quantum over contiguous
+            // pre-allocated `Vec<TaggedVal>` stack for non-loop recursive calls
+            // (e.g., `fib(28)`) and deep closure call chains.
+            if self.all_register_labels_public
+                && self.profiling_data.is_none()
+                && self.state_capture_tick.is_none()
+                && self.pc_label_stack.is_empty()
+                && !self.gc_safe_point_due()
+                && let Some(program) = compact_tier1
+                && program
+                    .fast_ops_slice()
+                    .get(self.ip)
+                    .is_some_and(|op| op.opcode == compact_fast_paths::FastOpcode::Call)
+                && self.execute_hoisted_fast_call_quantum(module, program, checkpoint_guard)
             {
                 continue;
             }

@@ -1,0 +1,231 @@
+"""Run with python3 -m unittest scripts.tests.test_test262_real_corpus.
+
+Use a tiny local Git corpus for transport and measurement controls. Its scores
+are never published. The executable is the real franken_test262_runner.
+"""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[2]
+HELPER = ROOT / "scripts/lib/test262_pinned_tree.sh"
+DRIVER = ROOT / "scripts/run_test262_real_corpus_pass_rate.sh"
+CONFIG = Path("crates/franken-engine/tests")
+
+
+class Test262Corpus(unittest.TestCase):
+    def setUp(self):
+        self.base = Path(tempfile.mkdtemp(prefix="test262 corpus "))
+        self.suite = self.base / "shared suite"
+        self.suite.mkdir()
+        self.git("init", "--quiet", "--initial-branch=main")
+        tests = self.suite / "test/language"
+        tests.mkdir(parents=True)
+        for name, body in [("a.js", "1 + 1;"), ("b.js", "throw new Error();")]:
+            (tests / name).write_text(
+                "/*---\nesid: sec-scripts\ndescription: Check script outcome\nflags: [noStrict]\n---*/\n"
+                + body + "\n"
+            )
+        (tests / "ignored_FIXTURE.js").write_text("throw 1;")
+        (self.suite / "harness").mkdir()
+        for name in ("sta.js", "assert.js"):
+            (self.suite / "harness" / name).write_text("// local test helper\n")
+        (self.suite / ".gitignore").write_text("hidden.js\n")
+        self.git("add", "test", "harness", ".gitignore")
+        self.git("commit", "-qm", "reference")
+        self.pin = self.git("rev-parse", "HEAD")
+        config = self.base / CONFIG
+        config.mkdir(parents=True)
+        self.pins = config / "test262_conformance_pins.toml"
+        self.pins.write_text(
+            'schema_version = "franken-engine.test262-pin.v1"\nsource_repo = "local/test262"\n'
+            f'es_profile = "ES2020"\ntest262_commit = "{self.pin}"\n'
+        )
+        for name in ("test262_es2020_profile.toml", "test262_conformance_waivers.toml"):
+            shutil.copyfile(ROOT / CONFIG / name, config / name)
+        self.cache = self.base / "independent cache"
+        self.env = {**os.environ, "TEST262_PINNED_TREE": str(self.cache), "TEST262_FETCH": "0"}
+
+    def git(self, *args):
+        return subprocess.check_output(
+            ["git", "-c", "user.name=Test262", "-c", "user.email=test@example.invalid",
+             "-c", "commit.gpgsign=false", *args], cwd=self.suite, text=True
+        ).strip()
+
+    def resolve(self, ok=True):
+        proc = subprocess.run(
+            ["bash", "-euc", 'source "$1"; test262_pinned_tree "$2" "$3"',
+             "resolve", HELPER, self.suite, self.pins],
+            env=self.env, text=True, capture_output=True, timeout=30
+        )
+        self.assertEqual(proc.returncode == 0, ok, proc.stderr)
+        if not ok:
+            self.assertEqual(proc.stdout, "")
+        return proc
+
+    def test_historical_checkout_and_reuse_do_not_touch_shared_files(self):
+        path = self.suite / "test/language/a.js"
+        path.write_text("changed at head")
+        self.git("commit", "-qam", "later revision")
+        path.write_text("local edits")
+        head = self.git("rev-parse", "HEAD")
+        for _ in range(2):
+            self.assertEqual(Path(self.resolve().stdout.strip()), self.cache)
+            self.assertTrue((self.cache / ".git").is_dir())
+            self.assertIn("1 + 1", (self.cache / "test/language/a.js").read_text())
+            self.assertEqual(self.git("rev-parse", "HEAD"), head)
+            self.assertEqual(path.read_text(), "local edits")
+        cached = self.cache / "harness/assert.js"
+        cached.write_text("edited helper")
+        self.assertIn("modified", self.resolve(False).stderr)
+        self.assertEqual(cached.read_text(), "edited helper")
+
+    def test_pinned_head_must_have_visible_unchanged_files(self):
+        self.assertEqual(Path(self.resolve().stdout.strip()), self.suite)
+        for flag in ("skip-worktree", "assume-unchanged"):
+            self.git("update-index", "--" + flag, "test/language/a.js")
+            self.assertIn("hidden", self.resolve(False).stderr)
+            self.git("update-index", "--no-" + flag, "test/language/a.js")
+        (self.suite / "test/language/hidden.js").write_text("42;")
+        self.assertIn("hidden.js", self.resolve(False).stderr)
+
+    def test_duplicate_and_truncated_pins_are_rejected(self):
+        original = self.pins.read_text()
+        for invalid in [original * 2, original.replace(self.pin, self.pin[:-1]),
+                        original.replace(self.pin, self.pin + "f")]:
+            self.pins.write_text(invalid)
+            self.assertIn("one full", self.resolve(False).stderr)
+
+    def measure(self, sample="", runner=None, expected=0):
+        scripts = self.base / "scripts"
+        (scripts / "lib").mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(HELPER, scripts / "lib" / HELPER.name)
+        shutil.copyfile(DRIVER, scripts / DRIVER.name)
+        self.out = self.base / "full.json"
+        self.runs = self.base / "runs"
+        env = {**self.env, "TEST262_WORKER_COUNT": "1", "TEST262_ARTIFACT_ROOT": str(self.runs),
+               "TEST262_SAMPLE_COUNT": sample, "TEST262_OUT_ARTIFACT": str(self.out),
+               "TEST262_SUITE_PATH": str(self.suite),
+               "TEST262_RUNNER_BIN": str(runner or self.binary())}
+        proc = subprocess.run(["bash", scripts / DRIVER.name], cwd=self.base, env=env,
+                              text=True, capture_output=True, timeout=60)
+        self.assertEqual(proc.returncode, expected, proc.stderr)
+        return proc
+
+    def binary(self):
+        binary = Path(os.environ.get("TEST262_RUNNER_BIN", ROOT / "target/release/franken_test262_runner")).resolve()
+        self.assertTrue(os.access(binary, os.X_OK), f"executable required: {binary}")
+        return binary
+
+    def test_live_blocked_run_and_clean_prefix_keep_distinct_evidence(self):
+        proc = self.measure()
+        self.assertIn("FE-T262-1005", proc.stderr)
+        report = json.loads(self.out.read_bytes())
+        self.assertEqual((report["selected_files"], report["denominator"], report["passed"],
+                          report["failed"], report["blocked_failures"]), (2, 2, 1, 1, 1))
+        self.assertEqual(report["runner_sha256"], hashlib.sha256(self.binary().read_bytes()).hexdigest())
+        self.assertFalse(report["full_suite_claim_allowed"])
+        prior = self.out.read_bytes()
+        self.measure("1")
+        self.assertEqual(self.out.read_bytes(), prior)
+        sample, = self.runs.glob("*/test262_real_corpus_pass_rate_v1.json")
+        prefix = json.loads(sample.read_bytes())
+        self.assertEqual((prefix["selected_files"], prefix["denominator"], prefix["passed"]), (1, 1, 1))
+        self.assertEqual(prefix["blocked_failures"], 0)
+        self.assertFalse(prefix["full_suite_claim_allowed"])
+
+    def test_expired_and_semantic_waivers_are_not_release_evidence(self):
+        waivers = self.base / CONFIG / "test262_conformance_waivers.toml"
+        for reason, date, detail in [
+            ("host_hook_missing", "2024-01-01", "expired"),
+            ("not_yet_implemented", "2099-01-01", "NotYetImplemented"),
+            ("intentional_divergence", "2099-01-01", "IntentionalDivergence"),
+        ]:
+            with self.subTest(reason=reason):
+                waivers.write_text(
+                    'schema_version = "franken-engine.test262-waiver.v1"\n[[waiver]]\n'
+                    'test_id = "language/b.js"\nes2020_clause = "sec-scripts"\n'
+                    f'reason_code = "{reason}"\nexpiry_date = "{date}"\n'
+                    'tracking_bead = "bd-9vouw.4"\nreviewer = "local-control"\n'
+                )
+                proc = self.measure(expected=2)
+                self.assertIn(detail, proc.stderr)
+                self.assertFalse(self.out.exists())
+
+    def test_file_cap_expands_both_script_modes(self):
+        test = self.suite / "test/language/a.js"
+        test.write_text(test.read_text().replace("flags: [noStrict]", "flags: []"))
+        self.git("commit", "-qam", "exercise both modes")
+        self.pins.write_text(self.pins.read_text().replace(self.pin, self.git("rev-parse", "HEAD")))
+        self.measure("1")
+        sample, = self.runs.glob("*/test262_real_corpus_pass_rate_v1.json")
+        prefix = json.loads(sample.read_bytes())
+        self.assertEqual((prefix["selected_files"], prefix["denominator"], prefix["passed"]), (1, 2, 2))
+        path, = self.runs.glob("*/*/test262_case_execution.jsonl")
+        self.assertEqual({row["test_id"] for row in map(json.loads, path.read_text().splitlines())},
+                         {"language/a.js", "language/a.js#strict"})
+        self.assertFalse(self.out.exists())
+
+    def test_runner_rejects_the_wrong_exception_constructor(self):
+        test = self.suite / "test/language/b.js"
+        test.write_text(
+            "/*---\nesid: sec-scripts\nflags: [noStrict]\nnegative:\n"
+            "  phase: runtime\n  type: TypeError\n---*/\nthrow new RangeError();\n"
+        )
+        self.git("commit", "-qam", "wrong guest exception")
+        self.pins.write_text(self.pins.read_text().replace(self.pin, self.git("rev-parse", "HEAD")))
+        proc = self.measure()
+        self.assertIn("FE-T262-1005", proc.stderr)
+        path, = self.runs.glob("*/*/test262_case_execution.jsonl")
+        cases = {row["test_id"]:row for row in map(json.loads, path.read_text().splitlines())}
+        self.assertEqual(cases["language/b.js"]["outcome"], "fail")
+        self.assertIn("RangeError", cases["language/b.js"]["error_detail"])
+
+    def test_runner_error_and_mutated_real_outputs_cannot_publish(self):
+        # Alter only the output of a real run. Keep both process status and
+        # summary lines intact except for the explicit exit and count controls.
+        for mode in ("unexpected-exit", "wrong-count", "duplicate-id", "missing-case",
+                     "wrong-outcome", "wrong-input", "wrong-variant", "wrong-bytes"):
+            with self.subTest(mode=mode):
+                wrapper = self.base / ("alter-" + mode)
+                wrapper.write_text(
+                    "#!/usr/bin/env python3\nimport json, pathlib, subprocess, sys\n"
+                    f"mode = {mode!r}\n"
+                    f"proc = subprocess.run([{str(self.binary())!r}, *sys.argv[1:]], text=True, stdout=subprocess.PIPE)\n"
+                    "log = proc.stdout\n"
+                    "path = pathlib.Path(next(line.split('=', 1)[1] for line in log.splitlines() "
+                    "if line.startswith('test262 case_execution=')))\n"
+                    "rows = [json.loads(line) for line in path.read_text().splitlines()]\n"
+                    "if mode == 'wrong-count': log = log.replace('test262 passed=1', 'test262 passed=2')\n"
+                    "if mode == 'duplicate-id': rows.append(rows[0])\n"
+                    "if mode == 'missing-case': rows.pop()\n"
+                    "if mode == 'wrong-outcome': rows[0]['outcome'] = 'fail'\n"
+                    "if mode == 'wrong-bytes':\n"
+                    "    for row in rows:\n"
+                    "        row.update(harness_version='franken-engine.test262-live-harness.v2',\n"
+                    "                   variant='non_strict', original_source_sha256='0'*64, guest_source_sha256='0'*64)\n"
+                    "if mode in ('wrong-input', 'wrong-variant'):\n"
+                    "    new = 'language/x.js' if mode == 'wrong-input' else 'language/a.js#strict'\n"
+                    "    evidence = path.with_name('test262_evidence.jsonl')\n"
+                    "    evidence.write_text(evidence.read_text().replace('language/a.js', new))\n"
+                    "    rows[0]['test_id'] = new\n"
+                    "path.write_text(''.join(json.dumps(row) + '\\n' for row in rows))\n"
+                    "print(log, end='')\n"
+                    "sys.exit(9 if mode == 'unexpected-exit' else proc.returncode)\n"
+                )
+                wrapper.chmod(0o755)
+                proc = self.measure(runner=wrapper, expected=2)
+                self.assertIn("incomplete or inconsistent measurement", proc.stderr)
+                self.assertIn("test262 execution_mode=live_case_vectors", proc.stderr)
+                if mode == "wrong-variant":
+                    self.assertRegex(proc.stderr, r"unexpected \['language/a.js#strict'\]|wrong variant or source bytes")
+                if mode == "wrong-bytes":
+                    self.assertIn("wrong variant or source bytes for language/a.js", proc.stderr)
+                self.assertFalse(self.out.exists())

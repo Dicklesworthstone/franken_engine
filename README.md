@@ -245,16 +245,16 @@ The orchestrated extension path composes capability, security-epoch, evidence, a
 
 ### Code Surface At A Glance
 
-| Surface | Count / size (tracked HEAD, verified 2026-09-22) |
+| Surface | Count / size (tracked HEAD, verified 2026-12-12) |
 |---|---|
-| Source modules in `crates/franken-engine/src/` | 645 top-level `.rs` files / 631 `pub mod` declarations in `lib.rs` (`baseline_interpreter.rs` alone is ~0.6 MB / 20,050 LoC). The generated companion [`docs/ARCHITECTURE_INVENTORY.md`](./docs/ARCHITECTURE_INVENTORY.md) counts module files recursively (excluding `lib.rs` itself). |
-| Internal operator binaries in `crates/franken-engine/src/bin/` | 74 `.rs` files in total (6 of them are the release binaries listed above; 68 are internal operator tools) |
-| Integration tests in `crates/franken-engine/tests/` | 2,297 top-level `.rs` files (41 are RGC gate tests) |
+| Source modules in `crates/franken-engine/src/` | 645 top-level `.rs` files / 631 `pub mod` declarations in `lib.rs` (`baseline_interpreter.rs` alone is ~0.8 MB / 20,116 LoC). The generated companion [`docs/ARCHITECTURE_INVENTORY.md`](./docs/ARCHITECTURE_INVENTORY.md) counts module files recursively (excluding `lib.rs` itself). |
+| Internal operator binaries in `crates/franken-engine/src/bin/` | 74 `.rs` files in total (the 6 binary targets listed above and 68 other operator tools) |
+| Integration tests in `crates/franken-engine/tests/` | 2,298 top-level `.rs` files (41 are RGC gate tests) |
 | Operator gate scripts in `scripts/run_*.sh` | 297 (RGC, parser, and FRX families plus claim/evidence/build plumbing) |
 | Replay wrappers in `scripts/e2e/*_replay.sh` | 187 (some are exact `<gate>_replay.sh` partners to a `run_<gate>.sh`; the rest cover composite or sub-gate replay shapes) |
 | Architecture / contract docs in `docs/` | 739 top-level files (`*.md` + `*.json` contracts) plus `docs/architecture/`, `docs/adr/`, `docs/plans/`, `docs/planning/` (janitor-relocated root reports: `HASHER_AUDIT_FIXED_LAYOUT_MIGRATION.md`, `REVIEW_SUMMARY.md`), `docs/templates/`, `docs/operator-gates/` |
 | Impossible-by-default demos under `examples/` | 13 impossible-by-default *capabilities* across 24 numbered directories (`01_…` through `26_…`, with gaps at `08_…` and `10_…`). The 13 capabilities are the originally-scoped set; the remaining dirs cover live-runtime variants and integration smokes that sit alongside but are not themselves separate capability claims. |
-| Tracked beads in `.beads/issues.jsonl` | ≈5,152 records (open + closed); closed-bead history with reasons is the durable journal (historical session journals are not checked in) |
+| Tracked beads in `.beads/issues.jsonl` | ≈5,189 records (open + closed); closed-bead history with reasons is the durable journal (historical session journals are not checked in) |
 | Cargo fuzz harnesses | 33 across two trees: 17 in top-level `fuzz/fuzz_targets/` + 16 in `crates/franken-engine/fuzz/fuzz_targets/` |
 | Benchmark suites in `benchmarks/` | `macro/`, `micro/`, `runtime_comparison/` |
 
@@ -266,11 +266,11 @@ franken_engine/
 ├── AGENTS.md                        # Hard rules for AI coding agents
 ├── CHANGELOG.md                     # Synthesized 4-month history
 ├── crates/
-│   ├── franken-engine/              # Engine core: parser, IR, interpreter, orchestrator, 628 top-level modules
-│   │   ├── src/bin/frankenctl.rs    # Primary CLI (+ 67 internal operator binaries)
-│   │   ├── src/baseline_interpreter.rs   # Core VM (136,293 LoC)
+│   ├── franken-engine/              # Engine core: parser, IR, interpreter, orchestrator, 645 top-level Rust files
+│   │   ├── src/bin/frankenctl.rs    # Primary CLI (one of 74 engine binary targets)
+│   │   ├── src/baseline_interpreter.rs   # Core VM (20,116 LoC plus submodules)
 │   │   ├── benches/                 # comparative_node, comparative_bun, hot_paths
-│   │   └── tests/                   # 1,719 integration tests (41 RGC gate tests)
+│   │   └── tests/                   # 2,298 Rust integration test files (41 RGC gate tests)
 │   ├── franken-extension-host/      # Ed25519-signed extension manifests + capability model
 │   ├── franken-engine-test-support/ # Mock control-plane adapters + injection helpers
 │   ├── franken-engine-control-plane-integration-tests/ # Holds tests gated on test-support
@@ -278,9 +278,9 @@ franken_engine/
 │   ├── franken-core/                # Extracted runtime; included in workspace and standalone compileable
 │   ├── dp/                          # QQ-track secure-aggregation primitive (bd-cixqu.43.2)
 │   └── franken-engine-{deterministic-derive,deterministic-trait,fixed-layout-derive}/ # Derive/trait support crates
-├── docs/                            # Charters, contracts, audits, gate specs (737 top-level files + subdirs including docs/planning/)
+├── docs/                            # Charters, contracts, audits, gate specs (739 top-level Markdown and JSON files + subdirs including docs/planning/)
 ├── examples/                        # 13 impossible-by-default capabilities across 24 numbered demo dirs (01..26, gaps at 08/10) + live runtime examples
-├── scripts/                         # 296 run_*.sh gate runners + e2e/*_replay.sh wrappers
+├── scripts/                         # 297 run_*.sh gate runners + e2e/*_replay.sh wrappers
 ├── runbooks/                        # Incident-evidence collector + emergency rollback
 ├── fuzz/                            # cargo-fuzz harnesses (parser, ts_module_resolution, shadow_panel)
 ├── benchmarks/                      # Benchmark inputs and goldens
@@ -677,7 +677,7 @@ A recurring motif across every wave of the project: any time a content hash mixe
 - `strict` replay status (not `validate`-only)
 - complete evidence fields (no NULLs in required positions)
 
-Run: `./scripts/run_replay_coverage_metric_gate.sh ci`.
+Run `./scripts/run_replay_coverage_metric_gate.sh ci`. See [rechecking a captured inventory](#rechecking-a-captured-inventory) for the trust and executable requirements.
 
 The CLI surface for replay is `frankenctl replay run --mode strict|best-effort|validate --trace <path> [--compare-trace <path>]`. Without `--compare-trace`, it re-executes a captured run report; with that flag, it compares two nondeterminism traces. `strict` mode fails on divergence; the other modes report divergences for triage.
 
@@ -1093,7 +1093,7 @@ The clippy gate at `cargo clippy --all-targets -- -D warnings` is configured to 
 
 ## Internal Operator Binaries
 
-In addition to the six release binaries listed above, the `crates/franken-engine/src/bin/` directory ships 61 *internal* operator binaries that are built on demand for specific gates and audits. They are not in the release-binary list because they have narrower scope and stricter audience.
+In addition to the six binary targets listed above, the `crates/franken-engine/src/bin/` directory contains 68 other operator binaries that are built on demand for specific gates and audits. The [engine manifest](crates/franken-engine/Cargo.toml) lists the Cargo targets. The contents of an installation depend on the selected release archive.
 
 A partial inventory grouped by purpose:
 
@@ -1175,18 +1175,18 @@ The policy itself is a content-hashed object (`ObjectDomain::PolicyObject`) so a
 
 ### `test262_release_gate.rs`
 
-This is the *release-time* Test262 gate, separate from the runner (`test262_conformance_runner.rs`) and the harness (`test262_harness.rs`):
+For a conformance result, follow [`franken_test262_runner`](crates/franken-engine/src/bin/franken_test262_runner.rs) from the selected inputs to the release gate. The [operator example](#reproducing-a-test262-case) shows how to inspect a particular failure.
 
 | Module | Role |
 |---|---|
-| `test262_harness.rs` | The library-level harness that wraps a single Test262 case. |
-| `test262_conformance_runner.rs` | The orchestrator that runs a corpus of cases through the harness. |
-| `test262_release_gate.rs` | The release-time aggregator that decides whether the corpus passing rate (and the specific failing cases) satisfy the release contract. |
+| `test262_harness.rs` | Verifies the pinned checkout and converts frontmatter, helper Scripts and source into executable cases. |
+| `test262_conformance_runner.rs` | Measures execution coverage for the coverage frontier. Its negative cases can count any error, so these counts cannot establish conformance. |
+| `test262_release_gate.rs` | Classifies the observed cases under the profile, applies the waiver policy and decides whether the run blocks release. |
 | `conformance_harness.rs` | The cross-suite conformance harness that wraps Test262 alongside other conformance vectors. |
 | `conformance_catalog.rs` | The catalog of which vectors back which capability claims. |
 | `conformance_vector_gen.rs` | Vector generation for new conformance lanes. |
 
-The release gate is the load-bearing surface: a Test262 case can pass or fail in isolation, but releases require *the corpus* to meet a threshold AND the explicitly-allowlisted failing cases to be the only failures (no silent regressions). The April 2026 work that replaced fake test data with real JavaScript execution (`21b485a0`) and replaced hardcoded fake results with actual runner output (`d21262af`) is what made this gate trustworthy.
+One unwaived failure, timeout or crash blocks the run regardless of the pass percentage. With a previous high-water mark, a drop in the pass count also requires explicit acknowledgement. Acknowledging a drop leaves every failing case in force. The gate can judge only the observations it receives, so the corpus measurement separately checks which cases ran.
 
 The corpus snapshots themselves land under `crates/franken-engine/tests/artifacts/test262_release_gate/` with names like `collector-<pid>-<unix_ns>/test262-<sha>/`, anchored to the upstream Test262 commit they were collected against.
 
@@ -1216,7 +1216,7 @@ The 645 top-level source modules in `crates/franken-engine/src/` are unrelated a
 |---|---|
 | **Parser / Lexer** | `parser.rs`, `parser_arena.rs`, `parser_error_recovery.rs`, `parser_evidence_indexer.rs`, `parser_oracle.rs`, `parser_frontier_evidence.rs`, `simd_lexer.rs`, `parallel_parser.rs`, `jsx_tsx_parser.rs` |
 | **AST + Lowering** | `ast.rs` (~182 KB), `lowering_pipeline.rs`, `lowering_gap_inventory.rs`, `lowering_parity_evidence.rs`, `ir_contract.rs`, `static_semantics.rs`, `semantic_canonical_basis.rs` |
-| **Interpreter / VM** | `baseline_interpreter.rs` (~0.6 MB / 19,574 LoC + `baseline_interpreter/` submodules), `bytecode_vm.rs`, `execution_cell.rs`, `execution_orchestrator.rs`, `aot_entrygraph_compiler.rs`, `array_fast_lane.rs` |
+| **Interpreter / VM** | `baseline_interpreter.rs` (~0.8 MB / 20,116 LoC + `baseline_interpreter/` submodules), `bytecode_vm.rs`, `execution_cell.rs`, `execution_orchestrator.rs`, `aot_entrygraph_compiler.rs`, `array_fast_lane.rs` |
 | **Execution Profiles** | `runtime_decision_core.rs` and `regret_bounded_router.rs` (these own the `RuntimeProfile` routing; the `baseline_deterministic_profile` / `baseline_throughput_profile` / `adaptive_profile_router` identifiers are profile labels declared in `baseline_interpreter.rs`, not standalone modules), `js_runtime_lane.rs`, `wasm_runtime_lane.rs`, `hybrid_lane_router.rs` |
 | **Iterator / Generator / Async** | `iterator_protocol.rs`, `promise_model.rs`, `module_async_evaluation.rs` |
 | **Capability / Authority** | `capability.rs`, `capability_witness.rs`, `ambient_authority.rs`, `extension_lifecycle_manager.rs`, `extension_host_authority_guard.rs`, `native_addon_membrane.rs` |
@@ -1548,7 +1548,7 @@ curl -fsSL https://raw.githubusercontent.com/Dicklesworthstone/franken_engine/ma
 irm https://raw.githubusercontent.com/Dicklesworthstone/franken_engine/main/install.ps1 | iex
 ```
 
-The installers download a matching `frankenctl` release asset, verify its `SHA256` sidecar (and a cosign signature when present), and install to `~/.local/bin` (`%USERPROFILE%\.local\bin` on Windows). Published releases (`v0.1.0` / `v0.2.0`) include prebuilt binaries for **Linux x86_64**, **macOS Apple Silicon (arm64)**, and **Windows x86_64**; on other platforms the bash installer falls back to a standalone source build that requires no `/dp` checkout. Pass `--help` (bash) / `-EasyMode` (PowerShell adds the dir to PATH) for options.
+The installers download a matching `frankenctl` release asset, verify its `SHA256` sidecar (and a cosign signature when present), and install to `~/.local/bin` (`%USERPROFILE%\.local\bin` on Windows). Published releases (`v0.1.0` / `v0.2.0`) include prebuilt binaries for **Linux x86_64**, **macOS Apple Silicon (arm64)**, and **Windows x86_64**; on other platforms the bash installer falls back to a standalone source build that requires no `/dp` checkout. Pass `--help` (bash) / `-EasyMode` (PowerShell adds the dir to PATH) for options. For Test262, lockstep and release gates, see [Unix operator tools](#unix-operator-tools).
 
 ### Build from source
 
@@ -1697,7 +1697,7 @@ These seven cover binary checks, compile/run artifacts, strict replay, and diagn
 | `frankenctl react build --entry <path> --target ssr\|client\|hydration [--mode development\|production] [--out …] …` | Build a React target through the FRX pipeline. |
 | `frankenctl react doctor --catalog <path> [--summary] [--current-epoch …] [--min-severity …] [--target …] [--include-resolved] …` | Diagnose a React component catalog. |
 | `frankenctl react contract [--out …]` | Emit the React compile/build contract artifact. |
-| `frankenctl gates zero-placeholder --out-dir <dir> [--waivers <path>]` | Enforce release-time placeholder/mock/stub absence. |
+| `frankenctl gates zero-placeholder --scan-src <source-dir> --out-dir <dir> [--waivers <path>]` | Scan the specified production source tree for release-blocking placeholders. |
 | `frankenctl gates signature-drift --out-dir <dir> [--config <path>]` | Detect signature drift across release artifacts. |
 | `frankenctl gates compounding-red-team --out-dir <dir> [--config <path>]` | Run the compounding red-team regression gate. |
 | `frankenctl gates erasure-bandwidth --out-dir <dir> [--config <path>]` | Run the erasure-bandwidth verification gate. |
@@ -1705,10 +1705,10 @@ These seven cover binary checks, compile/run artifacts, strict replay, and diagn
 | `frankenctl reports lowering-gap [--out …]` | Emit lowering-gap inventory report. |
 | `frankenctl test test262 --out-dir <dir> [--suite-path <path>]` | Run the real Test262 conformance harness. |
 | `frankenctl test lockstep [--config …] [--out …]` | Run the lockstep differential harness. |
-| `frankenctl synth kernel-contract --out-dir <dir>` | Emit the kernel synthesis contract. |
-| `frankenctl synth law-mining [--out …]` | Run law-mining synthesis pass. |
+| `frankenctl synth kernel-contract --input <schemas.json> --out-dir <dir>` | Evaluate a JSON array of kernel schemas and emit the kernel synthesis contract. |
+| `frankenctl synth law-mining --input <fixture.json> [--out …]` | Mine candidates from supplied counterexamples or evidence entries. |
 | `frankenctl orchestrate context-refactor [--out …]` | Orchestrate a context refactor analysis. |
-| `frankenctl orchestrate tail-latency --out-dir <dir>` | Run the tail-latency orchestration analysis. |
+| `frankenctl orchestrate tail-latency --input <stages.json> --out-dir <dir>` | Run the tail-latency orchestration analysis on stage observations. |
 | `frankenctl runtime diagnostics --input <file> [--out-dir …] [--summary]` | Render structured runtime diagnostics. |
 
 ### Authority/Intake Analyzer (`check` / `onboard`)
@@ -2012,7 +2012,7 @@ The project ships a layered test stack; each layer answers a different question.
 | Layer | Where it lives | What it proves |
 |---|---|---|
 | **Lib unit tests** | `crates/franken-engine/src/**/*.rs` `#[cfg(test)]` modules | Per-module invariants where present. Test density varies materially by module; historical journals recorded 35,000+ lib tests landed by 2026-03-19 (journals not checked in; trust `git log`). |
-| **Integration tests** | `crates/franken-engine/tests/*.rs` (1,643 Rust files; 1,654 top-level files total) | Cross-module end-to-end paths. The `*_enrichment_integration.rs` files are deeper-coverage successors to the original `*_integration.rs` suites. |
+| **Integration tests** | `crates/franken-engine/tests/*.rs` (2,298 Rust files among 2,309 tracked top-level files) | Cross-module end-to-end paths. The `*_enrichment_integration.rs` files are deeper-coverage successors to the original `*_integration.rs` suites. |
 | **Control-plane integration tests** | `crates/franken-engine-control-plane-integration-tests/` | Tests that need `frankenengine-test-support` mock adapters, held in a sibling crate so the engine lib-test target doesn't drag them in. |
 | **RGC gate tests** | `crates/franken-engine/tests/rgc_*.rs` (41 files) | Each major RGC gate has a matching `cargo test` target plus a `scripts/run_*.sh` operator runner. |
 | **Test262 conformance** | `frankenctl test test262`, `crates/franken-engine/tests/test262_*` | Real Test262 conformance (since April 2026, when `21b485a0` replaced the hardcoded fake test data with real JS execution). |
@@ -2101,7 +2101,7 @@ Three additional discipline layers:
 - **Performance Regression Gate** (`scripts/run_rgc_performance_regression_gate.sh ci`) ranks culprit deltas, applies statistical significance and waiver policy, and emits a replayable `regression_report.json`.
 - **Benchmark Freshness Gate** (`scripts/run_*.sh` family, see `feature_parity_tracker.rs`) immediately downgrades stale claims and enforces sample floors.
 
-Today, hot-path workloads are real (`scripts/run_real_hot_path_proof.sh smoke` emits genuine `real_runtime_hot_paths` artifacts under rch). `FE-CLAIM-010` remains **TARGETED**: the preserved June bundle is a dirty-worktree, unweighted, asymmetric-lifecycle historical observation whose lock reproduces correctness rather than timings; it is not the plan's weighted denominator proof.
+Today, hot-path workloads are real (`scripts/run_real_hot_path_proof.sh smoke` emits genuine `real_runtime_hot_paths` artifacts under rch). `FE-CLAIM-010` remains **TARGETED**: the preserved June bundle is a dirty-worktree, unweighted, asymmetric-lifecycle historical observation whose lock reproduces correctness rather than timings; it is not the plan's weighted denominator proof. See [checking a benchmark score for publication](#checking-a-benchmark-score-for-publication).
 
 The benchmark surface is split across three categories:
 
@@ -2274,7 +2274,7 @@ The README's troubleshooting table captures the practical operator hits. For the
 
 ## Beads Workflow & Project Memory
 
-The project uses `br` (the Rust-port `beads_rust` tracker) instead of GitHub Issues for in-tree work. The full database is checked in at `.beads/issues.jsonl` (4,511 records; the SQLite mirror under `.beads/beads.db` is a derived cache).
+The project uses `br` (the Rust-port `beads_rust` tracker) instead of GitHub Issues for in-tree work. The full database is checked in at `.beads/issues.jsonl` (5,189 records). The SQLite mirror under `.beads/beads.db` is a derived cache.
 
 ### Why in-tree
 
@@ -2305,7 +2305,7 @@ The README and CHANGELOG are point-in-time documents; the live state of "what's 
 | **Active DEVIATIONs** | `AGENTS.md` (search `DEVIATION`) + the *Persistence Surface & Former DEVIATION* section | Currently zero: the typed-heavy persistence stores deviation was resolved 2026-05-21 (bd-cixqu.12.1 audit). |
 | **Live ready-work queue** | `br ready` (interactive) or `br list --format json --status ready` (script-friendly) | The set of beads whose ancestor chain is unblocked and which can be picked up by the next agent. Reflects current state of `.beads/beads.db`, not the synced `.beads/issues.jsonl`. |
 
-The checked-in `.beads/issues.jsonl` is the *closed-bead history* (currently ≈4,530 records) used by the claim-to-proof matrix and the CHANGELOG for owning-bead lookups. The live SQLite mirror at `.beads/beads.db` is where status transitions land first; the JSONL is the durable export.
+The checked-in `.beads/issues.jsonl` includes open work and the *closed-bead history* used by the claim-to-proof matrix and the CHANGELOG for owning-bead lookups. The live SQLite mirror at `.beads/beads.db` is where status transitions land first. The JSONL is the durable export.
 
 ### Project Memory Status
 
@@ -2529,7 +2529,7 @@ Project-specific jargon, defined once.
 | **Allowed state** | The claim-to-proof matrix's permitted wording state for a specific README/PLAN line range (`observed`, `target`, or `hypothesis`). Stronger wording is rejected by the gate. |
 | **Artifact bundle** | The timestamped directory a gate emits under `artifacts/<gate>/<timestamp>/`. The replay-shaped, self-describing record of what a gate run produced. |
 | **Authenticity hash** | A keyed-HMAC hash (`AuthenticityHash::compute_keyed`) used where content binding alone is insufficient (for example, binding a decision receipt to the originating runtime's persistent identity). |
-| **Baseline interpreter** | The native Rust IR3 dispatch loop in `baseline_interpreter.rs` (~5.3 MB, 132,181 LoC). The runtime's load-bearing VM. |
+| **Baseline interpreter** | The native Rust IR3 dispatch loop in `baseline_interpreter.rs` (~0.8 MB, 20,116 LoC) and its submodules. The runtime's load-bearing VM. |
 | **Bead** | A unit of work in `br` (the Rust beads tracker). Identified as `bd-<base36>` with `.N` children for sub-tasks. Stored in `.beads/issues.jsonl`. |
 | **`br`** | `beads_rust` CLI; the in-tree task tracker. Closes via `br close <id> --reason "..."`. |
 | **Charter** | `docs/RUNTIME_CHARTER.md`, the non-negotiable governance contract for this repo. |
@@ -2777,6 +2777,10 @@ A bundle directory carries `manifest.json` (sha256-indexed artifacts + `bundle_i
 
 The capstone gate is `./scripts/run_dw_differential_oracle.sh ci` (replay: `./scripts/e2e/dw_differential_oracle_replay.sh bundle`); a runnable demo is [`examples/23_differential_oracle/demo.sh`](./examples/23_differential_oracle/demo.sh).
 
+For a worked example, [compare JavaScript results across four runtimes](#comparing-javascript-results-across-four-runtimes).
+The exercise uses five observations of signed zero to distinguish a
+formatting difference from a numerical error.
+
 ---
 
 ## Conformance Frontier (ranked coverage gaps)
@@ -2815,8 +2819,13 @@ The capstone gate is `./scripts/run_dw_conformance_frontier.sh ci` (replay: `./s
 Auditors, security reviewers, and downstream `/dp/franken_node` staging workflows can inspect claim rows, offline proof bundles, and E8 non-use certificate scenarios without mutating repository state or auto-running heavy replay jobs:
 
 ```bash
-# Explain a claim-to-proof matrix row against preserved evidence and Beads state
-./target/release/frankenctl claims explain FE-CLAIM-006 --matrix docs/claim_to_proof_matrix_v1.json --beads-jsonl .beads/issues.jsonl --format json
+# On the verification host, retain the printed drift_sha256 and revision separately.
+python3 scripts/check_evidence_drift.py --json artifacts/claim-drift.json
+
+# Supply those trusted values as DRIFT_SHA256 and VERIFIED_REVISION to the offline reader.
+./target/release/frankenctl claims explain FE-CLAIM-006 --matrix docs/claim_to_proof_matrix_v1.json \
+  --beads-jsonl .beads/issues.jsonl --format json --drift-report artifacts/claim-drift.json \
+  --expected-drift-sha256 "$DRIFT_SHA256" --expected-revision "$VERIFIED_REVISION"
 
 # Doctor an offline proof or certificate bundle
 python3 scripts/external_trust_artifact_bundle_doctor.py --bundle scripts/testdata/e8_non_use_certificate_scenario_report/certified_bundle --pretty
@@ -2829,7 +2838,2008 @@ python3 scripts/external_trust_no_mock_auditor_drill.py --mode fixture --out-dir
 python3 scripts/check_external_trust_auditor_drill_truth_gate.py --drill-dir /tmp/external_trust_drill
 ```
 
-These commands are advisory proof-readers: they do not establish runtime or certificate soundness, do not execute replay runs, and do not promote claims from transport-only evidence. Normative receipt schemas and reason codes live in [`docs/EXTERNAL_TRUST_ARTIFACT_UX_CONTRACT_V1.md`](./docs/EXTERNAL_TRUST_ARTIFACT_UX_CONTRACT_V1.md), operator triage steps (including validation transport blocker states) live in [`runbooks/external_trust_artifact_ux.md`](./runbooks/external_trust_artifact_ux.md), and documentation wording is checked by `python3 scripts/check_external_trust_docs_truth_gate.py`.
+The report covers the verification host at the recorded revision. Copy the matrix, source references, evidence directories and report together for offline use. A missing pin, changed input, unavailable history or stale source or toolchain blocks support for observed charter claims. The explainer never runs a verification command. A clean report still requires valid artifacts, current timestamps and matching Beads state.
+
+These advisory readers do not establish runtime or certificate soundness, execute replay runs or promote claims from transport-only evidence. Normative receipt schemas and reason codes live in [`docs/EXTERNAL_TRUST_ARTIFACT_UX_CONTRACT_V1.md`](./docs/EXTERNAL_TRUST_ARTIFACT_UX_CONTRACT_V1.md), operator triage steps (including validation transport blocker states) live in [`runbooks/external_trust_artifact_ux.md`](./runbooks/external_trust_artifact_ux.md), and documentation wording is checked by `python3 scripts/check_external_trust_docs_truth_gate.py`.
+
+---
+
+## Operator verification commands
+
+To inspect a compiled program, [follow a console call through the compiler](#following-a-console-call-through-the-compiler).
+To move between recorded events or inspect a captured interpreter state,
+see [Navigating a trace with the replay debugger](#navigating-a-trace-with-the-replay-debugger).
+
+### Unix operator tools
+
+For the operator tools on Unix, use `bash install.sh --method source --ref main --verify`.
+The installer selects the CLI and four helpers from one Cargo build. A full
+offline archive can also supply those binaries together with the relative
+paths in `OPERATOR_DATA` in [install.sh](install.sh). The installer stages
+each set in a private directory and switches the `frankenctl` symlink after
+verification. Older CLI-only archives still install the CLI alone.
+
+The packaged Test262 default executes six pinned case vectors. Supply
+`--suite-path` for a Test262 checkout. Lockstep needs Node and Bun on
+`PATH`. To use the packaged parser catalog from another directory, run
+
+```bash
+operator_dir="$(dirname "$(realpath "$(command -v frankenctl)")")"
+frankenctl reports parser-oracle \
+  --fixture-catalog "$operator_dir/crates/franken-engine/tests/fixtures/parser_phase0_semantic_fixtures.json" \
+  --out parser-report.json
+```
+
+### Reproducing a Test262 case
+
+Suppose a test expects a runtime `TypeError`. A helper throws that exact
+error before the test starts. Matching the constructor alone would give
+the engine credit for code it never ran. The case log distinguishes
+setup, parse, resolution and runtime failures so you can locate the first
+failure before investigating the JavaScript operation under test.
+
+From the source checkout, use Bash, Git, Python 3.11 or later and the
+release build of `franken_test262_runner`. This example requests ten files
+and then runs one strict variant of a Boolean addition test separately.
+The test exercises numeric addition with primitive and boxed Booleans.
+
+```bash
+source scripts/lib/test262_pinned_tree.sh
+pins=crates/franken-engine/tests/test262_conformance_pins.toml
+suite="$(TEST262_FETCH=1 test262_pinned_tree "${TEST262_SUITE_PATH:-/data/projects/test262_corpus}" "$pins")" || exit 2
+TEST262_SUITE_PATH="$suite" TEST262_SAMPLE_COUNT=10 bash scripts/run_test262_real_corpus_pass_rate.sh
+
+out="$(mktemp -d)" || exit 2
+target/release/franken_test262_runner --suite-path "$suite" \
+  --single-test-id 'language/expressions/addition/S11.6.1_A3.1_T1.1.js#strict' \
+  --output-root "$out"
+```
+
+`TEST262_FETCH=1` permits fetching the exact commit from tc39 into an
+independent cache. For offline use, omit that assignment and set
+`TEST262_SUITE_PATH` to a standalone checkout containing the commit.
+The resolver can populate its cache from local Git objects without moving
+the supplied checkout. A matching HEAD alone cannot establish coverage.
+Git can report a clean status while sparse checkout leaves thousands of
+tests absent. The resolver checks the index flags and rejects modified or
+extra inputs under `test/` and `harness/`, including ignored files.
+
+#### From a filename to a result
+
+1. The [profile](crates/franken-engine/tests/test262_es2020_profile.toml)
+   selects paths. The harness excludes filenames containing `_FIXTURE`,
+   sorts the paths and applies the file cap. A small prefix tends to
+   concentrate on a single group of built-ins.
+2. An ordinary Script produces two cases. The unmodified case keeps its
+   path and the strict case appends `#strict` to the ID. A file marked
+   `onlyStrict`, `noStrict`, `module` or `raw` keeps a single unsuffixed ID.
+   Read the `variant` field before inferring strictness from a filename.
+3. For an ordinary positive case, the host bindings, `assert.js`, `sta.js`
+   and declared helpers run as separate Scripts in the guest's fresh
+   realm. Byte lengths in the vector delimit each helper even when its
+   text contains multibyte characters or lacks a final newline. The guest
+   can call a helper, but its own hoisted functions are invisible during
+   setup. A strict directive on the guest applies only to the guest.
+4. Raw inputs bypass the helpers. Parse and early negatives go through
+   frontend validation without running the body. A negative case must
+   match both the expected phase and the exception constructor. Async
+   cases require one successful `$DONE` after accounting for queued jobs.
+
+For example, one ordinary Script and one module give two selected files
+and three executions. If both Script variants pass and the module has an
+eligible waiver, the score is still `floor(2 × 1,000,000 / 3) = 666666`
+millionths. The waiver explains why the module does not block the run.
+It contributes no pass.
+
+#### Reading the run directory
+
+The measurement script prints the directory under
+`artifacts/test262_real_corpus/`. Start with `runner.log`, then join
+`test262_case_execution.jsonl` to `test262_evidence.jsonl` by `test_id`.
+The evidence file starts with a summary and orders its case rows by ID.
+The execution file records the expectation, observation, any applicable
+waiver's tracking bead and the command to reproduce that variant. Run
+the command from the original directory so relative paths resolve the
+same way. It uses a fresh output directory and the same runner path.
+For suite inputs, compare `original_source_sha256` with the file on disk.
+The `guest_source_sha256` digest covers the guest text before parsing,
+including any inserted strict directive and excluding the helpers.
+Reduced vectors can omit the upstream digest.
+Keep the directory path as well as the run ID. The ID depends on the
+pin, profile, waivers and date, so several selections can share it.
+
+The runner returns a failure status when the release gate blocks. The
+measurement script can still succeed if the case records account for
+every selected variant and explain the block. Check `blocked_failures`
+in the report. An incomplete run or inconsistent evidence yields exit
+code 2 and leaves the previous measurement intact.
+
+Samples keep `test262_real_corpus_pass_rate_v1.json` in their own run
+directory. With no file cap, the destination defaults to
+`docs/test262_real_corpus_pass_rate_v1.json`. Set `TEST262_OUT_ARTIFACT`
+to a scratch path to compare a full profile run with that measurement.
+The profile selects directories that also contain newer language features,
+and isolated realms through `$262.createRealm` remain unsupported. Even an
+uncapped profile run leaves `full_suite_claim_allowed` false.
+
+### How the installed CLI finds its inputs
+
+The Unix install keeps the executable, helper programs and data files
+together. Resolving the public symlink gives the directory for one build.
+That matters when a shell launches a check from an extension's directory,
+where a relative path such as `scripts/lockstep_runtime_adapter_bun.mjs`
+could point at the extension's own code.
+
+| Operator command | Helper under `libexec/` | Inputs that determine the result |
+|---|---|---|
+| `test test262` | `franken_test262_runner` | Suite pins, profile, waivers and case vectors, or the selected suite path |
+| `test lockstep` | `franken_lockstep_runner` | Parser catalog, normalization rules, runtime specifications and compile-only adapters |
+| `gates signature-drift` | `franken_signature_drift_gate` | The helper's evidence specimens and expected signatures |
+| `gates zero-placeholder` | `franken_zero_placeholder_gate` | An explicit source directory supplied with `--scan-src` |
+
+The launcher checks the selected helper's digest. For Test262 and lockstep
+it also reads `resources.sha256` and checks the listed resources. This
+catches a mixed install, such as a runner paired with a fixture from
+another build. Those local checks depend on a trusted installation.
+Someone who can replace the helper and its digest can change both.
+
+The default lockstep launcher resolves a relative report path against
+the caller's directory before switching to the installed directory to
+find the adapters. A caller supplying `--runtime-specs` controls the
+adapter paths instead. A relative path in that configuration is resolved
+from the caller's directory. Keep both the configuration and the adapters
+when reproducing such a run.
+
+### Rechecking a captured inventory
+
+Run `./scripts/run_replay_coverage_metric_gate.sh ci` with a trusted
+`target/release/frankenctl` or set `FRANKENCTL_BIN` to its path. This captures
+an allowed file read, a denied write and a guardplane escalation, then repeats
+strict replay with a wrong trust pin for the read as a negative control.
+Keep the printed inventory SHA-256 separately from the evidence directory.
+To recheck the same captures with the same executable and checkout revision, run
+
+```bash
+REPLAY_COVERAGE_INVENTORY_SHA256="$retained_sha256" \
+  ./scripts/run_replay_coverage_metric_gate.sh pass "$run_dir/live/inventory.json"
+```
+
+Only use a digest retained from a trusted capture. A digest supplied alongside
+an untrusted report cannot establish who produced it.
+
+The [file read walkthrough](#replaying-a-read-after-the-input-file-changes)
+shows which bytes the guest receives when the file on disk differs from
+the original input. It also shows how to check a denied write and a
+guardplane interruption in the same inventory.
+
+### Checking a benchmark score for publication
+
+`frankenctl benchmark verify` checks the calculator's result, including a
+correctly scored loss. For a publication decision, run
+`FE_CLAIM_010_SCORE_PATH=/path/to/score.json ./scripts/run_fe_claim_010_promotion_gate.sh ci`.
+Keep the original input, score and sibling `score.bundle` together. Use the same
+environment with `verify <promotion_decision.json>` to recompute the decision.
+The gate checks the [15 required workloads](docs/extension_heavy_workload_matrix_v1.json)
+and [expected behavior](docs/extension_heavy_golden_outputs_v1.json) on both baselines.
+Its [verifier](scripts/verify_section14_score.py) also requires the original
+`section_14` measurements and an independently trusted Ed25519 public key
+(`FE_CLAIM_010_PUBLIC_KEY_HEX`, with Python `cryptography`). The detached
+`repro.lock.sig` covers the bytes `FE-CLAIM-010/v1` followed by a zero byte and
+the raw SHA-256 digests of the lock and the original input, in that order.
+The calculator alone does not produce this signed measurement evidence.
+
+---
+
+## Inside a compact call frame
+
+Consider a recursive function whose arguments and intermediate results
+are small numbers. Every call needs space for its live values. Carrying
+the full Rust representation of every possible JavaScript value through
+those calls makes a numeric loop pay for cases it never encounters.
+
+FrankenEngine's [compact interpreter](crates/franken-engine/src/baseline_interpreter/compact_fast_paths.rs)
+can run eligible calls on a reusable, contiguous stack of eight-byte
+slots. Frame metadata records the caller's stack position, the destination
+in the ordinary register file and the width of the frame. A run of 256
+slots occupies 2,048 bytes of value storage. The frame descriptors,
+capacity held in reserve, labels and referenced heap objects cost extra.
+
+### How eight bytes can represent a number or a reference
+
+[`TaggedVal`](crates/franken-engine/src/baseline_interpreter/tagged_val.rs)
+uses a technique called NaN boxing. IEEE 754 has many bit patterns for
+a floating-point NaN. The numeric constructor chooses one canonical NaN,
+`0x7FF8_0000_0000_0000`, leaving a range of other patterns available to
+identify non-floating values. Ordinary finite doubles, infinities and
+signed zeros can retain their floating-point representation.
+
+| High 16 bits | Interpretation | Example |
+|---|---|---|
+| Below `0xFFF8` | Floating-point encoding for values admitted by the constructor | Negative zero has bits `0x8000_0000_0000_0000` |
+| `0xFFF8` | A 16-bit subtag and a 32-bit payload | The small integer 42 is `0xFFF8_0000_0000_002A` |
+| `0xFFF9` through `0xFFFF` | Zero to six ASCII bytes, with length in the prefix | The two-byte string `OK` is `0xFFFB_0000_0000_4B4F` |
+
+For `OK`, subtracting `0xFFF9` from `0xFFFB` gives length two. Reading
+the payload from its least significant byte gives `0x4F` then `0x4B`.
+Encoding the length separately also distinguishes an empty string from
+a string containing a zero byte.
+
+The subtag distinguishes an object index from a function index with the
+same numeric payload. Storing an index lets the interpreter look up the
+value through the appropriate Rust data structure without packing a
+machine pointer into the word. The general conversion can use an arena
+for longer strings and a side table for values such as accessors.
+
+There is a stricter condition for entering a fast call. The scalar
+conversion must be able to carry the argument through the call and back.
+It declines strings, BigInts and accessors on that path, even though the
+general encoding has ways to store them. It also declines an incoming
+floating-point NaN with a noncanonical payload when preserving that
+payload matters. Use the projected JavaScript value for evidence. Raw
+stack words can contain indices meaningful only inside one interpreter.
+
+### Two arithmetic mistakes a final sum can expose
+
+A signed 32-bit integer can hold 2,147,483,647. Adding one must yield
+2,147,483,648, which a double represents exactly. The numeric helper
+tries checked integer addition and promotes on overflow. A second edge
+case occurs when a negative number is multiplied by zero. Returning an
+integer zero would lose the sign. JavaScript makes the difference visible
+through the reciprocal.
+
+This probe crosses the integer boundary, then adds seven only if negative
+zero survived. Run it from the repository root with Bash, `jq` and Python 3.
+
+```bash
+set -euo pipefail
+probe="$(mktemp -d)"
+printf 'Probe directory %s\n' "$probe"
+cat >> "$probe/numbers.js" <<'JS'
+function step(x, n) {
+  if (n === 0) return x;
+  return step(x + 1, n - 1);
+}
+function timesZero(x) { return x * 0; }
+const big = step(2147483646, 2);
+const sign = 1 / timesZero(-1);
+big + (sign === -Infinity ? 7 : 0);
+JS
+
+./target/release/frankenctl run --input "$probe/numbers.js" --extension-id numeric-probe \
+  --out "$probe/default.json" | jq '{execution_value, instructions_executed}'
+./target/release/frankenctl run --input "$probe/numbers.js" --extension-id numeric-probe \
+  --safe-mode --out "$probe/safe.json" | jq '{execution_value, instructions_executed}'
+
+python3 - "$probe" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+def observation(path):
+    try:
+        report = json.loads(path.read_bytes())
+    except (OSError, ValueError) as error:
+        raise SystemExit(f"cannot read {path.name} ({error})") from error
+    transcript = report["replay_input"]["randomness_transcript"]
+    witness = transcript["deterministic_witness"]
+    steps = report["instructions_executed"]
+    if report["execution_value"] != "2147483655":
+        raise SystemExit(f"unexpected arithmetic in {path.name}")
+    if type(steps) is not int or steps <= 0 or type(witness["digest"]) is not int:
+        raise SystemExit(f"incomplete execution record in {path.name}")
+    return steps, witness
+
+root = Path(sys.argv[1])
+normal = observation(root / "default.json")
+safe = observation(root / "safe.json")
+if normal != safe:
+    raise SystemExit("instruction count or deterministic witness differs")
+print(normal)
+PY
+```
+
+The expected value is `2147483655`. A value of `2147483648` means the
+addition reached the right magnitude but the reciprocal test failed.
+The comparison also reads the deterministic witness as an integer.
+Converting a 64-bit digest to a double can discard low bits and hide a
+difference. The test deliberately leaves the absolute instruction count
+open so that it compares the two executions of the same build.
+
+Matching these observations is a useful semantic check. It cannot tell
+you which internal optimization ran. A short function may execute in
+the ordinary interpreter in both modes. The [stack integration tests](crates/franken-engine/tests/taggedval_stack_e2e.rs)
+also exercise recursive calls, closures, exceptions, dynamic labels and
+stack limits.
+
+### How a call returns to the ordinary interpreter
+
+The fast path needs a place to stop as much as it needs a way to enter.
+Pending exceptions, non-public register labels, cancellation and hooks
+that require instruction-by-instruction observation can prevent entry.
+A budgeted call hook can specify how many neutral calls remain before
+the next sample. The interpreter counts the calls it consumes and
+returns control at the sampling boundary. A hook that allows no such
+batching can require observation of each call.
+
+If execution must leave midway through recursion, restarting from the
+outermost call would duplicate work and alter the instruction budget.
+Instead, the interpreter converts live slots back into their physical
+register ranges, reconstructs the pending call frames and resumes at the
+saved instruction position. It clears the compact stack for reuse.
+This is why a comparison should include the execution count and witness
+as well as the final number.
+
+### Where information-flow labels live
+
+Each register has a bit in a separate array of 64-bit words. A clear
+bit means `Public`. A set bit identifies a register whose full label
+lives in a sparse ordered map. The label therefore stays independent of
+the payload. Two registers can contain the same integer and carry
+different restrictions.
+
+For register `i`, the word index is `i >> 6` and the bit index is
+`i & 63`. Registers 63 and 64 sit in different words. Clearing a frame
+that covers exactly those two slots must leave registers 62 and 65
+untouched. Masking the first and last words protects the neighboring
+frames. The sparse map retains the actual labels for the remaining set
+bits.
+
+When the sparse map is empty, the interpreter can answer the all-public
+question in constant time. Otherwise a range check can inspect one word
+per 64 slots, plus the partially covered endpoints. A frame with 1,024
+registers needs 16 words, or 128 bytes, for those bits before accounting
+for the map and its entries.
+
+---
+
+## Reviewing a package before granting it authority
+
+A library supplies the title shown above a report. One version ships the
+title as a constant. Another reads it from a file. Both could display
+exactly the same string, but the second one needs a way to ask the host
+for data. A test that compares rendered titles would miss that distinction.
+
+FrankenEngine can inspect the difference without evaluating either version.
+Three commands give the reviewer different views of the same code.
+
+| Review question | Command | Start with |
+|---|---|---|
+| Which expression needs permission, and does this policy grant it? | `check` | `required_capabilities`, `capability_policy`, `findings` |
+| Which files can the entry reach, and what would they need together? | `onboard` | `manifest_proposal`, `capability_profile_proposal`, `completeness_notes` |
+| What would accepting this update add or remove? | `diff-behavior` | `capability_delta`, `ifc_delta`, `boundary_delta`, `severity_rationale` |
+
+### Two versions with the same entry point
+
+Run the following blocks in one Bash session from the repository root.
+They use `jq` and a release build of `frankenctl`. The two package
+directories have identical `index.js` files. Only the implementation
+of `label.js` differs. Leave `label.txt` absent throughout the exercise.
+
+```bash
+set -euo pipefail
+review="$(mktemp -d)"
+printf 'Review directory %s\n' "$review"
+mkdir "$review/base" "$review/candidate"
+for pkg in base candidate; do
+  printf '%s\n' 'import { label } from "./label.js";' 'export const title = label;' \
+    >> "$review/$pkg/index.js"
+done
+printf '%s\n' 'export const label = "demo";' >> "$review/base/label.js"
+printf '%s\n' 'export const label = hostcall<"fs_read">("label.txt");' \
+  >> "$review/candidate/label.js"
+```
+
+The angle brackets on `hostcall<"fs_read">` give the lowering pass a
+specific operation to resolve. The [authority analyzer](crates/franken-engine/src/authority_footprint.rs)
+collects capability requirements from lowered operations and associates
+them with source spans. The file checker then compares the requirements
+with the selected policy. This is why a report can be both completely
+analyzed and denied by policy.
+
+```bash
+check_status=0
+./target/release/frankenctl check "$review/candidate/label.js" --goal module \
+  --format json --out "$review/file" |
+  jq '{analysis_completeness, required_capabilities,
+       policy: .capability_policy.policy_id, findings}' || check_status=$?
+
+test "$check_status" -eq 1
+jq -e '.analysis_completeness == "complete" and
+       any(.findings[]; .error_code == "FE-CAP-0004" and
+           .accessor == "fs_read" and .location.start_line == 1)' \
+  "$review/file/run_manifest.json"
+```
+
+The default policy does not grant `FsRead`. The diagnostic points at
+line 1, column 22, where the call begins. There is no reason to create a
+file or grant access to the filesystem to investigate this finding. The
+first design question is whether the caller could pass the title as a
+value, keeping file selection and access in the host.
+
+### Follow the import to its source
+
+```bash
+./target/release/frankenctl onboard "$review/candidate/index.js" --goal module \
+  --format json --out "$review/package" |
+  jq '{completeness, manifest_proposal,
+       requirements: .capability_profile_proposal.capabilities}'
+
+jq -e '.completeness == "complete" and
+       .manifest_proposal.modules == ["index.js", "label.js"] and
+       any(.capability_profile_proposal.capabilities[];
+           .capability_tag == "fs_read" and .sites[0].module == "label.js")' \
+  "$review/package/run_manifest.json"
+```
+
+Here `onboard` exits zero even though `check` returned one. The package
+command can build a complete proposal with no denied ambient access or
+flow findings. The proposal includes both `module.import` and `fs_read`.
+It grants neither. The file command applied a particular policy to the
+read operation. Keep both reports if the reviewer needs to justify the
+scope of a grant.
+
+The [intake implementation](crates/franken-engine/src/package_intake.rs)
+separates file discovery, reachability and authority analysis.
+
+1. **Discover candidate modules.** The directory walk uses sorted entries,
+   skips dot entries, symbolic links and `node_modules`, and collects up
+   to 1,024 source files. A truncated walk appears in the coverage notes.
+   Discovery makes a source available for resolution. A test file lying
+   next to `index.js` does not automatically acquire a place in its graph.
+2. **Walk from the entry.** A first-in, first-out queue holds modules to
+   visit. A visited set stops cycles and repeated visits to a shared
+   dependency. For each local import the resolver tries Native, NodeCompat
+   and BunCompat and follows every distinct target that resolves. These
+   are resolver modes inside FrankenEngine. No external runtime is needed.
+3. **Aggregate the reachable sites.** An ordered map groups requirements
+   by capability tag. An ordered set retains distinct sites for each tag.
+   If two files both read data, the proposal needs one `fs_read` entry
+   with evidence from both files. That lets a reviewer see where the
+   grant would be used without counting one permission twice.
+
+### Count import paths and call sites separately
+
+Consider a package with two ways to reach the same file. Each branch
+uses a shared label, and the label module contains one read expression.
+
+```text
+              index.js
+              /      \
+          left.js   right.js
+              \      /
+              label.js     fs_read
+```
+
+There are four reachable files, four local import edges, two importers
+of `label.js` and one source site requiring `fs_read`. You can check
+each count against the package report.
+
+```bash
+mkdir "$review/shared"
+printf '%s\n' 'import { left } from "./left.js";' 'import { right } from "./right.js";' \
+  'export const both = [left, right];' >> "$review/shared/index.js"
+for side in left right; do
+  printf '%s\n' 'import { label } from "./label.js";' "export const $side = label;" \
+    >> "$review/shared/$side.js"
+done
+printf '%s\n' 'export const label = hostcall<"fs_read">("label.txt");' \
+  >> "$review/shared/label.js"
+
+./target/release/frankenctl onboard "$review/shared/index.js" --goal module \
+  --format json --out "$review/shared-report" |
+  jq -e '(.manifest_proposal.module_count == 4) and
+         ([.module_resolution_report.edges[] | select(.specifier == "./label.js")]
+          | length == 2) and
+         ([.capability_profile_proposal.capabilities[] |
+           select(.capability_tag == "fs_read") | .sites[].module] == ["label.js"])'
+```
+
+The queue starts with `index.js`. Processing it makes both branches
+reachable. Each branch contributes an edge to `label.js`. The visited
+set prevents a second traversal of its outgoing edges. The same rule
+terminates a cycle when a later import points back to an earlier file.
+
+For a graph with `V` reachable modules and `E` recorded local import
+edges, the walk expands at most `V` modules and submits three resolution
+requests per local edge. That is a count of resolver calls. A single
+request may probe several filenames, and the initial directory walk
+can discover files that are never reached. Neither an edge count nor
+a count of source sites predicts how many reads a running program will
+perform. One call inside a loop can be enough to exhaust an I/O budget.
+
+The graph includes static imports, supported re-exports and selected
+top-level `require` calls with literal specifiers. A computed argument
+in one of those calls leaves the intake bounded. A loader invoked through
+an alias or inside a function can escape this extraction entirely.
+Check the code that constructs module names before treating a short
+dependency list as evidence about runtime loading.
+
+### Compare the proposed grant sets
+
+Use stable labels for the two inputs. The labels also become part of the
+reports, so a name such as `candidate` is easier to reproduce than a
+random temporary directory.
+
+```bash
+diff_status=0
+./target/release/frankenctl diff-behavior \
+  "$review/base/index.js" "$review/candidate/index.js" \
+  --before-label base --after-label candidate --format json --out "$review/diff" |
+  jq '{severity, delta_count, capability_delta, boundary_delta}' || diff_status=$?
+
+test "$diff_status" -eq 1
+jq -e '.before.completeness == "complete" and .after.completeness == "complete" and
+       .severity == "medium" and .delta_count == 1 and
+       [.capability_delta.added[].capability_tag] == ["fs_read"] and
+       [.capability_delta.unchanged[].capability_tag] == ["module.import"]' \
+  "$review/diff/behavior_diff_report.json"
+```
+
+Call the base set of tags `A` and the candidate set `B`. The
+[comparison](crates/franken-engine/src/behavioral_diff.rs) reports the
+set differences in both directions and the intersection.
+
+| Operation | Tags in this example | What to inspect |
+|---|---|---|
+| `B ∖ A` | `fs_read` | The candidate site `label.js@L1:22` |
+| `A ∖ B` | Empty | Grants that could be retired if no other code needs them |
+| `A ∩ B` | `module.import` | The import in the entry module |
+
+Capability identity is the tag. Moving a call to another line or adding
+a second use of an existing tag need not increase `delta_count`. The
+`unchanged` list shows the candidate's sites. Compare the two intake
+reports to find uses that moved or disappeared. For example, this query
+prints one row per tag per version, with all the contributing sites.
+
+```bash
+jq -r '.package_root as $version |
+       .capability_profile_proposal.capabilities[] |
+       [$version, .capability_tag,
+        ([.sites[] | .module + "@" + ((.location.start_line // "?") | tostring)]
+         | join(", "))] | @tsv' \
+  "$review/diff/before_intake_report.json" "$review/diff/after_intake_report.json"
+```
+
+A question mark means no line was recorded for that site. The import
+edge can still have a location in `module_resolution_report.edges`.
+Preserve that distinction when linking a finding to an editor.
+
+### How to read severity and exit status
+
+Severity is the highest applicable review priority. Ten medium findings
+do not by themselves become a critical finding. A single added
+`NetworkEgress` or `ProcessSpawn` requirement is critical. An added
+`EnvRead` requirement, a new signed declassification obligation or a
+new denied information flow is high. A new `FsRead` requirement is
+medium. Removing that requirement alone is low. These levels help
+order a review queue. They do not predict the probability of abuse.
+
+| Exit | `check` | `onboard` | `diff-behavior` |
+|---|---|---|---|
+| 0 | No findings | Complete local intake without blocking findings | No difference in the compared items or completeness |
+| 1 | At least one finding | Findings or bounded coverage | The reports differ in an item or completeness |
+| 2 | Cannot analyze the file | Cannot ingest the entry | At least one side cannot be analyzed |
+
+Invocation and input errors can also return 2. Check stderr and the
+presence of a report before reading an exit code as an analysis result.
+An unchanged diff between two bounded reports still leaves code outside
+the comparison. Even two complete reports can describe different output
+values using identical capabilities.
+
+### Three ways an import can look harmless
+
+A dependency review can go wrong even if the reviewer reads every added
+capability. Look at resolution, coverage and external dependencies as
+separate questions.
+
+* **An extensionless import.** Give the resolver `./label` when only
+  `label.js` exists. The three modes can disagree on whether an extension
+  may be inferred. The package can include `label.js` in the proposed
+  manifest while still being unreachable under a stricter mode.
+* **A missing target.** Give all three modes `./label.js` in a directory
+  where the file is absent. All three can agree on failure. In that case
+  `modes_agree` is true and `divergent_edge_count` is zero, yet the graph
+  is bounded. Look at the actual targets as well as the agreement flag.
+* **A bare import.** A specifier such as `tags` goes into
+  `external_dependencies`. The local graph can be complete while that
+  package remains unexamined. Review the dependency separately before
+  extrapolating from the local result.
+
+Try the first case with a separate directory so the original inputs and
+their reports remain available.
+
+```bash
+mkdir "$review/short"
+printf '%s\n' 'import { label } from "./label";' 'export const title = label;' \
+  >> "$review/short/index.js"
+printf '%s\n' 'export const label = "demo";' >> "$review/short/label.js"
+
+short_status=0
+./target/release/frankenctl onboard "$review/short/index.js" --goal module \
+  --format json --out "$review/resolution" |
+  jq '.module_resolution_report.edges[] |
+      {specifier, modes_agree,
+       attempts: [.outcomes[] | {mode, probe_sequence, resolved_path, error_code}]}' \
+  || short_status=$?
+test "$short_status" -eq 1
+jq -e '.completeness == "bounded" and
+       .module_resolution_report.divergent_edge_count == 1' \
+  "$review/resolution/run_manifest.json"
+```
+
+The probe sequence explains the result. For this tree, Native and
+NodeCompat try `label`. BunCompat tries `label`, then `label.mjs`, then
+`label.js` and succeeds. Including the extension in the import removes
+the dependency on that search order. A probe list is also useful when
+two files could satisfy the same specifier. It shows which file won
+and which names the resolver tried first.
+
+### Why the first denial can hide a second requirement
+
+A file with an ambient access can stop lowering before the analyzer sees
+a later operation. Compare these two inputs. The first takes a value from
+the process environment. The second uses a literal in the same position.
+Both contain the same file-read request on line 2.
+
+```bash
+printf '%s\n' 'export const token = process.env;' \
+  'export const data = hostcall<"fs_read">("data");' >> "$review/ambient.js"
+printf '%s\n' 'export const token = "demo";' \
+  'export const data = hostcall<"fs_read">("data");' >> "$review/explicit.js"
+
+for name in ambient explicit; do
+  status=0
+  ./target/release/frankenctl check "$review/$name.js" --goal module \
+    --format json --out "$review/$name-check" |
+    jq '{analysis_completeness, tags: [.required_capabilities[].capability_tag],
+         diagnostics: [.findings[] | {error_code, accessor, location}]}' \
+    || status=$?
+  test "$status" -eq 1
+done
+```
+
+Both commands find a problem, for different reasons. The ambient case
+reports `bounded_at_first_violation` at `process.env`. The explicit case
+reaches the file read and reports `complete` with a policy denial.
+The absence of `fs_read` in the first report tells you where analysis
+stopped. It does not show that the code can run without that permission.
+
+| Diagnostic | Question to resolve |
+|---|---|
+| `FE-CAP-0001` | Can the caller supply the value explicitly in place of ambient access? |
+| `FE-CAP-0002` | Which information flow did the analyzer reject, and can the sink avoid consuming that data? |
+| `FE-CAP-0003` | Which release of information requires a signed declassification receipt? |
+| `FE-CAP-0004` | Which required operation lacks a grant under this policy, or lacks a known capability contract? |
+
+Permission to invoke an operation and permission to release information
+are separate decisions. For instance, a typed `declassify.audit` call
+can produce both `FE-CAP-0003` and `FE-CAP-0004`. Granting access to the
+operation alone would leave the receipt obligation outstanding. See the
+[analyzed subset](docs/AUTHORITY_FOOTPRINT_ANALYZED_SUBSET_V1.md) and
+[CLI examples under test](crates/franken-engine/tests/authority_footprint_capstone.rs)
+for the boundary of these findings.
+
+### Read a diff bundle without running the package
+
+A review tool can start with `behavior_diff_report.json` and follow the
+two `report_sha256` references to `before_intake_report.json` and
+`after_intake_report.json`. Each intake report in turn records the source
+digest of every analyzed module. This gives the reviewer a way to detect
+a report accidentally paired with a file from another checkout.
+
+The report digest covers a compact serialization of the typed body with
+its own `report_sha256` field set to the empty string. Nested report
+digests remain populated. The source digest covers the UTF-8 bytes of
+the source, including the final newline. Hashing a pretty-printed JSON
+file will therefore give a different number from hashing the report body.
+
+Here is a read-back check for the two local packages above. It uses
+Python 3 and the field order in the files as emitted by the CLI. Keep
+the original output files. A tool that rewrites object keys in sorted
+order can change the bytes this example reconstructs.
+
+```bash
+python3 - "$review" <<'PY'
+import hashlib
+import hmac
+import json
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1])
+bundle = root / "diff"
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+def load(name):
+    try:
+        return json.loads((bundle / name).read_bytes())
+    except (OSError, ValueError) as error:
+        raise SystemExit(f"cannot read {name} ({error})") from error
+
+def verify(report, label):
+    body = dict(report, report_sha256="")
+    encoded = json.dumps(body, separators=(",", ":"), ensure_ascii=False).encode()
+    if not hmac.compare_digest(digest(encoded), report["report_sha256"]):
+        raise SystemExit(f"report digest mismatch for {label}")
+
+diff = load("behavior_diff_report.json")
+verify(diff, "diff")
+for side, name in (("before", "base"), ("after", "candidate")):
+    intake = load(f"{side}_intake_report.json")
+    verify(intake, side)
+    if not hmac.compare_digest(intake["report_sha256"], diff[side]["report_sha256"]):
+        raise SystemExit(f"wrong intake report for {side}")
+    modules = {item["path"]: item["analysis"] for item in intake["modules"]}
+    if len(intake["modules"]) != 2 or set(modules) != {"index.js", "label.js"}:
+        raise SystemExit(f"unexpected module inventory for {side}")
+    for path, analysis in modules.items():
+        verify(analysis, path)
+        actual = digest((root / name / path).read_bytes())
+        if not hmac.compare_digest(actual, analysis["source_sha256"]):
+            raise SystemExit(f"source digest mismatch for {name}/{path}")
+    print(side, name, sorted(modules))
+PY
+```
+
+This checks the internal consistency of this example. A producer able to
+rewrite every input could compute another consistent set of digests. For
+a decision that depends on the producer's identity, retain a trusted
+reference separately and verify the [signed execution](#replay-the-signed-run).
+
+The accompanying `events.jsonl` is useful for consumers that read one
+item at a time. Capability, ambient-authority, flow and dependency records
+describe additions and removals. A change in analysis coverage has its
+own `diff_behavior.completeness_changed` event. It can occur even when
+`delta_count` is zero, for example when restoring an imported file that
+contains only a literal. An unreadable entry can make the comparison
+`unanalyzable`. Only a successful comparison with no reported difference
+qualifies for `diff_behavior.unchanged`.
+
+---
+
+## Following one decision from JavaScript to replay
+
+Suppose an extension totals incoming credits. A reviewer needs to know which
+amounts it counted, whether it had permission to send the answer to the host,
+and whether another execution makes the same decisions. The following example
+keeps all three questions small enough to check by hand.
+
+* [Capture a credit total](#capture-a-credit-total) and locate the host call.
+* [Read the action ranking](#read-the-action-ranking) to see why the policy let it through.
+* [Replay the signed run](#replay-the-signed-run) and interpret a disagreement.
+* [Compare parsers](#comparing-parsers-without-running-the-guest) before blaming execution.
+* [Verify a claim](#from-a-claim-to-the-commands-that-support-it) against its recorded inputs.
+* [Measure cold starts](#measuring-cold-cli-work) with matching work in each process.
+
+### Capture a credit total
+
+Run the examples from the repository root in one Bash session with a release
+build of `frankenctl` and `jq`. Keep the temporary directory for inspection.
+The amounts are integer cents, so rounding cannot explain a wrong result.
+
+```bash
+set -eo pipefail
+work="$(mktemp -d)"
+printf 'Working directory %s\n' "$work"
+
+cat >> "$work/total.js" <<'JS'
+const amounts = [1250, -300, 75];
+let credits = 0;
+for (let i = 0; i < amounts.length; i++) {
+  if (amounts[i] > 0) credits += amounts[i];
+}
+console.log(credits);
+JS
+
+./target/release/frankenctl run --input "$work/total.js" --extension-id credit-audit \
+  --emit-evidence-trust "$work/public.json" --out "$work/run.json" |
+  jq '{console_output, execution_value, containment_action, instructions_executed}'
+
+jq -e '[.console_output[].message] == ["1325"] and
+       .containment_action == "allow"' "$work/run.json"
+pin="$(jq -er '.evidence_trust_snapshot_digest' "$work/run.json")"
+```
+
+The two credits add up to `1325`. A result of `1025` would mean the debit
+slipped into the sum. The last expression calls `console.log`, which returns
+`undefined`. That explains why `execution_value` can say `"undefined"` even
+when the extension produces exactly the right output. Check the message,
+including its position in the list, when testing a program that prints.
+
+The run also records how the result crossed the host boundary. Inspect the
+capability check alongside the printed message.
+
+```bash
+jq '{calls: [.ir4_witness.hostcall_decisions[] |
+       {seq, capability, allowed, instruction_index}],
+     messages: .console_output}' "$work/run.json"
+```
+
+Look for `console:log` with `allowed: true`. Be careful joining these arrays.
+The interpreter records the instruction position for the capability check
+and the running count of executed instructions for the console entry. A
+loop visits the same position several times. The two `instruction_index`
+fields can therefore differ even for a single call. Use `seq` for the
+order of checks and the console array for the order of emitted messages.
+
+### Read the action ranking
+
+A run can contain a top-level decision and separate guardplane decisions
+about allocation and host calls. Match the top-level `decision_id` instead
+of assuming a particular entry order.
+
+```bash
+jq '.decision_id as $id |
+    .evidence_chain_artifact.entries[] | select(.decision_id == $id) |
+    {chosen_action,
+     eligible: [.candidates[] | select(.filtered == false) |
+                {action_name, expected_loss_millionths}],
+     excluded: [.candidates[] | select(.filtered) |
+                {action_name, filter_reason}]}' "$work/run.json"
+```
+
+Expected loss answers a practical question. If the risk estimate is wrong,
+how expensive will this action be? For each possible state, multiply its
+posterior probability by the cost of the action in that state, then sum
+the products. An unnecessary challenge costs a benign extension time.
+Letting a harmful extension continue can carry a much larger cost.
+
+The recorded scores use integer millionths of a loss unit. For example,
+`2200000` for Allow and `2900000` for Challenge put Allow ahead by `0.70`
+loss units. These are costs, so smaller is better. They can exceed one.
+Compare eligible candidates, then read the chosen action's rationale for
+a stopping override. A filtered candidate with a low score cannot win
+the comparison. This distinction helps separate a change in risk estimates
+from a change in which actions policy permits.
+
+### Replay the signed run
+
+Here the producer controls the capture and retains `pin` at creation time.
+For a handoff, send that value through a trusted channel separate from the
+trace and public snapshot. A reviewer who reads the expected digest out of
+an incoming trace lets the sender choose both sides of the comparison.
+
+```bash
+./target/release/frankenctl replay run --mode strict --trace "$work/run.json" \
+  --trust-snapshot "$work/public.json" --expected-trust-digest "$pin" \
+  --out "$work/replay.json" |
+  jq '{mode, replay_kind, evidence_authenticated, complete, divergence_count}'
+
+jq -e '.replay_kind == "reexecution" and .complete and
+       .evidence_authenticated and .ir3_hash_match and
+       .unsigned_execution_content_match and .randomness_transcript_match and
+       .decisions_match and .divergence_count == 0' "$work/replay.json"
+```
+
+| Question | Where to look | What to check first |
+|---|---|---|
+| Did the verifier authenticate the evidence? | `evidence_authenticated` or the verification error | Compare the independently retained pin and the public snapshot. A bad pin can stop replay before a report exists. |
+| Did the same program reach the interpreter? | `ir3_hash_match` | Check source, parse goal and lowering inputs. Two programs can print the same answer. |
+| Did execution agree? | `unsigned_execution_content_match` | Compare the content of execution records separately from signature bytes. |
+| Did the guest consume the same randomness? | `randomness_transcript_match` | Check the sequence of recorded draws. This loop needs none, so `event_count` can be zero. |
+| Did policy agree? | `decisions_match` | Inspect the action, policy identifiers and capability decisions alongside the guest result. |
+
+An import adds a second way to get the same answer from different code.
+When `replay_input.module_hashes_exact` is true, the recorded module
+digests let replay detect different dependency bytes even if an edit
+preserves the printed value. Keep the dependency files available at their
+resolvable paths. A digest lets the verifier check a file, but cannot
+reconstruct it.
+
+For a more demanding example, the [replay coverage runner](scripts/replay_coverage.py)
+checks three outcomes. An allowed read returns the contents of `message.txt`.
+A denied `fs:write` terminates the guest and must leave `second.txt` absent.
+A high-risk signal results in suspension. Their producer exit codes are
+`0`, `2` and `3` respectively. Strict replay can succeed for all three.
+Reproducing the denial, including the absence of the side effect, is the
+desired result for the second case. The runner also tries a wrong trust
+pin so a verifier that accepts every capture cannot pass the exercise.
+
+## Comparing parsers without running the guest
+
+A parse failure and a runtime denial call for different fixes. Consider
+`require('fs').writeFileSync('second.txt', 'deny')`. A parser can accept
+that expression on a machine where the extension has no authority to write.
+The [Bun adapter](scripts/lockstep_runtime_adapter_bun.mjs) and
+[Node adapter](scripts/lockstep_runtime_adapter_node.mjs) ask the runtime
+to compile a script or construct a source text module. They never need to
+evaluate that expression. Use the [differential oracle](#differential-oracle-cross-runtime-equivalence)
+when the question concerns what a program actually does.
+
+```bash
+node --version
+bun --version
+lockstep_status=0
+./target/release/frankenctl test lockstep --out "$work/lockstep.json" \
+  >> "$work/lockstep.log" || lockstep_status=$?
+printf 'Lockstep exit status %s\n' "$lockstep_status"
+jq '.summary' "$work/lockstep.json"
+jq '.fixture_results[] | select(.equivalent_across_engines == false) |
+    {fixture_id, goal, divergence_reason,
+     verdicts: [.engine_results[] |
+       {engine_id, first: .first_run.parse_verdict, second: .second_run.parse_verdict}]}' \
+  "$work/lockstep.json"
+```
+
+Read the JSON file selected by `--out`. Standard output also includes
+a human-readable completion message, which would confuse a JSON reader.
+
+**Start with the two runs of one engine.** Each fixture has a parse goal
+and a seed. Repeating it under the same conditions can expose instability
+even when every engine agrees on the first attempt. A disagreement between
+different engines is easier to diagnose once each one agrees with itself.
+
+**Check what the hash represents.** The canonical parser can hash the
+structure of its syntax tree. The external adapters can fingerprint their
+input after normalizing CRLF to LF. Equal source hashes tell you the
+adapters saw the same text. Comparing a source hash to a syntax tree hash
+would flag perfectly good parses as disagreements. Use the parse verdict
+for the common question of whether a runtime accepted the input.
+
+**Test the instrument with a known error.** Some Bun versions defer
+compilation of scripts or expose a module constructor that throws
+`ERR_NOT_IMPLEMENTED`. The Bun adapter first submits `const missing = ;`
+under the requested goal. A constructor that accepts that input cannot
+give a reliable compile-time verdict. The adapter reports `unsupported`
+in that case. A `syntax_error` on the actual fixture means the parser
+rejected the fixture. Running the guest to force lazy compilation would
+turn a syntax check into an execution with host side effects.
+
+The [lockstep configuration](crates/franken-engine/tests/fixtures/lockstep_runtimes.toml)
+names Node 22.11.0 and Bun 1.1.34. Record the versions actually selected
+by `PATH` alongside the report. The `version_pin` label alone cannot
+identify a local executable. The [cold benchmark manifest](benchmarks/runtime_comparison/manifest.json)
+uses a separate pair, Node 22.13.1 and Bun 1.1.43. A parser comparison and
+a process timing run answer different questions even on the same host.
+
+### When a valid program cannot run
+
+Consider `eval('7; var x;')`. A completion-value test uses this form to
+observe the value carried through a variable declaration. A parser can
+accept the outer call without knowing whether the active policy grants
+`runtime.eval`. A profile that denies dynamic evaluation stops at the
+call, before the inner program can establish anything about completion
+values. Treating the refusal as a passing language test would hide the
+very behavior the test set out to measure.
+
+The [Rust evaluation API](crates/franken-engine/src/lib.rs) distinguishes
+that policy decision from a guest exception. When lowering reports an
+ambient authority violation, `eval_with_diagnostics` exposes
+`EvalErrorCode::CapabilityDenied` and a frame for the lowering stage.
+If the accessor carries a source span, the frame points at the offending
+expression. For this single-line example the call begins at line 1,
+column 1 in `<eval>`. There is no JavaScript exception name to match.
+Keep the trace and policy IDs with the diagnostic to identify the
+execution profile that made the decision.
+
+## From a claim to the commands that support it
+
+Suppose a reviewer wants to reproduce `FE-CLAIM-009`. Start with the
+[claim row](docs/claim_to_proof_matrix_v1.json), the
+[run receipt](docs/evidence/FE-CLAIM-009/manifest.json) and the
+[replay recipe](docs/evidence/FE-CLAIM-009/repro.lock). The row states
+what to verify, the receipt describes what happened on the producer,
+and the lock tells a second host which commands to run.
+
+### Inspect the plan before execution
+
+Use Bash, Python 3 and `jq` in a checkout with the recorded inputs.
+Inspect the commands before running a lock from another source. A valid
+digest identifies content. It does not tell you who authorized that content.
+
+```bash
+lock=docs/evidence/FE-CLAIM-009/repro.lock
+jq '{source_commit, primary: .inputs.primary_artifact,
+     covered: .inputs.source_files, steps: .replay.command_sequence}' "$lock"
+./scripts/third_party_repro_lock_verifier.sh --lock "$lock" \
+  --report "$work/plan.json" --plan-only
+jq -e '.verdict == "planned" and .command_count == 2 and .executed_count == 0' \
+  "$work/plan.json"
+```
+
+This claim runs a smoke test of the reproduction contract followed by
+`./scripts/run_claim_to_proof_matrix_gate.sh ci`. A plan checks the recipe
+and primary input while leaving both steps unexecuted. For a trusted
+checkout and lock, run the sequence and require both steps to finish.
+
+```bash
+./scripts/third_party_repro_lock_verifier.sh --lock "$lock" \
+  --report "$work/verification.json"
+jq -e '.verdict == "pass" and .command_count == 2 and .executed_count == 2' \
+  "$work/verification.json"
+```
+
+Older FE claim locks that lack a claim binding and covered source list
+support a command preview only. The verifier warns about these locks
+and refuses execution. A historical Cargo filter can still be valid
+command-line syntax after its last matching test has been renamed.
+
+### What an independent rerun checks
+
+1. **Select the recipe by claim ID.** The verifier looks up one observed
+   row, matches its verification command and derives the entire ordered
+   list of steps. A script receipt cannot acquire a Cargo result by adding
+   a `passed_tests` field. A Cargo receipt cannot drop its test command
+   and leave only a successful setup step.
+2. **Check the declared inputs.** A file contributes its raw SHA-256 and
+   byte count. For a directory, the verifier sorts entries by relative
+   path, pairs each name with its file digest, hashes the compact JSON
+   list and totals the file sizes. A rename changes that digest even if
+   the contents stay identical. The verifier also checks the required
+   source paths and rejects conflicting determinism settings.
+3. **Check the checkout before execution.** The recorded revision must
+   be an ancestor of the checkout. The verifier examines intervening Git
+   history and local edits to covered paths. A change followed by a revert
+   still appears in that history. Unrelated commits can leave the receipt
+   usable. Missing history can make the answer unknown.
+4. **Read the actual test transcript.** For direct Cargo test recipes
+   the verifier follows the integration target headers and collects
+   passing test names per target. It compares those sets with the lock.
+   This catches a filter that silently selects zero tests even when the
+   test runner exits successfully.
+
+The [drift checker](scripts/check_evidence_drift.py) also compares the
+producer's environment with the host checking the receipt. It separates
+material differences such as CPU architecture and Rust release from
+advisory detail such as a toolchain build identifier. A time limit on a
+receipt answers a separate question. A receipt issued this morning can
+already be stale if a covered source file changed at noon.
+
+```bash
+python3 scripts/check_evidence_drift.py --only FE-CLAIM-008,FE-CLAIM-009 \
+  --fail-on-drift --json "$work/documentation-drift.json"
+```
+
+Without `--fail-on-drift`, a successful invocation can report drift.
+With it, exit `1` holds claims with drift or an unknown verdict. Exit `2`
+indicates an input or selection error, including an empty observed set
+in this mode. Keep the report digest and revision from the verification
+host for the [offline claim reader](#external-trust-artifact-ux-auditor-proof-readers).
+A clean result for these two documentation checks says nothing about
+the remaining runtime claims.
+
+## Measuring cold CLI work
+
+An extension invoked once per job pays for startup on every job. A
+long-lived worker spreads startup over many requests. The [paired cold
+runner](scripts/benchmarks/compare_external_runtimes.py) measures the
+first situation. Its timer includes process startup, guest work, host
+integration and exit. FrankenEngine also constructs and serializes its
+execution report. Keep that cost in mind when investigating a slow case.
+
+### Run a matched workload
+
+Use Python 3.11 or later with NumPy and SciPy. Set `NODE` and `BUN` to
+the executables for the versions in the benchmark manifest. Supply the
+three expected SHA-256 values as 64 hex digits from trusted builds. Pick
+a fresh output path for each run. The example preserves a nonzero result
+so you can inspect a noisy or incomplete run.
+
+```bash
+cold_status=0
+python3 scripts/benchmarks/compare_external_runtimes.py --paired-cold \
+  --manifest benchmarks/runtime_comparison/manifest.json \
+  --frankenengine ./target/release/frankenctl --frankenengine-sha256 "$FRANKENCTL_SHA256" \
+  --node "$NODE" --node-sha256 "$NODE_SHA256" \
+  --bun "$BUN" --bun-sha256 "$BUN_SHA256" \
+  --order-seed 42 --samples 30 --warmups 2 --timeout 30 \
+  --case startup-bootstrap --out "$work/cold" || cold_status=$?
+printf 'Comparison exit status %s\n' "$cold_status"
+jq '{status, coverage, publication_allowed,
+     cases: [.cases[] | {benchmark_id, status, reason, noisy_runtimes, paired_estimates}]}' \
+  "$work/cold/report.json"
+```
+
+The [startup program](benchmarks/runtime_comparison/programs/startup_bootstrap.js)
+adds the remainders of the first 100,000 nonnegative integers modulo seven.
+Each complete cycle contributes `21`. There are 14,285 such cycles and
+five more terms, giving `14285 × 21 + 10 = 299995`. This independent check
+matters because all three runtimes could agree on the same wrong answer.
+
+A complete case launches three processes per round for one preflight,
+two warmups and thirty timed rounds. That gives 99 workload processes
+and 30 paired measurements per comparison. Each round shuffles runtime
+order with a seeded generator to distribute the cost of going first.
+Warmups can affect filesystem caches, but no guest heap survives a process
+exit. Keep `samples.jsonl` for individual observations and `report.json`
+for the selection, versions, checksums and summary.
+
+### Decide whether the numbers are comparable
+
+The runner groups observations by workload, phase, iteration and runtime.
+It requires every slot exactly once, distinct process IDs within the case,
+positive durations, a common source digest and matching output across all
+three runtimes. Preflight and warmups count toward these checks. A timeout,
+missing process or dropped console entry can invalidate the comparison
+before any timing statistic is useful.
+
+For example, the [allocation workload](benchmarks/runtime_comparison/programs/memory_allocation_pressure.js)
+retains 2,000 arrays of 200 objects each. That is already 400,000 objects
+before counting the arrays. Raising a byte budget alone cannot solve a
+limit of 100,000 objects. If the run stops there, look at the failure
+and the recorded heap settings before interpreting the other timings.
+
+To compare console output with ordinary process streams, the runner maps
+`Log`, `Info`, `Debug` and `Trace` messages to standard output and `Warn`
+and `Error` to standard error. Each message contributes a trailing newline.
+The digest covers an eight-byte big-endian length of stdout, stdout itself,
+then stderr. Without the length, moving a byte across the stream boundary
+could preserve the concatenation and hide a difference.
+
+### Read the ratio in the right direction
+
+For each measured round `i`, let `Fᵢ` be FrankenEngine elapsed time and
+`Bᵢ` the time taken by one baseline for the same work. The reported
+throughput ratio is the geometric mean of the per-round time ratios.
+
+```text
+R = exp(mean(log(Bᵢ) − log(Fᵢ)))
+```
+
+If a job takes 20 ms on FrankenEngine and 10 ms on the baseline every
+round, `R = 0.5`. A value above one favors FrankenEngine. The runner
+estimates a 95% interval with the [paired bootstrap](scripts/perf/bootstrap_ci.py).
+It draws 10,000 resamples of whole round indices with seed 42, keeping
+the two times together. The bias-corrected and accelerated (BCa) interval
+uses the bootstrap distribution and the effect of omitting each round
+in turn. Counting iterations inside the JavaScript loop as independent
+observations would give a misleadingly narrow interval.
+
+The p95 is the 29th smallest of 30 durations. The coefficient of variation
+is the sample standard deviation divided by the mean. If any runtime
+exceeds 15%, the case is marked `noisy`. Exit `2` calls for inspection
+of the diagnostics. The runner leaves `publication_allowed` false and
+does not average away failed cases.
+
+The [publication check](#checking-a-benchmark-score-for-publication) uses
+a different experiment with 15 equally weighted throughput ratios per
+baseline. For positive ratios, a geometric mean of at least three is
+equivalent to a product of at least `3¹⁵`. The scorer compares that product
+using rational arithmetic on the decimal inputs before checking the
+displayed mean. A value just below three can round to `3.000000000000`
+and still fail. The original measurements, expected outputs and signature
+remain necessary even when the arithmetic passes.
+
+---
+
+## Replaying a read after the input file changes
+
+An extension reads a file containing `hello`. By the time someone reviews
+the decision, the file contains `hello again`. Running the original command
+a second time would read the longer message. A recorded host effect lets
+the interpreter repeat the computation with the original five bytes.
+
+| Question | Evidence | What a successful check means |
+|---|---|---|
+| What could the program ask for? | Sandbox manifest, package capabilities and effective runtime capabilities | The named tools and the capabilities the VM supplies can be inspected separately. |
+| What did it actually request? | Ordered request/outcome pairs in the execution input | The recorded read identifies the path and carries the returned bytes. |
+| Did the same computation reach the same decision? | Authenticated strict re-execution and a separately retained trust digest | The verifier authenticated the evidence and reproduced the checked execution content and decisions. |
+
+### Capture one program per outcome
+
+Run the following blocks in the same Bash session from the checkout root
+with Python 3.11 or later, `jq` and a trusted release build of `frankenctl`.
+The [coverage driver](scripts/replay_coverage.py) creates three small programs
+and runs each in a fresh directory. Use a private scratch directory. The
+read result is visible in the trace, even if the original file disappears.
+
+```bash
+set -euo pipefail
+export FRANKENCTL_BIN="$PWD/target/release/frankenctl"
+work=$(mktemp -d)
+gate=./scripts/run_replay_coverage_metric_gate.sh
+REPLAY_COVERAGE_METRIC_RUN_DIR="$work/capture" "$gate" ci |
+  tee "$work/capture.log"
+pin=$(awk -F= '/^replay_coverage_inventory_sha256=/{print $2}' "$work/capture.log")
+[[ "$pin" =~ ^[0-9a-f]{64}$ ]]
+
+live="$work/capture/live"
+allowed="$live/allow-extension-read"
+denied="$live/deny-ambient-write"
+escalated="$live/escalate-high-risk-signal"
+jq -r '.decisions[] | [.decision_id, .decision_kind, .replay_exit_code,
+                        .verification_status] | @tsv' "$live/inventory.json"
+```
+
+The denial and a deliberately incorrect trust digest both produce
+diagnostics on stderr during `ci`. The outer command checks the positive
+and negative cases. A normal run produces three verified inventory rows,
+each with a **replay** exit code of zero.
+
+| Case | Original sandbox exit | Observation the replay must explain |
+|---|---:|---|
+| `allow-extension-read` | 0 | A `trusted` agent with `builtin` and `fs_read` reads `message.txt` under its own root. |
+| `deny-ambient-write` | 2 | A `trusted` agent with only `builtin` attempts a write. The interpreter reports `fs:write` denied and the decision terminates execution. |
+| `escalate-high-risk-signal` | 3 | A `suspicious` agent repeatedly accesses `obj.constructor`. A guardplane instruction hook stops the run before the final log. |
+
+A tool grant and a completed operation answer different questions. For
+example, the [manifest implementation](crates/franken-engine/src/agent_sandbox.rs)
+builds the package from the declared tool tags, adds the VM's required
+capabilities for execution and checks for overlap with explicit denials.
+A module goal also requires `ModuleLoad`. The cases above all use the
+script goal. The allowed case has two tool grants, yet its effective set
+also includes dispatch, heap allocation and console access.
+
+```bash
+jq '{tools: .report.tool_grants, effective: .report.effective_capabilities,
+     root: .replay.replay_input.agent_sandbox_manifest.host_io_root}' \
+  "$allowed/trace.json"
+
+jq -e '.replay.replay_input as $i |
+  $i.host_effect_transcript == [
+    [{"kind":"fs_read","path":"message.txt"},
+     {"Ok":{"kind":"fs_read","bytes":[104,101,108,108,111]}}]
+  ] and
+  ($i.unsigned_execution_content.console_output | map(.message)) == ["hello"]' \
+  "$allowed/trace.json"
+```
+
+### Check that the recorded read is sufficient
+
+Append to the sample file in the private directory. Keep the trace,
+snapshot and replay report in place. The command below starts another
+verifier process against the original inventory. The first run's printed
+digest pins the exact inventory bytes. For a handoff, keep it in a trusted
+location outside the recipient's copy of the bundle.
+
+```bash
+printf ' again' >> "$allowed/message.txt"
+test "$(cat "$allowed/message.txt")" = 'hello again'
+REPLAY_COVERAGE_METRIC_RUN_DIR="$work/recheck" \
+  REPLAY_COVERAGE_INVENTORY_SHA256="$pin" \
+  "$gate" pass "$live/inventory.json"
+test "$(cat "$allowed/message.txt")" = 'hello again'
+test ! -e "$denied/second.txt"
+jq -e '.replay_backed_security_critical_decisions == 3 and
+       .total_security_critical_decisions == 3 and
+       .coverage_millionths == 1000000' "$work/recheck/metric_report.json"
+```
+
+Strict re-execution still has to match the recorded console entry
+`hello`. A live read of `hello again` would fail that comparison.
+The [CLI replay path](crates/franken-engine/src/bin/frankenctl.rs)
+installs a recorder backed by the saved pairs. The
+[host transcript](crates/franken-extension-host/src/host_io.rs) acts
+like a cursor over that sequence.
+
+1. Begin execution at position zero.
+2. Compare the next request with the entire recorded request at that
+   position. A match advances the cursor and returns the saved outcome.
+   Two reads of the same path can therefore return different bytes.
+3. A different request or a request past the end puts the transcript
+   into a persistent error state. A guest catching the immediate error
+   cannot make the final consumption check succeed.
+4. Finish only after consuming every pair. An unused suffix also fails.
+   An empty transcript permits exactly zero recorded operations.
+
+A path-to-content cache would lose the order and multiplicity of reads.
+An import digest serves a different purpose. A module loader still needs
+the dependency bytes to compile the module. Keep imported source files
+where the resolver can find them, as described in
+[Replay the signed run](#replay-the-signed-run).
+
+### Distinguish a denial from an interrupted run
+
+The denied program has a terminal failure record. Look for its error
+under `replay_input.execution` and its decision in the committed chain.
+The interrupted program carries a run report with a nested `replay`
+object. The hook's selected action, the action requested from the VM
+and the overall containment decision occupy separate fields.
+
+```bash
+jq -e '.classification == "capability_denied" and
+       .replay_input.execution.error.CapabilityDenied.capability == "fs:write" and
+       .replay_input.execution.host_effect_transcript == [] and
+       .committed_evidence_chain.entries[0].chosen_action.action_name == "terminate"' \
+  "$denied/trace.json"
+
+jq -e '.replay as $run |
+  [$run.evidence_chain_artifact.entries[] |
+   select(.decision_id == $run.decision_id)] as $primary |
+  ($primary | length) == 1 and
+  $primary[0].metadata.guardplane_last_selected_action == "suspend" and
+  $primary[0].metadata.hook_requested_action == "sandbox" and
+  $run.containment_action == "sandbox" and .report.console_entries == 0' \
+  "$escalated/trace.json"
+
+jq -e '.complete and .evidence_authenticated and .decisions_match and
+       .failed_execution_content_match' "$denied/report.json"
+jq -e '.complete and .evidence_authenticated and .decisions_match and
+       .unsigned_execution_content_match' "$escalated/report.json"
+```
+
+The CLI uses a non-allow hook request to choose exit `3`. A final
+containment recommendation alone cannot tell an operator whether an
+instruction hook interrupted the program. Likewise, a zero `event_count`
+can coexist with a file read. The randomness trace and the host effect
+transcript are separate sequences.
+
+### What three out of three measures
+
+The [gate](scripts/run_replay_coverage_metric_gate.sh) computes
+`floor(1,000,000 × verified / 3)` for a fixed set of case IDs.
+It checks the checkout revision and executable digest, checks the
+case-specific trace, snapshot and report digests, then constructs the
+replay command itself. The recorded command is compared as metadata.
+The verifier never executes shell text taken from an inventory.
+
+A valid signature can accompany the wrong experiment. For example, an
+agent with an extra read grant can still be denied a write. Its replay
+can authenticate and reproduce the denial perfectly. It earns no credit
+for the prescribed `builtin`-only case. The verifier checks the embedded
+manifest, including the trust level and root, as well as the package
+capabilities and parse goal. Duplicate object keys in the inventory
+make the entire case selection ambiguous.
+
+```bash
+jq -e '.coverage_millionths == 666666 and
+       .uncovered_decision_ids == ["allow-extension-read"] and
+       (.events | any(.decision_id == "allow-extension-read" and
+                      .reason == "strict_replay_failed" and .exit_code == 2))' \
+  "$work/capture/fail_closed/metric_report.json"
+```
+
+The negative control changes one trust pin. The other two cases still
+count. The [regression tests](scripts/tests/test_replay_coverage_metric_gate.py)
+also exercise a genuinely signed denial with extra authority and
+conflicting JSON fields. Full credit covers these three programs under
+this executable. The inventory records the checkout revision and binary
+hash separately. Establishing that the executable was built from that
+revision requires build provenance.
+
+---
+
+## Comparing JavaScript results across four runtimes
+
+Two evaluators can agree on a wrong answer. A useful differential test
+pairs a cross-runtime comparison with a small calculation whose answer
+you can check independently.
+
+### Choose the observable first
+
+In this example a customer buys six items at seven cents each. Keep
+the total in integer cents. A single printed line gives both native
+interpreters and an external command-line runtime the same observation.
+Run the blocks below in order in Bash from the checkout root. The first
+three use `frankenctl` and `jq`. The signed-zero case adds Node and Bun.
+Use trusted programs here. The external runtimes execute the source with
+their own host permissions.
+
+```bash
+set -euo pipefail
+ctl="$PWD/target/release/frankenctl"
+cases=$(mktemp -d)
+printf '%s\n' 'const cents = 7; console.log(6 * cents);' |
+  tee "$cases/total.js"
+
+"$ctl" oracle run "$cases/total.js" --engines franken,core \
+  --bundle "$cases/total" --json | tee "$cases/total.json" |
+  jq -e '.semantic_verdict == "consensus" and .exit_code == 0 and
+         (.backends | map(.backend) | sort) == ["franken_core","franken_engine"] and
+         all(.backends[]; .status == "completed" and .stdout == "42\n")'
+
+jq -e '.canonicalization.observations |
+       length == 2 and all(.[]; .structured_value == "42")' \
+  "$cases/total/report.json"
+```
+
+The first assertion checks the actual output, including the line ending.
+The second checks what the oracle compares. A successful call to
+`console.log` can have the completion value `undefined` even though
+its output is `42`. Looking at the return value alone would miss an
+incorrect multiplication.
+
+The [canonicalizer](crates/franken-engine/src/differential_oracle.rs)
+builds one observation per backend. It normalizes CRLF and bare CR to
+LF, then trims trailing line breaks, spaces and tabs from the stream.
+For a completed program it takes the single nonempty, trimmed stdout
+line if there is exactly one. Otherwise it falls back to the explicit
+completion value when the backend supplies one.
+
+| Source shape | What the oracle can observe | How to design the check |
+|---|---|---|
+| `6 * 7;` | Native lanes can supply `42` as the completion. A command-line runtime can exit successfully with no stdout and no reported value. | Print the result when selecting external runtimes. |
+| `console.log(6 * 7);` | One visible line carries the value. | Check both the canonical value and the expected raw line. |
+| Several diagnostic lines followed by a total | The last line has no special status. Multiple nonempty lines disable single-line inference. | Move diagnostics out of the guest or validate the complete stdout stream separately. |
+| An array or object returned directly | An interpreter can expose a handle such as `[object#6]`. The heap index is local to that execution. | Print the observable fields in a fixed order. Equal handle kinds give no evidence that the fields agree. |
+
+### Read comparison groups before counting differences
+
+```bash
+jq -r '.canonicalization.comparisons[] |
+       [.mode, .verdict, (.groups | length),
+        (.applicable_backends | join(",")),
+        (.ignored_backends | join(","))] | @tsv' "$cases/total/report.json"
+
+"$ctl" oracle report "$cases/total" --json |
+  jq -e '.integrity == "verified" and .semantic_verdict == "consensus"'
+```
+
+The columns give the comparison mode, verdict, number of distinct keys,
+participating backends and omitted backends. For each mode the oracle
+builds an ordered map from comparison key to a sample and a list of
+backend identities. The report carries a SHA-256 digest of each key.
+The displayed sample can be abbreviated. Use the group membership
+and complete receipts when investigating a difference.
+
+A few details determine which differences survive this step.
+
+* **Numbers.** Finite numeric text is parsed as a double. Integer-valued
+  doubles render without a fractional part, so `42` and `42.0` can share a
+  structured value. To test spelling, check the raw stream as well.
+* **Objects.** Opaque indexed handles collapse to their kind. An object
+  allocated at index 6 and an object at index 8 can both yield `[object]`.
+  A function and an object remain different kinds.
+* **Strings.** If the backend supplies exact UTF-16 code units for the
+  completion and the chosen text matches that completion, the key also
+  includes those units. Distinct lone surrogates can look identical
+  after conversion to display text. A separate log message does not
+  inherit the completion's code units.
+* **Timing.** For a duration of `d` microseconds the reported tolerance is
+  `max(floor(d / 10), 1000)`. The lower bound saturates at zero. Grouping
+  uses duration buckets with boundaries at 1, 5, 25, 100 and 1,000 ms.
+  Two runs at 4.9 and 5.1 ms land in different buckets even though the
+  intervals overlap.
+
+Only `structured_value` and `exception_class` contribute to the semantic
+verdict. A timing difference can therefore produce a nonzero
+`divergence_count` alongside `consensus` and exit zero. The
+`exact_stdout` and `exact_stderr` comparisons use normalized streams.
+For byte-sensitive output, inspect the saved receipt text and its digest.
+
+### Try a single-backend control
+
+A single correct result still leaves nothing to compare. Keep the
+command's exit code separate from the JSON assertion so that a successful
+`jq` invocation cannot mask the program's exit status.
+
+```bash
+status=0
+"$ctl" oracle run "$cases/total.js" --engines franken \
+  --bundle "$cases/one" --json | tee "$cases/one.json" |
+  jq '{semantic_verdict, degraded}' || status=$?
+test "$status" -eq 4
+jq -e '.semantic_verdict == "insufficient_data" and .degraded == false and
+       (.backends | length) == 1 and .backends[0].stdout == "42\n"' \
+  "$cases/one.json"
+```
+
+One healthy backend is enough to observe `42`. A semantic comparison
+needs at least two distinct identities, and the selected cohort must
+supply complete evidence for the same mode. A missing runtime and a
+deliberate one-backend run can both exit `4`. Use `degraded` and the
+per-backend statuses to distinguish the two.
+
+### Separate numeric behavior from its rendering
+
+A compact second program tests five observations in one line. The first
+argument exercises console inspection. The third explicitly converts the
+same value to text by concatenating the empty string. The reciprocal
+makes the sign observable in arithmetic, and the final argument checks
+strict equality.
+
+```bash
+printf '%s\n' 'const z = -0; console.log(z, 0, "" + z, 1 / z, z === 0);' |
+  tee "$cases/zero.js"
+node_bin=$(command -v node)
+bun_bin=$(command -v bun)
+"$node_bin" --version
+"$bun_bin" --version
+status=0
+"$ctl" oracle run "$cases/zero.js" --engines franken,core,node,bun \
+  --node-bin "$node_bin" --bun-bin "$bun_bin" \
+  --bundle "$cases/zero" --json | tee "$cases/zero.json" |
+  jq '{semantic_verdict, degraded}' || status=$?
+jq -r '.backends[] | [.backend, .status, (.stdout | @json)] | @tsv' \
+  "$cases/zero.json"
+printf 'Oracle exit %s\n' "$status"
+```
+
+| Position | Expression | Expected text | A difference points toward |
+|---:|---|---|---|
+| 1 | `z` | `-0` | Console formatting of a numeric argument |
+| 2 | `0` | `0` | The positive-zero control |
+| 3 | `"" + z` | `0` | Ordinary string coercion |
+| 4 | `1 / z` | `-Infinity` | Preservation of the sign through evaluation and division |
+| 5 | `z === 0` | `true` | Numeric equality |
+
+The [primary interpreter's formatter](crates/franken-engine/src/baseline_interpreter/inspect.rs)
+and [core console dispatch](crates/franken-core/src/baseline_interpreter.rs)
+treat numeric inspection separately from string conversion. If position
+one differs while positions three through five agree, inspect the console
+path first. A positive infinity at position four warrants checking the
+value before it reaches the console.
+
+### Verify what the saved bundle says
+
+```bash
+review_status=0
+"$ctl" oracle report "$cases/zero" --json |
+  tee "$cases/review.json" |
+  jq '{integrity, semantic_verdict}' || review_status=$?
+test "$review_status" -eq "$status"
+jq -e --slurpfile run "$cases/zero.json" '
+  .integrity == "verified" and .bundle_id == $run[0].bundle.bundle_id and
+  .semantic_verdict == $run[0].semantic_verdict and
+  .exit_code == $run[0].exit_code' "$cases/review.json"
+
+jq -r '.backends[] |
+  [.backend, (.stdout == "-0 0 0 -Infinity true\n")] | @tsv' \
+  "$cases/zero/report.json"
+```
+
+The last column reports agreement with the known answer for each
+runtime. A verified bundle can faithfully preserve a disagreement.
+For an automated acceptance test, require all four expected identities,
+four completed runs, the exact output and exit zero. The following
+assertion exits nonzero if even one backend prints the wrong sign.
+
+```bash
+jq -e '.exit_code == 0 and .semantic_verdict == "consensus" and
+       (.backends | map(.backend) | sort) ==
+         ["bun_stable","franken_core","franken_engine","node_lts"] and
+       all(.backends[]; .status == "completed" and
+                        .stdout == "-0 0 0 -Infinity true\n")' "$cases/zero.json"
+```
+
+The [bundle reader](crates/franken-engine/src/bin/frankenctl.rs)
+checks artifact digests, receipt stream hashes and consistency between
+the manifest, lock and report. It can do this without executing the
+guest again. To repeat the experiment, retain the original source,
+confirm its SHA-256 against the manifest, select the same runtime builds
+and write a fresh bundle. The [differential oracle](#differential-oracle-cross-runtime-equivalence)
+defines the reproducible result in terms of the semantic verdict.
+Durations, timestamps and the resulting bundle IDs can differ.
+
+---
+
+## Following a console call through the compiler
+
+A package review finds a call to `console.log`. Before approving it,
+you want to answer three questions. Which operation needs authority?
+What information can reach that operation? Which instructions actually
+ran? The compiler and the interpreter leave different records that let
+you investigate each question.
+
+The example uses a one-line program to keep those records readable.
+Run the blocks in order in Bash from the checkout root with `jq`,
+Python 3.10 or later and a built `frankenctl`. The examples write their
+files to a fresh directory.
+
+```bash
+set -euo pipefail
+work=$(mktemp -d)
+printf '%s\n' 'const n = 6 * 7; console.log(n);' | tee "$work/total.js"
+
+./target/release/frankenctl compile --input "$work/total.js" --goal script \
+  --trace-id total-trace --decision-id total-decision --policy-id total-policy \
+  --out "$work/total.json" | tee "$work/summary.json" |
+  jq '{source_ingestion, hashes, lowering_event_count, lowering_witness_count}'
+
+./target/release/frankenctl verify compile-artifact --input "$work/total.json" |
+  jq -e '.passed == true and .errors == [] and .policy_id == "total-policy"'
+```
+
+The compiler prints a summary and writes the artifact named by `--out`.
+The artifact contains the syntax tree, intermediate modules, parser events
+and lowering records. Keep it when a reviewer needs to trace a decision
+back to the operation that produced it.
+
+### Where each representation earns its keep
+
+| Representation | Useful question | What to inspect in `total.json` |
+|---|---|---|
+| Source ingestion | Did the parser receive the bytes I supplied? | `source_ingestion.original_source_hash`, `normalized_source_hash` and `normalization_applied` |
+| Parse event IR | Did the parser finish, and which statement did it recognize at each position? | `parse_event_ir.events` with sequence, kind, span and payload digest |
+| IR0 | What did the program mean syntactically? | `ir0.tree.body`, the script or module goal and `ir0.script_strict` |
+| IR1 | Which operations and bindings implement the statements? | `lowering.ir1.ops` and `lowering.ir1.scopes` |
+| IR2 | Which effects and capabilities does each operation require? | `lowering.ir2.ops` and `lowering.ir2_flow_proof_artifact` |
+| IR3 | Where does the interpreter take the call arguments from? | `lowering.ir3.instructions`, `constant_pool` and `function_table` |
+
+IR4 belongs to an execution. A compiler can describe both sides of
+a branch, but only a run can tell you which path the interpreter took.
+
+```bash
+jq -r '.parse_event_ir.events[] |
+       [.sequence, .kind, (.statement_index // "-"), .payload_kind] | @tsv' \
+  "$work/total.json"
+jq -r '.lowering.isomorphism_ledger[] |
+       [.pass_id, .input_op_count, .output_op_count] | @tsv' "$work/total.json"
+jq -r '.lowering.events[] | [.event, .outcome] | @tsv' "$work/total.json"
+```
+
+The two statements produce a start event, two statement events and a
+completion event. The ledger has three rows, one per transformation.
+Four successful lowering events are expected because the pipeline also
+checks information flow between the IR2 and IR3 transformations.
+The first row counts top-level statements on input. The middle rows
+count operations and the last output counts instructions. Subtracting
+the two numbers in a row tells you little about execution cost. A
+single instruction inside a loop can execute many times.
+
+### Find the effect and its proof
+
+An IR2 operation wraps an IR1 operation with an effect, a capability
+requirement when applicable and information-flow data. Select the
+operation by capability. Use its array index to join it to the static
+flow evidence. This avoids depending on a particular register number
+or a fixed position in the instruction stream.
+
+```bash
+jq '.lowering as $l |
+    $l.ir2.ops | to_entries[] | select(.value.required_capability == "console:log") |
+    .key as $i |
+    {op_index: $i,
+     input: $l.ir1.ops[$i],
+     effect: .value.effect,
+     flow: .value.flow,
+     evidence: [$l.ir2_flow_proof_artifact.proved_flows[] |
+                select(.op_index == $i)]}' "$work/total.json"
+
+jq -e '.lowering as $l |
+       [$l.ir2_flow_proof_artifact.proved_flows[] |
+        select(.capability == "console:log" and .proof_method == "StaticAnalysis") |
+        .op_index] as $indices |
+       ($indices | length) == 1 and
+       ($l.ir2.ops[$indices[0]] |
+         .required_capability == "console:log" and
+         .inner.HostCall.arg_count == 1 and
+         .flow.data_label == "Public" and
+         .flow.declassification_required == false)' "$work/total.json"
+
+jq '.lowering.ir3.instructions[] | .HostCall? |
+    select(.capability == "console:log")' "$work/total.json"
+```
+
+For this calculation the label is `Public` and the sink clearance is
+`Internal`. The static check accepts the flow without a declassification.
+The operation still requires the console capability. A policy can
+withhold the ability to call a tool even when the value is suitable
+for that destination.
+
+The IR3 call names a starting register, an argument count and a
+destination register. An argument range of `start = 6` and `count = 1`,
+for example, means the VM reads one argument from register six.
+Register numbers are local to the compiled program. A proof's
+`op_index` addresses IR2 and cannot be used as an IR3 instruction
+index. Look at `runtime_checkpoints` alongside `proved_flows` for
+programs with obligations deferred to execution.
+
+### Check the links between stages
+
+Each [IR header](crates/franken-engine/src/ir_contract.rs) carries a
+level, schema version, source label and optional predecessor hash. IR0
+has no predecessor IR. IR1 carries the digest of IR0, IR2 carries the
+digest of IR1, and IR3 carries the digest of IR2. The same 32 digest
+bytes appear in several representations.
+
+| Location | Encoding | Identifies |
+|---|---|---|
+| `source_ingestion.original_source_hash` | `sha256:` plus hexadecimal | The original input bytes |
+| `hashes.ir1` | `content:` plus hexadecimal | The canonical IR1 module |
+| `lowering.ir2.header.source_hash` | Array of 32 bytes | The IR1 module used to produce IR2 |
+| Second witness's `input_hash` and `rollback_token` | `sha256:` plus hexadecimal | The input to the IR1-to-IR2 pass |
+
+The [canonical encoder](crates/franken-engine/src/deterministic_serde.rs)
+uses type tags, length prefixes and deterministic map ordering. Lengths
+distinguish the ordered pair `("ab", "c")` from `("a", "bc")` even though
+both concatenate to `"abc"`. A writer can feed canonical bytes directly
+into SHA-256 without first building a second copy of the encoded module.
+Hashing a pretty-printed JSON fragment would include choices such as
+indentation that the canonical representation excludes.
+
+This independent check follows the links in the saved artifact. It
+also verifies the input bytes against the original file. The CLI
+verifier computes the typed module hashes themselves.
+
+```bash
+python3 - "$work" <<'PY'
+from hashlib import sha256
+import json
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1])
+artifact = json.loads((root / "total.json").read_bytes())
+source = (root / "total.js").read_bytes()
+expected = "sha256:" + sha256(source).hexdigest()
+ingestion = artifact["source_ingestion"]
+if ingestion["original_source_hash"] != expected or ingestion["normalized_source_hash"] != expected:
+    raise SystemExit("unexpected source bytes for this plain JavaScript example")
+
+lowering = artifact["lowering"]
+if artifact["ir0"]["header"]["source_hash"] is not None:
+    raise SystemExit("unexpected IR0 predecessor")
+passes = ["ir0_to_ir1", "ir1_to_ir2", "ir2_to_ir3"]
+witnesses = lowering["witnesses"]
+ledger = lowering["isomorphism_ledger"]
+for i, (name, witness, row) in enumerate(zip(passes, witnesses, ledger, strict=True)):
+    src, dst = f"ir{i}", f"ir{i + 1}"
+    parent = bytes(lowering[dst]["header"]["source_hash"])
+    left = artifact["hashes"][src].removeprefix("content:")
+    right = artifact["hashes"][dst].removeprefix("content:")
+    checks = witness["invariant_checks"]
+    if not (
+        len(parent) == 32 and parent.hex() == left
+        and witness["pass_id"] == row["pass_id"] == name
+        and witness["input_hash"] == row["input_hash"] == "sha256:" + left
+        and witness["output_hash"] == row["output_hash"] == "sha256:" + right
+        and witness["rollback_token"] == witness["input_hash"]
+        and checks and all(check["passed"] is True for check in checks)
+    ):
+        raise SystemExit(f"inconsistent pass {name}")
+    print(name, left[:12], "->", right[:12], len(checks), "checks")
+PY
+```
+
+Why check the links when each module has a digest? A module copied
+from a second compilation can arrive with a perfectly valid digest
+of its own. Its predecessor, pass witnesses and operation counts must
+also agree with this compilation. The
+[artifact verifier](crates/franken-engine/src/bin/frankenctl.rs)
+uses the parser's syntax-tree materializer, checks the IR headers and
+compares the ordered witnesses, ledger entries, flow proof identity
+and lowering events. These are consistency checks. To establish who
+produced a file or which build produced it, retain independent provenance.
+
+### What changes the digest
+
+Compile the same file with different diagnostic IDs. Then change just
+the spelling of the source path. These two experiments isolate context
+from source labels without editing the program.
+
+```bash
+./target/release/frankenctl compile --input "$work/total.js" --goal script \
+  --trace-id second-trace --decision-id second-decision --policy-id second-policy \
+  --out "$work/second.json" | jq '.hashes.ir3'
+./target/release/frankenctl compile --input "$work/./total.js" --goal script \
+  --trace-id total-trace --decision-id total-decision --policy-id total-policy \
+  --out "$work/alias.json" | jq '.hashes.ir3'
+
+jq -se '.[0] as $original | .[1] as $second | .[2] as $alias |
+  $original.hashes == $second.hashes and
+  $original.lowering.ir2_flow_proof_artifact.artifact_id !=
+    $second.lowering.ir2_flow_proof_artifact.artifact_id and
+  $original.source_ingestion == $alias.source_ingestion and
+  $original.hashes.parse_event_ir == $alias.hashes.parse_event_ir and
+  $original.hashes.ir0 != $alias.hashes.ir0 and
+  $original.hashes.ir3 != $alias.hashes.ir3' \
+  "$work/total.json" "$work/second.json" "$work/alias.json"
+```
+
+The lowering context appears in the flow proof and transformation events.
+The parser assigns its own event provenance. The source label enters the
+IR0 header, so even the extra `./` path component can affect each
+downstream digest. Preserve the argument spelling and the parse goal for
+an exact reproduction. Comparing the complete JSON files would also pick
+up the generation timestamp.
+
+### Connect the source to a run
+
+`frankenctl run` takes the JavaScript source. The
+[orchestrator](crates/franken-engine/src/execution_orchestrator.rs)
+constructs its own lowering context. For an ordinary script it uses
+`ext:` followed by the extension ID as the IR0 label. Module and CommonJS
+entries use the effective source label. This explains why a standalone
+compilation and a script run can share source bytes while the executable
+module hashes differ.
+
+```bash
+./target/release/frankenctl run --input "$work/total.js" --extension-id total-demo \
+  --out "$work/run.json" |
+  jq -e '(.console_output | map(.message)) == ["42"]'
+
+jq -e --slurpfile compiled "$work/total.json" '
+  .source_ingestion == $compiled[0].source_ingestion and
+  .replay_input.source_label == $compiled[0].source_path and
+  .ir4_witness.header.source_label == "ext:total-demo" and
+  .ir4_witness.header.source_hash == .ir4_witness.executed_ir3_hash and
+  .ir4_witness == .replay_input.unsigned_execution_content.ir4_witness' \
+  "$work/run.json"
+
+./target/release/frankenctl replay run --trace "$work/run.json" --mode strict |
+  jq -e '.complete and .ir3_hash_match and .decisions_match and
+         .unsigned_execution_content_match and .randomness_transcript_match and
+         .divergence_count == 0'
+```
+
+Use the source digest to connect the standalone compiler input to the
+run. Use the IR4 witness to identify the IR3 program executed inside
+that run. The last command checks reproduction without an external
+trust pin. For authentication, follow the
+[signed run example](#replay-the-signed-run).
+
+### Trace a TypeScript input through normalization
+
+A reviewer can have the correct source file and still be looking at
+different bytes from the ones the parser consumed. Add a type annotation
+to the same expression. Keep both source digests and inspect which
+program the run report preserves for replay.
+
+```bash
+printf '%s\n' 'const n: number = 6 * 7; console.log(n);' | tee "$work/typed.ts"
+./target/release/frankenctl compile --input "$work/typed.ts" \
+  --goal script --out "$work/typed.json" |
+  jq -e '.source_ingestion |
+    .source_language == "typescript" and .normalization_applied and
+    .original_source_hash != .normalized_source_hash and .ts_decision_count > 0'
+
+./target/release/frankenctl verify compile-artifact --input "$work/typed.json" |
+  jq -e '.passed == true and .errors == []'
+
+./target/release/frankenctl run --input "$work/typed.ts" \
+  --extension-id total-ts --out "$work/typed-run.json" |
+  jq -e --rawfile original "$work/typed.ts" --slurpfile compile "$work/typed.json" '
+    .replay_input.source == $original and
+    .source_ingestion == $compile[0].source_ingestion and
+    (.console_output | map(.message)) == ["42"]'
+
+./target/release/frankenctl replay run --trace "$work/typed-run.json" --mode strict |
+  jq -e '.complete and .ir3_hash_match and .unsigned_execution_content_match and
+         .decisions_match and .divergence_count == 0'
+```
+
+The [source preparation code](crates/franken-engine/src/ts_normalization.rs)
+records decisions made while reducing the supported TypeScript syntax
+to parser input. The original source includes `: number`. The parser sees
+the prepared program. The run preserves the original text so the replay
+path can apply preparation again. The type annotation alone supplies no
+console authority. The compiler still analyzes the effect of logging
+the value.
+
+If two reports disagree, start with the original source digest. If it
+matches, compare language selection and the normalized digest. If those
+also match, compare the parse goal, source label and the first differing
+module hash. This order helps distinguish a file selection problem from
+a normalization or lowering discrepancy.
+
+---
+
+## Navigating a trace with the replay debugger
+
+A run may execute thousands of instructions between two requests for
+outside input. If you are investigating a decision, the useful question
+can be much smaller. What did the replay engine know just before it
+consumed the next recorded event?
+
+`frankenctl replay debug` answers that question through a JSON Lines
+protocol. The [example trace](examples/05_replay_demo/sample_trace.json)
+contains a single lane-selection event at virtual time 1,000. It is a
+navigation fixture with no guest program attached. The
+[command file](examples/05_replay_demo/navigation.jsonl) reads the initial
+state, steps forward, goes back, jumps to tick one and reads the state
+again. Run this from the checkout root.
+
+```bash
+./target/release/frankenctl replay debug \
+  --trace ./examples/05_replay_demo/sample_trace.json \
+  --script ./examples/05_replay_demo/navigation.jsonl \
+  --checkpoint-interval 1 --mode strict
+```
+
+| Command | Tick after command | Virtual timestamp | Events consumed | At end |
+|---|---:|---:|---:|---|
+| `state` | 0 | 0 | 0 | false |
+| `step` | 1 | 1,000 | 1 | true |
+| `back` | 0 | 0 | 0 | false |
+| `goto` with `tick: 1` | 1 | 1,000 | 1 | true |
+| `state` | 1 | 1,000 | 1 | true |
+
+The event has sequence number zero. Tick one means that the cursor has
+consumed it. Going back restores the timestamp and replay counters too.
+A position in this trace counts **nondeterminism events**. Instruction
+indices, source lines and virtual timestamps have different units.
+
+### How a backward step works
+
+The [time travel cursor](crates/franken-engine/src/replay_time_travel.rs)
+starts with a checkpoint at tick zero. Each forward step feeds the
+recorded source and bytes to the replay engine. At multiples of the
+checkpoint interval it saves the cursor, virtual timestamp, replay
+count and divergence list in a `BTreeMap` indexed by tick.
+
+For a backward jump to `t`, the cursor takes the greatest checkpoint
+key at or below `t`, restores it and replays forward to the target.
+Suppose the interval is 64 and the current position is 200. A request
+for tick 175 restores tick 128 and consumes another 47 events. A request
+for tick 128 lands exactly on a checkpoint and needs no forward steps.
+
+After visiting `N` events sequentially with interval `k` there are
+`1 + floor(N / k)` checkpoint positions. A predecessor lookup takes
+logarithmic time in the number of checkpoints. Reaching an earlier
+position then needs at most `k - 1` forward steps. The cost of a step
+also depends on the event payload. Checkpoints include the accumulated
+divergences, so a count of checkpoint positions alone cannot predict
+memory usage. A small interval favors repeated nearby backward jumps.
+A larger interval saves checkpoints on long forward scans.
+
+### Check the replies as well as the process status
+
+The debugger reads commands from stdin when `--script` is absent. Blank
+lines and lines beginning with `#` after trimming are skipped. A rejected
+command has an `ok: false` response. The session can continue with the
+next line. Here a second forward step asks for tick two in a trace with
+just one event. The following `state` request checks that the cursor
+stayed at the end.
+
+```bash
+set -euo pipefail
+ctl="$PWD/target/release/frankenctl"
+trace=./examples/05_replay_demo/sample_trace.json
+printf '%s\n' '{"cmd":"step"}' '{"cmd":"step"}' '{"cmd":"state"}' |
+  "$ctl" replay debug --trace "$trace" --mode strict |
+  jq -se 'map(.ok) == [true,false,true] and
+          (.[1].error | contains("out of range")) and
+          .[2].payload.state.tick == 1 and
+          .[2].payload.state.at_end == true'
+```
+
+The [README smoke test](scripts/e2e/readme_cli_workflow_smoke.sh) checks
+all five replies in the navigation example. Its separate strict replay
+step uses the run report it just produced from `demo.js`. The one-event
+fixture illustrates navigation independently of that execution.
+
+### Inspect a real interpreter boundary
+
+A cursor checkpoint stores replay progress. Displaying registers and
+heap objects requires interpreter state. The
+[debugger](crates/franken-engine/src/time_travel_debugger.rs) can read
+supplied `--state-snapshots` or use `--input` to run a program with
+capture armed at a requested tick. With neither source of state,
+`inspect` returns a diagnostic.
+
+The example below produces its own trace from a short script. Keep the
+original run report. Use Python to extract the nested object so that
+large integer witness fields survive a JSON round trip exactly. The
+final command displays counts to avoid dumping the guest's heap.
+
+```bash
+set -euo pipefail
+ctl="$PWD/target/release/frankenctl"
+session=$(mktemp -d)
+printf '%s\n' 'const n = 6 * 7; console.log(n);' | tee "$session/input.js"
+"$ctl" run --input "$session/input.js" --extension-id inspect-demo \
+  --out "$session/run.json" |
+  jq -e '(.console_output | map(.message)) == ["42"]'
+
+python3 - "$session" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+directory = Path(sys.argv[1])
+run = json.loads((directory / "run.json").read_bytes())
+trace = run["replay_input"]["randomness_transcript"]
+with (directory / "events.json").open("x") as out:
+    json.dump(trace, out)
+print(run["instructions_executed"], "instructions,", len(trace["events"]), "events")
+PY
+
+printf '%s\n' '{"cmd":"state"}' '{"cmd":"inspect","tick":0}' |
+  "$ctl" replay debug --trace "$session/events.json" \
+    --input "$session/input.js" --input-goal script --mode strict |
+  jq -se 'if length == 2 and all(.[]; .ok == true) and
+             .[1].payload.snapshot.tick == 0 then
+            {cursor: .[0].payload.state,
+             registers: (.[1].payload.snapshot.registers | length),
+             heap_objects: (.[1].payload.snapshot.heap | length)}
+          else error("missing interpreter snapshot") end'
+```
+
+A deterministic calculation can print `42` while the cursor is already
+at the end at tick zero. Several instructions can share that tick. An
+inspection reports a captured instruction boundary, so it need not show
+the final value of every variable.
+
+For on-demand inspection the state producer compares the number of
+events and each ordered pair of source and value before returning the
+snapshot. This check has a precise limit. Two different programs that
+consume no recorded events both satisfy an empty event sequence. Keep
+the source digest, policy and original run report for identity checks.
+Use [authenticated strict replay](#replay-the-signed-run) when the
+question is whether a particular signed run reproduces.
 
 ---
 

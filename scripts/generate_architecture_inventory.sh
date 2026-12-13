@@ -2,7 +2,7 @@
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$repo_root"
+cd "$repo_root" || exit 1
 
 toolchain="${RUSTUP_TOOLCHAIN:-$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/{print $2; exit}' "${repo_root}/rust-toolchain.toml" 2>/dev/null || echo nightly-2026-09-21)}"
 export RUSTC_WRAPPER="${RUSTC_WRAPPER:-}"
@@ -36,10 +36,6 @@ run_inventory() {
   fi
 }
 
-if [[ $# -eq 0 ]]; then
-  rendered="$(run_inventory --stdout)"
-  printf '%s\n' "$rendered" >"${repo_root}/docs/ARCHITECTURE_INVENTORY.md"
-  echo "wrote ${repo_root}/docs/ARCHITECTURE_INVENTORY.md"
-else
-  run_inventory "$@"
-fi
+# The binary's default mode writes the exact bytes that --check compares.
+# Shell command substitution would strip trailing newlines from --stdout.
+run_inventory "$@"

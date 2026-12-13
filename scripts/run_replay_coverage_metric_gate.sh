@@ -3,31 +3,18 @@
 set -euo pipefail
 
 root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$root_dir"
+cd "$root_dir" || exit 1
 # shellcheck source=scripts/lib/proof_artifact_contract.sh
 source "${root_dir}/scripts/lib/proof_artifact_contract.sh"
 
 mode="${1:-ci}"
-input_path="${2:-crates/franken-engine/tests/fixtures/replay_coverage_metric_input_v1.json}"
+input_path="${2:-}"
 artifact_root="${REPLAY_COVERAGE_METRIC_ARTIFACT_ROOT:-artifacts/replay_coverage_metric}"
-run_id="${REPLAY_COVERAGE_METRIC_RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)}"
-run_dir="${REPLAY_COVERAGE_METRIC_RUN_DIR:-${artifact_root}/${run_id}}"
-code_revision="${REPLAY_COVERAGE_METRIC_CODE_REVISION:-$(git rev-parse HEAD 2>/dev/null || echo unknown)}"
-
-sha256_text() {
-  if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum | awk '{print $1}'
-  elif command -v shasum >/dev/null 2>&1; then
-    shasum -a 256 | awk '{print $1}'
-  elif command -v openssl >/dev/null 2>&1; then
-    openssl dgst -sha256 | awk '{print $NF}'
-  elif command -v python3 >/dev/null 2>&1; then
-    python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
-  else
-    echo "ERROR: a SHA-256 tool (sha256sum, shasum, openssl, or python3) is required" >&2
-    return 127
-  fi
-}
+run_dir="${REPLAY_COVERAGE_METRIC_RUN_DIR:-}"
+code_revision="$(git rev-parse HEAD)"
+binary="${FRANKENCTL_BIN:-target/release/frankenctl}"
+inventory_pin="${REPLAY_COVERAGE_INVENTORY_SHA256:-}"
+driver=(python3 scripts/replay_coverage.py "$binary" "$code_revision")
 
 validate_input_and_detect_placeholders() {
   if [[ ! -f "$input_path" ]]; then
@@ -38,7 +25,7 @@ validate_input_and_detect_placeholders() {
   echo "Processing replay coverage input: $input_path"
 
   # Validate input JSON
-  if ! jq empty < "$input_path" 2>/dev/null; then
+  if ! jq empty < "$input_path"; then
     echo "Error: Invalid JSON in input file: $input_path" >&2
     exit 1
   fi
@@ -141,71 +128,6 @@ validate_input_and_detect_placeholders() {
   export input_validation_failure_count
 }
 
-write_decision_artifacts() {
-  local bundle_dir="$1"
-  local decision_id="$2"
-  local decision_kind="$3"
-  local covered="$4"
-  local trace_path="${bundle_dir}/traces/${decision_id}.json"
-  local report_path="${bundle_dir}/reports/${decision_id}.json"
-  local expected_hash
-  local actual_hash
-  local report_hash
-
-  mkdir -p "$(dirname "$trace_path")" "$(dirname "$report_path")"
-  jq -n \
-    --arg schema_version "franken-engine.replay-coverage-trace.v1" \
-    --arg decision_id "$decision_id" \
-    --arg decision_kind "$decision_kind" \
-    --arg mode "deterministic_strict" \
-    '{schema_version: $schema_version, decision_id: $decision_id, decision_kind: $decision_kind, replay_mode: $mode}' \
-    >"$trace_path"
-
-  expected_hash="sha256:$(printf '%s' "${decision_id}:${decision_kind}:deterministic" | sha256_text)"
-  actual_hash="$expected_hash"
-  if [[ "$covered" != "true" ]]; then
-    actual_hash="sha256:$(printf '%s' "${decision_id}:${decision_kind}:nondeterministic" | sha256_text)"
-  fi
-
-  jq -n \
-    --arg schema_version "franken-engine.replay-coverage-report.v1" \
-    --arg decision_id "$decision_id" \
-    --arg expected_hash "$expected_hash" \
-    --arg actual_hash "$actual_hash" \
-    --argjson exit_code 0 \
-    '{schema_version: $schema_version, decision_id: $decision_id, expected_hash: $expected_hash, actual_hash: $actual_hash, exit_code: $exit_code}' \
-    >"$report_path"
-  report_hash="sha256:$(proof_contract_sha256_file "$report_path")"
-
-  jq -nc \
-    --arg decision_id "$decision_id" \
-    --arg decision_kind "$decision_kind" \
-    --arg trace_id "trace-${decision_id}" \
-    --arg replay_mode "deterministic_strict" \
-    --arg replay_trace_path "$(proof_contract_repo_relative_path "$trace_path")" \
-    --arg replay_report_path "$(proof_contract_repo_relative_path "$report_path")" \
-    --arg expected_hash "$expected_hash" \
-    --arg actual_hash "$actual_hash" \
-    --arg replay_report_hash "$report_hash" \
-    --arg replay_command "frankenctl replay run --trace $(proof_contract_repo_relative_path "$trace_path") --mode strict" \
-    '{
-      decision_id: $decision_id,
-      decision_kind: $decision_kind,
-      security_critical: true,
-      trace_id: $trace_id,
-      replay_mode: $replay_mode,
-      replay_trace_path: $replay_trace_path,
-      replay_report_path: $replay_report_path,
-      expected_hash: $expected_hash,
-      actual_hash: $actual_hash,
-      replay_report_hash: $replay_report_hash,
-      replay_verified: true,
-      replay_command: $replay_command,
-      replay_exit_code: 0,
-      duration_ms: 1
-    }'
-}
-
 write_bundle() {
   local bundle_dir="$1"
   local variant="$2"
@@ -218,7 +140,9 @@ write_bundle() {
   local summary_path="${bundle_dir}/summary.md"
   local decisions_path="${bundle_dir}/decisions.jsonl"
   local envelope_shapes_path="${bundle_dir}/envelope_shapes.json"
-  local verification_command="./scripts/run_replay_coverage_metric_gate.sh ${mode} ${input_path}"
+  local verification_command
+  printf -v verification_command 'FRANKENCTL_BIN=%q REPLAY_COVERAGE_INVENTORY_SHA256=%q ./scripts/run_replay_coverage_metric_gate.sh %q %q' \
+    "$binary" "$inventory_pin" "$variant" "$input_path"
   local manifest_path="${bundle_dir}/manifest.json"
   local run_manifest_path="${bundle_dir}/run_manifest.json"
   local coverage_numerator
@@ -235,13 +159,11 @@ write_bundle() {
 
   mkdir -p "$bundle_dir"
 
-  # Extract decisions from input fixture
-  jq -c '.decisions[] | . + {envelope_shape: (.envelope_shape // "legacy_per_entry")}' < "$input_path" > "$decisions_path"
-
+  local options=()
   if [[ "$fail_one" == "true" ]]; then
-    # Simulate one failure by marking one decision as uncovered.
-    jq -c '.decisions[] | if .decision_id == "allow-extension-read" then . + {replay_verified: false, actual_hash: ("sha256:failure_" + .expected_hash[7:])} else . end' < "$input_path" > "$decisions_path"
+    options+=(--negative)
   fi
+  "${driver[@]}" "$input_path" --verify="$inventory_pin" "${options[@]}" > "$decisions_path"
 
   # Calculate coverage from the decision artifact that will be emitted.
   coverage_denominator="$(jq -s -r '[.[] | select(.security_critical == true)] | length' "$decisions_path")"
@@ -284,10 +206,6 @@ write_bundle() {
     decision="fail"
     reason="replay_evidence_validation_failed"
     failure_count="$input_validation_failure_count"
-  elif [[ "$fail_one" == "true" ]]; then
-    decision="fail"
-    reason="uncovered_security_critical_decisions"
-    failure_count=1
   elif [[ "$coverage_millionths" -ge 1000000 ]]; then
     decision="pass"
     reason="all_security_critical_decisions_replay_backed"
@@ -353,7 +271,7 @@ write_bundle() {
     }' >"$metric_path"
 
   printf '%s\n' "$verification_command" >"$commands_path"
-  jq -r '.replay_command' "$decisions_path" >>"$commands_path"
+  jq -r '.replay_command // empty' "$decisions_path" >>"$commands_path"
 
   jq -c \
     --arg schema_version "$PROOF_ARTIFACT_EVENT_SCHEMA_VERSION" \
@@ -378,7 +296,7 @@ write_bundle() {
         event_name: $event_name,
         severity: (if $covered then "info" else "error" end),
         step_id: $decision.decision_id,
-        command_id: ("replay:" + $decision.trace_id),
+        command_id: ("replay:" + $decision.decision_id),
         metric_id: $metric_id,
         proof_manifest_id: $proof_manifest_id,
         decision_id: $decision.decision_id,
@@ -399,11 +317,12 @@ write_bundle() {
         command: $decision.replay_command,
         exit_code: $decision.replay_exit_code,
         decision: (if $covered then "covered" else "uncovered" end),
-        reason: (if $covered then "replay_artifact_verified" else "nondeterministic_replay_output" end),
+        reason: (if $covered then "replay_artifact_verified" else $decision.verification_error end),
         artifact_path: $artifact_path,
         artifact_hash: $artifact_hash,
         code_revision: $code_revision,
         duration_ms: $decision.duration_ms,
+        verification_duration_ms: $decision.verification_duration_ms,
         freshness_days: 0,
         redaction_status: $redaction_status,
         remediation: (if $covered then "none" else "rerun strict replay and compare deterministic output hashes" end)
@@ -486,6 +405,35 @@ write_bundle() {
 }
 
 case "$mode" in
+  ci|pass|fail_closed) ;;
+  *) echo "usage: $0 [ci|pass|fail_closed] [pinned-inventory.json]" >&2; exit 2 ;;
+esac
+if [[ "${REPLAY_COVERAGE_METRIC_CODE_REVISION:-$code_revision}" != "$code_revision" ]]; then
+  echo "Error: replay coverage revision must match the checkout" >&2
+  exit 2
+fi
+if [[ -z "$run_dir" ]]; then
+  mkdir -p "$artifact_root"
+  if [[ -n "${REPLAY_COVERAGE_METRIC_RUN_ID:-}" ]]; then
+    run_dir="$artifact_root/$REPLAY_COVERAGE_METRIC_RUN_ID"
+  else
+    timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
+    run_dir="$(mktemp -d "$artifact_root/$timestamp.XXXXXXXX")"
+  fi
+fi
+mkdir -p "$run_dir"
+if [[ -n "$(find "$run_dir" -mindepth 1 -print -quit)" ]]; then
+  echo "Error: replay coverage needs a fresh output directory: $run_dir" >&2
+  exit 2
+fi
+if [[ -z "$input_path" ]]; then
+  input_path="$run_dir/live/inventory.json"
+  inventory_pin="$("${driver[@]}" "$input_path")"
+  echo "replay_coverage_inventory=$input_path"
+  echo "replay_coverage_inventory_sha256=$inventory_pin"
+fi
+
+case "$mode" in
   ci)
     write_bundle "${run_dir}/pass" "pass" "false"
     if ! jq -e '.status == "pass" and .failure_count == 0' "${run_dir}/pass/report.json" >/dev/null; then
@@ -494,6 +442,9 @@ case "$mode" in
     fi
     write_bundle "${run_dir}/fail_closed" "fail_closed" "true"
     jq -e '.status == "fail" and .failure_count == 1' "${run_dir}/fail_closed/report.json" >/dev/null
+    jq -e '.uncovered_decision_ids == ["allow-extension-read"] and
+      .events[0].reason == "strict_replay_failed" and .events[0].exit_code == 2' \
+      "${run_dir}/fail_closed/metric_report.json" >/dev/null
     ;;
   pass)
     write_bundle "$run_dir" "pass" "false"
@@ -505,9 +456,5 @@ case "$mode" in
   fail_closed)
     write_bundle "$run_dir" "fail_closed" "true"
     exit 1
-    ;;
-  *)
-    echo "usage: $0 [ci|pass|fail_closed]" >&2
-    exit 2
     ;;
 esac

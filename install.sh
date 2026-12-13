@@ -300,6 +300,135 @@ verify_sigstore() {
 }
 
 # ── Install ───────────────────────────────────────────────────────────────────
+OPERATOR_BINS=(franken_test262_runner franken_lockstep_runner franken_signature_drift_gate franken_zero_placeholder_gate)
+OPERATOR_DATA=(
+  crates/franken-engine/tests/test262_conformance_pins.toml
+  crates/franken-engine/tests/test262_es2020_profile.toml
+  crates/franken-engine/tests/test262_conformance_waivers.toml
+  crates/franken-engine/tests/test262_case_vectors.jsonl
+  crates/franken-engine/tests/fixtures/parser_phase0_semantic_fixtures.json
+  crates/franken-engine/tests/fixtures/lockstep_runtimes.toml
+  crates/franken-engine/tests/fixtures/lockstep_canon_rules.toml
+  scripts/lockstep_runtime_adapter_node.mjs
+  scripts/lockstep_runtime_adapter_bun.mjs
+)
+
+# frankenctl resolves helpers beside its real executable. Keep the executable,
+# helpers and their immutable inputs in one generation and publish one symlink.
+# A failed upgrade leaves the previous generation usable by running processes.
+install_operator_bundle() {
+  local cli="$1" resources="$2" source helper item generation destination entry hash
+  shift 2
+  require_command install
+  require_command ln
+  require_command mv
+  [ "$#" -eq "${#OPERATOR_BINS[@]}" ] || die "incomplete operator binary set"
+  mkdir -p "$DEST_DIR" || die "cannot create install dir: $DEST_DIR"
+  destination="$DEST_DIR/$BINARY_NAME"
+  [ ! -d "$destination" ] || die "install destination is a directory: $destination"
+  generation="$(mktemp -d "$DEST_DIR/.frankenctl.XXXXXXXX")" || die "cannot stage operator bundle"
+  mkdir "$generation/libexec" || die "cannot stage operator tools"
+  install -m 0755 "$cli" "$generation/$BINARY_NAME" || die "cannot stage $BINARY_NAME"
+  if [[ -n "$VERSION" && "$SOURCE_REF_EXPLICIT" -eq 0 ]]; then
+    local reported
+    reported="$(bin_version "$generation/$BINARY_NAME")" || die "cannot identify candidate version"
+    [[ "$reported" == "$BINARY_NAME ${VERSION#v}" ]] || die "operator bundle version mismatch: $reported (requested $VERSION)"
+  fi
+  for item in "${OPERATOR_DATA[@]}"; do
+    source="$resources/$item"
+    [ -s "$source" ] && [ -f "$source" ] && [ ! -L "$source" ] || die "missing operator resource: $item"
+    mkdir -p "$generation/${item%/*}" || die "cannot stage $item"
+    install -m 0644 "$source" "$generation/$item" || die "cannot install $item"
+    hash="$(compute_sha256 "$generation/$item")" || die "cannot digest $item"
+    [[ "$hash" =~ ^[0-9a-f]{64}$ ]] || die "invalid digest for $item"
+    printf '%s %s\n' "$hash" "$item" >>"$generation/resources.sha256" || die "cannot pin $item"
+  done
+  for helper in "${OPERATOR_BINS[@]}"; do
+    source="$1"
+    shift
+    [ -f "$source" ] && [ -x "$source" ] && [ ! -L "$source" ] || die "missing operator binary: $helper"
+    install -m 0755 "$source" "$generation/libexec/$helper" || die "cannot stage $helper"
+    hash="$(compute_sha256 "$generation/libexec/$helper")" || die "cannot digest $helper"
+    [[ "$hash" =~ ^[0-9a-f]{64}$ ]] || die "invalid digest for $helper"
+    printf '%s\n' "$hash" >"$generation/libexec/$helper.sha256" || die "cannot pin $helper"
+  done
+
+  # Bind resource defaults at the Unix package boundary. Preserve the caller's
+  # output paths, flags and child status. Never use a compiled-in source tree.
+  entry="$generation/operator"
+  cat >"$entry" <<'OPERATOR' || die "cannot stage operator entry point"
+#!/usr/bin/env bash
+set -euo pipefail
+base="$(cd "${0%/*}" && pwd -P)"
+name="${0##*/}"
+tool="$base/libexec/$name"
+tests="$base/crates/franken-engine/tests"
+digest() {
+  if command -v sha256sum >/dev/null; then sha256sum <"$1" | awk '{print $1}'
+  elif command -v shasum >/dev/null; then shasum -a 256 <"$1" | awk '{print $1}'
+  else openssl dgst -sha256 <"$1" | awk '{print $NF}'; fi
+}
+if [[ ! -x "$tool" || -L "$tool" || "$(digest "$tool")" != "$(<"$tool.sha256")" ]]; then
+  echo "installed helper integrity mismatch: $name" >&2
+  exit 2
+fi
+if [[ "$name" == franken_test262_runner || "$name" == franken_lockstep_runner ]]; then
+  [[ -s "$base/resources.sha256" ]] || { echo "missing operator resource hashes" >&2; exit 2; }
+  while read -r expected item; do
+    if [[ ! -f "$base/$item" || -L "$base/$item" || "$(digest "$base/$item")" != "$expected" ]]; then
+      echo "installed resource integrity mismatch: $item" >&2
+      exit 2
+    fi
+  done <"$base/resources.sha256"
+fi
+case "$name" in
+  franken_test262_runner)
+    exec "$tool" --pins "$tests/test262_conformance_pins.toml" --profile "$tests/test262_es2020_profile.toml" \
+      --waivers "$tests/test262_conformance_waivers.toml" --case-vectors "$tests/test262_case_vectors.jsonl" "$@" ;;
+  franken_lockstep_runner)
+    defaults=(--fixture-catalog "$tests/fixtures/parser_phase0_semantic_fixtures.json" --canon-rules "$tests/fixtures/lockstep_canon_rules.toml")
+    # A caller-provided config can refer to scripts relative to their cwd.
+    if [[ "${1:-}" == --runtime-specs ]]; then exec "$tool" "${defaults[@]}" "$@"; fi
+    if [[ "${1:-}" == --out && $# -ge 2 && "$2" != /* ]]; then set -- --out "$PWD/$2" "${@:3}"; fi
+    cd "$base" || exit 1
+    specs="$tests/fixtures/lockstep_runtimes.toml"
+    # The report's version_pin comes from this file, not the executable.
+    # Show the versions resolved in the same directory as the runner.
+    for runtime in node bun; do
+      pin="$(awk -F '"' -v prefix="$runtime@" '$1 ~ /^version_pin *= *$/ && index($2, prefix) == 1 {print $2}' "$specs")"
+      if [[ -z "$pin" ]]; then continue; fi
+      version="$("$runtime" --version)" || { echo "cannot identify $runtime for lockstep" >&2; exit 2; }
+      actual="$runtime@${version#v}"
+      if [[ "$pin" != "$actual" ]]; then
+        printf 'lockstep runtime mismatch: declared %s, running %s. Results do not verify the pinned profile.\n' "$pin" "$actual" >&2
+      fi
+    done
+    exec "$tool" "${defaults[@]}" --runtime-specs "$specs" "$@" ;;
+  franken_zero_placeholder_gate)
+    args=()
+    while (( $# )); do
+      case "$1" in
+        --scan-src) exec "$tool" "${args[@]}" "$@" ;;
+        --out-dir|--epoch|--waivers) args+=("$1" "$2"); shift 2 ;;
+        *) break ;;
+      esac
+    done
+    echo "installed zero-placeholder needs --scan-src <source directory>" >&2
+    exit 2 ;;
+  franken_signature_drift_gate) exec "$tool" "$@" ;;
+  *) exit 2 ;;
+esac
+OPERATOR
+  chmod 0755 "$entry" || die "cannot enable operator entry point"
+  for helper in "${OPERATOR_BINS[@]}"; do
+    ln "$entry" "$generation/$helper" || die "cannot link $helper"
+  done
+  self_test "$generation/$BINARY_NAME"
+  ln -s "${generation##*/}/$BINARY_NAME" "$generation/publish" || die "cannot stage operator link"
+  mv -f -- "$generation/publish" "$destination" || die "cannot publish $BINARY_NAME"
+  ok "Installed $BINARY_NAME and operator tools → $destination"
+}
+
 install_binary() {
   require_command install
   require_command mktemp
@@ -339,7 +468,18 @@ extract_and_install() {
     bin="$candidate"
   done < "$candidates"
   [ "$count" -eq 1 ] || die "archive must contain exactly one executable $BINARY_NAME (found $count)"
-  install_binary "$bin"
+  local dir="${bin%/*}" helper found=0
+  local -a helpers=()
+  for helper in "${OPERATOR_BINS[@]}"; do
+    helpers+=("$dir/$helper")
+    if [[ -e "$dir/$helper" || -L "$dir/$helper" ]]; then found=1; fi
+  done
+  if [[ "$found" -eq 1 ]]; then
+    install_operator_bundle "$bin" "$dir" "${helpers[@]}"
+  else
+    # Previously published archives contain only frankenctl.
+    install_binary "$bin"
+  fi
 }
 
 # Try a single target triple's asset; returns 1 on any miss.
@@ -387,7 +527,7 @@ install_from_offline() {
 # CARGO_TARGET_DIR, build.target and build.target-dir can all change its path.
 # Never infer it from a guessed target/release directory or parse JSON with sed.
 cargo_built_executable() {
-  python3 - "$1" "$2" "$BINARY_NAME" <<'PYTHON'
+  python3 - "$1" "$2" "${3:-$BINARY_NAME}" <<'PYTHON'
 import json
 import os
 import sys
@@ -426,7 +566,7 @@ try:
                     raise ValueError("binary artifact path cannot be represented safely in Bash")
                 executables.add(executable)
     if not finished or len(executables) != 1:
-        raise ValueError("expected one frankenctl executable from a completed build")
+        raise ValueError(f"expected one {binary} executable from a completed build")
     executable = executables.pop()
     if not os.path.isfile(executable) or not os.access(executable, os.X_OK):
         raise ValueError("reported binary is not an executable file")
@@ -463,13 +603,28 @@ install_from_source() {
   # Invoke the caller's normal Cargo shim, with its admission and target/cache
   # environment untouched. Keep rendered diagnostics on stderr, and capture
   # only the machine-readable build stream. --locked forbids lockfile updates.
+  local manifest="$src/crates/franken-engine/Cargo.toml" helper artifact
+  local -a bins=(--bin "$BINARY_NAME") helpers=()
+  # Older source tags can predate the operator suite.
+  if [[ -f "$src/crates/franken-engine/src/bin/franken_test262_runner.rs" ]]; then
+    for helper in "${OPERATOR_BINS[@]}"; do bins+=(--bin "$helper"); done
+  fi
   (cd "$src" && cargo build --release --locked --no-default-features \
     --message-format=json-render-diagnostics --manifest-path "$src/Cargo.toml" \
-    -p "$CARGO_PACKAGE" --bin "$BINARY_NAME" > "$messages") \
+    -p "$CARGO_PACKAGE" "${bins[@]}" > "$messages") \
     || die "source build failed for ${REPO}@${revision}; previous install unchanged"
   built="$(cargo_built_executable "$messages" "$src/crates/franken-engine/Cargo.toml")" \
     || die "Cargo did not produce a usable $BINARY_NAME for ${REPO}@${revision}"
-  install_binary "$built"
+  if [[ "${#bins[@]}" -gt 2 ]]; then
+    for helper in "${OPERATOR_BINS[@]}"; do
+      artifact="$(cargo_built_executable "$messages" "$manifest" "$helper")" \
+        || die "Cargo did not produce $helper for ${REPO}@${revision}"
+      helpers+=("$artifact")
+    done
+    install_operator_bundle "$built" "$src" "${helpers[@]}"
+  else
+    install_binary "$built"
+  fi
 }
 
 # ── Shell integration ─────────────────────────────────────────────────────────

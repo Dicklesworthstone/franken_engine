@@ -4849,6 +4849,103 @@ mod function_prototype_call_apply_tests_current {
     }
 
     #[test]
+    fn native_socket_prototype_shares_the_original_duplex_in_both_load_orders() {
+        let stack_bytes = interpreter_execution_stack_bytes(
+            test_config().max_call_depth.min(MAX_NATIVE_RUN_LOOP_DEPTH),
+        )
+        .unwrap();
+        std::thread::Builder::new()
+            .name("native-socket-duplex".into())
+            .stack_size(stack_bytes)
+            .spawn(|| {
+                let caller = test_module_with_functions(Vec::new(), Vec::new());
+                for net_first in [true, false] {
+                    let mut core = test_interpreter();
+                    core.config.instruction_budget = DEFAULT_V8_BUDGET;
+                    core.config
+                        .granted_capabilities
+                        .insert(RuntimeCapability::ModuleLoad);
+                    core.config
+                        .granted_capabilities
+                        .remove(&RuntimeCapability::Timer);
+                    let socket = net_first.then(|| {
+                        let socket = core
+                            .construct_loopback_socket(false, None, Label::Public)
+                            .unwrap();
+                        assert!(
+                            !core
+                                .module_state
+                                .modules
+                                .contains_key("\0franken-engine/native-stream")
+                        );
+                        socket
+                    });
+                    core.config
+                        .granted_capabilities
+                        .insert(RuntimeCapability::Timer);
+                    let stream = core
+                        .source_builtin_module(&caller, NativeBuiltinModule::Stream, None)
+                        .unwrap();
+                    let exports = core
+                        .function_own_property_object(&caller, &stream)
+                        .unwrap()
+                        .unwrap();
+                    let duplex = core.prototype_chain_get(exports, "Duplex").unwrap();
+                    let Value::Object(parent) = core
+                        .get_v(
+                            &caller,
+                            &duplex,
+                            &RuntimePropertyKey::String(JsString::from("prototype")),
+                        )
+                        .unwrap()
+                    else {
+                        panic!("expected Duplex.prototype");
+                    };
+                    core.set_object_property(exports, "Duplex".to_string(), Value::Undefined)
+                        .unwrap();
+                    if !net_first {
+                        let carrier = core.builtin_prototypes["\0franken-engine/native-stream"];
+                        let key = RuntimePropertyKey::String(JsString::from(
+                            "\0franken-engine/stream-duplex-prototype",
+                        ));
+                        core.set_own_runtime_property_label(carrier, &key, &Label::Secret)
+                            .unwrap();
+                    }
+                    let socket = socket.unwrap_or_else(|| {
+                        core.construct_loopback_socket(false, None, Label::Public)
+                            .unwrap()
+                    });
+                    let prototype = core.ordinary_get_prototype_of(socket).unwrap().unwrap();
+                    if !net_first {
+                        assert_eq!(
+                            core.object_mutation_labels.get(&prototype),
+                            Some(&Label::Secret)
+                        );
+                    }
+                    assert_eq!(
+                        core.ordinary_get_prototype_of(prototype).unwrap(),
+                        Some(parent)
+                    );
+                    let server = core
+                        .native_net_function_prototype(NET_SERVER_OPERATION)
+                        .unwrap();
+                    assert_ne!(
+                        core.ordinary_get_prototype_of(server).unwrap(),
+                        Some(parent)
+                    );
+                    let tls = core.native_tls_socket_prototype().unwrap();
+                    assert_eq!(
+                        core.ordinary_get_prototype_of(tls).unwrap(),
+                        Some(prototype)
+                    );
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
     fn native_stream_accessor_admission_keeps_origins_and_nested_labels() {
         let stack_bytes = interpreter_execution_stack_bytes(
             test_config().max_call_depth.min(MAX_NATIVE_RUN_LOOP_DEPTH),

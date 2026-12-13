@@ -3,6 +3,9 @@ use super::*;
 const CONSOLE_MODULE_KEY: &str = "\0franken-engine/native-console";
 const READABLE_STREAM_BRAND_KEY: &str = "\0franken-engine/readable-stream-brand";
 const FETCH_BODY_STREAM_KEY: &str = "\0franken-engine/fetch-body-stream";
+const STREAM_FACTORY_KEY: &str = "\0franken-engine/native-stream";
+const STREAM_DUPLEX_PROTOTYPE: &str = "\0franken-engine/stream-duplex-prototype";
+const NET_SOCKET_PROTOTYPE: &str = "\0franken-engine/native-net/prototype/builtin:NetSocket";
 
 impl InterpreterCore {
     pub(super) fn allocate_readable_with_state(
@@ -14923,8 +14926,8 @@ impl InterpreterCore {
             return Ok(*object);
         }
         let parent = match operation {
-            // The current socket kernel supports EventEmitter and a finite
-            // stream surface, without pretending to initialize Duplex state.
+            // Net authority alone cannot initialize a timer-capable stream
+            // factory. Share the original Duplex prototype once both exist.
             "builtin:NetSocket" | NET_SERVER_OPERATION => {
                 self.ensure_builtin_prototype("EventEmitter")?
             }
@@ -14951,6 +14954,16 @@ impl InterpreterCore {
                     "unref",
                     "setNoDelay",
                     "setKeepAlive",
+                    // Loopback queues own the listener transitions. The
+                    // corresponding Readable methods expect _readableState.
+                    "on",
+                    "addListener",
+                    "once",
+                    "prependListener",
+                    "prependOnceListener",
+                    "off",
+                    "removeListener",
+                    "removeAllListeners",
                 ],
             ),
             _ => ("", &[]),
@@ -14964,10 +14977,82 @@ impl InterpreterCore {
                 Value::BuiltinFunction(function),
             )?;
         }
+        if key == NET_SOCKET_PROTOTYPE
+            && let Some(carrier) = self.builtin_prototypes.get(STREAM_FACTORY_KEY).copied()
+        {
+            self.link_socket_to_duplex(prototype, carrier)?;
+        }
         self.mutate_builtin_prototypes(|prototypes| {
             prototypes.insert(key, prototype);
         });
         Ok(prototype)
+    }
+
+    /// Capture the intrinsic before the first stream export escapes. Future
+    /// writes to exports.Duplex or to the constructor's prototype property
+    /// must not select a guest object as the parent of a native socket.
+    fn capture_duplex_prototype(
+        &mut self,
+        module: &Ir3Module,
+        carrier: ObjectId,
+        exports: &Value,
+    ) -> Result<(), InterpreterError> {
+        let Some(backing) = self.function_own_property_object(module, exports)? else {
+            return Ok(());
+        };
+        let Some(duplex) = self
+            .heap
+            .get(backing.0 as usize)
+            .and_then(|object| object.properties.get("Duplex"))
+            .cloned()
+        else {
+            return Ok(());
+        };
+        if !matches!(
+            self.native_factory_function(&duplex),
+            Some((NativeBuiltinModule::Stream, code, Some(_)))
+                if code.name.as_deref() == Some("Duplex") && code.arity == 1
+        ) {
+            return Ok(());
+        }
+        let key = RuntimePropertyKey::String(JsString::from("Duplex"));
+        self.json_observe_label(self.own_stored_runtime_property_label(backing, &key))?;
+        let prototype = self.default_constructor_prototype_for_value(module, &duplex)?;
+        self.json_store_parsed_property(
+            carrier,
+            JsString::from(STREAM_DUPLEX_PROTOTYPE),
+            Value::Object(prototype),
+        )?;
+        if let Some(socket) = self.builtin_prototypes.get(NET_SOCKET_PROTOTYPE).copied() {
+            self.link_socket_to_duplex(socket, carrier)?;
+        }
+        Ok(())
+    }
+
+    fn link_socket_to_duplex(
+        &mut self,
+        socket: ObjectId,
+        carrier: ObjectId,
+    ) -> Result<(), InterpreterError> {
+        let key = RuntimePropertyKey::String(JsString::from(STREAM_DUPLEX_PROTOTYPE));
+        let Some(Value::Object(duplex)) =
+            self.heap[carrier.0 as usize].own_runtime_property_value(&key)
+        else {
+            return Ok(());
+        };
+        // Never undo a guest's setPrototypeOf, run a public getter, or
+        // force a non-extensible link. OrdinarySetPrototypeOf also handles
+        // cycles, memory accounting, the execution label and GC barriers.
+        if self.heap[socket.0 as usize].prototype
+            == self.builtin_prototypes.get("EventEmitter").copied()
+        {
+            let label = self.own_stored_runtime_property_label(carrier, &key);
+            if label != Label::Public {
+                self.join_object_mutation_label(socket, &label)?;
+            }
+            self.object_set_prototype(None, socket, Some(duplex), 0)?;
+        }
+        Ok(())
     }
 
     /// TLS sockets currently arise only from connect/accept. Keep their
@@ -17059,14 +17144,10 @@ impl InterpreterCore {
                 "\0franken-engine/native-timers/promises",
                 None,
             ),
-            NativeBuiltinModule::Stream => (
-                NativeBuiltinModule::Stream,
-                "\0franken-engine/native-stream",
-                None,
-            ),
+            NativeBuiltinModule::Stream => (NativeBuiltinModule::Stream, STREAM_FACTORY_KEY, None),
             NativeBuiltinModule::StreamPromises => (
                 NativeBuiltinModule::Stream,
-                "\0franken-engine/native-stream",
+                STREAM_FACTORY_KEY,
                 Some("promises"),
             ),
             NativeBuiltinModule::StreamConsumers => (
@@ -17193,6 +17274,9 @@ impl InterpreterCore {
                         &RuntimePropertyKey::String(JsString::from(name)),
                     )?;
                     self.json_store_parsed_property(carrier, JsString::from(name), selected)?;
+                }
+                if factory == NativeBuiltinModule::Stream {
+                    self.capture_duplex_prototype(module, carrier, &value)?;
                 }
                 self.mutate_builtin_prototypes(|prototypes| {
                     prototypes.insert(id.to_string(), carrier);

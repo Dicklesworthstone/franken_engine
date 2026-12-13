@@ -3426,6 +3426,17 @@ fn map_parse_error(error: ParseError) -> EvalError {
 }
 
 fn map_lowering_error(error: LoweringPipelineError) -> EvalError {
+    // A denied ambient access is an expected decision. Preserve the
+    // lowering span when the accessor has one, without inventing a guest
+    // exception or widening the active capability profile.
+    if let LoweringPipelineError::AmbientAuthorityViolation { span, .. } = &error {
+        return annotate_error_stage(
+            EvalError::capability_denied(bound_error_message(&error)),
+            "lowering",
+            span.as_ref()
+                .map(|span| EvalSourceLocation::from_source_span("<eval>", span)),
+        );
+    }
     let mapped = if matches!(error, LoweringPipelineError::SemanticViolation(_)) {
         EvalError::resolution_failure(bound_error_message(&error))
     } else if matches!(error, LoweringPipelineError::FlowLatticeFailure { .. }) {
@@ -4202,6 +4213,28 @@ mod tests {
         assert!(!location.source_label.is_empty());
         assert!(location.start_line >= 1);
         assert!(location.start_column >= 1);
+    }
+
+    #[test]
+    fn denied_direct_eval_reports_the_missing_capability_on_both_lanes() {
+        for (lane, scope) in [(LaneChoice::QuickJs, "quickjs"), (LaneChoice::V8, "v8")] {
+            let failure = eval_with_diagnostics("eval('7; var x;');", None, Some(lane))
+                .expect_err("the public eval profile denies dynamic code generation");
+            assert_eq!(failure.exception_name, None);
+            let error = &failure.error;
+            assert_eq!(error.code, EvalErrorCode::CapabilityDenied);
+            assert_eq!(error.code.class(), EvalErrorClass::Capability);
+            assert!(error.message.contains("runtime.eval"));
+            let ids = error.correlation_ids.as_ref().expect("eval correlation");
+            assert_eq!(ids.policy_id, format!("eval-policy-{scope}"));
+            assert!(ids.trace_id.starts_with(&format!("eval-{scope}-")));
+            let location = error.location.as_ref().expect("call expression span");
+            assert_eq!(location.source_label, "<eval>");
+            assert_eq!((location.start_line, location.start_column), (1, 1));
+            let frame = error.stack_frames.first().expect("lowering frame");
+            assert_eq!(frame.stage, "lowering");
+            assert_eq!(frame.location.as_ref(), Some(location));
+        }
     }
 
     #[test]

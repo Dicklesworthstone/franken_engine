@@ -212,11 +212,26 @@ impl Ir0Module {
         source_label: impl Into<String>,
         source: &str,
     ) -> Self {
-        let strict = tree.goal == crate::ast::ParseGoal::Module
-            || crate::parser::source_has_use_strict_directive(source, tree.goal);
-        let mut module = Self::from_syntax_tree(tree, source_label);
-        module.script_strict = Some(strict);
-        module
+        Self::from_syntax_tree(tree, source_label).with_source_strictness(source)
+    }
+
+    /// Reconstruct the IR0 used by the orchestrator for an admitted file.
+    /// Offline reconstruction must give a statement-free file the same
+    /// completion and retain the original directive prologue.
+    pub fn from_module_file_with_source(
+        tree: SyntaxTree,
+        source_label: impl Into<String>,
+        source: &str,
+    ) -> Self {
+        Self::from_module_file(tree, source_label).with_source_strictness(source)
+    }
+
+    fn with_source_strictness(mut self, source: &str) -> Self {
+        self.script_strict = Some(
+            self.tree.goal == crate::ast::ParseGoal::Module
+                || crate::parser::source_has_use_strict_directive(source, self.tree.goal),
+        );
+        self
     }
 
     pub fn canonical_value(&self) -> CanonicalValue {
@@ -4854,6 +4869,33 @@ mod tests {
                 verify_ir3_specialization(&module).unwrap_err().code,
                 IrErrorCode::InvalidSpecializationLinkage,
             );
+        }
+    }
+
+    #[test]
+    fn ir0_file_reconstruction_preserves_empty_file_span_and_directives() {
+        let parser = crate::parser::CanonicalEs2020Parser;
+        for (goal, source, strict) in [
+            (ParseGoal::Script, "", false),
+            (ParseGoal::Script, "// end", false),
+            (ParseGoal::Module, " \n", true),
+            (ParseGoal::Script, "'use strict';", true),
+            (ParseGoal::Script, "'use\\x20strict';", false),
+        ] {
+            let tree = parser
+                .parse_module_file_with_options(
+                    source,
+                    goal,
+                    &crate::parser::ParserOptions::default(),
+                )
+                .unwrap();
+            let span = tree.span;
+            let mut expected = Ir0Module::from_module_file(tree.clone(), "file.js");
+            expected.script_strict = Some(strict);
+            let actual = Ir0Module::from_module_file_with_source(tree, "file.js", source);
+            assert_eq!(actual, expected);
+            assert_eq!(actual.tree.span, span);
+            assert!(!actual.tree.body.is_empty());
         }
     }
 

@@ -5069,6 +5069,9 @@ hex = "0.4"
 base64 = "0.23"
 mimalloc = { version = "0.1", default-features = false }
 chrono = { version = "0.4", features = ["serde"] }
+# Calendar arithmetic and a pinned, embedded time-zone database. The VM owns
+# the clock and default zone, so do not enable sys or sys-local.
+temporal_rs = { version = "0.2.6", default-features = false, features = ["compiled_data", "float64_representable_durations"] }
 thiserror.workspace = true
 tempfile = "3.0"
 syn = { version = "2.0", features = ["full", "visit"], optional = true }

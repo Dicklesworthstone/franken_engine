@@ -22134,20 +22134,26 @@ fn lower_expression_to_ir1_inner(
             computed,
             span,
         } => {
-            // Check for ambient authority violation on member access
-            // `crypto.constants` is the one authenticated crypto-alias read
-            // whose value is deterministic and engine-owned; exempt it before
-            // the generic `crypto.* => random.read` ambient classifier so the
-            // dedicated lowering below can allocate that immutable bundle.
-            check_member_ambient_authority_violation(
-                object,
-                property,
-                *computed,
-                is_process_next_tick_read(expression, binding_lookup),
-                *span,
-                root_scope_id,
-                binding_lookup,
-            )?;
+            // Read the inert intrinsic's metadata through the same GetProperty
+            // path as a saved reference to it. Do not fold these to constants:
+            // the guest may have changed a descriptor on that function. Calls
+            // and global-object lookups retain their own ambient checks.
+            let eval_metadata = is_eval_value_read(object, binding_lookup)
+                && matches!(
+                    static_member_property_name(property, *computed).as_deref(),
+                    Some("name" | "length" | "prototype")
+                );
+            if !eval_metadata {
+                check_member_ambient_authority_violation(
+                    object,
+                    property,
+                    *computed,
+                    is_process_next_tick_read(expression, binding_lookup),
+                    *span,
+                    root_scope_id,
+                    binding_lookup,
+                )?;
+            }
 
             // `super.x` looks the key up from [[HomeObject]].[[Prototype]] but
             // runs a getter with the activation's `this` as its receiver

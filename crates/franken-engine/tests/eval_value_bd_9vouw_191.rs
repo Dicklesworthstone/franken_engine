@@ -59,6 +59,40 @@ fn eval_read_as_a_value_is_a_function_named_eval() {
 }
 
 #[test]
+fn inert_eval_metadata_uses_the_same_live_descriptors_as_a_saved_reference() {
+    let source = r#"
+        var saved = eval;
+        console.log(eval.name, eval.length, eval.prototype, eval === saved);
+        console.log(eval['name'], eval['length'], eval['prototype']);
+        Object.defineProperty(saved, 'length', {value: 42});
+        console.log(eval.length, saved.length);
+        function local(eval) { return eval.length; }
+        console.log(local({ length: 19 }));
+    "#;
+    for lane in LANES {
+        assert_eq!(
+            run(source, lane).unwrap_or_else(|error| panic!("{lane:?}: {error}")),
+            ["eval 1 undefined true", "eval 1 undefined", "42 42", "19"],
+            "{lane:?}"
+        );
+    }
+}
+
+#[test]
+fn inspecting_eval_metadata_does_not_authorize_dynamic_code() {
+    for source in [
+        "eval.length; eval('2 + 3')",
+        "eval.name; eval.call(null, '2 + 3')",
+        "eval.prototype; globalThis.eval('2 + 3')",
+    ] {
+        for lane in LANES {
+            let error = run(source, lane).expect_err("missing runtime.eval capability");
+            assert!(error.contains("runtime.eval"), "{source}: {error}");
+        }
+    }
+}
+
+#[test]
 fn calling_the_eval_value_throws_a_catchable_eval_error() {
     let source = "var e = eval\ntry { e('1 + 1'); console.log('ran') } catch (err) { console.log(err.name, err instanceof EvalError) }\ntry { (0, eval)('2'); console.log('ran') } catch (err) { console.log(err.name) }\n";
     for lane in LANES {

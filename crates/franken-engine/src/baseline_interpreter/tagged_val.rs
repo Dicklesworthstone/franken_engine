@@ -1389,10 +1389,10 @@ mod tests {
             Value::AsyncGeneratorObject(15),
             Value::Promise(16),
             Value::BuiltinFunction(BuiltinFunction {
-                kind: BuiltinFunctionKind::ObjectKeys,
-                name: "keys".to_string(),
-                bound_this: None,
-                bound_args: Vec::new(),
+                kind: BuiltinFunctionKind::ConsoleLog,
+                module_specifier: Default::default(),
+                iterator_handle: None,
+                bound_object: None,
             }),
             Value::Accessor {
                 get: Some(Arc::new(Value::Function(1))),

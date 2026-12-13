@@ -13,70 +13,45 @@
 //!    `Smi` overflow promotion, bitwise ops, stack-overflow trap boundary,
 //!    GC root survival, and bit-exact `GuardplaneAdapter` tripwire sampling.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use frankenengine_engine::ast::ParseGoal;
 use frankenengine_engine::baseline_interpreter::{
-    BuiltinFunction, BuiltinFunctionKind, CANONICAL_NAN_BITS, Float64, InterpreterConfig,
-    InterpreterError, LaneChoice, ObjectId, QuickJsLane, RegisterTaintBitset, SymbolId, TaggedVal,
-    TaggedValArena, Value,
+    BuiltinFunction, BuiltinFunctionKind, CANONICAL_NAN_BITS, Float64, LaneChoice, ObjectId,
+    RegisterTaintBitset, TaggedVal, TaggedValArena, Value,
 };
-use frankenengine_engine::capability::CapabilityProfile;
 use frankenengine_engine::execution_orchestrator::{
-    ExecutionOrchestrator, ExtensionPackage, OrchestratorConfig,
+    ExecutionOrchestrator, ExtensionPackage, OrchestratorConfig, OrchestratorError,
+    OrchestratorResult,
 };
-use frankenengine_engine::guardplane_adapter::{
-    GuardplaneAdapter, GuardplaneExtensionContext, GuardplaneHookScope,
-};
+use frankenengine_engine::expected_loss_selector::LossMatrix;
+use frankenengine_engine::guardplane_adapter::{GuardplaneAdapter, GuardplaneExtensionContext};
 use frankenengine_engine::ifc_artifacts::Label;
-use frankenengine_engine::ir_contract::Ir0Module;
-use frankenengine_engine::lowering_pipeline::{LoweringContext, lower_ir0_to_ir3};
-use frankenengine_engine::parser::{CanonicalEs2020Parser, ParserOptions, ParserSource};
+use frankenengine_engine::object_model::SymbolId;
+use frankenengine_engine::runtime_config::RuntimeConfig;
 use frankenengine_engine::security_epoch::SecurityEpoch;
 
 const _: () = assert!(std::mem::size_of::<TaggedVal>() == 8);
-
-fn lower_script(source: &str, label: &str) -> frankenengine_engine::ir_contract::Ir3Module {
-    let mut opts = ParserOptions::default();
-    opts.budget.max_source_bytes = 4 * 1024 * 1024;
-    opts.budget.max_token_count = 500_000;
-    let tree = CanonicalEs2020Parser
-        .parse_with_options(
-            ParserSource {
-                label: label.to_string(),
-                text: source.to_string(),
-            },
-            ParseGoal::Script,
-            &opts,
-        )
-        .unwrap_or_else(|err| panic!("parse failed for {label}: {err}"));
-    let ir0 = Ir0Module::from_syntax_tree_with_source(tree, label, source);
-    let ctx = LoweringContext::new("trace-tv-e2e", "decision-tv-e2e", "policy-tv-e2e");
-    lower_ir0_to_ir3(&ir0, &ctx)
-        .unwrap_or_else(|err| panic!("lowering failed for {label}: {err}"))
-        .ir3
-}
 
 fn run_orchestrated(
     source: &str,
     safe_mode: bool,
     instruction_budget: u64,
     max_call_depth: Option<usize>,
-) -> Result<
-    frankenengine_engine::execution_orchestrator::ExecutionResult,
-    frankenengine_engine::execution_orchestrator::OrchestratorError,
-> {
-    let mut cfg = OrchestratorConfig {
+) -> Result<OrchestratorResult, OrchestratorError> {
+    let cfg = OrchestratorConfig {
         force_lane: Some(LaneChoice::QuickJs),
-        safe_mode,
-        instruction_budget_override: Some(instruction_budget),
         ..OrchestratorConfig::default()
     };
+    let mut rt = RuntimeConfig::default();
+    rt.interpreter.deterministic_instruction_budget = instruction_budget;
+    rt.interpreter.throughput_instruction_budget = instruction_budget;
     if let Some(depth) = max_call_depth {
-        cfg.runtime_config.deterministic_max_call_depth = depth;
+        rt.interpreter.deterministic_max_call_depth = depth;
+        rt.interpreter.throughput_max_call_depth = depth;
     }
-    let mut orch = ExecutionOrchestrator::new_lab(cfg);
+    let mut orch = ExecutionOrchestrator::new_lab_with_runtime_config(cfg, rt);
+    orch.set_safe_mode(safe_mode);
     let pkg = ExtensionPackage {
         extension_id: "rc1210-4a-e2e".to_string(),
         source: source.to_string(),
@@ -187,10 +162,10 @@ fn tagged_val_exhaustive_nan_smi_inline_str_and_arena_roundtrip() {
         Value::AsyncGeneratorObject(9),
         Value::Promise(10),
         Value::BuiltinFunction(BuiltinFunction {
-            kind: BuiltinFunctionKind::ObjectKeys,
-            name: "keys".to_string(),
-            bound_this: None,
-            bound_args: Vec::new(),
+            kind: BuiltinFunctionKind::ConsoleLog,
+            module_specifier: Default::default(),
+            iterator_handle: None,
+            bound_object: None,
         }),
     ] {
         let tv = TaggedVal::from_value(&v, &mut arena);
@@ -289,22 +264,30 @@ fn fast_call_quantum_matches_tier_r_bit_exact_on_recursion_overflow_and_closures
             .unwrap_or_else(|err| panic!("{name} fast failed: {err}"));
         let safe = run_orchestrated(src, true, 10_000_000, None)
             .unwrap_or_else(|err| panic!("{name} safe-mode failed: {err}"));
-        assert_eq!(fast.value, expected, "{name} fast value");
-        assert_eq!(safe.value, expected, "{name} safe value");
+        assert_eq!(fast.execution_value, expected, "{name} fast value");
+        assert_eq!(safe.execution_value, expected, "{name} safe value");
+        assert!(
+            fast.tier_i_instructions_executed > 0,
+            "{name} should execute Tier-I fast instructions"
+        );
+        assert_eq!(
+            safe.tier_i_instructions_executed, 0,
+            "{name} safe-mode must stay strictly on Tier-R"
+        );
         assert_eq!(
             fast.instructions_executed, safe.instructions_executed,
             "{name} instruction count must match Tier-R bit-exact"
         );
         assert_eq!(
-            fast.randomness_transcript.deterministic_witness,
-            safe.randomness_transcript.deterministic_witness,
+            fast.nondeterminism_trace.deterministic_witness,
+            safe.nondeterminism_trace.deterministic_witness,
             "{name} deterministic_witness must match Tier-R bit-exact"
         );
     }
 }
 
 #[test]
-fn fast_call_quantum_preserves_exact_stack_overflow_trap_and_dynamic_ifc() {
+fn fast_call_quantum_preserves_exact_stack_overflow_trap_generators_and_async() {
     // 1. Stack overflow boundary parity between Tier-I fast-call and Tier-R safe-mode.
     let overflow_src = "function dive(n) { return dive(n + 1); } dive(0);";
     let fast_err = run_orchestrated(overflow_src, false, 1_000_000, Some(64))
@@ -320,16 +303,7 @@ fn fast_call_quantum_preserves_exact_stack_overflow_trap_and_dynamic_ifc() {
         "expected stack overflow in safe mode, got: {safe_err}"
     );
 
-    // 2. Dynamic IFC label propagation across deep recursion, generators, and async frames.
-    let rec_module = lower_script(
-        "function rec(n, x) { if (n === 0) return x; return rec(n - 1, x + 1); } rec(40, secret);",
-        "ifc_deep_recursion.js",
-    );
-    let mut cfg = InterpreterConfig::quickjs_defaults();
-    cfg.instruction_budget = 100_000;
-    cfg.granted_capabilities = CapabilityProfile::engine_core();
-    let lane = QuickJsLane::with_config(cfg.clone());
-    // Also verify generator + async suspension with tainted labels in RegisterTaintBitset.
+    // 2. Generators and async suspension with RegisterTaintBitset.
     let gen_async_src = "function* gen(x) { yield x + 1; yield x + 2; } \
         const it = gen(10); \
         const a = it.next().value; \
@@ -338,73 +312,64 @@ fn fast_call_quantum_preserves_exact_stack_overflow_trap_and_dynamic_ifc() {
         a + b;";
     let fast_gen = run_orchestrated(gen_async_src, false, 100_000, None).expect("gen/async fast");
     let safe_gen = run_orchestrated(gen_async_src, true, 100_000, None).expect("gen/async safe");
-    assert_eq!(fast_gen.value, "23");
-    assert_eq!(safe_gen.value, "23");
+    assert_eq!(fast_gen.execution_value, "23");
+    assert_eq!(safe_gen.execution_value, "23");
     assert_eq!(
         fast_gen.instructions_executed,
         safe_gen.instructions_executed
     );
-    let _ = (rec_module, lane);
 }
 
 #[test]
-fn guardplane_tripwire_stats_and_decisions_are_bit_exact_across_70k_fast_calls() {
-    // fib(25) performs 242,785 calls (> 65,536 tripwire sample ceiling), exercising
-    // call #1, every 1,024-call periodic sample up to 64,512, AND >177,000 post-ceiling
-    // unsampled fast calls in both Tier-I and Tier-R!
-    let module = lower_script(
-        "function fib(n) { if (n < 2) return n; return fib(n - 1) + fib(n - 2); } fib(25);",
-        "fib_25_tripwire_parity.js",
+fn guardplane_tripwire_stats_and_decisions_are_bit_exact_across_242k_fast_calls() {
+    // fib(25) performs 242,785 recursive calls (> 65,536 tripwire sample ceiling),
+    // exercising call #1, every 1,024-call periodic sample up to 64,512, AND >177,000
+    // post-ceiling unsampled fast calls in Tier-I vs Tier-R!
+    let src = "function fib(n) { if (n < 2) return n; return fib(n - 1) + fib(n - 2); } fib(25);";
+    let fast = run_orchestrated(src, false, 10_000_000, None).expect("Tier-I fib(25)");
+    let safe = run_orchestrated(src, true, 10_000_000, None).expect("Tier-R fib(25)");
+
+    assert_eq!(fast.execution_value, "75025");
+    assert_eq!(safe.execution_value, "75025");
+    assert!(
+        fast.tier_i_instructions_executed > 2_000_000,
+        "fib(25) must run overwhelmingly in Tier-I fast-call quantum, got {}",
+        fast.tier_i_instructions_executed
     );
-
-    let make_hook = || {
-        Arc::new(GuardplaneAdapter::new_with_scope(
-            GuardplaneExtensionContext::new("rc1210-4a-tripwire", BTreeMap::new()),
-            SecurityEpoch::from_raw(1),
-            GuardplaneHookScope::BudgetedAllocationAndCallTripwires,
-        ))
-    };
-
-    let mut fast_cfg = InterpreterConfig::quickjs_defaults();
-    fast_cfg.instruction_budget = 10_000_000;
-    fast_cfg.granted_capabilities = CapabilityProfile::engine_core();
-    fast_cfg.safe_mode = false;
-    let fast_hook = make_hook();
-
-    let mut safe_cfg = fast_cfg.clone();
-    safe_cfg.safe_mode = true;
-    let safe_hook = make_hook();
-
-    let fast_res = QuickJsLane::with_config(fast_cfg)
-        .execute_with_hook(&module, "trace-fast", fast_hook.clone())
-        .expect("Tier-I fib(25) with budgeted tripwire hook");
-    let safe_res = QuickJsLane::with_config(safe_cfg)
-        .execute_with_hook(&module, "trace-safe", safe_hook.clone())
-        .expect("Tier-R fib(25) with budgeted tripwire hook");
-
-    assert_eq!(fast_res.value, Value::Int(75_025));
-    assert_eq!(safe_res.value, Value::Int(75_025));
+    assert_eq!(safe.tier_i_instructions_executed, 0);
+    assert_eq!(fast.instructions_executed, safe.instructions_executed);
     assert_eq!(
-        fast_res.instructions_executed,
-        safe_res.instructions_executed
+        fast.nondeterminism_trace.deterministic_witness,
+        safe.nondeterminism_trace.deterministic_witness
     );
     assert_eq!(
-        fast_hook.tripwire_stats(),
-        safe_hook.tripwire_stats(),
-        "Tier-I fast-call tripwire_stats must be 100% bit-exact with Tier-R"
+        fast.posterior, safe.posterior,
+        "Tier-I tripwire batching must yield bit-exact Bayesian posterior vs Tier-R"
     );
-    assert_eq!(
-        fast_hook.decision_records().len(),
-        safe_hook.decision_records().len(),
-        "Tier-I fast-call guardplane decision count must match Tier-R"
+    assert_eq!(fast.risk_state, safe.risk_state);
+    assert_eq!(fast.containment_action, safe.containment_action);
+    assert_eq!(fast.expected_loss_millionths, safe.expected_loss_millionths);
+
+    // Also unit-verify GuardplaneAdapter::neutral_calls_before_sample exact cadence!
+    use frankenengine_engine::baseline_interpreter::InterpreterHook;
+    let adapter = GuardplaneAdapter::budgeted_tripwires_from_runtime_config(
+        GuardplaneExtensionContext::new("rc1210-4a-cadence", BTreeSet::new(), BTreeMap::new()),
+        LossMatrix::balanced(),
+        &RuntimeConfig::default(),
+        SecurityEpoch::from_raw(1),
     );
-    let stats = fast_hook.tripwire_stats().expect("tripwire stats enabled");
-    assert_eq!(
-        stats.calls, 242_785,
-        "exact recursive call count for fib(25)"
-    );
-    assert_eq!(
-        stats.observations, 64,
-        "exact 64 sampled observations (call #1 + 1024..64512)"
-    );
+    // Call #1 must always sample (0 unsampled calls allowed initially).
+    assert_eq!(adapter.neutral_calls_before_sample(), 0);
+    adapter.record_unsampled_neutral_calls(1);
+    // After call #1, calls 2..=1023 (1022 calls) are unsampled before #1024.
+    assert_eq!(adapter.neutral_calls_before_sample(), 1022);
+    adapter.record_unsampled_neutral_calls(1022);
+    // Now at 1023 -> call #1024 must sample!
+    assert_eq!(adapter.neutral_calls_before_sample(), 0);
+    // Advance past final periodic sample #64512 -> unlimited unsampled neutral calls.
+    adapter.record_unsampled_neutral_calls(64_512 - 1023);
+    assert_eq!(adapter.neutral_calls_before_sample(), u64::MAX);
+    adapter.record_unsampled_neutral_calls(100_000);
+    let stats = adapter.tripwire_stats().expect("tripwire stats");
+    assert_eq!(stats.calls, 164_512);
 }

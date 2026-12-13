@@ -677,7 +677,20 @@ A recurring motif across every wave of the project: any time a content hash mixe
 - `strict` replay status (not `validate`-only)
 - complete evidence fields (no NULLs in required positions)
 
-Run: `./scripts/run_replay_coverage_metric_gate.sh ci`.
+Run `./scripts/run_replay_coverage_metric_gate.sh ci` with a trusted
+`target/release/frankenctl` or set `FRANKENCTL_BIN` to its path. This captures
+an allowed file read, a denied write and a guardplane escalation, then repeats
+strict replay with a wrong trust pin for the read as a negative control.
+Keep the printed inventory SHA-256 separately from the evidence directory.
+To recheck the same captures with the same executable and checkout revision, run
+
+```bash
+REPLAY_COVERAGE_INVENTORY_SHA256="$retained_sha256" \
+  ./scripts/run_replay_coverage_metric_gate.sh pass "$run_dir/live/inventory.json"
+```
+
+Only use a digest retained from a trusted capture. A digest supplied alongside
+an untrusted report cannot establish who produced it.
 
 The CLI surface for replay is `frankenctl replay run --mode strict|best-effort|validate --trace <path> [--compare-trace <path>]`. Without `--compare-trace`, it re-executes a captured run report; with that flag, it compares two nondeterminism traces. `strict` mode fails on divergence; the other modes report divergences for triage.
 

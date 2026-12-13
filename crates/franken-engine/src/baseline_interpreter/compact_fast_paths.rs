@@ -1262,6 +1262,16 @@ struct CallbackWindow {
     wrapper_base: usize,
     frame_base: usize,
     end: usize,
+    frame_bytes: u64,
+}
+
+/// One array iteration. Only a public leaf and a proven ordinary output
+/// append can hand the same admission to the next visit.
+struct ArrayVisits<'a> {
+    id: ObjectId,
+    callback: &'a Value,
+    this_arg: &'a Value,
+    admitted: Option<(CallbackWindow, u64)>,
 }
 
 const _: () = {
@@ -8097,6 +8107,7 @@ impl InterpreterCore {
             wrapper_base,
             frame_base,
             end,
+            frame_bytes: extra,
         })
     }
 
@@ -8124,6 +8135,7 @@ impl InterpreterCore {
             wrapper_base,
             frame_base,
             end,
+            ..
         } = window;
         let wrapper_width = frame_base - wrapper_base;
         debug_assert_eq!(wrapper_width, 2 + arguments.len());
@@ -8277,6 +8289,75 @@ impl InterpreterCore {
         Some(value.into_value())
     }
 
+    /// Own tagged slots need neither a getter nor a label lookup. The live
+    /// value and the callback body (including captured cells, sampled hooks,
+    /// cancellation and instruction fuel) are still checked on every visit.
+    fn public_array_visit(
+        &mut self,
+        module: &Ir3Module,
+        visits: &mut ArrayVisits<'_>,
+        index: usize,
+    ) -> Option<(Value, Value)> {
+        // Consume before any possible bailout. Never carry the proof through
+        // a generic get, a missed callback, or an observable output store.
+        let previous = visits.admitted.take();
+        let id = visits.id;
+        let array = self.heap.get(id.0 as usize)?;
+        if previous.is_none()
+            && (!array.is_array
+                || array.typed_array.is_some()
+                || array.brand().is_some()
+                || !array.property_labels_exact_empty()
+                || array.properties.get_ordinary_int("length").is_none()
+                || self.object_mutation_labels.contains_key(&id)
+                || self.binary_storage_label_ref(id).is_some())
+        {
+            return None;
+        }
+        let n = u32::try_from(index).ok()?;
+        let tagged = array.properties.get_index_tagged(n)?;
+        // Even a zero-arity leaf stages all three arguments. Inline strings
+        // would add a charged payload to the wrapper frame.
+        if tagged.is_inline_str() {
+            return None;
+        }
+        let element = tagged.try_to_scalar_value()?;
+        debug_assert!(Self::static_register_value(&element));
+        let arguments = [element, Value::Int(i64::from(n)), Value::Object(id)];
+        let (window, limit) = if let Some(admission) = previous {
+            admission
+        } else {
+            let window =
+                self.public_callback_window(module, visits.callback, visits.this_arg, &arguments)?;
+            let snapshot_bytes = self
+                .preflight_inline_method_call_with_labels(
+                    Some(module),
+                    visits.callback,
+                    arguments.len(),
+                    None,
+                    None,
+                    0,
+                )
+                .ok()?;
+            // Either transient peak can refuse before the next call. The
+            // collector fires at equality, the memory limit only above it.
+            // The number of heap objects cannot change on a packed append.
+            let (_, _, _, trigger) = self.fast_quantum_gc_params();
+            let gc_cap = trigger.checked_sub(1)?.checked_sub(window.frame_bytes)?;
+            let memory_cap = self
+                .fast_quantum_max_base_mem(self.config.max_total_memory_bytes)?
+                .checked_sub(window.frame_bytes.max(snapshot_bytes))?;
+            (window, gc_cap.min(memory_cap))
+        };
+        if self.estimated_memory_bytes > limit {
+            return None;
+        }
+        let outcome = self.run_public_callback(module, visits.callback, &arguments, window)?;
+        visits.admitted = Some((window, limit));
+        let [element, _, _] = arguments;
+        Some((element, outcome))
+    }
+
     /// Predicate methods and forEach snapshot length once, but read a live
     /// element on each visit. Only the find family and typed-array algorithms
     /// visit missing indices. A callback can change the next descriptor,
@@ -8319,56 +8400,15 @@ impl InterpreterCore {
             K::ArrayFindIndex | K::ArrayFindLastIndex => Value::Int(-1),
             _ => Value::Undefined,
         };
-        let mut admitted = None;
+        let mut visits = ArrayVisits {
+            id,
+            callback: &callback,
+            this_arg: &this_arg,
+            admitted: None,
+        };
         for offset in 0..len {
             let index = if reverse { len - 1 - offset } else { offset };
-            // Take the proof before any operation which may run guest code.
-            // Only a successful bounded leaf can give it back. The array,
-            // receiver, caller, zero-payload windows and peak snapshot charge
-            // remain unchanged between successes. A captured scalar may
-            // change, so the body must read its current value on every call.
-            let previous = admitted.take();
-            let fast = (|| {
-                let array = self.heap.get(id.0 as usize)?;
-                if previous.is_none()
-                    && (!array.is_array
-                        || array.typed_array.is_some()
-                        || array.brand().is_some()
-                        || !array.property_labels_exact_empty()
-                        || self.object_mutation_labels.contains_key(&id)
-                        || self.binary_storage_label_ref(id).is_some())
-                {
-                    return None;
-                }
-                // A tagged slot proves own presence. Accessors, strings,
-                // side-table entries and holes use ordinary Get and IFC.
-                let n = u32::try_from(index).ok()?;
-                let tagged = array.properties.get_index_tagged(n)?;
-                // Even a zero-arity leaf stages all three arguments. Inline
-                // strings would add a charged payload to the wrapper frame.
-                if tagged.is_inline_str() {
-                    return None;
-                }
-                let element = tagged.try_to_scalar_value()?;
-                debug_assert!(Self::static_register_value(&element));
-                let arguments = [element, Value::Int(i64::from(n)), Value::Object(id)];
-                let window = previous.or_else(|| {
-                    let window =
-                        self.public_callback_window(module, &callback, &this_arg, &arguments)?;
-                    self.preflight_inline_method_call_with_argument_label(
-                        Some(module),
-                        &callback,
-                        arguments.len(),
-                        None,
-                    )
-                    .ok()?;
-                    Some(window)
-                })?;
-                let outcome = self.run_public_callback(module, &callback, &arguments, window)?;
-                admitted = Some(window);
-                let [element, _, _] = arguments;
-                Some((element, outcome))
-            })();
+            let fast = self.public_array_visit(module, &mut visits, index);
             let (element, outcome) = if let Some(pair) = fast {
                 pair
             } else {
@@ -8410,6 +8450,132 @@ impl InterpreterCore {
             self.join_into_pending_hostcall_result_label(Some(observed))?;
         }
         Ok(result)
+    }
+
+    /// Map keeps the original indices and length. Filter compacts the
+    /// accepted elements and carries selection provenance even over rejects.
+    pub(super) fn array_callback_transform(
+        &mut self,
+        module: &Ir3Module,
+        builtin: &super::BuiltinFunction,
+        receiver: Option<Value>,
+        args: super::RegRange,
+        receiver_register: Option<u32>,
+    ) -> Result<Value, InterpreterError> {
+        let filtering = builtin.kind == BuiltinFunctionKind::ArrayFilter;
+        let method = if filtering {
+            "Array.prototype.filter"
+        } else {
+            "Array.prototype.map"
+        };
+        let (id, callback, this_arg, len) = self.array_callback_receiver(
+            receiver,
+            args,
+            Self::is_typed_array_prototype_builtin(builtin),
+            method,
+        )?;
+        let allocation =
+            self.array_species_allocation(module, id, if filtering { 0 } else { len as u64 })?;
+        let result = allocation.object;
+        if !allocation.intrinsic {
+            // A constructor can leak its result, return the receiver, or
+            // return a proxy. All of its property definitions are observable.
+            return self.with_custom_array_species_result(
+                id,
+                result,
+                args,
+                receiver_register,
+                |core| {
+                    core.generic_iterate_result(
+                        module,
+                        id,
+                        builtin.kind,
+                        len as u64,
+                        &callback,
+                        &this_arg,
+                        Some(result),
+                    )
+                },
+            );
+        }
+        let mut prefix = Label::Public;
+        if filtering {
+            let mut source = self.join_arg_range_label(args)?;
+            if let Some(register) = receiver_register {
+                source = self.join_owned_label_with_temporary_budget(
+                    source,
+                    self.get_register_label(register)?,
+                )?;
+            }
+            prefix = self.array_result_prefix_label(id, result, &source)?;
+            self.record_array_result_prefix_label(result, &prefix)?;
+        }
+        let mut visits = ArrayVisits {
+            id,
+            callback: &callback,
+            this_arg: &this_arg,
+            admitted: None,
+        };
+        let mut out = 0usize;
+        for index in 0..len {
+            let (element, outcome, label) = if let Some((element, outcome)) =
+                self.public_array_visit(module, &mut visits, index)
+            {
+                (element, outcome, Label::Public)
+            } else {
+                let Some(element) = self.array_index_get(Some(module), id, index)? else {
+                    continue;
+                };
+                let saved = if filtering {
+                    element.clone()
+                } else {
+                    Value::Undefined
+                };
+                let (outcome, label) =
+                    self.with_gc_nested_request(vec![Value::Object(result)], |core| {
+                        core.invoke_labeled_array_callback(
+                            Some(module),
+                            &callback,
+                            this_arg.clone(),
+                            element,
+                            index,
+                            id,
+                        )
+                    })?;
+                (saved, outcome, label)
+            };
+            let packed = if filtering {
+                // An admitted visit proves a public own length and a public
+                // return, with no pending or source mutation label. Check the
+                // output as well before eliding the zero-byte Public join.
+                if visits.admitted.is_none()
+                    || prefix != Label::Public
+                    || self.object_mutation_labels.contains_key(&result)
+                {
+                    prefix = self.array_result_prefix_label(id, result, &prefix.max(label))?;
+                    self.record_array_result_prefix_label(result, &prefix)?;
+                }
+                if !outcome.is_truthy() {
+                    continue;
+                }
+                let packed = self.define_array_callback_result(result, out, element, &prefix)?;
+                out += 1;
+                packed
+            } else {
+                self.define_array_callback_result(result, index, outcome, &label)?
+            };
+            if !packed {
+                visits.admitted = None;
+            }
+        }
+        if filtering {
+            self.set_object_property(
+                result,
+                "length".to_owned(),
+                Value::Int(i64::try_from(out).unwrap_or(i64::MAX)),
+            )?;
+        }
+        Ok(Value::Object(result))
     }
 
     /// Only the merge owns this comparison function. It permutes private
@@ -10000,6 +10166,206 @@ mod tests {
             Arc::new(CompactTier1Program::compile(module).unwrap()),
         ));
         core
+    }
+
+    #[test]
+    fn public_callback_transform_rechecks_the_growing_snapshot_peak() {
+        use crate::ifc_artifacts::Label;
+
+        let module = lower_script("function add(x,i){return x+i;} add;");
+        let callback = Value::Function(1);
+        let mut core = callback_with_capture(&module, Default::default());
+        let id = core
+            .alloc_array_from_values(&std::array::from_fn::<_, 8, _>(|_| Value::Int(7)))
+            .unwrap();
+        let result = core.alloc_array_with_length(8).unwrap();
+        let mut visits = super::ArrayVisits {
+            id,
+            callback: &callback,
+            this_arg: &Value::Undefined,
+            admitted: None,
+        };
+        // Warm both ordinary windows. Give the next snapshot precisely two
+        // integer appends' worth of headroom after the current live set.
+        core.invoke_labeled_array_callback(
+            Some(&module),
+            &callback,
+            Value::Undefined,
+            Value::Int(7),
+            0,
+            id,
+        )
+        .unwrap();
+        let charge = core
+            .preflight_inline_method_call_with_labels(Some(&module), &callback, 3, None, None, 0)
+            .unwrap();
+        let start = core.estimated_memory_bytes();
+        core.config.max_total_memory_bytes = start + charge + 8;
+        for i in 0..3 {
+            let (element, value) = core.public_array_visit(&module, &mut visits, i).unwrap();
+            assert_eq!(element, Value::Int(7));
+            assert_eq!(value, Value::Int(7 + i as i64));
+            assert_eq!(
+                core.define_array_callback_result(result, i, value, &Label::Public),
+                Ok(true)
+            );
+        }
+        assert_eq!(core.estimated_memory_bytes(), start + 12);
+        let epoch = core.seed_epoch;
+        let steps = core.instructions_executed;
+        assert!(visits.admitted.is_some());
+        assert!(core.public_array_visit(&module, &mut visits, 3).is_none());
+        assert!(visits.admitted.is_none());
+        assert!(matches!(
+            core.invoke_labeled_array_callback(
+                Some(&module),
+                &callback,
+                Value::Undefined,
+                Value::Int(7),
+                3,
+                id,
+            ),
+            Err(super::InterpreterError::MemoryBudgetExceeded { .. })
+        ));
+        assert_eq!(core.seed_epoch, epoch);
+        assert_eq!(core.instructions_executed, steps);
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+    }
+
+    #[test]
+    fn public_callback_transforms_match_observable_visits_and_partial_results() {
+        use crate::baseline_interpreter::{
+            BuiltinFunction, BuiltinFunctionKind as K, RuntimePropertyKey,
+        };
+        use crate::ifc_artifacts::Label;
+        use crate::ir_contract::RegRange;
+
+        let module = lower_script("function choose(x,i){return i!==4;} choose;");
+        let callback = Value::Function(1);
+        for kind in [K::ArrayMap, K::ArrayFilter] {
+            let filtering = kind == K::ArrayFilter;
+            let builtin = BuiltinFunction::new_kind(kind);
+            for budget in (0..=45).chain([5119, 5120, 5121, 20_000]) {
+                let len = if budget < 50 { 12 } else { 2053 };
+                let mut values: Vec<_> = (0..len as i64).map(Value::Int).collect();
+                values[3] = Value::str("a");
+                values[6] = Value::str("a non-inline string");
+                values[8] = Value::Float(Float64::new(-0.0));
+                let make_core = || {
+                    let mut core = callback_with_capture(&module, Default::default());
+                    core.write_reg(0, callback.clone()).unwrap();
+                    let id = core.alloc_array_from_values(&values).unwrap();
+                    if budget == 5121 {
+                        // A rejected element still taints later compacted positions.
+                        core.set_own_runtime_property_label(
+                            id,
+                            &RuntimePropertyKey::String("4".into()),
+                            &Label::Secret,
+                        )
+                        .unwrap();
+                    }
+                    core.config.instruction_budget = budget;
+                    let hook = budgeted_hooks();
+                    core.hook = Some(hook.clone());
+                    (core, id, hook)
+                };
+                let (mut fast, id, observed) = make_core();
+                let (mut ordinary, other, reference) = make_core();
+                assert_eq!(id, other);
+                let actual = fast.array_callback_transform(
+                    &module,
+                    &builtin,
+                    Some(Value::Object(id)),
+                    RegRange { start: 0, count: 1 },
+                    None,
+                );
+                let result = ordinary
+                    .array_species_allocation(&module, id, if filtering { 0 } else { len as u64 })
+                    .unwrap()
+                    .object;
+                let expected = (|| {
+                    let mut out = 0;
+                    let mut prefix = Label::Public;
+                    for i in 0..len {
+                        let element = ordinary.array_index_get(Some(&module), id, i)?.unwrap();
+                        let (value, label) = ordinary.with_gc_nested_request(
+                            vec![Value::Object(result)],
+                            |core| {
+                                core.invoke_labeled_array_callback(
+                                    Some(&module),
+                                    &callback,
+                                    Value::Undefined,
+                                    element.clone(),
+                                    i,
+                                    id,
+                                )
+                            },
+                        )?;
+                        if filtering {
+                            prefix = ordinary.array_result_prefix_label(
+                                id,
+                                result,
+                                &prefix.max(label),
+                            )?;
+                            ordinary.record_array_result_prefix_label(result, &prefix)?;
+                            if value.is_truthy() {
+                                ordinary.create_labeled_data_property_or_throw(
+                                    result,
+                                    out.to_string(),
+                                    element,
+                                    &prefix,
+                                )?;
+                                out += 1;
+                            }
+                        } else {
+                            ordinary.create_labeled_data_property_or_throw(
+                                result,
+                                i.to_string(),
+                                value,
+                                &label,
+                            )?;
+                        }
+                    }
+                    if filtering {
+                        ordinary.set_object_property(result, "length".into(), Value::Int(out))?;
+                    }
+                    Ok::<_, super::InterpreterError>(Value::Object(result))
+                })();
+                assert_eq!(actual, expected, "kind={kind:?} budget={budget}");
+                assert_eq!(
+                    fast.heap[result.0 as usize],
+                    ordinary.heap[result.0 as usize]
+                );
+                assert_eq!(
+                    fast.pending_hostcall_result_label,
+                    ordinary.pending_hostcall_result_label
+                );
+                assert_eq!(fast.instructions_executed, ordinary.instructions_executed);
+                assert_eq!(fast.seed_epoch, ordinary.seed_epoch);
+                assert_eq!(fast.register_dirty_end, ordinary.register_dirty_end);
+                assert_eq!(fast.registers.value, ordinary.registers.value);
+                assert_eq!(fast.register_labels, ordinary.register_labels);
+                assert_eq!(fast.estimated_memory_bytes, ordinary.estimated_memory_bytes);
+                assert_eq!(
+                    fast.gc_get_remembered_set(),
+                    ordinary.gc_get_remembered_set()
+                );
+                assert_eq!(fast.nondeterminism_trace, ordinary.nondeterminism_trace);
+                assert_eq!(observed.tripwire_stats(), reference.tripwire_stats());
+                assert_eq!(observed.decision_records(), reference.decision_records());
+                if budget == 20_000 {
+                    assert_eq!(actual, Ok(Value::Object(result)));
+                    assert_eq!(observed.tripwire_stats().unwrap().calls, len as u64);
+                    assert_eq!(
+                        fast.array_like_length(result),
+                        Ok(len - usize::from(filtering))
+                    );
+                }
+            }
+        }
     }
 
     #[test]

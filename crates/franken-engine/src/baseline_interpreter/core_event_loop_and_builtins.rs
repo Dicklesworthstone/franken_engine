@@ -15851,6 +15851,7 @@ impl InterpreterCore {
             None,
             0,
         )
+        .map(|_| ())
     }
 
     pub(super) fn preflight_inline_method_call_with_argument_label_and_temporary(
@@ -15869,8 +15870,11 @@ impl InterpreterCore {
             None,
             additional_temporary_bytes,
         )
+        .map(|_| ())
     }
 
+    /// Return the admitted peak charge as well. A loop filling an intrinsic
+    /// result can recheck the *same* boundary against its growing live heap.
     pub(super) fn preflight_inline_method_call_with_labels(
         &self,
         module: Option<&Ir3Module>,
@@ -15879,7 +15883,7 @@ impl InterpreterCore {
         argument_label: Option<&Label>,
         call_labels: Option<&IsolatedCallLabels>,
         additional_temporary_bytes: u64,
-    ) -> Result<(), InterpreterError> {
+    ) -> Result<u64, InterpreterError> {
         let caller_module = module.ok_or_else(|| InterpreterError::TypeError {
             expected: "module-backed Function.prototype.call/apply dispatch".to_string(),
             got: "missing module context".to_string(),
@@ -15936,12 +15940,12 @@ impl InterpreterCore {
         let label_transport_bytes = call_labels
             .map(|labels| Self::isolated_call_label_transport_bytes(labels, argument_count))
             .unwrap_or(0);
-        self.check_temporary_memory_budget(
-            transient_execution_bytes
-                .saturating_add(callback_context_bytes)
-                .saturating_add(label_transport_bytes)
-                .saturating_add(additional_temporary_bytes),
-        )
+        let charge = transient_execution_bytes
+            .saturating_add(callback_context_bytes)
+            .saturating_add(label_transport_bytes)
+            .saturating_add(additional_temporary_bytes);
+        self.check_temporary_memory_budget(charge)?;
+        Ok(charge)
     }
 
     /// Invoke an isolated inline callback under one aggregate IFC context.

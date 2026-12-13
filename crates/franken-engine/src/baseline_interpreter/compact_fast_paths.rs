@@ -1251,6 +1251,19 @@ enum FastScalar {
     Closure(u32),
 }
 
+const CALLBACK_REGISTERS: usize = 8;
+
+/// Caller-owned, already warm, zero-payload register windows. Private to
+/// this module so no intervening guest operation can invalidate the proof.
+#[derive(Clone, Copy)]
+struct CallbackWindow {
+    meta: FastCallFnMeta,
+    body_limit: usize,
+    wrapper_base: usize,
+    frame_base: usize,
+    end: usize,
+}
+
 const _: () = {
     assert!(std::mem::size_of::<FastScalar>() == 16);
     assert!(std::mem::size_of::<Option<FastScalar>>() == 16);
@@ -7872,10 +7885,17 @@ impl InterpreterCore {
         receiver: &Value,
         arguments: &[Value],
     ) -> Option<Value> {
-        use FastOpcode as Op;
-        const MAX_REGISTERS: usize = 8;
-        const MAX_STEPS: usize = 32;
+        let window = self.public_callback_window(module, callee, receiver, arguments)?;
+        self.run_public_callback(module, callee, arguments, window)
+    }
 
+    fn public_callback_window(
+        &self,
+        module: &Ir3Module,
+        callee: &Value,
+        receiver: &Value,
+        arguments: &[Value],
+    ) -> Option<CallbackWindow> {
         let (identity, program) = self.top_level_compact_tier1.as_ref()?;
         if !identity.matches(module)
             || !self.all_register_labels_public
@@ -7901,7 +7921,7 @@ impl InterpreterCore {
                     .config
                     .max_call_depth
                     .min(super::MAX_NATIVE_RUN_LOOP_DEPTH)
-            || arguments.len() > MAX_REGISTERS
+            || arguments.len() > CALLBACK_REGISTERS
             || !Self::static_register_value(receiver)
             || !arguments.iter().all(Self::static_register_value)
         {
@@ -7939,15 +7959,7 @@ impl InterpreterCore {
         let width = usize::from(meta.frame_size);
         let max_regs = self.config.max_registers as usize;
         let wrapper_width = 2 + arguments.len();
-        if width > MAX_REGISTERS || width.max(wrapper_width) > max_regs {
-            return None;
-        }
-        let hook = self.hook.as_ref();
-        if hook.is_some_and(|h| h.instruction_hooks_enabled()) {
-            return None;
-        }
-        let call_hook = hook.filter(|h| h.call_hooks_enabled());
-        if call_hook.is_some_and(|h| h.neutral_calls_before_sample() == 0) {
+        if width > CALLBACK_REGISTERS || width.max(wrapper_width) > max_regs {
             return None;
         }
 
@@ -7992,20 +8004,57 @@ impl InterpreterCore {
             return None;
         }
 
-        let mut locals = [FastScalar::Undefined; MAX_REGISTERS];
+        // Frame-width verification applies within this function only. A
+        // fall-through into the next function must resume normal dispatch.
+        let body_limit = module
+            .function_table
+            .get(function_index as usize + 1)
+            .map_or(program.fast_ops_slice().len(), |next| next.entry as usize);
+        Some(CallbackWindow {
+            meta,
+            body_limit,
+            wrapper_base,
+            frame_base,
+            end,
+        })
+    }
+
+    fn run_public_callback(
+        &mut self,
+        module: &Ir3Module,
+        callee: &Value,
+        arguments: &[Value],
+        window: CallbackWindow,
+    ) -> Option<Value> {
+        use FastOpcode as Op;
+        const MAX_STEPS: usize = 32;
+
+        let hook = self.hook.as_ref();
+        if hook.is_some_and(|h| h.instruction_hooks_enabled()) {
+            return None;
+        }
+        let call_hook = hook.filter(|h| h.call_hooks_enabled());
+        if call_hook.is_some_and(|h| h.neutral_calls_before_sample() == 0) {
+            return None;
+        }
+        let CallbackWindow {
+            meta,
+            body_limit,
+            wrapper_base,
+            frame_base,
+            end,
+        } = window;
+        let wrapper_width = frame_base - wrapper_base;
+        debug_assert_eq!(wrapper_width, 2 + arguments.len());
+        let mut locals = [FastScalar::Undefined; CALLBACK_REGISTERS];
         let copied = arguments.len().min(usize::from(meta.arity));
         for (reg, arg) in locals[..copied].iter_mut().zip(arguments) {
             *reg = FastScalar::from_value(arg)?;
         }
-        // Frame-width verification applies within this function only. A
-        // fall-through into the next function must resume normal dispatch.
-        let ops = program.fast_ops_slice();
-        let limit = module
-            .function_table
-            .get(function_index as usize + 1)
-            .map_or(ops.len(), |next| next.entry as usize);
-        let body = ops.get(meta.entry as usize..limit)?;
-        let scopes = environment.unwrap_or(&self.scope_chain.frames);
+        let (_, program) = self.top_level_compact_tier1.as_ref()?;
+        let body = program
+            .fast_ops_slice()
+            .get(meta.entry as usize..body_limit)?;
         let mut witness = self.nondeterminism_trace.deterministic_witness;
         let mut observations = 0u64;
         let mut cell_write = None;
@@ -8051,6 +8100,10 @@ impl InterpreterCore {
                         return None;
                     }
                     let name = module.constant_pool.get(op.payload as usize)?.as_str()?;
+                    let scopes = match callee {
+                        Value::Closure(id) => &self.closures.get(*id as usize)?.captured_env,
+                        _ => &self.scope_chain.frames,
+                    };
                     let binding = scopes.iter().rev().find_map(|frame| frame.get(name))?;
                     let state = binding.state.try_borrow().ok()?;
                     if !state.initialized || state.label != Label::Public {
@@ -8141,6 +8194,79 @@ impl InterpreterCore {
             .tier_i_specialized_instructions_executed
             .saturating_add(steps);
         Some(value.into_value())
+    }
+
+    /// Only the merge owns this comparison function. It permutes private
+    /// indices between calls and cannot change the VM. A successful scalar
+    /// leaf leaves the same receiver, caller, zero-payload windows, scope,
+    /// heap, GC thresholds and snapshot size. Reuse that admission until the
+    /// first miss. Hooks, cancellation, numeric operations and every budget
+    /// tick are still evaluated for each pair in the original order.
+    pub(super) fn sort_comparisons<'a>(
+        &'a mut self,
+        module: Option<&'a Ir3Module>,
+        comparator: &'a Value,
+    ) -> impl FnMut(&Value, &Value) -> Result<std::cmp::Ordering, InterpreterError> + 'a {
+        let mut admitted = None;
+        let scalar = |v: &Value| {
+            matches!(
+                v,
+                Value::Int(_) | Value::Float(_) | Value::Bool(_) | Value::Null
+            )
+        };
+        move |a, b| {
+            self.charge_native_hole_read()?;
+            // Clear before any possible guest operation, including a
+            // comparator's return-value conversion or a sampled call.
+            let previous = admitted.take();
+            if let Some(module) = module
+                && matches!(comparator, Value::Closure(_) | Value::Function(_))
+                && scalar(a)
+                && scalar(b)
+            {
+                let arguments = [a.clone(), b.clone()];
+                let window = previous.or_else(|| {
+                    let window = self.public_callback_window(
+                        module,
+                        comparator,
+                        &Value::Undefined,
+                        &arguments,
+                    )?;
+                    if !window.meta.scope_inert_leaf {
+                        return None;
+                    }
+                    self.preflight_inline_method_call_with_argument_label(
+                        Some(module),
+                        comparator,
+                        arguments.len(),
+                        None,
+                    )
+                    .ok()?;
+                    Some(window)
+                });
+                if let Some(window) = window
+                    && let Some(result) =
+                        self.run_public_callback(module, comparator, &arguments, window)
+                {
+                    // A scope-inert leaf over these inputs can only return
+                    // a primitive. Its Public observations are already
+                    // dominated by the inherited Public context.
+                    debug_assert!(scalar(&result) || matches!(result, Value::Undefined));
+                    let number = Self::coerce_to_float(&result).ok_or_else(|| {
+                        InterpreterError::InternalError {
+                            details: "scope-inert scalar comparator returned a non-scalar".into(),
+                        }
+                    })?;
+                    admitted = Some(window);
+                    return Ok(number
+                        .partial_cmp(&0.0)
+                        .unwrap_or(std::cmp::Ordering::Equal));
+                }
+            }
+            let ordering = self.generic_sort_compare(module, a.clone(), b.clone(), comparator)?;
+            self.observe_scoped_callback_result()?;
+            Ok(ordering)
+        }
     }
 
     /// Whether `comparator` is a verified pure scope-inert leaf function/closure
@@ -9474,6 +9600,73 @@ mod tests {
             Arc::new(CompactTier1Program::compile(module).unwrap()),
         ));
         core
+    }
+
+    #[test]
+    fn public_callback_comparisons_recheck_samples_and_exact_budget_after_misses() {
+        use crate::ifc_artifacts::Label;
+
+        let module = lower_script("function diff(a,b) { return b - a; } diff;");
+        let comparator = Value::Function(1);
+        for budget in (1..=42).chain([5118, 5119, 5120, 5121, 5122, 20_000]) {
+            let make_core = || {
+                let mut core = callback_with_capture(&module, Default::default());
+                core.config.instruction_budget = budget;
+                core.active_inline_callback_context_label = Some(Label::Public);
+                let hook = budgeted_hooks();
+                core.hook = Some(hook.clone());
+                (core, hook)
+            };
+            let (mut fast, observed) = make_core();
+            let (mut ordinary, reference) = make_core();
+            {
+                let mut compare = fast.sort_comparisons(Some(&module), &comparator);
+                for i in 1..=2051 {
+                    let left = match i {
+                        5 => Value::str("7"),
+                        7 => Value::Undefined,
+                        11 => Value::Float(Float64::new(-0.0)),
+                        13 => Value::Float(Float64::new(f64::NAN)),
+                        _ => Value::Int(i % 57),
+                    };
+                    let right = Value::Int(i % 61);
+                    let actual = compare(&left, &right);
+                    // Enter the ordinary comparator independently every
+                    // time, including admission, conversion and observation.
+                    let expected = ordinary.charge_native_hole_read().and_then(|()| {
+                        let order = ordinary.generic_sort_compare(
+                            Some(&module),
+                            left,
+                            right,
+                            &comparator,
+                        )?;
+                        ordinary.observe_scoped_callback_result()?;
+                        Ok(order)
+                    });
+                    assert_eq!(actual, expected, "budget={budget} pair={i}");
+                    if actual.is_err() {
+                        break;
+                    }
+                }
+            }
+            assert_eq!(fast.instructions_executed, ordinary.instructions_executed);
+            assert_eq!(
+                fast.native_hole_reads.get(),
+                ordinary.native_hole_reads.get()
+            );
+            assert_eq!(fast.seed_epoch, ordinary.seed_epoch);
+            assert_eq!(fast.register_dirty_end, ordinary.register_dirty_end);
+            assert_eq!(fast.registers.value, ordinary.registers.value);
+            assert_eq!(fast.register_labels, ordinary.register_labels);
+            assert_eq!(fast.estimated_memory_bytes, ordinary.estimated_memory_bytes);
+            assert_eq!(fast.nondeterminism_trace, ordinary.nondeterminism_trace);
+            assert_eq!(observed.tripwire_stats(), reference.tripwire_stats());
+            assert_eq!(observed.decision_records(), reference.decision_records());
+            if budget == 20_000 {
+                assert_eq!(observed.tripwire_stats().unwrap().calls, 2050);
+                assert!(fast.tier_i_specialized_instructions_executed >= 2000 * 4);
+            }
+        }
     }
 
     fn capture_binding(

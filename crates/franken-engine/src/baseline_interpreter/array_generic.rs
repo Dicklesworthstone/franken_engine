@@ -1771,7 +1771,8 @@ impl InterpreterCore {
         })
     }
 
-    fn generic_sort_compare(
+    /// Compare a pair already metered by `sort_comparisons`.
+    pub(super) fn generic_sort_compare(
         &mut self,
         m: Option<&Ir3Module>,
         a: Value,
@@ -1779,7 +1780,6 @@ impl InterpreterCore {
         comparator: &Value,
     ) -> Result<Ordering, InterpreterError> {
         // Comparisons involving undefined do not invoke the comparator.
-        self.charge_native_hole_read()?;
         match (matches!(a, Value::Undefined), matches!(b, Value::Undefined)) {
             (true, true) => return Ok(Ordering::Equal),
             (true, false) => return Ok(Ordering::Greater),

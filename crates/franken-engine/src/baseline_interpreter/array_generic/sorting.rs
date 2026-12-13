@@ -452,16 +452,9 @@ impl InterpreterCore {
                 }
             }
             {
-                let mut compare = |left: usize, right: usize| {
-                    let ordering = self.generic_sort_compare(
-                        module,
-                        items[left].clone(),
-                        items[right].clone(),
-                        comparator,
-                    )?;
-                    self.observe_scoped_callback_result()?;
-                    Ok::<_, InterpreterError>(ordering)
-                };
+                let mut compare_values = self.sort_comparisons(module, comparator);
+                let mut compare =
+                    |left: usize, right: usize| compare_values(&items[left], &items[right]);
                 if primitive_only {
                     adaptive::sort(&mut order, &mut scratch, &mut compare)?;
                 } else {

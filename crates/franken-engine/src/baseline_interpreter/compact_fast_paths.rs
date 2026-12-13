@@ -37,8 +37,7 @@ use super::{
     InterpreterCore, InterpreterError, Ir3Module, Label, MAX_SAFE_INTEGER,
     MEMORY_ESTIMATE_CALL_FRAME_BASE_BYTES, MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES,
     MEMORY_ESTIMATE_SCOPE_FRAME_BASE_BYTES, MIN_SAFE_INTEGER, ObjectId, RuntimePropertyKey,
-    TaggedVal, Value, estimate_index_property_entry_bytes, js_int_add, js_int_mod, js_int_mul,
-    js_int_sub, register_file_slot_limit,
+    TaggedVal, Value, js_int_add, js_int_mod, js_int_mul, js_int_sub, register_file_slot_limit,
 };
 
 /// Verified metadata for a function eligible to run on the flat register-window
@@ -2339,14 +2338,61 @@ impl InterpreterCore {
             return None;
         }
         let add_ticks = 1 + u64::from(steps) + 3;
-        let new_bytes = Self::estimate_property_entry_bytes(key_str, &val);
-        let next_mem = est_mem.saturating_add(new_bytes);
-        if self.memory_request_exceeds_budget(next_mem, self.config.max_total_memory_bytes)
-            || exec_ticks.saturating_add(add_ticks) > self.config.instruction_budget
-        {
+        if exec_ticks.saturating_add(add_ticks) > self.config.instruction_budget {
             return None;
         }
         let key_arc = Arc::new(key_str.to_string());
+        let is_shape_eligible = self.heap.get(object_id.0 as usize).is_some_and(|obj| {
+            (obj.properties.is_plain_empty() || obj.properties.is_shaped())
+                && obj.property_attributes_is_empty()
+                && obj.property_labels_exact_empty()
+        });
+        if is_shape_eligible
+            && let Some((to_shape_id, to_desc, to_slot)) = self.shape_table.transition_add_property(
+                from_shape_id,
+                key_str,
+                super::dense_elems::SHAPE_FLAG_DEFAULT_DATA,
+            )
+        {
+            let val_bytes = Self::estimate_value_bytes(&val);
+            let predicted_bytes = 8u64.saturating_add(if val_bytes > 0 {
+                32u64.saturating_add(val_bytes)
+            } else {
+                0
+            });
+            let check_mem = est_mem.saturating_add(predicted_bytes);
+            if self.memory_request_exceeds_budget(check_mem, self.config.max_total_memory_bytes) {
+                return None;
+            }
+            if let Ok(added) = self.heap.value.insert_plain_property_shaped_with_delta(
+                object_id.0 as usize,
+                to_desc,
+                val,
+                to_slot,
+                to_shape_id,
+            ) {
+                *est_mem = est_mem.saturating_add(added);
+                *current_slot = IpIcSlot::PropAdd {
+                    from_shape_id,
+                    receiver_proto,
+                    proto_shape_id,
+                    object_proto_id,
+                    object_proto_shape_id,
+                    key: key_arc,
+                    entry_base_bytes: 8,
+                    steps,
+                    to_shape_id,
+                    to_slot,
+                };
+                return Some(steps);
+            }
+            return None;
+        }
+        let new_bytes = Self::estimate_property_entry_bytes(key_str, &val);
+        let next_mem = est_mem.saturating_add(new_bytes);
+        if self.memory_request_exceeds_budget(next_mem, self.config.max_total_memory_bytes) {
+            return None;
+        }
         let to_slot = {
             let obj = self.heap.value.get_mut(object_id.0 as usize)?;
             obj.properties
@@ -2842,8 +2888,8 @@ impl InterpreterCore {
             .heap
             .value
             .get(key.gid.0 as usize)
-            .and_then(|obj| obj.properties.get_ordinary_slot(slot))
-            .and_then(copy_fast_value)?;
+            .and_then(|obj| obj.properties.get_ordinary_slot_value(slot))
+            .filter(|v| copy_fast_value(v).is_some())?;
         witness.fold_into_mode(self.config.witness_mode, read_witness);
         *ic_slot = populated;
         Some(val)
@@ -2911,8 +2957,8 @@ impl InterpreterCore {
                 .heap
                 .value
                 .get(oid.0 as usize)
-                .and_then(|o| o.properties.get_ordinary_slot(prop_slot))
-                .and_then(|v| copy_public_prop_value(v, &self.closure_method_metadata))?;
+                .and_then(|o| o.properties.get_ordinary_slot_value(prop_slot))
+                .and_then(|v| copy_public_prop_value(&v, &self.closure_method_metadata))?;
             if let Some(k) = key_owned.as_str() {
                 fold_own_string_property_found_mode(self.config.witness_mode, read_witness, k, oid);
             }
@@ -2948,8 +2994,8 @@ impl InterpreterCore {
             .heap
             .value
             .get(oid.0 as usize)
-            .and_then(|o| o.properties.get_index(idx))?;
-        copy_public_prop_value(val, &self.closure_method_metadata)
+            .and_then(|o| o.properties.get_index_value(idx))?;
+        copy_public_prop_value(&val, &self.closure_method_metadata)
     }
 
     #[inline(never)]
@@ -2969,8 +3015,8 @@ impl InterpreterCore {
             .heap
             .value
             .get(oid.0 as usize)
-            .and_then(|obj| obj.properties.get_ordinary_slot(prop_slot))
-            .map_or(0, Self::estimate_value_bytes);
+            .and_then(|obj| obj.properties.get_ordinary_slot_value(prop_slot))
+            .map_or(0, |v| Self::estimate_value_bytes(&v));
         let next_mem = est_mem
             .saturating_sub(old_val_bytes)
             .saturating_add(new_val_bytes);
@@ -3782,9 +3828,9 @@ impl InterpreterCore {
                             if let Some((cur_shape, obj)) =
                                 self.heap.value.get_with_shape(gid.0 as usize)
                                 && cur_shape == *global_shape_id
-                                && let Some(v) = obj.properties.get_ordinary_slot(*slot)
+                                && let Some(v_owned) = obj.properties.get_ordinary_slot_value(*slot)
                             {
-                                if write_scalar_from_ref!(dst, v) {
+                                if write_scalar_from_ref!(dst, &v_owned) {
                                     witness.fold_into_mode(witness_mode, &mut det_witness);
                                     // Global LoadName = 1 dispatch + 2 reflect_observe_selected_property ticks.
                                     exec_ticks += 3;
@@ -3792,9 +3838,9 @@ impl InterpreterCore {
                                     ip += 1;
                                     continue;
                                 }
-                                if let Some(val) = copy_fast_value(v) {
+                                if copy_fast_value(&v_owned).is_some() {
                                     witness.fold_into_mode(witness_mode, &mut read_witness);
-                                    Some(val)
+                                    Some(v_owned)
                                 } else {
                                     None
                                 }
@@ -4693,11 +4739,12 @@ impl InterpreterCore {
                                 } if key == key_str => {
                                     if let Some((cur_shape, o)) = obj_and_shape
                                         && cur_shape == *shape_id
-                                        && let Some(v) =
-                                            o.properties.get_ordinary_slot(*slot as usize)
                                     {
-                                        if write_public_prop_scalar_from_ref!(dst, v, closure_meta)
+                                        if let Some(tv) =
+                                            o.properties.get_ordinary_slot_tagged(*slot as usize)
+                                            && let Some(smi) = tv.as_smi()
                                         {
+                                            write_int_reg!(dst, i64::from(smi));
                                             if witness_mode != WitnessMode::BoundaryOnly {
                                                 if *last_obj_id == oid {
                                                     witness.fold_into_mode(
@@ -4717,23 +4764,55 @@ impl InterpreterCore {
                                             ip += 1;
                                             continue;
                                         }
-                                        if let Some(val) = copy_public_prop_value(v, closure_meta) {
-                                            if witness_mode != WitnessMode::BoundaryOnly {
-                                                if *last_obj_id == oid {
-                                                    witness.fold_into_mode(
-                                                        witness_mode,
-                                                        &mut read_witness,
-                                                    );
-                                                } else if let Some(k) = key.as_str() {
-                                                    fold_own_string_property_found_mode(
-                                                        witness_mode,
-                                                        &mut read_witness,
-                                                        k,
-                                                        oid,
-                                                    );
+                                        if let Some(v) =
+                                            o.properties.get_ordinary_slot_value(*slot as usize)
+                                        {
+                                            if write_public_prop_scalar_from_ref!(
+                                                dst,
+                                                &v,
+                                                closure_meta
+                                            ) {
+                                                if witness_mode != WitnessMode::BoundaryOnly {
+                                                    if *last_obj_id == oid {
+                                                        witness.fold_into_mode(
+                                                            witness_mode,
+                                                            &mut det_witness,
+                                                        );
+                                                    } else if let Some(k) = key.as_str() {
+                                                        fold_own_string_property_found_mode(
+                                                            witness_mode,
+                                                            &mut det_witness,
+                                                            k,
+                                                            oid,
+                                                        );
+                                                    }
                                                 }
+                                                exec_ticks += 1;
+                                                ip += 1;
+                                                continue;
                                             }
-                                            Some(val)
+                                            if let Some(val) =
+                                                copy_public_prop_value(&v, closure_meta)
+                                            {
+                                                if witness_mode != WitnessMode::BoundaryOnly {
+                                                    if *last_obj_id == oid {
+                                                        witness.fold_into_mode(
+                                                            witness_mode,
+                                                            &mut read_witness,
+                                                        );
+                                                    } else if let Some(k) = key.as_str() {
+                                                        fold_own_string_property_found_mode(
+                                                            witness_mode,
+                                                            &mut read_witness,
+                                                            k,
+                                                            oid,
+                                                        );
+                                                    }
+                                                }
+                                                Some(val)
+                                            } else {
+                                                None
+                                            }
                                         } else {
                                             None
                                         }
@@ -4746,10 +4825,12 @@ impl InterpreterCore {
                                         && let Some(entry) = entries
                                             .iter()
                                             .find(|e| e.shape_id == s && &e.key == key_str)
-                                        && let Some(v) = o.properties.get_ordinary_slot(entry.slot)
                                     {
-                                        if write_public_prop_scalar_from_ref!(dst, v, closure_meta)
+                                        if let Some(tv) =
+                                            o.properties.get_ordinary_slot_tagged(entry.slot)
+                                            && let Some(smi) = tv.as_smi()
                                         {
+                                            write_int_reg!(dst, i64::from(smi));
                                             if witness_mode != WitnessMode::BoundaryOnly
                                                 && let Some(k) = entry.key.as_str()
                                             {
@@ -4764,18 +4845,45 @@ impl InterpreterCore {
                                             ip += 1;
                                             continue;
                                         }
-                                        if let Some(val) = copy_public_prop_value(v, closure_meta) {
-                                            if witness_mode != WitnessMode::BoundaryOnly
-                                                && let Some(k) = entry.key.as_str()
-                                            {
-                                                fold_own_string_property_found_mode(
-                                                    witness_mode,
-                                                    &mut read_witness,
-                                                    k,
-                                                    oid,
-                                                );
+                                        if let Some(v) =
+                                            o.properties.get_ordinary_slot_value(entry.slot)
+                                        {
+                                            if write_public_prop_scalar_from_ref!(
+                                                dst,
+                                                &v,
+                                                closure_meta
+                                            ) {
+                                                if witness_mode != WitnessMode::BoundaryOnly
+                                                    && let Some(k) = entry.key.as_str()
+                                                {
+                                                    fold_own_string_property_found_mode(
+                                                        witness_mode,
+                                                        &mut det_witness,
+                                                        k,
+                                                        oid,
+                                                    );
+                                                }
+                                                exec_ticks += 1;
+                                                ip += 1;
+                                                continue;
                                             }
-                                            Some(val)
+                                            if let Some(val) =
+                                                copy_public_prop_value(&v, closure_meta)
+                                            {
+                                                if witness_mode != WitnessMode::BoundaryOnly
+                                                    && let Some(k) = entry.key.as_str()
+                                                {
+                                                    fold_own_string_property_found_mode(
+                                                        witness_mode,
+                                                        &mut read_witness,
+                                                        k,
+                                                        oid,
+                                                    );
+                                                }
+                                                Some(val)
+                                            } else {
+                                                None
+                                            }
                                         } else {
                                             None
                                         }
@@ -5009,12 +5117,20 @@ impl InterpreterCore {
                             if let Some((shape_id, obj)) =
                                 self.heap.value.get_with_shape(oid.0 as usize)
                                 && shape_id != SHAPE_ID_UNVERIFIED
-                                && let Some(v) = obj.properties.get_index(idx)
-                                && write_public_prop_scalar_from_ref!(
-                                    dst,
-                                    v,
-                                    &self.closure_method_metadata
-                                )
+                                && (if let Some(tv) = obj.properties.get_index_tagged(idx)
+                                    && let Some(smi) = tv.as_smi()
+                                {
+                                    write_int_reg!(dst, i64::from(smi));
+                                    true
+                                } else if let Some(v_owned) = obj.properties.get_index_value(idx) {
+                                    write_public_prop_scalar_from_ref!(
+                                        dst,
+                                        &v_owned,
+                                        &self.closure_method_metadata
+                                    )
+                                } else {
+                                    false
+                                })
                             {
                                 let ic_slot = &mut ic_table.slots[ip];
                                 match ic_slot {
@@ -5330,24 +5446,59 @@ impl InterpreterCore {
                                         break;
                                     };
                                     let add_ticks = 1 + u64::from(*steps) + 3;
-                                    let new_bytes = entry_base_bytes.saturating_add(val_bytes);
-                                    let next_mem = est_mem.saturating_add(new_bytes);
-                                    if next_mem > max_base_mem
-                                        || exec_ticks.saturating_add(add_ticks) > budget_limit
-                                    {
+                                    if exec_ticks.saturating_add(add_ticks) > budget_limit {
                                         break;
                                     }
-                                    if !self.heap.value.insert_plain_property_shared_with_delta(
-                                        oid.0 as usize,
-                                        Arc::clone(key),
-                                        val,
-                                        new_bytes,
-                                        *to_slot,
-                                        *to_shape_id,
-                                    ) {
-                                        break;
-                                    }
-                                    est_mem = next_mem;
+                                    let (before_b, after_b) = if let Some(to_desc) =
+                                        self.shape_table.descriptor(*to_shape_id).cloned()
+                                        && self.heap.value.get(oid.0 as usize).is_some_and(|o| {
+                                            o.properties.is_plain_empty()
+                                                || o.properties.is_shaped()
+                                        }) {
+                                        let pred = 8u64.saturating_add(if val_bytes > 0 {
+                                            32u64.saturating_add(val_bytes)
+                                        } else {
+                                            0
+                                        });
+                                        if est_mem.saturating_add(pred) > max_base_mem {
+                                            break;
+                                        }
+                                        match self
+                                            .heap
+                                            .value
+                                            .insert_plain_property_shaped_with_delta(
+                                                oid.0 as usize,
+                                                to_desc,
+                                                val,
+                                                *to_slot,
+                                                *to_shape_id,
+                                            ) {
+                                            Ok(added) => (0u64, added),
+                                            Err(_) => break,
+                                        }
+                                    } else {
+                                        let new_bytes = entry_base_bytes.saturating_add(val_bytes);
+                                        if est_mem.saturating_add(new_bytes) > max_base_mem {
+                                            break;
+                                        }
+                                        let Some(delta) = self
+                                            .heap
+                                            .value
+                                            .insert_plain_property_shared_with_delta(
+                                                oid.0 as usize,
+                                                Arc::clone(key),
+                                                val,
+                                                new_bytes,
+                                                *to_slot,
+                                                *to_shape_id,
+                                            )
+                                        else {
+                                            break;
+                                        };
+                                        delta
+                                    };
+                                    est_mem =
+                                        est_mem.saturating_sub(before_b).saturating_add(after_b);
                                     note_remembered!(oid);
                                     total_writes += 2;
                                     exec_ticks += add_ticks;
@@ -5459,31 +5610,23 @@ impl InterpreterCore {
                                         &mut cached_array_proto_tail,
                                     )
                                 {
-                                    let entry_bytes = estimate_index_property_entry_bytes(idx, 0);
-                                    let next_mem = est_mem.saturating_add(entry_bytes);
                                     let append_ticks = 1 + u64::from(proto_steps) + 3;
-                                    if next_mem > max_base_mem
-                                        || exec_ticks.saturating_add(append_ticks) > budget_limit
-                                    {
+                                    if exec_ticks.saturating_add(append_ticks) > budget_limit {
                                         break;
                                     }
-                                    if self
-                                        .heap
-                                        .value
-                                        .append_plain_dense_index(
-                                            oid.0 as usize,
-                                            idx,
-                                            val_append,
-                                            entry_bytes,
-                                        )
-                                        .is_err()
-                                    {
+                                    let max_delta = max_base_mem.saturating_sub(est_mem);
+                                    let Ok(added_bytes) = self.heap.value.append_plain_dense_index(
+                                        oid.0 as usize,
+                                        idx,
+                                        val_append,
+                                        max_delta,
+                                    ) else {
                                         break;
-                                    }
+                                    };
                                     if Some(oid) == array_proto_id {
                                         cached_array_proto_tail = None;
                                     }
-                                    est_mem = next_mem;
+                                    est_mem = est_mem.saturating_add(added_bytes);
                                     note_remembered!(oid);
                                     // Tier-R performs 4 label-admission writes
                                     // (`join_object_mutation_label` + 3x `reflect_admit_mutation_label`)
@@ -5843,7 +5986,7 @@ impl InterpreterCore {
                                         .heap
                                         .value
                                         .get(arr_id.0 as usize)
-                                        .is_some_and(|o| o.properties.get("length").is_none())
+                                        .is_some_and(|o| !o.properties.contains_key("length"))
                                     && self.chain_data_property(arr_id, "length").is_some())
                                 || self
                                     .array_append_proto_steps_cached(
@@ -5856,35 +5999,30 @@ impl InterpreterCore {
                             {
                                 break;
                             }
-                            let (elem, elem_bytes) = if let Some(sc) =
+                            let elem = if let Some(sc) =
                                 FastScalar::from_value(&self.registers.value[base + args_start])
                             {
-                                (sc.into_value(), 0u64)
+                                sc.into_value()
                             } else {
                                 let Some(elem) = copy_fast_property_value(
                                     &self.registers.value[base + args_start],
                                 ) else {
                                     break;
                                 };
-                                let bytes = Self::estimate_value_bytes(&elem);
-                                (elem, bytes)
+                                elem
                             };
-                            let entry_bytes =
-                                estimate_index_property_entry_bytes(len_u32, elem_bytes);
-                            let length_entry_bytes =
-                                Self::estimate_property_entry_bytes("length", &Value::Int(1));
-                            let worst_mem = est_mem
-                                .saturating_add(entry_bytes)
-                                .saturating_add(if len_u32 == 0 { length_entry_bytes } else { 0 });
-                            if worst_mem > max_base_mem {
-                                break;
-                            }
+                            let max_delta = max_base_mem.saturating_sub(est_mem);
+                            let dense_len_desc = if len_u32 == 0 {
+                                self.shape_table.dense_array_with_length_descriptor()
+                            } else {
+                                None
+                            };
                             let Ok(added_bytes) = self.heap.value.append_plain_dense_index_or_init(
                                 arr_id.0 as usize,
                                 len_u32,
                                 elem,
-                                entry_bytes,
-                                length_entry_bytes,
+                                max_delta,
+                                dense_len_desc,
                                 (empty_array_shape_id, dense_array_shape_id),
                             ) else {
                                 break;
@@ -6116,22 +6254,49 @@ impl InterpreterCore {
                         else {
                             break;
                         };
-                        let new_bytes = entry_base_bytes.saturating_add(val_bytes);
-                        let next_mem = est_mem.saturating_add(new_bytes);
-                        if next_mem > max_base_mem {
-                            break;
-                        }
-                        if !self.heap.value.insert_plain_property_shared_with_delta(
-                            oid.0 as usize,
-                            Arc::clone(key),
-                            val,
-                            new_bytes,
-                            *to_slot,
-                            *to_shape_id,
-                        ) {
-                            break;
-                        }
-                        est_mem = next_mem;
+                        let (before_b, after_b) = if let Some(to_desc) =
+                            self.shape_table.descriptor(*to_shape_id).cloned()
+                            && self.heap.value.get(oid.0 as usize).is_some_and(|o| {
+                                o.properties.is_plain_empty() || o.properties.is_shaped()
+                            }) {
+                            let pred = 8u64.saturating_add(if val_bytes > 0 {
+                                32u64.saturating_add(val_bytes)
+                            } else {
+                                0
+                            });
+                            if est_mem.saturating_add(pred) > max_base_mem {
+                                break;
+                            }
+                            match self.heap.value.insert_plain_property_shaped_with_delta(
+                                oid.0 as usize,
+                                to_desc,
+                                val,
+                                *to_slot,
+                                *to_shape_id,
+                            ) {
+                                Ok(added) => (0u64, added),
+                                Err(_) => break,
+                            }
+                        } else {
+                            let new_bytes = entry_base_bytes.saturating_add(val_bytes);
+                            if est_mem.saturating_add(new_bytes) > max_base_mem {
+                                break;
+                            }
+                            let Some(delta) =
+                                self.heap.value.insert_plain_property_shared_with_delta(
+                                    oid.0 as usize,
+                                    Arc::clone(key),
+                                    val,
+                                    new_bytes,
+                                    *to_slot,
+                                    *to_shape_id,
+                                )
+                            else {
+                                break;
+                            };
+                            delta
+                        };
+                        est_mem = est_mem.saturating_sub(before_b).saturating_add(after_b);
                         note_remembered!(oid);
                         // Tier-R calls `join_object_mutation_label` (+1) and
                         // `define_own_property_value` -> `mutate_heap` (+1).
@@ -6164,11 +6329,10 @@ impl InterpreterCore {
                     {
                         break;
                     }
-                    let new_bytes = Self::estimate_property_entry_bytes(key_str, &val);
-                    let next_mem = est_mem.saturating_add(new_bytes);
-                    if next_mem > max_base_mem {
-                        break;
-                    }
+                    let obj_shape_eligible = (obj.properties.is_plain_empty()
+                        || obj.properties.is_shaped())
+                        && obj.property_attributes_is_empty()
+                        && obj.property_labels_exact_empty();
                     let key_arc = Arc::new(key_str.to_string());
                     let learn_transition = from_shape_id != SHAPE_ID_UNVERIFIED
                         && Self::canonical_array_index_key(&key_arc).is_none()
@@ -6182,39 +6346,80 @@ impl InterpreterCore {
                         && self.heap.value.get(oid.0 as usize).is_some_and(|obj| {
                             obj.property_attributes_is_empty() && obj.property_labels_exact_empty()
                         });
-                    if !self.heap.value.insert_plain_property_with_delta(
-                        oid.0 as usize,
-                        &key_arc,
-                        val,
-                        new_bytes,
-                        usize::MAX,
-                        SHAPE_ID_UNVERIFIED,
-                    ) {
-                        break;
-                    }
-                    if learn_transition {
-                        let to_shape_id = self.ensure_plain_object_shape_id(oid);
-                        if to_shape_id != SHAPE_ID_UNVERIFIED
-                            && let Some(to_slot) = self
-                                .heap
-                                .value
-                                .get(oid.0 as usize)
-                                .and_then(|o| o.properties.ordinary_slot_of(&key_arc))
-                        {
-                            let entry_base_bytes = super::MEMORY_ESTIMATE_MAP_ENTRY_BYTES
-                                .saturating_add(
-                                    Self::estimate_string_bytes(&key_arc).saturating_mul(2),
-                                );
-                            *ic_slot = IpIcSlot::CreateProp {
+                    let (before_b, after_b) = if learn_transition
+                        && obj_shape_eligible
+                        && let Some((to_shape_id, to_desc, to_slot)) =
+                            self.shape_table.transition_add_property(
                                 from_shape_id,
-                                key: key_arc,
-                                entry_base_bytes,
-                                to_shape_id,
-                                to_slot,
-                            };
+                                &key_arc,
+                                super::dense_elems::SHAPE_FLAG_DEFAULT_DATA,
+                            ) {
+                        let val_bytes = Self::estimate_value_bytes(&val);
+                        let pred = 8u64.saturating_add(if val_bytes > 0 {
+                            32u64.saturating_add(val_bytes)
+                        } else {
+                            0
+                        });
+                        if est_mem.saturating_add(pred) > max_base_mem {
+                            break;
                         }
-                    }
-                    est_mem = next_mem;
+                        let Ok(added) = self.heap.value.insert_plain_property_shaped_with_delta(
+                            oid.0 as usize,
+                            to_desc,
+                            val,
+                            to_slot,
+                            to_shape_id,
+                        ) else {
+                            break;
+                        };
+                        *ic_slot = IpIcSlot::CreateProp {
+                            from_shape_id,
+                            key: key_arc,
+                            entry_base_bytes: 8,
+                            to_shape_id,
+                            to_slot,
+                        };
+                        (0u64, added)
+                    } else {
+                        let new_bytes = Self::estimate_property_entry_bytes(key_str, &val);
+                        if est_mem.saturating_add(new_bytes) > max_base_mem {
+                            break;
+                        }
+                        let Some(delta) = self.heap.value.insert_plain_property_with_delta(
+                            oid.0 as usize,
+                            &key_arc,
+                            val,
+                            new_bytes,
+                            usize::MAX,
+                            SHAPE_ID_UNVERIFIED,
+                        ) else {
+                            break;
+                        };
+                        if learn_transition {
+                            let to_shape_id = self.ensure_plain_object_shape_id(oid);
+                            if to_shape_id != SHAPE_ID_UNVERIFIED
+                                && let Some(to_slot) = self
+                                    .heap
+                                    .value
+                                    .get(oid.0 as usize)
+                                    .and_then(|o| o.properties.ordinary_slot_of(&key_arc))
+                            {
+                                let entry_base_bytes = super::MEMORY_ESTIMATE_MAP_ENTRY_BYTES
+                                    .saturating_add(
+                                        Self::estimate_string_bytes(&key_arc).saturating_mul(2),
+                                    );
+                                *ic_slot = IpIcSlot::CreateProp {
+                                    from_shape_id,
+                                    key: key_arc,
+                                    entry_base_bytes,
+                                    to_shape_id,
+                                    to_slot,
+                                };
+                            }
+                        }
+                        delta
+                    };
+                    est_mem = est_mem.saturating_sub(before_b).saturating_add(after_b);
                     note_remembered!(oid);
                     // Tier-R calls `join_object_mutation_label` (+1) and
                     // `define_own_property_value` -> `mutate_heap` (+1).
@@ -7452,8 +7657,12 @@ impl InterpreterCore {
                             if let Some((cur_shape, obj)) =
                                 self.heap.value.get_with_shape(gid.0 as usize)
                                 && cur_shape == *global_shape_id
-                                && let Some(v) = obj.properties.get_ordinary_slot(*slot)
-                                && let Some(tv) = TaggedVal::try_from_scalar_value(v)
+                                && let Some(tv) =
+                                    obj.properties.get_ordinary_slot_tagged(*slot).or_else(|| {
+                                        obj.properties
+                                            .get_ordinary_slot_value(*slot)
+                                            .and_then(|v| TaggedVal::try_from_scalar_value(&v))
+                                    })
                             {
                                 witness.fold_into_mode(witness_mode, &mut det_witness);
                                 Some(tv)

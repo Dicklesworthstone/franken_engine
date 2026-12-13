@@ -6666,7 +6666,7 @@ mod async_function_tests {
         interpreter.set_heap_object_at(
             200,
             HeapObject {
-                properties: OrderedStringMap::new(),
+                properties: ObjectProperties::new(),
                 prototype: None,
                 ..Default::default()
             },
@@ -6951,7 +6951,7 @@ mod async_function_tests {
         interpreter.set_heap_object_at(
             200,
             HeapObject {
-                properties: OrderedStringMap::new(),
+                properties: ObjectProperties::new(),
                 prototype: None,
                 ..Default::default()
             },
@@ -10022,12 +10022,12 @@ fn array_reverse_functionality_after_dedup() {
     core.set_heap_object_at(
         array_id.0 as usize,
         Object {
-            properties: OrderedStringMap::from(BTreeMap::from([
+            properties: ObjectProperties::from(OrderedStringMap::from(BTreeMap::from([
                 ("length".to_string(), Value::Int(3)),
                 ("0".to_string(), Value::str("first")),
                 ("1".to_string(), Value::str("second")),
                 ("2".to_string(), Value::str("third")),
-            ])),
+            ]))),
             ..Default::default()
         },
     );

@@ -33,7 +33,9 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use crate::js_string::JsString;
 
 use super::tagged_val::TaggedVal;
-use super::{CANONICAL_NAN_BITS, Float64, InterpreterCore, MAX_SAFE_INTEGER, MIN_SAFE_INTEGER, Value};
+use super::{
+    CANONICAL_NAN_BITS, Float64, InterpreterCore, MAX_SAFE_INTEGER, MIN_SAFE_INTEGER, Value,
+};
 
 /// Exclusive upper bound for dense canonical array indices (matches
 /// `franken_core::object_model::indexed_values::STATIC_INDEX_KEY_LIMIT`).
@@ -246,7 +248,7 @@ fn value_as_packed_f64(value: &Value) -> Option<f64> {
     match *value {
         Value::Int(n) if (MIN_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(&n) => Some(n as f64),
         Value::Float(f) => {
-            let raw = f.to_f64();
+            let raw = f.0;
             let bits = raw.to_bits();
             if raw.is_nan() {
                 if bits == CANONICAL_NAN_BITS {
@@ -319,7 +321,7 @@ pub(crate) fn try_encode_lossless_inline_tagged(value: &Value) -> Option<TaggedV
             }
         }
         Value::Float(f) => {
-            let raw = f.to_f64();
+            let raw = f.0;
             let bits = raw.to_bits();
             if raw.is_nan() {
                 if bits == CANONICAL_NAN_BITS {
@@ -1000,16 +1002,21 @@ impl DenseElems {
     /// `Empty`, `PackedSmi`, and `PackedF64` contain ZERO heap handles and return
     /// in O(1) without scanning any array elements!
     #[inline]
-    pub fn visit_gc_roots(&self, mut visit_tagged: impl FnMut(TaggedVal), mut visit_val: impl FnMut(&Value)) {
+    pub fn visit_gc_roots_with<C>(
+        &self,
+        ctx: &mut C,
+        mut visit_tagged: impl FnMut(&mut C, TaggedVal),
+        mut visit_val: impl FnMut(&mut C, &Value),
+    ) {
         if let Self::PackedVal(p) = self {
             for &tv in &p.values {
                 if tv.as_side_table().is_none() {
-                    visit_tagged(tv);
+                    visit_tagged(ctx, tv);
                 }
             }
             for val in &p.overflow {
                 if !matches!(val, Value::Undefined) {
-                    visit_val(val);
+                    visit_val(ctx, val);
                 }
             }
         }
@@ -1270,9 +1277,42 @@ impl ObjectProperties {
             OrdinaryProps::ShapedOverflow(ov) => (ov.slots.len() as u64)
                 .saturating_mul(8)
                 .saturating_add(ov.overflow_bytes),
-            OrdinaryProps::Fallback(map) => InterpreterCore::estimate_ordered_property_map_bytes(map),
+            OrdinaryProps::Fallback(map) => {
+                InterpreterCore::estimate_raw_ordered_string_map_bytes(map)
+            }
         };
         ordinary_bytes.saturating_add(self.dense_elems.estimated_bytes())
+    }
+
+    /// Non-allocating exact deterministic memory estimate matching
+    /// `estimate_execution_seed_heap_object_bytes`. O(1) on shaped/dense objects.
+    #[inline]
+    pub fn estimated_bytes_nonalloc(&self) -> u64 {
+        let ordinary_bytes = match &self.ordinary {
+            OrdinaryProps::Empty => 0,
+            OrdinaryProps::ShapedInline { slots, .. } => (slots.len() as u64).saturating_mul(8),
+            OrdinaryProps::ShapedOverflow(ov) => (ov.slots.len() as u64)
+                .saturating_mul(8)
+                .saturating_add(ov.overflow_bytes),
+            OrdinaryProps::Fallback(map) => {
+                InterpreterCore::estimate_raw_execution_seed_ordered_value_map_bytes(map)
+            }
+        };
+        ordinary_bytes.saturating_add(self.dense_elems.estimated_bytes())
+    }
+
+    /// True if ordinary properties are already in `Fallback(OrderedStringMap)`.
+    #[inline]
+    pub fn is_ordinary_fallback(&self) -> bool {
+        matches!(self.ordinary, OrdinaryProps::Fallback(_))
+    }
+
+    /// True if this carrier is purely `Fallback(OrderedStringMap)` with no
+    /// active packed `DenseElems` elements waiting to downgrade.
+    #[inline]
+    pub fn is_fallback_only(&self) -> bool {
+        matches!(self.ordinary, OrdinaryProps::Fallback(_))
+            && (self.dense_elems.is_dense_empty() || self.dense_elems.is_sparse())
     }
 
     /// Exact memory estimate of ordinary (non-index) properties only.
@@ -1284,52 +1324,61 @@ impl ObjectProperties {
             OrdinaryProps::ShapedOverflow(ov) => (ov.slots.len() as u64)
                 .saturating_mul(8)
                 .saturating_add(ov.overflow_bytes),
-            OrdinaryProps::Fallback(map) => InterpreterCore::estimate_ordered_property_map_bytes(map),
+            OrdinaryProps::Fallback(map) => {
+                InterpreterCore::estimate_raw_ordered_string_map_bytes(map)
+            }
         }
+    }
+
+    /// Exact memory estimate of `dense_elems` only.
+    #[inline]
+    pub fn dense_elems_estimated_bytes(&self) -> u64 {
+        self.dense_elems.estimated_bytes()
     }
 
     /// Visit every GC root stored in this carrier without materializing `DenseElems`
     /// or `ShapeSlots`. Skips `PackedSmi`/`PackedF64` arrays in O(1)!
     #[inline]
-    pub fn visit_gc_roots(
+    pub fn visit_gc_roots_with<C>(
         &self,
-        mut visit_tagged: impl FnMut(TaggedVal),
-        mut visit_value: impl FnMut(&Value),
+        ctx: &mut C,
+        mut visit_tagged: impl FnMut(&mut C, TaggedVal),
+        mut visit_value: impl FnMut(&mut C, &Value),
     ) {
         self.dense_elems
-            .visit_gc_roots(&mut visit_tagged, &mut visit_value);
+            .visit_gc_roots_with(ctx, &mut visit_tagged, &mut visit_value);
         match &self.ordinary {
             OrdinaryProps::Empty => {}
             OrdinaryProps::ShapedInline { slots, .. } => {
                 for &tv in slots {
-                    visit_tagged(tv);
+                    visit_tagged(ctx, tv);
                 }
             }
             OrdinaryProps::ShapedOverflow(ov) => {
                 for &tv in &ov.slots {
                     if tv.as_side_table().is_none() {
-                        visit_tagged(tv);
+                        visit_tagged(ctx, tv);
                     }
                 }
                 for val in &ov.overflow {
                     if !matches!(val, Value::Undefined) {
-                        visit_value(val);
+                        visit_value(ctx, val);
                     }
                 }
             }
             OrdinaryProps::Fallback(map) => {
                 for val in map.all_data_values() {
-                    visit_value(val);
+                    visit_value(ctx, val);
                 }
                 for (_, prop) in map.baseline_symbol_properties() {
                     match prop {
-                        BaselineSymbolProperty::Data(v) => visit_value(v),
+                        BaselineSymbolProperty::Data(v) => visit_value(ctx, v),
                         BaselineSymbolProperty::Accessor { get, set } => {
                             if let Some(g) = get {
-                                visit_value(g);
+                                visit_value(ctx, g);
                             }
                             if let Some(s) = set {
-                                visit_value(s);
+                                visit_value(ctx, s);
                             }
                         }
                     }
@@ -1516,6 +1565,7 @@ impl ObjectProperties {
                     Value::Int(value),
                     &mut ov.overflow,
                     &mut ov.overflow_bytes,
+                    &mut ov.live_overflow,
                 )
                 .is_ok()
             }
@@ -1743,18 +1793,13 @@ impl ObjectProperties {
         self.invalidate_view();
         if matches!(self.ordinary, OrdinaryProps::Empty) {
             let desc = shape.unwrap_or_else(|| Arc::clone(static_array_length_descriptor()));
-            if desc.len() == 1 && desc.key_at(0) == Some("length") {
-                if let Ok(smi) = i32::try_from(len) {
-                    self.ordinary = OrdinaryProps::ShapedInline {
-                        shape: desc,
-                        slots: vec![TaggedVal::from_smi(smi)],
-                    };
-                    return 0;
-                }
-                let tv = TaggedVal::from_f64(f64::from(len));
+            if desc.len() == 1
+                && desc.key_at(0) == Some("length")
+                && let Ok(smi) = i32::try_from(len)
+            {
                 self.ordinary = OrdinaryProps::ShapedInline {
                     shape: desc,
-                    slots: vec![tv],
+                    slots: vec![TaggedVal::from_smi(smi)],
                 };
                 return 0;
             }
@@ -1809,12 +1854,61 @@ impl ObjectProperties {
         }
     }
 
+    /// True when `dense_elems` is actively holding packed elements (not `Empty`
+    /// and not downgraded to `Sparse`).
+    #[inline]
+    pub fn is_dense_elems_active(&self) -> bool {
+        !self.dense_elems.is_sparse() && !self.dense_elems.is_dense_empty()
+    }
+
+    /// True when `dense_elems` has downgraded to `Sparse`.
+    #[inline]
+    pub fn is_dense_sparse(&self) -> bool {
+        self.dense_elems.is_sparse()
+    }
+
+    /// Number of packed elements currently stored in `dense_elems` (0 when empty
+    /// or downgraded to `Sparse`).
+    #[inline]
+    pub fn dense_elems_len(&self) -> u32 {
+        self.dense_elems.dense_len() as u32
+    }
+
+    /// Zero-materialization visitor over ordinary (non-index) properties when
+    /// stored in `Empty`/`ShapedInline`/`ShapedOverflow`. Returns `false` if
+    /// `ordinary` is `Fallback`.
+    #[inline]
+    pub fn try_for_each_ordinary_entry(&self, mut f: impl FnMut(&str, Value)) -> bool {
+        match &self.ordinary {
+            OrdinaryProps::Empty => true,
+            OrdinaryProps::ShapedInline { shape, slots } => {
+                for (k, &tv) in shape.keys.iter().zip(slots.iter()) {
+                    f(
+                        k.as_str(),
+                        tv.try_to_scalar_value().unwrap_or(Value::Undefined),
+                    );
+                }
+                true
+            }
+            OrdinaryProps::ShapedOverflow(ov) => {
+                for (k, &tv) in ov.shape.keys.iter().zip(ov.slots.iter()) {
+                    f(k.as_str(), decode_tagged_with_overflow(tv, &ov.overflow));
+                }
+                true
+            }
+            OrdinaryProps::Fallback(_) => false,
+        }
+    }
+
     /// Zero-materialization visitor over shaped ordinary properties in exact
     /// `DISC-013` insertion order. Returns `None` if this carrier has dense
     /// indices or uses `Fallback`; otherwise invokes `f(key, value)` until it
     /// returns `false` and returns `Some(all_ok)`.
     #[inline]
-    pub fn try_for_each_shaped_entry(&self, mut f: impl FnMut(&str, Value) -> bool) -> Option<bool> {
+    pub fn try_for_each_shaped_entry(
+        &self,
+        mut f: impl FnMut(&str, Value) -> bool,
+    ) -> Option<bool> {
         if !self.dense_elems.is_dense_empty() || self.dense_elems.is_sparse() {
             return None;
         }
@@ -1851,14 +1945,24 @@ impl ObjectProperties {
                 .keys
                 .iter()
                 .zip(slots.iter())
-                .map(|(k, &tv)| (k.as_str().to_string(), tv.try_to_scalar_value().unwrap_or(Value::Undefined)))
+                .map(|(k, &tv)| {
+                    (
+                        k.as_str().to_string(),
+                        tv.try_to_scalar_value().unwrap_or(Value::Undefined),
+                    )
+                })
                 .collect(),
             OrdinaryProps::ShapedOverflow(ov) => ov
                 .shape
                 .keys
                 .iter()
                 .zip(ov.slots.iter())
-                .map(|(k, &tv)| (k.as_str().to_string(), decode_tagged_with_overflow(tv, &ov.overflow)))
+                .map(|(k, &tv)| {
+                    (
+                        k.as_str().to_string(),
+                        decode_tagged_with_overflow(tv, &ov.overflow),
+                    )
+                })
                 .collect(),
             OrdinaryProps::Fallback(map) => map
                 .iter()
@@ -2067,7 +2171,9 @@ impl ObjectProperties {
             if (index as usize) < self.dense_elems.dense_len() {
                 return match self.dense_elems.set_existing_value(index, value) {
                     Ok(prev) => Ok(prev),
-                    Err(v) => self.materialize_all_to_fallback_mut().replace_index(index, v),
+                    Err(v) => self
+                        .materialize_all_to_fallback_mut()
+                        .replace_index(index, v),
                 };
             }
             return Err(value);
@@ -2085,13 +2191,17 @@ impl ObjectProperties {
             if idx < len {
                 return match self.dense_elems.set_existing_value(index, value) {
                     Ok(prev) => Some(prev),
-                    Err(v) => self.materialize_all_to_fallback_mut().insert_index(index, v),
+                    Err(v) => self
+                        .materialize_all_to_fallback_mut()
+                        .insert_index(index, v),
                 };
             }
             if idx == len {
                 return match self.dense_elems.push_value(value) {
                     Ok(()) => None,
-                    Err(v) => self.materialize_all_to_fallback_mut().insert_index(index, v),
+                    Err(v) => self
+                        .materialize_all_to_fallback_mut()
+                        .insert_index(index, v),
                 };
             }
             // Gap > len: monotonically widen DenseElems -> Sparse!
@@ -2099,7 +2209,8 @@ impl ObjectProperties {
                 .materialize_all_to_fallback_mut()
                 .insert_index(index, value);
         }
-        self.ensure_ordinary_fallback_mut().insert_index(index, value)
+        self.ensure_ordinary_fallback_mut()
+            .insert_index(index, value)
     }
 
     #[inline]
@@ -2149,7 +2260,8 @@ impl ObjectProperties {
         if slot >= self.ordinary_len() {
             return None;
         }
-        self.ensure_ordinary_fallback_mut().get_ordinary_slot_mut(slot)
+        self.ensure_ordinary_fallback_mut()
+            .get_ordinary_slot_mut(slot)
     }
 
     #[inline]
@@ -2281,6 +2393,9 @@ impl ObjectProperties {
     #[inline]
     pub fn insert(&mut self, key: String, value: Value) -> Option<Value> {
         self.invalidate_view();
+        if matches!(value, Value::Accessor { .. }) {
+            return self.materialize_all_to_fallback_mut().insert(key, value);
+        }
         if let Some(index) = canonical_array_index(&key) {
             return self.insert_index(index, value);
         }
@@ -2296,6 +2411,7 @@ impl ObjectProperties {
             && matches!(self.ordinary, OrdinaryProps::Empty)
             && let Value::Int(n) = value
             && let Ok(len_u32) = u32::try_from(n)
+            && i32::try_from(len_u32).is_ok()
         {
             self.init_array_length_shaped(len_u32, None);
             return None;
@@ -2305,6 +2421,11 @@ impl ObjectProperties {
 
     #[inline]
     pub fn insert_exact(&mut self, key: JsString, value: Value) -> Option<Value> {
+        if matches!(value, Value::Accessor { .. }) {
+            return self
+                .materialize_all_to_fallback_mut()
+                .insert_exact(key, value);
+        }
         if let Some(s) = key.as_str() {
             if let Some(index) = canonical_array_index(s) {
                 return self.insert_index(index, value);
@@ -2602,6 +2723,16 @@ impl PartialEq for ObjectProperties {
 }
 
 impl Eq for ObjectProperties {}
+
+impl FromIterator<(String, Value)> for ObjectProperties {
+    fn from_iter<T: IntoIterator<Item = (String, Value)>>(iter: T) -> Self {
+        let mut props = Self::new();
+        for (k, v) in iter {
+            props.insert(k, v);
+        }
+        props
+    }
+}
 
 impl Serialize for ObjectProperties {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -2913,13 +3044,21 @@ mod tests {
         assert_eq!(obj.estimated_bytes(), 20); // 16 + 4 B smi!
 
         // DISC-013 own-key order: ascending numeric index "0", then insertion order "b", "a"
-        let keys: Vec<String> = obj.exact_keys().into_iter().map(|k| k.to_string()).collect();
+        let keys: Vec<String> = obj
+            .exact_keys()
+            .into_iter()
+            .map(|k| k.to_string())
+            .collect();
         assert_eq!(keys, vec!["0", "b", "a"]);
 
         // Delete "b" and re-add "b" -> must move to end ("0", "a", "b")
         assert_eq!(obj.remove("b"), Some(Value::Int(1)));
         assert_eq!(obj.insert("b".into(), Value::Int(3)), None);
-        let keys_after: Vec<String> = obj.exact_keys().into_iter().map(|k| k.to_string()).collect();
+        let keys_after: Vec<String> = obj
+            .exact_keys()
+            .into_iter()
+            .map(|k| k.to_string())
+            .collect();
         assert_eq!(keys_after, vec!["0", "a", "b"]);
     }
 

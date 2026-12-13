@@ -657,7 +657,9 @@ impl InterpreterCore {
         });
         let prospective_accessor_bytes = new_edge_bytes.saturating_add(preserved_edge_bytes);
         let has_exact_only_properties = object.properties.exact_len() != object.properties.len();
-        let ordinary_key = key.as_str().filter(|_| !has_exact_only_properties);
+        let ordinary_key = key
+            .as_str()
+            .filter(|_| !has_exact_only_properties && object.properties.is_fallback_only());
         let (requested_bytes, construction_peak) = match ordinary_key {
             // An ordinary key leaves every other entry's estimate as it was
             // (no exact key order before or after), so the request moves by

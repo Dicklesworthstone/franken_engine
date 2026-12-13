@@ -1931,7 +1931,7 @@ impl InterpreterCore {
             } = object;
             // Visit GC roots directly over DenseElems, ShapeSlots, and Fallback
             // (skips PackedSmi/PackedF64 numeric arrays in O(1) without materializing).
-            properties.visit_gc_roots(|tv| marker.tagged_val(tv), |val| marker.value(val));
+            properties.visit_gc_roots_with(marker, |m, tv| m.tagged_val(tv), |m, val| m.value(val));
             if let Some(prototype) = prototype {
                 marker.object(*prototype);
             }
@@ -5049,14 +5049,19 @@ mod tests {
         let key_arc = std::sync::Arc::new("shared_k".to_string());
         let val = Value::str("payload_clean");
         let clean_prop_bytes = InterpreterCore::estimate_property_entry_bytes(&key_arc, &val);
-        assert!(core.heap.value.insert_plain_property_shared_with_delta(
-            clean_idx,
-            key_arc,
-            val,
-            clean_prop_bytes,
-            0,
-            1,
-        ));
+        assert!(
+            core.heap
+                .value
+                .insert_plain_property_shared_with_delta(
+                    clean_idx,
+                    key_arc,
+                    val,
+                    clean_prop_bytes,
+                    0,
+                    1,
+                )
+                .is_some()
+        );
         let clean_exact = InterpreterCore::estimate_heap_object_bytes(
             core.heap.get(clean_idx).expect("clean object live"),
         );

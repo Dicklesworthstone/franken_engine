@@ -3257,7 +3257,7 @@ impl InterpreterCore {
         total
     }
 
-    pub(super) fn estimate_execution_seed_ordered_value_map_bytes(
+    pub(super) fn estimate_raw_execution_seed_ordered_value_map_bytes(
         properties: &OrderedStringMap<Value>,
     ) -> u64 {
         let exact_order_is_active = properties.exact_len() != properties.len();
@@ -3303,14 +3303,20 @@ impl InterpreterCore {
         ))
     }
 
-    pub(super) fn estimate_ordered_property_map_bytes_nonalloc(
-        properties: &OrderedStringMap<Value>,
+    pub(super) fn estimate_execution_seed_ordered_value_map_bytes(
+        properties: &ObjectProperties,
     ) -> u64 {
-        Self::estimate_execution_seed_ordered_value_map_bytes(properties)
+        properties.estimated_bytes_nonalloc()
+    }
+
+    pub(super) fn estimate_ordered_property_map_bytes_nonalloc(
+        properties: &ObjectProperties,
+    ) -> u64 {
+        properties.estimated_bytes_nonalloc()
     }
 
     pub(super) fn estimate_projected_string_accessor_map_bytes(
-        properties: &OrderedStringMap<Value>,
+        properties: &ObjectProperties,
         target: &JsString,
         accessor_bytes: u64,
     ) -> u64 {
@@ -3390,7 +3396,7 @@ impl InterpreterCore {
     }
 
     pub(super) fn estimate_projected_symbol_property_map_bytes(
-        properties: &OrderedStringMap<Value>,
+        properties: &ObjectProperties,
         target: SymbolId,
         next: &BaselineSymbolProperty<Value>,
     ) -> u64 {
@@ -3430,9 +3436,23 @@ impl InterpreterCore {
                             .unwrap_or(0),
                     ),
             });
-        Self::estimate_ordered_property_map_bytes_nonalloc(properties)
-            .saturating_sub(previous)
-            .saturating_add(next)
+        let base_bytes = if properties.is_ordinary_fallback() {
+            Self::estimate_ordered_property_map_bytes_nonalloc(properties)
+        } else {
+            // Inserting a symbol property downgrades `ordinary` from
+            // `Shaped*`/`Empty` to `Fallback(OrderedStringMap)` while keeping
+            // `dense_elems` intact.
+            let mut ordinary_fallback = 0u64;
+            let _ = properties.try_for_each_ordinary_entry(|k, v| {
+                ordinary_fallback = ordinary_fallback.saturating_add(
+                    MEMORY_ESTIMATE_MAP_ENTRY_BYTES
+                        .saturating_add(Self::estimate_string_bytes(k).saturating_mul(2))
+                        .saturating_add(Self::estimate_execution_seed_value_bytes(&v)),
+                );
+            });
+            ordinary_fallback.saturating_add(properties.dense_elems_estimated_bytes())
+        };
+        base_bytes.saturating_sub(previous).saturating_add(next)
     }
 
     pub(super) fn estimate_execution_seed_ordered_label_map_bytes(
@@ -3652,7 +3672,9 @@ impl InterpreterCore {
 
     /// Estimate the complete property carrier, including exact-key order
     /// sidecars activated only after a non-well-formed key is inserted.
-    pub(super) fn estimate_ordered_property_map_bytes(properties: &OrderedStringMap<Value>) -> u64 {
+    pub(super) fn estimate_raw_ordered_string_map_bytes(
+        properties: &OrderedStringMap<Value>,
+    ) -> u64 {
         let exact_order_is_active = properties.exact_len() != properties.len();
         Self::saturating_sum(properties.well_formed_data_entries().map(|(key, value)| {
             let owned_key_copies =
@@ -3696,6 +3718,13 @@ impl InterpreterCore {
                         })
                 }),
         ))
+    }
+
+    /// Estimate the complete property carrier (`ObjectProperties`), O(1) on
+    /// `ShapeSlots` and `DenseElems`.
+    #[inline]
+    pub(super) fn estimate_ordered_property_map_bytes(properties: &ObjectProperties) -> u64 {
+        properties.estimated_bytes()
     }
 
     pub(super) fn estimate_symbol_state_bytes(state: &RuntimeSymbolState) -> u64 {
@@ -8687,7 +8716,7 @@ impl InterpreterCore {
                     .map_or(0, Self::estimate_execution_seed_ordered_label_map_bytes),
             );
         self.mutate_heap(|heap| {
-            heap[heap_index].properties = OrderedStringMap::new();
+            heap[heap_index].properties = ObjectProperties::new();
             heap[heap_index].clear_property_labels();
         });
         self.estimated_memory_bytes = self.estimated_memory_bytes.saturating_sub(released_bytes);
@@ -8855,35 +8884,206 @@ impl InterpreterCore {
         } else {
             None
         };
-        let deleted_index_keys = array_length_assignment
-            .and_then(|new_length| Self::array_length_truncation_keys(object, new_length))
-            .unwrap_or_default();
 
-        let previous_bytes = object.properties.get(&key).map_or(0, |previous| {
-            Self::estimate_property_entry_bytes(&key, previous)
-        });
-        let deleted_index_bytes = deleted_index_keys
-            .iter()
-            .filter_map(|deleted_key| {
-                object
-                    .properties
-                    .get(deleted_key)
-                    .map(|value| Self::estimate_property_entry_bytes(deleted_key, value))
-            })
-            .sum::<u64>();
-        let value = array_length_assignment.map_or(value, Value::Int);
-        let new_bytes = Self::estimate_property_entry_bytes(&key, &value);
-        let requested_bytes = self
-            .estimated_memory_bytes
-            .saturating_sub(previous_bytes)
-            .saturating_add(new_bytes)
-            .saturating_sub(deleted_index_bytes);
-        if self.memory_request_exceeds_budget(requested_bytes, self.config.max_total_memory_bytes) {
-            return Err(self.memory_budget_error(requested_bytes, self.heap_object_count_u32()));
+        // Fast path: adding a brand-new plain non-index data property onto an
+        // empty or shaped non-array object transitions through the shared
+        // ShapeTransitionTree at 8 B/prop (with zero OrderedStringMap fallback).
+        if !object.is_array
+            && key != "__proto__"
+            && Self::canonical_array_index_key(&key).is_none()
+            && !matches!(value, Value::Accessor { .. })
+            && mapped_accessor_key.is_none()
+            && array_length_assignment.is_none()
+            && !object.properties.contains_key(&key)
+            && (object.properties.is_plain_empty() || object.properties.is_shaped())
+            && object
+                .property_attributes()
+                .is_none_or(|attrs| attrs.is_empty())
+            && object
+                .property_labels()
+                .is_none_or(|labels| labels.is_empty())
+        {
+            let from_shape_id = self.ensure_plain_object_shape_id(object_id);
+            if let Some((to_shape_id, next_desc, slot_idx)) = self
+                .shape_table
+                .transition_add_property(from_shape_id, &key, dense_elems::SHAPE_FLAG_DEFAULT_DATA)
+            {
+                let predicted_delta = if TaggedVal::try_from_scalar_value(&value).is_some() {
+                    8u64
+                } else {
+                    8u64.saturating_add(Self::estimate_value_bytes(&value))
+                };
+                let requested_bytes = self.estimated_memory_bytes.saturating_add(predicted_delta);
+                if self.memory_request_exceeds_budget(
+                    requested_bytes,
+                    self.config.max_total_memory_bytes,
+                ) {
+                    return Err(
+                        self.memory_budget_error(requested_bytes, self.heap_object_count_u32())
+                    );
+                }
+                let shaped_result = self.mutate_heap(|heap| {
+                    heap.insert_plain_property_shaped_with_delta(
+                        heap_index,
+                        next_desc,
+                        value,
+                        slot_idx,
+                        to_shape_id,
+                    )
+                });
+                match shaped_result {
+                    Ok(added_bytes) => {
+                        self.estimated_memory_bytes =
+                            self.estimated_memory_bytes.saturating_add(added_bytes);
+                        self.gc_write_barrier(object_id);
+                        return Ok(());
+                    }
+                    Err(returned_value) => {
+                        // Fall through to generic path with `returned_value`.
+                        let value = returned_value;
+                        return self.set_object_property_generic(
+                            object_id,
+                            heap_index,
+                            key,
+                            value,
+                            mapped_accessor_key,
+                            array_length_assignment,
+                        );
+                    }
+                }
+            }
         }
 
+        self.set_object_property_generic(
+            object_id,
+            heap_index,
+            key,
+            value,
+            mapped_accessor_key,
+            array_length_assignment,
+        )
+    }
+
+    fn set_object_property_generic(
+        &mut self,
+        object_id: ObjectId,
+        heap_index: usize,
+        key: String,
+        value: Value,
+        mapped_accessor_key: Option<String>,
+        array_length_assignment: Option<i64>,
+    ) -> Result<(), InterpreterError> {
+        let Some(object) = self.heap.get(heap_index) else {
+            return Err(InterpreterError::ObjectNotFound { id: object_id.0 });
+        };
+        let has_for_in_on_object = self.iterators.iter().any(
+            |it| matches!(it, RuntimeIteratorState::ForIn(state) if state.object_id == object_id),
+        );
+        let dense_truncation_fast = array_length_assignment.is_some()
+            && object.properties.is_dense_elems_active()
+            && !has_for_in_on_object
+            && object
+                .property_labels()
+                .is_none_or(|labels| labels.is_empty())
+            && object
+                .property_attributes()
+                .is_none_or(|attrs| attrs.is_empty());
+
+        let deleted_index_keys = if dense_truncation_fast {
+            Vec::new()
+        } else {
+            array_length_assignment
+                .and_then(|new_length| Self::array_length_truncation_keys(object, new_length))
+                .unwrap_or_default()
+        };
+
+        let value = array_length_assignment.map_or(value, Value::Int);
+
+        // Pre-check memory budget without materializing `DenseElems`/`ShapeSlots`.
+        let predicted_delta = if dense_truncation_fast {
+            if object.properties.contains_key("length") {
+                0u64
+            } else {
+                8u64
+            }
+        } else if !matches!(value, Value::Accessor { .. })
+            && let Some(idx) = Self::canonical_array_index_key(&key)
+            && !object.properties.is_dense_sparse()
+        {
+            if idx == object.properties.dense_elems_len() {
+                object
+                    .properties
+                    .predict_dense_push_delta(&value, false)
+                    .unwrap_or_else(|| Self::estimate_property_entry_bytes(&key, &value))
+            } else if idx < object.properties.dense_elems_len() {
+                // Overwriting an existing dense index can at most widen the
+                // lattice (PackedSmi -> PackedF64: +4 B/elem; -> PackedVal:
+                // +4 B/elem + value bytes).
+                let len = u64::from(object.properties.dense_elems_len());
+                len.saturating_mul(4)
+                    .saturating_add(Self::estimate_value_bytes(&value))
+            } else {
+                // Out-of-bounds index triggers sparse downgrade of all dense elements.
+                let dense_len = u64::from(object.properties.dense_elems_len());
+                dense_len
+                    .saturating_mul(MEMORY_ESTIMATE_MAP_ENTRY_BYTES.saturating_add(48))
+                    .saturating_add(Self::estimate_property_entry_bytes(&key, &value))
+            }
+        } else if !matches!(value, Value::Accessor { .. })
+            && object.properties.ordinary_slot_of(&key).is_some()
+        {
+            if TaggedVal::try_from_scalar_value(&value).is_some() {
+                0u64
+            } else {
+                Self::estimate_value_bytes(&value)
+            }
+        } else if key == "length"
+            && object.properties.is_plain_empty()
+            && matches!(value, Value::Int(n) if u32::try_from(n).ok().and_then(|u| i32::try_from(u).ok()).is_some())
+        {
+            8u64
+        } else {
+            Self::estimate_property_entry_bytes(&key, &value)
+        };
+
+        let precheck_bytes = self.estimated_memory_bytes.saturating_add(predicted_delta);
+        if predicted_delta > 0
+            && self
+                .memory_request_exceeds_budget(precheck_bytes, self.config.max_total_memory_bytes)
+        {
+            // When overwriting an existing fallback key, account for released
+            // previous entry bytes so tight budget tests remain exact.
+            let previous_bytes = if object.properties.is_ordinary_fallback() {
+                object.properties.get(&key).map_or(0, |previous| {
+                    Self::estimate_property_entry_bytes(&key, previous)
+                })
+            } else {
+                0
+            };
+            let deleted_index_bytes = deleted_index_keys
+                .iter()
+                .filter_map(|deleted_key| {
+                    object
+                        .properties
+                        .get(deleted_key)
+                        .map(|val| Self::estimate_property_entry_bytes(deleted_key, val))
+                })
+                .sum::<u64>();
+            let adjusted = self
+                .estimated_memory_bytes
+                .saturating_sub(previous_bytes)
+                .saturating_add(predicted_delta)
+                .saturating_sub(deleted_index_bytes);
+            if self.memory_request_exceeds_budget(adjusted, self.config.max_total_memory_bytes) {
+                return Err(self.memory_budget_error(adjusted, self.heap_object_count_u32()));
+            }
+        }
+
+        let mut before_property_bytes = 0u64;
+        let mut after_property_bytes = 0u64;
         self.mutate_heap(|heap| {
             if let Some(object) = heap.get_mut(heap_index) {
+                before_property_bytes = object.properties.estimated_bytes();
                 // Check if setting this property would make array sparse.
                 if object.is_array && key != "length" && object.cached_dense_length.is_some() {
                     if let Some(index) = Self::canonical_array_index_key(&key) {
@@ -8898,16 +9098,22 @@ impl InterpreterCore {
                     }
                 }
                 if let Some(new_length) = array_length_assignment {
-                    for deleted_key in &deleted_index_keys {
-                        object.properties.remove(deleted_key);
+                    if let Ok(new_len_u32) = u32::try_from(new_length) {
+                        object.properties.truncate_dense_indices(new_len_u32);
+                    }
+                    if !dense_truncation_fast {
+                        for deleted_key in &deleted_index_keys {
+                            object.properties.remove(deleted_key);
+                        }
                     }
                     object.cached_dense_length = u32::try_from(new_length).ok();
                 }
 
                 object.properties.insert(key, value);
+                after_property_bytes = object.properties.estimated_bytes();
             }
         });
-        self.estimated_memory_bytes = requested_bytes;
+        self.apply_memory_component_delta(before_property_bytes, after_property_bytes)?;
         if let Some(key) = mapped_accessor_key {
             self.disconnect_mapped_argument(object_id, &key);
         }
@@ -8974,10 +9180,8 @@ impl InterpreterCore {
             return Err(InterpreterError::ObjectNotFound { id: object_id.0 });
         }
 
-        let removed_bytes = self.heap[heap_index]
-            .properties
-            .get(key)
-            .map_or(0, |value| Self::estimate_property_entry_bytes(key, value));
+        let before_property_bytes = self.heap[heap_index].properties.estimated_bytes();
+        let mut after_property_bytes = before_property_bytes;
         let mut removed = None;
         self.mutate_heap(|heap| {
             if let Some(object) = heap.get_mut(heap_index) {
@@ -8990,10 +9194,11 @@ impl InterpreterCore {
                 }
 
                 removed = object.properties.remove(key);
+                after_property_bytes = object.properties.estimated_bytes();
             }
         });
         if removed.is_some() {
-            self.estimated_memory_bytes = self.estimated_memory_bytes.saturating_sub(removed_bytes);
+            self.apply_memory_component_delta(before_property_bytes, after_property_bytes)?;
             self.disconnect_mapped_argument(object_id, key);
             let removed_key = RuntimePropertyKey::String(JsString::from(key));
             self.set_own_runtime_property_label(object_id, &removed_key, &Label::Public)?;

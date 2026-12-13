@@ -5528,7 +5528,7 @@ impl InterpreterCore {
         }
         entries.sort_by(|a, b| a.0.cmp(&b.0));
         let previous_bytes = Self::estimate_ordered_property_map_bytes(&object.properties);
-        let mut sorted = OrderedStringMap::new();
+        let mut sorted = ObjectProperties::new();
         for (_, key, value) in entries {
             sorted.insert_exact(key, value);
         }

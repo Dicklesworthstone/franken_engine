@@ -780,7 +780,12 @@ impl ShapeTable {
             let slot_writable = (f & SHAPE_FLAG_WRITABLE) != 0
                 && !parent_desc.is_frozen
                 && !(parent_desc.is_array && k.as_str() == "length");
-            sig_slots.push((k.as_str().to_string(), slot_idx as u32, slot_writable, false));
+            sig_slots.push((
+                k.as_str().to_string(),
+                slot_idx as u32,
+                slot_writable,
+                false,
+            ));
         }
         debug_assert_eq!(sig_slots.last().map(|s| s.1), Some(new_slot_u32));
         sig_slots.sort_unstable_by(|a, b| a.0.cmp(&b.0));
@@ -2068,5 +2073,73 @@ mod tests {
         assert_eq!(chained_words, chained_canon);
         assert_eq!(chained_fast, chained_canon);
         assert_eq!(chained_fast.event_count, (33 * oids.len()) as u64);
+    }
+
+    #[test]
+    fn shape_transition_tree_is_deterministic_and_shares_descriptors() {
+        let mut t1 = ShapeTable::default();
+        let mut t2 = ShapeTable::default();
+
+        let root1 = t1.empty_plain_object_shape_id();
+        let root2 = t2.empty_plain_object_shape_id();
+        assert_eq!(root1, root2);
+
+        let (sx1, desc_x1, slot_x1) = t1
+            .transition_add_property(root1, "x", SHAPE_FLAG_DEFAULT_DATA)
+            .expect("x transition");
+        let (sxy1, desc_xy1, slot_y1) = t1
+            .transition_add_property(sx1, "y", SHAPE_FLAG_DEFAULT_DATA)
+            .expect("y transition");
+        let (sxyz1, desc_xyz1, slot_z1) = t1
+            .transition_add_property(sxy1, "z", SHAPE_FLAG_DEFAULT_DATA)
+            .expect("z transition");
+
+        let (sx2, desc_x2, slot_x2) = t2
+            .transition_add_property(root2, "x", SHAPE_FLAG_DEFAULT_DATA)
+            .expect("x transition");
+        let (sxy2, desc_xy2, slot_y2) = t2
+            .transition_add_property(sx2, "y", SHAPE_FLAG_DEFAULT_DATA)
+            .expect("y transition");
+        let (sxyz2, desc_xyz2, slot_z2) = t2
+            .transition_add_property(sxy2, "z", SHAPE_FLAG_DEFAULT_DATA)
+            .expect("z transition");
+
+        // Independent runs produce bit-identical ShapeIds and slot indices.
+        assert_eq!((sx1, slot_x1), (sx2, slot_x2));
+        assert_eq!((sxy1, slot_y1), (sxy2, slot_y2));
+        assert_eq!((sxyz1, slot_z1), (sxyz2, slot_z2));
+        assert_eq!((slot_x1, slot_y1, slot_z1), (0, 1, 2));
+        assert_eq!(desc_xyz1.keys.len(), 3);
+        assert_eq!(desc_xyz1.key_at(0), Some("x"));
+        assert_eq!(desc_xyz1.key_at(1), Some("y"));
+        assert_eq!(desc_xyz1.key_at(2), Some("z"));
+        assert_eq!(desc_x1.id, desc_x2.id);
+        assert_eq!(desc_xy1.id, desc_xy2.id);
+        assert_eq!(desc_xyz1.id, desc_xyz2.id);
+
+        // Hash-consed reuse returns the exact same Arc<ShapeDescriptor> pointer.
+        let (sxyz1_again, desc_xyz1_again, slot_z1_again) = t1
+            .transition_add_property(sxy1, "z", SHAPE_FLAG_DEFAULT_DATA)
+            .expect("cached z transition");
+        assert_eq!(sxyz1_again, sxyz1);
+        assert_eq!(slot_z1_again, slot_z1);
+        assert!(Arc::ptr_eq(&desc_xyz1, &desc_xyz1_again));
+
+        // Different insertion order produces a distinct ShapeId (DISC-013 order).
+        let (sy1, _, _) = t1
+            .transition_add_property(root1, "y", SHAPE_FLAG_DEFAULT_DATA)
+            .expect("y-first transition");
+        let (syx1, desc_syx1, _) = t1
+            .transition_add_property(sy1, "x", SHAPE_FLAG_DEFAULT_DATA)
+            .expect("x-second transition");
+        assert_ne!(syx1, sxy1);
+        assert_eq!(desc_syx1.key_at(0), Some("y"));
+        assert_eq!(desc_syx1.key_at(1), Some("x"));
+
+        // Re-adding an already-present key refuses transition.
+        assert!(
+            t1.transition_add_property(sxy1, "x", SHAPE_FLAG_DEFAULT_DATA)
+                .is_none()
+        );
     }
 }

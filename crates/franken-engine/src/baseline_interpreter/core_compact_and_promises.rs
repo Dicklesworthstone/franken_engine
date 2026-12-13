@@ -12837,16 +12837,49 @@ impl InterpreterCore {
             return Ok(());
         }
         if is_plain_empty {
-            let mut properties = OrderedStringMap::with_capacity(props.len());
-            let mut added_bytes = 0u64;
-            for (key, value) in props {
-                let entry_bytes = Self::estimate_property_entry_bytes(key, value);
-                if let Some(previous) = properties.insert((*key).to_string(), value.clone()) {
-                    added_bytes = added_bytes
-                        .saturating_sub(Self::estimate_property_entry_bytes(key, &previous));
+            let can_use_shape = props.iter().all(|(k, v)| {
+                *k != "__proto__"
+                    && Self::canonical_array_index_key(k).is_none()
+                    && !matches!(v, Value::Accessor { .. })
+            });
+            let (properties, shape_id) = if can_use_shape {
+                let mut props_obj = ObjectProperties::new();
+                let mut cur_shape = self.ensure_plain_object_shape_id(object_id);
+                let mut all_shaped = true;
+                for (key, value) in props {
+                    if let Some(slot) = props_obj.ordinary_slot_of(key) {
+                        if let Err(val) =
+                            props_obj.overwrite_ordinary_slot_value(slot, value.clone())
+                        {
+                            props_obj.insert((*key).to_string(), val);
+                            cur_shape = shape_ic::SHAPE_ID_UNVERIFIED;
+                            all_shaped = false;
+                        }
+                    } else if all_shaped
+                        && let Some((next_shape_id, next_desc, _slot_idx)) =
+                            self.shape_table.transition_add_property(
+                                cur_shape,
+                                key,
+                                dense_elems::SHAPE_FLAG_DEFAULT_DATA,
+                            )
+                        && props_obj.push_shaped_slot(next_desc, value.clone()).is_ok()
+                    {
+                        cur_shape = next_shape_id;
+                    } else {
+                        props_obj.insert((*key).to_string(), value.clone());
+                        cur_shape = shape_ic::SHAPE_ID_UNVERIFIED;
+                        all_shaped = false;
+                    }
                 }
-                added_bytes = added_bytes.saturating_add(entry_bytes);
-            }
+                (props_obj, cur_shape)
+            } else {
+                let mut raw = OrderedStringMap::with_capacity(props.len());
+                for (key, value) in props {
+                    raw.insert((*key).to_string(), value.clone());
+                }
+                (ObjectProperties::from(raw), shape_ic::SHAPE_ID_UNVERIFIED)
+            };
+            let added_bytes = properties.estimated_bytes();
             let requested_bytes = self.estimated_memory_bytes.saturating_add(added_bytes);
             if self
                 .memory_request_exceeds_budget(requested_bytes, self.config.max_total_memory_bytes)
@@ -12858,13 +12891,23 @@ impl InterpreterCore {
                     object.properties = properties;
                 }
             });
+            if shape_id != shape_ic::SHAPE_ID_UNVERIFIED {
+                if let Some(slot) = self.heap.slot(heap_index) {
+                    slot.shape_id.set(shape_id);
+                }
+            }
             self.estimated_memory_bytes = requested_bytes;
             self.gc_write_barrier(object_id);
             return Ok(());
         }
 
-        let mut previous_bytes = 0u64;
-        let mut new_bytes = 0u64;
+        let previous_total_bytes = {
+            let Some(object) = self.heap.get(heap_index) else {
+                return Err(InterpreterError::ObjectNotFound { id: object_id.0 });
+            };
+            object.properties.estimated_bytes()
+        };
+        let mut estimated_add_bytes = 0u64;
         {
             let Some(object) = self.heap.get(heap_index) else {
                 return Err(InterpreterError::ObjectNotFound { id: object_id.0 });
@@ -12873,21 +12916,26 @@ impl InterpreterCore {
             for (key, value) in props {
                 let entry_bytes = Self::estimate_property_entry_bytes(key, value);
                 if let Some(prev_in_batch) = pending.insert(*key, entry_bytes) {
-                    new_bytes = new_bytes.saturating_sub(prev_in_batch);
-                } else if let Some(existing) = object.properties.get(key) {
-                    previous_bytes = previous_bytes
-                        .saturating_add(Self::estimate_property_entry_bytes(key, existing));
+                    estimated_add_bytes = estimated_add_bytes.saturating_sub(prev_in_batch);
+                } else if !object.properties.contains_key(key) {
+                    estimated_add_bytes = estimated_add_bytes.saturating_add(entry_bytes);
+                } else {
+                    estimated_add_bytes =
+                        estimated_add_bytes.saturating_add(Self::estimate_value_bytes(value));
                 }
-                new_bytes = new_bytes.saturating_add(entry_bytes);
             }
         }
-        let requested_bytes = self
+        let optimistic_requested = self
             .estimated_memory_bytes
-            .saturating_sub(previous_bytes)
-            .saturating_add(new_bytes);
-        if self.memory_request_exceeds_budget(requested_bytes, self.config.max_total_memory_bytes) {
-            return Err(self.memory_budget_error(requested_bytes, self.heap_object_count_u32()));
+            .saturating_add(estimated_add_bytes);
+        if self
+            .memory_request_exceeds_budget(optimistic_requested, self.config.max_total_memory_bytes)
+        {
+            return Err(
+                self.memory_budget_error(optimistic_requested, self.heap_object_count_u32())
+            );
         }
+        let mut next_total_bytes = previous_total_bytes;
         self.mutate_heap(|heap| {
             if let Some(object) = heap.get_mut(heap_index) {
                 if needs_reserve {
@@ -12896,9 +12944,10 @@ impl InterpreterCore {
                 for (key, value) in props {
                     object.properties.insert((*key).to_string(), value.clone());
                 }
+                next_total_bytes = object.properties.estimated_bytes();
             }
         });
-        self.estimated_memory_bytes = requested_bytes;
+        self.apply_memory_component_delta(previous_total_bytes, next_total_bytes)?;
         self.gc_write_barrier(object_id);
         Ok(())
     }

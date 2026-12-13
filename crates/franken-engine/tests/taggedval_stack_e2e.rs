@@ -44,11 +44,10 @@ fn run_orchestrated(
         ..OrchestratorConfig::default()
     };
     let mut rt = RuntimeConfig::default();
-    rt.interpreter.deterministic_instruction_budget = instruction_budget;
-    rt.interpreter.throughput_instruction_budget = instruction_budget;
+    rt.execution.deterministic_budget = instruction_budget;
+    rt.execution.throughput_budget = instruction_budget;
     if let Some(depth) = max_call_depth {
-        rt.interpreter.deterministic_max_call_depth = depth;
-        rt.interpreter.throughput_max_call_depth = depth;
+        rt.execution.max_call_depth = depth;
     }
     let mut orch = ExecutionOrchestrator::new_lab_with_runtime_config(cfg, rt);
     orch.set_safe_mode(safe_mode);

@@ -166,9 +166,12 @@ with tempfile.TemporaryDirectory(prefix="rc_1210_4at_") as td:
         sd = json.load(fh)
     assert fd["execution_value"] == sd["execution_value"] == "6765"
     assert fd["instructions_executed"] == sd["instructions_executed"]
+    assert fd["containment_action"] == sd["containment_action"] == "allow"
+    assert fd["expected_loss_millionths"] == sd["expected_loss_millionths"]
+    assert fd["ir4_witness_hash"] == sd["ir4_witness_hash"]
     assert (
-        fd["replay_input"]["execution"]["randomness_transcript"]["deterministic_witness"]
-        == sd["replay_input"]["execution"]["randomness_transcript"]["deterministic_witness"]
+        fd["replay_input"]["randomness_transcript"]["deterministic_witness"]
+        == sd["replay_input"]["randomness_transcript"]["deterministic_witness"]
     )
     subprocess.run(
         [fctl, "replay", "run", "--trace", fast_rep, "--mode", "strict"],

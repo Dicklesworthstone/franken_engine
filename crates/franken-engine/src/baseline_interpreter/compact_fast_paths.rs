@@ -6646,7 +6646,9 @@ impl InterpreterCore {
         let (entry_func_idx, entry_closure_id, entry_base_scope_depth, entry_captured_env_len) =
             match &self.registers.value[root_base + entry_callee_reg] {
                 Value::Function(idx) => {
-                    if !self.call_stack.is_empty() {
+                    if !self.call_stack.iter().all(|f| {
+                        f.saved_scope_chain.is_none() && f.scope_inert_virtual_scope_bytes == 0
+                    }) {
                         return false;
                     }
                     (*idx, None, base_scope_depth, 0)
@@ -6694,7 +6696,7 @@ impl InterpreterCore {
 
         let entry_copy_count = entry_args_count.min(usize::from(entry_meta.arity));
         if entry_copy_count > 8
-            || entry_args_start.saturating_add(entry_copy_count) > root_width.min(root_frame_limit)
+            || entry_args_start.saturating_add(entry_args_count) > root_width.min(root_frame_limit)
         {
             return false;
         }
@@ -7229,14 +7231,14 @@ impl InterpreterCore {
                 Op::Jump => {
                     let target = op.payload as usize;
                     exec_ticks += 1;
-                    if target <= ip {
-                        if tracked_backedge_ip != target {
+                    if target < ip {
+                        if tracked_backedge_ip != ip {
                             if tracked_backedge_delta > 0 {
                                 self.jit_loop_iteration_counts
                                     .add_count(tracked_backedge_ip, tracked_backedge_delta);
                             }
-                            tracked_backedge_ip = target;
-                            tracked_backedge_base = self.jit_loop_iteration_counts.get(target);
+                            tracked_backedge_ip = ip;
+                            tracked_backedge_base = self.jit_loop_iteration_counts.get(ip);
                             tracked_backedge_delta = 0;
                         }
                         tracked_backedge_delta += 1;
@@ -7245,7 +7247,7 @@ impl InterpreterCore {
                         {
                             self.instructions_executed = exec_ticks;
                             self.estimated_memory_bytes = est_mem;
-                            self.emit_tier_promotion_event(target as u32, jit_hot_threshold);
+                            self.emit_tier_promotion_event(0, jit_hot_threshold);
                             est_mem = self.estimated_memory_bytes;
                         }
                     }
@@ -7267,14 +7269,14 @@ impl InterpreterCore {
                     exec_ticks += 1;
                     if taken {
                         let target = op.payload as usize;
-                        if target <= ip {
-                            if tracked_backedge_ip != target {
+                        if target < ip {
+                            if tracked_backedge_ip != ip {
                                 if tracked_backedge_delta > 0 {
                                     self.jit_loop_iteration_counts
                                         .add_count(tracked_backedge_ip, tracked_backedge_delta);
                                 }
-                                tracked_backedge_ip = target;
-                                tracked_backedge_base = self.jit_loop_iteration_counts.get(target);
+                                tracked_backedge_ip = ip;
+                                tracked_backedge_base = self.jit_loop_iteration_counts.get(ip);
                                 tracked_backedge_delta = 0;
                             }
                             tracked_backedge_delta += 1;
@@ -7283,7 +7285,7 @@ impl InterpreterCore {
                             {
                                 self.instructions_executed = exec_ticks;
                                 self.estimated_memory_bytes = est_mem;
-                                self.emit_tier_promotion_event(target as u32, jit_hot_threshold);
+                                self.emit_tier_promotion_event(0, jit_hot_threshold);
                                 est_mem = self.estimated_memory_bytes;
                             }
                         }
@@ -7301,14 +7303,14 @@ impl InterpreterCore {
                     exec_ticks += 1;
                     if taken {
                         let target = op.payload as usize;
-                        if target <= ip {
-                            if tracked_backedge_ip != target {
+                        if target < ip {
+                            if tracked_backedge_ip != ip {
                                 if tracked_backedge_delta > 0 {
                                     self.jit_loop_iteration_counts
                                         .add_count(tracked_backedge_ip, tracked_backedge_delta);
                                 }
-                                tracked_backedge_ip = target;
-                                tracked_backedge_base = self.jit_loop_iteration_counts.get(target);
+                                tracked_backedge_ip = ip;
+                                tracked_backedge_base = self.jit_loop_iteration_counts.get(ip);
                                 tracked_backedge_delta = 0;
                             }
                             tracked_backedge_delta += 1;
@@ -7317,7 +7319,7 @@ impl InterpreterCore {
                             {
                                 self.instructions_executed = exec_ticks;
                                 self.estimated_memory_bytes = est_mem;
-                                self.emit_tier_promotion_event(target as u32, jit_hot_threshold);
+                                self.emit_tier_promotion_event(0, jit_hot_threshold);
                                 est_mem = self.estimated_memory_bytes;
                             }
                         }
@@ -7572,7 +7574,7 @@ impl InterpreterCore {
                         break;
                     }
                     let copy_count = args_count.min(usize::from(meta.arity));
-                    if copy_count > 8 || args_start.saturating_add(copy_count) > cur_width {
+                    if copy_count > 8 || args_start.saturating_add(args_count) > cur_width {
                         break;
                     }
                     let next_phys_base = phys_base.saturating_add(cur_width);

@@ -814,6 +814,44 @@ impl InterpreterCore {
         outcome
     }
 
+    /// Charge the change in *capacity*. Vec reserves from *length*, which can
+    /// be much smaller when the next property is a long string. Reserving the
+    /// capacity delta instead would let a later extend allocate past the charge.
+    #[inline]
+    fn reserve_json_output(&mut self, out: &mut Vec<u8>, charged: &mut u64, extra: usize) -> bool {
+        let Some(needed) = out.len().checked_add(extra) else {
+            return false;
+        };
+        if needed > self.config.max_string_size {
+            return false;
+        }
+        let old = out.capacity();
+        if needed <= old {
+            return true;
+        }
+        let desired = old
+            .saturating_mul(2)
+            .max(needed)
+            .max(128)
+            .min(self.config.max_string_size);
+        let growth = (desired - old) as u64;
+        if self.json_reserve_temporary(growth).is_err() {
+            return false;
+        }
+        *charged += growth;
+        if out.try_reserve_exact(desired - out.len()).is_err() {
+            return false;
+        }
+        if out.capacity() > desired {
+            let excess = (out.capacity() - desired) as u64;
+            if self.json_reserve_temporary(excess).is_err() {
+                return false;
+            }
+            *charged += excess;
+        }
+        true
+    }
+
     /// Direct UTF-8 fast path for `JSON.stringify(value)` with no `replacer`,
     /// no `space`, strictly `Label::Public` context, and plain acyclic JS
     /// objects/arrays/primitives. Avoids holder-object allocation, per-object
@@ -888,6 +926,12 @@ impl InterpreterCore {
                 len: u32,
                 emitted: bool,
             },
+            Shaped {
+                object: ObjectId,
+                shape: Arc<ShapeDescriptor>,
+                next: usize,
+                emitted: bool,
+            },
             Object {
                 entries: Vec<(String, Value)>,
                 next: usize,
@@ -904,33 +948,8 @@ impl InterpreterCore {
 
         macro_rules! ensure_out_capacity {
             ($extra:expr) => {{
-                let needed = out.len().saturating_add($extra);
-                if needed > max_string_size {
+                if !self.reserve_json_output(&mut out, &mut charged, $extra) {
                     return Ok(());
-                }
-                if needed > out.capacity() {
-                    let old_cap = out.capacity();
-                    let desired = old_cap
-                        .saturating_mul(2)
-                        .max(needed)
-                        .max(128)
-                        .min(max_string_size);
-                    let add = desired.saturating_sub(old_cap);
-                    if self.json_reserve_temporary(add as u64).is_err() {
-                        return Ok(());
-                    }
-                    charged = charged.saturating_add(add as u64);
-                    if out.try_reserve_exact(add).is_err() {
-                        return Ok(());
-                    }
-                    let actual_add = out.capacity().saturating_sub(old_cap);
-                    if actual_add > add {
-                        let extra_bytes = (actual_add - add) as u64;
-                        if self.json_reserve_temporary(extra_bytes).is_err() {
-                            return Ok(());
-                        }
-                        charged = charged.saturating_add(extra_bytes);
-                    }
                 }
             }};
         }
@@ -942,42 +961,7 @@ impl InterpreterCore {
                                s: &str|
          -> Result<bool, InterpreterError> {
             let bytes = s.as_bytes();
-            let grow = |core: &mut InterpreterCore,
-                        out: &mut Vec<u8>,
-                        charged: &mut u64,
-                        extra: usize|
-             -> bool {
-                let needed = out.len().saturating_add(extra);
-                if needed > max_string_size {
-                    return false;
-                }
-                if needed > out.capacity() {
-                    let old_cap = out.capacity();
-                    let desired = old_cap
-                        .saturating_mul(2)
-                        .max(needed)
-                        .max(128)
-                        .min(max_string_size);
-                    let add = desired.saturating_sub(old_cap);
-                    if core.json_reserve_temporary(add as u64).is_err() {
-                        return false;
-                    }
-                    *charged = charged.saturating_add(add as u64);
-                    if out.try_reserve_exact(add).is_err() {
-                        return false;
-                    }
-                    let actual_add = out.capacity().saturating_sub(old_cap);
-                    if actual_add > add {
-                        let extra_bytes = (actual_add - add) as u64;
-                        if core.json_reserve_temporary(extra_bytes).is_err() {
-                            return false;
-                        }
-                        *charged = charged.saturating_add(extra_bytes);
-                    }
-                }
-                true
-            };
-            if !grow(core, out, charged, bytes.len().saturating_add(2)) {
+            if !core.reserve_json_output(out, charged, bytes.len().saturating_add(2)) {
                 return Ok(false);
             }
             out.push(b'"');
@@ -992,7 +976,7 @@ impl InterpreterCore {
                     i += 1;
                 }
                 if i > start {
-                    if !grow(core, out, charged, i - start) {
+                    if !core.reserve_json_output(out, charged, i - start) {
                         return Ok(false);
                     }
                     out.extend_from_slice(&bytes[start..i]);
@@ -1000,7 +984,7 @@ impl InterpreterCore {
                 if i < bytes.len() {
                     let b = bytes[i];
                     i += 1;
-                    if !grow(core, out, charged, 6) {
+                    if !core.reserve_json_output(out, charged, 6) {
                         return Ok(false);
                     }
                     match b {
@@ -1029,7 +1013,7 @@ impl InterpreterCore {
                     *last_work_len = out.len();
                 }
             }
-            if !grow(core, out, charged, 1) {
+            if !core.reserve_json_output(out, charged, 1) {
                 return Ok(false);
             }
             out.push(b'"');
@@ -1039,7 +1023,6 @@ impl InterpreterCore {
         let mut completed = false;
         let result: Result<(), InterpreterError> = (|| {
             self.json_charge_work()?;
-            let mut current_key: Option<String> = None;
             let mut current_val: Option<Value> = Some(input.clone());
             loop {
                 if let Some(val) = current_val.take() {
@@ -1086,6 +1069,7 @@ impl InterpreterCore {
                         if let Some(frame) = frames.last_mut() {
                             let need_comma = match frame {
                                 FastContainer::Array { emitted, .. }
+                                | FastContainer::Shaped { emitted, .. }
                                 | FastContainer::Object { emitted, .. } => {
                                     let prev = *emitted;
                                     *emitted = true;
@@ -1096,13 +1080,24 @@ impl InterpreterCore {
                                 ensure_out_capacity!(1);
                                 out.push(b',');
                             }
-                            if let Some(key) = current_key.take() {
+                            // The frame advanced exactly once to obtain this
+                            // value. Borrow its key only if we actually emit it.
+                            let key = match frame {
+                                FastContainer::Array { .. } => None,
+                                FastContainer::Shaped { shape, next, .. } => {
+                                    Some(shape.keys[*next - 1].as_str())
+                                }
+                                FastContainer::Object { entries, next, .. } => {
+                                    Some(entries[*next - 1].0.as_str())
+                                }
+                            };
+                            if let Some(key) = key {
                                 if !push_quoted_str(
                                     self,
                                     &mut out,
                                     &mut charged,
                                     &mut last_work_len,
-                                    &key,
+                                    key,
                                 )? {
                                     break;
                                 }
@@ -1398,6 +1393,36 @@ impl InterpreterCore {
                                                 }
                                             }
                                             out.push(b'}');
+                                        } else if let Some(shape) = self
+                                            .heap
+                                            .get(oid.0 as usize)
+                                            .filter(|obj| {
+                                                obj.property_attributes_is_empty()
+                                                    && !obj.properties.has_index_keys()
+                                            })
+                                            .and_then(|obj| obj.properties.shape_descriptor())
+                                            .filter(|shape| {
+                                                shape.keys.len() == prop_count
+                                                    && shape.flags.iter().all(|flags| {
+                                                        flags & dense_elems::SHAPE_FLAG_ENUMERABLE
+                                                            != 0
+                                                    })
+                                            })
+                                            .cloned()
+                                        {
+                                            // Shape keys follow insertion order. No guest
+                                            // code runs on this path, so a suspended frame
+                                            // can read each live slot without snapshotting
+                                            // the object or materializing an ordered map.
+                                            ensure_out_capacity!(1);
+                                            out.push(b'{');
+                                            ancestors.push(oid);
+                                            frames.push(FastContainer::Shaped {
+                                                object: oid,
+                                                shape,
+                                                next: 0,
+                                                emitted: false,
+                                            });
                                         } else {
                                             let entries_bytes = (prop_count as u64).saturating_mul(
                                                 std::mem::size_of::<(String, Value)>() as u64,
@@ -1466,16 +1491,30 @@ impl InterpreterCore {
                             else {
                                 return Ok(());
                             };
-                            current_key = None;
                             current_val = Some(elem);
+                            break;
+                        }
+                        FastContainer::Shaped {
+                            object,
+                            shape,
+                            next,
+                            ..
+                        } if *next < shape.keys.len() => {
+                            let Some(value) = self
+                                .heap
+                                .get(object.0 as usize)
+                                .and_then(|o| o.properties.get_ordinary_slot_value(*next))
+                            else {
+                                return Ok(());
+                            };
+                            *next += 1;
+                            current_val = Some(value);
                             break;
                         }
                         FastContainer::Object { entries, next, .. } if *next < entries.len() => {
                             let idx = *next;
                             *next += 1;
-                            let key = std::mem::take(&mut entries[idx].0);
                             let val = std::mem::replace(&mut entries[idx].1, Value::Undefined);
-                            current_key = Some(key);
                             current_val = Some(val);
                             break;
                         }
@@ -2294,6 +2333,97 @@ mod tests {
             release_test_state(&mut actual_core, actual);
             release_test_state(&mut expected_core, expected);
         }
+    }
+
+    #[test]
+    fn plain_fast_output_reserves_the_full_append_with_spare_capacity() {
+        let mut core = core();
+        let mut out = Vec::new();
+        let mut charged = 0;
+        assert!(core.reserve_json_output(&mut out, &mut charged, 3));
+        out.extend_from_slice(b"abc");
+        let before = out.capacity();
+        let large = 4 * before + 1;
+        let exact = out.len() + large;
+        core.config.max_string_size = exact;
+        assert!(core.reserve_json_output(&mut out, &mut charged, large));
+        assert!(out.capacity() >= exact);
+        assert_eq!(charged, out.capacity() as u64);
+        let reserved = out.capacity();
+        out.resize(exact, b'x');
+        assert_eq!(out.capacity(), reserved);
+        assert!(!core.reserve_json_output(&mut out, &mut charged, 1));
+        assert!(!core.reserve_json_output(&mut out, &mut charged, usize::MAX));
+        assert_eq!(core.json_parse_temporary_bytes, reserved as u64);
+        drop(out);
+        core.json_release_temporary(charged);
+        assert_accounted(&core);
+    }
+
+    #[test]
+    fn plain_fast_nested_shapes_read_live_slots_in_order_without_materializing_keys() {
+        let mut core = core();
+        let child = core
+            .alloc_array_from_values(&[Value::Int(3), Value::Undefined])
+            .unwrap();
+        let row = core
+            .alloc_object_with_properties(&[
+                ("skip", Value::Undefined),
+                ("z", Value::Object(child)),
+                ("omit", Value::Undefined),
+                ("key\"with\\escapes", Value::str("a string in overflow")),
+                ("a", Value::Object(child)),
+                ("tail", Value::Undefined),
+            ])
+            .unwrap();
+        // Start with a cold view even when setup inspected the heap.
+        core.mutate_heap(|heap| {
+            let properties = &mut heap[row.0 as usize].properties;
+            *properties = properties.clone();
+        });
+        assert!(core.heap[row.0 as usize].properties.is_shaped());
+        let input = Value::Object(row);
+        assert_eq!(
+            core.try_fast_json_stringify_plain(&input).unwrap(),
+            Some(Value::str(
+                r#"{"z":[3,null],"key\"with\\escapes":"a string in overflow","a":[3,null]}"#
+            )),
+        );
+        assert!(
+            !core.heap[row.0 as usize]
+                .properties
+                .is_materialized_view_cached()
+        );
+        core.set_object_property(row, "z".to_string(), Value::Int(7))
+            .unwrap();
+        assert_eq!(
+            core.try_fast_json_stringify_plain(&input).unwrap(),
+            Some(Value::str(
+                r#"{"z":7,"key\"with\\escapes":"a string in overflow","a":[3,null]}"#
+            )),
+        );
+        core.set_object_property(row, "z".to_string(), Value::Object(row))
+            .unwrap();
+        assert_eq!(core.try_fast_json_stringify_plain(&input).unwrap(), None);
+        assert_accounted(&core);
+    }
+
+    #[test]
+    fn plain_fast_output_cannot_grow_past_the_temporary_budget() {
+        let mut core = core();
+        let mut out = Vec::new();
+        let mut charged = 0;
+        assert!(core.reserve_json_output(&mut out, &mut charged, 1));
+        out.push(b'[');
+        let before = out.capacity();
+        core.config.max_total_memory_bytes = core.estimated_memory_bytes() + charged;
+        assert!(!core.reserve_json_output(&mut out, &mut charged, 2 * before));
+        assert_eq!(out, b"[");
+        assert_eq!(out.capacity(), before);
+        assert_eq!(charged, before as u64);
+        drop(out);
+        core.json_release_temporary(charged);
+        assert_accounted(&core);
     }
 
     #[test]

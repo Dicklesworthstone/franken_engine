@@ -509,9 +509,8 @@ impl InterpreterCore {
                     Value::Str(key) => {
                         let value = self.heap[object_id.0 as usize]
                             .properties
-                            .get_exact(key)
-                            .expect("compact own data property was checked before dispatch")
-                            .clone();
+                            .get_exact_value(key)
+                            .expect("compact own data property was checked before dispatch");
                         let key = RuntimePropertyKey::String(key.clone());
                         self.capture_property_resolution_found(&key, object_id, 0);
                         value
@@ -526,9 +525,8 @@ impl InterpreterCore {
                         };
                         let value = self.heap[object_id.0 as usize]
                             .properties
-                            .get_index(index)
-                            .expect("compact own array element was checked before dispatch")
-                            .clone();
+                            .get_index_value(index)
+                            .expect("compact own array element was checked before dispatch");
                         self.capture_index_property_resolution_found(index, object_id, 0);
                         value
                     }
@@ -7361,7 +7359,10 @@ impl InterpreterCore {
         key: &RuntimePropertyKey,
     ) -> Option<(Value, Option<Label>)> {
         let object = self.ordinary_own_property_read_object(object_id, key)?;
-        let value = object.own_runtime_property_value(key)?;
+        let value = match key {
+            RuntimePropertyKey::String(name) => object.properties.get_exact_value(name)?,
+            RuntimePropertyKey::Symbol(_) => object.own_runtime_property_value(key)?,
+        };
         if matches!(value, Value::Accessor { .. }) {
             return Some((value, None));
         }
@@ -7428,7 +7429,7 @@ impl InterpreterCore {
                 let runtime_key = RuntimePropertyKey::String(key.clone());
                 let object = self.ordinary_own_property_read_object(*object_id, &runtime_key)?;
                 (
-                    object.properties.get_exact(key)?,
+                    object.properties.get_exact_value(key)?,
                     object
                         .property_labels()
                         .and_then(|labels| labels.get_exact(key)),
@@ -7446,19 +7447,19 @@ impl InterpreterCore {
                 // A hole must fall back even if a low-level cached length
                 // still covers it: its prototype can supply data or a getter.
                 (
-                    object.properties.get_index(index)?,
+                    object.properties.get_index_value(index)?,
                     object
                         .property_labels()
                         .and_then(|labels| labels.get_index(index)),
                 )
             }
         };
-        if !Self::static_register_value(value)
+        if !Self::static_register_value(&value)
             // A closure's method metadata can add its definition label even
             // when the property and operand labels are all Public.
             || matches!(value, Value::Closure(_))
             || !matches!(stored_label, None | Some(Label::Public))
-            || !self.static_register_write_eligible(actual_dst, value, &Label::Public)
+            || !self.static_register_write_eligible(actual_dst, &value, &Label::Public)
         {
             return None;
         }

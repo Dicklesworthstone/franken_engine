@@ -1338,6 +1338,95 @@ mod tests {
     }
 
     #[test]
+    fn packed_read_after_set_keeps_dispatch_guard_and_execution_off_the_ordered_view() {
+        let (module, mut core) = bd_ojvo1_test_core();
+        let id = core
+            .alloc_array_from_values(&vec![Value::Int(1); 2048])
+            .unwrap();
+        let slot = id.0 as usize;
+        let get = CompactTier1Instruction {
+            opcode: CompactTier1Opcode::GetProperty,
+            aara_block_run: 1,
+            dst: 2,
+            lhs: 0,
+            rhs: 1,
+            payload: 0,
+        };
+        core.write_reg(0, Value::Object(id)).unwrap();
+        for (index, input) in [
+            (0, Value::Float(Float64::new(-0.0))),
+            (2, Value::Int(2)),
+            (42, Value::str("42")),
+            (2047, Value::Float(Float64::new(2047.0))),
+        ] {
+            let key = InterpreterCore::generic_index_key(index);
+            let expected = Value::Int(15 + index as i64);
+            assert!(
+                core.proxy_aware_set_runtime_property(
+                    Some(&module),
+                    id,
+                    &key,
+                    expected.clone(),
+                    Value::Object(id),
+                    0,
+                )
+                .unwrap()
+            );
+            assert!(!core.heap[slot].properties.is_materialized_view_cached());
+            core.write_reg(1, input).unwrap();
+            assert!(!core.compact_instruction_needs_baseline(&get));
+            assert!(!core.heap[slot].properties.is_materialized_view_cached());
+            core.execute_compact_tier1_instruction(&module, get)
+                .unwrap();
+            assert_eq!(core.read_reg(2).unwrap(), expected);
+            assert_eq!(
+                core.ordinary_own_property_fast_read(id, &key),
+                Some((expected, Some(Label::Public)))
+            );
+            assert!(!core.heap[slot].properties.is_materialized_view_cached());
+        }
+        let key = InterpreterCore::generic_index_key(2047);
+        core.set_own_runtime_property_label(id, &key, &Label::Secret)
+            .unwrap();
+        assert!(core.compact_instruction_needs_baseline(&get));
+        assert_eq!(
+            core.ordinary_own_property_fast_read(id, &key),
+            Some((Value::Int(2062), Some(Label::Secret)))
+        );
+        assert!(!core.heap[slot].properties.is_materialized_view_cached());
+    }
+
+    #[test]
+    fn packed_read_exact_keys_distinguish_surrogates_accessors_and_missing_indices() {
+        let (_, mut core) = bd_ojvo1_test_core();
+        let id = core.alloc_array_from_values(&[Value::Int(5)]).unwrap();
+        let lone = RuntimePropertyKey::String(JsString::from_code_units(&[0xd800]));
+        let replacement = RuntimePropertyKey::String(JsString::from("\u{fffd}"));
+        let missing = InterpreterCore::generic_index_key(2);
+        let accessor = Value::Accessor {
+            get: None,
+            set: None,
+        };
+        for (key, value) in [(&lone, Value::Int(3)), (&replacement, accessor.clone())] {
+            core.set_object_runtime_property(id, key.clone(), value)
+                .unwrap();
+        }
+        assert_eq!(
+            core.ordinary_own_property_fast_read(id, &lone),
+            Some((Value::Int(3), Some(Label::Public)))
+        );
+        assert_eq!(
+            core.ordinary_own_property_fast_read(id, &replacement),
+            Some((accessor, None))
+        );
+        assert_eq!(core.ordinary_own_property_fast_read(id, &missing), None);
+        assert_eq!(
+            core.ordinary_own_property_fast_read(id, &InterpreterCore::generic_index_key(0)),
+            Some((Value::Int(5), Some(Label::Public)))
+        );
+    }
+
+    #[test]
     fn packed_set_tests_descriptors_and_updates_length_without_a_projection() {
         let (_, mut core) = bd_ojvo1_test_core();
         let id = core

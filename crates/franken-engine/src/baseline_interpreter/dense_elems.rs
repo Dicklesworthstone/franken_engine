@@ -1420,6 +1420,17 @@ impl ObjectProperties {
         }
     }
 
+    /// Fetch one owned value without projecting the full object into a map.
+    /// A lone surrogate has no UTF-8 property name. Preserve the original
+    /// UTF-16 key for the exact-only entries in the fallback map.
+    #[inline]
+    pub(super) fn get_exact_value(&self, key: &JsString) -> Option<Value> {
+        match key.as_str() {
+            Some(name) => self.get_value(name),
+            None => self.get_exact(key).cloned(),
+        }
+    }
+
     /// Fast zero-materialization check for an integer ordinary property (e.g. `"length"`).
     #[inline]
     pub fn get_ordinary_int(&self, key: &str) -> Option<i64> {

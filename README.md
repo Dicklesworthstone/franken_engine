@@ -1563,6 +1563,24 @@ irm https://raw.githubusercontent.com/Dicklesworthstone/franken_engine/main/inst
 
 The installers download a matching `frankenctl` release asset, verify its `SHA256` sidecar (and a cosign signature when present), and install to `~/.local/bin` (`%USERPROFILE%\.local\bin` on Windows). Published releases (`v0.1.0` / `v0.2.0`) include prebuilt binaries for **Linux x86_64**, **macOS Apple Silicon (arm64)**, and **Windows x86_64**; on other platforms the bash installer falls back to a standalone source build that requires no `/dp` checkout. Pass `--help` (bash) / `-EasyMode` (PowerShell adds the dir to PATH) for options.
 
+For the operator tools on Unix, use `bash install.sh --method source --ref main --verify`.
+The installer selects the CLI and four helpers from one Cargo build. A full
+offline archive can also supply those binaries together with the relative
+paths in `OPERATOR_DATA` in [install.sh](install.sh). The installer stages
+each set in a private directory and switches the `frankenctl` symlink after
+verification. Older CLI-only archives still install the CLI alone.
+
+The packaged Test262 default executes six pinned case vectors. Supply
+`--suite-path` for a Test262 checkout. Lockstep needs Node and Bun on
+`PATH`. To use the packaged parser catalog from another directory, run
+
+```bash
+operator_dir="$(dirname "$(realpath "$(command -v frankenctl)")")"
+frankenctl reports parser-oracle \
+  --fixture-catalog "$operator_dir/crates/franken-engine/tests/fixtures/parser_phase0_semantic_fixtures.json" \
+  --out parser-report.json
+```
+
 ### Build from source
 
 The `frankenctl` binary also builds directly from source. Standalone mode links no sibling integration crates and requires no sibling source checkout.
@@ -1710,7 +1728,7 @@ These seven cover binary checks, compile/run artifacts, strict replay, and diagn
 | `frankenctl react build --entry <path> --target ssr\|client\|hydration [--mode development\|production] [--out …] …` | Build a React target through the FRX pipeline. |
 | `frankenctl react doctor --catalog <path> [--summary] [--current-epoch …] [--min-severity …] [--target …] [--include-resolved] …` | Diagnose a React component catalog. |
 | `frankenctl react contract [--out …]` | Emit the React compile/build contract artifact. |
-| `frankenctl gates zero-placeholder --out-dir <dir> [--waivers <path>]` | Enforce release-time placeholder/mock/stub absence. |
+| `frankenctl gates zero-placeholder --scan-src <source-dir> --out-dir <dir> [--waivers <path>]` | Scan the specified production source tree for release-blocking placeholders. |
 | `frankenctl gates signature-drift --out-dir <dir> [--config <path>]` | Detect signature drift across release artifacts. |
 | `frankenctl gates compounding-red-team --out-dir <dir> [--config <path>]` | Run the compounding red-team regression gate. |
 | `frankenctl gates erasure-bandwidth --out-dir <dir> [--config <path>]` | Run the erasure-bandwidth verification gate. |
@@ -1718,10 +1736,10 @@ These seven cover binary checks, compile/run artifacts, strict replay, and diagn
 | `frankenctl reports lowering-gap [--out …]` | Emit lowering-gap inventory report. |
 | `frankenctl test test262 --out-dir <dir> [--suite-path <path>]` | Run the real Test262 conformance harness. |
 | `frankenctl test lockstep [--config …] [--out …]` | Run the lockstep differential harness. |
-| `frankenctl synth kernel-contract --out-dir <dir>` | Emit the kernel synthesis contract. |
-| `frankenctl synth law-mining [--out …]` | Run law-mining synthesis pass. |
+| `frankenctl synth kernel-contract --input <schemas.json> --out-dir <dir>` | Evaluate a JSON array of kernel schemas and emit the kernel synthesis contract. |
+| `frankenctl synth law-mining --input <fixture.json> [--out …]` | Mine candidates from supplied counterexamples or evidence entries. |
 | `frankenctl orchestrate context-refactor [--out …]` | Orchestrate a context refactor analysis. |
-| `frankenctl orchestrate tail-latency --out-dir <dir>` | Run the tail-latency orchestration analysis. |
+| `frankenctl orchestrate tail-latency --input <stages.json> --out-dir <dir>` | Run the tail-latency orchestration analysis on stage observations. |
 | `frankenctl runtime diagnostics --input <file> [--out-dir …] [--summary]` | Render structured runtime diagnostics. |
 
 ### Authority/Intake Analyzer (`check` / `onboard`)

@@ -27,6 +27,18 @@ TEST_ROOT = Path(tempfile.mkdtemp(prefix="franken-install-tests-",
                                  dir=os.environ.get("FRANKEN_INSTALL_TEST_ROOT")))
 OLD = b"#!/bin/sh\necho 'frankenctl 0.1.0'\n"
 NEW = b"#!/bin/sh\necho 'frankenctl 0.2.0'\n"
+HELPERS = ("franken_test262_runner", "franken_lockstep_runner",
+           "franken_signature_drift_gate", "franken_zero_placeholder_gate")
+INPUTS = (
+    "crates/franken-engine/tests/test262_conformance_pins.toml",
+    "crates/franken-engine/tests/test262_es2020_profile.toml",
+    "crates/franken-engine/tests/test262_conformance_waivers.toml",
+    "crates/franken-engine/tests/test262_case_vectors.jsonl",
+    "crates/franken-engine/tests/fixtures/parser_phase0_semantic_fixtures.json",
+    "crates/franken-engine/tests/fixtures/lockstep_runtimes.toml",
+    "crates/franken-engine/tests/fixtures/lockstep_canon_rules.toml",
+    "scripts/lockstep_runtime_adapter_node.mjs", "scripts/lockstep_runtime_adapter_bun.mjs",
+)
 
 
 class InstallerTests(unittest.TestCase):
@@ -79,7 +91,7 @@ WORK_DIR="$FIXTURE_WORK"
 NO_GUM=1
 HAS_GUM=0
 ''' + body
-        result = subprocess.run(["bash", "-c", script], env=environment,
+        result = subprocess.run(["bash", "--noprofile", "--norc", "-s"], input=script, env=environment,
                                 text=True, capture_output=True, timeout=15)
         (self.root / "stdout.txt").write_text(result.stdout)
         (self.root / "stderr.txt").write_text(result.stderr)
@@ -108,6 +120,58 @@ HAS_GUM=0
     def test_multiple_binary_candidates_are_rejected(self) -> None:
         self.make_archive({"one/frankenctl": NEW, "two/frankenctl": NEW})
         self.assert_refused(self.shell('if extract_and_install "$FIXTURE_ARCHIVE"; then :; fi'))
+
+    def package(self, omit=""):
+        entries = {"pkg/frankenctl": NEW}
+        for name in HELPERS:
+            entries["pkg/" + name] = b'#!/bin/sh\nprintf "%s\\n" "$@"\nexit 23\n'
+        entries.update({"pkg/" + name: b"test data" for name in INPUTS})
+        if omit:
+            entries.pop("pkg/" + omit)
+        self.make_archive(entries)
+        self.write_offline_checksum()
+
+    def test_operator_generation_uses_installed_resources_and_preserves_exit(self):
+        self.package()
+        result = self.offline_install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        generation = self.old.resolve().parent
+        self.assertEqual(self.old.read_bytes(), NEW)
+        self.assertTrue(self.old.is_symlink())
+        test = generation / "franken_test262_runner"
+        result = subprocess.run([test, "--output-root", "out with spaces"], cwd=self.root,
+                                text=True, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 23, result.stderr)
+        self.assertEqual(result.stdout.splitlines()[-2:], ["--output-root", "out with spaces"])
+        for file in INPUTS[:4]:
+            self.assertIn(str(generation / file), result.stdout.splitlines())
+        lockstep = generation / "franken_lockstep_runner"
+        result = subprocess.run([lockstep, "--out", "my run.json"], cwd=self.root,
+                                text=True, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 23, result.stderr)
+        self.assertEqual(result.stdout.splitlines()[-1], str(self.root / "my run.json"))
+        with (generation / INPUTS[0]).open("ab") as out:
+            out.write(b"changed")
+        result = subprocess.run([test], text=True, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("resource integrity mismatch", result.stderr)
+        with (generation / "libexec" / test.name).open("ab") as out:
+            out.write(b"changed")
+        result = subprocess.run([test], text=True, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("helper integrity mismatch", result.stderr)
+
+    def test_incomplete_operator_archive_preserves_old_install(self):
+        for missing in (HELPERS[0], INPUTS[0]):
+            with self.subTest(missing=missing):
+                self.package(omit=missing)
+                self.assert_refused(self.offline_install())
+
+    def test_wrong_version_operator_archive_preserves_old_install(self):
+        self.package()
+        result = self.offline_install(before="VERSION=v0.3.0")
+        self.assert_refused(result)
+        self.assertIn("version mismatch", result.stderr)
 
     def test_archive_without_binary_cannot_reuse_previous_extraction(self) -> None:
         stale = self.work / "extract" / "frankenctl"
@@ -226,7 +290,7 @@ if install_from_release v0.2.0; then :; fi
         self.assertNotIn("fallback", (self.root / "downloads").read_text())
 
 
-    def source_fixture(self, *, missing_lock: bool = False) -> tuple[dict[str, str], str]:
+    def source_fixture(self, *, missing_lock: bool = False, operators: bool = False) -> tuple[dict[str, str], str]:
         """Real local Git fetches; a declared Cargo double tests orchestration only."""
         origin = self.root / "origin"
         origin.mkdir()
@@ -234,6 +298,13 @@ if install_from_release v0.2.0; then :; fi
         crate.mkdir(parents=True)
         (origin / "Cargo.toml").write_text('[workspace]\nmembers = ["crates/franken-engine"]\n')
         (crate / "Cargo.toml").write_text('[package]\nname="frankenengine-engine"\nversion="0.2.0"\n')
+        if operators:
+            (crate / "src/bin").mkdir(parents=True)
+            for name in HELPERS:
+                (crate / "src/bin" / (name + ".rs")).write_text("fn main() {}\n")
+            for name in INPUTS:
+                (origin / name).parent.mkdir(parents=True, exist_ok=True)
+                (origin / name).write_text("test data")
         if not missing_lock:
             (origin / "Cargo.lock").write_text('version = 4\n# synthetic test lock\n')
         git_env = os.environ.copy()
@@ -286,6 +357,16 @@ mode = os.environ.get("FAKE_CARGO_MODE", "success")
 if mode != "missing-artifact":
     print(json.dumps({"reason": "compiler-artifact", "manifest_path": str(source / "crates/franken-engine/Cargo.toml"),
       "target": {"name": "frankenctl", "kind": ["bin"]}, "profile": {"test": False}, "executable": str(actual)}))
+for i, arg in enumerate(args):
+    if arg == "--bin" and args[i+1] != "frankenctl":
+        name = args[i+1]
+        helper = actual.with_name(name)
+        helper.write_bytes(actual.read_bytes())
+        helper.chmod(0o755)
+        if mode == "missing-helper" and name == "franken_test262_runner":
+            continue
+        print(json.dumps({"reason":"compiler-artifact", "manifest_path":str(source / "crates/franken-engine/Cargo.toml"),
+              "target":{"name":name, "kind":["bin"]}, "profile":{"test":False}, "executable":str(helper)}))
 print(json.dumps({"reason": "build-finished", "success": mode != "failure"}))
 if mode == "failure":
     print("test admission refused build", file=sys.stderr)
@@ -330,6 +411,21 @@ if mode == "failure":
         result = self.shell('SOURCE_REF=v0.2.0; if install_from_source; then :; else echo "unexpected fallback"; fi', env=env)
         self.assert_refused(result)
         self.assertIn("test admission refused build", result.stderr)
+
+    def test_from_source_operator_set_selected_from_single_build(self):
+        env, _ = self.source_fixture(operators=True)
+        result = self.shell('SOURCE_REF=v0.2.0; VERIFY=1; install_from_source', env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.old.read_bytes(), NEW)
+        for helper in HELPERS:
+            self.assertEqual((self.old.resolve().parent / "libexec" / helper).read_bytes(), NEW)
+
+    def test_from_source_missing_helper_event_never_uses_neighbor(self):
+        env, _ = self.source_fixture(operators=True)
+        env["FAKE_CARGO_MODE"] = "missing-helper"
+        result = self.shell('SOURCE_REF=v0.2.0; install_from_source', env=env)
+        self.assert_refused(result)
+        self.assertIn("Cargo did not produce franken_test262_runner", result.stderr)
 
     def test_source_without_matching_artifact_cannot_install_guessed_output(self) -> None:
         env, _ = self.source_fixture()

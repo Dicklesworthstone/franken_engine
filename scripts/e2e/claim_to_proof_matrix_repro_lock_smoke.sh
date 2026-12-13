@@ -168,6 +168,8 @@ run_smoke() {
   local output_dir="${1:-$(mktemp -d "${TMPDIR:-/tmp}/claim-repro-lock-smoke.XXXXXX")}"
   local actual_exit
 
+  # The shell opens both logs before the gate can create its artifact root.
+  mkdir -p "$output_dir"
   set +e
   CLAIM_TO_PROOF_MATRIX_PATH="$matrix_json" \
     CLAIM_TO_PROOF_MATRIX_ARTIFACT_ROOT="$output_dir" \

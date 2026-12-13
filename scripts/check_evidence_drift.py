@@ -14,7 +14,7 @@ good) from a receipt for a file that changed an hour ago (already worthless).
 
 This module implements (1) and (2). Both read data the receipts already carry:
 
-  - `inputs.source_files`   the covered-paths list, present on all 16 OBSERVED claims
+  - `inputs.source_files`   the covered-paths list
   - `source_revision.commit` the revision the receipt was generated at
   - `outputs.environment_fingerprint` written by reemit_evidence_receipts.py
 
@@ -205,13 +205,9 @@ ENVIRONMENT_FINGERPRINT_SCHEMA = "franken-engine.evidence-environment-fingerprin
 # (da86f4d07 2026-07-24)` became `(008fa22ce 2026-07-25)` and every claim that
 # carried a fingerprint went stale at once.
 #
-# That is not conservatism, it is saturation. This repository has no
-# `rust-toolchain.toml`; it floats on `nightly`, which rolls daily, so a
-# comparison that includes the nightly build id fires on every claim every day
-# and can therefore never distinguish a claim whose environment meaningfully
-# moved from one whose did not. A signal that is always on carries no
-# information, and an always-provisional gate is the "rubber-stamp" failure
-# ADR-0012 exists to prevent.
+# A floating nightly produced daily warnings across all claims. The workspace
+# now pins its toolchain. ADR-0012 distinguishes changes to the release token
+# from build ID changes even on hosts that use a different local toolchain.
 #
 # So each field is compared at the granularity at which a change plausibly
 # changes a build's RESULT, not at the granularity at which the string changes:
@@ -343,7 +339,12 @@ def observed_claims(only: set[str], matrix_bytes: bytes | None = None) -> list[d
     matrix = json.loads(matrix_bytes if matrix_bytes is not None else MATRIX.read_bytes())
     if matrix["schema_version"] != "franken-engine.claim-to-proof-matrix.v1":
         raise ValueError("unsupported claim matrix")
-    claims = [c for c in matrix["claims"] if c.get("allowed_state") == "observed"]
+    rows = matrix["claims"]
+    ids = [row["claim_id"] for row in rows]
+    if (not ids or any(not isinstance(k, str) or not k.strip() for k in ids)
+            or len(set(ids)) != len(ids)):
+        raise ValueError("missing or duplicate observed claim or matrix row")
+    claims = [c for c in rows if c.get("allowed_state") == "observed"]
     if only:
         claims = [c for c in claims if c["claim_id"] in only]
     ids = {c["claim_id"] for c in claims}
@@ -544,15 +545,93 @@ def sealed_hash(record: dict) -> str:
     return sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode())
 
 
-def check_script_lock(lock: dict, binary: Path | None = None) -> None:
+def deterministic_profile(policy: dict) -> bool:
+    """The two lock formats must agree where their declarations overlap."""
+    if not isinstance(policy, dict):
+        return False
+    flags = ("allow_network", "allow_wall_clock", "allow_randomness")
+    skew = policy.get("max_clock_skew_seconds", 0)
+    if (policy.get("reproducible_builds", True) is not True
+            or policy.get("mode", "strict") != "strict"
+            or type(skew) is not int or skew != 0
+            or any(policy.get(k, False) is not False for k in flags)):
+        return False
+    return policy.get("mode") == "strict" or all(k in policy for k in flags)
+
+
+def primary_fingerprint(path: str, covered: list[str]) -> dict:
+    """Use one byte boundary for receipt emission, drift and neutral replay."""
+    if (not path or Path(path).is_absolute() or ".." in Path(path).parts
+            or path.rstrip("/") not in {p.rstrip("/") for p in covered}):
+        raise ValueError("unrelated lock input")
+    source = REPO / path
+    if not source.resolve().is_relative_to(REPO):
+        raise ValueError("primary artifact outside repository")
+    if source.is_file():
+        data = source.read_bytes()
+        return {"hash": hashlib.sha256(data).hexdigest(), "size_bytes": len(data)}
+    entries = []
+    size = 0
+    for member in sorted(source.rglob("*")):
+        if member.is_symlink():
+            raise ValueError("symlink in primary source directory")
+        if member.is_file():
+            data = member.read_bytes()
+            entries.append((member.relative_to(source).as_posix(), sha256(data)))
+            size += len(data)
+    if not entries:
+        raise ValueError("missing or empty primary source directory")
+    encoded = json.dumps(entries, separators=(",", ":")).encode()
+    return {"hash": hashlib.sha256(encoded).hexdigest(), "size_bytes": size,
+            "hash_format": "sorted-relative-path-sha256-json"}
+
+
+def check_claim_lock(lock: dict, claim: dict) -> None:
+    """Select the recipe from the claim, never from the presence of passed_tests."""
+    cid = claim["claim_id"]
+    command = claim["verification_command"]
+    expected = lock["expected_outputs"]
+    covered = lock["inputs"]["source_files"]
+    replay = lock["replay"]
+    if (lock["schema_version"] != "frankenengine.reproducibility.lock.v1"
+            or not deterministic_profile(lock["determinism"])
+            or lock["schema_hash"] != sealed_hash(lock)
+            or not re.fullmatch(r"[0-9a-f]{40}", lock["source_commit"])
+            or expected["claim_id"] != cid
+            or lock["commands"]["verification"] != command
+            or not isinstance(covered, list)
+            or not required_paths(cid, command).issubset(covered)):
+        raise ValueError("unverified claim lock, recipe or source coverage")
+    if (type(expected["exit_code"]) is not int or expected["exit_code"] != 0
+            or expected["verification_success"] is not True):
+        raise ValueError("claim lock must expect successful verification")
+    # These are fixed by the neutral runner for every claim step.
+    env = replay["environment_vars"]
+    if (replay["working_directory"] != "." or env["CARGO_INCREMENTAL"] != "0"
+            or env["RUSTFLAGS"] != "-Clinker-features=-lld"):
+        raise ValueError("claim lock conflicts with the replay environment")
+    if cid in INTEGRATION_TARGETS:
+        sequence, selected = integration_recipe(cid, command)
+        validate_selection(cid, expected.get("passed_tests"), selected)
+    else:
+        if "passed_tests" in expected:
+            raise ValueError("script lock cannot declare Cargo test results")
+        sequence = script_recipe(cid, command)
+    if replay["command_sequence"] != sequence:
+        raise ValueError("replay sequence differs from the declared recipe")
+    primary = lock["inputs"]["primary_artifact"]
+    actual = primary_fingerprint(primary["path"], covered)
+    if any(primary.get(k) != actual.get(k) for k in ("hash", "size_bytes", "hash_format")):
+        raise ValueError("primary artifact fingerprint mismatch")
+
+
+def check_replay_inputs(lock: dict, binary: Path | None = None) -> None:
     """A neutral replay may use a later checkout only if its inputs did not move."""
     cid = lock["expected_outputs"]["claim_id"]
-    command = lock["commands"]["verification"]
+    claim, = observed_claims({cid})
+    check_claim_lock(lock, claim)
     recorded = {"source_revision": {"commit": lock["source_commit"]}, "inputs": lock["inputs"]}
-    if (lock["schema_hash"] != sealed_hash(lock)
-            or script_recipe(cid, command) != lock["replay"]["command_sequence"]
-            or not required_paths(cid, command).issubset(lock["inputs"]["source_files"])
-            or source_drift(recorded)["status"] != "clean"):
+    if source_drift(recorded)["status"] != "clean":
         raise ValueError("unverified script recipe, lock or covered source")
     if cid == "FE-CLAIM-007" and (binary is None or sha256(binary.read_bytes()) != lock["inputs"]["frankenctl_sha256"]):
         raise ValueError("supply the recorded FRANKENCTL_BIN for the workflow replay")
@@ -567,7 +646,8 @@ def check_receipt(claim: dict, raw: bytes, lock_bytes: bytes, current: dict) -> 
     outputs = manifest["outputs"]
     if (manifest["claim"]["id"] != cid or manifest["claim"]["state"] != "observed"
             or manifest["schema_hash"] != sealed_hash(manifest)
-            or outputs["verification_result"] != "passed" or outputs["exit_code"] != 0):
+            or outputs["verification_result"] != "passed"
+            or type(outputs["exit_code"]) is not int or outputs["exit_code"] != 0):
         raise ValueError("receipt identity, result or seal mismatch")
     src = source_drift(manifest, claim)
     env = environment_drift(manifest, current)
@@ -585,19 +665,19 @@ def check_receipt(claim: dict, raw: bytes, lock_bytes: bytes, current: dict) -> 
     elif (lock.get("schema_version") != "frankenengine.reproducibility.lock.v1"
           or lock.get("manifest_id") != manifest["manifest_id"]
           or lock.get("source_commit") != manifest["source_revision"]["commit"]
-          or lock.get("schema_hash") != sealed_hash(lock)
-          or lock["commands"]["verification"] != claim["verification_command"]
           or lock["inputs"].get("source_files") != manifest["inputs"]["source_files"]
           or outputs.get("repro_lock_sha256") != sha256(lock_bytes)):
         problem = "repro.lock is not bound to this receipt, recipe and revision"
     elif cid not in INTEGRATION_TARGETS:
         recipe = script_recipe(cid, claim["verification_command"])
         if (recipe != script_recipe(cid, outputs["verification_command"])
-                or lock["replay"]["command_sequence"] != recipe
-                or lock["expected_outputs"].get("claim_id") != cid
-                or (cid == "FE-CLAIM-007" and not re.fullmatch("sha256:[0-9a-f]{64}", lock["inputs"].get("frankenctl_sha256", "")))
-                or not required_paths(cid, claim["verification_command"]).issubset(manifest["inputs"]["source_files"])):
+                or (cid == "FE-CLAIM-007" and not re.fullmatch("sha256:[0-9a-f]{64}", lock["inputs"].get("frankenctl_sha256", "")))):
             problem = "executed script or covered paths differ from the replay recipe"
+    if not problem:
+        try:
+            check_claim_lock(lock, claim)
+        except (ValueError, KeyError, TypeError, OSError, AttributeError) as error:
+            problem = f"invalid claim lock: {error}"
     if problem:
         src["reason"] = "; ".join(filter(None, [src.get("reason"), problem]))
         src["status"] = "drifted"
@@ -641,6 +721,8 @@ def main() -> int:
     try:
         raw = args.matrix.read_bytes()
         claims = observed_claims(only, raw)
+        if args.fail_on_drift and not claims:
+            raise ValueError("no observed claims to verify")
     except (OSError, KeyError, ValueError, TypeError, AttributeError) as exc:
         print(f"error: could not read the matrix: {exc}", file=sys.stderr)
         return 2

@@ -149,7 +149,11 @@ class Selection(unittest.TestCase):
             return drift.check_receipt(CLAIMS[cid], json.dumps(record).encode(), blob, environment)
 
         self.assertEqual(verify(receipt)["verdict"], "clean")
-        drift.check_script_lock(json.loads(lock))
+        drift.check_replay_inputs(json.loads(lock))
+        invalid = copy.deepcopy(receipt)
+        invalid["outputs"]["exit_code"] = False
+        with self.assertRaisesRegex(ValueError, "result or seal"):
+            verify(invalid)
         changed = copy.deepcopy(current)
         changed["fields"]["rustc_version"] = "rustc 1.0"
         changed["digest"] = drift.sha256(json.dumps(changed["fields"], sort_keys=True, separators=(",", ":")).encode())
@@ -179,7 +183,107 @@ class Selection(unittest.TestCase):
         altered["replay"]["command_sequence"] = ["./scripts/unrelated.sh"]
         altered["schema_hash"] = drift.sealed_hash(altered)
         with self.assertRaises(ValueError):
-            drift.check_script_lock(altered)
+            drift.check_replay_inputs(altered)
+
+    def test_verifier_refuses_inconsistent_locks_before_any_step(self):
+        cid = "FE-CLAIM-008"
+        receipt, raw = self.script_pair(cid)
+        template = json.loads(raw)
+        # Reseal every case, so a failed hash check cannot mask recipe drift.
+        for fault in ("not-reproducible", "network", "skew", "script-tests",
+                      "omitted-test-step", "primary", "recipe", "missing-id",
+                      "nonzero", "boolean-exit", "failure", "directory", "flags"):
+            lock = copy.deepcopy(template)
+            if fault == "not-reproducible":
+                lock["determinism"]["reproducible_builds"] = False
+            elif fault == "network":
+                lock["determinism"]["allow_network"] = True
+            elif fault == "skew":
+                lock["determinism"]["max_clock_skew_seconds"] = 1
+            elif fault == "nonzero":
+                lock["expected_outputs"]["exit_code"] = 4
+            elif fault == "boolean-exit":
+                lock["expected_outputs"]["exit_code"] = False
+            elif fault == "failure":
+                lock["expected_outputs"]["verification_success"] = False
+            elif fault == "directory":
+                lock["replay"]["working_directory"] = "elsewhere"
+            elif fault == "flags":
+                lock["replay"]["environment_vars"]["RUSTFLAGS"] = "different"
+            elif fault == "script-tests":
+                lock["expected_outputs"]["passed_tests"] = {}
+            elif fault == "omitted-test-step":
+                lock["expected_outputs"].update(claim_id="FE-CLAIM-025",
+                                                passed_tests={"claim_evidence_adversarial_corpus": ["never_ran"]})
+            elif fault == "primary":
+                lock["inputs"]["primary_artifact"]["hash"] = "0" * 64
+            elif fault == "recipe":
+                lock["commands"]["verification"] = "./scripts/run_claim_to_proof_matrix_gate.sh check"
+                lock["replay"]["command_sequence"] = [lock["commands"]["verification"]]
+            else:
+                del lock["expected_outputs"]["claim_id"]
+            lock["schema_hash"] = drift.sealed_hash(lock)
+            data = json.dumps(lock).encode()
+            self.lock_path.write_bytes(data)
+            receipt["outputs"]["repro_lock_sha256"] = drift.sha256(data)
+            receipt["schema_hash"] = drift.sealed_hash(receipt)
+            result = drift.check_receipt(CLAIMS[cid], json.dumps(receipt).encode(), data,
+                                         receipt["outputs"]["environment_fingerprint"])
+            self.assertIn("invalid claim lock", result["source_drift"]["reason"])
+            for mode in ([], ["--plan-only"]):
+                with self.subTest(fault=fault, mode=mode):
+                    report = self.dir / (fault + ("-plan" if mode else "-run") + ".json")
+                    proc = subprocess.run([ROOT / "scripts/third_party_repro_lock_verifier.sh", "--lock",
+                                           self.lock_path, "--report", report, *mode],
+                                          capture_output=True, text=True, timeout=30)
+                    self.assertEqual(proc.returncode, 1, proc.stderr)
+                    verdict = json.loads(report.read_bytes())
+                    self.assertEqual((verdict["verdict"], verdict["executed_count"]), ("fail", 0))
+                    self.assertEqual(verdict["deterministic_policy_ok"],
+                                     fault not in {"not-reproducible", "network", "skew"})
+
+    def test_legacy_claim_command_preview_cannot_count_as_execution(self):
+        _, raw = self.script_pair("FE-CLAIM-008")
+        lock = json.loads(raw)
+        del lock["expected_outputs"]["claim_id"], lock["inputs"]["source_files"]
+        lock["schema_hash"] = drift.sealed_hash(lock)
+        self.lock_path.write_text(json.dumps(lock))
+        for mode, verdict, code in [(["--plan-only"], "planned", 0), ([], "fail", 1)]:
+            with self.subTest(mode=mode):
+                report = self.dir / (verdict + ".json")
+                proc = subprocess.run([ROOT / "scripts/third_party_repro_lock_verifier.sh",
+                                       "--lock", self.lock_path, "--report", report, *mode],
+                                      capture_output=True, text=True, timeout=30)
+                self.assertEqual(proc.returncode, code, proc.stderr)
+                self.assertIn("unbound FE claim lock", proc.stderr)
+                result = json.loads(report.read_bytes())
+                self.assertEqual((result["verdict"], result["executed_count"]), (verdict, 0))
+
+    def test_verifier_requires_one_intact_lock(self):
+        _, raw = self.script_pair("FE-CLAIM-009")
+        for fault, payload in (("multiple", raw + raw), ("nul", raw + b"\x00")):
+            with self.subTest(fault=fault):
+                self.lock_path.write_bytes(payload)
+                report = self.dir / (fault + ".json")
+                proc = subprocess.run([ROOT / "scripts/third_party_repro_lock_verifier.sh",
+                                       "--plan-only", "--lock", self.lock_path, "--report", report],
+                                      capture_output=True, text=True, timeout=15)
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertIn("invalid JSON repro.lock", proc.stderr)
+                self.assertEqual(json.loads(report.read_bytes())["executed_count"], 0)
+
+    def test_no_empty_or_ambiguous_drift_success(self):
+        claim = CLAIMS["FE-CLAIM-008"]
+        target = dict(claim, allowed_state="targeted")
+        for rows in ([], [target], [claim, target]):
+            matrix = self.dir / "matrix.json"
+            matrix.write_text(json.dumps({"schema_version": "franken-engine.claim-to-proof-matrix.v1",
+                                          "claims": rows}))
+            proc = subprocess.run(["python3", ROOT / "scripts/check_evidence_drift.py",
+                                   "--matrix", matrix, "--fail-on-drift"],
+                                  capture_output=True, text=True, timeout=30)
+            self.assertEqual(proc.returncode, 2, proc.stderr)
+            self.assertRegex(proc.stderr, "no observed claims|missing or duplicate")
 
     def test_script_refresh_preserves_extra_verifier_steps(self):
         for cid in set(CLAIMS) - set(drift.INTEGRATION_TARGETS) - {"FE-CLAIM-007"}:

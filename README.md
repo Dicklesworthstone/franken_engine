@@ -2862,6 +2862,34 @@ frankenctl reports parser-oracle \
   --out parser-report.json
 ```
 
+### How the installed CLI finds its inputs
+
+The Unix install keeps the executable, helper programs and data files
+together. Resolving the public symlink gives the directory for one build.
+That matters when a shell launches a check from an extension's directory,
+where a relative path such as `scripts/lockstep_runtime_adapter_bun.mjs`
+could point at the extension's own code.
+
+| Operator command | Helper under `libexec/` | Inputs that determine the result |
+|---|---|---|
+| `test test262` | `franken_test262_runner` | Suite pins, profile, waivers and case vectors, or the selected suite path |
+| `test lockstep` | `franken_lockstep_runner` | Parser catalog, normalization rules, runtime specifications and compile-only adapters |
+| `gates signature-drift` | `franken_signature_drift_gate` | The helper's evidence specimens and expected signatures |
+| `gates zero-placeholder` | `franken_zero_placeholder_gate` | An explicit source directory supplied with `--scan-src` |
+
+The launcher checks the selected helper's digest. For Test262 and lockstep
+it also reads `resources.sha256` and checks the listed resources. This
+catches a mixed install, such as a runner paired with a fixture from
+another build. Those local checks depend on a trusted installation.
+Someone who can replace the helper and its digest can change both.
+
+The default lockstep launcher resolves a relative report path against
+the caller's directory before switching to the installed directory to
+find the adapters. A caller supplying `--runtime-specs` controls the
+adapter paths instead. A relative path in that configuration is resolved
+from the caller's directory. Keep both the configuration and the adapters
+when reproducing such a run.
+
 ### Rechecking a captured inventory
 
 Run `./scripts/run_replay_coverage_metric_gate.sh ci` with a trusted
@@ -2894,6 +2922,411 @@ Its [verifier](scripts/verify_section14_score.py) also requires the original
 `repro.lock.sig` covers the bytes `FE-CLAIM-010/v1` followed by a zero byte and
 the raw SHA-256 digests of the lock and the original input, in that order.
 The calculator alone does not produce this signed measurement evidence.
+
+---
+
+## Following one decision from JavaScript to replay
+
+Suppose an extension totals incoming credits. A reviewer needs to know which
+amounts it counted, whether it had permission to send the answer to the host,
+and whether another execution makes the same decisions. The following example
+keeps all three questions small enough to check by hand.
+
+* [Capture a credit total](#capture-a-credit-total) and locate the host call.
+* [Read the action ranking](#read-the-action-ranking) to see why the policy let it through.
+* [Replay the signed run](#replay-the-signed-run) and interpret a disagreement.
+* [Compare parsers](#comparing-parsers-without-running-the-guest) before blaming execution.
+* [Verify a claim](#from-a-claim-to-the-commands-that-support-it) against its recorded inputs.
+* [Measure cold starts](#measuring-cold-cli-work) with matching work in each process.
+
+### Capture a credit total
+
+Run the examples from the repository root in one Bash session with a release
+build of `frankenctl` and `jq`. Keep the temporary directory for inspection.
+The amounts are integer cents, so rounding cannot explain a wrong result.
+
+```bash
+set -eo pipefail
+work="$(mktemp -d)"
+printf 'Working directory %s\n' "$work"
+
+cat >> "$work/total.js" <<'JS'
+const amounts = [1250, -300, 75];
+let credits = 0;
+for (let i = 0; i < amounts.length; i++) {
+  if (amounts[i] > 0) credits += amounts[i];
+}
+console.log(credits);
+JS
+
+./target/release/frankenctl run --input "$work/total.js" --extension-id credit-audit \
+  --emit-evidence-trust "$work/public.json" --out "$work/run.json" |
+  jq '{console_output, execution_value, containment_action, instructions_executed}'
+
+jq -e '[.console_output[].message] == ["1325"] and
+       .containment_action == "allow"' "$work/run.json"
+pin="$(jq -er '.evidence_trust_snapshot_digest' "$work/run.json")"
+```
+
+The two credits add up to `1325`. A result of `1025` would mean the debit
+slipped into the sum. The last expression calls `console.log`, which returns
+`undefined`. That explains why `execution_value` can say `"undefined"` even
+when the extension produces exactly the right output. Check the message,
+including its position in the list, when testing a program that prints.
+
+The run also records how the result crossed the host boundary. Inspect the
+capability check alongside the printed message.
+
+```bash
+jq '{calls: [.ir4_witness.hostcall_decisions[] |
+       {seq, capability, allowed, instruction_index}],
+     messages: .console_output}' "$work/run.json"
+```
+
+Look for `console:log` with `allowed: true`. Be careful joining these arrays.
+The interpreter records the instruction position for the capability check
+and the running count of executed instructions for the console entry. A
+loop visits the same position several times. The two `instruction_index`
+fields can therefore differ even for a single call. Use `seq` for the
+order of checks and the console array for the order of emitted messages.
+
+### Read the action ranking
+
+A run can contain a top-level decision and separate guardplane decisions
+about allocation and host calls. Match the top-level `decision_id` instead
+of assuming a particular entry order.
+
+```bash
+jq '.decision_id as $id |
+    .evidence_chain_artifact.entries[] | select(.decision_id == $id) |
+    {chosen_action,
+     eligible: [.candidates[] | select(.filtered == false) |
+                {action_name, expected_loss_millionths}],
+     excluded: [.candidates[] | select(.filtered) |
+                {action_name, filter_reason}]}' "$work/run.json"
+```
+
+Expected loss answers a practical question. If the risk estimate is wrong,
+how expensive will this action be? For each possible state, multiply its
+posterior probability by the cost of the action in that state, then sum
+the products. An unnecessary challenge costs a benign extension time.
+Letting a harmful extension continue can carry a much larger cost.
+
+The recorded scores use integer millionths of a loss unit. For example,
+`2200000` for Allow and `2900000` for Challenge put Allow ahead by `0.70`
+loss units. These are costs, so smaller is better. They can exceed one.
+Compare eligible candidates, then read the chosen action's rationale for
+a stopping override. A filtered candidate with a low score cannot win
+the comparison. This distinction helps separate a change in risk estimates
+from a change in which actions policy permits.
+
+### Replay the signed run
+
+Here the producer controls the capture and retains `pin` at creation time.
+For a handoff, send that value through a trusted channel separate from the
+trace and public snapshot. A reviewer who reads the expected digest out of
+an incoming trace lets the sender choose both sides of the comparison.
+
+```bash
+./target/release/frankenctl replay run --mode strict --trace "$work/run.json" \
+  --trust-snapshot "$work/public.json" --expected-trust-digest "$pin" \
+  --out "$work/replay.json" |
+  jq '{mode, replay_kind, evidence_authenticated, complete, divergence_count}'
+
+jq -e '.replay_kind == "reexecution" and .complete and
+       .evidence_authenticated and .ir3_hash_match and
+       .unsigned_execution_content_match and .randomness_transcript_match and
+       .decisions_match and .divergence_count == 0' "$work/replay.json"
+```
+
+| Question | Where to look | What to check first |
+|---|---|---|
+| Did the verifier authenticate the evidence? | `evidence_authenticated` or the verification error | Compare the independently retained pin and the public snapshot. A bad pin can stop replay before a report exists. |
+| Did the same program reach the interpreter? | `ir3_hash_match` | Check source, parse goal and lowering inputs. Two programs can print the same answer. |
+| Did execution agree? | `unsigned_execution_content_match` | Compare the content of execution records separately from signature bytes. |
+| Did the guest consume the same randomness? | `randomness_transcript_match` | Check the sequence of recorded draws. This loop needs none, so `event_count` can be zero. |
+| Did policy agree? | `decisions_match` | Inspect the action, policy identifiers and capability decisions alongside the guest result. |
+
+An import adds a second way to get the same answer from different code.
+When `replay_input.module_hashes_exact` is true, the recorded module
+digests let replay detect different dependency bytes even if an edit
+preserves the printed value. Keep the dependency files available at their
+resolvable paths. A digest lets the verifier check a file, but cannot
+reconstruct it.
+
+For a more demanding example, the [replay coverage runner](scripts/replay_coverage.py)
+checks three outcomes. An allowed read returns the contents of `message.txt`.
+A denied `fs:write` terminates the guest and must leave `second.txt` absent.
+A high-risk signal results in suspension. Their producer exit codes are
+`0`, `2` and `3` respectively. Strict replay can succeed for all three.
+Reproducing the denial, including the absence of the side effect, is the
+desired result for the second case. The runner also tries a wrong trust
+pin so a verifier that accepts every capture cannot pass the exercise.
+
+## Comparing parsers without running the guest
+
+A parse failure and a runtime denial call for different fixes. Consider
+`require('fs').writeFileSync('second.txt', 'deny')`. A parser can accept
+that expression on a machine where the extension has no authority to write.
+The [Bun adapter](scripts/lockstep_runtime_adapter_bun.mjs) and
+[Node adapter](scripts/lockstep_runtime_adapter_node.mjs) ask the runtime
+to compile a script or construct a source text module. They never need to
+evaluate that expression. Use the [differential oracle](#differential-oracle-cross-runtime-equivalence)
+when the question concerns what a program actually does.
+
+```bash
+node --version
+bun --version
+lockstep_status=0
+./target/release/frankenctl test lockstep --out "$work/lockstep.json" \
+  >> "$work/lockstep.log" || lockstep_status=$?
+printf 'Lockstep exit status %s\n' "$lockstep_status"
+jq '.summary' "$work/lockstep.json"
+jq '.fixture_results[] | select(.equivalent_across_engines == false) |
+    {fixture_id, goal, divergence_reason,
+     verdicts: [.engine_results[] |
+       {engine_id, first: .first_run.parse_verdict, second: .second_run.parse_verdict}]}' \
+  "$work/lockstep.json"
+```
+
+Read the JSON file selected by `--out`. Standard output also includes
+a human-readable completion message, which would confuse a JSON reader.
+
+**Start with the two runs of one engine.** Each fixture has a parse goal
+and a seed. Repeating it under the same conditions can expose instability
+even when every engine agrees on the first attempt. A disagreement between
+different engines is easier to diagnose once each one agrees with itself.
+
+**Check what the hash represents.** The canonical parser can hash the
+structure of its syntax tree. The external adapters can fingerprint their
+input after normalizing CRLF to LF. Equal source hashes tell you the
+adapters saw the same text. Comparing a source hash to a syntax tree hash
+would flag perfectly good parses as disagreements. Use the parse verdict
+for the common question of whether a runtime accepted the input.
+
+**Test the instrument with a known error.** Some Bun versions defer
+compilation of scripts or expose a module constructor that throws
+`ERR_NOT_IMPLEMENTED`. The Bun adapter first submits `const missing = ;`
+under the requested goal. A constructor that accepts that input cannot
+give a reliable compile-time verdict. The adapter reports `unsupported`
+in that case. A `syntax_error` on the actual fixture means the parser
+rejected the fixture. Running the guest to force lazy compilation would
+turn a syntax check into an execution with host side effects.
+
+The [lockstep configuration](crates/franken-engine/tests/fixtures/lockstep_runtimes.toml)
+names Node 22.11.0 and Bun 1.1.34. Record the versions actually selected
+by `PATH` alongside the report. The `version_pin` label alone cannot
+identify a local executable. The [cold benchmark manifest](benchmarks/runtime_comparison/manifest.json)
+uses a separate pair, Node 22.13.1 and Bun 1.1.43. A parser comparison and
+a process timing run answer different questions even on the same host.
+
+### When a valid program cannot run
+
+Consider `eval('7; var x;')`. A completion-value test uses this form to
+observe the value carried through a variable declaration. A parser can
+accept the outer call without knowing whether the active policy grants
+`runtime.eval`. A profile that denies dynamic evaluation stops at the
+call, before the inner program can establish anything about completion
+values. Treating the refusal as a passing language test would hide the
+very behavior the test set out to measure.
+
+The [Rust evaluation API](crates/franken-engine/src/lib.rs) distinguishes
+that policy decision from a guest exception. When lowering reports an
+ambient authority violation, `eval_with_diagnostics` exposes
+`EvalErrorCode::CapabilityDenied` and a frame for the lowering stage.
+If the accessor carries a source span, the frame points at the offending
+expression. For this single-line example the call begins at line 1,
+column 1 in `<eval>`. There is no JavaScript exception name to match.
+Keep the trace and policy IDs with the diagnostic to identify the
+execution profile that made the decision.
+
+## From a claim to the commands that support it
+
+Suppose a reviewer wants to reproduce `FE-CLAIM-009`. Start with the
+[claim row](docs/claim_to_proof_matrix_v1.json), the
+[run receipt](docs/evidence/FE-CLAIM-009/manifest.json) and the
+[replay recipe](docs/evidence/FE-CLAIM-009/repro.lock). The row states
+what to verify, the receipt describes what happened on the producer,
+and the lock tells a second host which commands to run.
+
+### Inspect the plan before execution
+
+Use Bash, Python 3 and `jq` in a checkout with the recorded inputs.
+Inspect the commands before running a lock from another source. A valid
+digest identifies content. It does not tell you who authorized that content.
+
+```bash
+lock=docs/evidence/FE-CLAIM-009/repro.lock
+jq '{source_commit, primary: .inputs.primary_artifact,
+     covered: .inputs.source_files, steps: .replay.command_sequence}' "$lock"
+./scripts/third_party_repro_lock_verifier.sh --lock "$lock" \
+  --report "$work/plan.json" --plan-only
+jq -e '.verdict == "planned" and .command_count == 2 and .executed_count == 0' \
+  "$work/plan.json"
+```
+
+This claim runs a smoke test of the reproduction contract followed by
+`./scripts/run_claim_to_proof_matrix_gate.sh ci`. A plan checks the recipe
+and primary input while leaving both steps unexecuted. For a trusted
+checkout and lock, run the sequence and require both steps to finish.
+
+```bash
+./scripts/third_party_repro_lock_verifier.sh --lock "$lock" \
+  --report "$work/verification.json"
+jq -e '.verdict == "pass" and .command_count == 2 and .executed_count == 2' \
+  "$work/verification.json"
+```
+
+Older FE claim locks that lack a claim binding and covered source list
+support a command preview only. The verifier warns about these locks
+and refuses execution. A historical Cargo filter can still be valid
+command-line syntax after its last matching test has been renamed.
+
+### What an independent rerun checks
+
+1. **Select the recipe by claim ID.** The verifier looks up one observed
+   row, matches its verification command and derives the entire ordered
+   list of steps. A script receipt cannot acquire a Cargo result by adding
+   a `passed_tests` field. A Cargo receipt cannot drop its test command
+   and leave only a successful setup step.
+2. **Check the declared inputs.** A file contributes its raw SHA-256 and
+   byte count. For a directory, the verifier sorts entries by relative
+   path, pairs each name with its file digest, hashes the compact JSON
+   list and totals the file sizes. A rename changes that digest even if
+   the contents stay identical. The verifier also checks the required
+   source paths and rejects conflicting determinism settings.
+3. **Check the checkout before execution.** The recorded revision must
+   be an ancestor of the checkout. The verifier examines intervening Git
+   history and local edits to covered paths. A change followed by a revert
+   still appears in that history. Unrelated commits can leave the receipt
+   usable. Missing history can make the answer unknown.
+4. **Read the actual test transcript.** For direct Cargo test recipes
+   the verifier follows the integration target headers and collects
+   passing test names per target. It compares those sets with the lock.
+   This catches a filter that silently selects zero tests even when the
+   test runner exits successfully.
+
+The [drift checker](scripts/check_evidence_drift.py) also compares the
+producer's environment with the host checking the receipt. It separates
+material differences such as CPU architecture and Rust release from
+advisory detail such as a toolchain build identifier. A time limit on a
+receipt answers a separate question. A receipt issued this morning can
+already be stale if a covered source file changed at noon.
+
+```bash
+python3 scripts/check_evidence_drift.py --only FE-CLAIM-008,FE-CLAIM-009 \
+  --fail-on-drift --json "$work/documentation-drift.json"
+```
+
+Without `--fail-on-drift`, a successful invocation can report drift.
+With it, exit `1` holds claims with drift or an unknown verdict. Exit `2`
+indicates an input or selection error, including an empty observed set
+in this mode. Keep the report digest and revision from the verification
+host for the [offline claim reader](#external-trust-artifact-ux-auditor-proof-readers).
+A clean result for these two documentation checks says nothing about
+the remaining runtime claims.
+
+## Measuring cold CLI work
+
+An extension invoked once per job pays for startup on every job. A
+long-lived worker spreads startup over many requests. The [paired cold
+runner](scripts/benchmarks/compare_external_runtimes.py) measures the
+first situation. Its timer includes process startup, guest work, host
+integration and exit. FrankenEngine also constructs and serializes its
+execution report. Keep that cost in mind when investigating a slow case.
+
+### Run a matched workload
+
+Use Python 3.11 or later with NumPy and SciPy. Set `NODE` and `BUN` to
+the executables for the versions in the benchmark manifest. Supply the
+three expected SHA-256 values as 64 hex digits from trusted builds. Pick
+a fresh output path for each run. The example preserves a nonzero result
+so you can inspect a noisy or incomplete run.
+
+```bash
+cold_status=0
+python3 scripts/benchmarks/compare_external_runtimes.py --paired-cold \
+  --manifest benchmarks/runtime_comparison/manifest.json \
+  --frankenengine ./target/release/frankenctl --frankenengine-sha256 "$FRANKENCTL_SHA256" \
+  --node "$NODE" --node-sha256 "$NODE_SHA256" \
+  --bun "$BUN" --bun-sha256 "$BUN_SHA256" \
+  --order-seed 42 --samples 30 --warmups 2 --timeout 30 \
+  --case startup-bootstrap --out "$work/cold" || cold_status=$?
+printf 'Comparison exit status %s\n' "$cold_status"
+jq '{status, coverage, publication_allowed,
+     cases: [.cases[] | {benchmark_id, status, reason, noisy_runtimes, paired_estimates}]}' \
+  "$work/cold/report.json"
+```
+
+The [startup program](benchmarks/runtime_comparison/programs/startup_bootstrap.js)
+adds the remainders of the first 100,000 nonnegative integers modulo seven.
+Each complete cycle contributes `21`. There are 14,285 such cycles and
+five more terms, giving `14285 × 21 + 10 = 299995`. This independent check
+matters because all three runtimes could agree on the same wrong answer.
+
+A complete case launches three processes per round for one preflight,
+two warmups and thirty timed rounds. That gives 99 workload processes
+and 30 paired measurements per comparison. Each round shuffles runtime
+order with a seeded generator to distribute the cost of going first.
+Warmups can affect filesystem caches, but no guest heap survives a process
+exit. Keep `samples.jsonl` for individual observations and `report.json`
+for the selection, versions, checksums and summary.
+
+### Decide whether the numbers are comparable
+
+The runner groups observations by workload, phase, iteration and runtime.
+It requires every slot exactly once, distinct process IDs within the case,
+positive durations, a common source digest and matching output across all
+three runtimes. Preflight and warmups count toward these checks. A timeout,
+missing process or dropped console entry can invalidate the comparison
+before any timing statistic is useful.
+
+For example, the [allocation workload](benchmarks/runtime_comparison/programs/memory_allocation_pressure.js)
+retains 2,000 arrays of 200 objects each. That is already 400,000 objects
+before counting the arrays. Raising a byte budget alone cannot solve a
+limit of 100,000 objects. If the run stops there, look at the failure
+and the recorded heap settings before interpreting the other timings.
+
+To compare console output with ordinary process streams, the runner maps
+`Log`, `Info`, `Debug` and `Trace` messages to standard output and `Warn`
+and `Error` to standard error. Each message contributes a trailing newline.
+The digest covers an eight-byte big-endian length of stdout, stdout itself,
+then stderr. Without the length, moving a byte across the stream boundary
+could preserve the concatenation and hide a difference.
+
+### Read the ratio in the right direction
+
+For each measured round `i`, let `Fᵢ` be FrankenEngine elapsed time and
+`Bᵢ` the time taken by one baseline for the same work. The reported
+throughput ratio is the geometric mean of the per-round time ratios.
+
+```text
+R = exp(mean(log(Bᵢ) − log(Fᵢ)))
+```
+
+If a job takes 20 ms on FrankenEngine and 10 ms on the baseline every
+round, `R = 0.5`. A value above one favors FrankenEngine. The runner
+estimates a 95% interval with the [paired bootstrap](scripts/perf/bootstrap_ci.py).
+It draws 10,000 resamples of whole round indices with seed 42, keeping
+the two times together. The bias-corrected and accelerated (BCa) interval
+uses the bootstrap distribution and the effect of omitting each round
+in turn. Counting iterations inside the JavaScript loop as independent
+observations would give a misleadingly narrow interval.
+
+The p95 is the 29th smallest of 30 durations. The coefficient of variation
+is the sample standard deviation divided by the mean. If any runtime
+exceeds 15%, the case is marked `noisy`. Exit `2` calls for inspection
+of the diagnostics. The runner leaves `publication_allowed` false and
+does not average away failed cases.
+
+The [publication check](#checking-a-benchmark-score-for-publication) uses
+a different experiment with 15 equally weighted throughput ratios per
+baseline. For positive ratios, a geometric mean of at least three is
+equivalent to a product of at least `3¹⁵`. The scorer compares that product
+using rational arithmetic on the decimal inputs before checking the
+displayed mean. A value just below three can round to `3.000000000000`
+and still fail. The original measurements, expected outputs and signature
+remain necessary even when the arithmetic passes.
 
 ---
 

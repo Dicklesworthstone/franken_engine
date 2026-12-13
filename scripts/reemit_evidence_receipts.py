@@ -74,8 +74,8 @@ REPO = Path(__file__).resolve().parent.parent
 # also works when the script is invoked through a symlink or from a wrapper.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from check_evidence_drift import (  # noqa: E402
-    INTEGRATION_TARGETS, TEST_BINDING, environment_fingerprint, integration_recipe,
-    required_paths, script_recipe, sealed_hash, sha256, source_drift, validate_selection,
+    INTEGRATION_TARGETS, TEST_BINDING, check_claim_lock, environment_fingerprint, integration_recipe,
+    primary_fingerprint, required_paths, script_recipe, sealed_hash, sha256, source_drift, validate_selection,
 )
 
 # bd-...tu32j.20.18 (BRIDGE-19.18) / ADR-0012: the agent id and warm-target path
@@ -510,21 +510,7 @@ def bind_recipe(manifest: dict, lock: dict, cid: str, raw: str, command: str,
     if any(not (REPO / path).exists() for path in paths):
         raise ValueError("missing covered source or test target")
     primary = lock["inputs"]["primary_artifact"]
-    if primary["path"].rstrip("/") not in {p.rstrip("/") for p in paths}:
-        raise ValueError("unrelated lock input")
-    source = REPO / primary["path"]
-    if source.is_dir():
-        # Directory primary artifacts cover a tree. Bind paths as well as bytes.
-        files = sorted(p for p in source.rglob("*") if p.is_file())
-        if not files:
-            raise ValueError("empty primary source directory")
-        entries = [(p.relative_to(source).as_posix(), sha256(p.read_bytes())) for p in files]
-        content = json.dumps(entries, separators=(",", ":")).encode()
-        primary.update(hash=hashlib.sha256(content).hexdigest(), size_bytes=sum(p.stat().st_size for p in files),
-                       hash_format="sorted-relative-path-sha256-json")
-    else:
-        content = source.read_bytes()
-        primary.update(hash=hashlib.sha256(content).hexdigest(), size_bytes=len(content))
+    primary.update(primary_fingerprint(primary["path"], paths))
     lock["inputs"]["source_files"] = paths
     lock["generated_at_utc"] = now
     lock["source_commit"] = commit
@@ -539,6 +525,7 @@ def bind_recipe(manifest: dict, lock: dict, cid: str, raw: str, command: str,
         binary = Path(shlex.split(command)[0].split("=", 1)[1])
         lock["inputs"]["frankenctl_sha256"] = sha256(binary.read_bytes())
     lock["schema_hash"] = sealed_hash(lock)
+    check_claim_lock(lock, {"claim_id": cid, "verification_command": raw})
     data = (json.dumps(lock, indent=2, sort_keys=True) + "\n").encode()
     manifest["inputs"]["source_files"] = paths
     manifest["outputs"]["repro_lock_sha256"] = sha256(data)

@@ -8,7 +8,7 @@ This file is an exact golden artifact. Update it only by regenerating the invent
 
 | Metric | Count |
 | --- | ---: |
-| Source module files | 910 |
+| Source module files | 911 |
 | lib.rs public module exports | 631 |
 | Disabled lib.rs exports | 0 |
 | Gate module files | 62 |
@@ -198,6 +198,7 @@ This file is an exact golden artifact. Update it only by regenerating the invent
 - `baseline_interpreter::structured_clone` — `crates/franken-engine/src/baseline_interpreter/structured_clone.rs`
 - `baseline_interpreter::structured_clone::buffer_copy` — `crates/franken-engine/src/baseline_interpreter/structured_clone/buffer_copy.rs`
 - `baseline_interpreter::structured_clone::transfer` — `crates/franken-engine/src/baseline_interpreter/structured_clone/transfer.rs`
+- `baseline_interpreter::tagged_val` — `crates/franken-engine/src/baseline_interpreter/tagged_val.rs`
 - `baseline_interpreter::tests_async_runtime` — `crates/franken-engine/src/baseline_interpreter/tests_async_runtime.rs`
 - `baseline_interpreter::tests_async_runtime_part2` — `crates/franken-engine/src/baseline_interpreter/tests_async_runtime_part2.rs`
 - `baseline_interpreter::tests_builtins_and_modules` — `crates/franken-engine/src/baseline_interpreter/tests_builtins_and_modules.rs`
@@ -1737,3 +1738,4 @@ None.
 - `promise_model_restore`
 - `trust_zone`
 - `wasm_numeric_vm`
+

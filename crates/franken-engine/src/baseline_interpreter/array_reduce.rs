@@ -71,9 +71,19 @@ impl InterpreterCore {
     ) -> Result<Option<Value>, InterpreterError> {
         // Observe descriptor/shape provenance before a getter can run.
         // Missing indices also decide callback count and the final result.
-        let key = RuntimePropertyKey::String(JsString::from(index.to_string()));
-        self.reflect_observe_selected_property(array, &key)?;
-        let value = self.array_loop_element(module, array, index, typed_array_method)?;
+        let value = if let Some((value, Label::Public)) = self.own_array_element(array, index)
+            && Self::static_register_value(value)
+        {
+            // A plain data slot has no getter and never skips the callback.
+            // The shape and backing store are still observed and charged.
+            let value = value.clone();
+            self.reflect_observe_own_data_property(array, &Label::Public)?;
+            Some(value)
+        } else {
+            let key = RuntimePropertyKey::String(JsString::from(index.to_string()));
+            self.reflect_observe_selected_property(array, &key)?;
+            self.array_loop_element(module, array, index, typed_array_method)?
+        };
         self.observe_scoped_callback_result()?;
         Ok(value)
     }
@@ -247,6 +257,121 @@ mod tests {
             core.estimated_memory_bytes(),
             core.recompute_estimated_memory_bytes()
         );
+    }
+
+    #[test]
+    fn array_numeric_index_distinguishes_own_undefined_holes_and_named_keys() {
+        let mut vm = core();
+        let prototype = vm
+            .alloc_array_from_values(&[Value::Int(3), Value::Int(5)])
+            .unwrap();
+        vm.set_own_property_label(prototype, "0", &Label::Secret)
+            .unwrap();
+        vm.set_own_property_label(prototype, "1", &Label::Confidential)
+            .unwrap();
+        let array = vm.alloc_array_with_prototype(Some(prototype)).unwrap();
+        vm.set_object_property(array, "0".into(), Value::Undefined)
+            .unwrap();
+        vm.set_object_property(array, "01".into(), Value::Int(13))
+            .unwrap();
+        vm.set_object_property(array, "4294967295".into(), Value::Int(17))
+            .unwrap();
+        vm.set_own_property_label(array, "4294967295", &Label::Secret)
+            .unwrap();
+        assert_eq!(
+            vm.own_array_element(array, 0),
+            Some((&Value::Undefined, &Label::Public))
+        );
+        assert_eq!(
+            vm.array_index_value(array, 0).unwrap(),
+            Some(Value::Undefined)
+        );
+        assert_eq!(vm.array_element_label(array, 0), Label::Public);
+        assert!(vm.own_array_element(array, 1).is_none());
+        assert_eq!(vm.array_index_value(array, 1).unwrap(), Some(Value::Int(5)));
+        assert_eq!(vm.array_element_label(array, 1), Label::Confidential);
+        let named = u32::MAX as usize;
+        assert!(vm.own_array_element(array, named).is_none());
+        assert_eq!(
+            vm.array_index_value(array, named).unwrap(),
+            Some(Value::Int(17))
+        );
+        assert_eq!(vm.array_element_label(array, named), Label::Secret);
+        assert_eq!(vm.native_hole_reads.get(), 0);
+        assert_eq!(vm.array_index_value(array, 2).unwrap(), None);
+        assert_eq!(vm.native_hole_reads.get(), 1);
+        // A fresh lookup after a read must see the latest selection.
+        vm.set_object_property(array, "1".into(), Value::Int(7))
+            .unwrap();
+        vm.set_own_property_label(array, "1", &Label::Internal)
+            .unwrap();
+        assert_eq!(vm.array_element_label(array, 1), Label::Internal);
+        assert_eq!(vm.array_index_value(array, 1).unwrap(), Some(Value::Int(7)));
+        assert_eq!(vm.native_hole_reads.get(), 1);
+    }
+
+    #[test]
+    fn array_numeric_index_matches_descriptor_observations_and_budget() {
+        let observe = |numeric: bool, index: usize, budget: u64| {
+            let mut vm = core();
+            let array = vm
+                .alloc_array_from_values(&[Value::Int(8), Value::Int(9)])
+                .unwrap();
+            vm.join_object_mutation_label(
+                array,
+                &Label::Custom {
+                    name: "source shape".into(),
+                    level: 2,
+                },
+            )
+            .unwrap();
+            vm.set_own_property_label(array, "1", &Label::TopSecret)
+                .unwrap();
+            vm.active_inline_callback_context_label = Some(Label::Public);
+            vm.config.instruction_budget = budget;
+            let result = if numeric {
+                vm.array_reduction_element(None, array, index, false)
+            } else {
+                let key = RuntimePropertyKey::String(JsString::from(index.to_string()));
+                vm.reflect_observe_selected_property(array, &key)
+                    .and_then(|()| vm.array_loop_element(None, array, index, false))
+                    .and_then(|value| {
+                        vm.observe_scoped_callback_result()?;
+                        Ok(value)
+                    })
+            };
+            assert_eq!(
+                vm.estimated_memory_bytes(),
+                vm.recompute_estimated_memory_bytes()
+            );
+            (
+                result,
+                vm.instructions_executed,
+                vm.native_hole_reads.get(),
+                vm.estimated_memory_bytes(),
+                vm.active_inline_callback_context_label.clone(),
+            )
+        };
+        for index in 0..3 {
+            for budget in 0..=5 {
+                let actual = observe(true, index, budget);
+                assert_eq!(
+                    actual,
+                    observe(false, index, budget),
+                    "index {index}, budget {budget}"
+                );
+                if budget == 0 {
+                    assert!(matches!(
+                        actual.0,
+                        Err(InterpreterError::BudgetExhausted { .. })
+                    ));
+                } else if index == 0 {
+                    assert_eq!(actual.0, Ok(Some(Value::Int(8))));
+                    assert_eq!((actual.1, actual.2), (1, 0));
+                    assert!(matches!(actual.4, Some(Label::Custom { .. })));
+                }
+            }
+        }
     }
 
     #[test]

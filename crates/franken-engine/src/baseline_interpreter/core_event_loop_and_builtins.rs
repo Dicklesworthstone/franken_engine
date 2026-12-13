@@ -8566,9 +8566,8 @@ impl InterpreterCore {
         })?;
         // The element's stored label (and the array's own) is the callback's
         // context label, so an aliased sink inside the callback sees it.
-        let element_key = RuntimePropertyKey::String(JsString::from(element_index.to_string()));
         let element_label = self
-            .runtime_property_label(array_id, &element_key)
+            .array_element_label(array_id, element_index)
             .join(
                 self.object_mutation_labels
                     .get(&array_id)
@@ -8815,11 +8814,50 @@ impl InterpreterCore {
         })
     }
 
+    /// The same own slot as the decimal key, before accessor resolution.
+    /// A typed array may have shrunk and a proxy may interpose. Leave those,
+    /// holes and non-index keys (including 2^32 - 1) to ordinary lookup.
+    #[inline]
+    pub(super) fn own_array_element(
+        &self,
+        array_id: ObjectId,
+        index: usize,
+    ) -> Option<(&Value, &Label)> {
+        let index = u32::try_from(index).ok()?;
+        let object = self.heap.get(array_id.0 as usize)?;
+        if index == u32::MAX
+            || object.typed_array.is_some()
+            || object.brand() == Some(PROXY_TYPE_TAG)
+        {
+            return None;
+        }
+        let value = object.properties.get_index(index)?;
+        let label = object
+            .property_labels()
+            .and_then(|labels| labels.get_index(index))
+            .unwrap_or(&Label::Public);
+        Some((value, label))
+    }
+
+    /// Re-select after [[Get]]. A getter can delete its own descriptor,
+    /// expose a prototype value or change the label in the meantime.
+    #[inline]
+    pub(super) fn array_element_label(&self, array_id: ObjectId, index: usize) -> Label {
+        if let Some((_, label)) = self.own_array_element(array_id, index) {
+            return label.clone();
+        }
+        let key = RuntimePropertyKey::String(JsString::from(index.to_string()));
+        self.runtime_property_label(array_id, &key)
+    }
+
     pub(super) fn array_index_value(
         &self,
         array_id: ObjectId,
         element_index: usize,
     ) -> Result<Option<Value>, InterpreterError> {
+        if let Some((value, _)) = self.own_array_element(array_id, element_index) {
+            return Ok(Some(value.clone()));
+        }
         let key = element_index.to_string();
         if let Some(value) = self.typed_array_indexed_get_property(array_id, &key)? {
             // A typed array element is never undefined: undefined is an index

@@ -2925,6 +2925,168 @@ The calculator alone does not produce this signed measurement evidence.
 
 ---
 
+## Inside a compact call frame
+
+Consider a recursive function whose arguments and intermediate results
+are small numbers. Every call needs space for its live values. Carrying
+the full Rust representation of every possible JavaScript value through
+those calls makes a numeric loop pay for cases it never encounters.
+
+FrankenEngine's [compact interpreter](crates/franken-engine/src/baseline_interpreter/compact_fast_paths.rs)
+can run eligible calls on a reusable, contiguous stack of eight-byte
+slots. Frame metadata records the caller's stack position, the destination
+in the ordinary register file and the width of the frame. A run of 256
+slots occupies 2,048 bytes of value storage. The frame descriptors,
+capacity held in reserve, labels and referenced heap objects cost extra.
+
+### How eight bytes can represent a number or a reference
+
+[`TaggedVal`](crates/franken-engine/src/baseline_interpreter/tagged_val.rs)
+uses a technique called NaN boxing. IEEE 754 has many bit patterns for
+a floating-point NaN. The numeric constructor chooses one canonical NaN,
+`0x7FF8_0000_0000_0000`, leaving a range of other patterns available to
+identify non-floating values. Ordinary finite doubles, infinities and
+signed zeros can retain their floating-point representation.
+
+| High 16 bits | Interpretation | Example |
+|---|---|---|
+| Below `0xFFF8` | Floating-point encoding for values admitted by the constructor | Negative zero has bits `0x8000_0000_0000_0000` |
+| `0xFFF8` | A 16-bit subtag and a 32-bit payload | The small integer 42 is `0xFFF8_0000_0000_002A` |
+| `0xFFF9` through `0xFFFF` | Zero to six ASCII bytes, with length in the prefix | The two-byte string `OK` is `0xFFFB_0000_0000_4B4F` |
+
+For `OK`, subtracting `0xFFF9` from `0xFFFB` gives length two. Reading
+the payload from its least significant byte gives `0x4F` then `0x4B`.
+Encoding the length separately also distinguishes an empty string from
+a string containing a zero byte.
+
+The subtag distinguishes an object index from a function index with the
+same numeric payload. Storing an index lets the interpreter look up the
+value through the appropriate Rust data structure without packing a
+machine pointer into the word. The general conversion can use an arena
+for longer strings and a side table for values such as accessors.
+
+There is a stricter condition for entering a fast call. The scalar
+conversion must be able to carry the argument through the call and back.
+It declines strings, BigInts and accessors on that path, even though the
+general encoding has ways to store them. It also declines an incoming
+floating-point NaN with a noncanonical payload when preserving that
+payload matters. Use the projected JavaScript value for evidence. Raw
+stack words can contain indices meaningful only inside one interpreter.
+
+### Two arithmetic mistakes a final sum can expose
+
+A signed 32-bit integer can hold 2,147,483,647. Adding one must yield
+2,147,483,648, which a double represents exactly. The numeric helper
+tries checked integer addition and promotes on overflow. A second edge
+case occurs when a negative number is multiplied by zero. Returning an
+integer zero would lose the sign. JavaScript makes the difference visible
+through the reciprocal.
+
+This probe crosses the integer boundary, then adds seven only if negative
+zero survived. Run it from the repository root with Bash, `jq` and Python 3.
+
+```bash
+set -euo pipefail
+probe="$(mktemp -d)"
+printf 'Probe directory %s\n' "$probe"
+cat >> "$probe/numbers.js" <<'JS'
+function step(x, n) {
+  if (n === 0) return x;
+  return step(x + 1, n - 1);
+}
+function timesZero(x) { return x * 0; }
+const big = step(2147483646, 2);
+const sign = 1 / timesZero(-1);
+big + (sign === -Infinity ? 7 : 0);
+JS
+
+./target/release/frankenctl run --input "$probe/numbers.js" --extension-id numeric-probe \
+  --out "$probe/default.json" | jq '{execution_value, instructions_executed}'
+./target/release/frankenctl run --input "$probe/numbers.js" --extension-id numeric-probe \
+  --safe-mode --out "$probe/safe.json" | jq '{execution_value, instructions_executed}'
+
+python3 - "$probe" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+def observation(path):
+    try:
+        report = json.loads(path.read_bytes())
+    except (OSError, ValueError) as error:
+        raise SystemExit(f"cannot read {path.name} ({error})") from error
+    transcript = report["replay_input"]["randomness_transcript"]
+    witness = transcript["deterministic_witness"]
+    steps = report["instructions_executed"]
+    if report["execution_value"] != "2147483655":
+        raise SystemExit(f"unexpected arithmetic in {path.name}")
+    if type(steps) is not int or steps <= 0 or type(witness["digest"]) is not int:
+        raise SystemExit(f"incomplete execution record in {path.name}")
+    return steps, witness
+
+root = Path(sys.argv[1])
+normal = observation(root / "default.json")
+safe = observation(root / "safe.json")
+if normal != safe:
+    raise SystemExit("instruction count or deterministic witness differs")
+print(normal)
+PY
+```
+
+The expected value is `2147483655`. A value of `2147483648` means the
+addition reached the right magnitude but the reciprocal test failed.
+The comparison also reads the deterministic witness as an integer.
+Converting a 64-bit digest to a double can discard low bits and hide a
+difference. The test deliberately leaves the absolute instruction count
+open so that it compares the two executions of the same build.
+
+Matching these observations is a useful semantic check. It cannot tell
+you which internal optimization ran. A short function may execute in
+the ordinary interpreter in both modes. The [stack integration tests](crates/franken-engine/tests/taggedval_stack_e2e.rs)
+also exercise recursive calls, closures, exceptions, dynamic labels and
+stack limits.
+
+### How a call returns to the ordinary interpreter
+
+The fast path needs a place to stop as much as it needs a way to enter.
+Pending exceptions, non-public register labels, cancellation and hooks
+that require instruction-by-instruction observation can prevent entry.
+A budgeted call hook can specify how many neutral calls remain before
+the next sample. The interpreter counts the calls it consumes and
+returns control at the sampling boundary. A hook that allows no such
+batching can require observation of each call.
+
+If execution must leave midway through recursion, restarting from the
+outermost call would duplicate work and alter the instruction budget.
+Instead, the interpreter converts live slots back into their physical
+register ranges, reconstructs the pending call frames and resumes at the
+saved instruction position. It clears the compact stack for reuse.
+This is why a comparison should include the execution count and witness
+as well as the final number.
+
+### Where information-flow labels live
+
+Each register has a bit in a separate array of 64-bit words. A clear
+bit means `Public`. A set bit identifies a register whose full label
+lives in a sparse ordered map. The label therefore stays independent of
+the payload. Two registers can contain the same integer and carry
+different restrictions.
+
+For register `i`, the word index is `i >> 6` and the bit index is
+`i & 63`. Registers 63 and 64 sit in different words. Clearing a frame
+that covers exactly those two slots must leave registers 62 and 65
+untouched. Masking the first and last words protects the neighboring
+frames. The sparse map retains the actual labels for the remaining set
+bits.
+
+When the sparse map is empty, the interpreter can answer the all-public
+question in constant time. Otherwise a range check can inspect one word
+per 64 slots, plus the partially covered endpoints. A frame with 1,024
+registers needs 16 words, or 128 bytes, for those bits before accounting
+for the map and its entries.
+
+---
+
 ## Reviewing a package before granting it authority
 
 A library supplies the title shown above a report. One version ships the
@@ -3274,6 +3436,7 @@ order can change the bytes this example reconstructs.
 ```bash
 python3 - "$review" <<'PY'
 import hashlib
+import hmac
 import json
 from pathlib import Path
 import sys
@@ -3284,25 +3447,32 @@ bundle = root / "diff"
 def digest(data):
     return hashlib.sha256(data).hexdigest()
 
+def load(name):
+    try:
+        return json.loads((bundle / name).read_bytes())
+    except (OSError, ValueError) as error:
+        raise SystemExit(f"cannot read {name} ({error})") from error
+
 def verify(report, label):
     body = dict(report, report_sha256="")
     encoded = json.dumps(body, separators=(",", ":"), ensure_ascii=False).encode()
-    if digest(encoded) != report["report_sha256"]:
+    if not hmac.compare_digest(digest(encoded), report["report_sha256"]):
         raise SystemExit(f"report digest mismatch for {label}")
 
-diff = json.loads((bundle / "behavior_diff_report.json").read_bytes())
+diff = load("behavior_diff_report.json")
 verify(diff, "diff")
 for side, name in (("before", "base"), ("after", "candidate")):
-    intake = json.loads((bundle / f"{side}_intake_report.json").read_bytes())
+    intake = load(f"{side}_intake_report.json")
     verify(intake, side)
-    if intake["report_sha256"] != diff[side]["report_sha256"]:
+    if not hmac.compare_digest(intake["report_sha256"], diff[side]["report_sha256"]):
         raise SystemExit(f"wrong intake report for {side}")
     modules = {item["path"]: item["analysis"] for item in intake["modules"]}
     if len(intake["modules"]) != 2 or set(modules) != {"index.js", "label.js"}:
         raise SystemExit(f"unexpected module inventory for {side}")
     for path, analysis in modules.items():
         verify(analysis, path)
-        if digest((root / name / path).read_bytes()) != analysis["source_sha256"]:
+        actual = digest((root / name / path).read_bytes())
+        if not hmac.compare_digest(actual, analysis["source_sha256"]):
             raise SystemExit(f"source digest mismatch for {name}/{path}")
     print(side, name, sorted(modules))
 PY

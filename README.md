@@ -2116,6 +2116,20 @@ Three additional discipline layers:
 
 Today, hot-path workloads are real (`scripts/run_real_hot_path_proof.sh smoke` emits genuine `real_runtime_hot_paths` artifacts under rch). `FE-CLAIM-010` remains **TARGETED**: the preserved June bundle is a dirty-worktree, unweighted, asymmetric-lifecycle historical observation whose lock reproduces correctness rather than timings; it is not the plan's weighted denominator proof.
 
+`frankenctl benchmark verify` checks the calculator's result, including a
+correctly scored loss. For a publication decision, run
+`FE_CLAIM_010_SCORE_PATH=/path/to/score.json ./scripts/run_fe_claim_010_promotion_gate.sh ci`.
+Keep the original input, score and sibling `score.bundle` together. Use the same
+environment with `verify <promotion_decision.json>` to recompute the decision.
+The gate checks the [15 required workloads](docs/extension_heavy_workload_matrix_v1.json)
+and [expected behavior](docs/extension_heavy_golden_outputs_v1.json) on both baselines.
+Its [verifier](scripts/verify_section14_score.py) also requires the original
+`section_14` measurements and an independently trusted Ed25519 public key
+(`FE_CLAIM_010_PUBLIC_KEY_HEX`, with Python `cryptography`). The detached
+`repro.lock.sig` covers the bytes `FE-CLAIM-010/v1` followed by a zero byte and
+the raw SHA-256 digests of the lock and the original input, in that order.
+The calculator alone does not produce this signed measurement evidence.
+
 The benchmark surface is split across three categories:
 
 - `benchmarks/macro/`: full-program workloads.

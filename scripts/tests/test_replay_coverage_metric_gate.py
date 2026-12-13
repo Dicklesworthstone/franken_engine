@@ -80,6 +80,57 @@ class Coverage(unittest.TestCase):
     def test_old_fixture_cannot_certify_itself(self):
         self.verify(FIXTURE, {ALLOW, DENY, ESCALATE})
 
+    def test_pinned_inventory_with_ambiguous_json_has_no_coverage(self):
+        inv = self.capture()
+        original = inv.read_text()
+        for field in ("decisions", "decision_kind"):
+            with self.subTest(field=field):
+                variant = inv.with_name(f"ambiguous-{field}.json")
+                # Last-key-wins parsers see exactly the original inventory.
+                key = json.dumps(field) + ":"
+                self.assertIn(key, original)
+                variant.write_text(original.replace(key, key + " null, " + key, 1))
+                events = self.verify(variant, {ALLOW, DENY, ESCALATE})
+                self.assertEqual({e["reason"] for e in events}, {"duplicate_json_key"})
+
+    def test_authenticated_denial_with_extra_authority_is_a_different_case(self):
+        inv = self.capture()
+        data = json.loads(inv.read_bytes())
+        row = next(r for r in data["decisions"] if r["decision_id"] == DENY)
+        work = inv.parent / DENY
+        manifest = json.loads((work / "manifest.json").read_bytes())
+        manifest["tool_grants"].append({"tool_name": "fs_read", "capability_tag": "fs_read"})
+        (work / "broader.json").write_text(json.dumps(manifest))
+        for role in ("trace", "trust", "report"):
+            (work / f"{role}.json").rename(work / f"original-{role}.json")
+        # Produce a genuine signature and report for the same denied write.
+        proc = subprocess.run(
+            [BINARY, "agent-sandbox", "--manifest", "broader.json", "--input", "in.js",
+             "--out", "trace.json", "--emit-evidence-trust", "trust.json"],
+            cwd=work, capture_output=True, timeout=30,
+        )
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertFalse((work / "second.txt").exists())
+        pin = snapshot_pin(json.loads((work / "trust.json").read_bytes()))
+        replay = subprocess.check_output(
+            [BINARY, "replay", "run", "--trace", "trace.json", "--mode", "strict",
+             "--trust-snapshot", "trust.json", "--expected-trust-digest", pin],
+            cwd=work, timeout=30,
+        )
+        report = json.loads(replay)
+        self.assertTrue(report["evidence_authenticated"])
+        self.assertTrue(report["failed_execution_content_match"])
+        (work / "report.json").write_bytes(replay)
+        row["replay_command"] = row["replay_command"].replace(row["trust_digest"], pin)
+        row["trust_digest"] = pin
+        row["actual_hash"] = row["expected_hash"] = "sha256:" + digest(work / "trace.json")
+        row["trust_hash"] = "sha256:" + digest(work / "trust.json")
+        row["replay_report_hash"] = "sha256:" + digest(work / "report.json")
+        variant = inv.with_name("broader.json")
+        variant.write_text(json.dumps(data))
+        events = self.verify(variant, {DENY})
+        self.assertEqual(events[1]["reason"], "sandbox_authority_mismatch")
+
     def test_imported_bytes_on_success_and_terminal_replay(self):
         for ext in ("cjs", "mjs"):
             for terminal in (False, True):

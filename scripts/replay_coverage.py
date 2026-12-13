@@ -28,6 +28,12 @@ def digest(data):
     return "sha256:" + sha256(data).hexdigest()
 
 
+def unique_fields(pairs):
+    fields = dict(pairs)
+    require(len(fields) == len(pairs), "duplicate_json_key")
+    return fields
+
+
 def snapshot_pin(snapshot):
     # Same domain and length framing as EvidenceTrustSnapshot::digest. The
     # trusted producer emits this snapshot separately from the replay input.
@@ -36,21 +42,31 @@ def snapshot_pin(snapshot):
     return sha256(domain + len(payload).to_bytes(8, "big") + payload).hexdigest()
 
 
-def capture(binary, directory, name):
-    kind, expected_exit, source = CASES[name]
-    directory.mkdir()
+def case_manifest(name, directory):
+    # Include the serialized defaults so verification can compare the entire
+    # recorded manifest without trusting the producer's loose input files.
+    kind = CASES[name][0]
     grants = ["builtin"]
     manifest = {
         "schema_version": "franken-engine.agent-sandbox-manifest.v1",
         "agent_id": name,
         "trust_level": "suspicious" if kind == "escalate" else "trusted",
+        "denied_capability_tags": [],
+        "acknowledge_unfiltered_network": False,
     }
     if kind == "allow":
         grants.append("fs_read")
         manifest["host_io_root"] = str(directory)
-        (directory / "message.txt").write_bytes(b"hello")
     manifest["tool_grants"] = [{"tool_name": g, "capability_tag": g} for g in grants]
-    (directory / "manifest.json").write_text(json.dumps(manifest))
+    return manifest
+
+
+def capture(binary, directory, name):
+    kind, expected_exit, source = CASES[name]
+    directory.mkdir()
+    if kind == "allow":
+        (directory / "message.txt").write_bytes(b"hello")
+    (directory / "manifest.json").write_text(json.dumps(case_manifest(name, directory)))
     (directory / "in.js").write_text(source)
     proc = subprocess.run(
         [binary, "agent-sandbox", "--manifest", "manifest.json", "--input", "in.js",
@@ -61,7 +77,7 @@ def capture(binary, directory, name):
     require(not (directory / "second.txt").exists(), "unexpected_host_write")
 
 
-def check_outcome(trace, name, epoch):
+def check_outcome(trace, name, epoch, directory):
     kind, _, source = CASES[name]
     run = trace if kind == "deny" else trace["replay"]
     chain = run["committed_evidence_chain" if kind == "deny" else "evidence_chain_artifact"]
@@ -70,8 +86,14 @@ def check_outcome(trace, name, epoch):
     info = entry["metadata"]
     action = entry["chosen_action"]["action_name"]
     inputs = run["replay_input"]
+    manifest = case_manifest(name, directory)
+    require(json.dumps(inputs["agent_sandbox_manifest"], sort_keys=True)
+            == json.dumps(manifest, sort_keys=True)
+            and inputs["parse_goal"] == "script"
+            and sorted(inputs["capabilities"]) == sorted(g["capability_tag"] for g in manifest["tool_grants"]),
+            "sandbox_authority_mismatch")
     require(inputs["extension_id"] == name == info["extension_id"]
-            and inputs["source"] == source and inputs["agent_sandbox_manifest"]["agent_id"] == name
+            and inputs["source"] == source
             and run["trace_id"] == entry["trace_id"] and inputs["policy_id"] == entry["policy_id"]
             and inputs["policy_epoch"] == entry["epoch_id"] == epoch, "decision_identity_mismatch")
     if kind == "allow":
@@ -116,14 +138,14 @@ def replay(args, name, expected=None):
             row[field] = digest(artifacts[role])
             if expected is not None:
                 require(expected.get(field) == row[field], role + "_hash_mismatch")
-        trust = json.loads(artifacts["trust"])
+        trust = json.loads(artifacts["trust"], object_pairs_hook=unique_fields)
         pin = snapshot_pin(trust)
         identity, = trust["identities"]
         require(trust["current_epoch"] == identity["key_provenance"]["activation_epoch"],
                 "stale_key_epoch")
-        trace = json.loads(artifacts["trace"])
+        trace = json.loads(artifacts["trace"], object_pairs_hook=unique_fields)
         require(trace["evidence_trust_snapshot_digest"] == pin, "producer_pin_mismatch")
-        entry = check_outcome(trace, name, trust["current_epoch"])
+        entry = check_outcome(trace, name, trust["current_epoch"], directory)
         row.update(trace_id=entry["trace_id"], signed_decision_id=entry["decision_id"],
                    policy_id=entry["policy_id"], trust_digest=pin)
         if args.negative and kind == "allow":
@@ -134,7 +156,7 @@ def replay(args, name, expected=None):
         result = subprocess.run(command, cwd=directory, stdout=subprocess.PIPE, timeout=30)
         row["replay_exit_code"] = result.returncode
         require(result.returncode == 0, "strict_replay_failed")
-        report = json.loads(result.stdout)
+        report = json.loads(result.stdout, object_pairs_hook=unique_fields)
         content = "failed_execution_content_match" if kind == "deny" else "unsigned_execution_content_match"
         require(report["mode"] == "strict" and report["replay_kind"] == "reexecution"
                 and report["session_id"] == entry["trace_id"]
@@ -172,6 +194,20 @@ def replay(args, name, expected=None):
     return row
 
 
+def verified_rows(data, pin, header):
+    require(pin and sha256(data).hexdigest() == pin, "inventory_pin_mismatch")
+    inventory = json.loads(data, object_pairs_hook=unique_fields)
+    require(isinstance(inventory, dict), "inventory_origin_mismatch")
+    rows = inventory.pop("decisions", None)
+    require(inventory == header, "inventory_origin_mismatch")
+    require(isinstance(rows, list) and len(rows) == len(CASES)
+            and all(isinstance(row, dict) and isinstance(row.get("decision_id"), str)
+                    for row in rows), "inventory_case_mismatch")
+    by_id = {row["decision_id"]: row for row in rows}
+    require(by_id.keys() == CASES.keys(), "inventory_case_mismatch")
+    return by_id
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
@@ -194,25 +230,19 @@ def main():
         print(sha256(data).hexdigest())
         return
 
-    data = args.inventory.read_bytes()
-    inventory = json.loads(data)
-    rows = inventory.pop("decisions")
-    reason = None
-    if not args.verify or sha256(data).hexdigest() != args.verify:
-        reason = "inventory_pin_mismatch"
-    elif inventory != header:
-        reason = "inventory_origin_mismatch"
-    elif sorted(row["decision_id"] for row in rows) != sorted(CASES):
-        reason = "inventory_case_mismatch"
-    if reason:
-        print(reason, file=sys.stderr)
-    for name, (kind, _, _) in CASES.items():
-        if reason:
-            row = dict(decision_id=name, decision_kind=kind, security_critical=True,
-                       replay_verified=False, verification_status="failed", verification_error=reason)
-        else:
-            row = replay(args, name, next(r for r in rows if r["decision_id"] == name))
-        print(json.dumps(row))
+    try:
+        rows = verified_rows(args.inventory.read_bytes(), args.verify, header)
+    except ValueError as error:
+        # An ambiguous inventory invalidates all three cases. Preserve the
+        # fixed denominator even when no individual row can be trusted.
+        print(error, file=sys.stderr)
+        for name, (kind, _, _) in CASES.items():
+            print(json.dumps(dict(decision_id=name, decision_kind=kind, security_critical=True,
+                                  replay_verified=False, verification_status="failed",
+                                  verification_error=str(error))))
+        return
+    for name in CASES:
+        print(json.dumps(replay(args, name, rows[name])))
 
 
 if __name__ == "__main__":

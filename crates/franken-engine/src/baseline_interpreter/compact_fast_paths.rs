@@ -3029,6 +3029,26 @@ impl InterpreterCore {
                 .is_none_or(|label| matches!(label, Label::Public))
     }
 
+    /// Receiver of the already-running activation at a loop header. Only an
+    /// initialized, public object is stable here. A derived binding may be
+    /// shared with an arrow or still be awaiting super(), so dispatch must
+    /// resolve it through current_this_binding and check initialization.
+    #[inline]
+    fn quantum_outer_receiver(&self) -> Option<ObjectId> {
+        let frame = self.call_stack.last()?;
+        if frame.derived_constructor
+            || !frame.this_initialized
+            || !matches!(frame.this_label, Label::Public)
+            || self.call_stack.top_derived_this_binding().is_some()
+        {
+            return None;
+        }
+        match frame.this_value {
+            Value::Object(receiver) => Some(receiver),
+            _ => None,
+        }
+    }
+
     /// Hoisted Tarjan SCC fast loop quantum executor.
     ///
     /// Executes up to 4096 verified single-entry acyclic-body loop iterations
@@ -3207,6 +3227,7 @@ impl InterpreterCore {
 
         // Flat register-window fast call stack for verified fast-callable callees.
         let mut fast_frames: Vec<FastFrame> = Vec::new();
+        let outer_receiver = self.quantum_outer_receiver();
         let mut active_closure_id: Option<u32> = None;
         let mut cur_scope_depth = base_scope_depth;
         // Hoisted per-table invariant bitmask: no FastOpcode inserts into any
@@ -4427,13 +4448,16 @@ impl InterpreterCore {
                     if dst >= frame_limit {
                         break;
                     }
-                    let Some(frame) = fast_frames.last() else {
-                        break;
-                    };
-                    match frame.this_object {
-                        Some(oid) => write_object_reg!(dst, oid),
-                        None => {
+                    // A nested bare call has its own undefined this. Only
+                    // the outer activation can use the loop entry receiver.
+                    match fast_frames.last().map(|frame| frame.this_object) {
+                        Some(None) => {
                             write_static_variant!(dst, Value::Undefined, FastScalar::Undefined)
+                        }
+                        Some(Some(oid)) => write_object_reg!(dst, oid),
+                        None => {
+                            let Some(oid) = outer_receiver else { break };
+                            write_object_reg!(dst, oid);
                         }
                     }
                     exec_ticks += 1;
@@ -9290,6 +9314,51 @@ mod tests {
     }
 
     #[test]
+    fn fast_method_loop_loads_the_current_receiver_and_respects_nested_this() {
+        assert_fast_matches_tier_r(
+            r#"
+            function bare() { "use strict"; return this; }
+            class Counter {
+                constructor() { this.x = 1; }
+                go(other) {
+                    let sum = 0;
+                    for (let i=0; i<200; i++) {
+                        this.x = this.x + 1;
+                        sum = sum + this.x + other.read();
+                        if (bare() !== undefined) throw i;
+                    }
+                    return sum;
+                }
+            }
+            new Counter().go({x: 2, read() { return this.x; }});
+            "#,
+            Value::Int(20_700),
+            1_000_000,
+        );
+        assert_fast_matches_tier_r(
+            r#"
+            class Base { constructor() { this.x = 2; } }
+            class Child extends Base {
+                constructor() {
+                    const read = () => {
+                        let sum = 0;
+                        for (let i = 0; i < 80; i++) sum = sum + this.x;
+                        return sum;
+                    };
+                    let rejected = 0;
+                    try { read(); } catch (e) { if (e instanceof ReferenceError) rejected = 1; }
+                    super();
+                    this.x = read() + rejected;
+                }
+            }
+            new Child().x;
+            "#,
+            Value::Int(161),
+            1_000_000,
+        );
+    }
+
+    #[test]
     fn fast_method_public_home_admits_loops_and_direct_calls_only_at_neutral_boundaries() {
         use super::{FastOpcode, Label};
         use crate::baseline_interpreter::InterpreterError;
@@ -9339,6 +9408,11 @@ mod tests {
                     + 1;
             }
             let entry = (core.ip, core.instructions_executed, core.seed_epoch);
+            assert!(core.quantum_outer_receiver().is_some());
+            core.call_stack.last_mut().unwrap().this_label = Label::Secret;
+            assert!(core.quantum_outer_receiver().is_none());
+            core.call_stack.last_mut().unwrap().this_label = Label::Public;
+            assert!(core.quantum_outer_receiver().is_some());
             let admit = |core: &mut InterpreterCore| {
                 if at_call {
                     core.execute_hoisted_fast_call_quantum(&module, &program, &mut None)

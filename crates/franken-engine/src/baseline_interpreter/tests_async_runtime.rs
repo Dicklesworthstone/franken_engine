@@ -13366,11 +13366,18 @@ fn register_bytes_cache_follows_writes_and_isolated_callbacks() {
             .all(|value| *value == Value::Undefined)
     );
     assert_eq!(core.register_labels.len(), caller_label_count);
+    // Both halves of a reused register file must be clear. A stale taint
+    // bit without its sparse label can still decode as Public.
+    assert_eq!(core.register_labels.tainted_count(), 0);
     assert!(
         core.register_labels
+            .taint_words()
             .iter()
-            .all(|label| *label == Label::Public)
+            .all(|word| *word == 0)
     );
+    for index in 0..caller_label_count {
+        assert_eq!(core.register_labels.get(index), Some(&Label::Public));
+    }
     assert_eq!(core.registers_memory_bytes(), 0);
     assert_eq!(walk(&core), 0);
 

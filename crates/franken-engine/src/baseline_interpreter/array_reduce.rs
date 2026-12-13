@@ -93,7 +93,7 @@ impl InterpreterCore {
         module: Option<&Ir3Module>,
         callee: Value,
         receiver: Value,
-        arguments: Vec<Value>,
+        arguments: [Value; 4],
     ) -> Result<Value, InterpreterError> {
         // The active reduction context labels callback inputs. Preserve the
         // independently returned label too: captured cells need not appear
@@ -916,6 +916,54 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn array_callback_fixed_arguments_survive_labeled_fallback_and_refusal() {
+        for selected in 0..3 {
+            let module = reduction_module(
+                false,
+                false,
+                true,
+                vec![Ir3Instruction::Return { value: selected }],
+            );
+            let mut vm = core();
+            let array = vm
+                .alloc_array_from_values(&[Value::Int(0), Value::str("second")])
+                .unwrap();
+            vm.set_own_property_label(array, "1", &Label::Secret)
+                .unwrap();
+            let invoke = |vm: &mut InterpreterCore| {
+                vm.invoke_labeled_array_callback(
+                    Some(&module),
+                    &Value::Function(0),
+                    Value::Undefined,
+                    Value::str("second"),
+                    1,
+                    array,
+                )
+            };
+            let initial = vm.config.instruction_budget;
+            vm.config.instruction_budget = 0;
+            assert!(matches!(
+                invoke(&mut vm),
+                Err(InterpreterError::BudgetExhausted { .. })
+            ));
+            assert!(vm.gc_nested_request.is_none());
+            assert!(vm.active_inline_callback_context_label.is_none());
+            vm.config.instruction_budget = initial;
+            let (result, label) = invoke(&mut vm).expect("labeled callback");
+            let arguments = [Value::str("second"), Value::Int(1), Value::Object(array)];
+            assert_eq!(result, arguments[selected as usize]);
+            assert_eq!(label, Label::Secret);
+            assert_eq!(vm.pending_hostcall_result_label, Some(Label::Secret));
+            assert!(vm.gc_nested_request.is_none());
+            assert!(vm.active_inline_callback_context_label.is_none());
+            assert_eq!(
+                vm.estimated_memory_bytes(),
+                vm.recompute_estimated_memory_bytes()
+            );
         }
     }
 

@@ -8584,7 +8584,7 @@ impl InterpreterCore {
                 module,
                 callback.clone(),
                 this_arg,
-                vec![element, Value::Int(index), Value::Object(array_id)],
+                [element, Value::Int(index), Value::Object(array_id)],
                 argument_label,
             )
         })?;
@@ -15329,7 +15329,7 @@ impl InterpreterCore {
                     Some(module),
                     callback.clone(),
                     Value::Undefined,
-                    vec![
+                    [
                         accumulator,
                         current_value,
                         Value::Int(element_index),
@@ -15362,7 +15362,7 @@ impl InterpreterCore {
                 Some(module),
                 callback.clone(),
                 Value::Undefined,
-                vec![
+                [
                     accumulator,
                     current_value,
                     Value::Int(element_index),
@@ -15867,13 +15867,13 @@ impl InterpreterCore {
         module: Option<&Ir3Module>,
         callee: Value,
         receiver: Value,
-        arguments: Vec<Value>,
+        arguments: impl AsRef<[Value]> + Into<Vec<Value>>,
         argument_label: Option<Label>,
     ) -> Result<(Value, Label), InterpreterError> {
         self.preflight_inline_method_call_with_argument_label(
             module,
             &callee,
-            arguments.len(),
+            arguments.as_ref().len(),
             argument_label.as_ref(),
         )?;
         self.invoke_inline_method_call_with_argument_label_preflighted(
@@ -15917,7 +15917,7 @@ impl InterpreterCore {
         module: Option<&Ir3Module>,
         callee: Value,
         receiver: Value,
-        arguments: Vec<Value>,
+        arguments: impl AsRef<[Value]> + Into<Vec<Value>>,
         argument_label: Option<Label>,
     ) -> Result<(Value, Label), InterpreterError> {
         // Even an explicitly Public aggregate opens a new observation
@@ -15925,15 +15925,18 @@ impl InterpreterCore {
         if argument_label.is_none()
             && let Some(module) = module
             && let Some(value) =
-                self.try_fast_public_callback(module, &callee, &receiver, &arguments)
+                self.try_fast_public_callback(module, &callee, &receiver, arguments.as_ref())
         {
             return Ok((value, Label::Public));
         }
+        // Array iteration supplies fixed-size argument arrays. Move them
+        // into a vector only when entering an actual nested call. Dynamic
+        // callers already own a Vec and pass it through unchanged.
         self.invoke_inline_method_call_with_labels_preflighted(
             module,
             callee,
             receiver,
-            arguments,
+            arguments.into(),
             argument_label,
             None,
         )

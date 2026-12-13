@@ -61,12 +61,37 @@ INTEGRATION_TARGETS = {
     "FE-CLAIM-025": {"claim_evidence_adversarial_corpus"},
 }
 TEST_BINDING = "franken-engine.cargo-test-selection.v1"
+# The neutral replay contract has additional checks for these three recipes.
+# Preserve them when refreshing the live producer and when verifying the lock.
+SCRIPT_REPLAYS = {
+    "FE-CLAIM-006": ([], ["./scripts/e2e/rgc_capability_typed_compile_time_replay.sh ci"]),
+    "FE-CLAIM-009": (["./scripts/e2e/claim_to_proof_matrix_repro_lock_smoke.sh run"], []),
+    "FE-CLAIM-024": ([], ["./scripts/e2e/sibling_integration_smoke.sh run"]),
+}
 
 
-def required_paths(claim_id: str) -> set[str]:
+def script_recipe(cid: str, command: str) -> list[str]:
+    args = shlex.split(command)
+    if cid == "FE-CLAIM-007" and args and args[0].startswith("FRANKENCTL_BIN="):
+        args.pop(0)
+    if (not args or not re.fullmatch(r"\./scripts/[a-zA-Z0-9_./-]+\.sh", args[0])
+            or ".." in Path(args[0]).parts
+            or not all(re.fullmatch(r"[a-zA-Z0-9_./:-]+", arg) for arg in args)):
+        raise ValueError("unsupported bare script recipe")
+    before, after = SCRIPT_REPLAYS.get(cid, ([], []))
+    return [*before, " ".join(args), *after]
+
+
+def required_paths(claim_id: str, command: str = "") -> set[str]:
     """Include actual consumers even when the previous receipt named only a document."""
     if claim_id not in INTEGRATION_TARGETS:
-        return set()
+        if not command:
+            return set()
+        paths = {step.split()[0].removeprefix("./") for step in script_recipe(claim_id, command)}
+        if claim_id in ("FE-CLAIM-008", "FE-CLAIM-009"):
+            paths.update({"README.md", "docs/claim_to_proof_matrix_v1.json",
+                          "scripts/check_evidence_drift.py", "scripts/lib/proof_artifact_contract.sh"})
+        return paths
     paths = {"Cargo.lock", "Cargo.toml", "rust-toolchain.toml", "crates/franken-engine/Cargo.toml",
              "crates/franken-engine/build.rs", "scripts/reemit_evidence_receipts.py",
              "scripts/check_evidence_drift.py", "scripts/third_party_repro_lock_verifier.sh"}
@@ -134,7 +159,7 @@ def validate_selection(claim_id: str, selection: dict, selected: str | None) -> 
             raise ValueError(f"{target}: exact named test did not pass")
 
 
-def test_binding_error(claim: dict, manifest: dict, lock_path: Path) -> str | None:
+def test_binding_error(claim: dict, manifest: dict, lock_path: Path | bytes) -> str | None:
     """A missing selection or a lock for another build is a material mismatch."""
     cid = claim["claim_id"]
     if cid not in INTEGRATION_TARGETS:
@@ -152,7 +177,7 @@ def test_binding_error(claim: dict, manifest: dict, lock_path: Path) -> str | No
         validate_selection(cid, binding["passed"], selected)
         if not required_paths(cid).issubset(manifest["inputs"]["source_files"]):
             return "receipt omits runtime or test sources"
-        raw = lock_path.read_bytes()
+        raw = lock_path if isinstance(lock_path, bytes) else lock_path.read_bytes()
         if binding["lock_sha256"] != hashlib.sha256(raw).hexdigest():
             return "repro.lock digest differs from the tested recipe"
         lock = json.loads(raw)
@@ -314,11 +339,16 @@ def environment_fingerprint() -> dict:
     }
 
 
-def observed_claims(only: set[str]) -> list[dict]:
-    matrix = json.loads(MATRIX.read_text())
+def observed_claims(only: set[str], matrix_bytes: bytes | None = None) -> list[dict]:
+    matrix = json.loads(matrix_bytes if matrix_bytes is not None else MATRIX.read_bytes())
+    if matrix["schema_version"] != "franken-engine.claim-to-proof-matrix.v1":
+        raise ValueError("unsupported claim matrix")
     claims = [c for c in matrix["claims"] if c.get("allowed_state") == "observed"]
     if only:
         claims = [c for c in claims if c["claim_id"] in only]
+    ids = {c["claim_id"] for c in claims}
+    if len(ids) != len(claims) or (only and ids != only):
+        raise ValueError("missing or duplicate observed claim")
     return claims
 
 
@@ -327,8 +357,13 @@ def source_drift(manifest: dict, claim: dict | None = None) -> dict:
     source_revision = manifest.get("source_revision") or {}
     recorded = source_revision.get("commit") or ""
     covered = (manifest.get("inputs") or {}).get("source_files") or []
+    if not isinstance(covered, list) or any(
+        not isinstance(p, str) or not p or Path(p).is_absolute() or ".." in Path(p).parts
+        for p in covered
+    ):
+        return {"status": "unknown", "reason": "invalid covered paths"}
     if claim:
-        covered = sorted(set(covered) | required_paths(claim["claim_id"]))
+        covered = sorted(set(covered) | required_paths(claim["claim_id"], claim.get("verification_command", "")))
 
     # A receipt produced while its covered paths were modified-but-uncommitted is
     # not attributable to any commit: a third party checking out `recorded` gets
@@ -356,7 +391,7 @@ def source_drift(manifest: dict, claim: dict | None = None) -> dict:
             "reason": "receipt carries no inputs.source_files, so covered code is undeclared",
             "covered_path_count": 0,
         }
-    if not recorded or recorded == "unknown":
+    if not isinstance(recorded, str) or not re.fullmatch(r"[a-f0-9]{40}", recorded):
         return {
             "status": "unknown",
             "reason": "receipt carries no source_revision.commit",
@@ -387,6 +422,17 @@ def source_drift(manifest: dict, claim: dict | None = None) -> dict:
 
     commits = [line for line in out.splitlines() if line.strip()]
     if not commits:
+        code, changed = _run(
+            ["git", "--no-optional-locks", "--literal-pathspecs", "status",
+             "--porcelain", "--untracked-files=all", "--", *covered], timeout=60
+        )
+        if code or any(not (REPO / p).exists() for p in covered):
+            return {"status": "unknown", "reason": "covered sources unavailable",
+                    "recorded_revision": recorded, "covered_path_count": len(covered)}
+        if changed:
+            return {"status": "drifted", "reason": "covered inputs differ from HEAD",
+                    "recorded_revision": recorded, "covered_path_count": len(covered),
+                    "dirty_covered_paths": changed.splitlines()[:10]}
         return {
             "status": "clean",
             "covered_path_count": len(covered),
@@ -489,11 +535,98 @@ def environment_drift(manifest: dict, current: dict) -> dict:
     }
 
 
+def sha256(data: bytes) -> str:
+    return "sha256:" + hashlib.sha256(data).hexdigest()
+
+
+def sealed_hash(record: dict) -> str:
+    payload = {k: v for k, v in record.items() if k != "schema_hash"}
+    return sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode())
+
+
+def check_script_lock(lock: dict, binary: Path | None = None) -> None:
+    """A neutral replay may use a later checkout only if its inputs did not move."""
+    cid = lock["expected_outputs"]["claim_id"]
+    command = lock["commands"]["verification"]
+    recorded = {"source_revision": {"commit": lock["source_commit"]}, "inputs": lock["inputs"]}
+    if (lock["schema_hash"] != sealed_hash(lock)
+            or script_recipe(cid, command) != lock["replay"]["command_sequence"]
+            or not required_paths(cid, command).issubset(lock["inputs"]["source_files"])
+            or source_drift(recorded)["status"] != "clean"):
+        raise ValueError("unverified script recipe, lock or covered source")
+    if cid == "FE-CLAIM-007" and (binary is None or sha256(binary.read_bytes()) != lock["inputs"]["frankenctl_sha256"]):
+        raise ValueError("supply the recorded FRANKENCTL_BIN for the workflow replay")
+
+
+def check_receipt(claim: dict, raw: bytes, lock_bytes: bytes, current: dict) -> dict:
+    """Evaluate the exact bytes selected by the matrix, including historical copies."""
+    manifest = json.loads(raw)
+    if manifest["schema_version"] != "frankenengine.reproducibility.manifest.v1":
+        raise ValueError("unsupported receipt schema")
+    cid = claim["claim_id"]
+    outputs = manifest["outputs"]
+    if (manifest["claim"]["id"] != cid or manifest["claim"]["state"] != "observed"
+            or manifest["schema_hash"] != sealed_hash(manifest)
+            or outputs["verification_result"] != "passed" or outputs["exit_code"] != 0):
+        raise ValueError("receipt identity, result or seal mismatch")
+    src = source_drift(manifest, claim)
+    env = environment_drift(manifest, current)
+    fingerprint = outputs.get("environment_fingerprint") or {}
+    fields = fingerprint.get("fields") or {}
+    if (fingerprint.get("schema_version") != ENVIRONMENT_FINGERPRINT_SCHEMA
+            or any(not current["fields"].get(k) or not fields.get(k) for k in MATERIAL_FIELD_RULES)
+            or fingerprint.get("digest") != sha256(json.dumps(fields, sort_keys=True, separators=(",", ":")).encode())
+            or fingerprint.get("material_digest") != material_digest(fields)):
+        env = {"status": "unknown", "reason": "incomplete or inconsistent environment fingerprint"}
+    lock = json.loads(lock_bytes)
+    problem = test_binding_error(claim, manifest, lock_bytes)
+    if problem:
+        src["test_selection_error"] = problem
+    elif (lock.get("schema_version") != "frankenengine.reproducibility.lock.v1"
+          or lock.get("manifest_id") != manifest["manifest_id"]
+          or lock.get("source_commit") != manifest["source_revision"]["commit"]
+          or lock.get("schema_hash") != sealed_hash(lock)
+          or lock["commands"]["verification"] != claim["verification_command"]
+          or lock["inputs"].get("source_files") != manifest["inputs"]["source_files"]
+          or outputs.get("repro_lock_sha256") != sha256(lock_bytes)):
+        problem = "repro.lock is not bound to this receipt, recipe and revision"
+    elif cid not in INTEGRATION_TARGETS:
+        recipe = script_recipe(cid, claim["verification_command"])
+        if (recipe != script_recipe(cid, outputs["verification_command"])
+                or lock["replay"]["command_sequence"] != recipe
+                or lock["expected_outputs"].get("claim_id") != cid
+                or (cid == "FE-CLAIM-007" and not re.fullmatch("sha256:[0-9a-f]{64}", lock["inputs"].get("frankenctl_sha256", "")))
+                or not required_paths(cid, claim["verification_command"]).issubset(manifest["inputs"]["source_files"])):
+            problem = "executed script or covered paths differ from the replay recipe"
+    if problem:
+        src["reason"] = "; ".join(filter(None, [src.get("reason"), problem]))
+        src["status"] = "drifted"
+    statuses = {src["status"], env["status"]}
+    verdict = "drifted" if "drifted" in statuses else "unknown" if "unknown" in statuses else "clean"
+    return {"source_drift": src, "environment_drift": env, "verdict": verdict}
+
+
+def evaluate_claim(claim: dict, current: dict) -> dict:
+    row = {k: claim.get(k) for k in ("claim_id", "freshness_tier", "owning_bead")}
+    try:
+        # Same path semantics as the gate, which runs at the repository root.
+        base = REPO / claim["artifact_path"]
+        raw = (base / "manifest.json").read_bytes()
+        lock = (base / "repro.lock").read_bytes()
+        row.update(manifest_sha256=sha256(raw), lock_sha256=sha256(lock))
+        row.update(check_receipt(claim, raw, lock, current))
+    except (OSError, KeyError, TypeError, ValueError, AttributeError) as error:
+        unknown = {"status": "unknown", "reason": f"unverifiable receipt: {error}"}
+        row.update(source_drift=unknown, environment_drift=unknown, verdict="unknown")
+    return row
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Compute ADR-0012 §1 source and environment drift per OBSERVED claim."
     )
     parser.add_argument("--json", dest="json_path", default="", help="write the report here")
+    parser.add_argument("--matrix", type=Path, default=MATRIX, help="matrix used by the caller")
     parser.add_argument("--only", default="", help="comma-separated claim ids")
     parser.add_argument(
         "--fail-on-drift",
@@ -506,60 +639,20 @@ def main() -> int:
     only = {s.strip() for s in args.only.split(",") if s.strip()}
 
     try:
-        claims = observed_claims(only)
-    except (OSError, json.JSONDecodeError) as exc:
+        raw = args.matrix.read_bytes()
+        claims = observed_claims(only, raw)
+    except (OSError, KeyError, ValueError, TypeError, AttributeError) as exc:
         print(f"error: could not read the matrix: {exc}", file=sys.stderr)
         return 2
 
+    code, revision = _run(["git", "rev-parse", "--verify", "HEAD"])
     current = environment_fingerprint()
-    results = []
-
-    for claim in claims:
-        claim_id = claim["claim_id"]
-        manifest_path = EVIDENCE_DIR / claim_id / "manifest.json"
-        if not manifest_path.is_file():
-            results.append(
-                {
-                    "claim_id": claim_id,
-                    "freshness_tier": claim.get("freshness_tier"),
-                    "source_drift": {"status": "unknown", "reason": "no receipt manifest"},
-                    "environment_drift": {"status": "unknown", "reason": "no receipt manifest"},
-                    "verdict": "unknown",
-                }
-            )
-            continue
-
-        try:
-            manifest = json.loads(manifest_path.read_text())
-        except (OSError, json.JSONDecodeError) as exc:
-            print(f"error: {claim_id}: unreadable receipt: {exc}", file=sys.stderr)
-            return 2
-
-        src = source_drift(manifest, claim)
-        problem = test_binding_error(claim, manifest, manifest_path.with_name("repro.lock"))
-        if problem:
-            src["test_selection_error"] = problem
-            src["reason"] = "; ".join(filter(None, [src.get("reason"), problem]))
-            src["status"] = "drifted"
-        env = environment_drift(manifest, current)
-        statuses = {src["status"], env["status"]}
-        if "drifted" in statuses:
-            verdict = "drifted"
-        elif "unknown" in statuses:
-            verdict = "unknown"
-        else:
-            verdict = "clean"
-
-        results.append(
-            {
-                "claim_id": claim_id,
-                "freshness_tier": claim.get("freshness_tier"),
-                "owning_bead": claim.get("owning_bead"),
-                "source_drift": src,
-                "environment_drift": env,
-                "verdict": verdict,
-            }
-        )
+    results = [evaluate_claim(claim, current) for claim in claims]
+    if (code or not re.fullmatch(r"[a-f0-9]{40}", revision)
+            or _run(["git", "rev-parse", "--verify", "HEAD"]) != (0, revision)
+            or args.matrix.read_bytes() != raw):
+        print("error: verification revision or matrix unavailable or changed", file=sys.stderr)
+        return 2
 
     counts: dict[str, int] = {}
     for result in results:
@@ -581,6 +674,8 @@ def main() -> int:
         "owning_bead": "bd-performance-conformance-bridge-tu32j.20.18",
         "adr": "docs/adr/ADR-0012-evidence-freshness-model.md",
         "current_environment": current,
+        "revision": revision,
+        "matrix_sha256": sha256(raw),
         "summary": {
             "observed_total": len(results),
             "clean": counts.get("clean", 0),
@@ -594,7 +689,10 @@ def main() -> int:
     if args.json_path:
         out = Path(args.json_path)
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
+        encoded = (json.dumps(report, indent=2, sort_keys=True) + "\n").encode()
+        out.write_bytes(encoded)
+        if not args.quiet:
+            print(f"drift_sha256={sha256(encoded)} revision={revision}")
 
     if not args.quiet:
         summary = report["summary"]
@@ -619,8 +717,7 @@ def main() -> int:
                 continue
             print(f"  {result['claim_id']}: {' '.join(parts)}", file=sys.stderr)
 
-    drifted = report["summary"]["drifted"]
-    return 1 if (args.fail_on_drift and drifted) else 0
+    return 1 if args.fail_on_drift and counts.get("clean", 0) != len(results) else 0
 
 
 if __name__ == "__main__":

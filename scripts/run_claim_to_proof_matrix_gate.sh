@@ -595,6 +595,7 @@ max_authored_freshness_days="$(jq -r '.max_authored_freshness_days // .max_obser
 # tier label -> the window it is allowed to mean, so a row cannot claim "frozen"
 # while carrying 30 days. Absent policy leaves the map empty and the check inert.
 tier_policy_json="$(jq -c '.freshness_tier_policy.tiers // {}' "$matrix_path")"
+matrix_policy="$(jq -r '.policy_id // ""' "$matrix_path")"
 
 # ADR-0012 §1 signals 1 and 2 (BRIDGE-19.18). Staleness is the disjunction of
 # source drift, environment drift, and the time backstop. Only the backstop was
@@ -607,7 +608,7 @@ tier_policy_json="$(jq -c '.freshness_tier_policy.tiers // {}' "$matrix_path")"
 # identical answers.
 drift_report_path="${run_dir}/evidence_drift_report.json"
 drift_available=0
-if python3 scripts/check_evidence_drift.py --json "$drift_report_path" --quiet >/dev/null; then
+if python3 scripts/check_evidence_drift.py --matrix "$matrix_path" --json "$drift_report_path" --quiet; then
   drift_available=1
 else
   # Fail-open on the *reporting* of a new signal is acceptable; fail-open on the
@@ -744,6 +745,14 @@ while IFS= read -r claim; do
       fi
       if [[ "$drift_status" == "drifted" ]]; then
         stale_signals+=("drift:${drift_reason}")
+      elif [[ "$drift_status" != "clean" ]] && {
+        [[ "$matrix_policy" == runtime-charter-claim-language-v1 || "$artifact_path" == docs/evidence/* ]] ||
+          { [[ -f "$artifact_path/manifest.json" ]] &&
+            jq -e 'has("source_revision") or (.schema_version // "" | startswith("frankenengine.reproducibility."))' "$artifact_path/manifest.json" >/dev/null; }
+      }; then
+        # Standalone time-only proof artifacts lack a source recipe. An
+        # execution receipt cannot fall back to that weaker evidence class.
+        stale_signals+=("drift:unverifiable execution receipt")
       fi
 
       if [[ "${#stale_signals[@]}" -gt 0 ]]; then

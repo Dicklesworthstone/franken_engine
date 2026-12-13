@@ -2815,8 +2815,13 @@ The capstone gate is `./scripts/run_dw_conformance_frontier.sh ci` (replay: `./s
 Auditors, security reviewers, and downstream `/dp/franken_node` staging workflows can inspect claim rows, offline proof bundles, and E8 non-use certificate scenarios without mutating repository state or auto-running heavy replay jobs:
 
 ```bash
-# Explain a claim-to-proof matrix row against preserved evidence and Beads state
-./target/release/frankenctl claims explain FE-CLAIM-006 --matrix docs/claim_to_proof_matrix_v1.json --beads-jsonl .beads/issues.jsonl --format json
+# On the verification host, retain the printed drift_sha256 and revision separately.
+python3 scripts/check_evidence_drift.py --json artifacts/claim-drift.json
+
+# Supply those trusted values as DRIFT_SHA256 and VERIFIED_REVISION to the offline reader.
+./target/release/frankenctl claims explain FE-CLAIM-006 --matrix docs/claim_to_proof_matrix_v1.json \
+  --beads-jsonl .beads/issues.jsonl --format json --drift-report artifacts/claim-drift.json \
+  --expected-drift-sha256 "$DRIFT_SHA256" --expected-revision "$VERIFIED_REVISION"
 
 # Doctor an offline proof or certificate bundle
 python3 scripts/external_trust_artifact_bundle_doctor.py --bundle scripts/testdata/e8_non_use_certificate_scenario_report/certified_bundle --pretty
@@ -2829,7 +2834,9 @@ python3 scripts/external_trust_no_mock_auditor_drill.py --mode fixture --out-dir
 python3 scripts/check_external_trust_auditor_drill_truth_gate.py --drill-dir /tmp/external_trust_drill
 ```
 
-These commands are advisory proof-readers: they do not establish runtime or certificate soundness, do not execute replay runs, and do not promote claims from transport-only evidence. Normative receipt schemas and reason codes live in [`docs/EXTERNAL_TRUST_ARTIFACT_UX_CONTRACT_V1.md`](./docs/EXTERNAL_TRUST_ARTIFACT_UX_CONTRACT_V1.md), operator triage steps (including validation transport blocker states) live in [`runbooks/external_trust_artifact_ux.md`](./runbooks/external_trust_artifact_ux.md), and documentation wording is checked by `python3 scripts/check_external_trust_docs_truth_gate.py`.
+The report covers the verification host at the recorded revision. Copy the matrix, source references, evidence directories and report together for offline use. A missing pin, changed input, unavailable history or stale source or toolchain blocks support for observed charter claims. The explainer never runs a verification command. A clean report still requires valid artifacts, current timestamps and matching Beads state.
+
+These advisory readers do not establish runtime or certificate soundness, execute replay runs or promote claims from transport-only evidence. Normative receipt schemas and reason codes live in [`docs/EXTERNAL_TRUST_ARTIFACT_UX_CONTRACT_V1.md`](./docs/EXTERNAL_TRUST_ARTIFACT_UX_CONTRACT_V1.md), operator triage steps (including validation transport blocker states) live in [`runbooks/external_trust_artifact_ux.md`](./runbooks/external_trust_artifact_ux.md), and documentation wording is checked by `python3 scripts/check_external_trust_docs_truth_gate.py`.
 
 ---
 

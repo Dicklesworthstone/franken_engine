@@ -41,7 +41,7 @@ class Selection(unittest.TestCase):
         lock = json.loads((directory / "repro.lock").read_bytes())
         raw = CLAIMS[cid]["verification_command"]
         command = refresh.substitute(raw, True, self.revision)
-        data = refresh.bind_tests(receipt, lock, cid, raw, command, self.revision, output,
+        data = refresh.bind_recipe(receipt, lock, cid, raw, command, self.revision, output,
                                   "2026-12-12T00:00:00Z")
         receipt["source_revision"]["commit"] = self.revision
         receipt["outputs"]["verification_command"] = command
@@ -123,3 +123,101 @@ class Selection(unittest.TestCase):
         code, tail, _, _ = refresh.run_command(raw, 10, raw="cargo test", use_rch=False)
         self.assertEqual(code, 126)
         self.assertIn("executable sequence differs", tail)
+
+    def script_pair(self, cid):
+        # Isolated bytes exercising the writer and reader, never a live receipt.
+        original = drift.EVIDENCE_DIR / cid
+        receipt = json.loads((original / "manifest.json").read_bytes())
+        lock = json.loads((original / "repro.lock").read_bytes())
+        raw = CLAIMS[cid]["verification_command"]
+        command = refresh.substitute(raw, True, self.revision)
+        encoded = refresh.bind_recipe(receipt, lock, cid, raw, command, self.revision, "",
+                                      "2026-12-12T00:00:00Z")
+        receipt["outputs"]["verification_command"] = command
+        receipt["outputs"]["environment_fingerprint"] = drift.environment_fingerprint()
+        receipt["source_revision"]["commit"] = self.revision
+        receipt["schema_hash"] = drift.sealed_hash(receipt)
+        return receipt, encoded
+
+    def test_script_pair_and_environment(self):
+        cid = "FE-CLAIM-002"
+        receipt, lock = self.script_pair(cid)
+        current = receipt["outputs"]["environment_fingerprint"]
+
+        def verify(record, blob=lock, environment=current):
+            record["schema_hash"] = drift.sealed_hash(record)
+            return drift.check_receipt(CLAIMS[cid], json.dumps(record).encode(), blob, environment)
+
+        self.assertEqual(verify(receipt)["verdict"], "clean")
+        drift.check_script_lock(json.loads(lock))
+        changed = copy.deepcopy(current)
+        changed["fields"]["rustc_version"] = "rustc 1.0"
+        changed["digest"] = drift.sha256(json.dumps(changed["fields"], sort_keys=True, separators=(",", ":")).encode())
+        self.assertEqual(verify(receipt, environment=changed)["environment_drift"]["status"], "drifted")
+        damaged = copy.deepcopy(receipt)
+        damaged["outputs"]["environment_fingerprint"]["fields"]["architecture"] = "changed"
+        self.assertEqual(verify(damaged)["verdict"], "unknown")
+        legacy = copy.deepcopy(receipt)
+        legacy["outputs"].pop("environment_fingerprint")
+        self.assertEqual(verify(legacy)["verdict"], "unknown")
+        for field in ("repro_lock_sha256", "verification_command"):
+            changed = copy.deepcopy(receipt)
+            changed["outputs"][field] = "./scripts/other.sh"
+            self.assertEqual(verify(changed)["verdict"], "drifted")
+        for schema in ("v0", "frankenengine.reproducibility.manifest.v99"):
+            with self.assertRaisesRegex(ValueError, "unsupported receipt"):
+                verify(dict(receipt, schema_version=schema))
+        for field in ("source_commit", "manifest_id"):
+            other = json.loads(lock)
+            other[field] = "0" * 40
+            other["schema_hash"] = drift.sealed_hash(other)
+            blob = json.dumps(other).encode()
+            changed = copy.deepcopy(receipt)
+            changed["outputs"]["repro_lock_sha256"] = drift.sha256(blob)
+            self.assertEqual(verify(changed, blob)["verdict"], "drifted")
+        altered = json.loads(lock)
+        altered["replay"]["command_sequence"] = ["./scripts/unrelated.sh"]
+        altered["schema_hash"] = drift.sealed_hash(altered)
+        with self.assertRaises(ValueError):
+            drift.check_script_lock(altered)
+
+    def test_script_refresh_preserves_extra_verifier_steps(self):
+        for cid in set(CLAIMS) - set(drift.INTEGRATION_TARGETS) - {"FE-CLAIM-007"}:
+            with self.subTest(claim=cid):
+                _, encoded = self.script_pair(cid)
+                updated = json.loads(encoded)
+                original = json.loads((drift.EVIDENCE_DIR / cid / "repro.lock").read_bytes())
+                self.assertEqual(updated["replay"]["command_sequence"], original["replay"]["command_sequence"])
+                self.assertEqual(updated["source_commit"], self.revision)
+                self.assertEqual(updated["schema_hash"], drift.sealed_hash(updated))
+
+    def test_drift_uses_selected_matrix_and_exact_bytes(self):
+        cid = "FE-CLAIM-002"
+        receipt, lock = self.script_pair(cid)
+        self.lock_path.write_bytes(lock)
+        claim = dict(CLAIMS[cid], artifact_path=str(self.dir))
+        matrix = self.dir / "matrix.json"
+        report = self.dir / "report.json"
+        matrix.write_text(json.dumps({"schema_version": "franken-engine.claim-to-proof-matrix.v1", "claims": [claim]}))
+        command = ["python3", str(ROOT / "scripts/check_evidence_drift.py"), "--matrix",
+                   str(matrix), "--json", str(report), "--fail-on-drift"]
+        for dirty in (False, True):
+            receipt["source_revision"]["worktree_dirty"] = dirty
+            receipt["schema_hash"] = drift.sealed_hash(receipt)
+            manifest = self.dir / "manifest.json"
+            manifest.write_text(json.dumps(receipt))
+            proc = subprocess.run(command, cwd=self.dir, capture_output=True, text=True, timeout=30)
+            self.assertEqual(proc.returncode, int(dirty), proc.stderr)
+            self.assertIn(drift.sha256(report.read_bytes()), proc.stdout)
+            data = json.loads(report.read_bytes())
+            self.assertEqual(data["matrix_sha256"], drift.sha256(matrix.read_bytes()))
+            self.assertEqual(data["revision"], self.revision)
+            row, = data["results"]
+            self.assertEqual(row["manifest_sha256"], drift.sha256(manifest.read_bytes()))
+            self.assertEqual(row["lock_sha256"], drift.sha256(lock))
+            self.assertEqual(row["verdict"], "drifted" if dirty else "clean")
+        unknown = subprocess.run(["python3", str(ROOT / "scripts/check_evidence_drift.py"),
+                                  "--matrix", str(matrix), "--only", "missing"],
+                                 cwd=self.dir, capture_output=True, timeout=30)
+        self.assertEqual(unknown.returncode, 2)
+        self.assertIn(b"missing or duplicate observed claim", unknown.stderr)

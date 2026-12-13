@@ -75,7 +75,7 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from check_evidence_drift import (  # noqa: E402
     INTEGRATION_TARGETS, TEST_BINDING, environment_fingerprint, integration_recipe,
-    required_paths, source_drift, validate_selection,
+    required_paths, script_recipe, sealed_hash, sha256, source_drift, validate_selection,
 )
 
 # bd-...tu32j.20.18 (BRIDGE-19.18) / ADR-0012: the agent id and warm-target path
@@ -173,7 +173,8 @@ def load_covered_paths(claim_id: str) -> list[str]:
     except (OSError, json.JSONDecodeError):
         return []
     declared = (manifest.get("inputs") or {}).get("source_files") or []
-    return sorted(set(declared) | required_paths(claim_id))
+    command = next(c["verification_command"] for c in observed_claims() if c["claim_id"] == claim_id)
+    return sorted(set(declared) | required_paths(claim_id, command))
 
 
 def pinned_toolchain() -> str:
@@ -455,6 +456,11 @@ def run_command(
         steps = list(command_steps(command))
         if programs != [argv[0] for argv, _ in steps]:
             raise ValueError("executable sequence differs from the declared recipe")
+        # A caller's alternate matrix must never qualify the canonical matrix
+        # or inject the test-only exemption for an untracked lock.
+        for key in ("CLAIM_TO_PROOF_MATRIX_PATH", "CLAIM_TO_PROOF_BEADS_ISSUES_PATH",
+                    "CLAIM_TO_PROOF_MATRIX_ALLOW_UNTRACKED_REPRO_LOCK"):
+            env.pop(key, None)
         for index, executable in enumerate(programs):
             argv, assignments = steps[index]
             # Cargo emits target names on stderr and test names on stdout.
@@ -483,25 +489,42 @@ def run_command(
         return 124, msg, time.monotonic() - started, f"{output}{partial}\n{msg}"
 
 
-def bind_tests(manifest: dict, lock: dict, cid: str, raw: str, command: str,
-               commit: str, output: str, now: str) -> bytes:
+def bind_recipe(manifest: dict, lock: dict, cid: str, raw: str, command: str,
+                commit: str, output: str, now: str) -> bytes:
     if (manifest["schema_version"] != "frankenengine.reproducibility.manifest.v1"
             or manifest["claim"]["id"] != cid
             or lock["schema_version"] != "frankenengine.reproducibility.lock.v1"
             or lock["manifest_id"] != manifest["manifest_id"]):
         raise ValueError("unsupported or unrelated manifest and lock")
-    sequence, selected = integration_recipe(cid, raw)
-    if integration_recipe(cid, command)[0] != sequence:
-        raise ValueError("executed test command differs from the declared one")
-    passed = passing_tests(cid, output, selected)
-    paths = sorted(set(manifest["inputs"]["source_files"]) | required_paths(cid))
+    passed = None
+    if cid in INTEGRATION_TARGETS:
+        sequence, selected = integration_recipe(cid, raw)
+        if integration_recipe(cid, command)[0] != sequence:
+            raise ValueError("executed test command differs from the declared one")
+        passed = passing_tests(cid, output, selected)
+    else:
+        sequence = script_recipe(cid, raw)
+        if script_recipe(cid, command) != sequence or command != substitute(raw, True, commit):
+            raise ValueError("executed script differs from the declared one")
+    paths = sorted(set(manifest["inputs"]["source_files"]) | required_paths(cid, raw))
     if any(not (REPO / path).exists() for path in paths):
         raise ValueError("missing covered source or test target")
     primary = lock["inputs"]["primary_artifact"]
-    if primary["path"] not in paths:
+    if primary["path"].rstrip("/") not in {p.rstrip("/") for p in paths}:
         raise ValueError("unrelated lock input")
-    content = (REPO / primary["path"]).read_bytes()
-    primary.update(hash=hashlib.sha256(content).hexdigest(), size_bytes=len(content))
+    source = REPO / primary["path"]
+    if source.is_dir():
+        # Directory primary artifacts cover a tree. Bind paths as well as bytes.
+        files = sorted(p for p in source.rglob("*") if p.is_file())
+        if not files:
+            raise ValueError("empty primary source directory")
+        entries = [(p.relative_to(source).as_posix(), sha256(p.read_bytes())) for p in files]
+        content = json.dumps(entries, separators=(",", ":")).encode()
+        primary.update(hash=hashlib.sha256(content).hexdigest(), size_bytes=sum(p.stat().st_size for p in files),
+                       hash_format="sorted-relative-path-sha256-json")
+    else:
+        content = source.read_bytes()
+        primary.update(hash=hashlib.sha256(content).hexdigest(), size_bytes=len(content))
     lock["inputs"]["source_files"] = paths
     lock["generated_at_utc"] = now
     lock["source_commit"] = commit
@@ -510,14 +533,18 @@ def bind_tests(manifest: dict, lock: dict, cid: str, raw: str, command: str,
     lock["replay"]["environment_vars"]["RUSTFLAGS"] = "-Clinker-features=-lld"
     lock["replay"]["working_directory"] = "."
     lock["expected_outputs"]["claim_id"] = cid
-    lock["expected_outputs"]["passed_tests"] = passed
-    canonical = json.dumps({k: v for k, v in lock.items() if k != "schema_hash"},
-                           sort_keys=True, separators=(",", ":"))
-    lock["schema_hash"] = "sha256:" + hashlib.sha256(canonical.encode()).hexdigest()
+    if passed is not None:
+        lock["expected_outputs"]["passed_tests"] = passed
+    if cid == "FE-CLAIM-007":
+        binary = Path(shlex.split(command)[0].split("=", 1)[1])
+        lock["inputs"]["frankenctl_sha256"] = sha256(binary.read_bytes())
+    lock["schema_hash"] = sealed_hash(lock)
     data = (json.dumps(lock, indent=2, sort_keys=True) + "\n").encode()
     manifest["inputs"]["source_files"] = paths
-    manifest["outputs"]["test_selection"] = dict(
-        schema_version=TEST_BINDING, passed=passed, lock_sha256=hashlib.sha256(data).hexdigest())
+    manifest["outputs"]["repro_lock_sha256"] = sha256(data)
+    if passed is not None:
+        manifest["outputs"]["test_selection"] = dict(
+            schema_version=TEST_BINDING, passed=passed, lock_sha256=hashlib.sha256(data).hexdigest())
     return data
 
 
@@ -525,13 +552,11 @@ def reemit(claim_id: str, command: str, commit: str, dirty: list[str], raw: str,
     manifest_path = EVIDENCE_DIR / claim_id / "manifest.json"
     manifest = json.loads(manifest_path.read_text())
     now = datetime.now(timezone.utc).isoformat()
-    lock_data = None
-    if claim_id in INTEGRATION_TARGETS:
-        if dirty or commit == "unknown" or head_commit() != commit or dirty_covered_paths(load_covered_paths(claim_id)):
-            raise ValueError("cannot bind passing tests to a clean, unchanged revision")
-        lock_path = manifest_path.with_name("repro.lock")
-        lock_data = bind_tests(manifest, json.loads(lock_path.read_bytes()), claim_id, raw, command,
-                               commit, output, now)
+    if dirty or commit == "unknown" or head_commit() != commit or dirty_covered_paths(load_covered_paths(claim_id)):
+        raise ValueError("cannot bind verification to a clean, unchanged revision")
+    lock_path = manifest_path.with_name("repro.lock")
+    lock_data = bind_recipe(manifest, json.loads(lock_path.read_bytes()), claim_id, raw, command,
+                            commit, output, now)
 
     outputs = manifest.setdefault("outputs", {})
     outputs["verification_result"] = "passed"
@@ -574,8 +599,7 @@ def reemit(claim_id: str, command: str, commit: str, dirty: list[str], raw: str,
     ).hexdigest()
 
     # A reader seeing a partial update will reject the lock digest.
-    if lock_data is not None:
-        lock_path.write_bytes(lock_data)
+    lock_path.write_bytes(lock_data)
     manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
 
 
@@ -658,6 +682,9 @@ def main() -> int:
     claims = observed_claims()
     if only:
         claims = [c for c in claims if c["claim_id"] in only]
+        if {c["claim_id"] for c in claims} != only:
+            print("error: --only must select existing OBSERVED claims", file=sys.stderr)
+            return 2
     if args.tier:
         claims = [c for c in claims if c.get("freshness_tier") == args.tier]
         if not claims:

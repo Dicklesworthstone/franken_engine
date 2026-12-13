@@ -214,4 +214,46 @@ jq -e '
   and (.reason_codes | index("missing_claim_row") != null)
 ' "$missing_out" >/dev/null
 
+# Check the installed reader against the same snapshot used for release.
+# A release hold is expected if any row is provisional. Compare the actual
+# per-row results, including the negative cases, before declaring agreement.
+python3 - "$frankenctl_bin" "$workdir" "$(dirname "$0")/../.." <<'PY'
+import hashlib, json, os, subprocess, sys
+from pathlib import Path
+
+cli, out, root = (Path(p).resolve() for p in sys.argv[1:])
+matrix = root / "docs/claim_to_proof_matrix_v1.json"
+revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+run = subprocess.run([root / "scripts/run_claim_to_proof_matrix_gate.sh", "release"], cwd=root,
+    env=dict(os.environ, CLAIM_TO_PROOF_MATRIX_ARTIFACT_ROOT=str(out / "release"),
+             CLAIM_TO_PROOF_MATRIX_PATH=str(matrix)), stdout=subprocess.PIPE, text=True, timeout=90)
+print(run.stdout)
+report, = [Path(s.split("=", 1)[1]) for s in run.stdout.splitlines()
+           if s.startswith("claim_to_proof_matrix_gate_report=")]
+result = json.loads(report.read_bytes())
+events = result["events"]
+if (run.returncode != int(result["failures"] > 0) or result["structural_failures"]
+        or [e["claim_id"] for e in events] != [c["claim_id"] for c in json.loads(matrix.read_bytes())["claims"]]):
+    sys.exit("release gate, process and matrix disagree")
+drift = report.with_name("evidence_drift_report.json")
+pin = "sha256:" + hashlib.sha256(drift.read_bytes()).hexdigest()
+for e in events:
+    cid = e["claim_id"]
+    cmd = [cli, "claims", "explain", cid, "--format", "json", "--matrix", matrix,
+           "--beads-jsonl", root / ".beads/issues.jsonl", "--drift-report", drift,
+           "--expected-revision", revision, "--expected-drift-sha256", pin]
+    proc = subprocess.run(cmd, cwd=out, stdout=subprocess.PIPE, timeout=30)
+    (out / (cid + ".json")).write_bytes(proc.stdout)
+    if not proc.stdout:
+        sys.exit(f"{cid} CLI returned no explanation (exit {proc.returncode}). Check for drift-report support.")
+    data = json.loads(proc.stdout)
+    expected = ("not_promotable", 1) if e["allowed_state"] != "observed" else (
+        ("fail_closed", 2) if e["release_blocker"] else ("supported", 0))
+    if (data["decision"], proc.returncode) != expected:
+        sys.exit(f"{cid} expected {expected}, got {data['decision']} exit {proc.returncode}")
+    if e["allowed_state"] == "observed" and data["artifact"]["drift"]["verdict"] != e["drift_status"]:
+        sys.exit(f"{cid} drift mismatch")
+print(f"checked {len(events)} live claims at {revision}, drift {pin}")
+PY
+
 printf 'external trust claim explainer smoke PASS: %s\n' "$workdir"

@@ -754,6 +754,77 @@ fn claim_explainer_resolves_matrix_local_relative_artifact_path() {
 }
 
 #[test]
+fn claim_explainer_binds_offline_drift_to_selected_receipt_and_revision() {
+    let dir = frankenctl_test_temp_dir("claim-pinned-drift");
+    let bundle = dir.join("bundle");
+    fs::create_dir_all(&bundle).unwrap();
+    let id = "FE-CLAIM-DRIFT";
+    let revision = "a".repeat(40);
+    let manifest = serde_json::to_vec(&serde_json::json!({
+        "schema_version": "frankenengine.reproducibility.manifest.v1",
+        "source_revision": {"commit": revision},
+        "generated_at_utc": Utc::now().to_rfc3339(),
+        "claim": {"id": id},
+        "outputs": {"verification_result": "passed"}
+    }))
+    .unwrap();
+    let lock = br#"{"schema_version":"frankenengine.reproducibility.lock.v1"}"#;
+    fs::write(bundle.join("manifest.json"), &manifest).unwrap();
+    fs::write(bundle.join("repro.lock"), lock).unwrap();
+    let matrix = dir.join("matrix.json");
+    let row = claim_row_fixture(id, "observed", "observed", "bundle".to_string(), "bd-cli");
+    write_claim_matrix_fixture(&matrix, serde_json::json!([row]));
+    let missing = build_claim_explanation(id, &matrix, None).unwrap();
+    assert_eq!(missing.decision, "fail_closed");
+    assert_eq!(missing.artifact.unwrap().freshness_status, "unknown");
+    let mut report = serde_json::json!({
+        "schema_version": "franken-engine.evidence-drift-report.v1",
+        "revision": revision, "matrix_sha256": sha256_prefixed(&fs::read(&matrix).unwrap()),
+        "results": [{
+            "claim_id": id, "manifest_sha256": sha256_prefixed(&manifest),
+            "lock_sha256": sha256_prefixed(lock), "verdict": "clean",
+            "source_drift": {"status": "clean", "recorded_revision": revision},
+            "environment_drift": {"status": "clean"}
+        }]
+    });
+    let check = |data: &serde_json::Value, pin: Option<&str>, expected: &str| {
+        let bytes = serde_json::to_vec(data).unwrap();
+        let input = ClaimDriftInput {
+            report: dir.join("drift.json"),
+            digest: pin
+                .map(str::to_string)
+                .unwrap_or_else(|| sha256_prefixed(&bytes)),
+            revision: expected.to_string(),
+        };
+        fs::write(&input.report, bytes).unwrap();
+        explain_claim_at_revision(id, &matrix, None, Some(&input)).unwrap()
+    };
+    let clean = check(&report, None, &revision);
+    assert_eq!(clean.decision, "supported");
+    assert_eq!(clean.exit_code(), 0);
+    assert_eq!(check(&report, Some("wrong"), &revision).exit_code(), 2);
+    assert_eq!(check(&report, None, &"b".repeat(40)).exit_code(), 2);
+    for component in ["source_drift", "environment_drift"] {
+        let mut changed = report.clone();
+        changed["results"][0][component]["status"] = serde_json::json!("drifted");
+        assert_eq!(check(&changed, None, &revision).exit_code(), 2);
+        changed["results"][0]["verdict"] = serde_json::json!("drifted");
+        let stale = check(&changed, None, &revision);
+        assert_eq!(stale.decision, "fail_closed");
+        assert_eq!(stale.artifact.unwrap().freshness_status, "stale");
+    }
+    let duplicate = report["results"][0].clone();
+    report["results"].as_array_mut().unwrap().push(duplicate);
+    assert_eq!(check(&report, None, &revision).exit_code(), 2);
+    report["results"].as_array_mut().unwrap().pop();
+    fs::write(bundle.join("repro.lock"), b"unrelated").unwrap();
+    assert_eq!(check(&report, None, &revision).exit_code(), 2);
+    fs::write(bundle.join("repro.lock"), lock).unwrap();
+    report["matrix_sha256"] = serde_json::json!("stale");
+    assert_eq!(check(&report, None, &revision).exit_code(), 2);
+}
+
+#[test]
 fn claim_explainer_prefers_matrix_local_artifact_over_cwd_match() {
     let dir = frankenctl_test_temp_dir("claim-matrix-local-precedence");
     let bundle_dir = dir.join("bundle");

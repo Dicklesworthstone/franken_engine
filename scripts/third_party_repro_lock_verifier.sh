@@ -306,6 +306,26 @@ if [[ "${plan_only}" -eq 1 ]]; then
   exit 0
 fi
 
+# Script receipts issued by the live refresh have revision-bound inputs.
+# Refuse a stale recipe before running any of its steps.
+if jq -e '.expected_outputs | objects | has("claim_id") and (has("passed_tests") | not)' "$lock_path" >/dev/null; then
+  unset CLAIM_TO_PROOF_MATRIX_PATH CLAIM_TO_PROOF_BEADS_ISSUES_PATH CLAIM_TO_PROOF_MATRIX_ALLOW_UNTRACKED_REPRO_LOCK
+  export FRANKENCTL_BIN="${FRANKENCTL_BIN:-target/debug/frankenctl}"
+  if ! python3 - "$lock_path" "$FRANKENCTL_BIN" <<'PY'
+import json, sys
+from pathlib import Path
+from scripts.check_evidence_drift import check_script_lock
+try:
+    check_script_lock(json.loads(Path(sys.argv[1]).read_bytes()), Path(sys.argv[2]))
+except (KeyError, ValueError, TypeError, OSError) as exc:
+    sys.exit(f"locked script verification failed: {exc}")
+PY
+  then
+    write_report fail 1 "" "$commands_json" "$source_commit" "$schema_version" "$determinism_ok" "$command_count" 0 >/dev/null
+    exit 1
+  fi
+fi
+
 executed_count=0
 failed_command=""
 while IFS= read -r -d '' command_text; do

@@ -19847,6 +19847,50 @@ fn lower_branch_condition(
         }
     }
 
+    // Feature detection in boolean position only. The injected environment
+    // is an empty object even when the embedder supplies a named snapshot.
+    // Use the same lookup as typeof and consume its result here, before
+    // any binding, return, property access or argument can observe the object.
+    // A subsequent named read still emits its own EnvRead host call.
+    if let Expression::Member { span, .. } = expression
+        && is_environment_object(expression, ctx.binding_lookup)
+    {
+        let op_start = ctx.ops.len();
+        if lower_typeof_operand_suppressing_ambient(
+            expression,
+            ctx.ops,
+            ctx.bindings,
+            ctx.binding_lookup,
+            ctx.binding_index,
+            ctx.scope_id,
+            ctx.label_counter,
+            ctx.span_table,
+        )? {
+            if let Some(span) = span {
+                ctx.span_table.op_spans.push(Ir1OpSpanEntry {
+                    op_start,
+                    op_end: ctx.ops.len(),
+                    span: *span,
+                });
+            }
+            if negated {
+                ctx.ops.push(Ir1Op::UnaryOp {
+                    operator: UnaryOperator::LogicalNot,
+                });
+            }
+            ctx.ops.push(if jump_on_true {
+                Ir1Op::JumpIfTruthy {
+                    label_id: target_label,
+                }
+            } else {
+                Ir1Op::JumpIfFalsyConsume {
+                    label_id: target_label,
+                }
+            });
+            return Ok(());
+        }
+    }
+
     if negated {
         // Single `!leaf` in a `jump_on_true` position: evaluate `leaf`, apply
         // `LogicalNot`, and branch with a single `JumpIfTruthy`.

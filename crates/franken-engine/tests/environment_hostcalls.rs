@@ -226,6 +226,12 @@ fn environment_reads_and_presence_have_exact_results_and_secret_provenance_bd_om
             "NODE_ENV",
             Some("production"),
         ),
+        (
+            "process.env ? process.env.NODE_ENV : undefined;",
+            "production",
+            "NODE_ENV",
+            Some("production"),
+        ),
     ] {
         let provider = CountedProvider::snapshot();
         let result = execute(
@@ -261,11 +267,94 @@ fn environment_reads_and_presence_have_exact_results_and_secret_provenance_bd_om
 }
 
 #[test]
+fn environment_conditions_consume_the_object_without_a_snapshot_or_alias() {
+    for (source, expected) in [
+        ("process.env ? 'available' : 'absent';", "available"),
+        ("!process.env ? 1 : 0;", "0"),
+        ("let n=0; while(process.env && n<3) ++n; n;", "3"),
+        ("let n=0; for(;process.env && n<3;) ++n; n;", "3"),
+        ("let n=0; do {++n;} while(process.env && n<3); n;", "3"),
+        (
+            "let n=0; function f(process){if(process.env) return 9;return n;}
+             f({get env(){++n;return null;}});",
+            "1",
+        ),
+    ] {
+        let provider = CountedProvider::snapshot();
+        let result = execute(
+            source,
+            false,
+            provider.clone(),
+            Arc::new(InMemoryHostIoTranscript::recording()),
+        )
+        .unwrap_or_else(|error| panic!("{source}: {error}"));
+        assert_eq!(result.execution_value, expected, "{source}");
+        assert_eq!(result.completion_label, Label::Public, "{source}");
+        assert!(result.host_effect_transcript.is_empty());
+        assert_eq!(provider.calls.load(Ordering::Relaxed), 0);
+    }
+
+    for source in [
+        "if (process.env) {} process.env;",
+        "const x=process.env ? process.env : null;",
+        "const x=process.env || null;",
+        "const x=true && process.env;",
+        "if (process['env']) {}",
+        "if (Object.keys(process.env)) {}",
+        "if (process.env()) {}",
+        "if (process) {}",
+    ] {
+        assert!(
+            matches!(
+                lower(source),
+                Err(LoweringPipelineError::AmbientAuthorityViolation { .. })
+            ),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn environment_conditions_preserve_short_circuit_order_and_named_host_calls() {
+    for (source, calls) in [
+        (
+            "if (false && process.env && process.env.NODE_ENV) {} 42;",
+            0,
+        ),
+        ("if (process.env && process.env.NODE_ENV) {} 42;", 1),
+        ("if (process.env && 'NODE_ENV' in process.env) {} 42;", 1),
+        (
+            "const verbose = typeof process === 'object' && process.env &&
+             process.env.NODE_ENV && process.env.NODE_ENV === 'production' ? 1 : 0; 42;",
+            2,
+        ),
+    ] {
+        let provider = CountedProvider::snapshot();
+        let result = execute(
+            source,
+            true,
+            provider.clone(),
+            Arc::new(InMemoryHostIoTranscript::recording()),
+        )
+        .unwrap_or_else(|error| panic!("{source}: {error}"));
+        assert_eq!(result.execution_value, "42", "{source}");
+        assert_eq!(provider.calls.load(Ordering::Relaxed), calls);
+        assert_eq!(result.host_effect_transcript.len(), calls);
+        for (request, _) in &result.host_effect_transcript {
+            assert!(matches!(request, HostIoRequest::EnvRead { name } if name == "NODE_ENV"));
+        }
+    }
+}
+
+#[test]
 fn environment_reads_require_runtime_capability_and_explicit_provider_bd_omckp() {
     for source in [
         "process.env.NODE_ENV;",
         "process.env['NODE_ENV'];",
         "'NODE_ENV' in process.env;",
+        "if (process.env && process.env.NODE_ENV) {}",
+        "if (process.env && 'NODE_ENV' in process.env) {}",
+        "process.env ? process.env.NODE_ENV : undefined;",
     ] {
         let provider = CountedProvider::snapshot();
         let error = execute(

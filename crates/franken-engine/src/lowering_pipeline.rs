@@ -16898,8 +16898,9 @@ fn is_benign_process_shape_member(member: &str) -> bool {
 /// `process.env` is a genuine env read on the way to `.SECRET`) still faults,
 /// because lowering the object chain re-enters the normal (checked) member arm.
 ///
-/// Returns `Ok(true)` when it lowered the operand (the caller then emits the
-/// `TypeOf` op), or `Ok(false)` when the operand is not an ambient-gated shape and
+/// Returns `Ok(true)` when it lowered the operand. The caller must immediately
+/// consume it with `TypeOf`, or, exclusively for the empty environment facade,
+/// a branch. Returns `Ok(false)` when the operand is not an ambient-gated shape and
 /// should fall through to the general lowering. A user binding that shadows the
 /// name takes precedence (no suppression).
 #[allow(clippy::too_many_arguments)]
@@ -18932,6 +18933,26 @@ fn lower_expression_to_ir1(
     Ok(())
 }
 
+/// The literal dot access on the ambient binding. Local parameters and
+/// computed lookups go through ordinary expression lowering.
+fn is_environment_object(
+    expression: &Expression,
+    binding_lookup: &BTreeMap<String, BindingId>,
+) -> bool {
+    let Expression::Member {
+        object,
+        property,
+        computed: false,
+        ..
+    } = expression
+    else {
+        return false;
+    };
+    well_formed_static_name(property) == Some("env")
+        && matches!(object.as_ref(), Expression::Identifier(name)
+            if name == "process" && !has_source_lexical_binding(binding_lookup, name))
+}
+
 /// Admit only a named read of the unshadowed ambient environment. A read is
 /// an explicit EnvRead HostCall, not an ambient grant: it cannot authorize
 /// possession of `process`, enumeration of `process.env`, or another process
@@ -18941,25 +18962,6 @@ fn try_lower_environment_read_to_ir1(
     ops: &mut Vec<Ir1Op>,
     binding_lookup: &BTreeMap<String, BindingId>,
 ) -> bool {
-    fn is_environment_object(
-        expression: &Expression,
-        binding_lookup: &BTreeMap<String, BindingId>,
-    ) -> bool {
-        let Expression::Member {
-            object,
-            property,
-            computed,
-            ..
-        } = expression
-        else {
-            return false;
-        };
-        !*computed
-            && matches!(object.as_ref(), Expression::Identifier(name)
-                if name == "process" && !has_source_lexical_binding(binding_lookup, name))
-            && well_formed_static_name(property) == Some("env")
-    }
-
     let (name, capability) = match expression {
         Expression::Member {
             object,

@@ -139,6 +139,66 @@ fn assert_callable_prototype_trace(source: &str, expected: &[&str]) {
 }
 
 #[test]
+fn bound_class_parent_preserves_new_target_and_forwards_saved_arguments() {
+    assert_callable_prototype_trace(
+        r#"
+function Parent(a, b) { this.n = a + b; this.nt = new.target; }
+const Bound = Parent.bind({n: 0}, 10);
+const proto = {x: 2};
+let reads = 0;
+Object.defineProperty(Bound, "prototype", {get() { reads++; return proto; }});
+class C extends Bound {}
+const value = new C(30);
+console.log(reads, value.n + value.x, value.nt === C, value instanceof C);
+console.log(Object.getPrototypeOf(C) === Bound, Object.getPrototypeOf(C.prototype) === proto);
+"#,
+        &["1 42 true true", "true true"],
+    );
+    assert_callable_prototype_trace(
+        r#"
+class Parent { constructor(a, b) { this.n = a + b; } }
+const Bound = Parent.bind(null, 40).bind(null, 1);
+Bound.prototype = Parent.prototype;
+Bound.tag = 11;
+class C extends Bound {
+    constructor() { super(); this.n++; }
+    static parentTag() { return super.tag; }
+}
+const value = new C();
+console.log(value.n, C.parentTag(), value instanceof C, value instanceof Bound, value instanceof Parent);
+"#,
+        &["42 11 true true true"],
+    );
+    assert_callable_prototype_trace(
+        r#"
+let caught = 0;
+function test(P) { try { class C extends P {} new C(); } catch(e) { if (e instanceof TypeError) caught++; } }
+const invalid = (() => {}).bind(null);
+invalid.prototype = {};
+test(invalid);
+const parent = (function() {}).bind(null);
+test(parent);
+parent.prototype = 0;
+test(parent);
+parent.prototype = null;
+class Derived extends parent {}
+console.log(caught, Object.getPrototypeOf(Derived.prototype) === null, new Derived() instanceof Derived);
+"#,
+        &["3 true true"],
+    );
+    assert_callable_prototype_trace(
+        r#"
+const Bound = Array.bind(null, 20);
+Bound.prototype = Array.prototype;
+class C extends Bound {}
+const list = new C(22);
+console.log(Array.isArray(list), list instanceof C, list.join(','));
+"#,
+        &["true true 20,22"],
+    );
+}
+
+#[test]
 fn callable_storage_preserves_intrinsic_prototype_chains() {
     assert_callable_prototype_trace(
         r#"

@@ -9731,13 +9731,23 @@ impl InterpreterCore {
         module: &Ir3Module,
         function: &Value,
     ) -> Result<Option<Value>, InterpreterError> {
+        Ok(self
+            .generator_prototype_entry(module, function)?
+            .map(|(value, _)| value))
+    }
+
+    fn generator_prototype_entry(
+        &mut self,
+        module: &Ir3Module,
+        function: &Value,
+    ) -> Result<Option<(Value, Label)>, InterpreterError> {
         let (closure_id, intrinsic) = match function {
             Value::GeneratorFunction(id) => (*id, GENERATOR_PROTOTYPE),
             Value::AsyncGeneratorFunction(id) => (*id, ASYNC_GENERATOR_PROTOTYPE),
             _ => return Ok(None),
         };
-        if let Some((value, _)) = self.constructor_prototype_override(module, function)? {
-            return Ok(Some(value));
+        if let Some(entry) = self.constructor_prototype_override(module, function)? {
+            return Ok(Some(entry));
         }
         let owner_module = self.foreign_closure_module(function, module)?;
         let key = (
@@ -9746,12 +9756,12 @@ impl InterpreterCore {
             closure_id,
         );
         if let Some(existing) = self.function_prototypes.get(&key) {
-            return Ok(Some(Value::Object(*existing)));
+            return Ok(Some((Value::Object(*existing), Label::Public)));
         }
         let parent = self.ensure_builtin_prototype(intrinsic)?;
         let prototype = self.alloc_object_with_prototype(Some(parent))?;
         self.mutate_function_prototypes(|prototypes| prototypes.insert(key, prototype));
-        Ok(Some(Value::Object(prototype)))
+        Ok(Some((Value::Object(prototype), Label::Public)))
     }
 
     /// The prototype a generator made by calling `function` inherits from
@@ -9761,13 +9771,17 @@ impl InterpreterCore {
         &mut self,
         module: &Ir3Module,
         function: &Value,
-    ) -> Result<Option<ObjectId>, InterpreterError> {
-        match self.generator_function_prototype(module, function)? {
-            Some(prototype) if prototype.is_object_like() => Ok(self
-                .prototype_link_for_value(Some(module), &prototype)?
-                .flatten()),
-            _ => Ok(None),
-        }
+    ) -> Result<(Option<ObjectId>, Label), InterpreterError> {
+        let Some((prototype, label)) = self.generator_prototype_entry(module, function)? else {
+            return Ok((None, Label::Public));
+        };
+        let link = if prototype.is_object_like() {
+            self.prototype_link_for_value(Some(module), &prototype)?
+                .flatten()
+        } else {
+            None
+        };
+        Ok((link, label))
     }
 
     pub(super) fn constructor_function_index(
@@ -10768,26 +10782,29 @@ impl InterpreterCore {
     /// StringGetOwnProperty, 9.4.3.4 StringCreate): a code-unit index below
     /// the length, enumerable, and `length`, not enumerable, both read-only
     /// and non-configurable; `None` for any other key (bd-9vouw.356).
-    pub(super) fn string_own_property_descriptor(
-        &mut self,
+    pub(super) fn string_own_property_descriptor_fields(
         text: &JsString,
         key: &RuntimePropertyKey,
-    ) -> Result<Option<Value>, InterpreterError> {
-        let Some(name) = key.as_str() else {
-            return Ok(None);
-        };
-        let Some(value) = Self::string_own_property_value(text, name) else {
-            return Ok(None);
-        };
-        let fields = PropertyDescriptorFields {
-            value: Some(value),
+    ) -> Option<PropertyDescriptorFields> {
+        let name = key.as_str()?;
+        Some(PropertyDescriptorFields {
+            value: Some(Self::string_own_property_value(text, name)?),
             writable: Some(false),
             get: None,
             set: None,
             enumerable: Some(name != "length"),
             configurable: Some(false),
-        };
-        self.descriptor_object_from_fields(&fields, true).map(Some)
+        })
+    }
+
+    pub(super) fn string_own_property_descriptor(
+        &mut self,
+        text: &JsString,
+        key: &RuntimePropertyKey,
+    ) -> Result<Option<Value>, InterpreterError> {
+        Self::string_own_property_descriptor_fields(text, key)
+            .map(|fields| self.descriptor_object_from_fields(&fields, true))
+            .transpose()
     }
 
     pub(super) fn set_class_fields_slot(

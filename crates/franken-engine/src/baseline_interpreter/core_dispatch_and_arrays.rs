@@ -9652,9 +9652,14 @@ impl InterpreterCore {
         let mut active_default_prototype = None;
         let mut forwarding_depth = 0usize;
         loop {
-            if matches!(&active_callee, Value::Str(_)) || Self::is_callable_proxy(&active_callee) {
-                // A proxy is a construction boundary: its trap lookup and
-                // newTarget forwarding must precede entering the target.
+            if matches!(&active_callee, Value::Str(_))
+                || Self::is_callable_proxy(&active_callee)
+                || matches!(&active_callee, Value::BuiltinFunction(builtin)
+                    if builtin.kind == BuiltinFunctionKind::BoundFunction)
+            {
+                // A proxy or bound constructor must forward newTarget and
+                // dispatch its trap or bound argument list before entering
+                // the target. Neither has a default class metadata object.
                 break;
             }
             let default_prototype =
@@ -9744,6 +9749,20 @@ impl InterpreterCore {
         // (bd-9vouw.203).
         let (builtin_parent_object, foreign_parent_label) = match builtin_parent_object {
             Some(result) => (Some(result), None),
+            None if matches!(&active_callee, Value::BuiltinFunction(builtin)
+                if builtin.kind == BuiltinFunctionKind::BoundFunction) =>
+            {
+                let Value::BuiltinFunction(builtin) = &active_callee else {
+                    unreachable!("bound constructor matched above");
+                };
+                let (result, label) = self.construct_bound_function(
+                    module,
+                    builtin,
+                    args,
+                    Some((new_target_value.clone(), new_target_label.clone())),
+                )?;
+                (Some(result), Some(label))
+            }
             None if Self::is_callable_proxy(&active_callee) => {
                 let Value::BuiltinFunction(builtin) = &active_callee else {
                     unreachable!("callable proxy matched above");
@@ -11331,6 +11350,8 @@ impl InterpreterCore {
         &mut self,
         module: &Ir3Module,
         gen_id: u32,
+        function: &Value,
+        dst: u32,
     ) -> Result<(), InterpreterError> {
         // The marker is in the module that lowered the generator function,
         // which is where the generator runs (a required module's generator
@@ -11347,19 +11368,36 @@ impl InterpreterCore {
                         capability.0 == crate::capability::GENERATOR_PROLOGUE_CAPABILITY
                     })
             });
-        if !lowered_with_marker {
-            return Ok(());
+        if lowered_with_marker {
+            let previous = self.generator_prologue_pending.replace(gen_id);
+            let outcome = self.generator_resume(
+                module,
+                gen_id,
+                GeneratorResumeKind::Next,
+                Value::Undefined,
+                Label::Public,
+            );
+            self.generator_prologue_pending = previous;
+            outcome?;
         }
-        let previous = self.generator_prologue_pending.replace(gen_id);
-        let outcome = self.generator_resume(
-            module,
-            gen_id,
-            GeneratorResumeKind::Next,
-            Value::Undefined,
-            Label::Public,
-        );
-        self.generator_prologue_pending = previous;
-        outcome.map(|_| ())
+
+        // The activation must be rooted during parameter initialization.
+        // Only a successful prologue selects the instance prototype. A
+        // default expression can replace it or choose the intrinsic by
+        // assigning a primitive. Keep that choice and its label at the call.
+        let (prototype, label) = self.generator_instance_prototype(module, function)?;
+        if label != Label::Public {
+            let current = self.clone_register_label_with_temporary_budget(dst)?;
+            let joined = self.join_owned_label_with_temporary_budget(current, &label)?;
+            self.set_register_label(dst, joined)?;
+        }
+        let generator = self.generators.get_mut(gen_id as usize).ok_or_else(|| {
+            InterpreterError::InternalError {
+                details: "generator activation lost during parameter initialization".into(),
+            }
+        })?;
+        generator.prototype = prototype;
+        Ok(())
     }
 
     pub(super) fn generator_resume_with_async(
@@ -13667,7 +13705,6 @@ impl InterpreterCore {
                         let owner_module = self.continuation_owner_module(*cid, module)?;
                         let (module_specifier, generated_function_artifact) =
                             self.closure_execution_provenance(&callee_val, module)?;
-                        let prototype = self.generator_instance_prototype(module, &callee_val)?;
                         let gen_id = self.push_generator_object(GeneratorObject {
                             owner_module,
                             invocation: Some(GeneratorInvocation {
@@ -13684,7 +13721,7 @@ impl InterpreterCore {
                             execution: None,
                             resume_dst: None,
                             phase: GeneratorPhase::SuspendedStart,
-                            prototype,
+                            prototype: None,
                         })?;
                         let gen_dst_label = gen_context_label.unwrap_or(callee_reg_label);
                         if let Err(error) =
@@ -13693,7 +13730,9 @@ impl InterpreterCore {
                             self.pop_generator_object_and_release();
                             return Err(error);
                         }
-                        if let Err(error) = self.start_generator_through_prologue(module, gen_id) {
+                        if let Err(error) =
+                            self.start_generator_through_prologue(module, gen_id, &callee_val, dst)
+                        {
                             match self.route_isolated_explicit_throw(module, error)? {
                                 None => continue,
                                 Some(error) => return Err(error),
@@ -13925,7 +13964,6 @@ impl InterpreterCore {
                         let owner_module = self.continuation_owner_module(*cid, module)?;
                         let (module_specifier, generated_function_artifact) =
                             self.closure_execution_provenance(&callee_val, module)?;
-                        let prototype = self.generator_instance_prototype(module, &callee_val)?;
                         let async_gen_id = self.create_async_generator(
                             owner_module,
                             GeneratorInvocation {
@@ -13939,7 +13977,7 @@ impl InterpreterCore {
                                 module_specifier: Some(module_specifier),
                                 generated_function_artifact,
                             },
-                            prototype,
+                            None,
                         )?;
                         let async_gen_dst_label =
                             async_gen_context_label.unwrap_or(callee_reg_label);
@@ -13956,7 +13994,9 @@ impl InterpreterCore {
                         // at the call too, and a parameter error throws from
                         // the call (it does not reject a later next()).
                         let backing = self.async_generators[async_gen_id as usize].generator_id;
-                        if let Err(error) = self.start_generator_through_prologue(module, backing) {
+                        if let Err(error) =
+                            self.start_generator_through_prologue(module, backing, &callee_val, dst)
+                        {
                             self.complete_async_generator_activation(async_gen_id);
                             match self.route_isolated_explicit_throw(module, error)? {
                                 None => continue,
@@ -14410,7 +14450,6 @@ impl InterpreterCore {
                         let owner_module = self.continuation_owner_module(*cid, module)?;
                         let (module_specifier, generated_function_artifact) =
                             self.closure_execution_provenance(&callee_val, module)?;
-                        let prototype = self.generator_instance_prototype(module, &callee_val)?;
                         let gen_id = self.push_generator_object(GeneratorObject {
                             owner_module,
                             invocation: Some(GeneratorInvocation {
@@ -14427,7 +14466,7 @@ impl InterpreterCore {
                             execution: None,
                             resume_dst: None,
                             phase: GeneratorPhase::SuspendedStart,
-                            prototype,
+                            prototype: None,
                         })?;
                         let gen_dst_label = gen_context_label.unwrap_or(callee_reg_label);
                         if let Err(error) =
@@ -14436,7 +14475,9 @@ impl InterpreterCore {
                             self.pop_generator_object_and_release();
                             return Err(error);
                         }
-                        if let Err(error) = self.start_generator_through_prologue(module, gen_id) {
+                        if let Err(error) =
+                            self.start_generator_through_prologue(module, gen_id, &callee_val, dst)
+                        {
                             match self.route_isolated_explicit_throw(module, error)? {
                                 None => continue,
                                 Some(error) => return Err(error),
@@ -14656,7 +14697,6 @@ impl InterpreterCore {
                         let owner_module = self.continuation_owner_module(*cid, module)?;
                         let (module_specifier, generated_function_artifact) =
                             self.closure_execution_provenance(&callee_val, module)?;
-                        let prototype = self.generator_instance_prototype(module, &callee_val)?;
                         let async_gen_id = self.create_async_generator(
                             owner_module,
                             GeneratorInvocation {
@@ -14670,7 +14710,7 @@ impl InterpreterCore {
                                 module_specifier: Some(module_specifier),
                                 generated_function_artifact,
                             },
-                            prototype,
+                            None,
                         )?;
                         let async_gen_dst_label =
                             async_gen_context_label.unwrap_or(callee_reg_label);
@@ -14687,7 +14727,9 @@ impl InterpreterCore {
                         // at the call too, and a parameter error throws from
                         // the call (it does not reject a later next()).
                         let backing = self.async_generators[async_gen_id as usize].generator_id;
-                        if let Err(error) = self.start_generator_through_prologue(module, backing) {
+                        if let Err(error) =
+                            self.start_generator_through_prologue(module, backing, &callee_val, dst)
+                        {
                             self.complete_async_generator_activation(async_gen_id);
                             match self.route_isolated_explicit_throw(module, error)? {
                                 None => continue,
@@ -16425,6 +16467,7 @@ impl InterpreterCore {
                             got: "a class private name".to_string(),
                         });
                     }
+                    let converted_key = key_val.is_object_like();
                     let key_val = self.member_key_primitive(module, &obj_val, key_val)?;
                     let property_key = self.executable_property_key_from_value(&key_val);
                     let has_hook_target = matches!(&obj_val, Value::Object(_))
@@ -16438,6 +16481,34 @@ impl InterpreterCore {
                     }
 
                     match obj_val {
+                        Value::Bool(_)
+                        | Value::Int(_)
+                        | Value::Float(_)
+                        | Value::BigInt(_)
+                        | Value::Symbol(_)
+                        | Value::Str(_) => {
+                            // ToObject would create a fresh wrapper. Only
+                            // strings have own properties on that wrapper,
+                            // and all its own properties are non-configurable.
+                            // The strict-delete lowering handles a false result.
+                            self.validate_executable_property_key(&property_key)?;
+                            let deleted = !matches!(
+                                (&obj_val, property_key.as_str()),
+                                (Value::Str(text), Some(name))
+                                    if Self::string_has_own_property(text, name)
+                            );
+                            let mut label = self.join_owned_label_with_temporary_budget(
+                                self.clone_register_label_with_temporary_budget(obj)?,
+                                self.get_register_label(key)?,
+                            )?;
+                            if converted_key
+                                && let Some(observed) = self.take_pending_hostcall_result_label()
+                            {
+                                label =
+                                    self.join_owned_label_with_temporary_budget(label, &observed)?;
+                            }
+                            self.write_reg_with_label(dst, Value::Bool(deleted), label)?;
+                        }
                         Value::Object(oid) => {
                             self.run_pre_runtime_property_access_hook(module, oid, &property_key)?;
                             let deleted = self.proxy_aware_delete_runtime_property(

@@ -159,6 +159,71 @@ fn console_output(source: &str) -> Result<String, String> {
 }
 
 #[test]
+fn primitive_deletion_distinguishes_own_indices_and_observes_key_coercion_once() {
+    for (source, expected) in [
+        (
+            r#"
+let called = 0;
+Object.defineProperty(Number.prototype, 'p', {get() { ++called; }});
+console.log(delete (7).p, delete true.name, delete (1n).x, delete Symbol().description, called);
+console.log(delete '💚'[0], delete '💚'[1], delete '💚'[2], delete ''.length);
+console.log(delete 'x'[-0], delete 'x'['-0'], delete 'x'['00'], delete 'x'[Symbol.iterator]);
+console.log(delete '\ud800'[0], delete '\ud800'[1], delete 'abc'['\udc00']);
+"#,
+            "true true true true 0\nfalse false true false\nfalse true true true\nfalse true true",
+        ),
+        (
+            r#"
+"use strict";
+const key = { toString() { calls++; return "0"; } };
+let calls = 0;
+function drop(value) {
+    try { return delete value[key]; } catch (e) { return e.name; }
+}
+console.log(drop(null), calls, drop(""), calls, drop("x"), calls, drop(42), calls);
+console.log(delete "x"[1], delete (1).length, delete "a".toString);
+"#,
+            "TypeError 0 true 1 TypeError 2 true 3\ntrue true true",
+        ),
+        (
+            r#"
+const boxed = new String("💚");
+boxed.p = 42;
+console.log(delete boxed[1], delete boxed[2], delete boxed.length, delete boxed.p);
+console.log(Reflect.deleteProperty(boxed, "0"), Reflect.deleteProperty(boxed, "2"));
+console.log(Reflect.deleteProperty(new Proxy(boxed, {}), "1"), boxed.length);
+"#,
+            "false true false true\nfalse true\nfalse 2",
+        ),
+    ] {
+        assert_eq!(console_output(source).unwrap(), expected, "{source}");
+    }
+}
+
+#[test]
+fn primitive_string_wrapper_proxy_cannot_hide_or_replace_a_code_unit() {
+    let source = r#"
+const boxed = new String("💚");
+const proxy = new Proxy(boxed, {
+    deleteProperty() { return true; },
+    has() { return false; },
+    get() { return "other"; }
+});
+function result(call) {
+    try { return call(); } catch (e) { return e.name; }
+}
+for (const key of ["0", "1", "length", "2", "00", "-0"]) {
+    console.log(result(() => delete proxy[key]), result(() => key in proxy),
+        result(() => proxy[key]));
+}
+"#;
+    let protected = "TypeError TypeError TypeError";
+    let absent = "true false other";
+    let expected = [protected, protected, protected, absent, absent, absent].join("\n");
+    assert_eq!(console_output(source).unwrap(), expected);
+}
+
+#[test]
 fn primitive_property_reads_match_node() {
     let mut mismatches = Vec::new();
     for (name, source, node) in CASES {

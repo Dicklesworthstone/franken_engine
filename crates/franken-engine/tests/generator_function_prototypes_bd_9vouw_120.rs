@@ -79,6 +79,76 @@ fn eval_under_gc_stress(source: &str) -> String {
     }
 }
 
+#[test]
+fn generator_prototypes_are_chosen_after_parameters_before_the_body() {
+    for (source, expected) in [
+        (
+            r#"
+let starts = 0, bodies = 0;
+const a = {}, b = {};
+function* g(x = (g.prototype = starts++ === 0 ? a : b, 41)) {
+    ++bodies;
+    yield x + 1;
+}
+const next = Object.getPrototypeOf(g.prototype).next;
+const one = g();
+const two = g.call(null);
+g.prototype = null;
+const before = bodies;
+[starts, before, Object.getPrototypeOf(one) === a, Object.getPrototypeOf(two) === b,
+ next.call(one).value, bodies].join();
+"#,
+            "2,0,true,true,42,1",
+        ),
+        (
+            r#"
+const g = function* (x = (g.prototype = null)) {};
+const saved = g.prototype;
+const proto = Object.getPrototypeOf(saved);
+const it = g();
+g.prototype = saved;
+[Object.getPrototypeOf(it) === proto, Object.getPrototypeOf(g(0)) === saved].join();
+"#,
+            "true,true",
+        ),
+        (
+            r#"
+const a = {};
+const g = async function* (x = (g.prototype = a)) {};
+const old = g.prototype;
+const it = g();
+const next = g(42);
+g.prototype = old;
+[Object.getPrototypeOf(it) === a, Object.getPrototypeOf(next) === a].join();
+"#,
+            "true,true",
+        ),
+        (
+            r#"
+const bad = {}, expected = {};
+function fail() { throw bad; }
+function* g(x = fail()) { yield 1; }
+let result = expected, caught = false;
+try { result = g(); } catch (e) { caught = e === bad; }
+[caught, result === expected, g(0).next().value].join();
+"#,
+            "true,true,1",
+        ),
+        (
+            r#"
+const proto = {};
+const owner = { *gen([x = (this.gen.prototype = proto)]) { yield x; } };
+const result = owner.gen([]);
+Object.getPrototypeOf(result) === proto ? "live" : "stale";
+"#,
+            "live",
+        ),
+    ] {
+        assert_eq!(eval(source), expected, "{source}");
+        assert_eq!(eval_under_gc_stress(source), expected, "{source}");
+    }
+}
+
 /// Each generator function has its own `prototype`, inheriting %GeneratorPrototype% with no own properties; its generators inherit from it.
 #[test]
 fn generator_prototypes_own_prototype_per_function() {

@@ -6229,14 +6229,13 @@ impl InterpreterCore {
 
     /// A string primitive's own properties: its code-unit indices and
     /// `length` (the String exotic object's own properties).
+    pub(super) fn string_has_own_property(receiver: &JsString, key: &str) -> bool {
+        key == "length" || Self::canonical_array_index_property(key, receiver.utf16_len()).is_some()
+    }
+
     pub(super) fn string_own_property_value(receiver: &JsString, key: &str) -> Option<Value> {
-        if Self::canonical_array_index_property(key, receiver.utf16_len()).is_some()
-            || key == "length"
-        {
-            Some(Self::string_property_value(receiver, key))
-        } else {
-            None
-        }
+        Self::string_has_own_property(receiver, key)
+            .then(|| Self::string_property_value(receiver, key))
     }
 
     /// ES2020 6.2.4.8 GetValue on a primitive base: [[Get]] on ToObject(base)
@@ -8464,7 +8463,7 @@ impl InterpreterCore {
         // A string primitive's own properties are its indices and `length`
         // (ToObject(this) in Object.prototype.hasOwnProperty).
         if let (Value::Str(text), Some(key)) = (receiver, property_key.as_str()) {
-            return Self::string_own_property_value(text, key).is_some();
+            return Self::string_has_own_property(text, key);
         }
         let Value::Object(object_id) = receiver else {
             return false;
@@ -10850,6 +10849,12 @@ impl InterpreterCore {
                 .get(object_id.0 as usize)
                 .ok_or(InterpreterError::ObjectNotFound { id: object_id.0 })?;
             if object.is_array && key.as_str() == Some("length") {
+                return Ok(false);
+            }
+            if let Some(Value::Str(text)) = object.primitive_value()
+                && let Some(name) = key.as_str()
+                && Self::string_has_own_property(text, name)
+            {
                 return Ok(false);
             }
             if let Some(view) = &object.typed_array

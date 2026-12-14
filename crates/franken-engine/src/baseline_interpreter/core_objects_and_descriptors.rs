@@ -1500,6 +1500,14 @@ impl InterpreterCore {
         object_id: ObjectId,
         key: &RuntimePropertyKey,
     ) -> Option<PropertyDescriptorFields> {
+        // Proxy invariants consult the target's descriptor without creating
+        // a guest descriptor object. Boxed string indices and length are
+        // virtual, non-configurable own properties on this path as well.
+        if let Some(Value::Str(text)) = self.primitive_wrapper_value(object_id)
+            && let Some(fields) = Self::string_own_property_descriptor_fields(text, key)
+        {
+            return Some(fields);
+        }
         let visible = match key {
             RuntimePropertyKey::String(key) => self.own_runtime_property_visible(object_id, key),
             RuntimePropertyKey::Symbol(_) => true,

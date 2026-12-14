@@ -37,9 +37,8 @@
 //!   [`MAX_GLOBAL_MATCH_RETAINED_BYTES`]) and stops with
 //!   [`GlobalMatchError::Retention`] when the next match would exceed it.
 
-use std::collections::BTreeMap;
 use std::rc::Rc;
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
 use regex::Regex;
 
@@ -48,7 +47,9 @@ use super::JsString;
 use super::regexp_input::{
     RegExpInput, decode_wtf8_code_point, encode_code_unit, next_code_point_byte_offset,
 };
-use super::regexp_syntax::{GroupModifiers, parse_group_modifiers};
+use super::regexp_syntax::{
+    GroupModifiers, UnicodeProperty, parse_group_modifiers, unicode_case_equivalents,
+};
 
 mod execution;
 use execution::Run;
@@ -615,45 +616,6 @@ fn build_legacy_case_equivalents() -> Box<[(char, Box<[char]>)]> {
     groups.into_boxed_slice()
 }
 
-/// Simple-fold equivalence classes, from the same Unicode tables the native
-/// automaton uses. Only cased scalars can belong to a nontrivial class.
-fn unicode_case_equivalents(c: char) -> &'static [char] {
-    use regex_syntax::hir::{Class, ClassUnicode, ClassUnicodeRange, HirKind};
-
-    static GROUPS: OnceLock<BTreeMap<char, Arc<[char]>>> = OnceLock::new();
-    let groups = GROUPS.get_or_init(|| {
-        let cased = regex_syntax::Parser::new()
-            .parse(r"\p{Cased}")
-            .expect("regex-syntax provides the Unicode Cased property");
-        let HirKind::Class(Class::Unicode(cased)) = cased.kind() else {
-            unreachable!("Cased is a Unicode scalar class");
-        };
-        let mut groups = BTreeMap::new();
-        for range in cased.ranges() {
-            for c in range.start()..=range.end() {
-                if groups.contains_key(&c) {
-                    continue;
-                }
-                let mut class = ClassUnicode::new([ClassUnicodeRange::new(c, c)]);
-                class.case_fold_simple();
-                let ranges = class.ranges();
-                if ranges.len() == 1 && ranges[0].start() == ranges[0].end() {
-                    continue;
-                }
-                let members: Arc<[char]> = ranges
-                    .iter()
-                    .flat_map(|range| range.start()..=range.end())
-                    .collect();
-                for &member in members.iter() {
-                    groups.insert(member, Arc::clone(&members));
-                }
-            }
-        }
-        groups
-    });
-    groups.get(&c).map_or(&[], Arc::as_ref)
-}
-
 /// ES2020 21.2.2.8.2 Canonicalize. Without `u`: the single-character upper
 /// case, except that a non-ASCII character never maps to ASCII. With `u`:
 /// use the first member of the Unicode simple-fold class as its identity.
@@ -691,29 +653,14 @@ fn is_word_char(c: CodePoint, unicode_ignore_case: bool) -> bool {
         || (unicode_ignore_case && matches!(c.0, 0x017F | 0x212A))
 }
 
-/// `ID_Start` and `ID_Continue` (Unicode derived properties), as one-character
-/// `regex` sets built once.
-fn identifier_sets() -> &'static (Regex, Regex) {
-    static SETS: OnceLock<(Regex, Regex)> = OnceLock::new();
-    SETS.get_or_init(|| {
-        let set = |property: &str| {
-            Regex::new(&format!(r"^\p{{{property}}}$")).expect("Unicode identifier property")
-        };
-        (set("ID_Start"), set("ID_Continue"))
-    })
-}
-
 fn is_identifier_start(c: char) -> bool {
-    let mut buffer = [0u8; 4];
-    c == '$' || c == '_' || identifier_sets().0.is_match(c.encode_utf8(&mut buffer))
+    matches!(c, '$' | '_')
+        || icu_properties::CodePointSetData::new::<icu_properties::props::IdStart>().contains(c)
 }
 
 fn is_identifier_part(c: char) -> bool {
-    let mut buffer = [0u8; 4];
-    c == '$'
-        || c == '\u{200C}'
-        || c == '\u{200D}'
-        || identifier_sets().1.is_match(c.encode_utf8(&mut buffer))
+    matches!(c, '$' | '\u{200C}' | '\u{200D}')
+        || icu_properties::CodePointSetData::new::<icu_properties::props::IdContinue>().contains(c)
 }
 
 // ---------------------------------------------------------------------------
@@ -722,8 +669,8 @@ fn is_identifier_part(c: char) -> bool {
 struct CharClass {
     /// Sorted, merged, inclusive code point ranges.
     ranges: Vec<(u32, u32)>,
-    /// `\p{..}`/`\P{..}` sets, each a `regex` class matching one character.
-    properties: Vec<Regex>,
+    /// Borrowed code point predicates, including the surrogate interval.
+    properties: Vec<UnicodeProperty>,
     negated: bool,
 }
 
@@ -738,15 +685,7 @@ impl CharClass {
         {
             return true;
         }
-        if self.properties.is_empty() {
-            return false;
-        }
-        let mut buffer = [0u8; 4];
-        let Some(scalar) = char::from_u32(c.0) else {
-            return false;
-        };
-        let text: &str = scalar.encode_utf8(&mut buffer);
-        self.properties.iter().any(|set| set.is_match(text))
+        self.properties.iter().any(|set| set.contains(value))
     }
 }
 
@@ -754,7 +693,7 @@ impl CharClass {
 #[derive(Default)]
 struct RangeSet {
     ranges: Vec<(u32, u32)>,
-    properties: Vec<Regex>,
+    properties: Vec<UnicodeProperty>,
 }
 
 impl RangeSet {
@@ -989,9 +928,8 @@ struct Parser {
     pending_names: Vec<(usize, String)>,
     /// Groups open around the cursor (bounded by [`MAX_GROUP_NESTING`]).
     depth: usize,
-    /// Property-escape sets compiled so far, by escape text: a repeated
-    /// `\p{L}` reuses one compiled set (franken_engine#2).
-    property_sets: std::collections::HashMap<(String, bool), Regex>,
+    /// Repeated escapes share the same resolved property and folding mode.
+    property_sets: std::collections::HashMap<(String, bool), UnicodeProperty>,
     /// Property escapes parsed so far (bounded by
     /// `regexp_syntax::MAX_PROPERTY_ESCAPES`).
     property_escapes: usize,
@@ -1511,31 +1449,22 @@ impl Parser {
         if self.property_escapes > super::regexp_syntax::MAX_PROPERTY_ESCAPES {
             return Err(super::regexp_syntax::TOO_MANY_PROPERTY_ESCAPES.to_string());
         }
-        let surrogate = super::regexp_syntax::property_escape_matches_surrogates(&text);
         // In v mode folding precedes complementation. In u mode the
         // matcher folds candidates against the already complemented set.
         // Include the effective mode in the intra-pattern property cache.
         let fold = self.unicode_sets && self.ignore_case;
         let cache_key = (text, fold);
         let set = match self.property_sets.get(&cache_key) {
-            Some(set) => set.clone(),
+            Some(set) => *set,
             None => {
-                let class = super::regexp_syntax::surrogate_property_class(&cache_key.0)
-                    .unwrap_or(cache_key.0.as_str());
-                let set = regex::RegexBuilder::new(&format!("^[{class}]$"))
-                    .case_insensitive(fold)
-                    .build()
-                    .map_err(|_| "Invalid property name".to_string())?;
-                self.property_sets.insert(cache_key, set.clone());
+                let set =
+                    UnicodeProperty::parse(&cache_key.0, fold).ok_or("Invalid property name")?;
+                self.property_sets.insert(cache_key, set);
                 set
             }
         };
         Ok(RangeSet {
-            ranges: if surrogate {
-                vec![(0xD800, 0xDFFF)]
-            } else {
-                Vec::new()
-            },
+            ranges: Vec::new(),
             properties: vec![set],
         })
     }
@@ -3344,6 +3273,37 @@ mod tests {
             exec(r"(?<a>x)\k<a>(?<b>y)\k<b>\k<a>", "", "xxyyx"),
             Some((0, groups(&[Some("xxyyx"), Some("x"), Some("y")])))
         );
+    }
+
+    #[test]
+    fn unicode_property_predicates_retain_fold_order_and_surrogate_keys() {
+        for (pattern, flags, input, expected) in [
+            (r"(?<=x)\p{sc=Berf}", "u", "x\u{16ea0}", true),
+            (r"(?<=x)\P{scx=Beria_Erfe}", "v", "x\u{16ea0}", false),
+            (r"(?<=x)\p{CWKCF}", "u", "x\u{a0}", true),
+            (r"(?=\p{scx=Latin})\p{Mark}", "u", "\u{301}", true),
+            (
+                r"(?<\u{16ea0}>\p{Lu})\k<\u{16ea0}>",
+                "iu",
+                "\u{16ea0}\u{16ebb}",
+                true,
+            ),
+            (r"(?i:\P{Lu})\P{Lu}", "v", "7a", true),
+            (r"(?i:\P{Lu})\P{Lu}", "v", "aa", false),
+            (r"(?i:\P{Lu})\P{Lu}", "u", "Aa", true),
+            (r"(?i:\P{Lu})", "v", "\u{16ebb}", false),
+            (r"(?i:\P{Lu})", "u", "\u{16ea0}", true),
+        ] {
+            assert_eq!(
+                exec(pattern, flags, input).is_some(),
+                expected,
+                "/{pattern}/{flags}"
+            );
+        }
+        let lone = JsString::from_code_units(&[0xd800, 0x78, 0xd800]);
+        let (_, captured) = exec_string(r"^(\p{sc=Unknown})(?=x)x\1$", "u", &lone)
+            .expect("capture and compare an unpaired surrogate");
+        assert_eq!(captured[1], Some(JsString::from_code_units(&[0xd800])));
     }
 
     /// Property escapes are bounded in number and compiled once per name.

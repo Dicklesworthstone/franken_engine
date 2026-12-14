@@ -35,6 +35,9 @@ use std::borrow::Cow;
 
 use super::regexp_input::encode_code_unit;
 
+mod unicode_property;
+pub(super) use unicode_property::{UnicodeProperty, unicode_case_equivalents};
+
 /// ECMAScript WhiteSpace and LineTerminator code points (ES2020 11.2, 11.3),
 /// as the body of a character class.
 const JS_SPACE_CLASS_BODY: &str = r"\t\n\x0B\x0C\r \x{A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}\x{FEFF}";
@@ -68,6 +71,7 @@ pub(super) fn js_pattern_to_rust_wtf8<'a>(pattern: &'a str, flags: &str) -> Cow<
 fn js_pattern_to_rust_with_mode<'a>(pattern: &'a str, flags: &str, wtf8: bool) -> Cow<'a, str> {
     let dot_all = flags.contains('s');
     let unicode = flags.contains('u') || flags.contains('v');
+    let ignore_case = flags.contains('i');
     // A 4-byte UTF-8 sequence is a supplementary character, which without
     // `u` is a surrogate pair whose low half a quantifier binds to
     // (bd-9vouw.156): `/^😀?$/` has nothing else to rewrite. In WTF-8 mode,
@@ -77,6 +81,7 @@ fn js_pattern_to_rust_with_mode<'a>(pattern: &'a str, flags: &str, wtf8: bool) -
         matches!(byte, b'\\' | b'[' | b'{')
             || (byte == b'.' && (!dot_all || wtf8))
             || (byte >= 0xF0 && !unicode)
+            || (byte >= 0x80 && unicode && ignore_case)
     }) && !pattern.contains("(?")
     {
         return Cow::Borrowed(pattern);
@@ -92,6 +97,8 @@ fn js_pattern_to_rust_with_mode<'a>(pattern: &'a str, flags: &str, wtf8: bool) -
         unicode,
         unicode_sets: flags.contains('v'),
         dot_all,
+        ignore_case,
+        property_classes: Default::default(),
         named_groups,
         wtf8: wtf8 && unicode,
     };
@@ -296,6 +303,8 @@ struct Translator {
     unicode: bool,
     unicode_sets: bool,
     dot_all: bool,
+    ignore_case: bool,
+    property_classes: std::collections::BTreeMap<(String, bool), (String, SurrogateSet)>,
     named_groups: bool,
     wtf8: bool,
 }
@@ -305,8 +314,29 @@ impl Translator {
         self.chars.get(self.index + offset).copied()
     }
 
+    fn property_class(&mut self, text: String) -> (String, SurrogateSet) {
+        let ignore_case = self.ignore_case;
+        let fold_first = self.unicode_sets && ignore_case;
+        self.property_classes
+            .entry((text, ignore_case))
+            .or_insert_with_key(|(text, _)| {
+                let Some(property) = UnicodeProperty::parse(text, fold_first) else {
+                    // Invalid names are diagnosed before translation. String
+                    // properties have their own evaluator in v mode.
+                    return (text.clone(), SurrogateSet::empty());
+                };
+                let surrogates = if property.contains(0xd800) {
+                    SurrogateSet::all()
+                } else {
+                    SurrogateSet::empty()
+                };
+                (property.scalar_class(text, ignore_case), surrogates)
+            })
+            .clone()
+    }
+
     fn pattern(&mut self) {
-        let mut outer_dot_all = Vec::new();
+        let mut outer_flags = Vec::new();
         while let Some(c) = self.peek(0) {
             match c {
                 '\\' if self.peek(1).is_some() => self.atom_escape(),
@@ -316,8 +346,9 @@ impl Translator {
                     && let Ok((modifiers, end)) =
                         parse_group_modifiers(&self.chars, self.index + 2) =>
                 {
-                    outer_dot_all.push(self.dot_all);
+                    outer_flags.push((self.dot_all, self.ignore_case));
                     self.dot_all = modifiers.dot_all.unwrap_or(self.dot_all);
+                    self.ignore_case = modifiers.ignore_case.unwrap_or(self.ignore_case);
                     // JS permits an empty list after the minus. Rust's
                     // flag syntax requires that redundant minus omitted.
                     let stop = end - 1 - usize::from(self.chars[end - 2] == '-');
@@ -333,17 +364,17 @@ impl Translator {
                     // Do not encode a supplementary letter in a name as
                     // two pattern atoms. Escaped names remain for the
                     // backtracking parser when `regex` does not admit them.
-                    outer_dot_all.push(self.dot_all);
+                    outer_flags.push((self.dot_all, self.ignore_case));
                     self.copy_group_name();
                 }
                 '(' => {
-                    outer_dot_all.push(self.dot_all);
+                    outer_flags.push((self.dot_all, self.ignore_case));
                     self.out.push('(');
                     self.index += 1;
                 }
                 ')' => {
-                    if let Some(outer) = outer_dot_all.pop() {
-                        self.dot_all = outer;
+                    if let Some(outer) = outer_flags.pop() {
+                        (self.dot_all, self.ignore_case) = outer;
                     }
                     self.out.push(')');
                     self.index += 1;
@@ -368,6 +399,10 @@ impl Translator {
                     // Leave the following quantifier in the token stream:
                     // it binds to the emitted low unit, not the pair.
                     self.push_code_point_units(c);
+                    self.index += 1;
+                }
+                _ if self.unicode && self.ignore_case && !c.is_ascii() => {
+                    push_folded_atom(&mut self.out, u32::from(c));
                     self.index += 1;
                 }
                 _ => {
@@ -475,8 +510,7 @@ impl Translator {
                 self.out.push(escaped);
                 self.index += 2;
             }
-            // Property names are shared; copy `\p{..}` whole so its brace is
-            // not read as a literal.
+            // Read a complete escape, including its property name.
             'p' | 'P' => {
                 let end = self.chars[self.index..]
                     .iter()
@@ -489,23 +523,14 @@ impl Translator {
                     .and_then(string_property_pattern);
                 if let Some(pattern) = string_property {
                     self.out.push_str(&pattern);
-                } else if self.wtf8 {
-                    let scalar = match surrogate_property_class(&text) {
-                        Some(class) if class == NEVER => None,
-                        Some(class) => Some(class),
-                        None => Some(text.as_str()),
-                    };
-                    let surrogates = if property_escape_matches_surrogates(&text) {
-                        SurrogateSet::all()
-                    } else {
-                        SurrogateSet::empty()
-                    };
-                    self.out
-                        .push_str(&combine_scalar_and_surrogates(scalar, &surrogates));
                 } else {
-                    match surrogate_property_class(&text) {
-                        Some(class) => self.out.push_str(class),
-                        None => self.out.push_str(&text),
+                    let (class, surrogates) = self.property_class(text);
+                    if self.wtf8 {
+                        let scalar = (class != NEVER).then_some(class.as_str());
+                        self.out
+                            .push_str(&combine_scalar_and_surrogates(scalar, &surrogates));
+                    } else {
+                        self.out.push_str(&class);
                     }
                 }
                 self.index = end;
@@ -531,6 +556,14 @@ impl Translator {
     }
 
     /// `\u` outside a class.
+    fn push_unicode_atom(&mut self, value: u32) {
+        if self.ignore_case {
+            push_folded_atom(&mut self.out, value);
+        } else {
+            push_char(&mut self.out, value);
+        }
+    }
+
     fn atom_unicode_escape(&mut self) {
         if let Some(unit) = self.code_unit_escape_at(0) {
             self.index += 6;
@@ -539,7 +572,7 @@ impl Translator {
                 return;
             }
             if !is_surrogate(unit) {
-                push_char(&mut self.out, unit);
+                self.push_unicode_atom(unit);
                 return;
             }
             if is_in(unit, HIGH_SURROGATES)
@@ -547,7 +580,7 @@ impl Translator {
                 && is_in(low, LOW_SURROGATES)
             {
                 self.index += 6;
-                push_char(&mut self.out, combine(unit, low));
+                self.push_unicode_atom(combine(unit, low));
                 return;
             }
             if self.wtf8 {
@@ -577,7 +610,7 @@ impl Translator {
                     self.out.push_str(NEVER);
                 }
             } else {
-                push_char(&mut self.out, value);
+                self.push_unicode_atom(value);
             }
             self.index += 4 + close;
             return;
@@ -734,6 +767,9 @@ impl Translator {
             push_range(body, first, last);
         } else if self.unicode {
             push_scalar_range(body, first, last);
+            if self.ignore_case {
+                push_additional_folds(body, first, last);
+            }
             if self.wtf8 {
                 surrogates.insert_range(first, last);
             }
@@ -821,15 +857,8 @@ impl Translator {
                 let end = close.map_or(self.index, |close| self.index + close + 1);
                 let text: String = self.chars[self.index - 2..end].iter().collect();
                 self.index = end;
-                let surrogates = if property_escape_matches_surrogates(&text) {
-                    SurrogateSet::all()
-                } else {
-                    SurrogateSet::empty()
-                };
-                ClassAtom::Set(
-                    surrogate_property_class(&text).map_or(text, |class| class.to_string()),
-                    surrogates,
-                )
+                let (class, surrogates) = self.property_class(text);
+                ClassAtom::Set(class, surrogates)
             }
             other => ClassAtom::Char(u32::from(other)),
         }
@@ -859,8 +888,8 @@ impl Translator {
     /// (bd-9vouw.355).
     fn unicode_sets_class(&mut self) {
         let start = self.index;
-        if self.wtf8 || self.class_has_strings() {
-            if let Some(value) = self.class_set_value() {
+        if self.wtf8 || self.ignore_case || self.class_has_strings() {
+            if let Some(value) = self.class_set_value(0) {
                 self.emit_class_set(value);
                 return;
             }
@@ -944,7 +973,11 @@ impl Translator {
     /// The cursor is on `[`; `None` (the caller rewinds) for a form this
     /// evaluator leaves to the pass-through, such as a negated class holding
     /// strings, an early error (MayContainStrings).
-    fn class_set_value(&mut self) -> Option<ClassSetValue> {
+    fn class_set_value(&mut self, depth: usize) -> Option<ClassSetValue> {
+        if depth >= super::regexp_backtrack::MAX_GROUP_NESTING {
+            // Fall back to the iterative class translator.
+            return None;
+        }
         self.index += 1;
         let negated = self.peek(0) == Some('^');
         if negated {
@@ -953,30 +986,56 @@ impl Translator {
         let mut value = if self.peek(0) == Some(']') {
             ClassSetValue::empty()
         } else {
-            let first = self.class_set_union_item()?;
-            match (self.peek(0), self.peek(1)) {
-                (Some('&'), Some('&')) | (Some('-'), Some('-')) => {
-                    let operator = self.peek(0)?;
-                    let mut value = first;
-                    while self.peek(0) == Some(operator) && self.peek(1) == Some(operator) {
-                        self.index += 2;
-                        let operand = self.class_set_operand()?;
-                        value = if operator == '&' {
-                            value.intersect(operand)
+            let mut value = self.class_set_union_item(depth)?;
+            let operator = match (self.peek(0), self.peek(1)) {
+                (Some('&'), Some('&')) => "&&",
+                (Some('-'), Some('-')) => "--",
+                _ => "",
+            };
+            // Each operand is already bracketed. Emit a single chain
+            // instead of copying and nesting the entire prefix per item.
+            if self.peek(0) != Some(']') {
+                let mut expression = String::from("[");
+                expression.push_str(&value.chars);
+                while self.peek(0).is_some_and(|c| c != ']') {
+                    let other = if operator.is_empty() {
+                        self.class_set_union_item(depth)?
+                    } else {
+                        if !self.chars[self.index..].starts_with(if operator == "&&" {
+                            &['&', '&']
                         } else {
-                            value.subtract(operand)
-                        };
+                            &['-', '-']
+                        }) {
+                            return None;
+                        }
+                        self.index += 2;
+                        self.class_set_operand(depth)?
+                    };
+                    expression.push_str(operator);
+                    expression.push_str(&other.chars);
+                    match operator {
+                        "&&" => {
+                            value.surrogates = value.surrogates.intersect(&other.surrogates);
+                            value
+                                .strings
+                                .retain(|string| other.strings.contains(string));
+                        }
+                        "--" => {
+                            value.surrogates = value.surrogates.subtract(&other.surrogates);
+                            value
+                                .strings
+                                .retain(|string| !other.strings.contains(string));
+                        }
+                        _ => {
+                            value.surrogates = value.surrogates.union(&other.surrogates);
+                            value.strings.extend(other.strings);
+                        }
                     }
-                    value
                 }
-                _ => {
-                    let mut value = first;
-                    while self.peek(0).is_some_and(|c| c != ']') {
-                        value = value.union(self.class_set_union_item()?);
-                    }
-                    value
-                }
+                expression.push(']');
+                value.chars = expression;
             }
+            value
         };
         if self.peek(0) != Some(']') {
             return None;
@@ -997,7 +1056,7 @@ impl Translator {
     }
 
     /// A ClassUnion item: a ClassSetRange (`a-z`) or a ClassSetOperand.
-    fn class_set_union_item(&mut self) -> Option<ClassSetValue> {
+    fn class_set_union_item(&mut self, depth: usize) -> Option<ClassSetValue> {
         let start = self.index;
         let first = self.class_set_character();
         if let Some(first) = first
@@ -1011,6 +1070,9 @@ impl Translator {
             }
             let mut chars = String::new();
             push_scalar_range(&mut chars, first, last);
+            if self.ignore_case {
+                push_additional_folds(&mut chars, first, last);
+            }
             let mut value = if chars.is_empty() {
                 ClassSetValue::empty()
             } else {
@@ -1022,7 +1084,7 @@ impl Translator {
             return Some(value);
         }
         self.index = start;
-        self.class_set_operand()
+        self.class_set_operand(depth)
     }
 
     /// A ClassSetCharacter at the cursor (a literal or a character escape),
@@ -1054,23 +1116,28 @@ impl Translator {
 
     /// A ClassSetOperand: a nested class, a `\q{..}` string disjunction, a
     /// class escape or property escape, or a single character.
-    fn class_set_operand(&mut self) -> Option<ClassSetValue> {
+    fn class_set_operand(&mut self, depth: usize) -> Option<ClassSetValue> {
         match (self.peek(0)?, self.peek(1)) {
-            ('[', _) => self.class_set_value(),
+            ('[', _) => self.class_set_value(depth + 1),
             ('\\', Some('q')) if self.peek(2) == Some('{') => {
                 self.index += 3;
-                let mut value = ClassSetValue::empty();
+                let mut value = ClassSetValue::chars(String::from("["));
                 let mut current = Vec::new();
                 loop {
                     match self.peek(0)? {
                         '}' => {
                             self.index += 1;
-                            value.add_string(std::mem::take(&mut current));
+                            value.add_string(current, self.ignore_case);
+                            if value.chars.len() == 1 {
+                                value.chars = NEVER.to_string();
+                            } else {
+                                value.chars.push(']');
+                            }
                             return Some(value);
                         }
                         '|' => {
                             self.index += 1;
-                            value.add_string(std::mem::take(&mut current));
+                            value.add_string(std::mem::take(&mut current), self.ignore_case);
                         }
                         _ => current.push(self.class_set_character()?),
                     }
@@ -1080,7 +1147,7 @@ impl Translator {
                 self.index += KEYCAP_ESCAPE.len();
                 let mut value = ClassSetValue::empty();
                 for key in ['#', '*', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9'] {
-                    value.add_string(vec![u32::from(key), 0xFE0F, 0x20E3]);
+                    value.strings.insert(vec![u32::from(key), 0xFE0F, 0x20E3]);
                 }
                 Some(value)
             }
@@ -1134,6 +1201,9 @@ impl Translator {
                 } else {
                     let mut chars = String::from("[");
                     push_char(&mut chars, value);
+                    if self.ignore_case {
+                        push_additional_folds(&mut chars, value, value);
+                    }
                     chars.push(']');
                     Some(ClassSetValue::chars(chars))
                 }
@@ -1170,6 +1240,8 @@ impl Translator {
                             .to_wtf8_regex()
                             .expect("surrogate unit encodes to WTF-8"),
                     );
+                } else if self.ignore_case {
+                    push_folded_atom(&mut text, unit);
                 } else {
                     push_char(&mut text, unit);
                 }
@@ -1233,58 +1305,27 @@ impl ClassSetValue {
     }
 
     /// A `\q{..}` alternative: a single character joins the characters.
-    fn add_string(&mut self, string: Vec<u32>) {
+    fn add_string(&mut self, mut string: Vec<u32>, ignore_case: bool) {
         if let [unit] = string.as_slice() {
             if is_surrogate(*unit) {
                 self.surrogates.insert_range(*unit, *unit);
             } else {
-                let mut chars = String::from("[");
-                chars.push_str(&self.chars);
-                push_char(&mut chars, *unit);
-                chars.push(']');
-                self.chars = chars;
+                push_char(&mut self.chars, *unit);
+                if ignore_case {
+                    push_additional_folds(&mut self.chars, *unit, *unit);
+                }
             }
         } else {
+            if ignore_case {
+                let mapper = icu_casemap::CaseMapper::new();
+                for unit in &mut string {
+                    if let Some(c) = char::from_u32(*unit) {
+                        *unit = u32::from(mapper.simple_fold(c));
+                    }
+                }
+            }
             self.strings.insert(string);
         }
-    }
-
-    fn union(mut self, other: Self) -> Self {
-        self.chars = if self.chars == NEVER {
-            other.chars
-        } else if other.chars == NEVER {
-            self.chars
-        } else {
-            format!("[{}{}]", self.chars, other.chars)
-        };
-        self.surrogates = self.surrogates.union(&other.surrogates);
-        self.strings.extend(other.strings);
-        self
-    }
-
-    fn intersect(mut self, other: Self) -> Self {
-        self.chars = if self.chars == NEVER || other.chars == NEVER {
-            NEVER.to_string()
-        } else {
-            format!("[{}&&{}]", self.chars, other.chars)
-        };
-        self.surrogates = self.surrogates.intersect(&other.surrogates);
-        self.strings.retain(|string| other.strings.contains(string));
-        self
-    }
-
-    fn subtract(mut self, other: Self) -> Self {
-        self.chars = if self.chars == NEVER {
-            NEVER.to_string()
-        } else if other.chars == NEVER {
-            self.chars
-        } else {
-            format!("[{}--{}]", self.chars, other.chars)
-        };
-        self.surrogates = self.surrogates.subtract(&other.surrogates);
-        self.strings
-            .retain(|string| !other.strings.contains(string));
-        self
     }
 }
 
@@ -1378,7 +1419,30 @@ fn split(code_point: u32) -> (u32, u32) {
 }
 
 fn push_char(out: &mut String, code_point: u32) {
-    out.push_str(&format!(r"\x{{{code_point:X}}}"));
+    use std::fmt::Write as _;
+    let _ = write!(out, r"\x{{{code_point:X}}}");
+}
+
+fn push_folded_atom(out: &mut String, point: u32) {
+    let folds = unicode_property::additional_folds(point, point);
+    if folds.is_empty() {
+        push_char(out, point);
+    } else {
+        out.push('[');
+        push_char(out, point);
+        for &(_, other) in folds {
+            push_char(out, other);
+        }
+        out.push(']');
+    }
+}
+
+fn push_additional_folds(out: &mut String, first: u32, last: u32) {
+    for &(_, other) in unicode_property::additional_folds(first, last) {
+        if !(first..=last).contains(&other) {
+            push_char(out, other);
+        }
+    }
 }
 
 fn push_range(out: &mut String, first: u32, last: u32) {
@@ -1420,9 +1484,9 @@ fn push_non_unicode_range(out: &mut String, first: u32, last: u32) {
 // take exactly these spellings: case-sensitive, no spaces, no `Is`/`In`
 // prefixes, no other properties. The `regex` crate matches property names
 // loosely (UTS #18), so `\p{greek}`, `\p{ Lu }` and `\p{Block=Basic_Latin}`
-// were accepted. The tables are the Unicode 16.0 aliases
-// (PropertyAliases.txt, PropertyValueAliases.txt) that Node v22.2.0
-// (Unicode 15.1) accepts.
+// were accepted. Keep the ECMAScript spellings from the Unicode 17
+// PropertyAliases and PropertyValueAliases tables. ICU also knows ISO
+// script codes that do not name a Unicode Script property value.
 // ---------------------------------------------------------------------------
 /// Binary properties and General_Category values usable alone (`\p{Alpha}`,
 /// `\p{Lu}`).
@@ -1724,6 +1788,8 @@ const SCRIPT_VALUES: &[&str] = &[
     "Batk",
     "Beng",
     "Bengali",
+    "Berf",
+    "Beria_Erfe",
     "Bhaiksuki",
     "Bhks",
     "Bopo",
@@ -1776,6 +1842,8 @@ const SCRIPT_VALUES: &[&str] = &[
     "Elymaic",
     "Ethi",
     "Ethiopic",
+    "Gara",
+    "Garay",
     "Geor",
     "Georgian",
     "Glag",
@@ -1790,9 +1858,11 @@ const SCRIPT_VALUES: &[&str] = &[
     "Grek",
     "Gujarati",
     "Gujr",
+    "Gukh",
     "Gunjala_Gondi",
     "Gurmukhi",
     "Guru",
+    "Gurung_Khema",
     "Han",
     "Hang",
     "Hangul",
@@ -1832,8 +1902,10 @@ const SCRIPT_VALUES: &[&str] = &[
     "Khoj",
     "Khojki",
     "Khudawadi",
+    "Kirat_Rai",
     "Kits",
     "Knda",
+    "Krai",
     "Kthi",
     "Lana",
     "Lao",
@@ -1903,6 +1975,7 @@ const SCRIPT_VALUES: &[&str] = &[
     "Ogam",
     "Ogham",
     "Ol_Chiki",
+    "Ol_Onal",
     "Olck",
     "Old_Hungarian",
     "Old_Italic",
@@ -1913,6 +1986,7 @@ const SCRIPT_VALUES: &[&str] = &[
     "Old_South_Arabian",
     "Old_Turkic",
     "Old_Uyghur",
+    "Onao",
     "Oriya",
     "Orkh",
     "Orya",
@@ -1955,6 +2029,8 @@ const SCRIPT_VALUES: &[&str] = &[
     "Shrd",
     "Sidd",
     "Siddham",
+    "Sidetic",
+    "Sidt",
     "SignWriting",
     "Sind",
     "Sinh",
@@ -1968,6 +2044,8 @@ const SCRIPT_VALUES: &[&str] = &[
     "Soyombo",
     "Sund",
     "Sundanese",
+    "Sunu",
+    "Sunuwar",
     "Sylo",
     "Syloti_Nagri",
     "Syrc",
@@ -1978,6 +2056,7 @@ const SCRIPT_VALUES: &[&str] = &[
     "Tai_Le",
     "Tai_Tham",
     "Tai_Viet",
+    "Tai_Yo",
     "Takr",
     "Takri",
     "Tale",
@@ -1988,6 +2067,7 @@ const SCRIPT_VALUES: &[&str] = &[
     "Tangsa",
     "Tangut",
     "Tavt",
+    "Tayo",
     "Telu",
     "Telugu",
     "Tfng",
@@ -2001,7 +2081,13 @@ const SCRIPT_VALUES: &[&str] = &[
     "Tirh",
     "Tirhuta",
     "Tnsa",
+    "Todhri",
+    "Todr",
+    "Tolong_Siki",
+    "Tols",
     "Toto",
+    "Tulu_Tigalari",
+    "Tutg",
     "Ugar",
     "Ugaritic",
     "Unknown",
@@ -2572,95 +2658,6 @@ fn string_property_pattern(body: &str) -> Option<String> {
         "RGI_Emoji" => format!("(?:{zwj}|{TAG}|{FLAG}|{MODIFIER}|{KEYCAP}|{})", basic()),
         _ => return None,
     })
-}
-
-/// The scalar class for a `\p{..}` or `\P{..}` (whole escape text) that the
-/// `regex` crate does not define directly:
-/// - `Cs` / `Surrogate`: Rust `char` excludes surrogates, so scalar matching
-///   is empty for `\p{Cs}` and any scalar for `\P{Cs}` (WTF-8 mode adds the
-///   surrogate byte range via `property_escape_matches_surrogates`).
-/// - `Script=Unknown` / `Zzzz` and `Script_Extensions=Unknown` / `Zzzz`:
-///   `regex-syntax` omits the default `Unknown` script, whose Unicode scalar
-///   members are exactly `[\p{Cn}\p{Co}]` (verified exhaustively across all
-///   1,114,112 code points against Node v26.3.0; surrogates `Cs` are handled
-///   separately in WTF-8 mode, bd-ufeaw).
-pub(super) fn surrogate_property_class(text: &str) -> Option<&'static str> {
-    let body = text.get(3..text.len().checked_sub(1)?)?;
-    let negated = text.starts_with(r"\P");
-    if matches!(
-        body,
-        "Cs" | "Surrogate"
-            | "gc=Cs"
-            | "gc=Surrogate"
-            | "General_Category=Cs"
-            | "General_Category=Surrogate"
-    ) {
-        return Some(if negated { ANY } else { NEVER });
-    }
-    if matches!(
-        body,
-        "sc=Unknown"
-            | "sc=Zzzz"
-            | "Script=Unknown"
-            | "Script=Zzzz"
-            | "scx=Unknown"
-            | "scx=Zzzz"
-            | "Script_Extensions=Unknown"
-            | "Script_Extensions=Zzzz"
-    ) {
-        return Some(if negated {
-            r"[^\p{Cn}\p{Co}]"
-        } else {
-            r"[\p{Cn}\p{Co}]"
-        });
-    }
-    None
-}
-
-/// Whether a Unicode property expression (`body` inside `\p{body}`) contains
-/// the surrogate code points `0xD800..=0xDFFF` (uniform across all 2,048
-/// surrogates per Unicode PropertyAliases / PropertyValueAliases, verified
-/// against Node v26.3.0 for all ECMAScript property tables).
-pub(super) fn property_includes_surrogates(body: &str) -> bool {
-    matches!(
-        body,
-        "Any"
-            | "Assigned"
-            | "C"
-            | "Other"
-            | "Cs"
-            | "Surrogate"
-            | "gc=C"
-            | "gc=Other"
-            | "gc=Cs"
-            | "gc=Surrogate"
-            | "General_Category=C"
-            | "General_Category=Other"
-            | "General_Category=Cs"
-            | "General_Category=Surrogate"
-            | "sc=Unknown"
-            | "sc=Zzzz"
-            | "Script=Unknown"
-            | "Script=Zzzz"
-            | "scx=Unknown"
-            | "scx=Zzzz"
-            | "Script_Extensions=Unknown"
-            | "Script_Extensions=Zzzz"
-    )
-}
-
-/// Whether a whole `\p{..}` or `\P{..}` escape matches surrogate code points
-/// `0xD800..=0xDFFF`.
-pub(super) fn property_escape_matches_surrogates(text: &str) -> bool {
-    let Some(body) = text.get(3..text.len().saturating_sub(1)) else {
-        return false;
-    };
-    let positive = property_includes_surrogates(body);
-    if text.starts_with(r"\P") {
-        !positive
-    } else {
-        positive
-    }
 }
 
 fn valid_property_escape(body: &str, negated: bool, unicode_sets: bool) -> bool {
@@ -3280,6 +3277,129 @@ mod tests {
         );
         assert!(unicode_property_escape_error(r"\p{Greek}", "u").is_some());
         assert_eq!(unicode_property_escape_error(r"\p{Greek}", ""), None);
+    }
+
+    #[test]
+    fn every_accepted_scalar_property_resolves_and_rejects_non_unicode_aliases() {
+        for (prefix, table) in [
+            ("", LONE_PROPERTY_NAMES),
+            ("gc=", GENERAL_CATEGORY_VALUES),
+            ("sc=", SCRIPT_VALUES),
+            ("scx=", SCRIPT_VALUES),
+        ] {
+            for name in table {
+                let positive = format!(r"\p{{{prefix}{name}}}");
+                let negative = format!(r"\P{{{prefix}{name}}}");
+                let included = super::UnicodeProperty::parse(&positive, false)
+                    .unwrap_or_else(|| panic!("no property data for {positive}"));
+                let excluded = super::UnicodeProperty::parse(&negative, false)
+                    .unwrap_or_else(|| panic!("no property data for {negative}"));
+                for point in [0x41, 0x300, 0xd800, 0xdfff, 0x16ea0, 0x10ffff] {
+                    assert_ne!(
+                        included.contains(point),
+                        excluded.contains(point),
+                        "{positive}"
+                    );
+                }
+            }
+        }
+        for name in ["Hans", "Hant", "Hrkt", "Beria Erfe", "todhri", "GARA"] {
+            let escape = format!(r"\p{{Script={name}}}");
+            assert!(
+                unicode_property_escape_error(&escape, "u").is_some(),
+                "{name}"
+            );
+            assert!(super::UnicodeProperty::parse(&escape, false).is_none());
+        }
+    }
+
+    #[test]
+    fn unicode_properties_match_new_scripts_and_shared_script_extensions() {
+        // Independent UCD examples for Unicode 16 and 17. Probe script,
+        // aliases, the default script, and two different VM encodings.
+        for (name, alias, ch) in [
+            ("Beria_Erfe", "Berf", '\u{16ea0}'),
+            ("Garay", "Gara", '\u{10d40}'),
+            ("Gurung_Khema", "Gukh", '\u{16100}'),
+            ("Kirat_Rai", "Krai", '\u{16d40}'),
+            ("Ol_Onal", "Onao", '\u{1e5d0}'),
+            ("Sidetic", "Sidt", '\u{10940}'),
+            ("Sunuwar", "Sunu", '\u{11bc0}'),
+            ("Tai_Yo", "Tayo", '\u{1e6c0}'),
+            ("Todhri", "Todr", '\u{105c0}'),
+            ("Tolong_Siki", "Tols", '\u{11db0}'),
+            ("Tulu_Tigalari", "Tutg", '\u{1138e}'),
+        ] {
+            let pattern = format!(r"^[\p{{Script={name}}}&&\p{{scx={alias}}}]$");
+            let regex = rust_with(&pattern, "v");
+            assert!(regex.is_match(&ch.to_string()), "{name}");
+            assert!(!regex.is_match("x"));
+            let pattern = format!(r"^\p{{sc={alias}}}\p{{Script_Extensions=Unknown}}$");
+            let mut units = ch.encode_utf16(&mut [0; 2]).to_vec();
+            units.push(0xdfff);
+            assert!(
+                wtf8_regex(&pattern, "u").is_match(&wtf8_bytes(&units)),
+                "{alias}"
+            );
+            assert!(!rust_with(&pattern, "u").is_match(&format!("{ch}{ch}")));
+        }
+        assert!(rust_with(r"^\p{sc=Common}\p{scx=Katakana}$", "u").is_match("ーー"));
+        assert!(rust_with(r"^\p{scx=Latin}$", "u").is_match("\u{301}"));
+        assert!(
+            rust_with(r"^\p{CWKCF}\p{Changes_When_NFKC_Casefolded}\P{CWKCF}$", "u")
+                .is_match("A\u{a0}a")
+        );
+        assert!(
+            rust_with(r"^\p{gc=Lu}\p{Ll}\p{Assigned}\P{sc=Unknown}$", "u")
+                .is_match("\u{16ea0}\u{16ebb}\u{10940}\u{1e6c0}")
+        );
+    }
+
+    #[test]
+    fn property_complement_order_and_new_simple_folds_follow_effective_flags() {
+        let upper = "\u{16ea0}";
+        let lower = "\u{16ebb}";
+        for (pattern, flags, input, expected) in [
+            (upper, "iu", lower, true),
+            (lower, "iv", upper, true),
+            (r"^\u{16EA0}$", "iu", lower, true),
+            (r"^\uD81B\uDEA0$", "iu", lower, true),
+            (r"^[\u{16EA0}-\u{16EB8}]$", "iv", lower, true),
+            (r"^[^\u{16EA0}-\u{16EB8}]$", "iu", lower, false),
+            (r"^\p{Lu}$", "iu", lower, true),
+            (r"^\P{Lu}$", "iu", upper, true),
+            (r"^\P{Lu}$", "iv", lower, false),
+            (r"^\P{Lu}$", "iv", "K", false),
+            (r"^\P{Lu}$", "iu", "K", true),
+            (r"^(?i:\p{Lu})\p{Lu}$", "v", "aA", true),
+            (r"^(?i:\p{Lu})\p{Lu}$", "v", "aa", false),
+            (r"^[\q{Ab|Cd}&&\q{aB}]$", "iv", "AB", true),
+            (r"^[\q{aB|cd}--\q{AB}]$", "iv", "ab", false),
+            (r"^[\p{L}--\p{ASCII}--\p{sc=Latin}]$", "iv", "β", true),
+            (r"^[\p{L}--\p{ASCII}--\p{sc=Latin}]$", "iv", "Å", false),
+        ] {
+            assert_eq!(
+                rust_with(pattern, flags).is_match(input),
+                expected,
+                "/{pattern}/{flags}"
+            );
+            assert_eq!(
+                wtf8_regex(pattern, flags).is_match(input.as_bytes()),
+                expected,
+                "byte /{pattern}/{flags}"
+            );
+        }
+    }
+
+    #[test]
+    fn long_unicode_set_unions_have_bounded_expression_depth() {
+        let text = "a".repeat(1024);
+        let pattern = format!(r"^[{text}\q{{x|xy}}]$");
+        for input in ["A", "x", "XY"] {
+            assert!(rust_with(&pattern, "iv").is_match(input));
+            assert!(wtf8_regex(&pattern, "iv").is_match(input.as_bytes()));
+        }
+        assert!(!rust_with(&pattern, "iv").is_match("z"));
     }
 
     /// Built as the interpreter's `regexp_builder` builds it.

@@ -5020,6 +5020,10 @@ proc-macro2 = { version = "1.0", features = ["span-locations"], optional = true 
 proptest = { version = "1.6", optional = true }
 regex = "1.0"
 regex-syntax = "0.8"
+# Use the same compiled Unicode data for RegExp character classes, Script
+# Extensions and the backtracking matcher, including unpaired surrogates.
+icu_properties = "~2.3"
+icu_casemap = "~2.3"
 ryu-js = "1.0"
 # BigInt arithmetic (bd-9vouw.54). Already locked (0.4.6) as a transitive
 # dependency; the engine keeps its decimal BigInt representation and uses this

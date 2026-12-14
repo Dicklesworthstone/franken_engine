@@ -7529,43 +7529,27 @@ impl InterpreterCore {
         });
     }
 
-    pub(super) fn capture_property_resolution_found_str(
+    pub(super) fn capture_own_property_resolution_found_str(
         &mut self,
         key: &str,
         object_id: ObjectId,
-        depth: u32,
     ) {
-        match self.config.witness_mode {
-            crate::deterministic_replay::WitnessMode::BoundaryOnly => return,
-            crate::deterministic_replay::WitnessMode::CompactDiagnosticTuple => {
-                self.nondeterminism_trace
-                    .deterministic_witness
-                    .fold_compact_tuple(
-                        super::shape_ic::COMPACT_TAG_STRING_FOUND,
-                        object_id.0,
-                        crate::deterministic_replay::DeterministicEventWitness::fast_key_word(
-                            key.as_bytes(),
-                        ),
-                        depth.min(u16::MAX as u32) as u16,
-                    );
-                return;
-            }
-            crate::deterministic_replay::WitnessMode::CanonicalPropertyResolution => {}
-        }
-        if key.starts_with("~pk~") {
+        // The canonical encoder escapes the reserved property-key prefix.
+        // Diagnostic tuples always use the original UTF-8 bytes.
+        if key.starts_with("~pk~")
+            && self.config.witness_mode
+                == crate::deterministic_replay::WitnessMode::CanonicalPropertyResolution
+        {
             let runtime_key = RuntimePropertyKey::String(JsString::from(key));
-            self.capture_property_resolution_found(&runtime_key, object_id, depth);
+            self.capture_property_resolution_found(&runtime_key, object_id, 0);
             return;
         }
-        self.capture_property_resolution_payload(|payload| {
-            write_property_resolution_found_payload_with_key(
-                payload,
-                key.len(),
-                |payload| payload.extend_from_slice(key.as_bytes()),
-                object_id,
-                depth,
-            );
-        });
+        super::shape_ic::fold_own_string_property_found_mode(
+            self.config.witness_mode,
+            &mut self.nondeterminism_trace.deterministic_witness,
+            key,
+            object_id,
+        );
     }
 
     pub(super) fn set_object_runtime_property_ref(

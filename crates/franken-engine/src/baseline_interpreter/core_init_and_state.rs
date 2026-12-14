@@ -24,14 +24,18 @@ impl InterpreterCore {
     /// shared map, while ordinary lexical resolution always retains priority.
     #[inline]
     pub(super) fn resolve_runtime_name_binding(&self, name: &str) -> Option<ScopeBinding> {
+        self.runtime_name_binding(name).cloned()
+    }
+
+    #[inline]
+    fn runtime_name_binding(&self, name: &str) -> Option<&ScopeBinding> {
         self.runtime_declarative_name_binding(name).or_else(|| {
             if self.active_generated_function_artifact.is_some() {
                 self.generated_function_realm_globals
                     .as_ref()
                     .and_then(|globals| globals.get(name))
-                    .cloned()
             } else {
-                self.dynamic_global_binding(name).cloned()
+                self.dynamic_global_binding(name)
             }
         })
     }
@@ -48,7 +52,7 @@ impl InterpreterCore {
         self.realm_dynamic_globals.get(name)
     }
 
-    fn runtime_declarative_name_binding(&self, name: &str) -> Option<ScopeBinding> {
+    fn runtime_declarative_name_binding(&self, name: &str) -> Option<&ScopeBinding> {
         let scoped = self.scope_chain.resolve(name);
         // An old closure can retain a snapshot of the original global frame.
         // Later Scripts can install a lexical binding that shadows an injected
@@ -57,9 +61,9 @@ impl InterpreterCore {
             && self.active_generated_function_artifact.is_none()
             && let Some(binding) = self.script_realm_lexicals.get(name)
         {
-            return Some(binding.clone());
+            return Some(binding);
         }
-        scoped.map(|(_, binding)| binding.clone())
+        scoped.map(|(_, binding)| binding)
     }
 
     /// Validate the complete Script declaration list before mutating the global
@@ -282,7 +286,7 @@ impl InterpreterCore {
         name: &str,
     ) -> Result<u32, InterpreterError> {
         let reference = if let Some(binding) = self.runtime_declarative_name_binding(name) {
-            RuntimeNameReference::Resolved(binding)
+            RuntimeNameReference::Resolved(binding.clone())
         } else if self.active_generated_function_artifact.is_some() {
             self.generated_function_realm_globals
                 .as_ref()
@@ -347,7 +351,7 @@ impl InterpreterCore {
         allow_missing: bool,
     ) -> Result<Value, InterpreterError> {
         // The data-only consumer cannot execute getters. Guest LoadName uses
-        // load_runtime_name_labeled followed by load_global_object_name, which
+        // lookup_runtime_binding followed by load_global_object_name, which
         // also observes accessors, inherited properties and returned labels.
         match self.load_runtime_name_labeled(name, false) {
             Err(error @ InterpreterError::UndefinedBinding { .. }) => {
@@ -374,14 +378,30 @@ impl InterpreterCore {
         name: &str,
         allow_missing: bool,
     ) -> Result<(Value, Label), InterpreterError> {
-        if let Some(binding) = self.resolve_runtime_name_binding(name) {
+        match self.lookup_runtime_binding(name)? {
+            Some(found) => Ok(found),
+            None if allow_missing => Ok((Value::Undefined, Label::Public)),
+            None => Err(InterpreterError::UndefinedBinding {
+                name: name.to_string(),
+            }),
+        }
+    }
+
+    /// Resolve a cell or a built-in value before consulting the global
+    /// object. An ordinary Script `var` read falls through here on every
+    /// access. Only the final miss needs an owned name for diagnostics.
+    pub(super) fn lookup_runtime_binding(
+        &self,
+        name: &str,
+    ) -> Result<Option<(Value, Label)>, InterpreterError> {
+        if let Some(binding) = self.runtime_name_binding(name) {
             let state = binding.state()?;
             if !state.initialized {
                 return Err(InterpreterError::UninitializedBinding {
                     name: name.to_string(),
                 });
             }
-            return Ok((state.value.clone(), state.label.clone()));
+            return Ok(Some((state.value.clone(), state.label.clone())));
         }
 
         // Keep the original public binding's replay footprint only while
@@ -399,33 +419,26 @@ impl InterpreterCore {
             && !matches!(value, Value::Accessor { .. })
             && value == intrinsic.state()?.value
         {
-            return Ok((value, Label::Public));
+            return Ok(Some((value, Label::Public)));
         }
 
         // These are immutable global-object value properties, not mutable
         // scope cells. A real local binding (including its TDZ) wins above.
         if let Some(value) = Self::read_only_global_value(name) {
-            return Ok((value, Label::Public));
+            return Ok(Some((value, Label::Public)));
         }
 
         if self.active_generated_function_artifact.is_none()
             && let Some(context) = self.active_cjs_context.as_ref()
         {
-            let (filename, dirname) = self.cjs_filename_dirname(Some(&context.module_specifier));
-            match name {
-                "__filename" => return Ok((filename, Label::Public)),
-                "__dirname" => return Ok((dirname, Label::Public)),
-                _ => {}
-            }
+            let path = match name {
+                "__filename" => self.module_filename_view(&context.module_specifier),
+                "__dirname" => self.cjs_dirname_view(&context.module_specifier),
+                _ => return Ok(None),
+            };
+            return Ok(Some((Value::str(path), Label::Public)));
         }
-
-        if allow_missing {
-            Ok((Value::Undefined, Label::Public))
-        } else {
-            Err(InterpreterError::UndefinedBinding {
-                name: name.to_string(),
-            })
-        }
+        Ok(None)
     }
 
     /// The realm global object and the key of its property `name`, when a
@@ -549,7 +562,7 @@ impl InterpreterCore {
                 self.reflect_observe_own_data_property(global, &label)?;
                 self.reflect_observe_own_data_property(global, &label)?;
             }
-            self.capture_property_resolution_found_str(name, global, 0);
+            self.capture_own_property_resolution_found_str(name, global);
             return Ok(Some((value, label)));
         }
 
@@ -1010,8 +1023,10 @@ impl InterpreterCore {
             // `JsString` allocation and `proxy_aware_has_runtime_property` walk
             // in `global_object_binding` while preserving identical observation
             // ticks when an inline callback scope is active.
+            // Resolution above already ruled out this name in the dynamic
+            // bindings. Other cells (notably the retained intrinsics) cannot
+            // affect an ordinary own property, and no guest code has run.
             if name != "__proto__"
-                && self.realm_dynamic_globals.is_empty()
                 && self.writable_streams.is_empty()
                 && self.writable_terminal_states.is_empty()
                 && let Some(global) = self.realm_global_object
@@ -16373,6 +16388,113 @@ pub(super) struct WritableState {
     pub(super) deferred_final_tick_sequence: Option<u64>,
     pub(super) inside_write_invocation: bool,
     pub(super) lifecycle_label: Label,
+}
+
+#[test]
+fn global_lookup_defers_only_genuine_misses_to_the_object() {
+    let mut config = InterpreterConfig::quickjs_defaults();
+    config.granted_capabilities = RuntimeCapability::ALL.into_iter().collect();
+    let mut core = InterpreterCore::new(config, "global-miss");
+    core.inject_runtime_globals().unwrap();
+    let global = core.realm_global_object.unwrap();
+    core.active_cjs_context = Some(CjsModuleContext {
+        module_object: global,
+        exports_object: global,
+        module_specifier: "src/π.cjs".to_string(),
+    });
+    for (name, expected) in [("__filename", "src/π.cjs"), ("__dirname", "src")] {
+        assert_eq!(
+            core.lookup_runtime_binding(name).unwrap(),
+            Some((Value::str(expected), Label::Public))
+        );
+    }
+    let key = "unbound_π";
+    assert_eq!(core.lookup_runtime_binding(key).unwrap(), None);
+    assert_eq!(core.load_runtime_name(key, true).unwrap(), Value::Undefined);
+    assert!(matches!(
+        core.load_runtime_name(key, false),
+        Err(InterpreterError::UndefinedBinding { name }) if name == key
+    ));
+    core.put_global_object_name(None, global, key, Value::Int(7), &Label::Public, false)
+        .unwrap();
+    core.put_runtime_name_labeled(None, key, Value::Int(9), &Label::Public, true)
+        .unwrap();
+    assert_eq!(core.lookup_runtime_binding(key).unwrap(), None);
+    assert_eq!(
+        core.load_global_object_name(None, key).unwrap(),
+        Some((Value::Int(9), Label::Public))
+    );
+    core.scope_chain.current_mut().unwrap().insert_binding(
+        key.to_string(),
+        ScopeBinding::with_labeled_state(BindingKind::Let, Value::Int(13), Label::Secret, true),
+    );
+    assert_eq!(
+        core.lookup_runtime_binding(key).unwrap(),
+        Some((Value::Int(13), Label::Secret))
+    );
+    core.scope_chain
+        .current_mut()
+        .unwrap()
+        .insert_binding(key.to_string(), ScopeBinding::new(BindingKind::Let));
+    assert!(matches!(
+        core.lookup_runtime_binding(key),
+        Err(InterpreterError::UninitializedBinding { name }) if name == key
+    ));
+    assert_eq!(core.global_object_data_property(key), Some(Value::Int(9)));
+}
+
+#[test]
+fn global_lookup_witness_matches_the_full_key_encoding_in_order() {
+    use crate::deterministic_replay::{
+        DeterministicEventWitness, NondeterminismSource, WitnessMode,
+    };
+
+    for mode in [
+        WitnessMode::CanonicalPropertyResolution,
+        WitnessMode::CompactDiagnosticTuple,
+        WitnessMode::BoundaryOnly,
+    ] {
+        let mut config = InterpreterConfig::quickjs_defaults();
+        config.witness_mode = mode;
+        let mut core = InterpreterCore::new(config, "global-witness");
+        let mut expected = DeterministicEventWitness::default();
+        let long = "名".repeat(178);
+        for id in [0, 9, 10, 999, 1000, u32::MAX] {
+            for name in [
+                "",
+                "x",
+                "counter",
+                "π",
+                "世界",
+                "~pk~",
+                "~pk~symbol:32",
+                "x\0y",
+                "twelve_bytes",
+                "longer_than_12",
+                long.as_str(),
+            ] {
+                match mode {
+                    WitnessMode::CanonicalPropertyResolution => {
+                        let key = RuntimePropertyKey::String(name.into());
+                        let payload = property_resolution_found_payload(&key, ObjectId(id), 0);
+                        expected.fold(NondeterminismSource::PropertyResolution, &payload);
+                    }
+                    WitnessMode::CompactDiagnosticTuple => expected.fold_compact_tuple(
+                        super::shape_ic::COMPACT_TAG_STRING_FOUND,
+                        id,
+                        DeterministicEventWitness::fast_key_word(name.as_bytes()),
+                        0,
+                    ),
+                    WitnessMode::BoundaryOnly => {}
+                }
+                core.capture_own_property_resolution_found_str(name, ObjectId(id));
+                assert_eq!(
+                    core.nondeterminism_trace.deterministic_witness, expected,
+                    "{mode:?} id={id} key={name:?}"
+                );
+            }
+        }
+    }
 }
 
 #[test]

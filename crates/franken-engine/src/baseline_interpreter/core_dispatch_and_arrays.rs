@@ -19067,8 +19067,8 @@ impl InterpreterCore {
                     allow_missing,
                 } => {
                     let name = Self::scoped_constant_name(module, name_pool_index);
-                    match self.load_runtime_name_labeled(name.as_ref(), false) {
-                        Err(InterpreterError::UndefinedBinding { .. }) => {
+                    match self.lookup_runtime_binding(name.as_ref())? {
+                        None => {
                             // A global binding performs a real property read:
                             // descriptor/prototype observations and a getter's
                             // return label belong to this instruction. The
@@ -19124,11 +19124,10 @@ impl InterpreterCore {
                                 }
                             }
                         }
-                        loaded => {
+                        Some((val, label)) => {
                             // A scope cell keeps its value's label (LoadScoped
                             // writes it); the read carries it, joined with any
                             // caller-seeded label on dst (bd-9vouw.487).
-                            let (val, label) = loaded?;
                             let label =
                                 if let Some(seeded) = self.seeded_register_label(dst).cloned() {
                                     self.join_owned_label_with_temporary_budget(label, &seeded)?

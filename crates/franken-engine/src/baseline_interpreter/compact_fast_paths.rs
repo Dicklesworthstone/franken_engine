@@ -3470,25 +3470,27 @@ impl InterpreterCore {
         // A straight-line, register-only SCC can advance without dispatching
         // every opcode. Keep the final trip at a promotion threshold in the
         // regular loop so the event observes its exact instruction tick.
-        if scc_lo == header_ip
-            && (3..=11).contains(&scc_contiguous_len)
+        if (3..=11).contains(&scc_contiguous_len)
             && scc_contiguous_len as u64 <= max_iter_cost
             && iters_left >= 8
             && (!gc_safe_at_depth
                 || (self.heap.value.live_len() < gc_trigger_objects && est_mem < gc_trigger_bytes))
-            && let Some(ops) = fast_ops.get(header_ip..header_ip + scc_contiguous_len)
+            && let Some(ops) = fast_ops.get(scc_lo..scc_lo + scc_contiguous_len)
             && matches!(
                 ops[scc_contiguous_len - 1].opcode,
                 FastOpcode::JumpIf | FastOpcode::JumpIfNot
             )
         {
-            let backedge = header_ip + scc_contiguous_len - 1;
+            let backedge = scc_lo + scc_contiguous_len - 1;
             let previous = self.jit_loop_iteration_counts.get(backedge);
             let before_promotion = jit_hot_threshold.wrapping_sub(previous).wrapping_sub(1);
             if let Some(batch) = super::integer_loop::attempt(
                 &mut self.registers.value[base..base + frame_limit],
                 ops,
-                header_ip,
+                super::integer_loop::Entry {
+                    body: scc_lo,
+                    header: header_ip,
+                },
                 iters_left.min(before_promotion),
                 next_checkpoint_tick.saturating_sub(exec_ticks),
                 checkpoint_density,
@@ -3508,8 +3510,8 @@ impl InterpreterCore {
                 if batch.exited {
                     ip = backedge + 1;
                 } else {
-                    // The loop below accounts for the last completed jump
-                    // and handles a pending checkpoint before any next trip.
+                    // The loop below accounts for the last return to the
+                    // header and polls before any next trip or final test.
                     iters_left -= batch.iterations - 1;
                 }
             }
@@ -12268,14 +12270,17 @@ mod tests {
         let header = fast.ip;
         let quantum = program.fast_loop_quantum_at(header).unwrap();
         let width = quantum.scc_contiguous_len as usize;
-        assert_eq!(quantum.scc_lo as usize, header);
+        let body = quantum.scc_lo as usize;
+        // The for loop jumps to its condition before the first update.
+        // Every taken branch jumps back to the start of the arithmetic.
+        assert_eq!(header, body + width - 2);
         let trips = 137;
         let mut snapshot = fast.registers.value.clone();
-        let ops = &program.fast_ops_slice()[header..header + width];
+        let ops = &program.fast_ops_slice()[body..body + width];
         let batch = integer_loop::attempt(
             &mut snapshot[fast.register_base..],
             ops,
-            header,
+            integer_loop::Entry { body, header },
             trips,
             37 - start % 37,
             37,
@@ -12297,7 +12302,9 @@ mod tests {
             token,
         ));
         fast.config.instruction_budget = start + trips * u64::from(quantum.max_iter_cost);
+        integer_loop::PUBLISHED_ITERATIONS.set(0);
         assert!(fast.execute_hoisted_fast_tarjan_quantum(&module, &program, quantum, &mut guard));
+        assert_eq!(integer_loop::PUBLISHED_ITERATIONS.get(), trips);
         let guard = guard.unwrap();
         assert_eq!(guard.total_iterations(), ticks);
         assert_eq!(guard.virtual_time(), ticks);
@@ -12321,8 +12328,8 @@ mod tests {
         assert_eq!(fast.nondeterminism_trace, reference.nondeterminism_trace);
         assert_eq!(fast.events, reference.events);
         assert_eq!(
-            fast.jit_loop_iteration_counts.get(header + width - 1),
-            reference.jit_loop_iteration_counts.get(header + width - 1)
+            fast.jit_loop_iteration_counts.get(body + width - 1),
+            reference.jit_loop_iteration_counts.get(body + width - 1)
         );
     }
 

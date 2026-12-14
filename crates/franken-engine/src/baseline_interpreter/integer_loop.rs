@@ -14,6 +14,19 @@ const WINDOW: usize = 32;
 const MAX_BODY: usize = 8;
 const MIN_BATCH: u64 = 8;
 
+/// Instructions are stored from the first arithmetic operation through
+/// the conditional branch. Control can enter at either the body or its test.
+#[derive(Clone, Copy)]
+pub(super) struct Entry {
+    pub(super) body: usize,
+    pub(super) header: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static PUBLISHED_ITERATIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 pub(super) struct Batch {
     pub(super) iterations: u64,
     pub(super) exited: bool,
@@ -51,11 +64,11 @@ impl Induction {
         update: FastOp,
         compare: FastOp,
         jump: FastOp,
-        header: usize,
+        entry: Entry,
     ) -> Option<Self> {
         let counter = update.dst;
         let condition = compare.dst;
-        if update.lhs != counter || jump.lhs != condition || jump.payload != header as u64 {
+        if update.lhs != counter || jump.lhs != condition || jump.payload != entry.body as u64 {
             return None;
         }
         let ascending = match update.opcode {
@@ -93,8 +106,8 @@ impl Induction {
         let end = integer(registers, bound)?;
         let stride = if ascending { 1 } else { -1 };
         // Both inputs are exact JS integers. Their difference fits i64,
-        // even at opposite ends of the safe integer range. The test follows
-        // the update, so the current iteration always executes.
+        // even at opposite ends of the safe integer range. Only a body-first
+        // loop executes once when the entry condition is already false.
         let distance = (end - start) * stride + i64::from(inclusive ^ !jump_on_true);
         Some(Self {
             counter,
@@ -103,7 +116,7 @@ impl Induction {
             jump_on_true,
             stride,
             start,
-            until_exit: distance.max(1) as u64,
+            until_exit: distance.max(i64::from(entry.body == entry.header)) as u64,
         })
     }
 }
@@ -319,7 +332,7 @@ impl Reduction {
 pub(super) fn attempt(
     registers: &mut [Value],
     ops: &[FastOp],
-    header: usize,
+    entry: Entry,
     limit: u64,
     first_checkpoint: u64,
     density: u64,
@@ -331,7 +344,11 @@ pub(super) fn attempt(
     if limit < MIN_BATCH || body.len() > MAX_BODY {
         return None;
     }
-    let induction = Induction::recognize(registers, *update, *compare, *jump, header)?;
+    let test_first = entry.header != entry.body;
+    if test_first && entry.header.checked_sub(entry.body)? != ops.len() - 2 {
+        return None;
+    }
+    let induction = Induction::recognize(registers, *update, *compare, *jump, entry)?;
     let count = induction.until_exit.min(limit);
     if count < MIN_BATCH || count > 4096 {
         return None;
@@ -416,12 +433,24 @@ pub(super) fn attempt(
         execute_body(body, &mut values)?;
         values[slot(induction.counter)] += induction.stride;
     }
-    let exited = iterations == induction.until_exit;
+    // At a test-first header each charged trip starts with a taken jump.
+    // Resume at the comparison and leave the final untaken branch to the
+    // dispatcher. If the body reuses the condition as a temporary its last
+    // write must win, including at a cancellation or budget boundary.
+    let exited = !test_first && iterations == induction.until_exit;
+    let condition = usize::from(induction.condition);
+    if test_first {
+        registers[condition] = Value::Bool(induction.jump_on_true);
+    }
     for op in body {
         registers[usize::from(op.dst)] = Value::Int(values[slot(op.dst)]);
     }
     registers[usize::from(induction.counter)] = Value::Int(values[slot(induction.counter)]);
-    registers[usize::from(induction.condition)] = Value::Bool(induction.jump_on_true != exited);
+    if !test_first {
+        registers[condition] = Value::Bool(induction.jump_on_true != exited);
+    }
+    #[cfg(test)]
+    PUBLISHED_ITERATIONS.with(|trips| trips.set(trips.get() + iterations));
     Some(Batch {
         iterations,
         exited,
@@ -432,6 +461,8 @@ pub(super) fn attempt(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const BODY_FIRST: Entry = Entry { body: 0, header: 0 };
 
     fn instruction(opcode: Op, dst: u16, lhs: u16, rhs: u16) -> FastOp {
         FastOp {
@@ -463,14 +494,16 @@ mod tests {
     }
 
     fn advance(regs: &mut [Value], ops: &[FastOp], cap: u64) -> Option<Batch> {
-        attempt(regs, ops, 0, cap, u64::MAX, 0, || panic!("unexpected poll"))
+        attempt(regs, ops, BODY_FIRST, cap, u64::MAX, 0, || {
+            panic!("unexpected poll")
+        })
     }
 
     #[test]
     fn integer_loop_preserves_control_polarity_and_exact_resume_point() {
         let mut regs = registers();
         let mut polls = 0;
-        let batch = attempt(&mut regs, &sum(), 0, 120, 9, 17, || {
+        let batch = attempt(&mut regs, &sum(), BODY_FIRST, 120, 9, 17, || {
             polls += 1;
             polls == 3
         })
@@ -538,7 +571,8 @@ mod tests {
                 instruction(test, 3, 1, 2),
                 instruction(Op::JumpIf, 0, 3, 0),
             ];
-            let induction = Induction::recognize(&regs, ops[4], ops[5], ops[6], 0).unwrap();
+            let induction =
+                Induction::recognize(&regs, ops[4], ops[5], ops[6], BODY_FIRST).unwrap();
             let mut values = [0; WINDOW];
             values[..8].copy_from_slice(&[seed, start, end, 0, 11, 0, 0, modulus]);
             let proof = Reduction::prove(&ops[..4], induction, &values, 1, count).unwrap();
@@ -567,12 +601,81 @@ mod tests {
     }
 
     #[test]
+    fn integer_loop_condition_first_stops_before_the_last_test_and_keeps_body_scratch() {
+        let entry = Entry {
+            body: 7,
+            header: 11,
+        };
+        let mut ops = [
+            instruction(Op::Mul, 3, 1, 1),
+            instruction(Op::Add, 3, 0, 3),
+            instruction(Op::Mod, 0, 3, 4),
+            instruction(Op::Inc, 1, 1, 0),
+            instruction(Op::Lt, 3, 1, 2),
+            instruction(Op::JumpIf, 0, 3, 0),
+        ];
+        ops[5].payload = entry.body as u64;
+        for bound in [7, 8, 15, 16, 71, 72, 131, 4104, 4105] {
+            let mut initial = registers().to_vec();
+            initial[2] = Value::Int(bound);
+            initial.push(Value::Int(977));
+            for cap in [8, 63, 64, 67, 110, 4096] {
+                let mut regs = initial.clone();
+                let batch = attempt(&mut regs, &ops, entry, cap, u64::MAX, 0, || false);
+                let n = (bound - 8).min(cap as i64);
+                if n < MIN_BATCH as i64 {
+                    assert!(batch.is_none());
+                    assert_eq!(regs, initial);
+                    continue;
+                }
+                let batch = batch.unwrap();
+                assert_eq!((batch.iterations, batch.exited), (n as u64, false));
+                let mut expected = 3;
+                let mut temp = 0;
+                for i in 8..8 + n {
+                    temp = expected + i * i;
+                    expected = temp % 977;
+                }
+                assert_eq!(regs[0], Value::Int(expected));
+                assert_eq!(regs[1], Value::Int(8 + n));
+                assert_eq!(regs[2], Value::Int(bound));
+                assert_eq!(regs[3], Value::Int(temp));
+                assert_eq!(regs[4], Value::Int(977));
+            }
+        }
+    }
+
+    #[test]
+    fn integer_loop_condition_first_only_accepts_the_comparison_entry_and_exact_jump() {
+        let mut ops = sum();
+        ops[2] = instruction(Op::Gte, 3, 1, 2);
+        ops[3].opcode = Op::JumpIfNot;
+        let entry = Entry { body: 0, header: 2 };
+        let mut regs = registers();
+        let batch = attempt(&mut regs, &ops, entry, 100, 31, 31, || true).unwrap();
+        assert_eq!((batch.iterations, batch.exited), (8, false));
+        assert_eq!(regs[0], Value::Int(3 + (8..16).sum::<i64>()));
+        assert_eq!(regs[1], Value::Int(16));
+        assert_eq!(regs[3], Value::Bool(false));
+        for header in [1, 3, 4, usize::MAX] {
+            let mut regs = registers();
+            let wrong = Entry { header, ..entry };
+            assert!(attempt(&mut regs, &ops, wrong, 100, 31, 31, || false).is_none());
+            assert_eq!(regs, registers());
+        }
+        ops[3].payload = 1;
+        let mut regs = registers();
+        assert!(attempt(&mut regs, &ops, entry, 100, 31, 31, || false).is_none());
+        assert_eq!(regs, registers());
+    }
+
+    #[test]
     fn integer_loop_polls_only_at_completed_backedges_even_at_high_density() {
         for (first, density) in [(1, 1), (2, 3), (3, 7), (4, 4), (12, 17), (300, 11)] {
             for cancel_at in [1, 2, 11, 30, 95] {
                 let mut regs = registers();
                 let mut polls = 0;
-                let batch = attempt(&mut regs, &sum(), 0, 4096, first, density, || {
+                let batch = attempt(&mut regs, &sum(), BODY_FIRST, 4096, first, density, || {
                     polls += 1;
                     polls == cancel_at
                 })

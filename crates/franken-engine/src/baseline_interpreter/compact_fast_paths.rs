@@ -3902,6 +3902,17 @@ impl InterpreterCore {
         }
     }
 
+    // The execution cell normally supplies a token, even in a healthy
+    // run. Probe each native work tick before publishing the operation.
+    // A pending cancellation leaves the whole opcode to ordinary dispatch.
+    #[inline]
+    fn native_work_cancelled(&self, work_ticks: u64) -> bool {
+        self.config
+            .cancellation_token
+            .as_ref()
+            .is_some_and(|token| (0..work_ticks).any(|_| token.is_cancelled()))
+    }
+
     /// A warm CreateProp chain describes the exact insertion order and
     /// attributes of a fresh plain literal. A miss at *any* slot must leave
     /// the first CreateDataProperty as the next ordinary instruction.
@@ -4864,14 +4875,9 @@ impl InterpreterCore {
                     // This exact language operation introduces no host
                     // decision. A public string is already its own key and
                     // has no reachable edges or observable conversion hooks.
-                    // Let Tier R poll the token at each native work tick
-                    // when cancellation is enabled.
                     let dst = usize::from(op.dst);
                     let src = usize::from(op.lhs);
-                    if dst >= frame_limit
-                        || src >= frame_limit
-                        || self.config.cancellation_token.is_some()
-                    {
+                    if dst >= frame_limit || src >= frame_limit {
                         break;
                     }
                     let Value::Str(name) = &self.registers.value[base + src] else {
@@ -4881,6 +4887,7 @@ impl InterpreterCore {
                     if name.len() > 64
                         || self.check_string_limit(name.len()).is_err()
                         || exec_ticks.saturating_add(ticks) > budget_limit.min(next_checkpoint_tick)
+                        || self.native_work_cancelled(ticks - 1)
                     {
                         break;
                     }
@@ -14719,6 +14726,7 @@ mod tests {
         let at_header = || {
             let mut cfg = InterpreterConfig::quickjs_defaults();
             cfg.granted_capabilities = test_capabilities();
+            cfg.cancellation_token = Some(crate::checkpoint::CancellationToken::new());
             // Restart each probe. A one-tick extension in the middle of
             // a multi-tick name read could keep retrying the same opcode.
             for budget in 256..400 {
@@ -14768,6 +14776,55 @@ mod tests {
         );
         assert_eq!(fast.nondeterminism_trace, ordinary.nondeterminism_trace);
         assert_eq!(fast.events, ordinary.events);
+    }
+
+    #[test]
+    fn fast_tarjan_string_key_checks_native_cancellation_even_between_checkpoints() {
+        use crate::checkpoint::CancellationToken;
+        use crate::ir_contract::{CapabilityTag, RegRange};
+        let mut module = lower_script("0;");
+        module.instructions = vec![
+            Ir3Instruction::HostCall {
+                capability: CapabilityTag("builtin:ToPropertyKey".into()),
+                args: RegRange { start: 1, count: 1 },
+                dst: 0,
+            },
+            Ir3Instruction::Jump { target: 0 },
+        ];
+        let program = CompactTier1Program::compile(&module).unwrap();
+        let quantum = program.fast_loop_quantum_at(0).unwrap();
+        for (len, cost) in [(0, 3), (64, 4), (65, 0)] {
+            let token = CancellationToken::new();
+            let mut cfg = InterpreterConfig::quickjs_defaults();
+            cfg.granted_capabilities = test_capabilities();
+            cfg.instruction_budget = u64::from(quantum.max_iter_cost);
+            cfg.cancellation_token = Some(token.clone());
+            let mut core = InterpreterCore::new(cfg, "key-cancellation");
+            let key = Value::str("q".repeat(len));
+            core.set_reg(1, key.clone());
+            core.sync_estimated_memory_bytes().unwrap();
+            let before = core.seed_epoch;
+            let bytes = core.estimated_memory_bytes();
+            token.cancel();
+            assert!(
+                !core.execute_hoisted_fast_tarjan_quantum(&module, &program, quantum, &mut None)
+            );
+            assert_eq!(core.instructions_executed, 0);
+            assert_eq!(core.seed_epoch, before);
+            assert_eq!(core.estimated_memory_bytes(), bytes);
+            assert_eq!(core.ip, 0);
+            token.reset();
+            assert_eq!(
+                core.execute_hoisted_fast_tarjan_quantum(&module, &program, quantum, &mut None),
+                cost != 0
+            );
+            assert_eq!(core.instructions_executed, cost);
+            assert_eq!(core.seed_epoch, before + u64::from(cost != 0));
+            assert_eq!(core.ip, 0);
+            if cost != 0 {
+                assert_eq!(core.registers.value[0], key);
+            }
+        }
     }
 
     #[test]

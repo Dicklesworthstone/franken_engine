@@ -9122,7 +9122,11 @@ impl InterpreterCore {
         let mut observations = 0u64;
         let mut cell_write = None;
         let mut result = None;
-        for (offset, op) in body.iter().take(MAX_STEPS).enumerate() {
+        let mut pc = 0usize;
+        let mut branches = 0u64;
+        for executed in 1..=MAX_STEPS {
+            let op = body.get(pc)?;
+            pc += 1;
             let lhs = || locals[usize::from(op.lhs)];
             let value = match op.opcode {
                 Op::Return | Op::ReturnUndefined => {
@@ -9131,8 +9135,31 @@ impl InterpreterCore {
                     } else {
                         FastScalar::Undefined
                     };
-                    result = Some((value, (offset + 1) as u64));
+                    result = Some((value, executed as u64));
                     break;
+                }
+                Op::Jump | Op::JumpIf | Op::JumpIfNot | Op::JumpIfNullish => {
+                    // A Public condition does not push a PC label. Only follow
+                    // forward edges within this activation. A backedge needs
+                    // the normal loop counters and promotion checks.
+                    let taken = match op.opcode {
+                        Op::Jump => true,
+                        Op::JumpIfNullish => {
+                            matches!(lhs(), FastScalar::Null | FastScalar::Undefined)
+                        }
+                        _ => fast_is_truthy(&lhs().into_value()) == (op.opcode == Op::JumpIf),
+                    };
+                    if taken {
+                        let target = usize::try_from(op.payload)
+                            .ok()?
+                            .checked_sub(meta.entry as usize)?;
+                        if target < pc || target >= body.len() {
+                            return None;
+                        }
+                        pc = target;
+                    }
+                    branches += 1;
+                    continue;
                 }
                 Op::LoadInt => {
                     let n = op.payload as i64;
@@ -9227,8 +9254,8 @@ impl InterpreterCore {
         // Acquiring the cell is the last fallible step. One initialized
         // Public scalar replaces another, so the shared cell's payload charge
         // stays zero in every snapshot. No live export or arguments alias can
-        // publish the store. A StoreScoped does not write a register.
-        let body_writes = body_steps - u64::from(cell_write.is_some());
+        // publish the store. Neither branches nor StoreScoped write a register.
+        let body_writes = body_steps - branches - u64::from(cell_write.is_some());
         if let Some((cell, scalar)) = cell_write {
             cell.try_borrow_mut().ok()?.value = scalar.into_value();
         }
@@ -12170,6 +12197,172 @@ mod tests {
             Value::Int(3775),
             100_000,
         );
+    }
+
+    #[test]
+    fn public_callback_forward_branches_meter_only_the_executed_path() {
+        use crate::ifc_artifacts::Label;
+
+        for expression in [
+            "x > 0 ? x : -1",
+            "x > 0 && x < 8",
+            "x || 31",
+            "x < 0 ? y : x ? x+1 : 7",
+            "x ?? 31",
+            "x > 20 || x < -40",
+        ] {
+            let module = lower_script(&format!(
+                "function branch(x,y) {{ return {expression}; }} branch;"
+            ));
+            let callee = Value::Function(1);
+            let ordinary = |core: &mut InterpreterCore, args: &[Value]| {
+                core.preflight_inline_method_call_with_argument_label(
+                    Some(&module),
+                    &callee,
+                    args.len(),
+                    None,
+                )
+                .unwrap();
+                core.invoke_inline_method_call_with_labels_preflighted(
+                    Some(&module),
+                    callee.clone(),
+                    Value::Undefined,
+                    args.to_vec(),
+                    None,
+                    None,
+                )
+                .unwrap()
+            };
+            let mut fast = callback_with_capture(&module, Default::default());
+            let mut slow = callback_with_capture(&module, Default::default());
+            let warm = [Value::Int(7), Value::Int(2)];
+            assert_eq!(ordinary(&mut fast, &warm), ordinary(&mut slow, &warm));
+            let mut cases = vec![
+                Value::Int(-3),
+                Value::Int(0),
+                Value::Int(27),
+                Value::Float(Float64::new(-0.0)),
+                Value::Int(4),
+            ];
+            if matches!(expression, "x ?? 31" | "x || 31") {
+                cases.extend([Value::Null, Value::Undefined, Value::Bool(false)]);
+            }
+            for x in cases {
+                let args = [x, Value::Int(43)];
+                let start = slow.instructions_executed;
+                let (expected, label) = ordinary(&mut slow, &args);
+                assert_eq!(label, Label::Public);
+                let invoke = |core: &mut InterpreterCore| {
+                    core.try_fast_public_callback(&module, &callee, &Value::Undefined, &args)
+                };
+                let before = fast.registers.value.clone();
+                let epoch = fast.seed_epoch;
+                for budget in start..slow.instructions_executed {
+                    fast.config.instruction_budget = budget;
+                    assert_eq!(invoke(&mut fast), None, "{expression} {args:?}");
+                    assert_eq!(fast.instructions_executed, start);
+                    assert_eq!(fast.registers.value, before);
+                    assert_eq!(fast.seed_epoch, epoch);
+                }
+                fast.config.instruction_budget = slow.instructions_executed;
+                assert_eq!(invoke(&mut fast), Some(expected), "{expression} {args:?}");
+                assert_eq!(fast.instructions_executed, slow.instructions_executed);
+                assert_eq!(fast.seed_epoch, slow.seed_epoch);
+                assert_eq!(fast.registers.value, slow.registers.value);
+                assert_eq!(fast.register_labels, slow.register_labels);
+                assert_eq!(fast.estimated_memory_bytes, slow.estimated_memory_bytes);
+                assert_eq!(fast.nondeterminism_trace, slow.nondeterminism_trace);
+            }
+        }
+    }
+
+    #[test]
+    fn public_callback_tiebreak_reads_only_the_selected_fields() {
+        use crate::deterministic_replay::WitnessMode;
+        use crate::ifc_artifacts::Label;
+
+        let module = lower_script("function cmp(a,b){return a.k-b.k || b.x-a.x;} cmp;");
+        let callee = Value::Function(1);
+        for mode in [
+            WitnessMode::BoundaryOnly,
+            WitnessMode::CompactDiagnosticTuple,
+            WitnessMode::CanonicalPropertyResolution,
+        ] {
+            let make = || {
+                let mut core = callback_with_capture(&module, mode);
+                core.active_inline_callback_context_label = Some(Label::Public);
+                let mut records = Vec::new();
+                for (key, extra) in [(7, 4), (5, 8), (7, 17), (7, 13)] {
+                    let id = core
+                        .alloc_object_with_properties(&[
+                            ("k", Value::Int(key)),
+                            ("x", Value::Int(extra)),
+                        ])
+                        .unwrap();
+                    if extra == 13 {
+                        core.set_own_property_label(id, "x", &Label::Secret)
+                            .unwrap();
+                    }
+                    records.push(Value::Object(id));
+                }
+                (core, records)
+            };
+            let (mut fast, values) = make();
+            let (mut slow, reference) = make();
+            assert_eq!(values, reference);
+            let ordinary = |core: &mut InterpreterCore, args: &[Value]| {
+                core.preflight_inline_method_call_with_argument_label(
+                    Some(&module),
+                    &callee,
+                    args.len(),
+                    None,
+                )
+                .unwrap();
+                core.invoke_inline_method_call_with_labels_preflighted(
+                    Some(&module),
+                    callee.clone(),
+                    Value::Undefined,
+                    args.to_vec(),
+                    None,
+                    None,
+                )
+                .unwrap()
+            };
+            assert_eq!(
+                ordinary(&mut fast, &values[..2]),
+                ordinary(&mut slow, &values[..2])
+            );
+            for (a, b, steps) in [(1, 3, 9), (0, 2, 14), (3, 1, 9), (2, 0, 14)] {
+                let args = [values[a].clone(), values[b].clone()];
+                let start = fast.instructions_executed;
+                let (expected, label) = ordinary(&mut slow, &args);
+                assert_eq!(label, Label::Public);
+                assert_eq!(slow.instructions_executed - start, steps);
+                assert_eq!(
+                    fast.try_fast_public_callback(&module, &callee, &Value::Undefined, &args),
+                    Some(expected),
+                );
+                assert_eq!(fast.instructions_executed, slow.instructions_executed);
+                assert_eq!(fast.seed_epoch, slow.seed_epoch);
+                assert_eq!(fast.registers.value, slow.registers.value);
+                assert_eq!(fast.nondeterminism_trace, slow.nondeterminism_trace);
+                assert_eq!(
+                    fast.active_inline_callback_context_label,
+                    Some(Label::Public)
+                );
+            }
+            let args = [values[0].clone(), values[3].clone()];
+            let trace = fast.nondeterminism_trace.clone();
+            let epoch = fast.seed_epoch;
+            assert_eq!(
+                fast.try_fast_public_callback(&module, &callee, &Value::Undefined, &args),
+                None,
+            );
+            assert_eq!(fast.nondeterminism_trace, trace);
+            assert_eq!(fast.seed_epoch, epoch);
+            assert_eq!(fast.instructions_executed, slow.instructions_executed);
+            assert_eq!(ordinary(&mut fast, &args), (Value::Int(9), Label::Secret));
+        }
     }
 
     #[test]

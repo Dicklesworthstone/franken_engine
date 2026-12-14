@@ -1728,7 +1728,8 @@ struct CallbackWindow {
 // Between two comparisons the merge touches only its private permutation.
 // For a binary operation on the arguments or their ordinary numeric fields,
 // neither the next invocation nor the merge can read the previous callback's
-// physical frames. Read the fields and fold their witnesses at every pair.
+// physical frames. A merge repeatedly compares the head that stayed put.
+// Reuse its last public field value, folding both witnesses at every pair.
 // Flush the last frames before any observable operation and on all exits,
 // including a refusal by the native comparison meter.
 struct SortCallbacks<'a> {
@@ -1756,6 +1757,32 @@ enum ComparisonResult {
 struct ComparisonFields {
     reads: [FastOp; 2],
     last: [FastScalar; 2],
+}
+
+impl ComparisonFields {
+    // Both the registers and the fields come from the last *completed*
+    // comparison in this run. A sampled call, an accessor, a coercion or any
+    // other trip through guest code flushes the entire run first. Matching
+    // the object alone would be unsound for e.g. (a, b) => a.x - b.y.
+    #[inline]
+    fn previous_value(
+        &self,
+        previous: &ComparisonResult,
+        position: usize,
+        id: ObjectId,
+    ) -> Option<FastScalar> {
+        let ComparisonResult::Scalar(args, _) = previous else {
+            return None;
+        };
+        let same_record = |load: FastOp| matches!(args[usize::from(load.lhs)], FastScalar::Object(old) if old == id);
+        let load = self.reads[position];
+        if same_record(load) {
+            return Some(self.last[position]);
+        }
+        // Adjacent comparisons can move a record to the opposite side.
+        let other = self.reads[1 - position];
+        (load.payload == other.payload && same_record(other)).then_some(self.last[1 - position])
+    }
 }
 
 impl BinaryComparisons {
@@ -1882,13 +1909,25 @@ impl SortCallbacks<'_> {
                 return None;
             }
             let pool = &module?.constant_pool;
-            let mut read = |load: FastOp| {
+            let mut read = |position: usize| {
+                let load = fields.reads[position];
                 let key = pool.get(load.payload as usize)?;
-                self.core
-                    .callback_own_field(args[usize::from(load.lhs)], key, &mut witness)
+                let object = args[usize::from(load.lhs)];
+                if let FastScalar::Object(id) = object
+                    && let Some(value) = fields.previous_value(&pending.last, position, id)
+                {
+                    fold_own_string_property_found_mode(
+                        self.core.config.witness_mode,
+                        &mut witness,
+                        key.as_str()?,
+                        id,
+                    );
+                    return Some(value);
+                }
+                self.core.callback_own_field(object, key, &mut witness)
             };
-            let x = read(fields.reads[0])?;
-            let y = read(fields.reads[1])?;
+            let x = read(0)?;
+            let y = read(1)?;
             if !numeric(x) || !numeric(y) {
                 return None;
             }
@@ -14715,6 +14754,78 @@ mod tests {
             assert_eq!(fast.instructions_executed, slow.instructions_executed);
             assert_eq!(ordinary(&mut fast, &args), (Value::Int(9), Label::Secret));
         }
+    }
+
+    #[test]
+    fn public_callback_field_reuse_ends_before_a_getter_can_mutate_the_merge_head() {
+        use crate::deterministic_replay::WitnessMode;
+        use crate::ifc_artifacts::Label;
+        use std::cmp::Ordering::{Greater, Less};
+
+        let module = lower_script(
+            "function cmp(a,b){return a.k-b.k;} function read(){this.target.k=11;return 6;} cmp;",
+        );
+        let callee = Value::Function(1);
+        let run = |optimized: bool| {
+            let mut core = callback_with_capture(&module, WitnessMode::CanonicalPropertyResolution);
+            if !optimized {
+                core.top_level_compact_tier1 = None;
+            }
+            core.active_inline_callback_context_label = Some(Label::Public);
+            let mut record = |k| {
+                Value::Object(
+                    core.alloc_object_with_properties(&[("k", Value::Int(k))])
+                        .unwrap(),
+                )
+            };
+            let a = record(3);
+            let b = record(7);
+            let c = record(8);
+            let getter = Value::Object(
+                core.alloc_object_with_properties(&[
+                    ("target", a.clone()),
+                    (
+                        "k",
+                        Value::Accessor {
+                            get: Some(std::sync::Arc::new(Value::Function(2))),
+                            set: None,
+                        },
+                    ),
+                ])
+                .unwrap(),
+            );
+            core.invoke_inline_method_call_with_argument_label(
+                Some(&module),
+                callee.clone(),
+                Value::Undefined,
+                [a.clone(), b.clone()],
+                None,
+            )
+            .unwrap();
+            let start = core.tier_i_specialized_instructions_executed;
+            {
+                let mut compare = core.sort_comparisons(Some(&module), &callee);
+                assert_eq!(compare(&a, &b).unwrap(), Less);
+                assert_eq!(compare(&a, &c).unwrap(), Less);
+                assert_eq!(compare(&c, &a).unwrap(), Greater);
+                // a.k is evaluated before the getter changes it.
+                assert_eq!(compare(&a, &getter).unwrap(), Less);
+                assert_eq!(compare(&a, &b).unwrap(), Greater);
+            }
+            if optimized {
+                assert!(core.tier_i_specialized_instructions_executed >= start + 18);
+            }
+            core
+        };
+        let fast = run(true);
+        let slow = run(false);
+        assert_eq!(fast.instructions_executed, slow.instructions_executed);
+        assert_eq!(fast.native_hole_reads.get(), slow.native_hole_reads.get());
+        assert_eq!(fast.registers.value, slow.registers.value);
+        assert_eq!(fast.register_labels, slow.register_labels);
+        assert_eq!(fast.seed_epoch, slow.seed_epoch);
+        assert_eq!(fast.estimated_memory_bytes, slow.estimated_memory_bytes);
+        assert_eq!(fast.nondeterminism_trace, slow.nondeterminism_trace);
     }
 
     #[test]

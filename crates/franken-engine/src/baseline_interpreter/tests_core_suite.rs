@@ -11921,6 +11921,38 @@ fn estimated_memory_bytes_tracks_property_growth() {
 }
 
 #[test]
+fn json_parse_packed_append_does_not_convert_or_overwrite_a_partial_array() {
+    let mut core = quickjs_test_core();
+    let object = core.alloc_array_with_prototype(None).unwrap();
+    let slot = object.0 as usize;
+    let heap = &mut core.heap.value;
+    let item = |n| ParsedJsonElement::Ordinary(Value::Int(n));
+    let start = heap.estimated_bytes();
+    let (before, after) = heap
+        .json_insert_plain_array_index(slot, 0, item(7))
+        .unwrap();
+    assert_eq!(heap.estimated_bytes(), start + (after - before));
+    let snapshot = heap.get(slot).unwrap().clone();
+    let paid = heap.estimated_bytes();
+    for index in [0, 2, dense_elems::DENSE_INDEX_LIMIT, u32::MAX] {
+        assert_eq!(
+            heap.json_insert_plain_array_index(slot, index, item(9)),
+            None
+        );
+        assert_eq!(heap.estimated_bytes(), paid);
+        assert_eq!(heap.get(slot), Some(&snapshot));
+    }
+    let (old, new) = heap
+        .json_insert_plain_array_index(slot, 1, item(11))
+        .unwrap();
+    assert_eq!(old, after);
+    assert_eq!(heap.estimated_bytes(), paid + (new - old));
+    let props = &heap.get(slot).unwrap().properties;
+    assert_eq!(props.get_index_value(0), Some(Value::Int(7)));
+    assert_eq!(props.get_index_value(1), Some(Value::Int(11)));
+}
+
+#[test]
 fn ordered_heap_property_estimator_charges_only_its_second_key() {
     let key = "payload";
     let value = Value::str("hello world");

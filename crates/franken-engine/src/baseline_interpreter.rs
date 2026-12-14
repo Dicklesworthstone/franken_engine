@@ -10502,7 +10502,10 @@ impl Heap {
         elem_index: u32,
         value: ParsedJsonElement,
     ) -> Option<(u64, u64)> {
-        if elem_index >= u32::MAX - 1 {
+        // The ASCII parser budgets one packed push. Crossing the dense
+        // limit would convert every element to a sparse property before
+        // the parser could account for it. Let its ordinary parser retry.
+        if elem_index >= dense_elems::DENSE_INDEX_LIMIT {
             return None;
         }
         let slot = self
@@ -10521,6 +10524,9 @@ impl Heap {
                 return None;
             }
             ParsedJsonElement::Ordinary(value) => {
+                if properties.is_dense_sparse() || properties.dense_elems_len() != elem_index {
+                    return None;
+                }
                 let before = properties.estimated_bytes();
                 properties.insert_index(elem_index, value);
                 (before, properties.estimated_bytes())

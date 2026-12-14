@@ -8462,8 +8462,8 @@ impl InterpreterCore {
         let origin = self.foreign_closure_module(constructor, module).ok()?;
         let owner = origin.as_deref().unwrap_or(module);
         let key = match constructor {
-            Value::Function(_) => (Self::function_prototype_owner_id(owner), index),
-            Value::Closure(closure) => (Self::closure_prototype_owner_id(owner), *closure),
+            Value::Function(_) => (self.prototype_owner_ids(owner).function, index),
+            Value::Closure(closure) => (self.prototype_owner_ids(owner).closure, *closure),
             _ => return None,
         };
         if self.function_prototypes.get(&key) != Some(&proto_id) {
@@ -12113,17 +12113,19 @@ impl InterpreterCore {
             }
             Ok(None)
         } else {
-            // No enclosing handler: surface as an uncaught exception carrying the
-            // original thrown value — byte-identical to the inner `Throw` arm's
-            // own `UncaughtException` value (both use `uncaught_exception_description`).
+            // Routing can join the receiver, key or callback context into
+            // the label. Use the same module-aware description as Throw,
+            // with the final label after those joins. An inner message
+            // alone cannot establish that the constructor is still public.
             self.clear_suspended_abrupt_completions();
             self.clear_finally_frames();
             self.pending_finally_entry = None;
             Ok(Some(InterpreterError::UncaughtException {
-                value: self.uncaught_exception_description(
+                value: self.describe_uncaught_exception(
                     self.pending_exception
                         .as_ref()
                         .expect("isolated throw remained pending for uncaught propagation"),
+                    (self.pending_exception_label == Label::Public).then_some(module),
                 ),
             }))
         }

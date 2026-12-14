@@ -324,8 +324,10 @@ fn environment_conditions_preserve_short_circuit_order_and_named_host_calls() {
         ("if (process.env && process.env.NODE_ENV) {} 42;", 1),
         ("if (process.env && 'NODE_ENV' in process.env) {} 42;", 1),
         (
-            "const verbose = typeof process === 'object' && process.env &&
-             process.env.NODE_ENV && process.env.NODE_ENV === 'production' ? 1 : 0; 42;",
+            "if (typeof process === 'object' && process.env) {
+                 const current = process.env.NODE_ENV;
+                 const verbose = process.env.NODE_ENV === 'production' ? 1 : 0;
+             } 42;",
             2,
         ),
     ] {
@@ -344,6 +346,37 @@ fn environment_conditions_preserve_short_circuit_order_and_named_host_calls() {
             assert!(matches!(request, HostIoRequest::EnvRead { name } if name == "NODE_ENV"));
         }
     }
+
+    // The presence guard is public. Once a secret value controls whether
+    // a second crossing happens, the env:read sink must refuse it before
+    // dispatch. The first read must still be recorded exactly once.
+    let provider = CountedProvider::snapshot();
+    let recorder = Arc::new(InMemoryHostIoTranscript::recording());
+    let error = execute(
+        "const verbose = typeof process === 'object' && process.env &&
+         process.env.NODE_ENV && process.env.NODE_ENV === 'production' ? 1 : 0; 42;",
+        true,
+        provider.clone(),
+        recorder.clone(),
+    )
+    .expect_err("conditional second access would reveal the first secret");
+    assert!(matches!(
+        error.primary_error(),
+        OrchestratorError::Interpreter(InterpreterError::CapabilityDenied { capability })
+            if capability == "env:read:confidentiality"
+    ));
+    assert_eq!(provider.calls.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        recorder.entries(),
+        [(
+            HostIoRequest::EnvRead {
+                name: "NODE_ENV".to_string()
+            },
+            Ok(HostIoResponse::EnvRead {
+                value: Some("production".to_string())
+            }),
+        )]
+    );
 }
 
 #[test]

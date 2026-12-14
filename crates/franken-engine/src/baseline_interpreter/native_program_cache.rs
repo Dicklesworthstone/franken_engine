@@ -1083,9 +1083,12 @@ mod tests {
 
     #[test]
     fn packed_native_factories_keep_charges_and_source_locations_on_disk_and_in_memory() {
-        let context = context()
+        let unknown = context()
             .with_authenticated_commonjs_runtime_bindings()
             .with_preserved_runtime_module_loads();
+        let context = unknown
+            .clone()
+            .with_host_io_exception_provenance(HostIoExceptionProvenance::ProviderInternal);
         let dir = tempfile::tempdir().unwrap();
         let fingerprint = executable_build_fingerprint().expect("test executable");
         let mut memory = NativeProgramCache::new();
@@ -1099,6 +1102,15 @@ mod tests {
             let tree = crate::lowering_pipeline::native_runtime_module_tree(native).unwrap();
             let mut input = Ir0Module::from_syntax_tree(tree, label);
             input.script_strict = Some(false);
+            // The file factory can run under the sandboxed provider's
+            // exception contract. The unknown-provider lowering must
+            // still fail closed and cannot reuse that cache entry.
+            if native == NativeBuiltinModule::Fs {
+                assert!(matches!(
+                    lower_ir0_to_ir3(&input, &unknown),
+                    Err(crate::lowering_pipeline::LoweringPipelineError::UnauthorizedFlow { .. })
+                ));
+            }
             let lowered = lower_ir0_to_ir3(&input, &context).unwrap();
             let flow_ceiling = crate::lowering_pipeline::lowered_unit_flow_label_ceiling(
                 &lowered.ir2,
@@ -1122,6 +1134,12 @@ mod tests {
                 .unwrap_or_else(|| panic!("disk miss for {native:?}"));
             memory.insert(key.clone(), disk.clone(), estimate_entry_bytes(&disk));
             let hit = memory.get(&key).expect("in-memory hit");
+            let other = NativeProgramKey::for_authenticated_factory(
+                native, label, true, false, &unknown, false,
+            )
+            .unwrap();
+            assert!(memory.get(&other).is_none());
+            assert!(load_from_disk_in_dir(dir.path(), &other, &fingerprint).is_none());
             assert!(Arc::ptr_eq(&hit.module, &disk.module));
             assert_eq!(hit.flow_ceiling, compiled.flow_ceiling);
             assert_eq!(&hit.module, original);
@@ -1143,8 +1161,11 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp cache dir");
         let syntax = ir0("function add(x) { return x + 2; } add(40);");
         let lowered = lower_ir0_to_ir3(&syntax, &context()).expect("lower");
+        // Share the actual lowering, as the runtime does. Cloning the
+        // inner IR would discard spare vector capacity before encoding.
+        let original = Arc::new(lowered.ir3);
         let compiled = CompiledNativeProgram {
-            module: Arc::new(lowered.ir3.clone()),
+            module: Arc::clone(&original),
             flow_ceiling: Label::Internal,
             static_bounded_ceiling: Some(Label::Public),
             cjs_scan_summary: CjsExportScanSummary {
@@ -1171,15 +1192,15 @@ mod tests {
         // flow ceilings, and CommonJS scan summary.
         let reloaded =
             load_from_disk_in_dir(dir.path(), &key, &exe_fp).expect("persisted entry must load");
-        assert_eq!(reloaded.module.as_ref(), &lowered.ir3);
-        assert_eq!(reloaded.module.content_hash(), lowered.ir3.content_hash());
+        assert_eq!(reloaded.module.as_ref(), original.as_ref());
+        assert_eq!(reloaded.module.content_hash(), original.content_hash());
         assert_eq!(
             InterpreterCore::retained_module_program_bytes(&reloaded.module, "node:fs"),
-            InterpreterCore::retained_module_program_bytes(&lowered.ir3, "node:fs"),
+            InterpreterCore::retained_module_program_bytes(&original, "node:fs"),
         );
         assert_eq!(
             reloaded.module.instruction_locations,
-            lowered.ir3.instruction_locations
+            original.instruction_locations
         );
         assert_eq!(reloaded.flow_ceiling, Label::Internal);
         assert_eq!(reloaded.static_bounded_ceiling, Some(Label::Public));

@@ -4453,6 +4453,21 @@ mod ifc_taint_closures_rc_c1 {
         for (body, expected) in [
             ("throw new BatchIssue();", "[object BatchIssue]"),
             (
+                "const box = { get selected() { throw new BatchIssue('missing'); } };
+                 box.selected;",
+                "[object BatchIssue]: missing",
+            ),
+            (
+                "const box = { get selected() { throw new BatchIssue(); } };
+                 box[__secretPayload];",
+                "[object]",
+            ),
+            (
+                "let item = new BatchIssue();
+                 try { throw item; } finally { item.detail = __secretPayload; }",
+                "[object]",
+            ),
+            (
                 "try { throw new BatchIssue('missing'); } finally { void 0; }",
                 "[object BatchIssue]: missing",
             ),

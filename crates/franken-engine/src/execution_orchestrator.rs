@@ -10747,12 +10747,22 @@ mod tests {
                     reason: "previous-attempt".to_string(),
                 }),
             };
-            orchestrator.last_failed_host_effect_journal = vec![previous_effect.clone()];
-            orchestrator.last_failed_host_effect_journal_records =
-                vec![HostEffectJournalAttemptRecord::Completed {
-                    sequence: 0,
-                    entry: previous_effect,
-                }];
+            let previous_record = HostEffectJournalAttemptRecord::Completed {
+                sequence: 0,
+                entry: previous_effect.clone(),
+            };
+            orchestrator.retained_host_effects = RetainedHostEffects::Ordered {
+                entries: vec![previous_effect.clone()],
+                records: vec![previous_record.clone()],
+            };
+            assert_eq!(
+                orchestrator.last_failed_host_effect_journal(),
+                &[previous_effect]
+            );
+            assert_eq!(
+                orchestrator.last_failed_host_effect_journal_records(),
+                &[previous_record]
+            );
             orchestrator
                 .containment_executor
                 .execute(

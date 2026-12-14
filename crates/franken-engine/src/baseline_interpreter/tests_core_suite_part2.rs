@@ -4071,7 +4071,7 @@ fn generator_rest_values_and_labels_survive_first_yield_bd_ur3tk_5() {
             vec![Label::Public, Label::Secret, Label::Confidential],
         ),
     ] {
-        core.generators.push(GeneratorObject {
+        let generator = GeneratorObject {
             owner_module: Arc::new(module.clone()),
             invocation: Some(GeneratorInvocation {
                 function_index: 0,
@@ -4088,12 +4088,17 @@ fn generator_rest_values_and_labels_survive_first_yield_bd_ur3tk_5() {
             resume_dst: None,
             phase: GeneratorPhase::SuspendedStart,
             prototype: None,
-        });
+        };
+        // Charge the invocation before the first transfer removes its bytes.
+        core.push_generator_object(generator)
+            .expect("rest invocation should fit the memory budget");
+        assert_eq!(core.memory_walk_drift(), 0);
     }
 
     let (empty_yield, empty_label) = core
         .generator_next(&module, 0, Value::Undefined, Label::Public)
         .expect("empty rest tail should yield");
+    assert_eq!(core.memory_walk_drift(), 0);
     assert_eq!(empty_label, Label::Public);
     let Value::Object(empty_result_id) = empty_yield else {
         panic!("generator.next() should return a result object");
@@ -4113,6 +4118,7 @@ fn generator_rest_values_and_labels_survive_first_yield_bd_ur3tk_5() {
     let (fixed_yield, fixed_label) = core
         .generator_next(&module, 1, Value::Undefined, Label::Public)
         .expect("fixed and trailing arguments should yield their rest Array");
+    assert_eq!(core.memory_walk_drift(), 0);
     assert_eq!(
         fixed_label,
         Label::Secret.join(&Label::Confidential),
@@ -4136,6 +4142,7 @@ fn generator_rest_values_and_labels_survive_first_yield_bd_ur3tk_5() {
     let (_, return_label) = core
         .generator_next(&module, 1, Value::Int(42), Label::Internal)
         .expect("resume input should reach the retained rest generator frame");
+    assert_eq!(core.memory_walk_drift(), 0);
     assert_eq!(return_label, Label::Internal);
 }
 

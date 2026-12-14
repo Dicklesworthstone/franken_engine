@@ -274,9 +274,10 @@ mod tests {
                 let a = core.read_reg(left).unwrap();
                 let b = core.read_reg(right).unwrap();
                 let reads = core.native_hole_reads.get();
+                // The merge charges each pair before dispatching to the
+                // primitive or general comparator. Exercise that same entry.
                 assert_eq!(
-                    core.generic_sort_compare(None, a, b, &Value::Undefined)
-                        .unwrap(),
+                    core.sort_comparisons(None, &Value::Undefined)(&a, &b).unwrap(),
                     expected
                 );
                 assert_eq!(core.native_hole_reads.get(), reads + 1);
@@ -288,7 +289,7 @@ mod tests {
             core.config.instruction_budget =
                 core.instructions_executed + core.native_hole_reads.get();
             assert!(matches!(
-                core.generic_sort_compare(None, Value::Int(2), Value::Int(10), &Value::Undefined),
+                core.sort_comparisons(None, &Value::Undefined)(&Value::Int(2), &Value::Int(10)),
                 Err(InterpreterError::BudgetExhausted { .. })
             ));
         }

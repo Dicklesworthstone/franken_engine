@@ -712,15 +712,10 @@ impl InterpreterCore {
                 }),
             },
             BuiltinFunctionKind::DatePrototypeMethod => {
-                let method = builtin
-                    .module_specifier
-                    .0
-                    .as_deref()
-                    .unwrap_or_default()
-                    .to_string();
+                let method = builtin.module_specifier.as_ref();
                 let receiver = receiver.unwrap_or(Value::Undefined);
                 // toLocale*String with locales or options is a DateTimeFormat (intl.rs).
-                let caller = match method.as_str() {
+                let caller = match method {
                     "toLocaleDateString" => Some(intl::DateOptionsFor::DateString),
                     "toLocaleTimeString" => Some(intl::DateOptionsFor::TimeString),
                     "toLocaleString" => Some(intl::DateOptionsFor::String),
@@ -745,7 +740,7 @@ impl InterpreterCore {
                         module, caller, time, &locales, &options,
                     );
                 }
-                self.date_prototype_method(Some(module), &method, receiver, args)
+                self.date_prototype_method(Some(module), method, receiver, args)
             }
             BuiltinFunctionKind::NumberToPrecision | BuiltinFunctionKind::NumberToExponential => {
                 let method = if builtin.kind == BuiltinFunctionKind::NumberToExponential {

@@ -108,6 +108,58 @@ fn setter_arguments_are_to_numbered_once_in_order() {
 }
 
 #[test]
+fn invalid_component_setters_preserve_nested_repairs_bd_9vouw_521() {
+    // ECMA-262 reads the time before ToNumber. Argument conversions remain
+    // observable even when the captured time precludes the final store.
+    let result = eval_to_string(
+        r#"
+const methods = ['setDate', 'setMonth', 'setHours', 'setMinutes', 'setSeconds', 'setMilliseconds',
+    'setUTCDate', 'setUTCMonth', 'setUTCHours', 'setUTCMinutes', 'setUTCSeconds', 'setUTCMilliseconds'];
+const out = [];
+for (const name of methods) {
+    const d = new Date(NaN);
+    let order = '';
+    function arg(n) { return { valueOf() { order += n; d.setTime(100 + n); return n; } }; }
+    const result = d[name](arg(1), arg(2), arg(3), arg(4), arg(5));
+    out.push([order, result, d.getTime()].join('/'));
+}
+out.join(' ');
+"#,
+    );
+    let group = "1/NaN/101 12/NaN/102 1234/NaN/104 123/NaN/103 12/NaN/102 1/NaN/101";
+    assert_eq!(result, format!("{group} {group}"));
+}
+
+#[test]
+fn date_coercion_preserves_exceptions_and_year_baselines_bd_9vouw_521() {
+    // The full-year and Annex B year setters use +0 for an invalid
+    // initial time. A reentrant change must not supply a new baseline.
+    let result = eval_to_string(
+        r#"
+const d = new Date(NaN);
+let calls = '';
+function restore() { calls += 'r'; d.setTime(499); return 1; }
+const repaired = { valueOf: restore };
+const out = [];
+try { d.setUTCHours(repaired, { valueOf() { calls += 't'; throw 91; } }, repaired); }
+catch (e) { out.push(e, calls, d.getTime()); }
+d.setTime(NaN);
+try { d.setSeconds(repaired, 2n); } catch (e) { out.push(e.name, d.getTime()); }
+d.setTime(NaN);
+out.push(d.setUTCFullYear({ valueOf() { d.setTime(123); return 1970; } }), d.getTime());
+d.setTime(NaN);
+out.push(d.setYear({ valueOf() { d.setTime(987); return 70; } }), d.getTime());
+d.setTime(NaN);
+out.push(d.setTime({ valueOf() { d.setTime(999); return 12; } }), d.getTime());
+d.setTime(203);
+out.push(d.setUTCMinutes({ valueOf() { d.setTime(999); return 1; } }), d.getTime());
+out.join(' ');
+"#,
+    );
+    assert_eq!(result, "91 rt 499 TypeError 499 0 0 0 0 12 12 60203 60203");
+}
+
+#[test]
 fn to_string_forms_and_string_conversion() {
     check(
         "var d = new Date(1582977600123); var e = new Date(-62198755200000); \

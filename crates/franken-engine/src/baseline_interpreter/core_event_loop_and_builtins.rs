@@ -11243,18 +11243,25 @@ impl InterpreterCore {
                 // (ES2020 20.4.4.20-28): an object's valueOf runs exactly
                 // once, a Symbol or BigInt throws. Arguments were read as
                 // primitives only, so `setHours(0, { valueOf })` saw NaN.
-                let arity = match method {
-                    "setHours" | "setUTCHours" => 4,
-                    "setMinutes" | "setUTCMinutes" | "setFullYear" | "setUTCFullYear" => 3,
-                    "setSeconds" | "setUTCSeconds" | "setMonth" | "setUTCMonth" => 2,
-                    _ => 1,
+                let (arity, needs_valid_time) = match method {
+                    "setHours" | "setUTCHours" => (4, true),
+                    "setMinutes" | "setUTCMinutes" => (3, true),
+                    "setSeconds" | "setUTCSeconds" | "setMonth" | "setUTCMonth" => (2, true),
+                    "setDate" | "setUTCDate" | "setMilliseconds" | "setUTCMilliseconds" => {
+                        (1, true)
+                    }
+                    "setFullYear" | "setUTCFullYear" => (3, false),
+                    _ => (1, false),
                 };
                 // Guest valueOf may run; no collection while native locals
                 // hold the receiver.
                 self.gc_nested_request = None;
-                let mut values = Vec::with_capacity(args.count.min(arity) as usize);
-                for index in 0..args.count.min(arity) {
-                    let value = self.builtin_arg(args, index)?.unwrap_or(Value::Undefined);
+                let mut storage = [f64::NAN; 4];
+                let values = &mut storage[..args.count.min(arity) as usize];
+                for (index, number) in values.iter_mut().enumerate() {
+                    let value = self
+                        .builtin_arg(args, index as u32)?
+                        .unwrap_or(Value::Undefined);
                     let value = if value.is_object_like() {
                         self.coerce_runtime_primitive(module, value, false)?
                     } else {
@@ -11266,7 +11273,14 @@ impl InterpreterCore {
                             got: value.type_name().to_string(),
                         });
                     }
-                    values.push(Self::coerce_to_float(&value).unwrap_or(f64::NAN));
+                    *number = Self::coerce_to_float(&value).unwrap_or(f64::NAN);
+                }
+                // Component setters return without storing if the captured
+                // time was invalid. All supplied arguments through the
+                // method's arity still run first. A nested setTime in a
+                // conversion must survive (ECMA-262 21.4.4.32, step 7).
+                if needs_valid_time && t.is_nan() {
+                    return Ok(Value::Float(Float64::new(f64::NAN)));
                 }
                 let arg =
                     |index: usize, fallback: f64| values.get(index).copied().unwrap_or(fallback);

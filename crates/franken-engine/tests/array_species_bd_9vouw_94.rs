@@ -253,6 +253,57 @@ fn typed_array_and_array_buffer_methods_use_species_like_node() {
 }
 
 #[test]
+fn buffer_slice_observes_intrinsic_species_and_checks_detachment_even_at_zero_length() {
+    let program = r#"
+for (const n of [0,1]) {
+    const b = new ArrayBuffer(4);
+    b.constructor = { [Symbol.species]: function(k) {
+        const result = new ArrayBuffer(k);
+        result.transfer();
+        return result;
+    } };
+    try { console.log(b.slice(0,n).byteLength); } catch(e) { console.log(e.name); }
+}
+for (const C of [ArrayBuffer, SharedArrayBuffer]) {
+    const b = new C(8);
+    let reads = 0;
+    Object.defineProperty(C, Symbol.species, { get() {
+        ++reads;
+        new Uint8Array(b)[1] = 142;
+        return function(n) { return new C(n+2); };
+    } });
+    const result = b.slice(1,3);
+    console.log(C.name, reads, result.byteLength, new Uint8Array(result).join());
+}
+"#;
+    assert_eq!(
+        console_output(program).unwrap(),
+        "TypeError\nTypeError\nArrayBuffer 1 4 142,0,0,0\nSharedArrayBuffer 1 4 142,0,0,0"
+    );
+}
+
+#[test]
+fn buffer_slice_after_species_shrink_leaves_the_result_tail_untouched() {
+    let program = r#"
+for (const size of [0,1,2,6]) {
+    const b = new ArrayBuffer(8, { maxByteLength:20 });
+    new Uint8Array(b).set([1,2,3,4,5,6,7,8]);
+    b.constructor = { [Symbol.species]: function(k) {
+        b.resize(size);
+        const result = new ArrayBuffer(k+1);
+        new Uint8Array(result).fill(13);
+        return result;
+    } };
+    console.log(new Uint8Array(b.slice(1,6)).join());
+}
+"#;
+    assert_eq!(
+        console_output(program).unwrap(),
+        "13,13,13,13,13,13\n13,13,13,13,13,13\n2,13,13,13,13,13\n2,3,4,5,6,13"
+    );
+}
+
+#[test]
 fn typed_array_slice_reads_each_overlapping_element_after_preceding_writes() {
     let program = r#"
 for (const K of [Uint8Array, Int16Array, Uint32Array, Float32Array, Float64Array, BigInt64Array]) {

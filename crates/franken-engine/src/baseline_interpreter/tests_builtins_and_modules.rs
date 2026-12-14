@@ -2118,6 +2118,87 @@ pub(in crate::baseline_interpreter) mod active_builtin_regressions {
     }
 
     #[test]
+    fn buffer_copy_matches_original_bytes_across_every_overlap_without_scratch() {
+        let mut core = test_core();
+        let initial: Vec<u8> = (0..16).collect();
+        let base = core
+            .alloc_fresh_buffer_object(initial.len(), Some(&initial), 0)
+            .unwrap();
+        let backing = core.array_buffer_id_for_object(base).unwrap();
+        let source = core.alloc_buffer_view_object(backing, 1, 13).unwrap();
+        let target = core.alloc_buffer_view_object(backing, 3, 10).unwrap();
+        let before = core.estimated_memory_bytes();
+        core.config.max_total_memory_bytes = before;
+        for from in 0..=13 {
+            for to in 0..=10 {
+                core.with_array_buffer_bytes_mut(backing, |bytes| bytes.copy_from_slice(&initial))
+                    .unwrap();
+                let count = (13 - from).min(10 - to);
+                let mut expected = initial.clone();
+                expected[3 + to..3 + to + count]
+                    .copy_from_slice(&initial[1 + from..1 + from + count]);
+                let copied = call_builtin_for_test(
+                    &mut core,
+                    BuiltinFunction::new_kind(BuiltinFunctionKind::BufferCopy),
+                    source,
+                    &[
+                        Value::Object(target),
+                        Value::Int(to as i64),
+                        Value::Int(from as i64),
+                    ],
+                )
+                .unwrap();
+                assert_eq!(copied, Value::Int(count as i64));
+                core.with_array_buffer_bytes(backing, |bytes| {
+                    assert_eq!(bytes, expected.as_slice(), "from {from} to {to}");
+                })
+                .unwrap();
+            }
+        }
+        assert_eq!(core.estimated_memory_bytes(), before);
+        assert_eq!(core.recompute_estimated_memory_bytes(), before);
+    }
+
+    #[test]
+    fn buffer_copy_admits_classification_before_exposing_any_bytes() {
+        let mut core = test_core();
+        let source = core
+            .alloc_fresh_buffer_object(4, Some(&[1, 2, 3, 4]), 0)
+            .unwrap();
+        let target = core
+            .alloc_typed_array_with_fresh_buffer(TypedArrayKind::Uint8, 4)
+            .unwrap();
+        let backing = core.array_buffer_id_for_object(target).unwrap();
+        let label = Label::Custom {
+            name: "private".repeat(90),
+            level: 4,
+        };
+        core.join_binary_storage_label(source, &label).unwrap();
+        core.write_reg(0, Value::Object(target)).unwrap();
+        let args = RegRange { start: 0, count: 1 };
+        core.config.max_total_memory_bytes = core.estimated_memory_bytes();
+        assert!(matches!(
+            core.buffer_copy(Value::Object(source), args),
+            Err(InterpreterError::MemoryBudgetExceeded { .. })
+        ));
+        assert_eq!(core.binary_storage_label(target), Label::Public);
+        core.with_array_buffer_bytes(backing, |bytes| assert_eq!(bytes, &[0; 4]))
+            .unwrap();
+        core.config.max_total_memory_bytes = u64::MAX;
+        assert_eq!(
+            core.buffer_copy(Value::Object(source), args).unwrap(),
+            Value::Int(4)
+        );
+        assert_eq!(core.binary_storage_label(target), label);
+        core.with_array_buffer_bytes(backing, |bytes| assert_eq!(bytes, &[1, 2, 3, 4]))
+            .unwrap();
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+    }
+
+    #[test]
     fn binary_backing_labels_survive_aliases_and_copy_destinations() {
         let mut core = test_core();
         let source = core

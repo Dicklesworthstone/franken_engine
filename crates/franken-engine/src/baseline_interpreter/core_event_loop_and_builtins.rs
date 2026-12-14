@@ -1,5 +1,12 @@
 use super::*;
 
+/// TypedArray slice reads a live source. Buffer.copy, like memmove,
+/// observes the bytes present before any of the writes.
+enum OverlappingCopy {
+    Forward,
+    Snapshot,
+}
+
 impl Heap {
     /// Simultaneously borrow two existing, distinct backing stores. Go
     /// through the ordinary mutation barrier before splitting the arena so
@@ -4669,19 +4676,20 @@ impl InterpreterCore {
         Ok(())
     }
 
-    /// Slice reads and writes in increasing byte order. For an overlapping
+    /// TypedArray slice reads and writes in increasing byte order. For an overlapping
     /// destination to the right, each written byte can become the next
     /// source. The result repeats the original gap. Copy a prefix and double
     /// the initialized region until it covers the destination.
-    fn copy_buffer_range_forward(
+    fn copy_buffer_range(
         &mut self,
         source: ObjectId,
         range: std::ops::Range<usize>,
         target: ObjectId,
         offset: usize,
+        overlap: OverlappingCopy,
     ) -> Result<(), InterpreterError> {
         let invalid = || InterpreterError::RangeError {
-            message: "Slice range exceeds backing storage".to_string(),
+            message: "Copy range exceeds backing storage".to_string(),
         };
         let end = offset.checked_add(range.len()).ok_or_else(invalid)?;
         self.mutate_heap(|heap| {
@@ -4702,7 +4710,10 @@ impl InterpreterCore {
             if end > bytes.len() || bytes.get(range.clone()).is_none() {
                 return Err(invalid());
             }
-            if offset > range.start && offset < range.end {
+            if matches!(overlap, OverlappingCopy::Forward)
+                && offset > range.start
+                && offset < range.end
+            {
                 let mut next = offset;
                 while next < end {
                     let width = (next - range.start).min(end - next);
@@ -4743,11 +4754,12 @@ impl InterpreterCore {
                 source.byte_offset,
                 start + count - 1,
             )?;
-            self.copy_buffer_range_forward(
+            self.copy_buffer_range(
                 source.buffer,
                 from..to,
                 target.buffer,
                 target.byte_offset,
+                OverlappingCopy::Forward,
             )?;
         } else {
             // Different Number kinds may also overlap. Read one primitive
@@ -4877,7 +4889,7 @@ impl InterpreterCore {
                     && Self::standard_constructor_name(builtin)
                         .is_ok_and(|name| name == intrinsic))
         };
-        if matches!(constructor, Value::Undefined) || is_intrinsic(&constructor) {
+        if matches!(constructor, Value::Undefined) {
             return Ok(None);
         }
         if !constructor.is_object_like() {
@@ -4929,6 +4941,12 @@ impl InterpreterCore {
                 });
             }
         };
+        if self.buffer_resizability(created)?.1 {
+            return Err(InterpreterError::TypeError {
+                expected: "an attached ArrayBuffer from the @@species constructor".to_string(),
+                got: "a detached ArrayBuffer".to_string(),
+            });
+        }
         if created == source {
             return Err(InterpreterError::TypeError {
                 expected: "a new ArrayBuffer from the @@species constructor".to_string(),
@@ -4979,10 +4997,7 @@ impl InterpreterCore {
                 got: "a detached ArrayBuffer".to_string(),
             });
         }
-        let copied = self.with_array_buffer_bytes(source, |bytes| {
-            let end = last.min(bytes.len());
-            bytes[first.min(end)..end].to_vec()
-        })?;
+        let end = last.min(self.array_buffer_byte_length(source)?);
         if let Some(source_label) = self
             .heap
             .get(source.0 as usize)
@@ -4991,22 +5006,21 @@ impl InterpreterCore {
         {
             slice_label = slice_label.join(source_label);
         }
-        if let Some(created) = species {
-            self.with_array_buffer_bytes_mut(created, |bytes| {
-                bytes[..copied.len()].copy_from_slice(&copied);
-            })?;
-            // The copied bytes keep the source bytes' and slice bounds' IFC
-            // label, as on the %ArrayBuffer% path below.
-            self.join_binary_storage_label(created, &slice_label)?;
-            self.join_into_pending_hostcall_result_label(Some(slice_label))?;
-            return Ok(Value::Object(created));
-        }
-        let created = self.alloc_buffer_object(last.saturating_sub(first), shared)?;
-        self.with_array_buffer_bytes_mut(created, |bytes| {
-            bytes[..copied.len()].copy_from_slice(&copied);
-        })?;
+        let created = match species {
+            Some(created) => created,
+            None => self.alloc_buffer_object(last.saturating_sub(first), shared)?,
+        };
+        // A species result may be visible through another reference. Admit
+        // the labels first and leave its suffix unchanged after a shrink.
         self.join_binary_storage_label(created, &slice_label)?;
         self.join_into_pending_hostcall_result_label(Some(slice_label))?;
+        self.copy_buffer_range(
+            source,
+            first.min(end)..end,
+            created,
+            0,
+            OverlappingCopy::Snapshot,
+        )?;
         Ok(Value::Object(created))
     }
 
@@ -7721,7 +7735,7 @@ impl InterpreterCore {
         receiver: Value,
         args: RegRange,
     ) -> Result<Value, InterpreterError> {
-        let (_, source_view) = self.buffer_receiver_view(receiver, "copy")?;
+        let (source_id, source_view) = self.buffer_receiver_view(receiver, "copy")?;
         let target = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
         let Value::Object(target_id) = target else {
             return Err(InterpreterError::TypeError {
@@ -7748,30 +7762,38 @@ impl InterpreterCore {
         let count = source_end
             .saturating_sub(source_start)
             .min(target_view.length.saturating_sub(target_start));
-        self.check_buffer_temporary_bytes(count)?;
-        let copy =
-            self.typed_array_view_bytes(&source_view)?[source_start..source_start + count].to_vec();
+        let source_offset = source_view
+            .byte_offset
+            .checked_add(source_start)
+            .ok_or_else(|| InterpreterError::RangeError {
+                message: "Buffer copy source offset overflows host address space".to_string(),
+            })?;
+        let source_limit =
+            source_offset
+                .checked_add(count)
+                .ok_or_else(|| InterpreterError::RangeError {
+                    message: "Buffer copy source range overflows host address space".to_string(),
+                })?;
         let target_offset = target_view
             .byte_offset
             .checked_add(target_start)
             .ok_or_else(|| InterpreterError::RangeError {
                 message: "Buffer copy target offset overflows host address space".to_string(),
             })?;
-        self.with_array_buffer_bytes_mut(target_view.buffer, |bytes| {
-            let end = target_offset.checked_add(copy.len()).ok_or_else(|| {
-                InterpreterError::RangeError {
-                    message: "Buffer copy target range overflows host address space".to_string(),
-                }
-            })?;
-            let target =
-                bytes
-                    .get_mut(target_offset..end)
-                    .ok_or_else(|| InterpreterError::RangeError {
-                        message: "Buffer copy target range exceeds backing storage".to_string(),
-                    })?;
-            target.copy_from_slice(&copy);
-            Ok(())
-        })??;
+        if count != 0
+            && source_view.buffer != target_view.buffer
+            && self.binary_storage_label_ref(source_id) > self.binary_storage_label_ref(target_id)
+        {
+            let label = self.authenticated_buffer_backing_label(source_id, 2)?;
+            self.join_binary_storage_label(target_id, &label)?;
+        }
+        self.copy_buffer_range(
+            source_view.buffer,
+            source_offset..source_limit,
+            target_view.buffer,
+            target_offset,
+            OverlappingCopy::Snapshot,
+        )?;
         Ok(Value::Int(i64::try_from(count).unwrap_or(i64::MAX)))
     }
 

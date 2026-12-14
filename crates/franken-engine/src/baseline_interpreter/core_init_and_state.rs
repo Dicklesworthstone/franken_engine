@@ -546,10 +546,10 @@ impl InterpreterCore {
         module: Option<&Ir3Module>,
         name: &str,
     ) -> Result<Option<(Value, Label)>, InterpreterError> {
-        // Fast path for ordinary own data properties on the realm global object
-        // (e.g., Script `var` / function declarations): resolves value + label
-        // in one O(1) lookup with zero `JsString` allocation while preserving
-        // identical callback observations and deterministic replay witness folds.
+        // A Script can read a global immediately after every counter update.
+        // Borrowing via get() would probe a fallback map twice, or project a
+        // shaped object into a map that the next write invalidates. Request
+        // just the owned value from its live slot instead.
         if let Some(global) = self.name_resolving_global_object()
             && name != "__proto__"
             && !self
@@ -567,10 +567,9 @@ impl InterpreterCore {
             && object.data_view.is_none()
             && object.brand() != Some(PROXY_TYPE_TAG)
             && !object.properties.has_exact_only_keys()
-            && let Some(value) = object.properties.get(name)
+            && let Some(value) = object.properties.get_value(name)
             && !matches!(value, Value::Accessor { .. })
         {
-            let value = value.clone();
             let label = if object.property_labels_is_empty() {
                 Label::Public
             } else {
@@ -602,28 +601,16 @@ impl InterpreterCore {
         Ok(Some((value, label)))
     }
 
-    /// SetMutableBinding of a global-object binding, and the property a
-    /// sloppy write to an unresolvable name creates: an ordinary [[Set]] that
-    /// stores the written value's label on the property, as SetProperty does.
-    /// In strict code a binding the right-hand side deleted is a
-    /// ReferenceError and a [[Set]] that fails (a non-writable property, a
-    /// getter without a setter) a TypeError (ES2020 8.1.1.2.5 steps 1-5,
-    /// bd-9vouw.466).
-    pub(super) fn put_global_object_name(
-        &mut self,
-        module: Option<&Ir3Module>,
+    /// Resolve an existing, writable Public data property and project the
+    /// change in payload size without reading the old value into a map.
+    /// The caller must commit before running any guest code.
+    fn writable_global_slot(
+        &self,
         global: ObjectId,
         name: &str,
-        value: Value,
+        value: &Value,
         label: &Label,
-        strict: bool,
-    ) -> Result<(), InterpreterError> {
-        let key = RuntimePropertyKey::String(JsString::from(name));
-        // Fast path for updating an existing own writable Public data property
-        // on the ordinary realm global object (e.g., Script `var` loop counters):
-        // performs one O(1) in-place update with zero `String` allocation while
-        // preserving exact work charges, symbol checks, memory accounting, and
-        // GC write barriers.
+    ) -> Option<(usize, (u64, u64))> {
         #[cfg(test)]
         let force_generic_stores = FORCE_GENERIC_STORES.with(std::cell::Cell::get);
         #[cfg(not(test))]
@@ -652,7 +639,7 @@ impl InterpreterCore {
             && self.writable_streams.is_empty()
             && self.writable_terminal_states.is_empty()
         {
-            let fast_slot_and_bytes = self.heap.get(global.0 as usize).and_then(|object| {
+            return self.heap.get(global.0 as usize).and_then(|object| {
                 if object.is_import_meta
                     || object.is_array
                     || object.is_frozen
@@ -667,26 +654,50 @@ impl InterpreterCore {
                     return None;
                 }
                 let slot = object.properties.ordinary_slot_of(name)?;
-                let delta = object.properties.ordinary_overwrite_delta(slot, &value)?;
-                if !object.own_property_attributes(&key).writable {
+                let delta = object.properties.ordinary_overwrite_delta(slot, value)?;
+                if !object.property_attributes_is_empty()
+                    && !object
+                        .own_property_attributes(&RuntimePropertyKey::String(JsString::from(name)))
+                        .writable
+                {
                     return None;
                 }
                 Some((slot, delta))
             });
-            if let Some((slot, delta)) = fast_slot_and_bytes {
-                if self.active_inline_callback_context_label.is_some() {
-                    if strict {
-                        self.json_charge_work()?;
-                    }
-                    self.check_temporary_memory_budget(0)?;
-                    for _ in 0..4 {
-                        self.json_charge_work()?;
-                    }
+        }
+        None
+    }
+
+    /// SetMutableBinding of a global-object binding, and the property a
+    /// sloppy write to an unresolvable name creates: an ordinary [[Set]] that
+    /// stores the written value's label on the property, as SetProperty does.
+    /// In strict code a binding the right-hand side deleted is a
+    /// ReferenceError and a [[Set]] that fails (a non-writable property, a
+    /// getter without a setter) a TypeError (ES2020 8.1.1.2.5 steps 1-5,
+    /// bd-9vouw.466).
+    pub(super) fn put_global_object_name(
+        &mut self,
+        module: Option<&Ir3Module>,
+        global: ObjectId,
+        name: &str,
+        value: Value,
+        label: &Label,
+        strict: bool,
+    ) -> Result<(), InterpreterError> {
+        if let Some((slot, delta)) = self.writable_global_slot(global, name, &value, label) {
+            if self.active_inline_callback_context_label.is_some() {
+                if strict {
+                    self.json_charge_work()?;
                 }
-                return self.write_ordinary_data_slot(global, slot, value, delta);
+                self.check_temporary_memory_budget(0)?;
+                for _ in 0..4 {
+                    self.json_charge_work()?;
+                }
             }
+            return self.write_ordinary_data_slot(global, slot, value, delta);
         }
 
+        let key = RuntimePropertyKey::String(JsString::from(name));
         if strict && !self.proxy_aware_has_runtime_property(module, global, &key, 0)? {
             return Err(InterpreterError::UndefinedBinding {
                 name: name.to_string(),
@@ -1042,6 +1053,16 @@ impl InterpreterCore {
         } else if let Some(outcome) = Self::put_read_only_global_value(name, strict) {
             outcome
         } else if self.active_generated_function_artifact.is_none() {
+            // When there is no scoped observation between HasBinding and
+            // SetMutableBinding, the same slot proves both. Resolve it once
+            // per store so a deletion or descriptor change takes effect on
+            // the next assignment, including inside the same loop.
+            if self.active_inline_callback_context_label.is_none()
+                && let Some(global) = self.realm_global_object
+                && let Some((slot, delta)) = self.writable_global_slot(global, name, &value, label)
+            {
+                return self.write_ordinary_data_slot(global, slot, value, delta);
+            }
             // Fast path for ordinary own data properties on the realm global
             // object (e.g. Script `var` loop variables): skips the redundant
             // `JsString` allocation and `proxy_aware_has_runtime_property` walk
@@ -1066,7 +1087,7 @@ impl InterpreterCore {
                     {
                         return None;
                     }
-                    let existing = object.properties.get(name)?;
+                    let existing = object.properties.get_value(name)?;
                     if matches!(existing, Value::Accessor { .. }) {
                         return None;
                     }
@@ -16447,6 +16468,99 @@ fn global_lookup_defers_only_genuine_misses_to_the_object() {
         Err(InterpreterError::UninitializedBinding { name }) if name == key
     ));
     assert_eq!(core.global_object_data_property(key), Some(Value::Int(9)));
+}
+
+#[test]
+fn global_reads_preserve_live_values_without_materializing_the_record() {
+    let mut core = InterpreterCore::new(InterpreterConfig::quickjs_defaults(), "global-slots");
+    let global = core
+        .alloc_object_with_properties(&[
+            ("counter", Value::Int(0)),
+            ("π", Value::str("outside the inline string range")),
+            ("third", Value::Bool(true)),
+        ])
+        .unwrap();
+    core.realm_global_object = Some(global);
+    core.mutate_heap(|heap| {
+        let properties = &mut heap[global.0 as usize].properties;
+        *properties = properties.clone();
+    });
+    assert!(core.heap[global.0 as usize].properties.is_shaped());
+    for n in [0, 1, -3, 1000] {
+        core.put_runtime_name("counter", Value::Int(n), true)
+            .unwrap();
+        assert_eq!(
+            core.load_global_object_name(None, "counter").unwrap(),
+            Some((Value::Int(n), Label::Public))
+        );
+        assert_eq!(
+            core.load_global_object_name(None, "π").unwrap(),
+            Some((Value::str("outside the inline string range"), Label::Public))
+        );
+        assert!(
+            !core.heap[global.0 as usize]
+                .properties
+                .is_materialized_view_cached()
+        );
+    }
+    assert_eq!(
+        core.estimated_memory_bytes(),
+        core.recompute_estimated_memory_bytes()
+    );
+    core.mutate_heap(|heap| heap[global.0 as usize].is_frozen = true);
+    core.put_runtime_name("counter", Value::Int(-1), false)
+        .unwrap();
+    assert!(matches!(
+        core.put_runtime_name("counter", Value::Int(3), true),
+        Err(InterpreterError::TypeError { .. })
+    ));
+    assert_eq!(
+        core.load_global_object_name(None, "counter").unwrap(),
+        Some((Value::Int(1000), Label::Public))
+    );
+}
+
+#[test]
+fn global_reads_and_stores_match_generic_observations_and_payload_costs() {
+    let run = |generic, scoped, strict| {
+        let mut core = InterpreterCore::new(InterpreterConfig::quickjs_defaults(), "global-loop");
+        let global = core
+            .alloc_object_with_properties(&[("sum", Value::Int(0))])
+            .unwrap();
+        core.realm_global_object = Some(global);
+        core.active_inline_callback_context_label = if scoped { Some(Label::Public) } else { None };
+        let mut results = Vec::new();
+        for value in [
+            Value::Int(1),
+            Value::str("a string that requires an out-of-line payload"),
+            Value::Int(5),
+        ] {
+            let old = FORCE_GENERIC_STORES.with(|force| force.replace(generic));
+            let outcome = core.put_runtime_name("sum", value.clone(), strict);
+            FORCE_GENERIC_STORES.with(|force| force.set(old));
+            outcome.unwrap();
+            let observed = core.load_global_object_name(None, "sum").unwrap();
+            assert_eq!(observed, Some((value, Label::Public)));
+            assert_eq!(
+                core.estimated_memory_bytes(),
+                core.recompute_estimated_memory_bytes()
+            );
+            results.push((
+                observed,
+                core.instructions_executed,
+                core.estimated_memory_bytes(),
+                core.active_inline_callback_context_label.clone(),
+                core.pending_hostcall_result_label.clone(),
+                core.nondeterminism_trace_ref().deterministic_witness,
+            ));
+        }
+        results
+    };
+    for scoped in [false, true] {
+        for strict in [false, true] {
+            assert_eq!(run(false, scoped, strict), run(true, scoped, strict));
+        }
+    }
 }
 
 #[test]

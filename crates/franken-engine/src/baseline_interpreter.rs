@@ -9544,6 +9544,25 @@ fn overwrite_static_slot_from_ref(existing: &mut Value, value: &Value) -> bool {
     }
 }
 
+/// A pending ASCII JSON value. Only a short string going straight to a
+/// dense array can stay tagged. No tag here indexes an arena or side table.
+enum ParsedJsonElement {
+    Ordinary(Value),
+    InlineText(TaggedVal),
+}
+
+impl ParsedJsonElement {
+    #[inline]
+    fn into_value(self) -> Value {
+        match self {
+            Self::Ordinary(value) => value,
+            Self::InlineText(tag) => tag
+                .try_to_scalar_value()
+                .expect("inline JSON strings are scalar values"),
+        }
+    }
+}
+
 impl Heap {
     pub fn new() -> Self {
         Self::default()
@@ -10456,31 +10475,36 @@ impl Heap {
     /// (`DenseElems` `4 B/elem` for ints, `8 B/elem` for floats/mixed), returning
     /// the exact `(old_bytes, new_bytes)` delta.
     #[inline]
-    pub(super) fn json_insert_plain_array_index(
+    fn json_insert_plain_array_index(
         &mut self,
         index: usize,
         elem_index: u32,
-        value: Value,
-    ) -> Result<(u64, u64), Value> {
-        if elem_index >= u32::MAX - 1 || matches!(value, Value::Symbol(_) | Value::Accessor { .. })
-        {
-            return Err(value);
+        value: ParsedJsonElement,
+    ) -> Option<(u64, u64)> {
+        if elem_index >= u32::MAX - 1 {
+            return None;
         }
-        let Some(slot) = self
+        let slot = self
             .chunks
             .get_mut(index / HEAP_CHUNK_SLOTS)
             .and_then(Option::as_mut)
             .and_then(|chunk| chunk.slots.get_mut(index % HEAP_CHUNK_SLOTS))
-            .and_then(Option::as_deref_mut)
-        else {
-            return Err(value);
-        };
+            .and_then(Option::as_deref_mut)?;
         if !slot.object.is_array || slot.object.is_frozen {
-            return Err(value);
+            return None;
         }
-        let before = slot.object.properties.estimated_bytes();
-        slot.object.properties.insert_index(elem_index, value);
-        let after = slot.object.properties.estimated_bytes();
+        let properties = &mut slot.object.properties;
+        let (before, after) = match value {
+            ParsedJsonElement::InlineText(tag) => properties.append_inline_text(elem_index, tag)?,
+            ParsedJsonElement::Ordinary(Value::Symbol(_) | Value::Accessor { .. }) => {
+                return None;
+            }
+            ParsedJsonElement::Ordinary(value) => {
+                let before = properties.estimated_bytes();
+                properties.insert_index(elem_index, value);
+                (before, properties.estimated_bytes())
+            }
+        };
         if before != after && !slot.dirty.get() {
             let slot_bytes = slot
                 .measured_bytes
@@ -10495,7 +10519,7 @@ impl Heap {
                 .saturating_add(after);
             self.measured_bytes.set(total_bytes);
         }
-        Ok((before, after))
+        Some((before, after))
     }
 
     /// Finalize `"length"` and `cached_dense_length` on a freshly parsed JSON array,

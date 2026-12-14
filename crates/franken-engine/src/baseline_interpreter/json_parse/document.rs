@@ -30,6 +30,8 @@ impl InterpreterCore {
         text: &str,
         protos: Option<(ObjectId, ObjectId)>,
     ) -> Result<Option<Value>, InterpreterError> {
+        use ParsedJsonElement::{InlineText, Ordinary};
+
         let bytes = text.as_bytes();
         for _ in 0..bytes.len().saturating_sub(1) / 256 {
             self.json_charge_work()?;
@@ -99,7 +101,7 @@ impl InterpreterCore {
                                 self.estimated_memory_bytes =
                                     self.estimated_memory_bytes.saturating_add(added);
                             }
-                            Value::Object(object)
+                            Ordinary(Value::Object(object))
                         } else {
                             if frames.len() == frames.capacity() {
                                 let add = frames.capacity().max(8);
@@ -131,30 +133,37 @@ impl InterpreterCore {
                         }
                     }
                     b'"' => {
-                        let Some(parsed) = Self::json_parse_ascii_string(text, bytes, &mut pos)
+                        let Some(raw) = Self::json_parse_ascii_raw_str(text, bytes, &mut pos)
                         else {
                             return Ok(None);
                         };
-                        Value::Str(parsed)
+                        if let Some(AsciiContainer::Array { length, .. }) = frames.last()
+                            && *length < dense_elems::DENSE_INDEX_LIMIT
+                            && let Some(tag) = TaggedVal::from_inline_str(&raw)
+                        {
+                            InlineText(tag)
+                        } else {
+                            Ordinary(Value::str(raw.as_ref()))
+                        }
                     }
                     b't' if bytes[pos..].starts_with(b"true") => {
                         pos += 4;
-                        Value::Bool(true)
+                        Ordinary(Value::Bool(true))
                     }
                     b'f' if bytes[pos..].starts_with(b"false") => {
                         pos += 5;
-                        Value::Bool(false)
+                        Ordinary(Value::Bool(false))
                     }
                     b'n' if bytes[pos..].starts_with(b"null") => {
                         pos += 4;
-                        Value::Null
+                        Ordinary(Value::Null)
                     }
                     b'-' | b'0'..=b'9' => {
                         let Some(number) = Self::json_parse_ascii_number(text, bytes, &mut pos)
                         else {
                             return Ok(None);
                         };
-                        number
+                        Ordinary(number)
                     }
                     _ => return Ok(None),
                 };
@@ -169,30 +178,40 @@ impl InterpreterCore {
                         if pos != bytes.len() {
                             return Ok(None);
                         }
-                        return Ok(Some(value));
+                        return Ok(Some(value.into_value()));
                     };
                     self.json_charge_work()?;
                     let (object, end) = match frame {
                         AsciiContainer::Array { object, length } => {
                             let idx = *length;
-                            let predicted_delta = self
-                                .heap
-                                .get(object.0 as usize)
-                                .and_then(|obj| {
-                                    obj.properties.predict_dense_push_delta(&value, false)
-                                })
-                                .unwrap_or_else(|| {
-                                    estimate_index_property_entry_bytes(
-                                        idx,
-                                        Self::estimate_value_bytes(&value),
-                                    )
-                                });
+                            let Some(array) = self.heap.get(object.0 as usize) else {
+                                return Ok(None);
+                            };
+                            let properties = &array.properties;
+                            let predicted_delta = match &value {
+                                InlineText(_) => {
+                                    let Some(bytes) =
+                                        properties.dense_elems.predict_inline_text_push(idx)
+                                    else {
+                                        return Ok(None);
+                                    };
+                                    bytes
+                                }
+                                Ordinary(v) => properties
+                                    .predict_dense_push_delta(v, false)
+                                    .unwrap_or_else(|| {
+                                        estimate_index_property_entry_bytes(
+                                            idx,
+                                            Self::estimate_value_bytes(v),
+                                        )
+                                    }),
+                            };
                             let next_mem =
                                 self.estimated_memory_bytes.saturating_add(predicted_delta);
                             if self.memory_request_exceeds_budget(next_mem, max_mem) {
                                 return Ok(None);
                             }
-                            let Ok((old_bytes, new_bytes)) = self
+                            let Some((old_bytes, new_bytes)) = self
                                 .heap
                                 .value
                                 .json_insert_plain_array_index(object.0 as usize, idx, value)
@@ -211,6 +230,7 @@ impl InterpreterCore {
                         }
                         AsciiContainer::Object { object, key } => {
                             let key = key.take().expect("unfinished ASCII JSON member key");
+                            let value = value.into_value();
                             let val_bytes = Self::estimate_value_bytes(&value);
                             let est_delta = 8u64.saturating_add(if val_bytes > 0 {
                                 32u64.saturating_add(val_bytes)
@@ -284,7 +304,7 @@ impl InterpreterCore {
                                     self.estimated_memory_bytes.saturating_add(added);
                             }
                             frames.pop();
-                            value = Value::Object(object);
+                            value = Ordinary(Value::Object(object));
                         }
                         _ => return Ok(None),
                     }
@@ -354,14 +374,6 @@ impl InterpreterCore {
             i += 1;
         }
         None
-    }
-
-    #[inline]
-    fn json_parse_ascii_string(text: &str, bytes: &[u8], pos: &mut usize) -> Option<JsString> {
-        match Self::json_parse_ascii_raw_str(text, bytes, pos)? {
-            std::borrow::Cow::Borrowed(slice) => Some(JsString::from(slice)),
-            std::borrow::Cow::Owned(owned) => Some(JsString::from(owned)),
-        }
     }
 
     #[inline]
@@ -723,6 +735,61 @@ mod tests {
         let object = core.ensure_builtin_prototype("Object").unwrap();
         let array = core.ensure_builtin_prototype("Array").unwrap();
         (core, object, array)
+    }
+
+    #[test]
+    fn ascii_array_text_preserves_escapes_mixed_values_and_each_work_charge() {
+        let (mut core, object, array) = ascii_parser("ascii-array-strings");
+        let input = r#"[7,2,"a","",false,"a\"b",["x\tz",null],"abcdef","abcdefg",{"q":"t"}]"#;
+        // One visit per value including the root and a charge to attach
+        // each non-root value to its container. No input-size polls.
+        let budget = core.instructions_executed + 1 + 2 * (10 + 2 + 1);
+        core.config.instruction_budget = budget;
+        let Some(Value::Object(root)) = core
+            .try_json_parse_ascii_document(input, Some((object, array)))
+            .unwrap()
+        else {
+            panic!("expected direct ASCII parse");
+        };
+        assert_eq!(core.instructions_executed, budget);
+        let properties = &core.heap[root.0 as usize].properties;
+        assert_eq!(properties.get_index_value(0), Some(Value::Int(7)));
+        assert_eq!(properties.get_index_value(4), Some(Value::Bool(false)));
+        for (i, text) in [
+            (2, "a"),
+            (3, ""),
+            (5, "a\"b"),
+            (7, "abcdef"),
+            (8, "abcdefg"),
+        ] {
+            assert_eq!(properties.get_index_value(i), Some(Value::str(text)));
+            let tag = properties.get_index_tagged(i).unwrap();
+            assert_eq!(tag.is_inline_str(), text.len() <= 6);
+        }
+        let Some(Value::Object(child)) = properties.get_index_value(6) else {
+            panic!("expected child array");
+        };
+        assert_eq!(
+            core.heap[child.0 as usize].properties.get_index_value(0),
+            Some(Value::str("x\tz"))
+        );
+        assert_eq!(core.json_parse_temporary_bytes, 0);
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+        let (mut limited, object, array) = ascii_parser("ascii-array-one-short");
+        limited.config.instruction_budget = limited.instructions_executed + 26;
+        assert!(matches!(
+            limited.try_json_parse_ascii_document(input, Some((object, array))),
+            Err(InterpreterError::BudgetExhausted { executed, budget })
+                if executed == budget
+        ));
+        assert_eq!(limited.json_parse_temporary_bytes, 0);
+        assert_eq!(
+            limited.estimated_memory_bytes(),
+            limited.recompute_estimated_memory_bytes()
+        );
     }
 
     #[test]

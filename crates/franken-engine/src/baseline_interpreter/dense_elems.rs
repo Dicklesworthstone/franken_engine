@@ -993,9 +993,31 @@ impl DenseElems {
             // slot. Only non-inline PackedVal entries need extra storage.
             overflow = overflow.saturating_add(overflow_charge(value));
         }
+        Some(Self::growth_bytes(
+            len,
+            values.len(),
+            narrow,
+            wide,
+            overflow,
+        ))
+    }
+
+    #[inline]
+    fn growth_bytes(len: usize, count: usize, narrow: bool, wide: bool, overflow: u64) -> u64 {
         let widened = if wide && narrow { len as u64 * 4 } else { 0 };
-        let added = values.len() as u64 * if wide { 8 } else { 4 };
-        Some(overflow.saturating_add(widened + added))
+        let added = count as u64 * if wide { 8 } else { 4 };
+        overflow.saturating_add(widened + added)
+    }
+
+    /// An inline string takes one wide slot and never uses the overflow
+    /// table. It can still widen every existing integer in this array.
+    #[inline]
+    pub(super) fn predict_inline_text_push(&self, index: u32) -> Option<u64> {
+        if index >= DENSE_INDEX_LIMIT || self.is_sparse() || self.dense_len() != index as usize {
+            return None;
+        }
+        let narrow = matches!(self, Self::Empty | Self::PackedSmi(..));
+        Some(Self::growth_bytes(index as usize, 1, narrow, true, 0))
     }
 
     /// Project a write to an already present data element. The only
@@ -2359,6 +2381,29 @@ impl ObjectProperties {
         Some(elem_delta.saturating_add(len_delta))
     }
 
+    /// Append a validated short string without materializing a temporary
+    /// JsString. Only element storage can change. Return that component's
+    /// old and new sizes, leaving named properties and length alone.
+    #[inline]
+    pub(super) fn append_inline_text(&mut self, index: u32, tag: TaggedVal) -> Option<(u64, u64)> {
+        if !tag.is_inline_str() {
+            return None;
+        }
+        let delta = self.dense_elems.predict_inline_text_push(index)?;
+        let before = self.dense_elems.estimated_bytes();
+        self.invalidate_view();
+        if !matches!(self.dense_elems, DenseElems::PackedVal(_)) {
+            self.dense_elems.widen_to_packed_val();
+        }
+        let DenseElems::PackedVal(packed) = &mut self.dense_elems else {
+            unreachable!("dense text append always widens to tagged storage")
+        };
+        packed.values.push_back(tag);
+        let after = self.dense_elems.estimated_bytes();
+        debug_assert_eq!(after, before + delta);
+        Some((before, after))
+    }
+
     /// Append or overwrite a dense array index directly in `DenseElems`,
     /// falling back to `Sparse` only for holes, out-of-range gaps, or accessors.
     #[inline]
@@ -3425,6 +3470,56 @@ mod tests {
             assert_eq!(props.estimated_bytes(), bytes);
             assert_eq!(props.dense_elems_len(), len);
         }
+    }
+
+    #[test]
+    fn dense_elems_inline_text_charge_matches_ordinary_storage_after_widening() {
+        for prefix in [
+            vec![],
+            vec![Value::Int(17), Value::Int(3)],
+            vec![Value::Float(Float64::new(-0.0)), Value::Int(7)],
+            vec![Value::str("text in overflow"), Value::Bool(false)],
+        ] {
+            let mut props = ObjectProperties::new();
+            for (index, value) in prefix.iter().enumerate() {
+                props.insert_index(index as u32, value.clone());
+            }
+            let mut expected = props.clone();
+            let mut idx = prefix.len() as u32;
+            for text in ["", "\0", "a", "123456", "\t\"\\", "end"] {
+                let tag = TaggedVal::from_inline_str(text).unwrap();
+                let start = expected.estimated_bytes();
+                let charge = props.dense_elems.predict_inline_text_push(idx).unwrap();
+                assert_eq!(
+                    expected.predict_dense_push_delta(&Value::str(text), false),
+                    Some(charge)
+                );
+                assert_eq!(props.append_inline_text(idx + 1, tag), None);
+                assert_eq!(props.append_inline_text(idx, TaggedVal::from_smi(4)), None);
+                assert_eq!(props.estimated_bytes(), start);
+                let _ = props.view();
+                expected.insert_index(idx, Value::str(text));
+                let end = expected.estimated_bytes();
+                assert_eq!(end - start, charge);
+                assert_eq!(props.append_inline_text(idx, tag), Some((start, end)));
+                assert_eq!(props.estimated_bytes(), end);
+                assert_eq!(props.view(), expected.view());
+                assert_eq!(props.get_index_value(idx), Some(Value::str(text)));
+                idx += 1;
+            }
+            assert_eq!(
+                props
+                    .dense_elems
+                    .predict_inline_text_push(DENSE_INDEX_LIMIT),
+                None
+            );
+        }
+        let mut sparse = ObjectProperties::new();
+        sparse.insert_index(7, Value::Int(1));
+        let text = TaggedVal::from_inline_str("x").unwrap();
+        assert_eq!(sparse.append_inline_text(0, text), None);
+        assert_eq!(sparse.get_index_value(7), Some(Value::Int(1)));
+        assert_eq!(sparse.get_index_value(0), None);
     }
 
     #[test]

@@ -19596,22 +19596,6 @@ fn lower_expression_to_ir1_inner(
                 return Ok(());
             }
 
-            // `typeof <known constructor>` — these bare globals have no eval-scope
-            // binding, so they would otherwise lower to a `LoadScoped` miss →
-            // `undefined` and yield `typeof` => "undefined". They are callable
-            // globals routed to constructor hostcalls below, so report
-            // "function" when unshadowed by a user binding in scope.
-            if *operator == UnaryOperator::Typeof
-                && let Expression::Identifier(name) = argument.as_ref()
-                && known_constructor_typeof_name(name)
-                && !is_lexically_shadowed(binding_lookup, name)
-            {
-                ops.push(Ir1Op::LoadLiteral {
-                    value: Ir1Literal::String("function".into()),
-                });
-                return Ok(());
-            }
-
             // bd-846vj: `typeof` never exercises ambient authority — an ambient
             // identifier/member directly under `typeof` (`typeof process`,
             // `typeof process.env`, `typeof require`, …) must not fault the

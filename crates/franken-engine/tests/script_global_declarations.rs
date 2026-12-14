@@ -292,6 +292,47 @@ console.log(boxed.call(42), boxed.call(false), boxed.call('ab'));
 }
 
 #[test]
+fn live_globals_typeof_reads_each_constructor_and_only_tolerates_unresolvable_names() {
+    assert_script_output(
+        r#"
+const g=globalThis, a=ArrayBuffer, s=Symbol, u=Uint8Array;
+g.ArrayBuffer=1; g.Symbol = {}; g.Uint8Array = false;
+console.log(typeof ArrayBuffer,typeof Symbol,typeof Uint8Array);
+g.ArrayBuffer=a; g.Symbol=s;g.Uint8Array=u;
+console.log(typeof ArrayBuffer,typeof Symbol,typeof Uint8Array);
+"#,
+        &["number object boolean", "function function function"],
+    );
+    assert_script_output(
+        r#"
+const g = globalThis, log = console.log;
+delete g.URL; delete g.URLSearchParams; delete g.Int8Array; delete g.Uint8ClampedArray;
+delete g.Int16Array; delete g.Uint16Array; delete g.Int32Array; delete g.Uint32Array;
+delete g.Float32Array; delete g.Float64Array; delete g.BigInt64Array; delete g.BigUint64Array;
+delete g.DataView;
+log(typeof URL,typeof URLSearchParams,typeof Int8Array,typeof Uint8ClampedArray);
+log(typeof Int16Array,typeof Uint16Array,typeof Int32Array,typeof Uint32Array);
+log(typeof Float32Array,typeof Float64Array,typeof BigInt64Array,typeof BigUint64Array,typeof DataView);
+"#,
+        &[
+            "undefined undefined undefined undefined",
+            "undefined undefined undefined undefined",
+            "undefined undefined undefined undefined undefined",
+        ],
+    );
+    assert_script_output(
+        r#"
+var n=0;Object.defineProperty(globalThis,"Uint8Array",{configurable:true,get(){n+=1;return "x"}});
+console.log(typeof Uint8Array,n,(function(Uint8Array){return typeof Uint8Array})(42));
+Object.defineProperty(globalThis,"URL",{configurable:true,get(){throw 42}});
+try{console.log(typeof URL)}catch(e){console.log(e)}
+try { {console.log(typeof Symbol);let Symbol;} } catch(e){console.log(e.name)}
+"#,
+        &["string 1 number", "42", "ReferenceError"],
+    );
+}
+
+#[test]
 fn live_globals_namespaces_and_constructors_follow_the_realm_across_calls() {
     let source = r#"
 const g = globalThis, log = console.log, nativeJSON = JSON, nativeArray = Array;

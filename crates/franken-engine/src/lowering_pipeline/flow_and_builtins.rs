@@ -20621,28 +20621,6 @@ pub(super) fn data_view_constructor_capability(
     }
 }
 
-pub(super) fn known_constructor_typeof_name(name: &str) -> bool {
-    matches!(
-        name,
-        "Symbol"
-            | "URL"
-            | "URLSearchParams"
-            | "ArrayBuffer"
-            | "Uint8Array"
-            | "Int32Array"
-            | "Uint32Array"
-            | "Int8Array"
-            | "Uint8ClampedArray"
-            | "Int16Array"
-            | "Uint16Array"
-            | "Float32Array"
-            | "Float64Array"
-            | "BigInt64Array"
-            | "BigUint64Array"
-            | "DataView"
-    )
-}
-
 pub(super) fn console_builtin_call_capability(
     callee: &Expression,
     binding_lookup: &BTreeMap<String, BindingId>,

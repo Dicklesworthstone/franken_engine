@@ -5212,6 +5212,9 @@ impl InterpreterCore {
             BuiltinFunctionKind::IteratorHelperMethod => {
                 self.iterator_helper_method(module, builtin, args, receiver)
             }
+            BuiltinFunctionKind::TemporalMethod => {
+                self.temporal_method(module, builtin, args, receiver, receiver_register)
+            }
             // URL.prototype.toString / toJSON: the receiver URL's href
             // (bd-9vouw.157).
             BuiltinFunctionKind::UrlMethod => {
@@ -17403,7 +17406,7 @@ impl InterpreterCore {
                                 BuiltinFunctionKind::NativeChildProcessFunction
                                     | BuiltinFunctionKind::NativeNetFunction
                                     | BuiltinFunctionKind::WebAssemblyConstructor
-                            ) =>
+                            ) || standard_name.and_then(temporal::class).is_some() =>
                             {
                                 self.construct_builtin_with_new_target_and_labels(
                                     module,

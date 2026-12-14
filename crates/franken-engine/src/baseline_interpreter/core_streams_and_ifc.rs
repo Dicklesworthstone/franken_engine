@@ -11966,6 +11966,11 @@ impl InterpreterCore {
         // `Intl` resolves through it.
         let intl = self.alloc_intl_object()?;
         members.push(("Intl", Value::Object(intl)));
+        // Only the namespace is global. Constructors live on Temporal,
+        // with prototypes materialized on first use in this realm.
+        if temporal::available(self.config.node_builtins) {
+            members.push(("Temporal", Value::Object(self.alloc_temporal_namespace()?)));
+        }
         // `WebAssembly` namespace (`g2vrp.20` / `ADR-0013`): plain data
         // property on `globalThis` (matching `Intl`) so `globalThis` keeps a
         // verified plain `ShapeId` for Compact Tier-I `GlobalName` ICs; the
@@ -19365,7 +19370,9 @@ impl InterpreterCore {
         if !builtin.kind.observes_host_effect_selection()
             && !matches!(
                 builtin.kind,
-                BuiltinFunctionKind::WeakSetMethod | BuiltinFunctionKind::StreamReadableToArray
+                BuiltinFunctionKind::WeakSetMethod
+                    | BuiltinFunctionKind::StreamReadableToArray
+                    | BuiltinFunctionKind::TemporalMethod
             )
             && !(builtin.kind == BuiltinFunctionKind::StaticHostcall
                 && builtin.module_specifier.as_ref() == "builtin:StreamReadableFrom")

@@ -128,6 +128,7 @@ mod regexp_syntax;
 mod resizable_buffers;
 mod set_algebra;
 mod structured_clone;
+mod temporal;
 mod text_codec;
 mod web_crypto;
 #[cfg(test)]
@@ -1621,7 +1622,7 @@ fn canonical_builtin_prototype_name(name: &str) -> Option<&'static str> {
         GENERATOR_PROTOTYPE => Some(GENERATOR_PROTOTYPE),
         ASYNC_GENERATOR_PROTOTYPE => Some(ASYNC_GENERATOR_PROTOTYPE),
         ASYNC_ITERATOR_PROTOTYPE => Some(ASYNC_ITERATOR_PROTOTYPE),
-        _ => None,
+        _ => temporal::class(name).map(|class| class.name),
     }
 }
 
@@ -4537,6 +4538,9 @@ pub enum BuiltinFunctionKind {
     /// Harness callback installed only for an opted-in Test262 async evaluation.
     /// Append only: builtin ordinals participate in deterministic state hashes.
     Test262Done,
+    /// Temporal static methods, accessors, instance methods and Now.
+    /// Append only. Existing ordinals participate in deterministic state hashes.
+    TemporalMethod,
 }
 
 /// Annex B B.2.2.2-14: each String HTML method's tag and attribute name.
@@ -6269,6 +6273,9 @@ impl BuiltinFunction {
                 .iter()
                 .find(|(specifier, _, _)| self.module_specifier.0.as_deref() == Some(*specifier))
                 .map_or("", |(_, _, name)| *name),
+            BuiltinFunctionKind::TemporalMethod => {
+                temporal::metadata(&self.module_specifier).map_or("", |(name, _)| name)
+            }
             BuiltinFunctionKind::IteratorHelperMethod => iterator_helpers::ITERATOR_HELPER_METHODS
                 .iter()
                 .find(|(specifier, _, _)| self.module_specifier.0.as_deref() == Some(*specifier))
@@ -7021,6 +7028,14 @@ impl BuiltinFunction {
     /// lengths; kinds the engine does not model return `None`.
     fn spec_length(&self) -> Option<i64> {
         use BuiltinFunctionKind as K;
+        if self.kind == K::TemporalMethod {
+            return temporal::metadata(&self.module_specifier).map(|(_, length)| length);
+        }
+        if self.kind == K::StandardConstructor
+            && let Some(class) = temporal::class(&self.module_specifier)
+        {
+            return Some(class.length);
+        }
         if self.kind == K::NativeHttpFunction {
             return native_http_function_metadata(&self.module_specifier)
                 .map(|(_, _, length)| length);
@@ -11230,10 +11245,9 @@ struct HeapObjectRare {
     /// `flags` neither change nor reveal them, and reflection lists only
     /// `lastIndex`.
     regexp: Option<Box<RegExpSlots>>,
-    /// A Date's [[DateValue]], independent of guest properties and integrity
-    /// levels (ES2020 20.4.5). Preserves NaN exactly in execution seeds and
-    /// serialized heaps.
-    date_value: Option<Float64>,
+    /// Date and Temporal instances have mutually exclusive private slots.
+    /// Neither is observable as a property or affected by Object.freeze.
+    time_value: Option<TimeValue>,
     /// A Map, Set or FinalizationRegistry backing object. This edge is
     /// private: reflection, guest properties and Object.freeze never expose
     /// or alter the collection's contents. The backing map's length is the
@@ -11250,6 +11264,17 @@ struct HeapObjectRare {
     /// handles, and `timers/promises` interval iterators.
     host_slots: Option<Box<HostObjectSlots>>,
 }
+
+/// Dates retain their in-place Number, including invalid dates. A Temporal
+/// instance owns one native value. Both forms contain no guest references.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TimeValue {
+    Date(Float64),
+    Temporal(Box<temporal::TemporalValue>),
+}
+
+const _: () =
+    assert!(std::mem::size_of::<Option<TimeValue>>() <= std::mem::size_of::<Option<Float64>>());
 
 impl HeapObjectRare {
     #[inline(always)]
@@ -11275,7 +11300,7 @@ impl HeapObjectRare {
             && self.deleted_virtual_keys.is_empty()
             && self.blob.is_none()
             && self.regexp.is_none()
-            && self.date_value.is_none()
+            && self.time_value.is_none()
             && self.collection_storage.is_none()
             && self.weak_ref_target.is_none()
             && self.host_slots.is_none()
@@ -11927,7 +11952,7 @@ impl Serialize for HeapObject {
                 + usize::from(!r.deleted_virtual_keys.is_empty())
                 + usize::from(r.blob.is_some())
                 + usize::from(r.regexp.is_some())
-                + usize::from(r.date_value.is_some())
+                + usize::from(r.time_value.is_some())
                 + usize::from(r.collection_storage.is_some())
                 + usize::from(r.weak_ref_target.is_some())
                 + usize::from(r.host_slots.is_some())
@@ -11991,8 +12016,12 @@ impl Serialize for HeapObject {
             if let Some(regexp) = &r.regexp {
                 object.serialize_field("regexp", regexp)?;
             }
-            if let Some(date_value) = &r.date_value {
-                object.serialize_field("date_value", date_value)?;
+            match &r.time_value {
+                Some(TimeValue::Date(date)) => object.serialize_field("date_value", date)?,
+                Some(TimeValue::Temporal(slot)) => {
+                    object.serialize_field("temporal_value", slot)?
+                }
+                None => {}
             }
             if let Some(storage) = &r.collection_storage {
                 object.serialize_field("collection_storage", storage)?;
@@ -12122,6 +12151,8 @@ impl<'de> Deserialize<'de> for HeapObject {
             regexp: Option<Box<RegExpSlots>>,
             #[serde(default)]
             date_value: Option<Box<Float64>>,
+            #[serde(default)]
+            temporal_value: Option<Box<temporal::TemporalValue>>,
             #[serde(default)]
             collection_storage: Option<Box<ObjectId>>,
             #[serde(default)]
@@ -12323,7 +12354,14 @@ impl<'de> Deserialize<'de> for HeapObject {
             deleted_virtual_keys,
             blob: wire.blob,
             regexp: wire.regexp,
-            date_value: wire.date_value.map(|v| *v),
+            time_value: match (wire.date_value, wire.temporal_value) {
+                (Some(date), None) => Some(TimeValue::Date(*date)),
+                (None, Some(slot)) => Some(TimeValue::Temporal(slot)),
+                (None, None) => None,
+                (Some(_), Some(_)) => {
+                    return Err(D::Error::custom("conflicting Date and Temporal slots"));
+                }
+            },
             collection_storage: wire.collection_storage.map(|v| *v),
             weak_ref_target: wire.weak_ref_target,
             host_slots: wire.host_slots,
@@ -12672,20 +12710,36 @@ impl HeapObject {
 
     #[inline(always)]
     fn date_time(&self) -> Option<f64> {
-        self.rare
-            .as_deref()
-            .and_then(|r| r.date_value.as_ref())
-            .map(Float64::inner)
+        match self.rare.as_deref()?.time_value.as_ref()? {
+            TimeValue::Date(date) => Some(date.inner()),
+            TimeValue::Temporal(_) => None,
+        }
     }
 
     #[inline(always)]
     fn has_date_value(&self) -> bool {
-        self.rare.as_deref().is_some_and(|r| r.date_value.is_some())
+        self.date_time().is_some()
     }
 
     #[inline(always)]
     fn set_date_value(&mut self, value: Float64) {
-        self.rare_mut().date_value = Some(value);
+        self.rare_mut().time_value = Some(TimeValue::Date(value));
+    }
+
+    fn temporal_value(&self) -> Option<&temporal::TemporalValue> {
+        match self.rare.as_deref()?.time_value.as_ref()? {
+            TimeValue::Date(_) => None,
+            TimeValue::Temporal(value) => Some(value),
+        }
+    }
+
+    #[inline]
+    fn time_value_bytes(&self) -> u64 {
+        match self.rare.as_deref().and_then(|r| r.time_value.as_ref()) {
+            Some(TimeValue::Date(_)) => std::mem::size_of::<Float64>() as u64,
+            Some(TimeValue::Temporal(_)) => temporal::SLOT_BYTES,
+            None => 0,
+        }
     }
 
     #[inline(always)]

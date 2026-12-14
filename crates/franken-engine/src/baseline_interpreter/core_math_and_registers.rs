@@ -3516,11 +3516,7 @@ impl InterpreterCore {
                 .property_labels()
                 .map_or(0, Self::estimate_execution_seed_ordered_label_map_bytes),
         )
-        .saturating_add(if object.has_date_value() {
-            std::mem::size_of::<Float64>() as u64
-        } else {
-            0
-        })
+        .saturating_add(object.time_value_bytes())
         .saturating_add(
             object
                 .collection_storage()
@@ -5414,11 +5410,7 @@ impl InterpreterCore {
         inline_bytes
             .saturating_add(property_labels)
             .saturating_add(property_attributes)
-            .saturating_add(if object.has_date_value() {
-                std::mem::size_of::<Float64>() as u64
-            } else {
-                0
-            })
+            .saturating_add(object.time_value_bytes())
             .saturating_add(
                 object
                     .collection_storage()
@@ -9391,13 +9383,17 @@ impl InterpreterCore {
         Ok(prototype)
     }
 
+    fn constructor_observes_arguments(builtin: &BuiltinFunction) -> bool {
+        builtin.kind == BuiltinFunctionKind::StandardConstructor
+            && Self::standard_constructor_name(builtin).is_ok_and(|name| {
+                matches!(name, "DataView" | "Headers" | "Response" | "Request")
+                    || temporal::class(name).is_some()
+            })
+    }
+
     pub(super) fn builtin_constructor_observes_callback_labels(builtin: &BuiltinFunction) -> bool {
         builtin.kind.observes_host_effect_selection()
-            || (builtin.kind == BuiltinFunctionKind::StandardConstructor
-                && matches!(
-                    Self::standard_constructor_name(builtin).ok(),
-                    Some("DataView" | "Headers" | "Response" | "Request")
-                ))
+            || Self::constructor_observes_arguments(builtin)
     }
 
     /// Native effect factories retain constructor/new.target provenance;
@@ -9413,12 +9409,8 @@ impl InterpreterCore {
         callee_label: &Label,
         new_target_label: &Label,
     ) -> Result<Value, InterpreterError> {
-        let observes_arguments = builtin.kind == BuiltinFunctionKind::StandardConstructor
-            && matches!(
-                Self::standard_constructor_name(builtin).ok(),
-                Some("DataView" | "Headers" | "Response" | "Request")
-            );
-        if !Self::builtin_constructor_observes_callback_labels(builtin) {
+        let observes_arguments = Self::constructor_observes_arguments(builtin);
+        if !observes_arguments && !builtin.kind.observes_host_effect_selection() {
             return self.construct_builtin_with_new_target(module, builtin, args, new_target);
         }
         self.clear_pending_hostcall_result_label();
@@ -9496,6 +9488,13 @@ impl InterpreterCore {
         } else {
             None
         };
+        // All argument coercions and the validity checks precede an
+        // observable newTarget.prototype read, even through Reflect.construct.
+        let prepared_time = if let Some(class) = standard_name.and_then(temporal::class) {
+            Some(self.prepare_temporal_constructor(module, class.name, args)?)
+        } else {
+            None
+        };
         // GetPrototypeFromConstructor(newTarget, default) (ES2024 10.1.14):
         // Get(newTarget, "prototype") observably (a getter or proxy trap runs
         // and may throw), after any constructor-specific argument preparation.
@@ -9526,6 +9525,9 @@ impl InterpreterCore {
                 &Value::BuiltinFunction(builtin.clone()),
             )?,
         };
+        if let Some(value) = prepared_time {
+            return self.temporal_object(value, Some(prototype));
+        }
         // ES2025 27.1.3.1: abstract unless NewTarget is a subclass, whose
         // instance is an ordinary object from NewTarget's prototype.
         if standard_name == Some("Iterator") {
@@ -11444,6 +11446,17 @@ impl InterpreterCore {
             return Ok(*existing);
         }
 
+        if let Some(class) = temporal::class(canonical) {
+            let parent = self.ensure_builtin_prototype("Object")?;
+            let prototype = self.alloc_object_with_prototype(Some(parent))?;
+            self.install_temporal_prototype(class, prototype)?;
+            // A failed property installation must not publish half a prototype.
+            self.mutate_builtin_prototypes(|bp| {
+                bp.insert(canonical.to_string(), prototype);
+            });
+            return Ok(prototype);
+        }
+
         let parent = match canonical {
             "BigInt" | "Number" | "String" | "Boolean" | "Symbol" | "Function" | "Response"
             | "Headers" | "Request" | "Crypto" | "SubtleCrypto" | "CryptoKey" => {
@@ -11498,6 +11511,15 @@ impl InterpreterCore {
             _ => None,
         };
         let prototype = self.alloc_object_with_prototype(parent)?;
+        if canonical == "Date" && temporal::available(self.config.node_builtins) {
+            let key = RuntimePropertyKey::String("toTemporalInstant".into());
+            self.set_object_runtime_property(
+                prototype,
+                key.clone(),
+                temporal::method("Date", "toTemporalInstant"),
+            )?;
+            self.set_own_property_attributes(prototype, &key, NON_ENUMERABLE_DATA_ATTRIBUTES)?;
+        }
         self.mutate_builtin_prototypes(|bp| {
             bp.insert(canonical.to_string(), prototype);
         });
@@ -13915,6 +13937,7 @@ impl InterpreterCore {
             .copied()
             .chain([TYPED_ARRAY_INTRINSIC])
             .chain(FUNCTION_KIND_INTRINSICS)
+            .chain(temporal::CLASSES.iter().map(|class| class.name))
             .find(|name| *name == &*builtin.module_specifier)
             .ok_or_else(|| InterpreterError::TypeError {
                 expected: "standard constructor".to_string(),
@@ -13975,6 +13998,10 @@ impl InterpreterCore {
     /// `standard_constructor_own_static` decides which ones it has.
     pub(super) fn standard_constructor_candidate_keys(name: &str) -> Vec<&'static str> {
         let mut keys = vec!["prototype"];
+        if let Some(class) = temporal::class(name) {
+            keys.extend(class.static_keys());
+            return keys;
+        }
         if name == "Iterator" {
             // Reflect the creation order (from before concat). The sorted
             // arity index uses a different order. The target determines
@@ -14077,7 +14104,7 @@ impl InterpreterCore {
                 "RegExp" | "AggregateError" | "Proxy" => 2,
                 "Buffer" => 3,
                 name if TypedArrayKind::from_type_name(name).is_some() => 3,
-                _ => 1,
+                _ => temporal::class(name).map_or(1, |class| class.length),
             }),
             "error" | "json" | "redirect" if name == "Response" => {
                 Value::BuiltinFunction(BuiltinFunction {
@@ -14166,6 +14193,8 @@ impl InterpreterCore {
             _ => {
                 if let Some(value) = Self::function_prototype_property(key) {
                     value
+                } else if let Some(class) = temporal::class(name) {
+                    class.static_method(key).unwrap_or(Value::Undefined)
                 } else if let Some(tag) =
                     crate::lowering_pipeline::slot0_static_member_capability(name, key)
                 {
@@ -14257,6 +14286,7 @@ impl InterpreterCore {
                 "Constructor Iterator requires 'new'".to_string(),
             )),
             name if event_target::EVENT_TARGET_FAMILY.contains(&name)
+                || temporal::class(name).is_some()
                 || matches!(name, "Blob" | "Headers" | "Response" | "Request") =>
             {
                 Err(InterpreterError::TypeError {

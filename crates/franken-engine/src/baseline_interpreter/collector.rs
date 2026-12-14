@@ -1953,8 +1953,8 @@ impl InterpreterCore {
                     blob: _,
                     // A pattern and flags: no references.
                     regexp: _,
-                    // A Date's Number: no references.
-                    date_value: _,
+                    // Date Numbers and native Temporal payloads have no guest references.
+                    time_value: _,
                     // Collection data is private but keeps its backing object alive.
                     collection_storage,
                     // Deterministic WeakRef retention is unchanged by slot privacy.

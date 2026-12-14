@@ -52,6 +52,10 @@ pub(super) enum DateOptionsFor {
     DateString,
     TimeString,
     String,
+    /// Temporal has already resolved the wall time in the receiver's zone.
+    ZonedDateTime {
+        offset_seconds: i64,
+    },
 }
 
 /// The service constructors on `Intl`.
@@ -1241,7 +1245,7 @@ impl InterpreterCore {
     /// CanonicalizeLocaleList (ECMA-402 9.2.1). Capture length once, then
     /// interleave HasProperty, Get and ToString. Copying element storage first
     /// loses holes, inherited indices, getters, Proxy traps and their order.
-    fn intl_locale_list(
+    pub(super) fn intl_locale_list(
         &mut self,
         module: &Ir3Module,
         locales: &Value,
@@ -1418,7 +1422,7 @@ impl InterpreterCore {
         Ok((!matches!(value, Value::Undefined)).then(|| value.is_truthy()))
     }
 
-    fn intl_refusal(service: &str, what: String) -> InterpreterError {
+    pub(super) fn intl_refusal(service: &str, what: String) -> InterpreterError {
         InterpreterError::TypeError {
             expected: format!("a locale and options Intl.{service} supports"),
             got: what,
@@ -1982,6 +1986,12 @@ impl InterpreterCore {
         )?;
         let zone = self.intl_option(module, options, "timeZone")?;
         if !matches!(zone, Value::Undefined) {
+            if matches!(caller, DateOptionsFor::ZonedDateTime { .. }) {
+                return Err(Self::intl_refusal(
+                    SERVICE,
+                    "timeZone supplied for a ZonedDateTime".to_string(),
+                ));
+            }
             let zone = self.intl_to_string(module, zone)?;
             if !["utc", "etc/utc", "gmt", "etc/gmt"].contains(&zone.to_ascii_lowercase().as_str()) {
                 return Err(Self::intl_refusal(
@@ -2048,15 +2058,31 @@ impl InterpreterCore {
             && match caller {
                 DateOptionsFor::DateString => !has_date,
                 DateOptionsFor::TimeString => !has_time,
-                DateOptionsFor::Constructor | DateOptionsFor::String => !has_date && !has_time,
+                DateOptionsFor::Constructor
+                | DateOptionsFor::String
+                | DateOptionsFor::ZonedDateTime { .. } => !has_date && !has_time,
             };
         let default_date = need_defaults
             && matches!(
                 caller,
-                DateOptionsFor::Constructor | DateOptionsFor::DateString | DateOptionsFor::String
+                DateOptionsFor::Constructor
+                    | DateOptionsFor::DateString
+                    | DateOptionsFor::String
+                    | DateOptionsFor::ZonedDateTime { .. }
             );
-        let default_time =
-            need_defaults && matches!(caller, DateOptionsFor::TimeString | DateOptionsFor::String);
+        let default_time = need_defaults
+            && matches!(
+                caller,
+                DateOptionsFor::TimeString
+                    | DateOptionsFor::String
+                    | DateOptionsFor::ZonedDateTime { .. }
+            );
+        let time_zone_name =
+            if need_defaults && matches!(caller, DateOptionsFor::ZonedDateTime { .. }) {
+                time_zone_name.or(Some("short"))
+            } else {
+                time_zone_name
+            };
         let provider = selected.map_or("en-US", |selection| selection.locale.as_str());
         let keywords = selected.map_or(&[][..], |selection| selection.keywords.as_slice());
         let requested_cycle = keywords
@@ -2214,10 +2240,28 @@ impl InterpreterCore {
         }
         let resolved_id = self.alloc_object_with_properties(&resolved)?;
         let request = self.intl_date_request_from(resolved_id)?;
-        let formatted = self
-            .intl_format_date(time, &request)
-            .map(Value::str)
+        let mut parts = self
+            .intl_format_date_parts(time, &request)
             .map_err(|what| Self::intl_refusal("DateTimeFormat", what))?;
+        // The bundled formatter has UTC names. Use a numeric GMT offset
+        // for other zones without guessing a locale-specific abbreviation.
+        if let DateOptionsFor::ZonedDateTime { offset_seconds } = caller
+            && offset_seconds != 0
+            && let Some((_, part)) = parts
+                .0
+                .iter_mut()
+                .find(|(kind, _)| *kind == date_locale::PartType::TimeZoneName)
+        {
+            let sign = if offset_seconds < 0 { '-' } else { '+' };
+            let seconds = offset_seconds.unsigned_abs();
+            let (h, m, s) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+            *part = match (m, s) {
+                (0, 0) => format!("GMT{sign}{h}"),
+                (_, 0) => format!("GMT{sign}{h}:{m:02}"),
+                _ => format!("GMT{sign}{h}:{m:02}:{s:02}"),
+            };
+        }
+        let formatted = Value::str(parts.joined());
         if observed != Label::Public {
             self.replace_pending_hostcall_result_label(Some(observed))?;
         }

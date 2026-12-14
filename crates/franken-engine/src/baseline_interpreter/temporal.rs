@@ -17,9 +17,20 @@ mod conversion;
 mod operations;
 mod options;
 mod slots;
+#[cfg(test)]
+mod tests;
 
 use TemporalValue as TV;
 pub(super) use slots::TemporalValue;
+// The provider data and calendars are shared statics. A zone is an
+// identifier or fixed offset, independent of the input string's size.
+pub(super) const SLOT_BYTES: u64 =
+    (std::mem::size_of::<TV>() + std::mem::size_of::<Box<TV>>()) as u64;
+
+pub(super) fn available(target: NodeBuiltinTarget) -> bool {
+    matches!(target, NodeBuiltinTarget::Node26)
+}
+
 type ResultOf<T> = Result<T, InterpreterError>;
 
 fn type_error(expected: impl Into<String>, got: impl Into<String>) -> InterpreterError {
@@ -243,14 +254,14 @@ impl InterpreterCore {
         let Value::Object(object) = receiver else {
             return Ok(None);
         };
-        let Some(HostObjectSlots::Temporal(slot)) = self
+        let Some(slot) = self
             .heap
             .get(object.0 as usize)
-            .and_then(HeapObject::host_slots)
+            .and_then(HeapObject::temporal_value)
         else {
             return Ok(None);
         };
-        let slot = slot.as_ref().clone();
+        let slot = slot.clone();
         if let Some(label) = self.object_mutation_labels.get(object) {
             self.check_temporary_memory_budget(Self::estimate_label_bytes(label))?;
             self.json_observe_label(label.clone())?;
@@ -268,9 +279,15 @@ impl InterpreterCore {
             None => self.ensure_builtin_prototype(slot.class())?,
         };
         let label = self.json_parse_context_label()?;
-        self.check_temporary_memory_budget(std::mem::size_of::<TV>() as u64)?;
+        self.check_temporary_memory_budget(
+            MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES.saturating_add(SLOT_BYTES),
+        )?;
         let object = self.alloc_object_with_prototype(Some(prototype))?;
-        self.set_host_slots(object, HostObjectSlots::Temporal(Box::new(slot)))?;
+        self.apply_memory_component_delta(0, SLOT_BYTES)?;
+        self.mutate_heap(|heap| {
+            heap[object.0 as usize].rare_mut().time_value =
+                Some(TimeValue::Temporal(Box::new(slot)));
+        });
         if label != Label::Public {
             self.join_object_mutation_label(object, &label)?;
         }
@@ -290,6 +307,7 @@ impl InterpreterCore {
         builtin: &BuiltinFunction,
         args: RegRange,
         receiver: Option<Value>,
+        receiver_register: Option<u32>,
     ) -> ResultOf<Value> {
         let spec = &*builtin.module_specifier;
         let (owner, key) = spec
@@ -303,7 +321,8 @@ impl InterpreterCore {
                     register: args.start,
                     max: self.config.max_registers,
                 })?;
-        let observation = self.begin_property_observation(args.start..end)?;
+        let observation =
+            self.begin_property_observation(receiver_register.into_iter().chain(args.start..end))?;
         let outcome = self.temporal_invoke(
             module,
             owner,

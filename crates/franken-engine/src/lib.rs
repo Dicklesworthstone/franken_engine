@@ -3308,6 +3308,7 @@ fn eval_lane_router_for_ir3(
                                 | "Reflect"
                                 | "Atomics"
                                 | "Intl"
+                                | "Temporal"
                                 | "performance"
                                 | "globalThis"
                                 | "global"

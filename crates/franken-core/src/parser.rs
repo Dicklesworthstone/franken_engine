@@ -4588,8 +4588,30 @@ fn merge_logical_lines(text: &str) -> Vec<LogicalLine> {
     merge_logical_lines_with_context(text, ScanGrammarContext::SLOPPY_SCRIPT)
 }
 
+/// ECMAScript IdentifierStartChar after decoding any Unicode escape.
+/// Both parsers must use the same Unicode ID tables for the raw character
+/// and for an escape that spells it. The XID tables exclude valid names.
+#[inline]
+pub fn is_identifier_start_char(ch: char) -> bool {
+    if ch.is_ascii() {
+        return is_identifier_start(ch);
+    }
+    unicode_id_start::is_id_start_unicode(ch)
+}
+
+/// ECMAScript IdentifierPartChar after decoding any Unicode escape.
+/// The two join controls are allowed only after the initial character.
+#[inline]
+pub fn is_identifier_part_char(ch: char) -> bool {
+    if ch.is_ascii() {
+        return is_identifier_continue(ch);
+    }
+    matches!(ch, '\u{200C}' | '\u{200D}') || unicode_id_start::is_id_continue_unicode(ch)
+}
+
 fn is_identifier_part_character(ch: char) -> bool {
-    matches!(ch, '$' | '_' | '\\' | '\u{200C}' | '\u{200D}') || unicode_id_start::is_id_continue(ch)
+    // At a token boundary an escape can still extend the identifier.
+    ch == '\\' || is_identifier_part_char(ch)
 }
 
 fn starts_identifier_part(source: &str) -> bool {
@@ -6797,10 +6819,9 @@ fn canonical_leading_source_identifier(source: &str) -> Option<(String, usize)> 
             (ch, ch.len_utf8())
         };
         let valid = if canonical.is_empty() {
-            matches!(ch, '$' | '_') || unicode_id_start::is_id_start(ch)
+            is_identifier_start_char(ch)
         } else {
-            matches!(ch, '$' | '_' | '\u{200C}' | '\u{200D}')
-                || unicode_id_start::is_id_continue(ch)
+            is_identifier_part_char(ch)
         };
         if !valid {
             break;
@@ -7551,7 +7572,7 @@ fn scan_binding_pattern_source_until_with_context_seeded(
             }
         }
 
-        let starts_identifier = matches!(ch, '$' | '_' | '\\') || unicode_id_start::is_id_start(ch);
+        let starts_identifier = ch == '\\' || is_identifier_start_char(ch);
         if starts_identifier {
             if let Some((identifier, consumed)) =
                 canonical_leading_source_identifier(&source[index..])
@@ -8668,11 +8689,7 @@ fn is_binding_property_identifier_name(source: &str) -> bool {
     };
     // ECMAScript IdentifierName uses Unicode ID_Start/ID_Continue (not the
     // normalization-closed XID classes), plus its four explicit additions.
-    (matches!(first, '$' | '_') || unicode_id_start::is_id_start(first))
-        && chars.all(|ch| {
-            matches!(ch, '$' | '_' | '\u{200C}' | '\u{200D}')
-                || unicode_id_start::is_id_continue(ch)
-        })
+    is_identifier_start_char(first) && chars.all(is_identifier_part_char)
 }
 
 fn binding_numeric_key_starts_like_literal(source: &str) -> bool {
@@ -9699,10 +9716,8 @@ fn try_parse_arrow_function(
     let (is_async, rest) = if let Some(after_async) = strip_contextual_keyword(expr, "async") {
         let (trimmed, saw_line_terminator) = trim_directive_trivia(after_async);
         let consumed_trivia = trimmed.len() < after_async.len();
-        let starts_with_identifier = matches!(
-            trimmed.chars().next(),
-            Some(ch) if matches!(ch, '$' | '_') || unicode_id_start::is_id_start(ch)
-        ) || trimmed.starts_with(r"\u");
+        let starts_with_identifier =
+            trimmed.starts_with(is_identifier_start_char) || trimmed.starts_with(r"\u");
         // `async(` could be a call. An async-arrow head requires separating
         // lexical trivia and forbids a LineTerminator before its parameter.
         if !saw_line_terminator
@@ -13771,10 +13786,7 @@ fn top_level_yield_asi_split(source: &str) -> Option<usize> {
             && source.is_char_boundary(index)
             && source[index..].starts_with("yield")
             && last_significant != Some('.')
-            && source[..index].chars().next_back().is_none_or(|ch| {
-                !matches!(ch, '$' | '_' | '\u{200C}' | '\u{200D}')
-                    && !unicode_id_start::is_id_continue(ch)
-            })
+            && !source[..index].ends_with(is_identifier_part_char)
             && !starts_identifier_part(&source[index + "yield".len()..])
         {
             let rest = &source[index + "yield".len()..];
@@ -14512,10 +14524,7 @@ fn find_top_level_for_in_of_keywords(
                 let end = index.saturating_add(keyword.len());
                 if ch == keyword.as_bytes()[0] as char
                     && src[index..].starts_with(keyword)
-                    && !src[..index].chars().next_back().is_some_and(|previous| {
-                        matches!(previous, '$' | '_' | '\\' | '\u{200C}' | '\u{200D}')
-                            || unicode_id_start::is_id_continue(previous)
-                    })
+                    && !src[..index].ends_with(is_identifier_part_character)
                     && !starts_identifier_part(&src[end..])
                 {
                     found.push((keyword, index));

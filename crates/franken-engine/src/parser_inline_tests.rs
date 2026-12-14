@@ -4792,6 +4792,40 @@ fn canonicalize_whitespace_empty() {
 }
 
 #[test]
+fn unicode_17_private_names_and_bindings_use_the_same_decoded_identity() {
+    let name = "\u{088f}\u{1acf}";
+    let escaped = r"\u088F\u1ACF";
+    for spelling in [name, escaped] {
+        assert!(is_identifier(spelling));
+        assert_eq!(
+            whole_private_name(&format!("#{spelling}")),
+            Some(format!("#{name}"))
+        );
+        for goal in [ParseGoal::Script, ParseGoal::Module] {
+            let source = format!(
+                "var {spelling} = 42; class X {{ #{spelling}; get() {{return this.#{name};}} }}"
+            );
+            let tree = CanonicalEs2020Parser.parse(source.as_str(), goal).unwrap();
+            assert_eq!(tree.body.len(), 2);
+        }
+    }
+    for invalid in [
+        "class X { #\u{088f}; #\\u088F; }",
+        "class X { #\u{1acf}; }",
+        r"class X { #\u1ACF; }",
+        r"class X { #\uD802; }",
+        r"var \u200C = 1;",
+    ] {
+        assert!(
+            CanonicalEs2020Parser
+                .parse(invalid, ParseGoal::Script)
+                .is_err(),
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
 fn is_identifier_start_cases() {
     assert!(is_identifier_start('a'));
     assert!(is_identifier_start('Z'));

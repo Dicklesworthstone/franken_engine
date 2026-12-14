@@ -11,6 +11,10 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use frankenengine_core::parser::{
+    is_identifier_part_char as is_identifier_continue,
+    is_identifier_start_char as is_identifier_start,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -13462,41 +13466,6 @@ fn count_lexical_tokens_scalar_reference(input: &str) -> u64 {
     }
 
     token_count
-}
-
-/// Unicode ID_Start and ID_Continue (ES2020 11.6: UnicodeIDStart,
-/// UnicodeIDContinue), for characters outside ASCII.
-fn unicode_identifier_sets() -> &'static (regex::Regex, regex::Regex) {
-    static SETS: std::sync::OnceLock<(regex::Regex, regex::Regex)> = std::sync::OnceLock::new();
-    SETS.get_or_init(|| {
-        let set = |property: &str| {
-            regex::Regex::new(&format!(r"^\p{{{property}}}$")).expect("Unicode identifier property")
-        };
-        (set("ID_Start"), set("ID_Continue"))
-    })
-}
-
-fn is_identifier_start(ch: char) -> bool {
-    if ch.is_ascii() {
-        return ch.is_ascii_alphabetic() || ch == '_' || ch == '$';
-    }
-    let mut buffer = [0u8; 4];
-    unicode_identifier_sets()
-        .0
-        .is_match(ch.encode_utf8(&mut buffer))
-}
-
-fn is_identifier_continue(ch: char) -> bool {
-    if ch.is_ascii() {
-        return ch.is_ascii_alphanumeric() || ch == '_' || ch == '$';
-    }
-    // ZWNJ and ZWJ may continue an identifier (ES2020 11.6).
-    let mut buffer = [0u8; 4];
-    ch == '\u{200C}'
-        || ch == '\u{200D}'
-        || unicode_identifier_sets()
-            .1
-            .is_match(ch.encode_utf8(&mut buffer))
 }
 
 /// Decode the `\uXXXX` / `\u{X..}` `UnicodeEscapeSequence`s permitted in an

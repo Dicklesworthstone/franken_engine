@@ -3230,6 +3230,35 @@ fn object_binding_numeric_keys_use_ecmascript_number_spelling_bd_h4esx() {
 }
 
 #[test]
+fn identifier_chars_share_decoded_and_literal_unicode_classes() {
+    for (start, part) in [('\u{088f}', '\u{1acf}'), ('\u{10940}', '\u{10efa}')] {
+        assert!(is_identifier_start_char(start));
+        assert!(is_identifier_part_char(start));
+        assert!(!is_identifier_start_char(part));
+        assert!(is_identifier_part_char(part));
+        let name = format!("{start}{part}");
+        let escaped = format!(r"\u{{{:x}}}\u{{{:x}}}", start as u32, part as u32);
+        for spelling in [&name, &escaped] {
+            let input = format!("{spelling}.value");
+            let (decoded, bytes) = canonical_leading_source_identifier(&input).unwrap();
+            assert_eq!(decoded, name);
+            assert_eq!(&input[bytes..], ".value");
+        }
+    }
+    assert!(is_identifier_part_character('\\'));
+    assert!(!is_identifier_part_char('\\'));
+    for ch in ['_', '$', 'Z', '\u{037a}'] {
+        assert!(is_identifier_start_char(ch) && is_identifier_part_char(ch));
+    }
+    for ch in ['0', '\u{200c}', '\u{200d}', '\u{0301}'] {
+        assert!(!is_identifier_start_char(ch) && is_identifier_part_char(ch));
+    }
+    for ch in ['\u{2028}', '\u{2029}', '\u{1f600}', '#'] {
+        assert!(!is_identifier_start_char(ch) && !is_identifier_part_char(ch));
+    }
+}
+
+#[test]
 fn object_binding_identifier_names_use_unicode_identifier_classes_bd_h4esx() {
     let parser = CanonicalEs2020Parser;
     parser

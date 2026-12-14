@@ -10696,6 +10696,33 @@ impl InterpreterCore {
         }
     }
 
+    /// An isolated call takes a cleared, single-window file. Return the
+    /// displaced one to the same bounded pool on restore. Do not evict a
+    /// generator's differently sized spare or keep an oversized allocation.
+    fn recycle_module_register_window(&mut self) {
+        let window = self.config.max_registers as usize;
+        let cap = window.saturating_mul(SPARE_REGISTER_FILE_WINDOWS);
+        if window == 0
+            || self.registers.len() != window
+            || self.registers.value.capacity() > cap
+            || self.register_labels.len() > cap
+            || self.spare_register_files.len() >= SPARE_REGISTER_FILES
+        {
+            return;
+        }
+        let mut values = std::mem::take(&mut self.registers.value);
+        let mut labels = std::mem::take(&mut self.register_labels);
+        // The untouched tail is Undefined. Label files can be longer than
+        // the value file, so clear all their set bits independently.
+        for value in values.iter_mut().take(self.register_dirty_end) {
+            if !matches!(value, Value::Undefined) {
+                *value = Value::Undefined;
+            }
+        }
+        labels.clear_range_returning_released_bytes(0..labels.len());
+        self.keep_spare_register_files(values, labels);
+    }
+
     pub(super) fn restore_module_execution(
         &mut self,
         snapshot: ModuleExecutionSnapshot,
@@ -10707,6 +10734,8 @@ impl InterpreterCore {
         } else {
             0
         };
+        // Account the outgoing state before moving or clearing either file.
+        self.recycle_module_register_window();
         self.install_register_file(snapshot.registers, Some(snapshot.register_bytes));
         self.generator_delegation = snapshot.generator_delegation;
         self.install_register_labels(

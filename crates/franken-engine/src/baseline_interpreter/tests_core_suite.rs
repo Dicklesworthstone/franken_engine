@@ -2312,6 +2312,61 @@ fn module_snapshot_preserves_sparse_labels_and_logical_charges_bd_9vouw_500() {
 }
 
 #[test]
+fn module_restore_recycles_only_cleared_bounded_files_bd_9vouw_500() {
+    let mut core = quickjs_test_core();
+    let window = core.config.max_registers as usize;
+    core.write_reg_with_label(1, Value::Int(123), Label::Confidential)
+        .unwrap();
+    let baseline = core.estimated_memory_bytes();
+    let snapshot = core.isolate_module_execution().unwrap();
+    let fresh = core.registers.as_ptr();
+    let last = core.config.max_registers - 1;
+    core.write_reg_with_label(last, Value::str("private payload"), Label::Secret)
+        .unwrap();
+    core.write_reg_with_label(
+        5,
+        Value::Undefined,
+        Label::Custom {
+            name: "source".repeat(12),
+            level: 8,
+        },
+    )
+    .unwrap();
+    core.write_reg(2, Value::str("public payload")).unwrap();
+    core.restore_module_execution(snapshot, true);
+    assert_eq!(core.estimated_memory_bytes(), baseline);
+    assert_eq!(core.get_register_label(1).unwrap(), &Label::Confidential);
+    assert_eq!(core.register_dirty_end, 2);
+    assert_eq!(core.spare_register_files.len(), 1);
+    assert_eq!(core.spare_register_files[0].0.as_ptr(), fresh);
+    let snapshot = core.isolate_module_execution().unwrap();
+    assert_eq!(core.registers.as_ptr(), fresh);
+    assert!(core.registers.iter().all(|v| matches!(v, Value::Undefined)));
+    assert!(
+        core.register_labels
+            .taint_words()
+            .iter()
+            .all(|word| *word == 0)
+    );
+    assert_eq!(core.register_labels.tainted_count(), 0);
+    assert!(core.all_register_labels_public);
+    assert_eq!(core.register_dirty_end, 0);
+    assert_eq!(core.registers_memory_bytes(), 0);
+    assert_eq!(core.register_labels_memory_bytes(), 0);
+    // Dropping a deep frame can leave a short file with a large capacity.
+    core.registers
+        .value
+        .reserve(window * SPARE_REGISTER_FILE_WINDOWS);
+    core.restore_module_execution(snapshot, true);
+    assert!(core.spare_register_files.is_empty());
+    assert_eq!(core.estimated_memory_bytes(), baseline);
+    assert_eq!(
+        core.estimated_memory_bytes(),
+        core.recompute_estimated_memory_bytes()
+    );
+}
+
+#[test]
 fn module_execution_restore_keeps_the_parked_dirty_end_bd_9vouw_500() {
     let mut core = quickjs_test_core();
     let max_registers = core.config.max_registers as usize;

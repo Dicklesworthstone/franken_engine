@@ -40,6 +40,111 @@ fn exact_active_empty_array_length_growth_is_memory_exact_bd_b12xs_5() {
 }
 
 #[test]
+fn private_descriptor_reads_do_not_project_packed_or_shaped_storage() {
+    let mut core = quickjs_test_core();
+    let named = core
+        .alloc_object_with_properties(&[
+            ("name", Value::str("a string that needs a side table")),
+            ("data", Value::Int(123)),
+            ("01", Value::Undefined),
+        ])
+        .unwrap();
+    let tagged = core
+        .alloc_array_from_values(&[
+            Value::Object(named),
+            Value::Undefined,
+            Value::str("a longer indexed payload"),
+        ])
+        .unwrap();
+    let doubles = core
+        .alloc_array_from_values(&[
+            Value::Int(3),
+            Value::Float(Float64::new(-0.0)),
+            Value::Float(Float64::new(0.5)),
+        ])
+        .unwrap();
+    let integers = core.alloc_array_from_values(&[Value::Int(-7)]).unwrap();
+    core.set_own_property_label(tagged, "2", &Label::Secret)
+        .unwrap();
+    core.mutate_heap(|heap| {
+        for id in [named, tagged, doubles, integers] {
+            let properties = &mut heap[id.0 as usize].properties;
+            *properties = properties.clone();
+        }
+    });
+    assert!(core.heap[named.0 as usize].properties.is_shaped());
+    for (id, name, expected) in [
+        (
+            named,
+            "name",
+            Some(Value::str("a string that needs a side table")),
+        ),
+        (named, "data", Some(Value::Int(123))),
+        (named, "01", Some(Value::Undefined)),
+        (named, "1", None),
+        (tagged, "0", Some(Value::Object(named))),
+        (tagged, "1", Some(Value::Undefined)),
+        (tagged, "2", Some(Value::str("a longer indexed payload"))),
+        (tagged, "length", Some(Value::Int(3))),
+        (tagged, "3", None),
+        (doubles, "1", Some(Value::Float(Float64::new(-0.0)))),
+        (doubles, "2", Some(Value::Float(Float64::new(0.5)))),
+        (integers, "0", Some(Value::Int(-7))),
+        (integers, "4294967295", None),
+    ] {
+        let object = &core.heap[id.0 as usize];
+        let key = RuntimePropertyKey::String(JsString::from(name));
+        assert!(!object.properties.is_materialized_view_cached());
+        let value = object.own_runtime_property_value(&key);
+        assert_eq!(value, expected, "{name}");
+        if let Some(Value::Float(n)) = value
+            && n.0 == 0.0
+        {
+            assert!(n.0.is_sign_negative());
+        }
+        let fields = core.ordinary_own_property_descriptor_fields(id, &key);
+        assert_eq!(fields.and_then(|fields| fields.value), expected, "{name}");
+        assert!(!object.properties.is_materialized_view_cached(), "{name}");
+    }
+    assert_eq!(core.own_property_label(tagged, "2"), Label::Secret);
+}
+
+#[test]
+fn private_descriptor_reads_keep_exact_keys_accessor_handles_and_symbols() {
+    let mut core = quickjs_test_core();
+    let id = core.alloc_object_with_prototype(None).unwrap();
+    let getter = Arc::new(Value::BuiltinFunction(BuiltinFunction::new_kind(
+        BuiltinFunctionKind::MapGet,
+    )));
+    let accessor = Value::Accessor {
+        get: Some(Arc::clone(&getter)),
+        set: None,
+    };
+    let lone = RuntimePropertyKey::String(JsString::from_code_units(&[0xd800]));
+    let replacement = RuntimePropertyKey::String(JsString::from("\u{fffd}"));
+    let symbol = RuntimePropertyKey::Symbol(WellKnownSymbol::ToStringTag.id());
+    core.set_object_runtime_property(id, replacement.clone(), Value::Int(4))
+        .unwrap();
+    core.set_object_runtime_property(id, lone.clone(), accessor.clone())
+        .unwrap();
+    core.set_object_runtime_property(id, symbol.clone(), accessor)
+        .unwrap();
+    let object = &core.heap[id.0 as usize];
+    assert_eq!(
+        object.own_runtime_property_value(&replacement),
+        Some(Value::Int(4))
+    );
+    assert!(matches!(object.own_runtime_property_value(&lone),
+        Some(Value::Accessor { get: Some(handle), set: None }) if Arc::ptr_eq(&handle,&getter)));
+    for key in [symbol, lone] {
+        assert!(matches!(object.own_runtime_property_descriptor(&key),
+            Some(BaselineSymbolProperty::Accessor {get:Some(value),set:None}) if &value == getter.as_ref()));
+        assert!(matches!(object.own_runtime_property_value(&key),
+            Some(Value::Accessor {get:Some(handle),set:None}) if handle.as_ref() == getter.as_ref()));
+    }
+}
+
+#[test]
 fn private_collection_conditional_insertion_preserves_labels_and_weak_liveness() {
     let module = test_module(Vec::new());
     for weak in [false, true] {

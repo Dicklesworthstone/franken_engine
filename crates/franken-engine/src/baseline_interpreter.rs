@@ -13046,18 +13046,16 @@ impl HeapObject {
         key: &RuntimePropertyKey,
     ) -> Option<BaselineSymbolProperty<Value>> {
         match key {
-            RuntimePropertyKey::String(key) => {
-                self.properties.get_exact(key).cloned().map(|value| {
-                    if let Value::Accessor { get, set } = value {
-                        BaselineSymbolProperty::Accessor {
-                            get: get.map(|value| value.as_ref().clone()),
-                            set: set.map(|value| value.as_ref().clone()),
-                        }
-                    } else {
-                        BaselineSymbolProperty::Data(value)
+            RuntimePropertyKey::String(key) => self.properties.get_exact_value(key).map(|value| {
+                if let Value::Accessor { get, set } = value {
+                    BaselineSymbolProperty::Accessor {
+                        get: get.map(|value| value.as_ref().clone()),
+                        set: set.map(|value| value.as_ref().clone()),
                     }
-                })
-            }
+                } else {
+                    BaselineSymbolProperty::Data(value)
+                }
+            }),
             RuntimePropertyKey::Symbol(symbol) => self
                 .properties
                 .baseline_symbol_property(core_symbol_id(*symbol))
@@ -13066,6 +13064,12 @@ impl HeapObject {
     }
 
     fn own_runtime_property_value(&self, key: &RuntimePropertyKey) -> Option<Value> {
+        // A string-keyed accessor already owns its get/set handles. Keep
+        // them intact, and decode just one slot for a shaped or packed
+        // data value. Symbols have a separate descriptor representation.
+        if let RuntimePropertyKey::String(name) = key {
+            return self.properties.get_exact_value(name);
+        }
         self.own_runtime_property_descriptor(key)
             .map(|property| match property {
                 BaselineSymbolProperty::Data(value) => value,

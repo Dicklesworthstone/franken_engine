@@ -76,14 +76,20 @@ pub struct ShapeDescriptor {
     pub key_index: Option<BTreeMap<String, usize>>,
 }
 
+/// Boolean object-kind flags carried by an immutable [`ShapeDescriptor`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ShapeDescriptorFlags {
+    pub is_array: bool,
+    pub is_frozen: bool,
+    pub is_builtin_prototype: bool,
+    pub all_indices_writable: bool,
+}
+
 impl ShapeDescriptor {
     pub(crate) fn new(
         id: u32,
         parent: Option<u32>,
-        is_array: bool,
-        is_frozen: bool,
-        is_builtin_prototype: bool,
-        all_indices_writable: bool,
+        kind: ShapeDescriptorFlags,
         keys: Vec<Arc<String>>,
         flags: Vec<u8>,
     ) -> Arc<Self> {
@@ -100,10 +106,10 @@ impl ShapeDescriptor {
         Arc::new(Self {
             id,
             parent,
-            is_array,
-            is_frozen,
-            is_builtin_prototype,
-            all_indices_writable,
+            is_array: kind.is_array,
+            is_frozen: kind.is_frozen,
+            is_builtin_prototype: kind.is_builtin_prototype,
+            all_indices_writable: kind.all_indices_writable,
             keys: keys.into_boxed_slice(),
             flags: flags.into_boxed_slice(),
             key_index,
@@ -163,10 +169,12 @@ pub(crate) fn static_array_length_descriptor() -> &'static Arc<ShapeDescriptor> 
         ShapeDescriptor::new(
             0,
             None,
-            true,
-            false,
-            false,
-            true,
+            ShapeDescriptorFlags {
+                is_array: true,
+                is_frozen: false,
+                is_builtin_prototype: false,
+                all_indices_writable: true,
+            },
             vec![Arc::new("length".to_string())],
             vec![SHAPE_FLAG_WRITABLE],
         )
@@ -1484,7 +1492,7 @@ impl ObjectProperties {
                 OrdinaryProps::Empty => OrderedStringMap::new(),
                 OrdinaryProps::ShapedInline { shape, slots } => {
                     let mut map = OrderedStringMap::with_ordinary_capacity(slots.len());
-                    for (key, tv) in shape.keys.iter().zip(slots.into_iter()) {
+                    for (key, tv) in shape.keys.iter().zip(slots) {
                         let val = tv.try_to_scalar_value().unwrap_or(Value::Undefined);
                         map.insert_new_ordinary_shared_unchecked(Arc::clone(key), val);
                     }
@@ -1492,7 +1500,7 @@ impl ObjectProperties {
                 }
                 OrdinaryProps::ShapedOverflow(mut ov) => {
                     let mut map = OrderedStringMap::with_ordinary_capacity(ov.slots.len());
-                    for (key, tv) in ov.shape.keys.iter().zip(ov.slots.into_iter()) {
+                    for (key, tv) in ov.shape.keys.iter().zip(ov.slots) {
                         let val = if let Some(idx) = tv.as_side_table() {
                             std::mem::replace(&mut ov.overflow[idx as usize], Value::Undefined)
                         } else {
@@ -3424,10 +3432,12 @@ mod tests {
             let shape = ShapeDescriptor::new(
                 (i + 1) as u32,
                 (i != 0).then_some(1),
-                false,
-                false,
-                false,
-                true,
+                ShapeDescriptorFlags {
+                    is_array: false,
+                    is_frozen: false,
+                    is_builtin_prototype: false,
+                    all_indices_writable: true,
+                },
                 ["x", "y"][..=i]
                     .iter()
                     .map(|k| Arc::new((*k).into()))
@@ -3727,23 +3737,23 @@ mod tests {
 
         // Shaped object: 8 B/prop, DISC-013 order preserved across delete/re-add
         let mut obj = ObjectProperties::new();
+        let plain_flags = ShapeDescriptorFlags {
+            is_array: false,
+            is_frozen: false,
+            is_builtin_prototype: false,
+            all_indices_writable: true,
+        };
         let s1 = ShapeDescriptor::new(
             1,
             None,
-            false,
-            false,
-            false,
-            true,
+            plain_flags,
             vec![Arc::new("b".into())],
             vec![SHAPE_FLAG_DEFAULT_DATA],
         );
         let s2 = ShapeDescriptor::new(
             2,
             Some(1),
-            false,
-            false,
-            false,
-            true,
+            plain_flags,
             vec![Arc::new("b".into()), Arc::new("a".into())],
             vec![SHAPE_FLAG_DEFAULT_DATA, SHAPE_FLAG_DEFAULT_DATA],
         );

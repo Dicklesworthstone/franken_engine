@@ -1,0 +1,878 @@
+//! General counted integer + monomorphic `ShapedInline` slot loop executor
+//! inside an already-admitted Compact Tier-I quantum (`RC-1210-4B`,
+//! `bd-rc-2026-12-10-epic-jjbob.16`).
+//!
+//! Runs any straight-line post-test loop whose body performs exact safe-integer
+//! register operations and/or monomorphic reads and SMI writes to inline
+//! `ShapeSlots` (`OrdinaryProps::ShapedInline`) on loop-invariant receiver
+//! objects.
+//!
+//! Soundness & rollback contract (`#![forbid(unsafe_code)]`):
+//! - All execution runs on private stack arrays (`[i64; 64]` registers and
+//!   `[i32; 16]` deduplicated `(ObjectId, slot)` shadows). Aliasing between
+//!   receivers is exact because shadows are keyed by `(ObjectId, slot)`.
+//! - Any overflow past JS safe integers, `-0.0` mul/mod edge case, or `SetProp`
+//!   value outside `i32` SMI bounds stops cleanly before the failing iteration
+//!   and rolls back scratch via exact replay of the completed trip count so the
+//!   ordinary interpreter executes the failing iteration from `header_ip`.
+//! - Cancellation checkpoints are polled in scratch at least as frequently as
+//!   `checkpoint_density`; a pending cancellation discards all scratch work.
+//! - `DeterministicEventWitness` (across `CanonicalPropertyResolution`,
+//!   `CompactDiagnosticTuple`, and `BoundaryOnly`), `instructions_executed`
+//!   (including `SetProperty` `+4` observation ticks), `seed_epoch`,
+//!   `jit_loop_iteration_counts`, `tier_promotion` threshold, and
+//!   `gc_remembered_set` remain bit-for-bit identical to Tier-R (`--safe-mode`).
+
+use crate::checkpoint::CheckpointGuard;
+use crate::deterministic_replay::{DeterministicEventWitness, WitnessMode};
+
+use super::super::shape_ic::{
+    IpIcSlot, ModuleIcTable, PropertyWitnessWords, fold_witness_words_repeated,
+};
+use super::{
+    CompactLoopQuantum, CompactTier1Program, FastOpcode as Op, FastScalar, InterpreterCore,
+    Ir3Module, MAX_SAFE_INTEGER, MIN_SAFE_INTEGER, ObjectId, Value, fast_js_int_add,
+    fast_js_int_mod, fast_js_int_mul, fast_js_int_sub,
+};
+
+const SLOTS: usize = u64::BITS as usize;
+const MAX_STEPS: usize = 32;
+const MAX_PROP_SLOTS: usize = 16;
+const MAX_WITNESS_WORDS: usize = 128;
+const MIN_TRIPS: u64 = 8;
+
+pub(super) struct Limits<'a> {
+    pub iterations: u64,
+    pub checkpoint: Option<&'a CheckpointGuard>,
+    pub ticks: u64,
+    pub current_backedges: u64,
+    pub witness_mode: WitnessMode,
+}
+
+pub(super) struct Batch {
+    pub iterations: u64,
+    pub ticks: u64,
+    pub extra_ticks: u64,
+    pub writes: u64,
+    pub dirty_end: usize,
+    pub det_witness: DeterministicEventWitness,
+    written_oids: [ObjectId; MAX_PROP_SLOTS],
+    written_oid_len: usize,
+}
+
+impl Batch {
+    #[inline]
+    pub(super) fn written_oids(&self) -> &[ObjectId] {
+        &self.written_oids[..self.written_oid_len]
+    }
+}
+
+pub(super) enum AttemptOutcome {
+    Ran(Batch),
+    Defer,
+    CancelPending,
+    Ineligible,
+}
+
+#[derive(Clone, Copy)]
+enum Step {
+    LoadInt { dst: u8, val: i64 },
+    Move { dst: u8, src: u8 },
+    Inc { dst: u8, src: u8 },
+    Dec { dst: u8, src: u8 },
+    Add { dst: u8, lhs: u8, rhs: u8 },
+    Sub { dst: u8, lhs: u8, rhs: u8 },
+    Mul { dst: u8, lhs: u8, rhs: u8 },
+    Mod { dst: u8, lhs: u8, rhs: u8 },
+    BitAnd { dst: u8, lhs: u8, rhs: u8 },
+    BitOr { dst: u8, lhs: u8, rhs: u8 },
+    BitXor { dst: u8, lhs: u8, rhs: u8 },
+    Shl { dst: u8, lhs: u8, rhs: u8 },
+    Shr { dst: u8, lhs: u8, rhs: u8 },
+    Ushr { dst: u8, lhs: u8, rhs: u8 },
+    GetProp { dst: u8, prop_idx: u8 },
+    SetProp { prop_idx: u8, val_reg: u8 },
+}
+
+#[derive(Clone, Copy)]
+struct PropSlotBinding {
+    oid: ObjectId,
+    shape_id: u32,
+    slot: usize,
+}
+
+#[derive(Clone, Copy)]
+struct LoopCond {
+    op: Op,
+    lhs: usize,
+    rhs: usize,
+    jump_on_true: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChunkExit {
+    Completed,
+    LoopConditionFalse,
+    Bailed,
+}
+
+#[inline(always)]
+fn integer(scalar: FastScalar) -> Option<i64> {
+    match scalar {
+        FastScalar::Int(n) => Some(n),
+        _ => None,
+    }
+}
+
+#[inline(always)]
+fn exec_step(step: Step, regs: &mut [i64; SLOTS], slots: &mut [i32; MAX_PROP_SLOTS]) -> bool {
+    match step {
+        Step::LoadInt { dst, val } => {
+            regs[usize::from(dst)] = val;
+            true
+        }
+        Step::Move { dst, src } => {
+            regs[usize::from(dst)] = regs[usize::from(src)];
+            true
+        }
+        Step::Inc { dst, src } => {
+            let Some(v) = integer(fast_js_int_add(regs[usize::from(src)], 1)) else {
+                return false;
+            };
+            regs[usize::from(dst)] = v;
+            true
+        }
+        Step::Dec { dst, src } => {
+            let Some(v) = integer(fast_js_int_sub(regs[usize::from(src)], 1)) else {
+                return false;
+            };
+            regs[usize::from(dst)] = v;
+            true
+        }
+        Step::Add { dst, lhs, rhs } => {
+            let Some(v) = integer(fast_js_int_add(
+                regs[usize::from(lhs)],
+                regs[usize::from(rhs)],
+            )) else {
+                return false;
+            };
+            regs[usize::from(dst)] = v;
+            true
+        }
+        Step::Sub { dst, lhs, rhs } => {
+            let Some(v) = integer(fast_js_int_sub(
+                regs[usize::from(lhs)],
+                regs[usize::from(rhs)],
+            )) else {
+                return false;
+            };
+            regs[usize::from(dst)] = v;
+            true
+        }
+        Step::Mul { dst, lhs, rhs } => {
+            let Some(v) = integer(fast_js_int_mul(
+                regs[usize::from(lhs)],
+                regs[usize::from(rhs)],
+            )) else {
+                return false;
+            };
+            regs[usize::from(dst)] = v;
+            true
+        }
+        Step::Mod { dst, lhs, rhs } => {
+            let Some(v) = integer(fast_js_int_mod(
+                regs[usize::from(lhs)],
+                regs[usize::from(rhs)],
+            )) else {
+                return false;
+            };
+            regs[usize::from(dst)] = v;
+            true
+        }
+        Step::BitAnd { dst, lhs, rhs } => {
+            regs[usize::from(dst)] =
+                i64::from((regs[usize::from(lhs)] as i32) & (regs[usize::from(rhs)] as i32));
+            true
+        }
+        Step::BitOr { dst, lhs, rhs } => {
+            regs[usize::from(dst)] =
+                i64::from((regs[usize::from(lhs)] as i32) | (regs[usize::from(rhs)] as i32));
+            true
+        }
+        Step::BitXor { dst, lhs, rhs } => {
+            regs[usize::from(dst)] =
+                i64::from((regs[usize::from(lhs)] as i32) ^ (regs[usize::from(rhs)] as i32));
+            true
+        }
+        Step::Shl { dst, lhs, rhs } => {
+            regs[usize::from(dst)] = i64::from(
+                (regs[usize::from(lhs)] as i32).wrapping_shl((regs[usize::from(rhs)] as u32) & 31),
+            );
+            true
+        }
+        Step::Shr { dst, lhs, rhs } => {
+            regs[usize::from(dst)] = i64::from(
+                (regs[usize::from(lhs)] as i32).wrapping_shr((regs[usize::from(rhs)] as u32) & 31),
+            );
+            true
+        }
+        Step::Ushr { dst, lhs, rhs } => {
+            regs[usize::from(dst)] = i64::from(
+                (regs[usize::from(lhs)] as u32).wrapping_shr((regs[usize::from(rhs)] as u32) & 31),
+            );
+            true
+        }
+        Step::GetProp { dst, prop_idx } => {
+            regs[usize::from(dst)] = i64::from(slots[usize::from(prop_idx)]);
+            true
+        }
+        Step::SetProp { prop_idx, val_reg } => {
+            let Ok(smi) = i32::try_from(regs[usize::from(val_reg)]) else {
+                return false;
+            };
+            slots[usize::from(prop_idx)] = smi;
+            true
+        }
+    }
+}
+
+#[inline]
+fn run_chunk(
+    steps: &[Step],
+    regs: &mut [i64; SLOTS],
+    slots: &mut [i32; MAX_PROP_SLOTS],
+    cap: u64,
+    cond_spec: LoopCond,
+) -> (u64, ChunkExit) {
+    let mut trips = 0u64;
+    while trips < cap {
+        let a = regs[cond_spec.lhs];
+        let b = regs[cond_spec.rhs];
+        let cond = match cond_spec.op {
+            Op::Lt => a < b,
+            Op::Lte => a <= b,
+            Op::Gt => a > b,
+            Op::Gte => a >= b,
+            _ => return (trips, ChunkExit::Bailed),
+        };
+        // Leave the final failing test to ordinary dispatch at the header.
+        if cond != cond_spec.jump_on_true {
+            return (trips, ChunkExit::LoopConditionFalse);
+        }
+        for &step in steps {
+            if !exec_step(step, regs, slots) {
+                return (trips, ChunkExit::Bailed);
+            }
+        }
+        trips += 1;
+    }
+    (trips, ChunkExit::Completed)
+}
+
+#[cold]
+#[inline(never)]
+fn replay_exact(
+    steps: &[Step],
+    init_regs: &[i64; SLOTS],
+    init_slots: &[i32; MAX_PROP_SLOTS],
+    regs: &mut [i64; SLOTS],
+    slots: &mut [i32; MAX_PROP_SLOTS],
+    trips: u64,
+) {
+    *regs = *init_regs;
+    *slots = *init_slots;
+    for _ in 0..trips {
+        for &step in steps {
+            let ok = exec_step(step, regs, slots);
+            debug_assert!(ok, "replaying already-completed trips must succeed");
+        }
+    }
+}
+
+#[inline]
+fn before_promotion(count: u64, threshold: u64) -> u64 {
+    if count < threshold {
+        threshold - count - 1
+    } else {
+        u64::MAX - count
+    }
+}
+
+pub(super) fn attempt(
+    core: &mut InterpreterCore,
+    module: &Ir3Module,
+    program: &CompactTier1Program,
+    ic_table: &ModuleIcTable,
+    quantum: CompactLoopQuantum,
+    det_witness: DeterministicEventWitness,
+    limits: Limits<'_>,
+) -> AttemptOutcome {
+    let lo = quantum.scc_lo as usize;
+    let header = core.ip;
+    let length = quantum.scc_contiguous_len as usize;
+    if !(3..=MAX_STEPS).contains(&length) || lo.checked_add(length) != header.checked_add(2) {
+        return AttemptOutcome::Ineligible;
+    }
+    let ops = program.fast_ops_slice();
+    let (Some(&comparison), Some(&branch)) = (ops.get(header), ops.get(header + 1)) else {
+        return AttemptOutcome::Ineligible;
+    };
+    if branch.lhs != comparison.dst
+        || branch.payload != lo as u64
+        || !matches!(branch.opcode, Op::JumpIf | Op::JumpIfNot)
+        || !matches!(comparison.opcode, Op::Lt | Op::Lte | Op::Gt | Op::Gte)
+    {
+        return AttemptOutcome::Ineligible;
+    }
+    let Some(body) = ops.get(lo..header) else {
+        return AttemptOutcome::Ineligible;
+    };
+    if body.is_empty() {
+        return AttemptOutcome::Ineligible;
+    }
+
+    let base = core.register_base;
+    let frame_limit = core
+        .registers
+        .value
+        .len()
+        .saturating_sub(base)
+        .min(core.register_labels.len().saturating_sub(base))
+        .min(core.config.max_registers as usize)
+        .min(SLOTS);
+    let Some(reg_end) = base.checked_add(frame_limit) else {
+        return AttemptOutcome::Ineligible;
+    };
+    let Some(registers) = core.registers.value.get(base..reg_end) else {
+        return AttemptOutcome::Ineligible;
+    };
+
+    let cmp_dst = usize::from(comparison.dst);
+    let cmp_lhs = usize::from(comparison.lhs);
+    let cmp_rhs = usize::from(comparison.rhs);
+    if cmp_dst >= frame_limit
+        || cmp_lhs >= frame_limit
+        || cmp_rhs >= frame_limit
+        || cmp_lhs == cmp_dst
+        || cmp_rhs == cmp_dst
+    {
+        return AttemptOutcome::Ineligible;
+    }
+
+    let mut regs = [0i64; SLOTS];
+    let mut defined = 0u64;
+    for (i, val) in registers.iter().enumerate() {
+        if i != cmp_dst
+            && let Value::Int(n) = val
+            && (MIN_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(n)
+        {
+            regs[i] = *n;
+            defined |= 1u64 << i;
+        }
+    }
+    let cmp_sources = (1u64 << cmp_lhs) | (1u64 << cmp_rhs);
+    if defined & cmp_sources != cmp_sources {
+        return AttemptOutcome::Ineligible;
+    }
+
+    let mut steps = [Step::LoadInt { dst: 0, val: 0 }; MAX_STEPS];
+    let mut step_len = 0usize;
+    let mut written = 0u64;
+    let mut invariant_regs = 0u64;
+    let mut prop_bindings = [PropSlotBinding {
+        oid: ObjectId(0),
+        shape_id: 0,
+        slot: 0,
+    }; MAX_PROP_SLOTS];
+    let mut prop_slots = [0i32; MAX_PROP_SLOTS];
+    let mut prop_len = 0usize;
+    let mut prop_dirty_mask = 0u16;
+    let mut prop_reads_per_iter = 0u64;
+    let mut prop_writes_per_iter = 0u64;
+    let mut reg_writes_per_iter = 0u64;
+    let mut witness_words = [0u64; MAX_WITNESS_WORDS];
+    let mut witness_word_len = 0usize;
+
+    let intern_prop = |oid: ObjectId,
+                       shape_id: u32,
+                       slot: usize,
+                       smi: i32,
+                       bindings: &mut [PropSlotBinding; MAX_PROP_SLOTS],
+                       slots_arr: &mut [i32; MAX_PROP_SLOTS],
+                       len: &mut usize|
+     -> Option<u8> {
+        for (idx, existing) in bindings[..*len].iter().enumerate() {
+            if existing.oid == oid && existing.slot == slot {
+                return (existing.shape_id == shape_id).then_some(idx as u8);
+            }
+        }
+        if *len >= MAX_PROP_SLOTS {
+            return None;
+        }
+        let idx = *len;
+        bindings[idx] = PropSlotBinding {
+            oid,
+            shape_id,
+            slot,
+        };
+        slots_arr[idx] = smi;
+        *len += 1;
+        Some(idx as u8)
+    };
+
+    for (offset, &op) in body.iter().enumerate() {
+        let op_ip = lo + offset;
+        match op.opcode {
+            Op::LoadInt => {
+                let dst = usize::from(op.dst);
+                let val = op.payload as i64;
+                if dst >= frame_limit || !(MIN_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(&val) {
+                    return AttemptOutcome::Ineligible;
+                }
+                steps[step_len] = Step::LoadInt {
+                    dst: dst as u8,
+                    val,
+                };
+                step_len += 1;
+                defined |= 1u64 << dst;
+                written |= 1u64 << dst;
+                reg_writes_per_iter += 1;
+            }
+            Op::Move | Op::Inc | Op::Dec => {
+                let dst = usize::from(op.dst);
+                let src = usize::from(op.lhs);
+                if dst >= frame_limit || src >= frame_limit || (defined & (1u64 << src)) == 0 {
+                    return AttemptOutcome::Ineligible;
+                }
+                steps[step_len] = match op.opcode {
+                    Op::Move => Step::Move {
+                        dst: dst as u8,
+                        src: src as u8,
+                    },
+                    Op::Inc => Step::Inc {
+                        dst: dst as u8,
+                        src: src as u8,
+                    },
+                    Op::Dec => Step::Dec {
+                        dst: dst as u8,
+                        src: src as u8,
+                    },
+                    _ => unreachable!(),
+                };
+                step_len += 1;
+                defined |= 1u64 << dst;
+                written |= 1u64 << dst;
+                reg_writes_per_iter += 1;
+            }
+            Op::Add
+            | Op::Sub
+            | Op::Mul
+            | Op::Mod
+            | Op::BitAnd
+            | Op::BitOr
+            | Op::BitXor
+            | Op::Shl
+            | Op::Shr
+            | Op::Ushr => {
+                let dst = usize::from(op.dst);
+                let lhs = usize::from(op.lhs);
+                let rhs = usize::from(op.rhs);
+                if dst >= frame_limit
+                    || lhs >= frame_limit
+                    || rhs >= frame_limit
+                    || (defined & ((1u64 << lhs) | (1u64 << rhs)))
+                        != ((1u64 << lhs) | (1u64 << rhs))
+                {
+                    return AttemptOutcome::Ineligible;
+                }
+                steps[step_len] = match op.opcode {
+                    Op::Add => Step::Add {
+                        dst: dst as u8,
+                        lhs: lhs as u8,
+                        rhs: rhs as u8,
+                    },
+                    Op::Sub => Step::Sub {
+                        dst: dst as u8,
+                        lhs: lhs as u8,
+                        rhs: rhs as u8,
+                    },
+                    Op::Mul => Step::Mul {
+                        dst: dst as u8,
+                        lhs: lhs as u8,
+                        rhs: rhs as u8,
+                    },
+                    Op::Mod => Step::Mod {
+                        dst: dst as u8,
+                        lhs: lhs as u8,
+                        rhs: rhs as u8,
+                    },
+                    Op::BitAnd => Step::BitAnd {
+                        dst: dst as u8,
+                        lhs: lhs as u8,
+                        rhs: rhs as u8,
+                    },
+                    Op::BitOr => Step::BitOr {
+                        dst: dst as u8,
+                        lhs: lhs as u8,
+                        rhs: rhs as u8,
+                    },
+                    Op::BitXor => Step::BitXor {
+                        dst: dst as u8,
+                        lhs: lhs as u8,
+                        rhs: rhs as u8,
+                    },
+                    Op::Shl => Step::Shl {
+                        dst: dst as u8,
+                        lhs: lhs as u8,
+                        rhs: rhs as u8,
+                    },
+                    Op::Shr => Step::Shr {
+                        dst: dst as u8,
+                        lhs: lhs as u8,
+                        rhs: rhs as u8,
+                    },
+                    Op::Ushr => Step::Ushr {
+                        dst: dst as u8,
+                        lhs: lhs as u8,
+                        rhs: rhs as u8,
+                    },
+                    _ => unreachable!(),
+                };
+                step_len += 1;
+                defined |= 1u64 << dst;
+                written |= 1u64 << dst;
+                reg_writes_per_iter += 1;
+            }
+            Op::GetProperty | Op::GetPropertyStatic => {
+                let is_static = op.opcode == Op::GetPropertyStatic;
+                let dst = usize::from(op.dst);
+                let obj_reg = usize::from(op.lhs);
+                let key_reg = usize::from(op.rhs);
+                if dst >= frame_limit
+                    || obj_reg >= frame_limit
+                    || (!is_static && key_reg >= frame_limit)
+                {
+                    return AttemptOutcome::Ineligible;
+                }
+                let Value::Object(oid) = registers[obj_reg] else {
+                    return AttemptOutcome::Ineligible;
+                };
+                invariant_regs |= 1u64 << obj_reg;
+                let expected_key = if is_static {
+                    let Some(k) = module.constant_pool.get(op.payload as usize) else {
+                        return AttemptOutcome::Ineligible;
+                    };
+                    k
+                } else {
+                    invariant_regs |= 1u64 << key_reg;
+                    let Value::Str(k) = &registers[key_reg] else {
+                        return AttemptOutcome::Ineligible;
+                    };
+                    k
+                };
+                let Some(ic_slot) = ic_table.slots.get(op_ip) else {
+                    return AttemptOutcome::Ineligible;
+                };
+                let IpIcSlot::PropRead {
+                    shape_id,
+                    key,
+                    slot,
+                    last_obj_id,
+                    witness,
+                } = ic_slot
+                else {
+                    if matches!(ic_slot, IpIcSlot::Empty) {
+                        return AttemptOutcome::Defer;
+                    }
+                    return AttemptOutcome::Ineligible;
+                };
+                if key != expected_key {
+                    return AttemptOutcome::Ineligible;
+                }
+                let Some((cur_shape, obj)) = core.heap.value.get_with_shape(oid.0 as usize) else {
+                    return AttemptOutcome::Ineligible;
+                };
+                if cur_shape != *shape_id || !obj.properties.is_shaped() {
+                    return AttemptOutcome::Ineligible;
+                }
+                let Some(smi) = obj
+                    .properties
+                    .get_ordinary_slot_tagged(*slot as usize)
+                    .and_then(|tv| tv.as_smi())
+                else {
+                    return AttemptOutcome::Ineligible;
+                };
+                let Some(prop_idx) = intern_prop(
+                    oid,
+                    *shape_id,
+                    *slot as usize,
+                    smi,
+                    &mut prop_bindings,
+                    &mut prop_slots,
+                    &mut prop_len,
+                ) else {
+                    return AttemptOutcome::Ineligible;
+                };
+                if limits.witness_mode != WitnessMode::BoundaryOnly {
+                    if *last_obj_id == oid {
+                        if !witness.append_mix_words_into(
+                            limits.witness_mode,
+                            &mut witness_words,
+                            &mut witness_word_len,
+                        ) {
+                            return AttemptOutcome::Ineligible;
+                        }
+                    } else if let Some(k) = key.as_str() {
+                        let computed =
+                            PropertyWitnessWords::for_own_string_mode(limits.witness_mode, k, oid);
+                        if !computed.append_mix_words_into(
+                            limits.witness_mode,
+                            &mut witness_words,
+                            &mut witness_word_len,
+                        ) {
+                            return AttemptOutcome::Ineligible;
+                        }
+                    } else {
+                        return AttemptOutcome::Ineligible;
+                    }
+                }
+                steps[step_len] = Step::GetProp {
+                    dst: dst as u8,
+                    prop_idx,
+                };
+                step_len += 1;
+                defined |= 1u64 << dst;
+                written |= 1u64 << dst;
+                prop_reads_per_iter += 1;
+                reg_writes_per_iter += 1;
+            }
+            Op::SetProperty
+            | Op::SetPropertySloppy
+            | Op::SetPropertyStatic
+            | Op::SetPropertySloppyStatic => {
+                let is_static = matches!(
+                    op.opcode,
+                    Op::SetPropertyStatic | Op::SetPropertySloppyStatic
+                );
+                let obj_reg = usize::from(op.dst);
+                let key_reg = usize::from(op.lhs);
+                let val_reg = usize::from(op.rhs);
+                if obj_reg >= frame_limit
+                    || val_reg >= frame_limit
+                    || (!is_static && key_reg >= frame_limit)
+                    || (defined & (1u64 << val_reg)) == 0
+                {
+                    return AttemptOutcome::Ineligible;
+                }
+                let Value::Object(oid) = registers[obj_reg] else {
+                    return AttemptOutcome::Ineligible;
+                };
+                invariant_regs |= 1u64 << obj_reg;
+                let expected_key = if is_static {
+                    let Some(k) = module.constant_pool.get(op.payload as usize) else {
+                        return AttemptOutcome::Ineligible;
+                    };
+                    k
+                } else {
+                    invariant_regs |= 1u64 << key_reg;
+                    let Value::Str(k) = &registers[key_reg] else {
+                        return AttemptOutcome::Ineligible;
+                    };
+                    k
+                };
+                let Some(ic_slot) = ic_table.slots.get(op_ip) else {
+                    return AttemptOutcome::Ineligible;
+                };
+                let IpIcSlot::PropWrite {
+                    shape_id,
+                    key,
+                    slot,
+                } = ic_slot
+                else {
+                    if matches!(ic_slot, IpIcSlot::Empty) {
+                        return AttemptOutcome::Defer;
+                    }
+                    return AttemptOutcome::Ineligible;
+                };
+                if key != expected_key {
+                    return AttemptOutcome::Ineligible;
+                }
+                let Some((cur_shape, obj)) = core.heap.value.get_with_shape(oid.0 as usize) else {
+                    return AttemptOutcome::Ineligible;
+                };
+                if cur_shape != *shape_id || !obj.properties.is_shaped() {
+                    return AttemptOutcome::Ineligible;
+                }
+                let Some(smi) = obj
+                    .properties
+                    .get_ordinary_slot_tagged(*slot)
+                    .and_then(|tv| tv.as_smi())
+                else {
+                    return AttemptOutcome::Ineligible;
+                };
+                let Some(prop_idx) = intern_prop(
+                    oid,
+                    *shape_id,
+                    *slot,
+                    smi,
+                    &mut prop_bindings,
+                    &mut prop_slots,
+                    &mut prop_len,
+                ) else {
+                    return AttemptOutcome::Ineligible;
+                };
+                prop_dirty_mask |= 1u16 << prop_idx;
+                steps[step_len] = Step::SetProp {
+                    prop_idx,
+                    val_reg: val_reg as u8,
+                };
+                step_len += 1;
+                prop_writes_per_iter += 1;
+            }
+            _ => return AttemptOutcome::Ineligible,
+        }
+    }
+
+    let outputs = written | (1u64 << cmp_dst);
+    if outputs & invariant_regs != 0 {
+        return AttemptOutcome::Ineligible;
+    }
+    for (i, val) in registers.iter().enumerate() {
+        if (outputs & (1u64 << i)) != 0 && !InterpreterCore::static_register_value(val) {
+            return AttemptOutcome::Ineligible;
+        }
+    }
+
+    // Exact per-iteration tick & write weights matching `execute_hoisted_fast_tarjan_quantum`.
+    let extra_ticks_per_trip = 4u64.saturating_mul(prop_writes_per_iter);
+    let ticks_per_trip = (length as u64).saturating_add(extra_ticks_per_trip);
+    let writes_per_trip = reg_writes_per_iter
+        .saturating_add(1) // comparison dst
+        .saturating_add(2u64.saturating_mul(prop_writes_per_iter));
+
+    let cap = limits
+        .iterations
+        .min(limits.ticks / ticks_per_trip)
+        .min(before_promotion(
+            limits.current_backedges,
+            core.jit_hot_threshold,
+        ));
+    if cap < MIN_TRIPS {
+        return AttemptOutcome::Defer;
+    }
+
+    let interval = if limits.checkpoint.is_some() {
+        core.config.checkpoint_density / ticks_per_trip
+    } else {
+        cap
+    };
+    if interval == 0 {
+        return AttemptOutcome::Defer;
+    }
+
+    let jump_on_true = branch.opcode == Op::JumpIf;
+    let cond_spec = LoopCond {
+        op: comparison.opcode,
+        lhs: cmp_lhs,
+        rhs: cmp_rhs,
+        jump_on_true,
+    };
+    let init_regs = regs;
+    let init_slots = prop_slots;
+    let active_steps = &steps[..step_len];
+    let mut iterations = 0u64;
+    let mut bailed = false;
+
+    while iterations < cap {
+        let wanted = interval.min(cap - iterations);
+        let (completed, exit) =
+            run_chunk(active_steps, &mut regs, &mut prop_slots, wanted, cond_spec);
+        if limits
+            .checkpoint
+            .is_some_and(CheckpointGuard::is_cancel_pending)
+        {
+            return AttemptOutcome::CancelPending;
+        }
+        iterations += completed;
+        match exit {
+            ChunkExit::Completed => {}
+            ChunkExit::LoopConditionFalse => break,
+            ChunkExit::Bailed => {
+                bailed = true;
+                break;
+            }
+        }
+    }
+
+    if iterations < MIN_TRIPS {
+        return AttemptOutcome::Defer;
+    }
+
+    if bailed {
+        replay_exact(
+            active_steps,
+            &init_regs,
+            &init_slots,
+            &mut regs,
+            &mut prop_slots,
+            iterations,
+        );
+    }
+
+    // Commit written registers once.
+    let mut max_written_rel = 0usize;
+    let mut mask = outputs;
+    while mask != 0 {
+        let i = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        max_written_rel = max_written_rel.max(i + 1);
+        core.registers.value[base + i] = if (written & (1u64 << i)) == 0 {
+            Value::Bool(jump_on_true)
+        } else {
+            Value::Int(regs[i])
+        };
+    }
+
+    // Commit dirty `ShapedInline` property slots once and record unique written OIDs.
+    let mut written_oids = [ObjectId(0); MAX_PROP_SLOTS];
+    let mut written_oid_len = 0usize;
+    let mut pmask = prop_dirty_mask;
+    while pmask != 0 {
+        let k = pmask.trailing_zeros() as usize;
+        pmask &= pmask - 1;
+        let binding = prop_bindings[k];
+        let ok = core.heap.value.overwrite_plain_ordinary_slot_with_shape(
+            binding.oid.0 as usize,
+            binding.shape_id,
+            binding.slot,
+            &Value::Int(i64::from(prop_slots[k])),
+        );
+        debug_assert_eq!(ok, Some(true), "verified ShapedInline SMI write-back");
+        if !written_oids[..written_oid_len].contains(&binding.oid) {
+            written_oids[written_oid_len] = binding.oid;
+            written_oid_len += 1;
+        }
+    }
+
+    // Commit exact property-resolution witness digest once.
+    let mut next_witness = det_witness;
+    if prop_reads_per_iter > 0 && limits.witness_mode != WitnessMode::BoundaryOnly {
+        fold_witness_words_repeated(
+            &mut next_witness,
+            &witness_words[..witness_word_len],
+            prop_reads_per_iter,
+            iterations,
+        );
+    }
+
+    AttemptOutcome::Ran(Batch {
+        iterations,
+        ticks: iterations.saturating_mul(ticks_per_trip),
+        extra_ticks: iterations.saturating_mul(extra_ticks_per_trip),
+        writes: iterations.saturating_mul(writes_per_trip),
+        dirty_end: base + max_written_rel,
+        det_witness: next_witness,
+        written_oids,
+        written_oid_len,
+    })
+}

@@ -18,6 +18,7 @@
 
 mod branch_loop;
 mod leaf_loop;
+mod shape_loop;
 
 use std::collections::VecDeque;
 use std::rc::Rc;
@@ -3906,6 +3907,7 @@ impl InterpreterCore {
             }};
         }
 
+        let mut shape_loop_ineligible = false;
         loop {
             if !fast_frames.is_empty() {
                 if exec_ticks >= callee_effective_stop {
@@ -3997,6 +3999,69 @@ impl InterpreterCore {
                     // A speculative batch saw cancellation. Return without
                     // executing an opcode or publishing any scratch writes.
                     break;
+                }
+                if ip == header_ip
+                    && !shape_loop_ineligible
+                    && (!gc_safe_at_depth
+                        || (self.heap.value.live_len() < gc_trigger_objects
+                            && est_mem < gc_trigger_bytes))
+                {
+                    let backedge_ip = header_ip + 1;
+                    let current_backedges = if tracked_backedge_ip == backedge_ip {
+                        tracked_backedge_base.wrapping_add(tracked_backedge_delta)
+                    } else {
+                        self.jit_loop_iteration_counts.get(backedge_ip)
+                    };
+                    match shape_loop::attempt(
+                        self,
+                        module,
+                        program,
+                        &ic_table,
+                        quantum,
+                        det_witness,
+                        shape_loop::Limits {
+                            iterations: iters_left,
+                            checkpoint: checkpoint_guard.as_ref(),
+                            ticks: budget_limit
+                                .saturating_sub(exec_ticks)
+                                .saturating_sub(max_iter_cost.max(8)),
+                            current_backedges,
+                            witness_mode,
+                        },
+                    ) {
+                        shape_loop::AttemptOutcome::Ran(batch) => {
+                            if tracked_backedge_ip != backedge_ip {
+                                if tracked_backedge_delta > 0 {
+                                    self.jit_loop_iteration_counts
+                                        .add_count(tracked_backedge_ip, tracked_backedge_delta);
+                                }
+                                tracked_backedge_ip = backedge_ip;
+                                tracked_backedge_base =
+                                    self.jit_loop_iteration_counts.get(backedge_ip);
+                                tracked_backedge_delta = 0;
+                            }
+                            iters_left -= batch.iterations;
+                            tracked_backedge_delta += batch.iterations;
+                            exec_ticks += batch.ticks;
+                            extra_exec_ticks += batch.extra_ticks;
+                            total_writes += batch.writes;
+                            max_reg_written_end = max_reg_written_end.max(batch.dirty_end);
+                            det_witness = batch.det_witness;
+                            for &oid in batch.written_oids() {
+                                note_remembered!(oid);
+                            }
+                            if iters_left == 0 || exec_ticks >= header_stop_tick {
+                                break;
+                            }
+                        }
+                        shape_loop::AttemptOutcome::CancelPending => {
+                            break;
+                        }
+                        shape_loop::AttemptOutcome::Defer => {}
+                        shape_loop::AttemptOutcome::Ineligible => {
+                            shape_loop_ineligible = true;
+                        }
+                    }
                 }
             }
             let Some(&op) = fast_ops.get(ip) else {
@@ -5034,7 +5099,7 @@ impl InterpreterCore {
                                     slot,
                                     last_obj_id,
                                     witness,
-                                } if key == key_str => {
+                                } if is_static || key == key_str => {
                                     if let Some((cur_shape, o)) = obj_and_shape
                                         && cur_shape == *shape_id
                                     {
@@ -5120,9 +5185,9 @@ impl InterpreterCore {
                                 }
                                 IpIcSlot::PolyPropRead(entries) => {
                                     if let Some((s, o)) = obj_and_shape
-                                        && let Some(entry) = entries
-                                            .iter()
-                                            .find(|e| e.shape_id == s && &e.key == key_str)
+                                        && let Some(entry) = entries.iter().find(|e| {
+                                            e.shape_id == s && (is_static || &e.key == key_str)
+                                        })
                                     {
                                         if let Some(tv) =
                                             o.properties.get_ordinary_slot_tagged(entry.slot)
@@ -5685,7 +5750,7 @@ impl InterpreterCore {
                                 shape_id,
                                 key,
                                 slot,
-                            } if key == key_str => {
+                            } if is_static || key == key_str => {
                                 match self.heap.value.overwrite_plain_ordinary_slot_with_shape(
                                     oid.0 as usize,
                                     *shape_id,
@@ -15415,5 +15480,159 @@ mod tests {
             "expected >= 3_000 Tier-I ops, got {}",
             tier_i.tier_i_specialized_instructions_executed
         );
+    }
+
+    #[test]
+    fn shape_loop_monomorphic_props_aliasing_overflow_and_budgets_match_tier_r() {
+        use crate::deterministic_replay::WitnessMode;
+        let cases: &[(&str, &str)] = &[
+            (
+                "monomorphic_4prop_rw",
+                r#"
+                    const o = { a: 1, b: 2, c: 3, d: 4 };
+                    let sum = 0;
+                    for (let i = 0; i < 600; i++) {
+                        o.a = i;
+                        sum += o.a + o.b + o.c + o.d;
+                    }
+                    sum
+                "#,
+            ),
+            (
+                "aliased_receiver_store_to_load",
+                r#"
+                    const o = { a: 10, b: 20 };
+                    const alias = o;
+                    let sum = 0;
+                    for (let i = 0; i < 400; i++) {
+                        o.a = i + 3;
+                        sum += alias.a + o.b;
+                    }
+                    sum + o.a
+                "#,
+            ),
+            (
+                "smi_overflow_bails_and_replays_exact",
+                r#"
+                    const o = { a: 0, b: 1 };
+                    let sum = 0;
+                    for (let i = 0; i < 60; i++) {
+                        o.a = 2147483630 + i;
+                        sum += o.a + o.b;
+                    }
+                    sum + o.a
+                "#,
+            ),
+            (
+                "neg_zero_mul_bails_exact",
+                r#"
+                    const o = { k: 0 };
+                    let acc = 0;
+                    for (let i = -30; i < 30; i++) {
+                        o.k = i;
+                        acc = o.k * 0;
+                    }
+                    1 / acc
+                "#,
+            ),
+            (
+                "pure_int_bitor_loop",
+                r#"
+                    let s = 0;
+                    for (let i = 0; i < 600; i++) {
+                        s = (s + i) | 0;
+                    }
+                    s
+                "#,
+            ),
+            (
+                "shaped_overflow_over_8_props",
+                r#"
+                    const o = { p0: 1, p1: 2, p2: 3, p3: 4, p4: 5, p5: 6, p6: 7, p7: 8, p8: 9, p9: 10 };
+                    let sum = 0;
+                    for (let i = 0; i < 300; i++) {
+                        o.p9 = i;
+                        sum += o.p0 + o.p8 + o.p9;
+                    }
+                    sum
+                "#,
+            ),
+        ];
+
+        for &(name, src) in cases {
+            let module = lower_script(src);
+            let prog = CompactTier1Program::compile(&module).expect("compile compact");
+            for mode in [
+                WitnessMode::CanonicalPropertyResolution,
+                WitnessMode::CompactDiagnosticTuple,
+                WitnessMode::BoundaryOnly,
+            ] {
+                let mut cfg = InterpreterConfig::quickjs_defaults();
+                cfg.instruction_budget = 2_000_000;
+                cfg.granted_capabilities = test_capabilities();
+                cfg.witness_mode = mode;
+
+                let mut tier_r = InterpreterCore::new(cfg.clone(), "shape-loop-parity");
+                let r_res = tier_r
+                    .execute_with_trace_handoff(&module, None, TraceHandoff::RetainInCore)
+                    .expect("Tier-R succeeds");
+                let mut tier_i = InterpreterCore::new(cfg, "shape-loop-parity");
+                let i_res = tier_i
+                    .execute_with_trace_handoff(&module, Some(&prog), TraceHandoff::RetainInCore)
+                    .expect("Tier-I succeeds");
+
+                assert_eq!(i_res.value, r_res.value, "{name} mode={mode:?} value");
+                assert_eq!(
+                    i_res.instructions_executed, r_res.instructions_executed,
+                    "{name} mode={mode:?} ticks"
+                );
+                assert_eq!(
+                    tier_i.estimated_memory_bytes(),
+                    tier_r.estimated_memory_bytes(),
+                    "{name} mode={mode:?} est_mem"
+                );
+                assert_eq!(
+                    tier_i.seed_epoch, tier_r.seed_epoch,
+                    "{name} mode={mode:?} seed_epoch"
+                );
+                assert_eq!(
+                    tier_i.nondeterminism_trace, tier_r.nondeterminism_trace,
+                    "{name} mode={mode:?} witness"
+                );
+                assert_eq!(
+                    tier_i.events, tier_r.events,
+                    "{name} mode={mode:?} events (including tier_promotion)"
+                );
+            }
+        }
+
+        // Tight budget boundary sweep across warmup, batching, and promotion.
+        let budget_mod = lower_script(cases[0].1);
+        let budget_prog = CompactTier1Program::compile(&budget_mod).expect("compile budget");
+        for budget in [150u64, 250, 500, 1500, 1600, 1620, 2000, 4000] {
+            let mut bcfg = InterpreterConfig::quickjs_defaults();
+            bcfg.instruction_budget = budget;
+            bcfg.granted_capabilities = test_capabilities();
+            let mut br = InterpreterCore::new(bcfg.clone(), "shape-loop-budget");
+            let r_out =
+                br.execute_with_trace_handoff(&budget_mod, None, TraceHandoff::RetainInCore);
+            let mut bi = InterpreterCore::new(bcfg, "shape-loop-budget");
+            let i_out = bi.execute_with_trace_handoff(
+                &budget_mod,
+                Some(&budget_prog),
+                TraceHandoff::RetainInCore,
+            );
+            assert_eq!(i_out.is_ok(), r_out.is_ok(), "budget={budget}");
+            assert_eq!(
+                bi.instructions_executed, br.instructions_executed,
+                "budget={budget} ticks"
+            );
+            assert_eq!(bi.seed_epoch, br.seed_epoch, "budget={budget} seed_epoch");
+            assert_eq!(
+                bi.nondeterminism_trace, br.nondeterminism_trace,
+                "budget={budget} witness"
+            );
+            assert_eq!(bi.events, br.events, "budget={budget} events");
+        }
     }
 }

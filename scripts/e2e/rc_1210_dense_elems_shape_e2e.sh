@@ -79,6 +79,34 @@ WORKLOADS = [
         "console.log(sum);\n",
         "2000017000000",
         100_000_000,
+        ["--witness-mode", "boundary-only"],
+    ),
+    (
+        "obj_prop_2M_diagnostic",
+        "const o = { a: 1, b: 2, c: 3, d: 4 };\n"
+        "let sum = 0;\n"
+        "for (let i = 0; i < 2000000; i++) { o.a = i; sum += o.a + o.b + o.c + o.d; }\n"
+        "sum;\n",
+        "const o = { a: 1, b: 2, c: 3, d: 4 };\n"
+        "let sum = 0;\n"
+        "for (let i = 0; i < 2000000; i++) { o.a = i; sum += o.a + o.b + o.c + o.d; }\n"
+        "console.log(sum);\n",
+        "2000017000000",
+        100_000_000,
+        ["--diagnostic-witness"],
+    ),
+    (
+        "obj_prop_2M_canonical",
+        "const o = { a: 1, b: 2, c: 3, d: 4 };\n"
+        "let sum = 0;\n"
+        "for (let i = 0; i < 2000000; i++) { o.a = i; sum += o.a + o.b + o.c + o.d; }\n"
+        "sum;\n",
+        "const o = { a: 1, b: 2, c: 3, d: 4 };\n"
+        "let sum = 0;\n"
+        "for (let i = 0; i < 2000000; i++) { o.a = i; sum += o.a + o.b + o.c + o.d; }\n"
+        "console.log(sum);\n",
+        "2000017000000",
+        100_000_000,
         [],
     ),
     (
@@ -197,8 +225,8 @@ with tempfile.TemporaryDirectory(prefix="rc_1210_4bt_") as td:
             "franken_over_node": round(fe_med / node_med, 3) if node_med else None,
         }
         emit(rec)
-        if name == "obj_prop_2M":
-            assert fe_med <= 103.1, f"obj_prop_2M did not achieve >= 2x vs 206.2ms baseline: {fe_med:.2f}ms"
+        if name in ("obj_prop_2M", "obj_prop_2M_diagnostic"):
+            assert fe_med <= 103.1, f"{name} did not achieve >= 2x vs 206.2ms baseline: {fe_med:.2f}ms"
 
     # --safe-mode Tier-R parity & strict replay on dense array + shaped objects
     parity_path = os.path.join(td, "parity_4b.js")

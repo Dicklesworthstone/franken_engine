@@ -20,7 +20,9 @@ use std::sync::Arc;
 use crate::deterministic_replay::{DeterministicEventWitness, NondeterminismSource, WitnessMode};
 use crate::js_string::JsString;
 
-use super::dense_elems::{SHAPE_FLAG_DEFAULT_DATA, SHAPE_FLAG_WRITABLE, ShapeDescriptor};
+use super::dense_elems::{
+    SHAPE_FLAG_DEFAULT_DATA, SHAPE_FLAG_WRITABLE, ShapeDescriptor, ShapeDescriptorFlags,
+};
 use super::{HeapObject, InterpreterCore, ObjectId, RuntimePropertyKey, ScopeBindingState, Value};
 
 /// Sentinel `HeapSlot::shape_id` indicating an unverified or structurally mutated slot.
@@ -600,6 +602,110 @@ impl PropertyWitnessWords {
         witness.digest = digest;
         witness.event_count = witness.event_count.saturating_add(1);
     }
+
+    /// Append the exact flat sequence of `u64` words that `fold_into_mode`
+    /// feeds into `witness_mix`, preserving bit-identical digest output for
+    /// batched shaped-loop execution without heap allocation. Returns `false`
+    /// if this witness payload is incompatible with `mode` or does not fit.
+    pub(super) fn append_mix_words_into(
+        &self,
+        mode: WitnessMode,
+        out: &mut [u64],
+        len: &mut usize,
+    ) -> bool {
+        let mut push = |slice: &[u64]| -> bool {
+            let end = (*len).saturating_add(slice.len());
+            if end > out.len() {
+                return false;
+            }
+            out[*len..end].copy_from_slice(slice);
+            *len = end;
+            true
+        };
+        match mode {
+            WitnessMode::BoundaryOnly => true,
+            WitnessMode::CompactDiagnosticTuple => match *self {
+                Self::CompactTuple(header, key_word) => push(&[header, key_word]),
+                _ => false,
+            },
+            WitnessMode::CanonicalPropertyResolution => match self {
+                Self::Inline6(w) => {
+                    push(&PROP_RES_SOURCE_WORDS)
+                        && push(&[
+                            w[0],
+                            PROP_FOUND_PREFIX_WORD0,
+                            PROP_FOUND_PREFIX_WORD1,
+                            w[1],
+                            w[2],
+                            w[3],
+                        ])
+                }
+                Self::Inline7(w) => {
+                    push(&PROP_RES_SOURCE_WORDS)
+                        && push(&[
+                            w[0],
+                            PROP_FOUND_PREFIX_WORD0,
+                            PROP_FOUND_PREFIX_WORD1,
+                            w[1],
+                            w[2],
+                            w[3],
+                            w[4],
+                        ])
+                }
+                Self::Inline8(w) => {
+                    push(&PROP_RES_SOURCE_WORDS)
+                        && push(&[
+                            w[0],
+                            PROP_FOUND_PREFIX_WORD0,
+                            PROP_FOUND_PREFIX_WORD1,
+                            w[1],
+                            w[2],
+                            w[3],
+                            w[4],
+                            w[5],
+                        ])
+                }
+                Self::Overflow(words) => push(&PROP_RES_SOURCE_WORDS) && push(words),
+                Self::CompactTuple(_, _) => false,
+            },
+        }
+    }
+}
+
+/// Fold a flat sequence of pre-encoded witness words `trips` times into
+/// `witness`, keeping the running digest in a CPU register and updating
+/// `event_count` once.
+#[inline]
+pub(super) fn fold_witness_words_repeated(
+    witness: &mut DeterministicEventWitness,
+    words: &[u64],
+    events_per_trip: u64,
+    trips: u64,
+) {
+    if words.is_empty() || trips == 0 {
+        return;
+    }
+    let (chunks, rem) = words.as_chunks::<8>();
+    let mut digest = witness.digest;
+    for _ in 0..trips {
+        for chunk in chunks {
+            digest = witness_mix(digest, chunk[0]);
+            digest = witness_mix(digest, chunk[1]);
+            digest = witness_mix(digest, chunk[2]);
+            digest = witness_mix(digest, chunk[3]);
+            digest = witness_mix(digest, chunk[4]);
+            digest = witness_mix(digest, chunk[5]);
+            digest = witness_mix(digest, chunk[6]);
+            digest = witness_mix(digest, chunk[7]);
+        }
+        for &word in rem {
+            digest = witness_mix(digest, word);
+        }
+    }
+    witness.digest = digest;
+    witness.event_count = witness
+        .event_count
+        .saturating_add(trips.saturating_mul(events_per_trip));
 }
 
 /// Canonical deterministic shape key for plain ordinary objects.
@@ -854,10 +960,12 @@ impl ShapeTable {
         let desc = ShapeDescriptor::new(
             to_id,
             Some(from_shape_id),
-            parent_desc.is_array,
-            parent_desc.is_frozen,
-            parent_desc.is_builtin_prototype,
-            parent_desc.all_indices_writable,
+            ShapeDescriptorFlags {
+                is_array: parent_desc.is_array,
+                is_frozen: parent_desc.is_frozen,
+                is_builtin_prototype: parent_desc.is_builtin_prototype,
+                all_indices_writable: parent_desc.all_indices_writable,
+            },
             keys,
             flags,
         );
@@ -982,10 +1090,12 @@ impl ShapeTable {
                 Some(ShapeDescriptor::new(
                     shape_id,
                     None,
-                    signature.is_array,
-                    signature.is_frozen,
-                    signature.is_builtin_prototype,
-                    signature.all_indices_writable,
+                    ShapeDescriptorFlags {
+                        is_array: signature.is_array,
+                        is_frozen: signature.is_frozen,
+                        is_builtin_prototype: signature.is_builtin_prototype,
+                        all_indices_writable: signature.all_indices_writable,
+                    },
                     keys,
                     flags,
                 ))

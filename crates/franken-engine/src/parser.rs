@@ -5493,6 +5493,10 @@ fn parse_statement_inner(
         }));
     }
     if starts_import_declaration(statement) {
+        // Function bodies use the Script subgrammar even inside a Module.
+        // Nesting is invalid under either goal and cannot be fixed by
+        // retrying the whole file as a Module.
+        reject_nested_module_declaration(context, "import", &span)?;
         if goal == ParseGoal::Script {
             return Err(ParseError::new(
                 ParseErrorCode::InvalidGoal,
@@ -5501,11 +5505,11 @@ fn parse_statement_inner(
                 Some(span),
             ));
         }
-        reject_nested_module_declaration(context, "import", &span)?;
         return parse_import(statement, context.source_label, span).map(Statement::Import);
     }
 
     if starts_export_declaration(statement) {
+        reject_nested_module_declaration(context, "export", &span)?;
         if goal == ParseGoal::Script {
             return Err(ParseError::new(
                 ParseErrorCode::InvalidGoal,
@@ -5514,7 +5518,6 @@ fn parse_statement_inner(
                 Some(span),
             ));
         }
-        reject_nested_module_declaration(context, "export", &span)?;
         return parse_export(statement, span, context).map(Statement::Export);
     }
 

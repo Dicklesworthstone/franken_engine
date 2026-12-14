@@ -6399,6 +6399,31 @@ fn update_token_consumption_still_rejects_invalid_assignment_targets() {
 }
 
 #[test]
+fn nested_module_declarations_are_syntax_errors_even_inside_script_subgrammars() {
+    let parser = CanonicalEs2020Parser;
+    for item in ["import value from './dep.js';", "export const x = 1;"] {
+        let error = parser.parse(item, ParseGoal::Script).unwrap_err();
+        assert_eq!(error.code, ParseErrorCode::InvalidGoal);
+        parser.parse(item, ParseGoal::Module).unwrap();
+        for source in [
+            format!("class C {{ static *m() {{ {item} }} }}"),
+            format!("(function() {{ {item} }});"),
+            format!("({{ get value() {{ {item} }} }});"),
+            format!("const f = () => {{ {item} }};"),
+            format!("class C {{ static {{ {item} }} }}"),
+        ] {
+            for goal in [ParseGoal::Script, ParseGoal::Module] {
+                let error = parser.parse(&source, goal).unwrap_err();
+                assert_eq!(error.code, ParseErrorCode::InvalidSyntax, "{source}");
+            }
+        }
+    }
+    parser
+        .parse("function f() { return import('./dep.js'); }", ParseGoal::Module)
+        .unwrap();
+}
+
+#[test]
 fn assignment_targets_distinguish_references_defaults_and_grouped_values() {
     for goal in [ParseGoal::Script, ParseGoal::Module] {
         for source in [

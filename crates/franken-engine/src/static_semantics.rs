@@ -90,6 +90,12 @@ pub enum StaticErrorKind {
     ForInInitializer,
     /// Duplicate binding name in destructuring pattern.
     DuplicateDestructuringBinding,
+    /// Two enclosing statements use the same label in one function.
+    DuplicateLabel,
+    /// A named jump has no enclosing statement with that label.
+    UndefinedLabel,
+    /// A named continue targets a statement other than a loop.
+    InvalidContinueTarget,
 }
 
 impl StaticErrorKind {
@@ -115,6 +121,9 @@ impl StaticErrorKind {
             Self::EvalArgumentsBinding => "eval_arguments_binding",
             Self::ForInInitializer => "for_in_initializer",
             Self::DuplicateDestructuringBinding => "duplicate_destructuring_binding",
+            Self::DuplicateLabel => "duplicate_label",
+            Self::UndefinedLabel => "undefined_label",
+            Self::InvalidContinueTarget => "invalid_continue_target",
         }
     }
 
@@ -141,6 +150,9 @@ impl StaticErrorKind {
             Self::EvalArgumentsBinding => "FE-STATIC-DIAG-EVAL-ARGS-0018",
             Self::ForInInitializer => "FE-STATIC-DIAG-FOR-IN-INIT-0019",
             Self::DuplicateDestructuringBinding => "FE-STATIC-DIAG-DUP-DESTR-0020",
+            Self::DuplicateLabel => "FE-STATIC-DIAG-DUP-LABEL-0021",
+            Self::UndefinedLabel => "FE-STATIC-DIAG-UNDEFINED-LABEL-0022",
+            Self::InvalidContinueTarget => "FE-STATIC-DIAG-CONTINUE-TARGET-0023",
         }
     }
 }
@@ -418,6 +430,8 @@ struct AnalyzerState {
     in_loop: bool,
     /// Whether we are currently inside a switch statement.
     in_switch: bool,
+    /// Enclosing labels in this function, true exactly for iteration targets.
+    labels: BTreeMap<String, bool>,
     /// Whether the current statement list is a nested block/switch/try/loop scope.
     in_block_scope: bool,
     /// Simple catch parameter name for ES2020 Annex B.3.5 `var` allowance in direct catch body.
@@ -446,6 +460,7 @@ impl AnalyzerState {
             in_function: false,
             in_loop: false,
             in_switch: false,
+            labels: BTreeMap::new(),
             in_block_scope: false,
             catch_simple_param: None,
             in_concise_method_fn: false,
@@ -918,10 +933,15 @@ fn analyze_statement(
         }
 
         Statement::Break(brk) => {
-            // A labelled `break <label>;` is governed by label scope, not by
-            // loop/switch nesting (e.g. `lbl: { break lbl; }` is valid). Label
-            // resolution is enforced fail-closed in the lowering pipeline.
-            if brk.label.is_none() && !state.in_loop && !state.in_switch {
+            if let Some(name) = &brk.label {
+                if !state.labels.contains_key(name) {
+                    state.push_error(
+                        StaticErrorKind::UndefinedLabel,
+                        format!("break has no enclosing label '{name}'"),
+                        brk.span,
+                    );
+                }
+            } else if !state.in_loop && !state.in_switch {
                 state.push_error(
                     StaticErrorKind::BreakOutsideLoop,
                     "break statement must be inside a loop or switch",
@@ -931,10 +951,21 @@ fn analyze_statement(
         }
 
         Statement::Continue(cont) => {
-            // `continue <label>;` legality (label must name an enclosing
-            // iteration statement) is enforced in the lowering pipeline; the
-            // bare form must be inside a loop.
-            if cont.label.is_none() && !state.in_loop {
+            if let Some(name) = &cont.label {
+                match state.labels.get(name) {
+                    None => state.push_error(
+                        StaticErrorKind::UndefinedLabel,
+                        format!("continue has no enclosing label '{name}'"),
+                        cont.span,
+                    ),
+                    Some(false) => state.push_error(
+                        StaticErrorKind::InvalidContinueTarget,
+                        format!("continue target '{name}' does not label a loop"),
+                        cont.span,
+                    ),
+                    Some(true) => {}
+                }
+            } else if !state.in_loop {
                 state.push_error(
                     StaticErrorKind::ContinueOutsideLoop,
                     "continue statement must be inside a loop",
@@ -943,15 +974,43 @@ fn analyze_statement(
             }
         }
 
-        Statement::Labeled(labeled) => {
-            analyze_statement(
-                state,
-                &labeled.body,
-                scope_id,
-                bindings,
-                lexical_names,
-                var_names,
+        Statement::Labeled(_) => {
+            // In a: b: for (...) both names denote the same iteration.
+            // A block around the loop makes its own labels break-only.
+            let mut body = stmt;
+            while let Statement::Labeled(label) = body {
+                body = &label.body;
+            }
+            let iteration = matches!(
+                body,
+                Statement::For(_)
+                    | Statement::ForIn(_)
+                    | Statement::ForOf(_)
+                    | Statement::While(_)
+                    | Statement::DoWhile(_)
             );
+            let mut inserted = Vec::new();
+            let mut current = stmt;
+            while let Statement::Labeled(label) = current {
+                let name = &label.label;
+                if let std::collections::btree_map::Entry::Vacant(slot) =
+                    state.labels.entry(name.clone())
+                {
+                    slot.insert(iteration);
+                    inserted.push(name);
+                } else {
+                    state.push_error(
+                        StaticErrorKind::DuplicateLabel,
+                        format!("duplicate enclosing label '{name}'"),
+                        label.span,
+                    );
+                }
+                current = &label.body;
+            }
+            analyze_statement(state, body, scope_id, bindings, lexical_names, var_names);
+            for name in inserted {
+                state.labels.remove(name);
+            }
         }
 
         Statement::FunctionDeclaration(func) => {
@@ -1387,6 +1446,7 @@ fn analyze_function_like(
     let prev_in_function = state.in_function;
     let prev_in_loop = state.in_loop;
     let prev_in_switch = state.in_switch;
+    let enclosing_labels = std::mem::take(&mut state.labels);
     let prev_in_block = state.in_block_scope;
     let prev_catch_param = state.catch_simple_param.take();
     let prev_const_bindings = state.const_bindings.clone();
@@ -1447,6 +1507,7 @@ fn analyze_function_like(
     state.in_function = prev_in_function;
     state.in_loop = prev_in_loop;
     state.in_switch = prev_in_switch;
+    state.labels = enclosing_labels;
     state.in_block_scope = prev_in_block;
     state.catch_simple_param = prev_catch_param;
     state.const_bindings = prev_const_bindings;
@@ -1849,6 +1910,7 @@ fn walk_expression(state: &mut AnalyzerState, expr: &Expression, span: &SourceSp
             let prev_in_function = state.in_function;
             let prev_in_loop = state.in_loop;
             let prev_in_switch = state.in_switch;
+            let enclosing_labels = std::mem::take(&mut state.labels);
             let prev_in_block = state.in_block_scope;
             let prev_catch_param = state.catch_simple_param.take();
             let prev_await_allowed = state.await_allowed;
@@ -1918,6 +1980,7 @@ fn walk_expression(state: &mut AnalyzerState, expr: &Expression, span: &SourceSp
             state.in_function = prev_in_function;
             state.in_loop = prev_in_loop;
             state.in_switch = prev_in_switch;
+            state.labels = enclosing_labels;
             state.in_block_scope = prev_in_block;
             state.catch_simple_param = prev_catch_param;
             state.await_allowed = prev_await_allowed;

@@ -2620,16 +2620,41 @@ fn append_normalized_separator(
     }
 }
 
+// Most continuation lines can be joined with a space. An identifier
+// named async can be called across a line break, but cannot introduce
+// an async arrow across that same break. Keep the distinction until the
+// parser has seen what follows the closing parenthesis.
+fn expression_line_separator(previous: &str, next: &str) -> char {
+    if next.starts_with("=>")
+        || previous
+            .trim_end()
+            .strip_suffix("async")
+            .is_some_and(|prefix| !prefix.ends_with(is_identifier_continue))
+    {
+        '\n'
+    } else {
+        ' '
+    }
+}
+
 /// A logical line holding only a one-line comment.
 fn is_comment_only_line(line: &LogicalLine) -> bool {
-    line.start_line == line.end_line && strip_comments_to_whitespace(&line.text).trim().is_empty()
+    line.start_line == line.end_line
+        && line.text.starts_with('/')
+        && strip_comments_to_whitespace(&line.text).trim().is_empty()
 }
 
 /// Whether a line, after any leading comments, opens a call's arguments or
 /// a member index: `(` or `[`.
 fn line_starts_call_or_index(line: &str) -> bool {
-    let code = strip_comments_to_whitespace(line);
-    let code = code.trim_start();
+    let line = line.trim_start();
+    let stripped;
+    let code = if line.starts_with("/*") {
+        stripped = strip_comments_to_whitespace(line);
+        stripped.trim_start()
+    } else {
+        line
+    };
     // No semicolon is inserted before a template either: `tag` newline
     // `` `x` `` is a tagged template (bd-9vouw.448).
     code.starts_with('(') || code.starts_with('[') || code.starts_with('`')
@@ -2641,10 +2666,6 @@ fn line_starts_division(line: &str) -> bool {
     line.starts_with('/') && !line.starts_with("//") && !line.starts_with("/*")
 }
 
-/// Whether a logical line ends with something an argument list or index can
-/// follow: `)`, `]`, a literal or an identifier that is not a keyword ending
-/// a statement head (`return`, `break`, ...), outside import and export
-/// declarations.
 /// Whether `text` ends with the keyword of a restricted production
 /// (`return`, `break`, `continue`, `throw`, `yield`; ES2020 11.9.1) and the
 /// next line's leading operator could begin that keyword's operand: a
@@ -2675,20 +2696,29 @@ fn restricted_keyword_ends_before(text: &str, unary_operator: bool, star: bool) 
     }
 }
 
-fn previous_line_ends_expression(text: &str) -> bool {
-    let code = strip_comments_to_whitespace(text);
-    let code = code.trim_end();
-    let is_identifier_char = |c: char| c == '_' || c == '$' || c.is_alphanumeric();
+/// Can a call, member access, template or division extend this logical line?
+fn previous_line_ends_expression(text: &str, tail: StatementTail<'_>) -> bool {
+    let stripped;
+    let (code, tail) = if text.contains("//") || text.contains("/*") {
+        stripped = strip_comments_to_whitespace(text);
+        let code = stripped.trim_end();
+        (code, statement_tail(code))
+    } else {
+        (text, tail)
+    };
     let Some(last) = code.chars().next_back() else {
         return false;
     };
-    if !(matches!(last, ')' | ']' | '\'' | '"' | '`') || is_identifier_char(last)) {
+    if last == '}' {
+        return tail.braced_expression;
+    }
+    if !(matches!(last, ')' | ']' | '\'' | '"' | '`') || is_identifier_continue(last)) {
         return false;
     }
     let word_start = code
         .char_indices()
         .rev()
-        .find(|(_, c)| !is_identifier_char(*c))
+        .find(|(_, c)| !is_identifier_continue(*c))
         .map_or(0, |(index, c)| index + c.len_utf8());
     // A Statement-position `let` is an identifier: `if (a) let\n(b)` calls
     // it, and `if (a) let\n[b] = c` stays one statement, which is an error.
@@ -2721,7 +2751,6 @@ fn previous_line_ends_expression(text: &str) -> bool {
                 | "do"
                 | "case"
                 | "default"
-                | "async"
                 | "let"
                 | "var"
                 | "const"
@@ -2729,30 +2758,31 @@ fn previous_line_ends_expression(text: &str) -> bool {
     {
         return false;
     }
-    let segments = split_statement_segments(code);
-    let Some((_, _, clause)) = segments.last() else {
+    let Some(clause) = tail.last else {
         return false;
     };
     let clause = strip_leading_labels(clause).trim_start();
     if starts_import_declaration(clause) {
         return false;
     }
-    if !starts_export_declaration(clause) {
+    let export = starts_export_declaration(clause);
+    let body = if export {
+        clause["export".len()..].trim_start()
+    } else {
+        clause
+    };
+    if export && starts_with_keyword(body, "default") {
         return true;
     }
-    // An export initializer follows the usual expression-continuation
-    // rules. A source in a FromClause also ends in a literal, but cannot
-    // take a call or an index. Nor can an uninitialized variable binding.
-    let body = clause["export".len()..].trim_start();
-    if starts_with_keyword(body, "default") {
-        return true;
-    }
+    // Neither an uninitialized binding nor the string in a FromClause
+    // takes an argument list. An initializer follows ordinary expression
+    // continuation rules, including a call to an identifier named async.
     if let Some(kind) = parse_variable_declaration_kind(body) {
         return split_top_level_commas(&body[kind.as_str().len()..])
             .last()
             .is_some_and(|last| split_var_declarator_assignment(last).1.is_some());
     }
-    export_function_header_awaits_parameters(clause)
+    !export || export_function_header_awaits_parameters(clause)
 }
 
 /// `clause` after a leading `export` and an optional `default`.
@@ -4019,7 +4049,8 @@ fn merge_logical_lines_with(text: &str, initial_hashbang: bool) -> Vec<LogicalLi
     // stays a line break in the merged text: the body is merged again when
     // it is parsed, and its statements need their breaks for ASI
     // (`function f() {\n let a = 1\n let b = 2\n}`). Inside parentheses or
-    // brackets a break is only whitespace and becomes a space.
+    // brackets most breaks become spaces. Restricted arrow heads
+    // still need the physical boundary.
     let mut open_brackets: Vec<char> = Vec::new();
     let mut quotes = QuoteState::default();
     let mut in_block_comment = false;
@@ -4054,13 +4085,17 @@ fn merge_logical_lines_with(text: &str, initial_hashbang: bool) -> Vec<LogicalLi
             // dot cannot continue the expression) and the dot is followed by
             // an identifier start (so `.5` numeric literals never merge).
             let trimmed_line = line.trim_start();
+            let previous_tail = result
+                .last()
+                .map(|prev: &LogicalLine| statement_tail(&prev.text))
+                .unwrap_or_default();
             // A lone `.` continues too: babel's istanbul output puts the dot
             // of `_line.lineDiff` on a line of its own between comment lines
             // (jsdiff's json.js), which became a statement `.`
             // (bd-9vouw.207).
             let dot_continues_previous = trimmed_line.starts_with('.')
                 && trimmed_line[1..].chars().next().is_none_or(|c| {
-                    c.is_ascii_alphabetic() || c == '_' || c == '$' || c.is_whitespace()
+                    is_identifier_start(c) || matches!(c, '\\' | '#') || c.is_whitespace()
                 })
                 && result
                     .last()
@@ -4074,7 +4109,8 @@ fn merge_logical_lines_with(text: &str, initial_hashbang: bool) -> Vec<LogicalLi
                     result.last().is_some_and(|prev: &LogicalLine| {
                         !prev.text.ends_with(';')
                             && (operator == LeadingOperator::BinaryOnly
-                                || !prev.text.ends_with('}'))
+                                || !prev.text.ends_with('}')
+                                || previous_tail.braced_expression)
                             && !restricted_keyword_ends_before(
                                 &prev.text,
                                 operator == LeadingOperator::UnaryOrBinary,
@@ -4088,13 +4124,7 @@ fn merge_logical_lines_with(text: &str, initial_hashbang: bool) -> Vec<LogicalLi
             // The previous logical line's last statement segment, split once
             // per physical line: each check below rescanned the whole
             // previous line (a bundle's statement grows line by line).
-            let previous_segments = result
-                .last()
-                .map(|prev| split_statement_segments(&prev.text));
-            let previous_last = previous_segments
-                .as_ref()
-                .and_then(|segments| segments.last())
-                .map(|(_, _, previous)| *previous);
+            let previous_last = previous_tail.last;
             let module_continues_previous =
                 result.last().is_some_and(|line| !line.text.ends_with(';'))
                     && previous_last
@@ -4142,17 +4172,25 @@ fn merge_logical_lines_with(text: &str, initial_hashbang: bool) -> Vec<LogicalLi
             // (ES2020 11.9.1), so `x = f\n(arg)` is a call and webpack's
             // `(function (modules) {...})\n/****/\n([modules])` passes its
             // modules (bd-9vouw.190). Comment-only lines in between are
-            // dropped. A previous line ending with `;`, a `}` (a block or a
-            // declaration), a keyword that cannot end an expression, or an
-            // import/export declaration still ends there.
+            // dropped. Semicolons, blocks and declarations end the
+            // statement. A brace closing an object, class or function
+            // expression can instead continue with a call or subscript.
             let previous_ends_expression = || {
                 let comment_lines = result
                     .iter()
                     .rev()
                     .take_while(|line| is_comment_only_line(line))
                     .count();
-                result.len() > comment_lines
-                    && previous_line_ends_expression(&result[result.len() - 1 - comment_lines].text)
+                if result.len() <= comment_lines {
+                    return false;
+                }
+                let prev = &result[result.len() - 1 - comment_lines];
+                let tail = if comment_lines == 0 {
+                    previous_tail
+                } else {
+                    statement_tail(&prev.text)
+                };
+                previous_line_ends_expression(&prev.text, tail)
             };
             let paren_continues_previous =
                 line_starts_call_or_index(trimmed_line) && previous_ends_expression();
@@ -4183,11 +4221,12 @@ fn merge_logical_lines_with(text: &str, initial_hashbang: bool) -> Vec<LogicalLi
                 current_source_boundaries = prev.source_boundaries;
                 let leading = line.len().saturating_sub(trimmed_line.len());
                 let trimmed_source_offset = byte_offset.saturating_add(leading);
+                let separator = expression_line_separator(&current_text, trimmed_line);
                 append_normalized_separator(
                     &mut current_text,
                     &mut current_source_boundaries,
                     trimmed_source_offset,
-                    ' ',
+                    separator,
                 );
                 append_source_fragment(
                     &mut current_text,
@@ -4237,7 +4276,7 @@ fn merge_logical_lines_with(text: &str, initial_hashbang: bool) -> Vec<LogicalLi
                     if !preserve_leading_whitespace && open_brackets.last() == Some(&'{') {
                         '\n'
                     } else {
-                        ' '
+                        expression_line_separator(&current_text, fragment)
                     };
                 append_normalized_separator(
                     &mut current_text,
@@ -5056,7 +5095,6 @@ fn ends_with_unary_operand_keyword(prefix: &str, context: &ParseExecutionContext
 /// no statement. jszip's `if (e) r = c ? function () {...} : function () {};
 /// else {...}` was split after the first function body.
 fn ends_with_function_expression_header(prefix: &str) -> bool {
-    let is_identifier_char = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
     let prefix = prefix.trim_end();
     if !prefix.ends_with(')') {
         return false;
@@ -5065,7 +5103,7 @@ fn ends_with_function_expression_header(prefix: &str) -> bool {
         return false;
     };
     let (before, after) = (&prefix[..at], &prefix[at + "function".len()..]);
-    if before.ends_with(is_identifier_char) {
+    if before.ends_with(is_identifier_continue) {
         return false;
     }
     let mut rest = after.trim_start();
@@ -5073,7 +5111,7 @@ fn ends_with_function_expression_header(prefix: &str) -> bool {
         rest = star.trim_start();
     }
     let name_len = rest
-        .find(|c: char| !is_identifier_char(c))
+        .find(|c: char| !is_identifier_continue(c))
         .unwrap_or(rest.len());
     rest = rest[name_len..].trim_start();
     if !rest.starts_with('(')
@@ -5084,10 +5122,26 @@ fn ends_with_function_expression_header(prefix: &str) -> bool {
     let mut before = before.trim_end();
     if let Some(stripped) = before
         .strip_suffix("async")
-        .filter(|stripped| !stripped.ends_with(is_identifier_char))
+        .filter(|stripped| !stripped.ends_with(is_identifier_continue))
     {
         before = stripped.trim_end();
     }
+    is_braced_expression_position(before)
+}
+
+fn closes_class_expression(segment: &str, body_start: usize) -> bool {
+    let Some(offset) = segment[..body_start].rfind("class") else {
+        return false;
+    };
+    let before = &segment[..offset];
+    let class = &segment[offset..];
+    !before.ends_with(is_identifier_continue)
+        && starts_with_keyword(class, "class")
+        && is_braced_expression_position(before.trim_end())
+        && class_body_brace(class) == Some(body_start - offset)
+}
+
+fn is_braced_expression_position(before: &str) -> bool {
     // A `:` is a conditional's (`c ? f : function () {}`), not a case
     // clause's or a label's, whose function is a declaration.
     let conditional_colon = before.ends_with(':')
@@ -5098,12 +5152,37 @@ fn ends_with_function_expression_header(prefix: &str) -> bool {
         || before.ends_with([
             '=', '?', '(', ',', '[', '!', '&', '|', '+', '-', '*', '%', '>', '<',
         ])
-        || (before.ends_with("return")
-            && !before[..before.len() - "return".len()].ends_with(is_identifier_char))
+        || ends_with_expression_keyword(before)
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct StatementTail<'a> {
+    last: Option<&'a str>,
+    braced_expression: bool,
+}
+
+// Logical-line merging only needs the final segment. Keep the same scanner
+// as statement parsing so labels, compound statements and braces agree.
+fn statement_tail(line: &str) -> StatementTail<'_> {
+    let mut last = None;
+    let braced_expression = visit_statement_segments(line, |(_, _, clause)| last = Some(clause));
+    StatementTail {
+        last,
+        braced_expression,
+    }
 }
 
 fn split_statement_segments(line: &str) -> Vec<(usize, usize, &str)> {
     let mut out = Vec::with_capacity(4);
+    visit_statement_segments(line, |segment| out.push(segment));
+    out
+}
+
+fn visit_statement_segments<'a>(
+    line: &'a str,
+    mut visit: impl FnMut((usize, usize, &'a str)),
+) -> bool {
+    let mut braced_expression = false;
     let mut segment_start = 0usize;
     let mut quotes = QuoteState::default();
     let mut paren_depth = 0usize;
@@ -5140,28 +5219,33 @@ fn split_statement_segments(line: &str) -> Vec<(usize, usize, &str)> {
             '}' => {
                 let was_positive = brace_depth > 0;
                 brace_depth = brace_depth.saturating_sub(1);
+                if !was_positive || brace_depth != 0 || paren_depth != 0 || bracket_depth != 0 {
+                    continue;
+                }
                 // An object literal or arrow body inside an unbraced body
                 // (`if (a) o.x = {}; else ...`, `if (a) f = () => {}`)
                 // ends no statement: the `;` after it decides, as it does
                 // for any other expression.
-                let closes_expression_brace = outer_brace_open >= segment_start
-                    && (line[segment_start..outer_brace_open].trim_end().ends_with([
-                        '=', '>', ',', '(', '[', '?', '!', '&', '|', '+', '-', '*', '%',
-                    ]) || ends_with_function_expression_header(
-                        &line[segment_start..outer_brace_open],
-                    ) || ends_with_expression_keyword(&line[segment_start..outer_brace_open]));
+                let prefix = line[segment_start..outer_brace_open].trim_end();
+                let closes_expression_brace = is_braced_expression_position(prefix)
+                    || ends_with_function_expression_header(prefix)
+                    || closes_class_expression(
+                        &line[segment_start..=index],
+                        outer_brace_open - segment_start,
+                    );
+                // A block-bodied arrow is an assignment expression. Unlike
+                // a function expression, it needs parentheses to take a
+                // following argument list or subscript.
+                if index + 1 == line.len() {
+                    braced_expression = closes_expression_brace && !prefix.ends_with("=>");
+                }
                 // A closing brace that returns to brace_depth==0 may
                 // terminate a block-level statement (function decl,
                 // if/else, for, while, etc.).  Only split here when the
                 // CURRENT segment starts with a block keyword so we
                 // don't break function expressions or object literals
                 // embedded in larger expressions.
-                if was_positive
-                    && brace_depth == 0
-                    && paren_depth == 0
-                    && bracket_depth == 0
-                    && !closes_expression_brace
-                {
+                if !closes_expression_brace {
                     let seg = line[segment_start..].trim_start();
                     // A labelled statement (`label: for (..) {..}`) is still a
                     // block-terminated statement, so look past any leading
@@ -5229,7 +5313,7 @@ fn split_statement_segments(line: &str) -> Vec<(usize, usize, &str)> {
                             || (starts_with_keyword(rest, "while")
                                 && do_statement_awaits_while(block_statement));
                         if !rest.is_empty() && !continues {
-                            push_segment(&mut out, line, segment_start, after);
+                            push_segment(&mut visit, line, segment_start, after);
                             segment_start = after;
                         }
                     }
@@ -5258,14 +5342,14 @@ fn split_statement_segments(line: &str) -> Vec<(usize, usize, &str)> {
                 } else {
                     index
                 };
-                push_segment(&mut out, line, segment_start, end);
+                push_segment(&mut visit, line, segment_start, end);
                 segment_start = index.saturating_add(ch.len_utf8());
             }
             _ => {}
         }
     }
-    push_segment(&mut out, line, segment_start, line.len());
-    out
+    push_segment(&mut visit, line, segment_start, line.len());
+    braced_expression
 }
 
 /// Returns true when `text` starts with the keyword `kw` followed by a
@@ -5334,7 +5418,7 @@ fn starts_with_export_block_statement(text: &str) -> bool {
 }
 
 fn push_segment<'a>(
-    out: &mut Vec<(usize, usize, &'a str)>,
+    visit: &mut impl FnMut((usize, usize, &'a str)),
     line: &'a str,
     start: usize,
     end: usize,
@@ -5351,7 +5435,7 @@ fn push_segment<'a>(
         return;
     }
     let trimmed = &line[trimmed_start..trimmed_end];
-    out.push((trimmed_start, trimmed_end, trimmed));
+    visit((trimmed_start, trimmed_end, trimmed));
 }
 
 fn parse_statement(
@@ -8138,11 +8222,26 @@ fn try_parse_arrow_function(
     // (`async => 1`, `asyncValue => 1`), so fall back instead of bailing out.
     let (is_async, rest) = match expr.strip_prefix("async") {
         Some(after_async) if !after_async.starts_with(is_identifier_continue) => {
-            let trimmed = after_async.trim_start_matches([' ', '\t']);
+            let trimmed = after_async.trim_start();
+            let gap = &after_async[..after_async.len() - trimmed.len()];
+            let line_break = gap.contains(is_ecmascript_line_terminator);
+            if line_break
+                && trimmed.starts_with('(')
+                && extract_balanced(trimmed, '(', ')')
+                    .is_some_and(|(_, tail)| tail.trim_start().starts_with("=>"))
+            {
+                return Some(Err(invalid_syntax_error(
+                    "a line break cannot separate async from arrow parameters",
+                    span,
+                    context,
+                )));
+            }
             let consumed_whitespace = trimmed.len() < after_async.len();
             let starts_with_identifier =
                 matches!(trimmed.chars().next(), Some(ch) if is_identifier_start(ch));
-            if trimmed.starts_with('(') || (consumed_whitespace && starts_with_identifier) {
+            if !line_break
+                && (trimmed.starts_with('(') || (consumed_whitespace && starts_with_identifier))
+            {
                 (true, trimmed)
             } else {
                 (false, expr)

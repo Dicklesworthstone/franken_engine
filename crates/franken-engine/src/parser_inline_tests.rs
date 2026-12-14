@@ -8008,6 +8008,73 @@ fn named_import_and_export_lists_take_one_trailing_comma() {
 }
 
 #[test]
+fn merge_logical_lines_only_extends_an_expression_brace() {
+    for (first, continuation) in [
+        (
+            "var result = function f(o) {o.x=1;return o;}",
+            "(new Object()).x",
+        ),
+        ("var result = async function f(x) {return x;}", "(42)"),
+        ("if (x) f = function() {return 1}", "()"),
+        ("var x=1; var f = {a:x}", "['a']"),
+        ("var f = flag ? {} : {x:42}", "['x']"),
+        ("var f = flag ? 0 : function() {return 42}", "()"),
+        (
+            "const C = class C extends Base { static x() {} }",
+            "['x']()",
+        ),
+        ("var f = function() {}", "+ 1"),
+        ("var f = {}", "/2"),
+        ("var o = {π:42}; var value = o", ".π"),
+    ] {
+        let source = format!("{first}\n  {continuation}");
+        let lines = merge_logical_lines(&source);
+        assert_eq!(lines.len(), 1, "{source}");
+        assert_eq!(lines[0].text, format!("{first} {continuation}"));
+        assert_eq!((lines[0].start_line, lines[0].end_line), (1, 2));
+    }
+    for first in [
+        "function f() {}",
+        "async function f() {}",
+        "class C {}",
+        "if (x) {x=2}",
+        "label: { x = 1; }",
+        "var f = function() {};",
+        "var f = x => {return x}",
+        "var async",
+    ] {
+        let source = format!("{first}\n(42)");
+        let lines = merge_logical_lines(&source);
+        assert_eq!(lines.len(), 2, "{source}");
+        assert_eq!(lines[0].text, first);
+        assert_eq!(lines[1].text, "(42)");
+    }
+}
+
+#[test]
+fn merge_logical_lines_preserves_restricted_async_arrow_heads() {
+    for gap in ["\n", "\r", "\r\n", "\u{2028}", "\u{2029}", "/*\n*/"] {
+        for source in [
+            format!("async{gap}(foo) => {{}}"),
+            format!("var f = async{gap}(foo) => 1;"),
+            format!("var f = [async{gap}(foo) => 1];"),
+            format!("function f() {{return async{gap}(foo) => 1;}}"),
+        ] {
+            let error = CanonicalEs2020Parser
+                .parse(source.as_str(), ParseGoal::Script)
+                .expect_err("line break after async");
+            assert_eq!(error.code, ParseErrorCode::InvalidSyntax, "{source:?}");
+        }
+        let call = format!("var value = async{gap}(() => 42);");
+        let tree = parse_script(&call);
+        assert_eq!(tree.body.len(), 1, "{call:?}");
+    }
+    for source in ["var f = async (x) => x;", "var f = async/* */(x) => x;"] {
+        assert_eq!(parse_script(source).body.len(), 1);
+    }
+}
+
+#[test]
 fn merge_logical_lines_continues_after_function_and_class_keywords() {
     // bd-9vouw.212: `function` and `class` still need a name or body; as
     // property names (`o.function`) they end the line. `async` is an ASI

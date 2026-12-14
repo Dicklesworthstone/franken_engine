@@ -12,6 +12,46 @@
 
 use frankenengine_engine::HybridRouter;
 
+#[test]
+fn regexp_constructor_aliases_always_create_a_fresh_matcher() {
+    let source = r#"
+        var R = RegExp, original = /ab/g;
+        original.lastIndex = 3;
+        var bound = R.bind(null, original);
+        console.log(R(original) === original, bound() === original);
+        var reads = 0;
+        Object.defineProperty(original, "constructor", {
+            get: function () { reads++; throw "called"; }
+        });
+        var copies = [new R(original), new bound(), new R(...[original]),
+                      Reflect.construct(R, [original])];
+        for (var copy of copies) {
+            console.log(copy === original, copy.source, copy.flags, copy.lastIndex, copy.test("ab"));
+        }
+        console.log(original.lastIndex, reads);
+        try { R(original) } catch (e) { console.log(e, reads) }
+    "#;
+    let lines: Vec<_> = HybridRouter::default()
+        .eval(source)
+        .expect("construct through the current value")
+        .console_output
+        .into_iter()
+        .map(|entry| entry.message)
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "true true",
+            "false ab g 0 true",
+            "false ab g 0 true",
+            "false ab g 0 true",
+            "false ab g 0 true",
+            "3 0",
+            "called 1",
+        ]
+    );
+}
+
 /// Calls and constructions with a RegExp, a regexp-like object (with and
 /// without a RegExp `constructor`), conversion order and abrupt
 /// conversions, an abrupt @@match getter, invalid flags and patterns, and

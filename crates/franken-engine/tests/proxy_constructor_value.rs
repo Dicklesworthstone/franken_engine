@@ -18,6 +18,30 @@ use frankenengine_engine::parser::{CanonicalEs2020Parser, ParserOptions, ParserS
 /// (name, program, Node v22.2.0 output)
 const CASES: &[(&str, &str, &str)] = &[
     (
+        "explicit_new_target_cannot_supply_a_proxy_prototype",
+        r#"
+        let reads = 0;
+        const Other = new Proxy(function () {}, {get(t, k) {
+            if (k === 'prototype') { reads++; throw 7 }
+            return t[k];
+        }});
+        const target = Object.create({ inherited: 4 });
+        const result = Reflect.construct(Proxy, [target, {}], Other);
+        console.log(result.inherited, reads, Object.getPrototypeOf(result) === Object.getPrototypeOf(target));
+        "#,
+        "4 0 true",
+    ),
+    (
+        "explicit_new_target_validates_arguments_without_getting_prototype",
+        r#"
+        let reads = 0;
+        const Other = new Proxy(function () {}, {get() {reads++; throw 7}});
+        try { Reflect.construct(Proxy, [null, {}], Other) }
+        catch(e) { console.log(e.name, reads) }
+        "#,
+        "TypeError 0",
+    ),
+    (
         "typeof_and_alias",
         r#"const P = Proxy; const p = new P({}, { get: (t, k) => k + '!' }); console.log(typeof Proxy, p.hello, typeof P);"#,
         "function hello! function",

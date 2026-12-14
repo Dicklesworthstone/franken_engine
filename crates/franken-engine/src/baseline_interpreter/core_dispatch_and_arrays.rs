@@ -17667,6 +17667,14 @@ impl InterpreterCore {
                                 )?;
                                 self.dispatch_builtin_hostcall("builtin:Date", args, Some(module))?
                             }
+                            // Calling RegExp(re) may return its argument.
+                            // Construction through a saved, bound or spread
+                            // value always creates a distinct matcher.
+                            Some("RegExp") => self.dispatch_builtin_hostcall(
+                                "builtin:RegExp",
+                                args,
+                                Some(module),
+                            )?,
                             Some(name) if Self::buffer_family_constructor(name) => self
                                 .dispatch_builtin_hostcall(
                                     &format!("builtin:{name}"),

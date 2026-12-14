@@ -9488,6 +9488,12 @@ impl InterpreterCore {
         if matches!(standard_name, Some("Crypto" | "SubtleCrypto" | "CryptoKey")) {
             return Err(self.throw_js_error("TypeError", "Illegal constructor".to_string()));
         }
+        // ProxyCreate returns an exotic object whose prototype is forwarded
+        // to the target. An explicit new.target is validated by the caller,
+        // but its prototype must never be read or installed on the proxy.
+        if standard_name == Some("Proxy") {
+            return self.dispatch_builtin_hostcall("builtin:Proxy", args, Some(module));
+        }
         if let Some(name @ ("Symbol" | "BigInt")) = standard_name {
             return Err(InterpreterError::TypeError {
                 expected: "constructor".to_string(),

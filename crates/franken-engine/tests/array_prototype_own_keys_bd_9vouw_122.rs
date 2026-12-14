@@ -92,6 +92,46 @@ fn array_prototype_own_keys_match_node() {
 }
 
 #[test]
+fn fresh_arrays_own_length_before_the_first_element() {
+    let output = console_output(
+        r#""use strict";
+const p = Array.prototype;
+p.length = 7;
+Object.freeze(p);
+const [first, ...rest] = new Set();
+for (const a of [[], [...new Set()], rest, [,,], [4, 5]]) {
+  const d = Object.getOwnPropertyDescriptor(a, "length");
+  console.log(d.value, d.writable, d.enumerable, d.configurable, a.push(9), a.join("-"));
+}
+console.log(p.length, Reflect.set(p, "length", 0));"#,
+    )
+    .expect("an inherited fixed length cannot prevent initialization");
+    assert_eq!(
+        output,
+        "0 true false false 1 9\n0 true false false 1 9\n0 true false false 1 9\n\
+         2 true false false 3 --9\n2 true false false 3 4-5-9\n7 false"
+    );
+}
+
+#[test]
+fn fresh_array_length_shadows_an_inherited_setter() {
+    let output = console_output(
+        r#"let calls = 0;
+Object.defineProperty(Object.prototype, "length", {
+  set() { ++calls; }, configurable: true
+});
+const empty = [];
+const spread = [...new Set()];
+const ordinary = {};
+ordinary.length = 12;
+delete Object.prototype.length;
+console.log(calls, Object.hasOwn(empty, "length"), empty.length, spread.length, Object.hasOwn(ordinary, "length"));"#,
+    )
+    .expect("the inherited setter still runs on ordinary objects");
+    assert_eq!(output, "1 true 0 0 false");
+}
+
+#[test]
 fn array_prototype_index_definitions_and_fixed_length() {
     let output = console_output(
         r#"const p = Array.prototype;

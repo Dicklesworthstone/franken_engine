@@ -11308,6 +11308,47 @@ fn alloc_object_and_heap_size() {
 }
 
 #[test]
+fn fresh_array_length_selection_stops_before_prototype_and_charges_one_visit() {
+    let mut core = quickjs_test_core();
+    let parent = core.alloc_object_with_prototype(None).unwrap();
+    core.set_object_property(parent, "length".to_owned(), Value::Int(7))
+        .unwrap();
+    core.set_own_property_label(parent, "length", &Label::Secret)
+        .unwrap();
+    let array = core.alloc_array_with_prototype(Some(parent)).unwrap();
+    let plain = core.alloc_object_with_prototype(Some(parent)).unwrap();
+    let key = RuntimePropertyKey::String(JsString::from("length"));
+    assert!(
+        !core.heap[array.0 as usize]
+            .properties
+            .contains_key("length")
+    );
+    assert_eq!(core.runtime_property_label(array, &key), Label::Public);
+    assert_eq!(core.runtime_property_label(plain, &key), Label::Secret);
+
+    core.active_inline_callback_context_label = Some(Label::Public);
+    let start = core.instructions_executed;
+    core.config.instruction_budget = start + 1;
+    core.reflect_observe_selected_property(array, &key).unwrap();
+    assert_eq!(core.instructions_executed, start + 1);
+    assert_eq!(
+        core.active_inline_callback_context_label,
+        Some(Label::Public)
+    );
+    core.config.instruction_budget = start + 3;
+    core.reflect_observe_selected_property(plain, &key).unwrap();
+    assert_eq!(core.instructions_executed, start + 3);
+    assert_eq!(
+        core.active_inline_callback_context_label,
+        Some(Label::Secret)
+    );
+    assert_eq!(
+        core.estimated_memory_bytes(),
+        core.recompute_estimated_memory_bytes()
+    );
+}
+
+#[test]
 fn alloc_object_with_prototype_respects_heap_budget() {
     let mut config = test_quickjs_config();
     config.max_heap_objects = 2;

@@ -13157,7 +13157,13 @@ impl HeapObject {
 
     fn contains_own_runtime_property(&self, key: &RuntimePropertyKey) -> bool {
         match key {
-            RuntimePropertyKey::String(key) => self.properties.contains_exact_key(key),
+            // NewArray owns its length from creation. The first element or
+            // explicit length store materializes the slot. Neither [[Set]]
+            // nor its label walk may consult an ancestor in that interval.
+            RuntimePropertyKey::String(key) => {
+                (self.is_array && key.as_str() == Some("length"))
+                    || self.properties.contains_exact_key(key)
+            }
             RuntimePropertyKey::Symbol(symbol) => self
                 .properties
                 .baseline_symbol_property(core_symbol_id(*symbol))

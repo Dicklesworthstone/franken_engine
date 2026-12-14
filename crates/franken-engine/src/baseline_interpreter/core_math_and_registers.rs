@@ -15269,13 +15269,14 @@ impl InterpreterCore {
         object_id: ObjectId,
         key: &RuntimePropertyKey,
     ) -> Result<bool, InterpreterError> {
-        if self.heap.get(object_id.0 as usize).is_none_or(|object| {
-            object.contains_own_runtime_property(key)
-                || (object.is_array && key.as_str() == Some("length"))
-        }) || !self
-            .builtin_prototypes
-            .values()
-            .any(|prototype| *prototype == object_id)
+        if self
+            .heap
+            .get(object_id.0 as usize)
+            .is_none_or(|object| object.contains_own_runtime_property(key))
+            || !self
+                .builtin_prototypes
+                .values()
+                .any(|prototype| *prototype == object_id)
         {
             return Ok(false);
         }

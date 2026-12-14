@@ -16,6 +16,26 @@ fn nested_function_name_writes_follow_the_writer_and_preserve_local_shadowing() 
     for (source, expected) in [
         (
             r#"
+let effects = 0;
+const fn = function f() {
+    const read = () => f;
+    const direct = () => f = ++effects;
+    const destructure = () => ([f] = [++effects])[0];
+    const nested = (() => () => f &&= (effects++, 17))();
+    const strict = () => {
+        "use strict";
+        try { f = ++effects; } catch (e) { return e.name; }
+    };
+    return [read, direct, destructure, nested, strict, () => f++];
+};
+const [read, direct, destructure, nested, strict, update] = fn();
+console.log(direct(), destructure(), nested(), strict(), Number.isNaN(update()),
+            effects, read() === fn);
+"#,
+            "1 2 17 TypeError true 4 true",
+        ),
+        (
+            r#"
 "use strict";
 var f = "outside";
 var first, second, before, after;

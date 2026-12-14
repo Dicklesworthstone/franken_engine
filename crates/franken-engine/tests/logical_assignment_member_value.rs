@@ -11,6 +11,28 @@
 use frankenengine_engine::HybridRouter;
 
 #[test]
+fn logical_assignment_reads_a_dynamic_accessor_once_and_returns_the_selected_operand() {
+    let source = r#"
+let reads = 0, writes = 0, effects = 0;
+let stored = 1;
+Object.defineProperty(globalThis, "field", {
+    configurable: true,
+    get() { ++reads; return stored; },
+    set(v) { ++writes; stored = v + 10; }
+});
+const first = (field &&= ++effects);
+const second = (() => field ||= ++effects)();
+stored = null;
+function fill() { return field ??= ++effects; }
+const third = fill();
+const fourth = fill();
+[first, second, third, fourth, reads, writes, effects].join(" ");
+"#;
+    let value = HybridRouter::default().eval(source).unwrap().value;
+    assert_eq!(value, "1 11 2 12 4 2 2");
+}
+
+#[test]
 fn member_logical_assignment_yields_the_current_or_assigned_value() {
     let source = "const out = [];\n\
                   const o = {k: [1], z: 0, n: 3, u: undefined};\n\

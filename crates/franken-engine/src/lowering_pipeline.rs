@@ -14000,7 +14000,11 @@ fn lower_ir2_to_ir3_with_input_hash_and_fixpoint(
                     // the assignment (`f = 1`, `f += 1`, `f++`) evaluates as
                     // usual and its store is ignored, as in the StoreBinding
                     // arm (bd-9vouw.331).
-                    let ignored_self_name_store = fn_sloppy && is_function_self(binding_id);
+                    // The assignment carries the strictness at the source
+                    // reference. An arrow has no own sloppy arguments or
+                    // caller metadata, but its writes can still be sloppy.
+                    let ignored_self_name_store =
+                        !strict.unwrap_or(!fn_sloppy) && is_function_self(binding_id);
                     if let Some(name) = fv_id_to_name
                         .get(binding_id)
                         .or_else(|| runtime_local_id_to_name.get(binding_id))
@@ -19628,11 +19632,18 @@ fn lower_expression_to_ir1_inner(
                     | AssignmentOperator::LogicalOrAssign
                     | AssignmentOperator::NullishCoalescingAssign => {
                         let end_label = alloc_label(label_counter);
-                        // A global accessor may return a different value on
-                        // each Get, and its setter need not store the RHS.
-                        // Preserve the expression result instead of re-reading
-                        // the property at the control-flow join.
-                        let result_binding = if is_script_global_binding(binding_lookup, name) {
+                        // A dynamic name can resolve to an accessor even
+                        // without a global declaration. A sloppy assignment to
+                        // a function's own name also returns its RHS without
+                        // storing it. That binding is always truthy and only
+                        // &&= can reach the write. Keep the result across the
+                        // branch in these cases so GetValue runs exactly once.
+                        let may_ignore_write = *operator == AssignmentOperator::LogicalAndAssign
+                            && *assignment_strictness != AssignmentStrictness::Strict;
+                        let result_binding = if resolved_binding_id.is_none()
+                            || may_ignore_write
+                            || is_script_global_binding(binding_lookup, name)
+                        {
                             Some(alloc_internal_binding(
                                 bindings,
                                 binding_lookup,
@@ -19716,14 +19727,11 @@ fn lower_expression_to_ir1_inner(
                         }
                         ops.push(Ir1Op::Pop);
                         ops.push(Ir1Op::Label { id: end_label });
-                        if let Some(binding_id) = result_binding.or(resolved_binding_id) {
-                            ops.push(Ir1Op::LoadBinding { binding_id });
-                        } else {
-                            ops.push(Ir1Op::LoadName {
-                                name: name.clone(),
-                                allow_missing: false,
-                            });
-                        }
+                        ops.push(Ir1Op::LoadBinding {
+                            binding_id: result_binding
+                                .or(resolved_binding_id)
+                                .expect("dynamic logical assignment retains its result"),
+                        });
                         return Ok(());
                     }
                     _ => {}

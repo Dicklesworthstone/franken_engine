@@ -19,8 +19,7 @@
 //!
 //! No-claim: UAX #29 without locale tailoring. Word segmentation of
 //! Han/Kana/Thai/Lao/Khmer/Myanmar text is refused (ICU uses dictionaries).
-//! RGI_Emoji accepts any regional-indicator pair and any ZWJ sequence of
-//! emoji elements.
+//! RGI_Emoji uses the Unicode 17 list of complete sequences.
 
 use frankenengine_engine::HybridRouter;
 

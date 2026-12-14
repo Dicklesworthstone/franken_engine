@@ -35,6 +35,8 @@ use std::borrow::Cow;
 
 use super::regexp_input::encode_code_unit;
 
+mod emoji_sequences;
+use emoji_sequences::Families;
 mod unicode_property;
 pub(super) use unicode_property::{UnicodeProperty, unicode_case_equivalents};
 
@@ -49,9 +51,6 @@ const NEVER: &str = r"[^\s\S]";
 const ANY: &str = r"[\s\S]";
 const HIGH_SURROGATES: (u32, u32) = (0xD800, 0xDBFF);
 const LOW_SURROGATES: (u32, u32) = (0xDC00, 0xDFFF);
-const BASIC_EMOJI_PROPERTY: &str = "Basic_Emoji";
-const BASIC_EMOJI_SCALARS: &str = r"[\p{Emoji_Presentation}--\p{Regional_Indicator}]";
-const BASIC_EMOJI_VARIATION_BASES: &str = r"[\p{Emoji}--\p{Emoji_Presentation}--[#*0-9]]";
 
 /// Rewrite a JavaScript pattern with `flags` into `regex` syntax. Patterns
 /// with nothing to rewrite are returned as they are.
@@ -520,9 +519,9 @@ impl Translator {
                 let string_property = (self.unicode_sets && escaped == 'p')
                     .then(|| text.get(3..text.len().saturating_sub(1)))
                     .flatten()
-                    .and_then(string_property_pattern);
-                if let Some(pattern) = string_property {
-                    self.out.push_str(&pattern);
+                    .and_then(Families::named);
+                if let Some(property) = string_property {
+                    self.emit_class_set(property.class());
                 } else {
                     let (class, surrogates) = self.property_class(text);
                     if self.wtf8 {
@@ -939,25 +938,19 @@ impl Translator {
         }
     }
 
-    /// Whether the `v` class at the cursor holds a string: a `\q{..}` or
-    /// one of the properties of strings this evaluator enumerates exactly.
-    /// Other string properties keep the pass-through, which `regex` rejects
-    /// as before; their outside-class approximations are not set operands.
+    /// String disjunctions and finite properties need class set algebra.
     fn class_has_strings(&self) -> bool {
         let end = self.index + class_len(&self.chars, self.index, true);
         let mut index = self.index;
-        let mut found = false;
         while index + 1 < end {
             if self.chars[index] == '\\' {
                 let rest = &self.chars[index + 1..end];
                 if rest.starts_with(&['q', '{']) {
-                    found = true;
+                    return true;
                 } else if rest.starts_with(&['p', '{']) {
                     let body: String = rest[2..].iter().take_while(|&&c| c != '}').collect();
-                    if body == KEYCAP_PROPERTY || body == BASIC_EMOJI_PROPERTY {
-                        found = true;
-                    } else if STRING_PROPERTY_NAMES.binary_search(&body.as_str()).is_ok() {
-                        return false;
+                    if Families::named(&body).is_some() {
+                        return true;
                     }
                 }
                 index += 2;
@@ -965,7 +958,7 @@ impl Translator {
                 index += 1;
             }
         }
-        found
+        false
     }
 
     /// ES2024 22.2.2 ClassSetExpression with strings: a union, an
@@ -998,7 +991,7 @@ impl Translator {
                 let mut expression = String::from("[");
                 expression.push_str(&value.chars);
                 while self.peek(0).is_some_and(|c| c != ']') {
-                    let other = if operator.is_empty() {
+                    let mut other = if operator.is_empty() {
                         self.class_set_union_item(depth)?
                     } else {
                         if !self.chars[self.index..].starts_with(if operator == "&&" {
@@ -1013,6 +1006,14 @@ impl Translator {
                     };
                     expression.push_str(operator);
                     expression.push_str(&other.chars);
+                    // Complete properties are disjoint families. An explicit
+                    // string could belong to any family, so in that case use
+                    // the same folded word representation for both operands.
+                    if !value.strings.is_empty() || !other.strings.is_empty() {
+                        value.expand_emoji(self.ignore_case);
+                        other.expand_emoji(self.ignore_case);
+                    }
+                    value.emoji.combine(other.emoji, operator);
                     match operator {
                         "&&" => {
                             value.surrogates = value.surrogates.intersect(&other.surrogates);
@@ -1042,7 +1043,7 @@ impl Translator {
         }
         self.index += 1;
         if negated {
-            if !value.strings.is_empty() {
+            if !value.strings.is_empty() || !value.emoji.is_empty() {
                 return None;
             }
             value.chars = if value.chars == NEVER {
@@ -1143,14 +1144,6 @@ impl Translator {
                     }
                 }
             }
-            ('\\', Some('p')) if self.chars[self.index..].starts_with(&KEYCAP_ESCAPE) => {
-                self.index += KEYCAP_ESCAPE.len();
-                let mut value = ClassSetValue::empty();
-                for key in ['#', '*', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9'] {
-                    value.strings.insert(vec![u32::from(key), 0xFE0F, 0x20E3]);
-                }
-                Some(value)
-            }
             ('\\', Some(escaped))
                 if class_escape_body(escaped).is_some() || matches!(escaped, 'p' | 'P') =>
             {
@@ -1159,13 +1152,11 @@ impl Translator {
                         .iter()
                         .take_while(|&&c| c != '}')
                         .collect();
-                    if body == BASIC_EMOJI_PROPERTY && self.peek(body.len() + 3) == Some('}') {
-                        let value = basic_emoji_class_set()?;
+                    if let Some(property) = Families::named(&body)
+                        && self.peek(body.len() + 3) == Some('}')
+                    {
                         self.index += body.len() + 4;
-                        return Some(value);
-                    }
-                    if STRING_PROPERTY_NAMES.binary_search(&body.as_str()).is_ok() {
-                        return None;
+                        return Some(property.class());
                     }
                 }
                 match self.class_escape() {
@@ -1184,6 +1175,7 @@ impl Translator {
                             } else {
                                 SurrogateSet::empty()
                             },
+                            emoji: Families::default(),
                             strings: std::collections::BTreeSet::new(),
                         })
                     }
@@ -1216,6 +1208,23 @@ impl Translator {
     /// class's strings by descending length), then its characters, then the
     /// empty string if it holds one.
     fn emit_class_set(&mut self, value: ClassSetValue) {
+        if !value.emoji.is_empty() {
+            debug_assert!(value.strings.is_empty());
+            self.out.push_str("(?:");
+            self.out.push_str(value.emoji.alternatives());
+            if value.chars != NEVER {
+                self.out.push('|');
+                self.out.push_str(&value.chars);
+            }
+            if self.wtf8
+                && let Some(surr) = value.surrogates.to_wtf8_regex()
+            {
+                self.out.push('|');
+                self.out.push_str(&surr);
+            }
+            self.out.push(')');
+            return;
+        }
         if value.strings.is_empty() && (!self.wtf8 || value.surrogates.is_empty()) {
             self.out.push_str(&value.chars);
             return;
@@ -1261,23 +1270,15 @@ impl Translator {
         }
         if alternatives.is_empty() {
             self.out.push_str(NEVER);
-        } else if alternatives.len() == 1 {
-            self.out.push_str(&alternatives[0]);
         } else {
+            // A quantifier must bind to the entire string even when a
+            // subtraction or intersection left just one alternative.
             self.out.push_str("(?:");
             self.out.push_str(&alternatives.join("|"));
             self.out.push(')');
         }
     }
 }
-
-/// `\p{Emoji_Keycap_Sequence}`: `[#*0-9]` U+FE0F U+20E3, the property of
-/// strings the `v` class evaluator enumerates.
-const KEYCAP_PROPERTY: &str = "Emoji_Keycap_Sequence";
-const KEYCAP_ESCAPE: [char; 25] = [
-    '\\', 'p', '{', 'E', 'm', 'o', 'j', 'i', '_', 'K', 'e', 'y', 'c', 'a', 'p', '_', 'S', 'e', 'q',
-    'u', 'e', 'n', 'c', 'e', '}',
-];
 
 /// The value of a `v` class with strings (bd-9vouw.355): its single
 /// characters as a bracketed `regex` class (NEVER when it has none) and its
@@ -1288,6 +1289,7 @@ const KEYCAP_ESCAPE: [char; 25] = [
 struct ClassSetValue {
     chars: String,
     surrogates: SurrogateSet,
+    emoji: Families,
     strings: std::collections::BTreeSet<Vec<u32>>,
 }
 
@@ -1300,6 +1302,7 @@ impl ClassSetValue {
         Self {
             chars,
             surrogates: SurrogateSet::empty(),
+            emoji: Families::default(),
             strings: std::collections::BTreeSet::new(),
         }
     }
@@ -1327,41 +1330,6 @@ impl ClassSetValue {
             self.strings.insert(string);
         }
     }
-}
-
-/// The Basic_Emoji set (UTS #51 ED-20) consists of ordinary emoji scalars
-/// plus emoji presentation sequences ending in VS16. Keep the latter as
-/// complete strings so intersection and subtraction never confuse a sequence
-/// with its first code point. The existing regex-syntax Unicode tables supply
-/// the finite set of variation bases, keeping both regex routes on the same
-/// Unicode version without adding a second data table or enumerating all
-/// Unicode code points for each guest pattern.
-fn basic_emoji_class_set() -> Option<ClassSetValue> {
-    use regex_syntax::hir::{Class, HirKind};
-
-    static VARIATION_BASES: std::sync::OnceLock<Option<Box<[u32]>>> = std::sync::OnceLock::new();
-    let bases = VARIATION_BASES
-        .get_or_init(|| {
-            let parsed = regex_syntax::Parser::new()
-                .parse(BASIC_EMOJI_VARIATION_BASES)
-                .ok()?;
-            let HirKind::Class(Class::Unicode(class)) = parsed.kind() else {
-                return None;
-            };
-            Some(
-                class
-                    .ranges()
-                    .iter()
-                    .flat_map(|range| u32::from(range.start())..=u32::from(range.end()))
-                    .collect(),
-            )
-        })
-        .as_deref()?;
-    let mut value = ClassSetValue::chars(BASIC_EMOJI_SCALARS.to_string());
-    value
-        .strings
-        .extend(bases.iter().map(|&base| vec![base, 0xFE0F]));
-    Some(value)
 }
 
 /// The class body for `\d`/`\w`/`\s` and their negations.
@@ -2630,36 +2598,6 @@ pub(super) fn unicode_property_escape_error(pattern: &str, flags: &str) -> Optio
     None
 }
 
-/// A property of strings (ES2024 22.2.2.9: `\p{RGI_Emoji}` with the `v`
-/// flag, outside a class) as a `regex` group over the Unicode emoji
-/// properties (bd-9vouw.247). string-width 8.3 tests every grapheme with
-/// `/^\p{RGI_Emoji}$/v`, and both RegExp routes rejected the escape, so it
-/// failed to load. The groups follow the UTS #51 sequence grammar that the
-/// RGI lists instantiate, longest kind first so a match takes the whole
-/// sequence. No-claim: a flag is any pair of regional indicators and a ZWJ
-/// sequence any emoji elements joined by U+200D, a superset of the RGI
-/// lists (the three RGI tag sequences are exact); `\p{RGI_Emoji}` inside a
-/// class is not supported.
-fn string_property_pattern(body: &str) -> Option<String> {
-    const KEYCAP: &str = r"[#*0-9]\x{FE0F}\x{20E3}";
-    const FLAG: &str = r"\p{Regional_Indicator}\p{Regional_Indicator}";
-    const TAG: &str = r"\x{1F3F4}\x{E0067}\x{E0062}(?:\x{E0065}\x{E006E}\x{E0067}|\x{E0073}\x{E0063}\x{E0074}|\x{E0077}\x{E006C}\x{E0073})\x{E007F}";
-    const MODIFIER: &str = r"\p{Emoji_Modifier_Base}\p{Emoji_Modifier}";
-    const ELEMENT: &str = r"(?:\p{Emoji_Modifier_Base}\p{Emoji_Modifier}|[\p{Extended_Pictographic}\p{Emoji_Presentation}]\x{FE0F}?)";
-    let basic = || format!(r"(?:{BASIC_EMOJI_SCALARS}|{BASIC_EMOJI_VARIATION_BASES}\x{{FE0F}})");
-    let zwj = format!(r"{ELEMENT}(?:\x{{200D}}{ELEMENT})+");
-    Some(match body {
-        BASIC_EMOJI_PROPERTY => basic(),
-        "Emoji_Keycap_Sequence" => format!("(?:{KEYCAP})"),
-        "RGI_Emoji_Flag_Sequence" => format!("(?:{FLAG})"),
-        "RGI_Emoji_Modifier_Sequence" => format!("(?:{MODIFIER})"),
-        "RGI_Emoji_Tag_Sequence" => format!("(?:{TAG})"),
-        "RGI_Emoji_ZWJ_Sequence" => format!("(?:{zwj})"),
-        "RGI_Emoji" => format!("(?:{zwj}|{TAG}|{FLAG}|{MODIFIER}|{KEYCAP}|{})", basic()),
-        _ => return None,
-    })
-}
-
 fn valid_property_escape(body: &str, negated: bool, unicode_sets: bool) -> bool {
     match body.split_once('=') {
         Some(("General_Category" | "gc", value)) => {
@@ -3130,6 +3068,99 @@ mod tests {
             ("(?<=a)b*", ""),
         ] {
             assert!(!has_nested_quantifier(pattern, flags), "/{pattern}/{flags}");
+        }
+    }
+
+    #[test]
+    fn emoji_sequences_match_the_unicode_17_lists_in_both_carriers() {
+        use regex_syntax::hir::{Class, HirKind};
+        use sha2::{Digest, Sha256};
+        use std::collections::BTreeSet;
+
+        // Independent source digests from Unicode's emoji-sequences.txt and
+        // emoji-zwj-sequences.txt. Expand each range, sort by code point,
+        // and hash the UTF-8 members with an LF after each one.
+        let lists = [
+            (
+                "Basic_Emoji",
+                1400,
+                "08e4f9e1f9774bf6b4f85bd9d6b33654db78f00a44d42f60f19a69a00238e9fc",
+            ),
+            (
+                "Emoji_Keycap_Sequence",
+                12,
+                "c27066a886d846db0cc459653a1bc86f3d24c5cebcb4da8cf5955792ec643ff9",
+            ),
+            (
+                "RGI_Emoji",
+                3953,
+                "4de53e20835fbddbbd367f83c0bc9f558f190e571b0db7e7c1b46009898744b5",
+            ),
+            (
+                "RGI_Emoji_Flag_Sequence",
+                259,
+                "5c338ce1d85df55185ef3d5a47b4a50777effe15d7b115299e614ac719194d28",
+            ),
+            (
+                "RGI_Emoji_Modifier_Sequence",
+                665,
+                "ddf00b9c84f22559e15700df5e79149e5f221eebf214722b9c9e6f029ceab827",
+            ),
+            (
+                "RGI_Emoji_Tag_Sequence",
+                3,
+                "4da35614ceb1cd9c073dd04b619102c5c08220cc5e861f0d728621d93351c5fe",
+            ),
+            (
+                "RGI_Emoji_ZWJ_Sequence",
+                1614,
+                "eb82d45bf61f031a63be2b1075e698b72b5d59d1b8e1c38dbac49cf73f4aea92",
+            ),
+        ];
+        assert_eq!(
+            lists.map(|(name, _, _)| name).as_slice(),
+            STRING_PROPERTY_NAMES
+        );
+        for (name, count, sha) in lists {
+            let mut value = super::Families::named(name).unwrap().class();
+            value.expand_emoji(false);
+            let mut members = BTreeSet::new();
+            for word in value.strings {
+                let word: String = word
+                    .into_iter()
+                    .map(|p| char::from_u32(p).unwrap())
+                    .collect();
+                assert!(members.insert(word));
+            }
+            if value.chars != super::NEVER {
+                let hir = regex_syntax::Parser::new().parse(&value.chars).unwrap();
+                let class = match hir.kind() {
+                    HirKind::Class(Class::Unicode(class)) => Some(class),
+                    _ => None,
+                }
+                .expect("expected an emoji scalar class");
+                for range in class.ranges() {
+                    for c in range.start()..=range.end() {
+                        assert!(members.insert(c.to_string()));
+                    }
+                }
+            }
+            assert_eq!(members.len(), count, "{name}");
+            let pattern = format!(r"^\p{{{name}}}$");
+            let scalar = rust_with(&pattern, "v");
+            let bytes = wtf8_regex(&format!(r"^[\p{{{name}}}]$"), "v");
+            let mut digest = Sha256::new();
+            for member in members {
+                digest.update(member.as_bytes());
+                digest.update(b"\n");
+                assert!(scalar.is_match(&member), "{name} {member:?}");
+                assert!(bytes.is_match(member.as_bytes()), "{name} {member:?}");
+            }
+            assert_eq!(hex::encode(digest.finalize()), sha, "{name}");
+            for bad in ["🇦🇦", "😀‍😀", "😀️", "a", "", "👍🏿🏿"] {
+                assert!(!scalar.is_match(bad), "{name} {bad:?}");
+                assert!(!bytes.is_match(bad.as_bytes()), "{name} {bad:?}");
+            }
         }
     }
 

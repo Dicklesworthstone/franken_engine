@@ -10575,51 +10575,58 @@ impl Heap {
             return Err(value);
         }
         let before = slot.object.properties.estimated_bytes();
-        if let Some(existing_slot) = slot.object.properties.ordinary_slot_of(&key) {
-            if let Err(v) = slot
-                .object
-                .properties
-                .overwrite_ordinary_slot_value(existing_slot, value)
+        let properties = &mut slot.object.properties;
+        let flags = dense_elems::SHAPE_FLAG_DEFAULT_DATA;
+        // An edge learned while parsing a previous row proves absence
+        // without searching this row's prefix. Match the descriptor too,
+        // since a table reset can assign an old ID to another layout.
+        let extension = properties.shape_descriptor().and_then(|current| {
+            let parent = slot.shape_id.get();
+            if !shape_table
+                .descriptor(parent)
+                .is_some_and(|descriptor| Arc::ptr_eq(current, descriptor))
             {
-                slot.object.properties.insert(key.into_owned(), v);
+                slot.shape_id.set(shape_ic::SHAPE_ID_UNVERIFIED);
+                return None;
+            }
+            shape_table.cached_extension(parent, &key, flags)
+        });
+        if extension.is_none()
+            && let Some(existing_slot) = properties.ordinary_slot_of(&key)
+        {
+            if let Err(v) = properties.overwrite_ordinary_slot_value(existing_slot, value) {
+                properties.insert(key.into_owned(), v);
                 slot.shape_id.set(shape_ic::SHAPE_ID_UNVERIFIED);
             }
-        } else if canonical_array_index(&key).is_none()
-            && (slot.object.properties.is_plain_empty() || slot.object.properties.is_shaped())
-        {
-            let cur_shape = if slot.shape_id.get() != shape_ic::SHAPE_ID_UNVERIFIED {
-                slot.shape_id.get()
-            } else if slot.object.properties.is_plain_empty() {
+        } else if let Some((to_id, to_desc, expected_slot)) = extension.or_else(|| {
+            if canonical_array_index(&key).is_some()
+                || !(properties.is_plain_empty() || properties.is_shaped())
+            {
+                return None;
+            }
+            let parent = slot.shape_id.get();
+            let cur_shape = if parent != shape_ic::SHAPE_ID_UNVERIFIED {
+                parent
+            } else if properties.is_plain_empty() {
                 shape_table.empty_plain_shape_id()
             } else {
-                shape_ic::SHAPE_ID_UNVERIFIED
+                return None;
             };
-            if let Some((to_id, to_desc, expected_slot)) = shape_table.transition_add_property(
-                cur_shape,
-                &key,
-                dense_elems::SHAPE_FLAG_DEFAULT_DATA,
-            ) {
-                match slot.object.properties.push_shaped_slot(to_desc, value) {
-                    Ok(actual_slot) if actual_slot == expected_slot => {
-                        slot.shape_id.set(to_id);
-                    }
-                    Ok(_) => {
-                        slot.shape_id.set(shape_ic::SHAPE_ID_UNVERIFIED);
-                    }
-                    Err(v) => {
-                        slot.object.properties.insert(key.into_owned(), v);
-                        slot.shape_id.set(shape_ic::SHAPE_ID_UNVERIFIED);
-                    }
+            shape_table.transition_add_property(cur_shape, &key, flags)
+        }) {
+            match properties.push_shaped_slot(to_desc, value) {
+                Ok(actual_slot) if actual_slot == expected_slot => slot.shape_id.set(to_id),
+                Ok(_) => slot.shape_id.set(shape_ic::SHAPE_ID_UNVERIFIED),
+                Err(v) => {
+                    properties.insert(key.into_owned(), v);
+                    slot.shape_id.set(shape_ic::SHAPE_ID_UNVERIFIED);
                 }
-            } else {
-                slot.object.properties.insert(key.into_owned(), value);
-                slot.shape_id.set(shape_ic::SHAPE_ID_UNVERIFIED);
             }
         } else {
-            slot.object.properties.insert(key.into_owned(), value);
+            properties.insert(key.into_owned(), value);
             slot.shape_id.set(shape_ic::SHAPE_ID_UNVERIFIED);
         }
-        let after = slot.object.properties.estimated_bytes();
+        let after = properties.estimated_bytes();
         if before != after && !slot.dirty.get() {
             let slot_bytes = slot
                 .measured_bytes

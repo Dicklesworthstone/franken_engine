@@ -712,17 +712,118 @@ mod tests {
         }
     }
 
-    #[test]
-    fn ascii_member_keys_survive_nested_frames_duplicate_writes_and_index_fallback() {
+    fn ascii_parser(trace: &'static str) -> (InterpreterCore, ObjectId, ObjectId) {
         let mut config = InterpreterConfig::quickjs_defaults();
         config.granted_capabilities.extend([
             RuntimeCapability::Builtin,
             RuntimeCapability::VmDispatch,
             RuntimeCapability::HeapAllocate,
         ]);
-        let mut core = InterpreterCore::new(config, "nested-member-keys");
+        let mut core = InterpreterCore::new(config, trace);
         let object = core.ensure_builtin_prototype("Object").unwrap();
         let array = core.ensure_builtin_prototype("Array").unwrap();
+        (core, object, array)
+    }
+
+    #[test]
+    fn ascii_member_keys_follow_wide_branches_and_preserve_duplicate_slots() {
+        let (mut core, object, array) = ascii_parser("wide-branch-members");
+        let prefix = (0..78)
+            .map(|i| format!(r#""col{i}":{i}"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut shapes = Vec::new();
+        let mut charges = Vec::new();
+        for (i, branch) in ["left", "right", "left", "right"].iter().enumerate() {
+            let input = format!(
+                r#"{{{prefix},"{branch}":true,"col8":"a longer value","col8":{i},"01":0}}"#
+            );
+            let before = core.instructions_executed;
+            let Some(Value::Object(id)) = core
+                .try_json_parse_ascii_document(&input, Some((object, array)))
+                .unwrap()
+            else {
+                panic!("expected direct ASCII parse");
+            };
+            charges.push(core.instructions_executed - before);
+            let props = &core.heap[id.0 as usize].properties;
+            let shape = props.shape_descriptor().unwrap();
+            assert_eq!(shape.len(), 80);
+            for col in 0..78 {
+                assert_eq!(shape.key_at(col), Some(format!("col{col}").as_str()));
+                let expected = if col == 8 { i } else { col };
+                assert_eq!(
+                    props.get_ordinary_slot_value(col),
+                    Some(Value::Int(expected as i64))
+                );
+            }
+            assert_eq!(shape.key_at(78), Some(*branch));
+            assert_eq!(shape.key_at(79), Some("01"));
+            assert_eq!(props.get_value(branch), Some(Value::Bool(true)));
+            shapes.push(std::sync::Arc::clone(shape));
+            assert_eq!(core.json_parse_temporary_bytes, 0);
+            assert_eq!(
+                core.estimated_memory_bytes(),
+                core.recompute_estimated_memory_bytes()
+            );
+        }
+        assert!(std::sync::Arc::ptr_eq(&shapes[0], &shapes[2]));
+        assert!(std::sync::Arc::ptr_eq(&shapes[1], &shapes[3]));
+        assert!(!std::sync::Arc::ptr_eq(&shapes[0], &shapes[1]));
+        assert_eq!(charges[..2], charges[2..]);
+    }
+
+    #[test]
+    fn ascii_member_key_extension_rejects_recycled_shape_ids() {
+        let (mut core, object, array) = ascii_parser("stale-member-id");
+        let Some(Value::Object(id)) = core
+            .try_json_parse_ascii_document(r#"{"live":11}"#, Some((object, array)))
+            .unwrap()
+        else {
+            panic!("expected a plain object");
+        };
+        let index = id.0 as usize;
+        // Simulate an ID reused for a different one-field layout. Both
+        // the cached and cold paths would accept its width alone.
+        core.shape_table.clear();
+        let root = core.shape_table.empty_plain_shape_id();
+        let flags = dense_elems::SHAPE_FLAG_DEFAULT_DATA;
+        let (stale, _, _) = core
+            .shape_table
+            .transition_add_property(root, "unrelated", flags)
+            .unwrap();
+        core.shape_table
+            .transition_add_property(stale, "next", flags)
+            .unwrap();
+        core.heap.value.set_slot_shape_id(index, stale);
+        let (old, new) = core
+            .heap
+            .value
+            .json_insert_plain_object_property(
+                index,
+                Cow::Borrowed("next"),
+                Value::Int(42),
+                &mut core.shape_table,
+            )
+            .unwrap();
+        core.estimated_memory_bytes = core.estimated_memory_bytes - old + new;
+        let props = &core.heap[index].properties;
+        assert_eq!(props.get_value("live"), Some(Value::Int(11)));
+        assert_eq!(props.get_value("next"), Some(Value::Int(42)));
+        assert_eq!(props.get_value("unrelated"), None);
+        assert_eq!(
+            core.heap.value.slot_shape_id(index),
+            Some(shape_ic::SHAPE_ID_UNVERIFIED)
+        );
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+    }
+
+    #[test]
+    fn ascii_member_keys_survive_nested_frames_duplicate_writes_and_index_fallback() {
+        let (mut core, object, array) = ascii_parser("nested-member-keys");
         let root = {
             let input = String::from(
                 r#"[{"first":[{"a\tb":1}],"next":2,"next":3},{"first":[],"next":4},{"11":"old","0":8,"11":7,"01":5}]"#,

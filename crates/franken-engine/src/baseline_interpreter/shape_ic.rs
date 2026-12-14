@@ -779,8 +779,8 @@ pub(super) struct ShapeTable {
     /// descriptor already owns the key and flags. Repeated records need no
     /// temporary String or tree lookup while following these edges.
     first_successors: Vec<u32>,
-    /// Remaining branches, keyed by source shape, property and flags.
-    transitions: BTreeMap<(u32, String, u8), u32>,
+    /// Alternate branches, grouped so a hit can borrow the incoming key.
+    transitions: BTreeMap<(u32, u8), BTreeMap<String, u32>>,
     empty_plain_shape_id: u32,
     empty_array_shape_id: u32,
     dense_array_with_length_shape_id: u32,
@@ -896,8 +896,31 @@ impl ShapeTable {
         if *first == SHAPE_ID_UNVERIFIED {
             *first = to;
         } else {
-            self.transitions.insert((from, key.to_owned(), flags), to);
+            self.transitions
+                .entry((from, flags))
+                .or_default()
+                .insert(key.to_owned(), to);
         }
+    }
+
+    /// Every linked edge extends its immutable parent by one *new* key.
+    /// A caller holding that precise parent needs no separate slot lookup
+    /// to exclude duplicate writes. Never infer the parent from its width.
+    #[inline]
+    pub(super) fn cached_extension(
+        &self,
+        from: u32,
+        key: &str,
+        flags: u8,
+    ) -> Option<(u32, Arc<ShapeDescriptor>, usize)> {
+        let &first = self.first_successors.get(from.checked_sub(1)? as usize)?;
+        let desc = self.descriptor(first)?;
+        if desc.flags.last() == Some(&flags) && desc.keys.last()?.as_str() == key {
+            return Some((first, Arc::clone(desc), desc.len() - 1));
+        }
+        let &to = self.transitions.get(&(from, flags))?.get(key)?;
+        let desc = self.descriptor(to)?;
+        Some((to, Arc::clone(desc), desc.len().checked_sub(1)?))
     }
 
     /// Deterministic hash-consed shape transition: extend `from_shape_id` with
@@ -921,23 +944,8 @@ impl ShapeTable {
         {
             return None;
         }
-        if let Some(&first) = self.first_successors.get(from_shape_id as usize - 1)
-            && let Some(desc) = self.descriptor(first)
-        {
-            if desc.flags.last() == Some(&attr_flags)
-                && desc.keys.last().is_some_and(|last| last.as_str() == key)
-            {
-                return Some((first, Arc::clone(desc), desc.len() - 1));
-            }
-            if !self.transitions.is_empty()
-                && let Some(&to_id) =
-                    self.transitions
-                        .get(&(from_shape_id, key.to_owned(), attr_flags))
-            {
-                let desc = self.descriptor(to_id)?.clone();
-                let slot = desc.len().checked_sub(1)?;
-                return Some((to_id, desc, slot));
-            }
+        if let Some(edge) = self.cached_extension(from_shape_id, key, attr_flags) {
+            return Some(edge);
         }
         let parent_desc = self.descriptor(from_shape_id)?.clone();
         if parent_desc.is_frozen

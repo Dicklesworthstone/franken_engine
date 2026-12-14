@@ -2481,6 +2481,35 @@ impl InterpreterCore {
         }
     }
 
+    /// Fast opcodes cannot add closure metadata inside either quantum.
+    /// A possibly foreign origin always retains the per-ID comparison.
+    #[inline]
+    fn special_closure_meta_mask(&self, module: &Ir3Module) -> u8 {
+        let mut mask = 0;
+        if !self.closure_generated_function_artifacts.is_empty() {
+            mask |= SPECIAL_CLOSURE_GENERATED;
+        }
+        if !self.closure_method_metadata.is_empty() {
+            mask |= SPECIAL_CLOSURE_METHOD;
+        }
+        if !self.closure_lexical_super_metadata.is_empty() {
+            mask |= SPECIAL_CLOSURE_LEXICAL_SUPER;
+        }
+        if !self.arrow_lexical_this.is_empty() {
+            mask |= SPECIAL_CLOSURE_ARROW_THIS;
+        }
+        if !self.arrow_derived_this.is_empty() {
+            mask |= SPECIAL_CLOSURE_ARROW_DERIVED;
+        }
+        if self
+            .closure_module_origins
+            .may_have_foreign_origin(&module.header.source_label)
+        {
+            mask |= SPECIAL_CLOSURE_FOREIGN_ORIGIN;
+        }
+        mask
+    }
+
     #[cold]
     #[inline(never)]
     fn closure_has_special_call_meta(&self, module: &Ir3Module, cid: u32, mask: u8) -> bool {
@@ -4386,30 +4415,7 @@ impl InterpreterCore {
         // special closure metadata table, so single-module scripts with no
         // special closures have `special_closure_meta_mask == 0` and skip all
         // six map lookups + origin string comparisons on every closure call.
-        let mut special_closure_meta_mask = 0u8;
-        if !self.closure_generated_function_artifacts.is_empty() {
-            special_closure_meta_mask |= SPECIAL_CLOSURE_GENERATED;
-        }
-        if !self.closure_method_metadata.is_empty() {
-            special_closure_meta_mask |= SPECIAL_CLOSURE_METHOD;
-        }
-        if !self.closure_lexical_super_metadata.is_empty() {
-            special_closure_meta_mask |= SPECIAL_CLOSURE_LEXICAL_SUPER;
-        }
-        if !self.arrow_lexical_this.is_empty() {
-            special_closure_meta_mask |= SPECIAL_CLOSURE_ARROW_THIS;
-        }
-        if !self.arrow_derived_this.is_empty() {
-            special_closure_meta_mask |= SPECIAL_CLOSURE_ARROW_DERIVED;
-        }
-        if self.closure_module_origins.len() > 64
-            || self
-                .closure_module_origins
-                .values()
-                .any(|origin| origin != &module.header.source_label)
-        {
-            special_closure_meta_mask |= SPECIAL_CLOSURE_FOREIGN_ORIGIN;
-        }
+        let special_closure_meta_mask = self.special_closure_meta_mask(module);
 
         // Batched loop-backedge counter (single primary backedge in 99% of loops).
         let mut tracked_backedge_ip = usize::MAX;
@@ -8540,30 +8546,7 @@ impl InterpreterCore {
             return false;
         }
 
-        let mut special_closure_meta_mask = 0u8;
-        if !self.closure_generated_function_artifacts.is_empty() {
-            special_closure_meta_mask |= SPECIAL_CLOSURE_GENERATED;
-        }
-        if !self.closure_method_metadata.is_empty() {
-            special_closure_meta_mask |= SPECIAL_CLOSURE_METHOD;
-        }
-        if !self.closure_lexical_super_metadata.is_empty() {
-            special_closure_meta_mask |= SPECIAL_CLOSURE_LEXICAL_SUPER;
-        }
-        if !self.arrow_lexical_this.is_empty() {
-            special_closure_meta_mask |= SPECIAL_CLOSURE_ARROW_THIS;
-        }
-        if !self.arrow_derived_this.is_empty() {
-            special_closure_meta_mask |= SPECIAL_CLOSURE_ARROW_DERIVED;
-        }
-        if self.closure_module_origins.len() > 64
-            || self
-                .closure_module_origins
-                .values()
-                .any(|origin| origin != &module.header.source_label)
-        {
-            special_closure_meta_mask |= SPECIAL_CLOSURE_FOREIGN_ORIGIN;
-        }
+        let special_closure_meta_mask = self.special_closure_meta_mask(module);
 
         let (entry_func_idx, entry_closure_id, entry_base_scope_depth, entry_captured_env_len) =
             match &self.registers.value[root_base + entry_callee_reg] {
@@ -12604,6 +12587,80 @@ mod tests {
         assert_eq!(observed.decision_records(), reference.decision_records());
         // The loop must resume after each sample, including the fourth.
         assert!(fast.tier_i_specialized_instructions_executed >= 4099 * 24);
+    }
+
+    #[test]
+    fn fast_method_closure_origin_guard_tracks_insertion_replacement_and_reclamation() {
+        let module = lower_script("0;");
+        let mut other = module.clone();
+        other.header.source_label = "other.js".into();
+        let mut core = InterpreterCore::new(InterpreterConfig::quickjs_defaults(), "origins");
+        let check = |core: &InterpreterCore| {
+            assert_eq!(
+                core.closures_memory_bytes(),
+                core.closures_memory_bytes_by_walk()
+            );
+            for caller in [&module, &other] {
+                let mask = core.special_closure_meta_mask(caller);
+                for id in 0..=512 {
+                    let foreign = core
+                        .closure_module_origins
+                        .get(&id)
+                        .is_some_and(|origin| origin != &caller.header.source_label);
+                    assert_eq!(
+                        core.closure_has_special_call_meta(caller, id, mask),
+                        foreign
+                    );
+                    assert_eq!(
+                        core.resolve_closure_method_home_cold(caller, id, mask)
+                            .is_none(),
+                        foreign
+                    );
+                }
+            }
+        };
+        check(&core);
+        for id in 0..=512 {
+            core.record_closure_program_provenance(id, &module);
+        }
+        check(&core);
+        assert_eq!(
+            core.special_closure_meta_mask(&module) & super::SPECIAL_CLOSURE_FOREIGN_ORIGIN,
+            0
+        );
+        for id in [512, 0, 71] {
+            core.record_closure_program_provenance(id, &other);
+            check(&core);
+            core.record_closure_program_provenance(id, &module);
+            check(&core);
+        }
+        core.record_closure_program_provenance(512, &other);
+        for id in 0..512 {
+            core.remove_closure_program_provenance(id);
+        }
+        check(&core);
+        assert_eq!(
+            core.special_closure_meta_mask(&other) & super::SPECIAL_CLOSURE_FOREIGN_ORIGIN,
+            0
+        );
+        core.record_closure_program_provenance(0, &module);
+        check(&core);
+        core.closure_module_origins.clear();
+        check(&core);
+        core.record_closure_program_provenance(0, &other);
+        check(&core);
+    }
+
+    #[test]
+    fn fast_method_closure_origin_guard_preserves_captured_calls_with_many_neighbors() {
+        assert_fast_matches_tier_r(
+            "function capture(x){return function(y){return x+y}}
+             let extra=[];for(let j=0;j<130;++j)extra.push(capture(j));
+             let f=capture(3), s=0; for(let i=0;i<1024;++i)s+=f(i);
+             s+extra[129](5);",
+            Value::Int(526982),
+            1_000_000,
+        );
     }
 
     #[test]

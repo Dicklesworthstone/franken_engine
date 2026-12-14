@@ -15242,6 +15242,61 @@ impl<V> std::ops::Deref for ClosureSideTable<V> {
     }
 }
 
+/// Most programs create every closure in the same module. Compare the
+/// current module to one existing label in that case, with no second copy
+/// of the label and no scan on each dispatch. Once labels differ, look up
+/// the actual closure ID until the table shrinks to a single origin again.
+#[derive(Debug, Clone)]
+struct ClosureModuleOrigins {
+    origins: ClosureSideTable<String>,
+    possibly_mixed: bool,
+}
+
+impl ClosureModuleOrigins {
+    fn new() -> Self {
+        Self {
+            origins: ClosureSideTable::new(|origin| {
+                InterpreterCore::estimate_closure_module_origin_entry_bytes(origin)
+            }),
+            possibly_mixed: false,
+        }
+    }
+
+    fn may_have_foreign_origin(&self, source: &str) -> bool {
+        self.possibly_mixed
+            || self
+                .origins
+                .first_key_value()
+                .is_some_and(|(_, label)| label != source)
+    }
+
+    fn insert(&mut self, id: u32, origin: String) {
+        let mixed = self.may_have_foreign_origin(&origin);
+        self.origins.insert(id, origin);
+        self.possibly_mixed = mixed && self.origins.len() > 1;
+    }
+
+    fn remove(&mut self, id: &u32) {
+        self.origins.remove(id);
+        self.possibly_mixed &= self.origins.len() > 1;
+    }
+
+    fn clear(&mut self) {
+        self.origins.clear();
+        self.possibly_mixed = false;
+    }
+}
+
+// Reads retain the same map and byte-accounting interface. Deliberately
+// omit DerefMut so insertion, GC, rollback and realm reset update the guard.
+impl std::ops::Deref for ClosureModuleOrigins {
+    type Target = ClosureSideTable<String>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.origins
+    }
+}
+
 /// Private, per-closure state installed by `DefineMethod`.
 ///
 /// This must not live in guest-visible properties or be keyed by a function
@@ -20145,7 +20200,7 @@ pub struct InterpreterCore {
     /// Program provenance for closures created by the live interpreter. Test
     /// fixtures that seed the private closure table directly intentionally
     /// have no entry and retain same-module behavior.
-    closure_module_origins: ClosureSideTable<String>,
+    closure_module_origins: ClosureModuleOrigins,
     /// Generated-artifact program provenance for closures whose function
     /// indices belong to a retained `Function` constructor artifact rather
     /// than to `closure_module_origins`' ordinary module program.

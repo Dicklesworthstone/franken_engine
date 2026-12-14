@@ -1351,9 +1351,7 @@ impl InterpreterCore {
             derived_this_bindings: BTreeMap::new(),
             next_derived_this_binding_id: 0,
             suspended_caller_stacks: Vec::new(),
-            closure_module_origins: ClosureSideTable::new(|origin| {
-                Self::estimate_closure_module_origin_entry_bytes(origin)
-            }),
+            closure_module_origins: ClosureModuleOrigins::new(),
             closure_generated_function_artifacts: ClosureSideTable::new(|_| {
                 Self::estimate_closure_generated_function_artifact_entry_bytes()
             }),

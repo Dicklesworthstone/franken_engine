@@ -2499,14 +2499,16 @@ impl InterpreterCore {
 
         let lookup_label = self.pending_hostcall_result_label.clone();
         // bd-9vouw.70: the intrinsic Array.prototype[Symbol.iterator] is not
-        // called. Its ArrayIterator would never be visible to guest code, and
-        // its `next` is the intrinsic, so the consumption record steps the
-        // array itself: the same length and indexed reads that `next` performs.
-        // Calling it, and then its `next` for every element, went through an
-        // isolated activation that snapshotted the whole execution state.
+        // called when %ArrayIteratorPrototype%.next is also unmodified. Its
+        // ArrayIterator would never be visible to guest code, and its `next`
+        // is the intrinsic, so the consumption record steps the array itself:
+        // the same length and indexed reads that `next` performs. Calling it,
+        // and then its `next` for every element, went through an isolated
+        // activation that snapshotted the whole execution state.
         if let (Value::BuiltinFunction(builtin), Value::Object(object_id)) =
             (&iterator_method, iterable)
             && builtin.kind == BuiltinFunctionKind::ArrayValues
+            && self.array_iterator_next_is_intrinsic()
         {
             let callback_label = self.intrinsic_array_values_label(*object_id, lookup_label);
             let label = self
@@ -2532,6 +2534,39 @@ impl InterpreterCore {
         self.replace_pending_hostcall_result_label(Some(label))?;
         self.prepare_custom_iterator_result(module, iterator_value)
             .map(Some)
+    }
+
+    /// Whether `%ArrayIteratorPrototype%.next` is still the unmodified
+    /// intrinsic `IteratorNext` with Public IFC metadata. When
+    /// `%ArrayIteratorPrototype%` has never been materialized, it is
+    /// necessarily unmodified.
+    pub(super) fn array_iterator_next_is_intrinsic(&self) -> bool {
+        let Some(&prototype_id) = self.builtin_prototypes.get(ARRAY_ITERATOR_PROTOTYPE) else {
+            return true;
+        };
+        let next_key = RuntimePropertyKey::String(JsString::from("next"));
+        if self.virtual_own_property_deleted(prototype_id, &next_key) {
+            return false;
+        }
+        let Some(prototype) = self.heap.get(prototype_id.0 as usize) else {
+            return false;
+        };
+        if !prototype.property_labels_is_empty()
+            || self
+                .object_mutation_labels
+                .get(&prototype_id)
+                .is_some_and(|label| *label != Label::Public)
+        {
+            return false;
+        }
+        matches!(
+            prototype.own_runtime_property_value(&next_key),
+            Some(Value::BuiltinFunction(builtin))
+                if builtin.kind == BuiltinFunctionKind::IteratorNext
+                    && builtin.bound_object.is_none()
+                    && builtin.iterator_handle.is_none()
+                    && builtin.module_specifier.0.as_deref() == Some(ARRAY_ITERATOR_PROTOTYPE)
+        )
     }
 
     /// Capture the iterator's next method once. Both for-of and spread use
@@ -4779,33 +4814,31 @@ impl InterpreterCore {
         self.string_replace_js(module, this_str, &search, &replacement, false, label)
     }
 
-    /// The pattern argument of match, matchAll and search: a RegExp stays
-    /// as it is; any other value except undefined is ToString'd (observably
-    /// for an object), as RegExpCreate would. A Symbol is a TypeError.
-    pub(super) fn string_pattern_arg(
-        &mut self,
-        module: &Ir3Module,
-        args: RegRange,
-    ) -> Result<Value, InterpreterError> {
-        let pattern = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
-        if matches!(pattern, Value::Undefined)
-            || self.regexp_source_flags_from_value(&pattern).is_some()
-        {
-            return Ok(pattern);
-        }
-        Ok(self
-            .builtin_string_arg(module, args, 0)?
-            .unwrap_or(Value::Undefined))
-    }
-
     pub(super) fn string_match_impl(
         &mut self,
         module: &Ir3Module,
         this_str: &JsString,
         args: RegRange,
     ) -> Result<Value, InterpreterError> {
-        let pattern = self.string_pattern_arg(module, args)?;
-        self.string_match_value(this_str, &pattern)
+        let label = self.join_arg_range_label(args)?;
+        let pattern = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
+        let key = RuntimePropertyKey::Symbol(WellKnownSymbol::Match.id());
+        if let Value::Object(pattern_id) = pattern
+            && self.regexp_is_pristine(&pattern)
+            && self.regexp_uses_builtin_symbol_method(pattern_id, &key)
+        {
+            if label != Label::Public {
+                self.join_into_pending_hostcall_result_label(Some(label))?;
+            }
+            return self.string_match_value(this_str, &pattern);
+        }
+        self.string_created_regexp_symbol_call(
+            module,
+            this_str.clone(),
+            pattern,
+            WellKnownSymbol::Match,
+            &label,
+        )
     }
 
     pub(super) fn string_search_impl(
@@ -4814,8 +4847,25 @@ impl InterpreterCore {
         this_str: &JsString,
         args: RegRange,
     ) -> Result<Value, InterpreterError> {
-        let pattern = self.string_pattern_arg(module, args)?;
-        self.string_search_value(this_str, &pattern)
+        let label = self.join_arg_range_label(args)?;
+        let pattern = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
+        let key = RuntimePropertyKey::Symbol(WellKnownSymbol::Search.id());
+        if let Value::Object(pattern_id) = pattern
+            && self.regexp_is_pristine(&pattern)
+            && self.regexp_uses_builtin_symbol_method(pattern_id, &key)
+        {
+            if label != Label::Public {
+                self.join_into_pending_hostcall_result_label(Some(label))?;
+            }
+            return self.string_search_value(this_str, &pattern);
+        }
+        self.string_created_regexp_symbol_call(
+            module,
+            this_str.clone(),
+            pattern,
+            WellKnownSymbol::Search,
+            &label,
+        )
     }
 
     pub(super) fn string_repeat_impl(
@@ -10836,6 +10886,36 @@ impl InterpreterCore {
             // A write over a canonical prototype's virtual property keeps its
             // attributes (bd-9vouw.379).
             self.materialize_virtual_own_property(receiver_id, key)?;
+            let receiver_is_typed_array = self
+                .heap
+                .get(receiver_id.0 as usize)
+                .ok_or(InterpreterError::ObjectNotFound { id: receiver_id.0 })?
+                .typed_array
+                .is_some();
+            if receiver_is_typed_array {
+                // ES2024 10.1.9.2 OrdinarySetWithOwnDescriptor -> Receiver.[[DefineOwnProperty]]
+                // (10.4.5.3 TypedArray exotic): valid canonical numeric indices coerce and
+                // write into the TypedArray's buffer (even when non-extensible), while
+                // out-of-bounds or non-integer canonical numeric indices return false without
+                // coercing `value` or creating an ordinary property.
+                let write_label = self
+                    .active_inline_callback_context_label
+                    .clone()
+                    .or_else(|| self.active_execution_context_label().cloned())
+                    .unwrap_or(Label::Public);
+                if let Some(defined) = self.typed_array_define_own_property_with_label(
+                    module,
+                    receiver_id,
+                    key,
+                    &PropertyDescriptorFields {
+                        value: Some(value.clone()),
+                        ..PropertyDescriptorFields::default()
+                    },
+                    &write_label,
+                )? {
+                    return Ok(defined);
+                }
+            }
             let Some(receiver_object) = self.heap.get(receiver_id.0 as usize) else {
                 return Err(InterpreterError::ObjectNotFound { id: receiver_id.0 });
             };

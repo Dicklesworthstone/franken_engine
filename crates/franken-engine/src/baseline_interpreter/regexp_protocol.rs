@@ -1066,14 +1066,38 @@ impl InterpreterCore {
         Ok((!matches!(result, Value::Null)).then_some(result))
     }
 
-    /// String.prototype.matchAll steps 4-5 (ES2024 22.1.3.14) for a pattern
-    /// that supplied no @@matchAll (undefined, null, a primitive, or an
-    /// object whose @@matchAll is undefined or null): rx = RegExpCreate(
-    /// regexp, "g"), whose source is ToString(regexp) (empty for undefined),
-    /// then Invoke(rx, @@matchAll, « S »), which calls whatever
-    /// %RegExp.prototype%[@@matchAll] is now (a replacement, or a TypeError
-    /// once it is deleted). The intrinsic one ran for every such pattern
-    /// (bd-9vouw.498).
+    /// Whether `%RegExp.prototype%` is unmodified for `Invoke(rx, symbol, « S »)`
+    /// on a freshly created RegExp: either the prototype has not been
+    /// materialized yet, or it has no deleted virtual keys, no own `symbol`
+    /// (or `@@match`) override, no override of any `PROTOCOL_PROTOTYPE_NAMES`,
+    /// and carries only Public IFC metadata.
+    pub(super) fn regexp_prototype_is_pristine_for_symbol(&self, symbol: WellKnownSymbol) -> bool {
+        let Some(prototype) = self.builtin_prototypes.get("RegExp").copied() else {
+            return true;
+        };
+        let Some(prototype_obj) = self.heap.get(prototype.0 as usize) else {
+            return false;
+        };
+        if !prototype_obj.deleted_virtual_keys_is_empty()
+            || prototype_obj.contains_own_runtime_property(&RuntimePropertyKey::Symbol(symbol.id()))
+            || prototype_obj.contains_own_runtime_property(&RuntimePropertyKey::Symbol(
+                WellKnownSymbol::Match.id(),
+            ))
+            || PROTOCOL_PROTOTYPE_NAMES
+                .iter()
+                .any(|name| prototype_obj.properties.get(name).is_some())
+        {
+            return false;
+        }
+        prototype_obj.property_labels_is_empty()
+            && self
+                .object_mutation_labels
+                .get(&prototype)
+                .is_none_or(|label| *label == Label::Public)
+    }
+
+    /// ES2024 22.1.3.12 `String.prototype.matchAll` fallback for a pattern
+    /// that supplied no `@@matchAll` (bd-9vouw.498).
     pub(super) fn string_match_all_created_regexp(
         &mut self,
         module: &Ir3Module,
@@ -1081,6 +1105,39 @@ impl InterpreterCore {
         regexp: Value,
         label: &Label,
     ) -> Result<Value, InterpreterError> {
+        self.string_created_regexp_symbol_call(
+            module,
+            input,
+            regexp,
+            WellKnownSymbol::MatchAll,
+            label,
+        )
+    }
+
+    /// ES2020 21.1.3.11 / 21.1.3.18 / ES2024 22.1.3.12 (`String.prototype.match`,
+    /// `search`, `matchAll`) fallback for a pattern that supplied no `symbol`
+    /// method (`undefined`, `null`, a primitive, or an object whose `symbol`
+    /// property was `undefined` or `null`):
+    /// `rx = RegExpCreate(regexp, flags)` (with `ToString(regexp)` or `""` for
+    /// `undefined`), then `Invoke(rx, symbol, « S »)`.
+    pub(super) fn string_created_regexp_symbol_call(
+        &mut self,
+        module: &Ir3Module,
+        input: JsString,
+        regexp: Value,
+        symbol: WellKnownSymbol,
+        label: &Label,
+    ) -> Result<Value, InterpreterError> {
+        let (flags, method_name, symbol_label) = match symbol {
+            WellKnownSymbol::Match => ("", "@@match", "match"),
+            WellKnownSymbol::Search => ("", "@@search", "search"),
+            WellKnownSymbol::MatchAll => ("g", "@@matchAll", "matchAll"),
+            _ => {
+                return Err(InterpreterError::InternalError {
+                    details: format!("unexpected created-RegExp symbol {}", symbol.name()),
+                });
+            }
+        };
         // Guest code runs below while native locals hold values: no
         // collection until this returns.
         self.gc_nested_request = None;
@@ -1096,12 +1153,28 @@ impl InterpreterCore {
                 .as_utf8_projection()
                 .to_string(),
         };
-        let rx = self.alloc_regexp_object(source, "g".to_string())?;
+        // Fast path: when %RegExp.prototype% is pristine, skip allocating a
+        // transient RegExp object for `match`/`search` while preserving exact
+        // `RegExpCreate` source compilation and IFC label propagation.
+        if matches!(symbol, WellKnownSymbol::Match | WellKnownSymbol::Search)
+            && self.regexp_prototype_is_pristine_for_symbol(symbol)
+        {
+            if observed != Label::Public {
+                self.replace_pending_hostcall_result_label(Some(observed))?;
+            }
+            let source_value = Value::Str(JsString::from(source));
+            return match symbol {
+                WellKnownSymbol::Match => self.string_match_value(&input, &source_value),
+                WellKnownSymbol::Search => self.string_search_value(&input, &source_value),
+                _ => unreachable!(),
+            };
+        }
+        let rx = self.alloc_regexp_object(source, flags.to_string())?;
         if observed != Label::Public {
             self.join_object_mutation_label(rx, &observed)?;
         }
         let rx_value = Value::Object(rx);
-        let key = RuntimePropertyKey::Symbol(WellKnownSymbol::MatchAll.id());
+        let key = RuntimePropertyKey::Symbol(symbol.id());
         if !self.regexp_uses_builtin_symbol_method(rx, &key) {
             let method = self.prototype_chain_get_with_receiver_runtime(
                 Some(module),
@@ -1113,7 +1186,7 @@ impl InterpreterCore {
             match method {
                 Value::BuiltinFunction(builtin)
                     if builtin.kind == BuiltinFunctionKind::RegExpSymbolMethod
-                        && builtin.display_name() == "@@matchAll" => {}
+                        && builtin.display_name() == method_name => {}
                 method if method.is_callable() => {
                     let (result, result_label) = self
                         .invoke_inline_method_call_with_argument_label(
@@ -1128,25 +1201,28 @@ impl InterpreterCore {
                 }
                 other => {
                     return Err(InterpreterError::TypeError {
-                        expected: "callable RegExp.prototype[Symbol.matchAll]".to_string(),
+                        expected: format!("callable RegExp.prototype[Symbol.{symbol_label}]"),
                         got: other.type_name().to_string(),
                     });
                 }
             }
         }
-        if self.regexp_is_pristine(&rx_value) && self.regexp_has_intrinsic_species(module) {
+        if symbol == WellKnownSymbol::MatchAll
+            && self.regexp_is_pristine(&rx_value)
+            && self.regexp_has_intrinsic_species(module)
+        {
             return self.string_match_all_value(&input, &rx_value, &observed);
         }
         self.regexp_symbol_method_generic(
             module,
-            "@@matchAll",
+            method_name,
             &rx_value,
             Value::Str(input),
             Value::Undefined,
             &observed,
         )?
         .ok_or_else(|| InterpreterError::InternalError {
-            details: "@@matchAll left the RegExp protocol".to_string(),
+            details: format!("{method_name} left the RegExp protocol"),
         })
     }
 

@@ -10,6 +10,7 @@ use std::time::Instant;
 use chrono::{NaiveDate, Utc};
 use frankenengine_engine::ast::ParseGoal;
 use frankenengine_engine::baseline_interpreter::{LaneChoice, Test262AsyncCompletion};
+use frankenengine_engine::runtime_config::NodeBuiltinTarget;
 use frankenengine_engine::test262_harness::{
     Test262ExecutionSources, Test262Harness, Test262HarnessLayout, Test262Variant,
     restore_legacy_async_source,
@@ -20,7 +21,7 @@ use frankenengine_engine::test262_release_gate::{
     next_high_water_mark,
 };
 use frankenengine_engine::{
-    EvalDiagnostic, EvalError, EvalErrorClass, eval_test262_with_setup, validate_javascript,
+    EvalDiagnostic, EvalError, EvalErrorClass, HybridRouter, validate_javascript,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -56,6 +57,7 @@ struct CliArgs {
     /// Cap on the number of cases drawn from `suite_path` (deterministic prefix of
     /// the path-sorted profile-selected set). `None` runs the whole profile.
     sample_count: Option<usize>,
+    node_builtins: NodeBuiltinTarget,
     observed_results_path: Option<PathBuf>,
     allow_precomputed_observed: bool,
     single_test_id: Option<String>,
@@ -93,7 +95,7 @@ fn default_output_root() -> PathBuf {
 }
 
 fn usage() -> &'static str {
-    "usage: franken_test262_runner [--pins <path>] [--profile <path>] [--waivers <path>] [--case-vectors <path>] [--suite-path <test262-checkout>] [--sample-count <n>] [--single-test-id <id>] [--observed-results <path> --allow-precomputed-observed] [--output-root <path>] [--high-water-mark <path>] [--run-date <YYYY-MM-DD>] [--worker-count <n>] [--trace-prefix <prefix>] [--policy-id <id>] [--acknowledge-pass-regression]"
+    "usage: franken_test262_runner [--pins <path>] [--profile <path>] [--waivers <path>] [--case-vectors <path>] [--suite-path <test262-checkout>] [--sample-count <n>] [--single-test-id <id>] [--node-builtins node22|node24|node26] [--observed-results <path> --allow-precomputed-observed] [--output-root <path>] [--high-water-mark <path>] [--run-date <YYYY-MM-DD>] [--worker-count <n>] [--trace-prefix <prefix>] [--policy-id <id>] [--acknowledge-pass-regression]"
 }
 
 fn parse_args() -> Result<CliArgs, String> {
@@ -112,6 +114,7 @@ where
     let mut sample_count = None;
     let mut observed_results_path = None;
     let mut allow_precomputed_observed = false;
+    let mut node_builtins = None;
     let mut single_test_id = None;
     let mut output_root = default_output_root();
     let mut high_water_mark_path = None;
@@ -162,6 +165,17 @@ where
                     format!("--sample-count must be a non-negative integer: {value}")
                 })?;
                 sample_count = Some(parsed);
+            }
+            "--node-builtins" => {
+                if node_builtins.is_some() {
+                    return Err("--node-builtins may be specified only once".into());
+                }
+                node_builtins = Some(match args.next().as_deref() {
+                    Some("node22") => NodeBuiltinTarget::Node22,
+                    Some("node24") => NodeBuiltinTarget::Node24,
+                    Some("node26") => NodeBuiltinTarget::Node26,
+                    _ => return Err("--node-builtins expects node22, node24 or node26".into()),
+                });
             }
             "--single-test-id" => {
                 let value = args
@@ -231,6 +245,15 @@ where
         }
     }
 
+    if node_builtins.is_some() && allow_precomputed_observed {
+        return Err("--node-builtins requires live execution".into());
+    }
+    let node_builtins = node_builtins.unwrap_or_default();
+    if node_builtins != NodeBuiltinTarget::default() && high_water_mark_path.is_some() {
+        return Err(
+            "alternate built-in targets cannot update the canonical high-water mark".into(),
+        );
+    }
     if !allow_precomputed_observed && observed_results_path.is_some() {
         return Err(
             "--observed-results requires --allow-precomputed-observed (live case-vectors are the default gate authority)"
@@ -262,6 +285,7 @@ where
         case_vectors_path,
         suite_path,
         sample_count,
+        node_builtins,
         observed_results_path,
         allow_precomputed_observed,
         single_test_id,
@@ -374,6 +398,7 @@ struct Test262CaseExecutionArtifact {
     waiver_id: Option<String>,
     es2020_clause: String,
     runtime_lane: String,
+    node_builtins: NodeBuiltinTarget,
     deterministic_seed: u64,
     harness_version: String,
     outcome: String,
@@ -626,6 +651,14 @@ fn rerun_executable(executable: PathBuf) -> PathBuf {
     executable
 }
 
+fn alternate_target(target: NodeBuiltinTarget) -> Option<&'static str> {
+    match target {
+        NodeBuiltinTarget::Node22 => None,
+        NodeBuiltinTarget::Node24 => Some("node24"),
+        NodeBuiltinTarget::Node26 => Some("node26"),
+    }
+}
+
 fn rerun_command_for_case(args: &CliArgs, test_id: &str) -> String {
     let input = match &args.suite_path {
         Some(path) => format!("--suite-path {}", shell_quote(&path.display().to_string())),
@@ -634,8 +667,10 @@ fn rerun_command_for_case(args: &CliArgs, test_id: &str) -> String {
             shell_quote(&args.case_vectors_path.display().to_string())
         ),
     };
+    let target = alternate_target(args.node_builtins)
+        .map_or_else(String::new, |name| format!(" --node-builtins {name}"));
     format!(
-        "out=$(mktemp -d {}) && {} --pins {} --profile {} --waivers {} {input} --single-test-id {} --output-root \"$out\" --run-date {} --worker-count {} --trace-prefix {} --policy-id {}",
+        "out=$(mktemp -d {}) && {} --pins {} --profile {} --waivers {} {input} --single-test-id {} --output-root \"$out\" --run-date {} --worker-count {} --trace-prefix {} --policy-id {}{target}",
         shell_quote(
             &args
                 .output_root
@@ -665,6 +700,7 @@ enum CaseCompletion {
 fn evaluate_case_vector(
     case: &Test262CaseVector,
     sources: &Test262ExecutionSources<'_>,
+    node_builtins: NodeBuiltinTarget,
 ) -> Result<CaseCompletion, Box<EvalDiagnostic>> {
     let lane = match case.runtime_lane {
         RuntimeLane::Hybrid => None,
@@ -672,7 +708,12 @@ fn evaluate_case_vector(
         RuntimeLane::V8 => Some(LaneChoice::V8),
     };
     let asynchronous = case.async_test == Some(true);
-    let evaluation = eval_test262_with_setup(sources, case.parse_goal, lane, asynchronous);
+    let evaluation = HybridRouter::with_node_builtins(node_builtins).eval_test262_with_setup(
+        sources,
+        case.parse_goal,
+        lane,
+        asynchronous,
+    );
     if asynchronous {
         let (result, completion) = match evaluation {
             Ok((outcome, completion)) => (
@@ -725,9 +766,10 @@ fn negative_error_matches(
     }
 }
 
-fn execute_case_vector(
+fn execute_case_with_builtins(
     case: &Test262CaseVector,
     rerun_command: String,
+    node_builtins: NodeBuiltinTarget,
 ) -> (Test262ObservedResult, Test262CaseExecutionArtifact) {
     let start = Instant::now();
     let expected = case.expected_value.trim();
@@ -746,7 +788,7 @@ fn execute_case_vector(
         Ok(parts) if matches!(negative, Some((Some("parse" | "early"), _))) => {
             validate_javascript(&parts.test, case.parse_goal).map(|()| CaseCompletion::Parsed)
         }
-        Ok(parts) => evaluate_case_vector(case, parts),
+        Ok(parts) => evaluate_case_vector(case, parts, node_builtins),
     };
     let elapsed_us = start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
 
@@ -876,6 +918,7 @@ fn execute_case_vector(
         waiver_id: None,
         es2020_clause: case.es2020_clause.clone(),
         runtime_lane: case.runtime_lane.as_str().to_string(),
+        node_builtins,
         deterministic_seed: case.deterministic_seed,
         harness_version: LIVE_HARNESS_VERSION.to_string(),
         outcome: match observed.outcome {
@@ -973,7 +1016,8 @@ fn execute_live_case_vectors(
         let mut case_artifacts = Vec::with_capacity(selected.len());
         for case in &selected {
             let rerun_command = rerun_command_for_case(args, case.test_id.as_str());
-            let (observed, artifact) = execute_case_vector(case, rerun_command);
+            let (observed, artifact) =
+                execute_case_with_builtins(case, rerun_command, args.node_builtins);
             observed_results.push(observed);
             case_artifacts.push(artifact);
         }
@@ -995,7 +1039,8 @@ fn execute_live_case_vectors(
                         }
                         let case = &selected[idx];
                         let rerun_command = rerun_command_for_case(args, case.test_id.as_str());
-                        let result = execute_case_vector(case, rerun_command);
+                        let result =
+                            execute_case_with_builtins(case, rerun_command, args.node_builtins);
                         let mut guard = slots.lock().unwrap_or_else(|e| e.into_inner());
                         guard[idx] = Some(result);
                     }
@@ -1060,7 +1105,12 @@ fn main() -> Result<(), Box<dyn Error>> {
             )
         } else {
             let (observed, case_artifacts) = execute_live_case_vectors(&args)?;
-            (observed, "live_case_vectors", case_artifacts)
+            let mode = if alternate_target(args.node_builtins).is_some() {
+                "live_alternate_builtins"
+            } else {
+                "live_case_vectors"
+            };
+            (observed, mode, case_artifacts)
         };
 
     let previous_hwm = match args.high_water_mark_path.as_ref() {
@@ -1099,7 +1149,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     let next_hwm = next_high_water_mark(&run, previous_hwm.as_ref());
-    let collector = Test262EvidenceCollector::new(&args.output_root)?;
+    // The pinned run ID is a function of date, pins, profile and waivers.
+    // Separate alternate targets so they cannot overwrite canonical evidence.
+    let root = alternate_target(args.node_builtins).map_or_else(
+        || args.output_root.clone(),
+        |name| args.output_root.join(name),
+    );
+    let collector = Test262EvidenceCollector::new(&root)?;
     let artifacts = collector.collect(&run, &next_hwm)?;
     let case_execution_path =
         write_case_execution_artifacts(&artifacts.run_manifest_path, &case_execution_artifacts)?;
@@ -1111,6 +1167,12 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     println!("test262 run_id={}", run.run_id);
     println!("test262 execution_mode={execution_mode}");
+    if !args.allow_precomputed_observed {
+        println!(
+            "test262 node_builtins={}",
+            alternate_target(args.node_builtins).unwrap_or("node22")
+        );
+    }
     println!(
         "test262 total_profile_tests={}",
         run.summary.total_profile_tests
@@ -1154,6 +1216,13 @@ fn main() -> Result<(), Box<dyn Error>> {
 mod tests {
     use super::*;
     use frankenengine_engine::test262_release_gate::Test262ObservedOutcome;
+
+    fn execute_case_vector(
+        case: &Test262CaseVector,
+        rerun_command: String,
+    ) -> (Test262ObservedResult, Test262CaseExecutionArtifact) {
+        execute_case_with_builtins(case, rerun_command, NodeBuiltinTarget::default())
+    }
 
     fn sample_line(test_id: &str, outcome: Test262ObservedOutcome) -> String {
         serde_json::json!({
@@ -1442,6 +1511,55 @@ mod tests {
     }
 
     #[test]
+    fn node_builtins_are_shared_by_setup_and_guest_and_retained_in_reruns() {
+        for invalid in [
+            &["--node-builtins"][..],
+            &["--node-builtins", "node25"],
+            &["--node-builtins", "node24", "--node-builtins", "node22"],
+            &["--node-builtins", "node26", "--allow-precomputed-observed"],
+            &[
+                "--node-builtins",
+                "node24",
+                "--high-water-mark",
+                "canonical.json",
+            ],
+        ] {
+            assert!(parse_cli_args(invalid).is_err(), "{invalid:?}");
+        }
+        for name in ["node22", "node24", "node26"] {
+            let args = parse_cli_args(&["--node-builtins", name]).unwrap();
+            let expected = if name == "node22" {
+                "undefined"
+            } else {
+                "function"
+            };
+            let mut case = setup_vector(
+                &["const probe = typeof Atomics.pause;"],
+                &format!(
+                    "if (probe !== '{expected}' || probe !== typeof Atomics.pause) throw new Error(probe);"
+                ),
+                true,
+            );
+            for lane in [RuntimeLane::Hybrid, RuntimeLane::QuickJs, RuntimeLane::V8] {
+                case.runtime_lane = lane;
+                let command = rerun_command_for_case(&args, &case.test_id);
+                assert_eq!(
+                    command.contains(&format!("--node-builtins {name}")),
+                    name != "node22"
+                );
+                let (result, artifact) =
+                    execute_case_with_builtins(&case, command, args.node_builtins);
+                assert_eq!(result.outcome, Test262ObservedOutcome::Pass, "{artifact:?}");
+                assert_eq!(artifact.node_builtins, args.node_builtins);
+                if name != "node22" {
+                    let (baseline, _) = execute_case_vector(&case, String::new());
+                    assert_eq!(baseline.outcome, Test262ObservedOutcome::Fail);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn packaged_rerun_uses_the_launcher_and_quotes_its_path() {
         let tmp = tempfile::tempdir().unwrap();
         let base = tmp.path().join("an installed build");
@@ -1659,26 +1777,34 @@ mod tests {
             for goal in [None, Some(ParseGoal::Script)] {
                 case.parse_goal = goal;
                 assert!(matches!(
-                    evaluate_case_vector(&case, &case.execution_sources().unwrap()).unwrap(),
+                    evaluate_case_vector(&case, &case.execution_sources().unwrap(), NodeBuiltinTarget::default()).unwrap(),
                     CaseCompletion::Returned(value) if value == "42"
                 ));
             }
             case.parse_goal = Some(ParseGoal::Module);
             assert_eq!(
-                evaluate_case_vector(&case, &case.execution_sources().unwrap())
-                    .unwrap_err()
-                    .error
-                    .class(),
+                evaluate_case_vector(
+                    &case,
+                    &case.execution_sources().unwrap(),
+                    NodeBuiltinTarget::default()
+                )
+                .unwrap_err()
+                .error
+                .class(),
                 EvalErrorClass::Parse
             );
         }
         case.source = "export default 42;".into();
         case.parse_goal = Some(ParseGoal::Script);
         assert_eq!(
-            evaluate_case_vector(&case, &case.execution_sources().unwrap())
-                .unwrap_err()
-                .error
-                .class(),
+            evaluate_case_vector(
+                &case,
+                &case.execution_sources().unwrap(),
+                NodeBuiltinTarget::default()
+            )
+            .unwrap_err()
+            .error
+            .class(),
             EvalErrorClass::Parse
         );
     }

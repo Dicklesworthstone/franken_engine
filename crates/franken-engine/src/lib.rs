@@ -1953,12 +1953,13 @@ pub struct EngineMemoryBudget {
     pub max_total_memory_bytes: u64,
 }
 
-/// Bundle of optional per-lane interpreter budget overrides threaded through the
-/// routed eval path. Both default to `None` (use the containment defaults).
+/// Per-execution settings for a fresh realm. Neither the host's built-in
+/// selection nor a budget override belongs to a reusable compiled program.
 #[derive(Debug, Clone, Copy, Default)]
 struct EngineEvalBudgets {
     instruction_budget: Option<u64>,
     memory_budget: Option<EngineMemoryBudget>,
+    node_builtins: runtime_config::NodeBuiltinTarget,
 }
 
 /// Internal prepared-execution dispatch control used by the matched Tier-I
@@ -1990,25 +1991,46 @@ pub(crate) struct PreparedTierDispatchObservation {
 pub struct HybridRouter {
     quickjs_lineage: QuickJsInspiredNativeEngine,
     v8_lineage: V8InspiredNativeEngine,
+    node_builtins: runtime_config::NodeBuiltinTarget,
 }
 
 impl Default for HybridRouter {
     fn default() -> Self {
-        Self {
-            quickjs_lineage: QuickJsInspiredNativeEngine,
-            v8_lineage: V8InspiredNativeEngine,
-        }
+        Self::with_node_builtins(runtime_config::NodeBuiltinTarget::default())
     }
 }
 
 impl HybridRouter {
+    /// Select version-sensitive intrinsics for both native lanes. Prepared
+    /// programs may be shared across routers. The executing router selects
+    /// the built-ins without changing the program or its capabilities.
+    pub fn with_node_builtins(node_builtins: runtime_config::NodeBuiltinTarget) -> Self {
+        Self {
+            quickjs_lineage: QuickJsInspiredNativeEngine,
+            v8_lineage: V8InspiredNativeEngine,
+            node_builtins,
+        }
+    }
+
+    fn settings(
+        &self,
+        instruction_budget: Option<u64>,
+        memory_budget: Option<EngineMemoryBudget>,
+    ) -> EngineEvalBudgets {
+        EngineEvalBudgets {
+            instruction_budget,
+            memory_budget,
+            node_builtins: self.node_builtins,
+        }
+    }
+
     pub fn classify_source_route(source: &str) -> RouteReason {
         route_reason_for_source(source)
     }
 
     #[allow(clippy::result_large_err)]
     pub fn eval(&mut self, source: &str) -> EvalResult<EvalOutcome> {
-        self.eval_routed(source, EngineEvalBudgets::default())
+        self.eval_routed(source, self.settings(None, None))
     }
 
     /// Same routing and semantics as [`Self::eval`], but with the per-lane
@@ -2025,13 +2047,7 @@ impl HybridRouter {
         source: &str,
         instruction_budget: u64,
     ) -> EvalResult<EvalOutcome> {
-        self.eval_routed(
-            source,
-            EngineEvalBudgets {
-                instruction_budget: Some(instruction_budget),
-                memory_budget: None,
-            },
-        )
+        self.eval_routed(source, self.settings(Some(instruction_budget), None))
     }
 
     /// Same routing and semantics as [`Self::eval`], but with the per-lane
@@ -2046,13 +2062,7 @@ impl HybridRouter {
         instruction_budget: Option<u64>,
         memory_budget: Option<EngineMemoryBudget>,
     ) -> EvalResult<EvalOutcome> {
-        self.eval_routed(
-            source,
-            EngineEvalBudgets {
-                instruction_budget,
-                memory_budget,
-            },
-        )
+        self.eval_routed(source, self.settings(instruction_budget, memory_budget))
     }
 
     /// Parse, statically validate, and lower one trusted Hybrid eval source
@@ -2094,7 +2104,7 @@ impl HybridRouter {
     /// reused.
     #[allow(clippy::result_large_err)]
     pub fn eval_prepared(&mut self, prepared: &PreparedHybridEval) -> EvalResult<EvalOutcome> {
-        self.eval_prepared_routed(prepared, EngineEvalBudgets::default())
+        self.eval_prepared_routed(prepared, self.settings(None, None))
     }
 
     /// Execute a prepared eval with an explicit instruction budget. The
@@ -2105,13 +2115,7 @@ impl HybridRouter {
         prepared: &PreparedHybridEval,
         instruction_budget: u64,
     ) -> EvalResult<EvalOutcome> {
-        self.eval_prepared_routed(
-            prepared,
-            EngineEvalBudgets {
-                instruction_budget: Some(instruction_budget),
-                memory_budget: None,
-            },
-        )
+        self.eval_prepared_routed(prepared, self.settings(Some(instruction_budget), None))
     }
 
     /// Crate-private matched-control counterpart of
@@ -2127,10 +2131,7 @@ impl HybridRouter {
     ) -> EvalResult<PreparedTierDispatchObservation> {
         self.eval_prepared_routed_with_dispatch_policy(
             prepared,
-            EngineEvalBudgets {
-                instruction_budget: Some(instruction_budget),
-                memory_budget: None,
-            },
+            self.settings(Some(instruction_budget), None),
             dispatch_policy,
         )
     }
@@ -2146,13 +2147,7 @@ impl HybridRouter {
         instruction_budget: Option<u64>,
         memory_budget: Option<EngineMemoryBudget>,
     ) -> EvalResult<EvalOutcome> {
-        self.eval_prepared_routed(
-            prepared,
-            EngineEvalBudgets {
-                instruction_budget,
-                memory_budget,
-            },
-        )
+        self.eval_prepared_routed(prepared, self.settings(instruction_budget, memory_budget))
     }
 
     #[allow(clippy::result_large_err)]
@@ -2757,7 +2752,7 @@ pub fn eval_with_diagnostics(
     goal: Option<ParseGoal>,
     lane: Option<LaneChoice>,
 ) -> Result<EvalOutcome, Box<EvalDiagnostic>> {
-    eval_observed_with_diagnostics(source, goal, lane, None, None)
+    eval_observed_with_diagnostics(source, goal, lane, None, None, Default::default())
 }
 
 /// Evaluate a Test262 async case with the realm's native `$DONE` callback.
@@ -2768,8 +2763,14 @@ pub fn eval_async_test262_with_diagnostics(
     lane: Option<LaneChoice>,
 ) -> Result<(EvalOutcome, baseline_interpreter::Test262AsyncCompletion), Box<EvalDiagnostic>> {
     let completion = AsyncCompletionSink::default();
-    let outcome =
-        eval_observed_with_diagnostics(source, goal, lane, Some(completion.clone()), None)?;
+    let outcome = eval_observed_with_diagnostics(
+        source,
+        goal,
+        lane,
+        Some(completion.clone()),
+        None,
+        Default::default(),
+    )?;
     let state = completion
         .get()
         .copied()
@@ -2792,22 +2793,43 @@ pub fn eval_test262_with_setup(
     ),
     Box<EvalDiagnostic>,
 > {
-    let completion = asynchronous.then(AsyncCompletionSink::default);
-    let outcome = eval_observed_with_diagnostics(
-        &sources.test,
-        goal,
-        lane,
-        completion.clone(),
-        Some(&sources.setup),
-    )?;
-    Ok((
-        outcome,
-        completion.map(|sink| {
-            sink.get()
-                .copied()
-                .unwrap_or(baseline_interpreter::Test262AsyncCompletion::Pending)
-        }),
-    ))
+    HybridRouter::default().eval_test262_with_setup(sources, goal, lane, asynchronous)
+}
+
+impl HybridRouter {
+    /// Evaluate the helpers and guest in a single realm using this router's
+    /// built-ins, including when a native lane is selected explicitly.
+    pub fn eval_test262_with_setup(
+        &self,
+        sources: &test262_harness::Test262ExecutionSources<'_>,
+        goal: Option<ParseGoal>,
+        lane: Option<LaneChoice>,
+        asynchronous: bool,
+    ) -> Result<
+        (
+            EvalOutcome,
+            Option<baseline_interpreter::Test262AsyncCompletion>,
+        ),
+        Box<EvalDiagnostic>,
+    > {
+        let completion = asynchronous.then(AsyncCompletionSink::default);
+        let outcome = eval_observed_with_diagnostics(
+            &sources.test,
+            goal,
+            lane,
+            completion.clone(),
+            Some(&sources.setup),
+            self.node_builtins,
+        )?;
+        Ok((
+            outcome,
+            completion.map(|sink| {
+                sink.get()
+                    .copied()
+                    .unwrap_or(baseline_interpreter::Test262AsyncCompletion::Pending)
+            }),
+        ))
+    }
 }
 
 fn test262_setup_error(label: &str, mut error: EvalError) -> Box<EvalDiagnostic> {
@@ -2823,6 +2845,7 @@ fn eval_observed_with_diagnostics(
     lane: Option<LaneChoice>,
     async_completion: Option<AsyncCompletionSink>,
     test262: Option<&[(&str, &str)]>,
+    node_builtins: runtime_config::NodeBuiltinTarget,
 ) -> Result<EvalOutcome, Box<EvalDiagnostic>> {
     let scope = match lane {
         Some(LaneChoice::QuickJs) => "quickjs",
@@ -2873,7 +2896,10 @@ fn eval_observed_with_diagnostics(
     let output = execute_prepared_eval(
         &prepared,
         lane,
-        EngineEvalBudgets::default(),
+        EngineEvalBudgets {
+            node_builtins,
+            ..Default::default()
+        },
         PreparedTierDispatchPolicy::Production,
         false,
         Some(EvalObservation {
@@ -3305,9 +3331,11 @@ fn eval_lane_router_for_ir3(
     }
 
     let mut quickjs_config = InterpreterConfig::quickjs_defaults();
+    quickjs_config.node_builtins = budgets.node_builtins;
     quickjs_config.granted_capabilities = granted_capabilities.clone();
     quickjs_config.process_shape_read_allowed = true;
     let mut v8_config = InterpreterConfig::v8_defaults();
+    v8_config.node_builtins = budgets.node_builtins;
     v8_config.granted_capabilities = granted_capabilities;
     v8_config.process_shape_read_allowed = true;
     if let Some(budget) = budgets.instruction_budget {
@@ -3591,6 +3619,32 @@ mod tests {
     }
 
     #[test]
+    fn node_builtins_belong_to_the_executing_realm_not_the_prepared_program() {
+        use runtime_config::NodeBuiltinTarget::{Node22, Node24, Node26};
+        for source in [
+            "typeof Atomics.pause === 'function' ? 1 : 0;",
+            "async function f() { await 0; } typeof Atomics.pause === 'function' ? 1 : 0;",
+        ] {
+            let prepared = HybridRouter::prepare_eval(source).unwrap();
+            for (target, expected) in [(Node22, "0"), (Node26, "1"), (Node24, "1"), (Node22, "0")] {
+                let mut router = HybridRouter::with_node_builtins(target);
+                let first = router.eval(source).unwrap();
+                assert_eq!(first.value, expected);
+                assert_eq!(router.eval_prepared(&prepared).unwrap().value, expected);
+                let budgeted = router
+                    .eval_prepared_with_budgets(&prepared, Some(50_000), None)
+                    .unwrap();
+                assert_eq!(budgeted.value, expected);
+                assert_eq!(budgeted.engine, first.engine);
+                let err = router
+                    .eval_prepared_with_instruction_budget(&prepared, 1)
+                    .unwrap_err();
+                assert_eq!(err.class(), EvalErrorClass::Runtime);
+            }
+        }
+    }
+
+    #[test]
     fn eval_one_plus_one_returns_two() {
         let mut router = HybridRouter::default();
         let out = router.eval("1 + 1;").expect("eval should succeed");
@@ -3842,7 +3896,7 @@ mod tests {
             LaneChoice::QuickJs,
             EngineEvalBudgets {
                 instruction_budget: Some(1_000_000),
-                memory_budget: None,
+                ..Default::default()
             },
         )
         .expect("QuickJS-profile Tier-I execution");
@@ -3851,7 +3905,7 @@ mod tests {
             LaneChoice::V8,
             EngineEvalBudgets {
                 instruction_budget: Some(1_000_000),
-                memory_budget: None,
+                ..Default::default()
             },
         )
         .expect("V8-profile Tier-I execution");

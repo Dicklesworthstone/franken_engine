@@ -1725,8 +1725,12 @@ struct BinaryComparisons {
     remaining: u64,
     completed: u64,
     counted: bool,
-    args: [FastScalar; 2],
-    value: FastScalar,
+    last: ComparisonResult,
+}
+
+enum ComparisonResult {
+    IntegerDifference([i64; 2]),
+    Scalar([FastScalar; 2], FastScalar),
 }
 
 struct ComparisonFields {
@@ -1806,8 +1810,7 @@ impl BinaryComparisons {
             remaining,
             completed: 0,
             counted,
-            args: [FastScalar::Undefined; 2],
-            value: FastScalar::Undefined,
+            last: ComparisonResult::Scalar([FastScalar::Undefined; 2], FastScalar::Undefined),
         })
     }
 }
@@ -1832,6 +1835,23 @@ impl SortCallbacks<'_> {
             return None;
         }
         let op = pending.op;
+        // A private merge observes only the sign. Subtraction is exact for
+        // a safe-integer result and even the promoted difference cannot
+        // change its sign. Publish the exact JS Number at the next flush.
+        // Admission proved both operand indices are in 0..2, including
+        // reversed operands and comparisons of an argument with itself.
+        if pending.fields.is_none()
+            && op.opcode == FastOpcode::Sub
+            && let (Value::Int(x), Value::Int(y)) = (a, b)
+        {
+            let pair = [*x, *y];
+            let order = pair[usize::from(op.lhs)].cmp(&pair[usize::from(op.rhs)]);
+            pending.last = ComparisonResult::IntegerDifference(pair);
+            pending.remaining -= 1;
+            pending.completed += 1;
+            self.core.instructions_executed += pending.ticks;
+            return Some(order);
+        }
         let args = [FastScalar::from_value(a)?, FastScalar::from_value(b)?];
         let numeric = |v| matches!(v, FastScalar::Int(_) | FastScalar::Float(_));
         let mut witness = self.core.nondeterminism_trace.deterministic_witness;
@@ -1872,8 +1892,7 @@ impl SortCallbacks<'_> {
             fields.last = [left, right];
             self.core.nondeterminism_trace.deterministic_witness = witness;
         }
-        pending.args = args;
-        pending.value = value;
+        pending.last = ComparisonResult::Scalar(args, value);
         pending.remaining -= 1;
         pending.completed += 1;
         // The hole meter observes the exact guest count at the next pair.
@@ -1894,7 +1913,15 @@ impl SortCallbacks<'_> {
             hook.record_unsampled_neutral_calls(run.completed);
         }
         let mut locals = [FastScalar::Undefined; CALLBACK_REGISTERS];
-        locals[..2].copy_from_slice(&run.args);
+        let (args, value) = match run.last {
+            ComparisonResult::IntegerDifference(pair) => {
+                let value =
+                    fast_js_int_sub(pair[usize::from(run.op.lhs)], pair[usize::from(run.op.rhs)]);
+                (pair.map(FastScalar::Int), value)
+            }
+            ComparisonResult::Scalar(args, value) => (args, value),
+        };
+        locals[..2].copy_from_slice(&args);
         let mut steps = BinaryComparisons::STEPS;
         if let Some(fields) = run.fields {
             for (load, value) in fields.reads.into_iter().zip(fields.last) {
@@ -1902,10 +1929,10 @@ impl SortCallbacks<'_> {
             }
             steps += 2;
         }
-        locals[usize::from(run.op.dst)] = run.value;
-        let args = run.args.map(FastScalar::into_value);
+        locals[usize::from(run.op.dst)] = value;
+        let args = args.map(FastScalar::into_value);
         self.core
-            .publish_callback_frames(run.window, self.comparator, &args, run.value, &locals);
+            .publish_callback_frames(run.window, self.comparator, &args, value, &locals);
         self.core
             .advance_public_callbacks(run.window, steps, steps - 2, run.completed);
     }
@@ -13444,6 +13471,84 @@ mod tests {
                         assert_eq!(observed.tripwire_stats().unwrap().calls, 1037);
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn public_callback_integer_differences_preserve_promoted_results_and_mixed_exits() {
+        use crate::ifc_artifacts::Label;
+
+        for expression in ["a-b", "b-a", "a-a", "b-b"] {
+            let module = lower_script(&format!(
+                "function cmp(a,b) {{ return {expression}; }} cmp;"
+            ));
+            let callee = Value::Function(1);
+            let make = |optimized: bool| {
+                let mut core = callback_with_capture(&module, Default::default());
+                if !optimized {
+                    core.top_level_compact_tier1 = None;
+                }
+                core.config.instruction_budget = 50_000;
+                core.active_inline_callback_context_label = Some(Label::Public);
+                let hook = budgeted_hooks();
+                core.set_hook(hook.clone());
+                core.invoke_inline_method_call_with_argument_label(
+                    Some(&module),
+                    callee.clone(),
+                    Value::Undefined,
+                    [Value::Int(7), Value::Int(9)],
+                    None,
+                )
+                .unwrap();
+                (core, hook)
+            };
+            let (mut fast, observed) = make(true);
+            let (mut slow, reference) = make(false);
+            let extremes = [Value::Int(MAX_SAFE_INTEGER), Value::Int(-MAX_SAFE_INTEGER)];
+            let window = fast
+                .public_callback_window(&module, &callee, &Value::Undefined, &extremes)
+                .expect("warm comparison");
+            let plan = super::BinaryComparisons::admit(&fast, window).unwrap();
+            assert!(plan.fields.is_none());
+            assert_eq!(plan.op.opcode, super::FastOpcode::Sub);
+            let pairs = [
+                [Value::Int(1), Value::Int(1)],
+                extremes,
+                [Value::Float(Float64::new(-0.0)), Value::Int(0)],
+                [Value::Int(-MAX_SAFE_INTEGER), Value::Int(MAX_SAFE_INTEGER)],
+                [Value::Undefined, Value::Int(3)],
+                [Value::Int(9), Value::Int(7)],
+            ];
+            // End runs on a promoted Number, on a signed zero and on an
+            // ordinary fallback. Then check each transition in a single run.
+            for count in 1..=pairs.len() {
+                {
+                    let mut compare = fast.sort_comparisons(Some(&module), &callee);
+                    for [left, right] in &pairs[..count] {
+                        slow.charge_native_hole_read().unwrap();
+                        let expected = slow
+                            .generic_sort_compare(
+                                Some(&module),
+                                left.clone(),
+                                right.clone(),
+                                &callee,
+                            )
+                            .unwrap();
+                        slow.observe_scoped_callback_result().unwrap();
+                        assert_eq!(compare(left, right).unwrap(), expected, "{expression}");
+                    }
+                }
+                assert_eq!(fast.instructions_executed, slow.instructions_executed);
+                assert_eq!(fast.native_hole_reads.get(), slow.native_hole_reads.get());
+                assert_eq!(fast.seed_epoch, slow.seed_epoch);
+                assert_eq!(fast.register_dirty_end, slow.register_dirty_end);
+                assert_eq!(fast.registers.value, slow.registers.value);
+                assert_eq!(fast.register_labels, slow.register_labels);
+                assert_eq!(fast.estimated_memory_bytes, slow.estimated_memory_bytes);
+                assert_eq!(fast.nondeterminism_trace, slow.nondeterminism_trace);
+                assert_eq!(observed.tripwire_stats(), reference.tripwire_stats());
+                assert_eq!(observed.decision_records(), reference.decision_records());
             }
         }
     }

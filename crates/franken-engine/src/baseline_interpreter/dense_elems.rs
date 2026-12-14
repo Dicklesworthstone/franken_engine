@@ -186,6 +186,20 @@ pub struct PackedValElems {
 }
 
 impl PackedValElems {
+    /// Remove one tag from the overflow bookkeeping. The caller compacts
+    /// once at the end of the range so the admission and release agree.
+    fn take_tagged(&mut self, tag: TaggedVal) -> Value {
+        let Some(index) = tag.as_side_table() else {
+            return tag.try_to_scalar_value().unwrap_or(Value::Undefined);
+        };
+        let slot = &mut self.overflow[index as usize];
+        self.overflow_bytes = self
+            .overflow_bytes
+            .saturating_sub(InterpreterCore::estimate_value_bytes(slot));
+        self.live_overflow -= 1;
+        std::mem::replace(slot, Value::Undefined)
+    }
+
     /// Dropped side-table entries keep their fixed charge until the table
     /// is emptied or compacted. An alternating push/shift must never grow
     /// that table without bound. Scan the live tags only after at least as
@@ -547,6 +561,44 @@ fn take_numeric<T: Copy>(values: &mut Vec<T>, head: &mut u32, front: bool) -> Op
     Some(value)
 }
 
+/// Consume the unused prefix before moving a numeric vector. When the
+/// prefix runs out, leave room for half the live elements. Repeated
+/// prepends now pay for one suffix copy per geometrically growing block.
+fn splice_numeric<T: Copy + Default>(
+    values: &mut Vec<T>,
+    head: &mut u32,
+    start: usize,
+    delete: usize,
+    items: impl ExactSizeIterator<Item = T>,
+    decode: impl Fn(T) -> Value,
+) -> Vec<Value> {
+    let first = *head as usize + start;
+    let end = first + delete;
+    let removed = if start == 0 {
+        let removed = values[first..end].iter().copied().map(decode).collect();
+        let count = items.len();
+        let offset = if end >= count {
+            end - count
+        } else {
+            let old_len = values.len();
+            let keep = old_len - end;
+            let reserve = (keep + count) / 2;
+            values.resize(reserve + count + keep, T::default());
+            values.copy_within(end..old_len, reserve + count);
+            reserve
+        };
+        *head = offset as u32;
+        for (dst, item) in values[offset..offset + count].iter_mut().zip(items) {
+            *dst = item;
+        }
+        removed
+    } else {
+        values.splice(first..end, items).map(decode).collect()
+    };
+    trim_numeric_prefix(values, head);
+    removed
+}
+
 impl DenseElems {
     #[inline(always)]
     pub fn kind(&self) -> DenseElementKind {
@@ -901,7 +953,10 @@ impl DenseElems {
     /// the final width, even the integers before the first wide value.
     #[inline]
     pub(super) fn predict_extend_delta(&self, values: &[Value]) -> Option<u64> {
-        let len = self.dense_len();
+        self.predict_growth(self.dense_len(), values)
+    }
+
+    fn predict_growth(&self, len: usize, values: &[Value]) -> Option<u64> {
         if self.is_sparse() || len.checked_add(values.len())? > DENSE_INDEX_LIMIT as usize {
             return None;
         }
@@ -951,7 +1006,12 @@ impl DenseElems {
     }
 
     fn truncation_release(&self, new_len: usize) -> u64 {
-        let removed = self.dense_len().saturating_sub(new_len) as u64;
+        let len = self.dense_len();
+        self.range_release(new_len.min(len)..len)
+    }
+
+    fn range_release(&self, range: Range<usize>) -> u64 {
+        let removed = range.len() as u64;
         if removed == 0 {
             return 0;
         }
@@ -961,7 +1021,8 @@ impl DenseElems {
             Self::PackedVal(p) => {
                 let mut live = p.live_overflow;
                 let mut released = 8 * removed;
-                for tag in p.values.range(new_len..) {
+                let new_len = p.values.len() - range.len();
+                for tag in p.values.range(range) {
                     if let Some(idx) = tag.as_side_table() {
                         live -= 1;
                         released = released.saturating_add(InterpreterCore::estimate_value_bytes(
@@ -1045,19 +1106,98 @@ impl DenseElems {
                 } else {
                     p.values.pop_back()?
                 };
-                let out = if let Some(idx) = tv.as_side_table() {
-                    let slot = &mut p.overflow[idx as usize];
-                    let old_dyn = InterpreterCore::estimate_value_bytes(slot);
-                    p.overflow_bytes = p.overflow_bytes.saturating_sub(old_dyn);
-                    p.live_overflow = p.live_overflow.saturating_sub(1);
-                    std::mem::replace(slot, Value::Undefined)
-                } else {
-                    tv.try_to_scalar_value().unwrap_or(Value::Undefined)
-                };
+                let out = p.take_tagged(tv);
                 p.trim_after_removal();
                 Some(out)
             }
         }
+    }
+
+    fn splice_values(
+        &mut self,
+        start: usize,
+        delete: usize,
+        items: Vec<Value>,
+    ) -> Result<Vec<Value>, Vec<Value>> {
+        let len = self.dense_len();
+        if self.is_sparse()
+            || start.checked_add(delete).is_none_or(|end| end > len)
+            || (len - delete)
+                .checked_add(items.len())
+                .is_none_or(|n| n > DENSE_INDEX_LIMIT as usize)
+            || items.iter().any(|v| matches!(v, Value::Accessor { .. }))
+        {
+            return Err(items);
+        }
+        if matches!(self, Self::Empty) {
+            for item in items {
+                self.push_value(item).expect("preflighted dense data");
+            }
+            return Ok(Vec::new());
+        }
+        if matches!(self, Self::PackedSmi(..))
+            && items
+                .iter()
+                .any(|v| !matches!(v, Value::Int(n) if i32::try_from(*n).is_ok()))
+        {
+            if items.iter().all(|v| value_as_packed_f64(v).is_some()) {
+                self.widen_smi_to_f64();
+            } else {
+                self.widen_to_packed_val();
+            }
+        } else if matches!(self, Self::PackedF64(..))
+            && items.iter().any(|v| value_as_packed_f64(v).is_none())
+        {
+            self.widen_to_packed_val();
+        }
+        let removed = match self {
+            Self::PackedSmi(values, head) => splice_numeric(
+                values,
+                head,
+                start,
+                delete,
+                items.into_iter().map(|value| {
+                    let Value::Int(n) = value else { unreachable!() };
+                    n as i32
+                }),
+                |n| Value::Int(i64::from(n)),
+            ),
+            Self::PackedF64(values, head) => splice_numeric(
+                values,
+                head,
+                start,
+                delete,
+                items
+                    .iter()
+                    .map(|v| value_as_packed_f64(v).expect("numeric batch")),
+                decode_packed_f64,
+            ),
+            Self::PackedVal(p) => {
+                // Bring the edit to the front of the deque and restore
+                // logical order afterwards. Prefix edits need no rotation.
+                p.values.rotate_left(start);
+                let mut removed = Vec::with_capacity(delete);
+                for _ in 0..delete {
+                    let tag = p.values.pop_front().expect("checked range");
+                    removed.push(p.take_tagged(tag));
+                }
+                p.trim_after_removal();
+                for item in items.into_iter().rev() {
+                    let tag = encode_tagged_into_overflow(
+                        item,
+                        &mut p.overflow,
+                        &mut p.overflow_bytes,
+                        &mut p.live_overflow,
+                    )
+                    .expect("bounded dense data");
+                    p.values.push_front(tag);
+                }
+                p.values.rotate_right(start);
+                removed
+            }
+            Self::Empty | Self::Sparse => unreachable!(),
+        };
+        Ok(removed)
     }
 
     /// Truncate dense elements to `new_len` (used by `arr.length = new_len`).
@@ -2638,8 +2778,45 @@ impl ObjectProperties {
         len: u32,
         items: Vec<Value>,
     ) -> Result<(), Vec<Value>> {
-        self.materialize_all_to_fallback_mut()
-            .unshift_dense_index_values(len, items)
+        self.splice_dense_index_values(len, 0, 0, items).map(drop)
+    }
+
+    /// One edit of a proved dense data range. In packed storage the
+    /// surviving tags widen at most once. In an ordered queue the changed
+    /// key charges are exactly the keys gained or lost at the high end.
+    pub(super) fn dense_splice_delta(
+        &self,
+        len: u32,
+        start: u32,
+        delete: u32,
+        items: &[Value],
+    ) -> Option<(u64, u64)> {
+        let end = start.checked_add(delete)?;
+        if end > len {
+            return None;
+        }
+        let keep = len - delete;
+        if !self.is_dense_sparse() {
+            if self.dense_elems_len() != len {
+                return None;
+            }
+            let added = self.dense_elems.predict_growth(keep as usize, items)?;
+            let released = self.dense_elems.range_release(start as usize..end as usize);
+            return Some((released, added));
+        }
+        let new_len = keep.checked_add(u32::try_from(items.len()).ok()?)?;
+        let key = |i| super::estimate_index_property_entry_bytes(i, 0);
+        let mut released = InterpreterCore::saturating_sum((new_len..len).map(key));
+        for i in start..end {
+            released =
+                released.saturating_add(InterpreterCore::estimate_value_bytes(self.get_index(i)?));
+        }
+        let added = InterpreterCore::saturating_sum((len..new_len).map(key)).saturating_add(
+            InterpreterCore::saturating_sum(
+                items.iter().map(InterpreterCore::estimate_value_bytes),
+            ),
+        );
+        Some((released, added))
     }
 
     pub fn splice_dense_index_values(
@@ -2649,8 +2826,17 @@ impl ObjectProperties {
         delete_count: u32,
         items: Vec<Value>,
     ) -> Result<Vec<Value>, Vec<Value>> {
-        self.materialize_all_to_fallback_mut()
-            .splice_dense_index_values(len, start, delete_count, items)
+        if self.is_dense_sparse() {
+            return self
+                .ensure_ordinary_fallback_mut()
+                .splice_dense_index_values(len, start, delete_count, items);
+        }
+        if self.dense_elems_len() != len {
+            return Err(items);
+        }
+        self.invalidate_view();
+        self.dense_elems
+            .splice_values(start as usize, delete_count as usize, items)
     }
 
     #[inline]
@@ -3047,6 +3233,98 @@ impl<'de> Deserialize<'de> for ObjectProperties {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dense_elems_range_edits_match_vec_splice_across_widths_and_heads() {
+        let minus_zero = Value::Float(Float64::new(-0.0));
+        let mut props = ObjectProperties::new();
+        let mut model = Vec::new();
+        for i in 0..512_u32 {
+            let items = vec![Value::Int(i64::from(i)), Value::Int(-i64::from(i))];
+            let len = model.len() as u32;
+            let before = props.estimated_bytes();
+            let (old, next) = props.dense_splice_delta(len, 0, 0, &items).unwrap();
+            props
+                .unshift_dense_index_values(len, items.clone())
+                .unwrap();
+            model.splice(0..0, items);
+            assert_eq!(props.estimated_bytes(), before - old + next);
+            if i % 3 == 0 {
+                assert_eq!(
+                    props.shift_dense_index_values(len + 2),
+                    Some(model.remove(0))
+                );
+            }
+            assert!(matches!(&props.dense_elems,
+                DenseElems::PackedSmi(values, head)
+                    if (*head as usize) < model.len() && values.len() - *head as usize == model.len()
+            ));
+        }
+        let mut seed = 113_u32;
+        for step in 0..2048 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let len = model.len() as u32;
+            let start = match step % 4 {
+                0 => 0,
+                1 => len,
+                _ => seed % (len + 1),
+            };
+            let count = ((seed >> 7) % 7).min(len - start);
+            let items: Vec<_> = (0..(seed >> 18) % 5)
+                .map(|i| match step {
+                    0..=127 => Value::Int(i64::from(i)),
+                    128..=255 if i == 0 => minus_zero.clone(),
+                    128..=255 => Value::Float(Float64::new(f64::from(i) + 0.25)),
+                    _ if i == 0 => Value::Str("payload stored out of line".into()),
+                    _ if i == 1 => Value::Object(super::super::ObjectId(step)),
+                    _ => Value::Int(i64::from(seed)),
+                })
+                .collect();
+            let before = props.estimated_bytes();
+            let (old, next) = props.dense_splice_delta(len, start, count, &items).unwrap();
+            let removed = props
+                .splice_dense_index_values(len, start, count, items.clone())
+                .unwrap();
+            let expected: Vec<_> = model
+                .splice(start as usize..(start + count) as usize, items)
+                .collect();
+            assert_eq!(removed, expected);
+            assert_eq!(props.estimated_bytes(), before - old + next, "edit {step}");
+            assert_eq!(props.dense_elems_len() as usize, model.len());
+            assert!(!props.is_dense_sparse());
+            assert!(!props.is_materialized_view_cached());
+            for (i, expected) in model.iter().enumerate() {
+                let actual = props.get_index_value(i as u32).unwrap();
+                assert_eq!(&actual, expected, "edit {step} index {i}");
+                if let Value::Float(n) = expected {
+                    assert!(matches!(actual, Value::Float(v) if n.0.to_bits() == v.0.to_bits()));
+                }
+            }
+        }
+        let len = props.dense_elems_len();
+        let bytes = props.estimated_bytes();
+        for (start, count, value) in [
+            (len + 1, 0, Value::Null),
+            (len, 1, Value::Int(1)),
+            (
+                0,
+                0,
+                Value::Accessor {
+                    get: None,
+                    set: None,
+                },
+            ),
+        ] {
+            let items = vec![value];
+            assert_eq!(props.dense_splice_delta(len, start, count, &items), None);
+            assert_eq!(
+                props.splice_dense_index_values(len, start, count, items.clone()),
+                Err(items)
+            );
+            assert_eq!(props.estimated_bytes(), bytes);
+            assert_eq!(props.dense_elems_len(), len);
+        }
+    }
 
     #[test]
     fn dense_elems_preflight_matches_materialized_writes_and_deletes() {

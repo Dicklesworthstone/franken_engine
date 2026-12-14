@@ -9652,9 +9652,9 @@ impl InterpreterCore {
 
     /// `Array.prototype.unshift` of `items` onto an extensible array that
     /// `dense_array_moves_are_plain` admits: the items take the first indices
-    /// and the existing values move up inside the property carrier, so only
-    /// the new top entries are added. Their estimate is checked against the
-    /// memory budget before anything changes. Returns the new length, or the
+    /// and the existing values move up inside the property carrier. Check
+    /// the new width and retained storage against the memory budget before
+    /// anything changes. Returns the new length, or the
     /// items back with nothing changed when the array does not qualify
     /// (bd-9vouw.472).
     pub(super) fn unshift_dense_array_in_place(
@@ -9689,18 +9689,21 @@ impl InterpreterCore {
                 }
             })?;
         }
-        // The carrier gains exactly the entries `len..new_len`; the estimate
-        // is a sum over entries, and the values only move, so the gain is
-        // those keys' entries holding the items.
-        let added_bytes =
-            Self::saturating_sum((len..new_len).zip(&items).map(|(index, item)| {
-                Self::estimate_property_entry_bytes(&index.to_string(), item)
-            }));
-        let requested_bytes = self.estimated_memory_bytes.saturating_add(added_bytes);
+        let heap_index = array_id.0 as usize;
+        let properties = &self.heap[heap_index].properties;
+        let Some(length_slot) = properties.ordinary_slot_of("length") else {
+            return Ok(Err(items));
+        };
+        let Some((released, added)) = properties.dense_splice_delta(len_u32, 0, 0, &items) else {
+            return Ok(Err(items));
+        };
+        let requested_bytes = self
+            .estimated_memory_bytes
+            .saturating_sub(released)
+            .saturating_add(added);
         if self.memory_request_exceeds_budget(requested_bytes, self.config.max_total_memory_bytes) {
             return Err(self.memory_budget_error(requested_bytes, self.heap_object_count_u32()));
         }
-        let heap_index = array_id.0 as usize;
         let refused = self.mutate_heap(|heap| {
             heap[heap_index]
                 .properties
@@ -9711,8 +9714,14 @@ impl InterpreterCore {
             return Ok(Err(items));
         }
         self.estimated_memory_bytes = requested_bytes;
-        let new_len_int = i64::try_from(new_len).unwrap_or(i64::MAX);
-        self.set_object_property(array_id, "length".to_string(), Value::Int(new_len_int))?;
+        // The checked move only touches indices. The same writable Int
+        // length slot survives and the new u32 length is also inline.
+        let written = self.mutate_heap(|heap| {
+            heap[heap_index]
+                .properties
+                .set_ordinary_slot_int(length_slot, new_len as i64)
+        });
+        debug_assert!(written);
         self.refresh_dense_length_cache(array_id, new_len, true);
         self.gc_write_barrier(array_id);
         self.heap
@@ -9726,9 +9735,9 @@ impl InterpreterCore {
     /// `Array.prototype.splice` on an array `dense_array_moves_are_plain`
     /// admits (and that is extensible when it grows): the deleted values
     /// leave, the items take their place and the values after them move
-    /// inside the property carrier, entries changing only at the top. The
-    /// estimate changes by exactly the top keys added or removed and the
-    /// values exchanged, checked against the memory budget before anything
+    /// inside the property carrier. The estimate includes a possible width
+    /// change, overflow retention and any dictionary keys gained or lost,
+    /// checked against the memory budget before anything
     /// changes. Returns the deleted values in order, or the items back with
     /// nothing changed when the array does not qualify (bd-9vouw.472).
     pub(super) fn splice_dense_array_in_place(
@@ -9769,34 +9778,21 @@ impl InterpreterCore {
                 }
             })?;
         }
-        // The estimate is a sum over entries: an entry is its key's part
-        // (the entry with an undefined value, which costs nothing) plus its
-        // value's bytes. Keys change only at the top; values are exchanged.
         let heap_index = array_id.0 as usize;
-        let key_bytes = |index: usize| {
-            Self::estimate_property_entry_bytes(&index.to_string(), &Value::Undefined)
-        };
         let properties = &self.heap[heap_index].properties;
-        let deleted_value_bytes =
-            Self::saturating_sum((start..start + delete_count).map(|index| {
-                u32::try_from(index)
-                    .ok()
-                    .and_then(|index| properties.get_index(index))
-                    .map_or(0, Self::estimate_value_bytes)
-            }));
-        let added_bytes = Self::saturating_sum((len..new_len).map(key_bytes)).saturating_add(
-            Self::saturating_sum(items.iter().map(Self::estimate_value_bytes)),
-        );
-        let removed_bytes =
-            Self::saturating_sum((new_len..len).map(key_bytes)).saturating_add(deleted_value_bytes);
+        let Some(length_slot) = properties.ordinary_slot_of("length") else {
+            return Ok(Err(items));
+        };
+        let Some((removed_bytes, added_bytes)) =
+            properties.dense_splice_delta(len_u32, start_u32, delete_u32, &items)
+        else {
+            return Ok(Err(items));
+        };
         let requested_bytes = self
             .estimated_memory_bytes
-            .saturating_add(added_bytes)
-            .saturating_sub(removed_bytes);
-        if added_bytes > removed_bytes
-            && self
-                .memory_request_exceeds_budget(requested_bytes, self.config.max_total_memory_bytes)
-        {
+            .saturating_sub(removed_bytes)
+            .saturating_add(added_bytes);
+        if self.memory_request_exceeds_budget(requested_bytes, self.config.max_total_memory_bytes) {
             return Err(self.memory_budget_error(requested_bytes, self.heap_object_count_u32()));
         }
         let outcome = self.mutate_heap(|heap| {
@@ -9816,21 +9812,12 @@ impl InterpreterCore {
             // need truncation. Preserve the length's label/attributes while
             // avoiding the generic setter's full scan on a batch shrink.
             let new_len_u32 = as_u32(new_len).expect("new array length was checked");
-            let new_length = Value::Int(i64::from(new_len_u32));
-            let previous_bytes = self.heap[heap_index]
-                .properties
-                .get("length")
-                .map_or(0, |previous| {
-                    Self::estimate_property_entry_bytes("length", previous)
-                });
-            let next_bytes = Self::estimate_property_entry_bytes("length", &new_length);
-            self.apply_memory_component_delta(previous_bytes, next_bytes)?;
             self.mutate_heap(|heap| {
                 let object = &mut heap[heap_index];
-                *object
+                let written = object
                     .properties
-                    .get_mut("length")
-                    .expect("dense splice preserves the admitted length property") = new_length;
+                    .set_ordinary_slot_int(length_slot, i64::from(new_len_u32));
+                debug_assert!(written);
                 object.cached_dense_length = Some(new_len_u32);
             });
         }
@@ -15188,10 +15175,10 @@ impl InterpreterCore {
         object: &HeapObject,
         new_length: i64,
     ) -> Option<Vec<String>> {
-        if let Some(Value::Int(current_length)) = object.properties.get("length")
-            && *current_length >= 0
-            && new_length > *current_length
-            && u32::try_from(*current_length)
+        if let Some(current_length) = object.properties.get_ordinary_int("length")
+            && current_length >= 0
+            && new_length > current_length
+            && u32::try_from(current_length)
                 .is_ok_and(|length| object.cached_dense_length == Some(length))
         {
             return None;

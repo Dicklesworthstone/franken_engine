@@ -1542,6 +1542,72 @@ mod tests {
     }
 
     #[test]
+    fn packed_storage_admits_prepend_and_splice_at_exact_retained_bytes() {
+        let text = Value::Str("long prepended text payload".into());
+        let incoming = [
+            Value::Int(2),
+            Value::Float(Float64::new(-0.0)),
+            text.clone(),
+        ];
+        for (start, delete) in [(0, 0), (0, 2), (5, 1), (12, 0)] {
+            let (_, mut core) = bd_ojvo1_test_core();
+            let mut plain: Vec<_> = (0..12).map(Value::Int).collect();
+            let id = core.alloc_array_from_values(&plain).unwrap();
+            let slot = id.0 as usize;
+            let before = core.estimated_memory_bytes();
+            let epoch = core.seed_epoch;
+            let new_len = 12 - delete + incoming.len();
+            let added =
+                8 * new_len as u64 + 32 + InterpreterCore::estimate_value_bytes(&text) - 4 * 12;
+            let target = before + added;
+            let apply = |core: &mut InterpreterCore| {
+                if start == 0 && delete == 0 {
+                    return core
+                        .unshift_dense_array_in_place(id, 12, incoming.to_vec())
+                        .map(|r| {
+                            r.map(|len| {
+                                assert_eq!(len, new_len);
+                                Vec::new()
+                            })
+                        });
+                }
+                core.splice_dense_array_in_place(id, 12, start, delete, incoming.to_vec())
+            };
+            core.gc_clear_remembered_set();
+            core.config.max_total_memory_bytes = target - 1;
+            assert!(matches!(
+                apply(&mut core),
+                Err(InterpreterError::MemoryBudgetExceeded { .. })
+            ));
+            assert_eq!(core.estimated_memory_bytes(), before);
+            assert_eq!(core.seed_epoch, epoch);
+            assert!(!core.gc_is_remembered(id));
+            assert_eq!(core.heap[slot].properties.dense_elems_estimated_bytes(), 48);
+            assert_eq!(core.heap[slot].cached_dense_length, Some(12));
+            core.config.max_total_memory_bytes = target;
+            let removed = apply(&mut core).unwrap().unwrap();
+            let expected: Vec<_> = plain
+                .splice(start..start + delete, incoming.clone())
+                .collect();
+            assert_eq!(removed, expected);
+            let object = &core.heap[slot];
+            assert!(!object.properties.is_dense_sparse());
+            assert!(!object.properties.is_materialized_view_cached());
+            assert_eq!(
+                object.properties.get_ordinary_int("length"),
+                Some(new_len as i64)
+            );
+            assert_eq!(object.cached_dense_length, Some(new_len as u32));
+            for (i, value) in plain.into_iter().enumerate() {
+                assert_eq!(object.properties.get_index_value(i as u32), Some(value));
+            }
+            assert!(core.gc_is_remembered(id));
+            assert_eq!(core.estimated_memory_bytes(), target);
+            assert_eq!(core.recompute_estimated_memory_bytes(), target);
+        }
+    }
+
+    #[test]
     fn packed_storage_checks_exact_width_and_downgrade_before_mutation() {
         let fixture = vec![Value::Int(42); 37];
         for (key, value) in [

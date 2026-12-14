@@ -1,4 +1,4 @@
-//! Inline calls of one invariant, scope-inert arithmetic function into a
+//! Inline calls of one invariant, read-only arithmetic function into a
 //! straight-line loop in an admitted Tier-I quantum. Validate every read in source
 //! order, including overlapping argument and result registers. A failed
 //! operation discards the entire scratch window. No VM state is touched until
@@ -248,7 +248,7 @@ pub(super) fn attempt(
         first: CALLER,
         len: usize::from(meta.frame_size),
     };
-    if !meta.scope_inert_leaf
+    if (!meta.scope_inert_leaf && !meta.uses_scoped_ops)
         || meta.starts_with_sloppy_this
         || callee.len > SLOTS - CALLER
         || callee.len > max_regs
@@ -257,8 +257,15 @@ pub(super) fn attempt(
     {
         return None;
     }
+    // A closure reading its environment must still fit a full activation.
+    // Charge the same caller and captured frames as the compact Call arm.
+    let frames = if meta.scope_inert_leaf {
+        1
+    } else {
+        1 + depth as u64 + core.scope_chain.depth() as u64
+    };
     let peak = core.estimated_memory_bytes.checked_add(
-        MEMORY_ESTIMATE_CALL_FRAME_BASE_BYTES + MEMORY_ESTIMATE_SCOPE_FRAME_BASE_BYTES,
+        MEMORY_ESTIMATE_CALL_FRAME_BASE_BYTES + frames * MEMORY_ESTIMATE_SCOPE_FRAME_BASE_BYTES,
     )?;
     if peak > limits.bytes {
         return None;
@@ -280,7 +287,7 @@ pub(super) fn attempt(
         .function_table
         .get(function as usize + 1)
         .map_or(ops.len(), |f| f.entry as usize);
-    let leaf = ops.get(entry..last)?;
+    let mut leaf = ops.get(entry..last)?;
     if leaf.is_empty() || leaf.len() > MAX_STEPS {
         return None;
     }
@@ -305,6 +312,46 @@ pub(super) fn attempt(
         .min(before_promotion(backedges, core.jit_hot_threshold));
     if cap < MIN_TRIPS {
         return None;
+    }
+
+    // The callee starts with an empty local scope. Resolve each read in
+    // the actual closure, once per attempt. No cell or value survives a
+    // checkpoint exit, caller assignment or change of closure. The normal
+    // integer plan still validates the entire body, so a StoreScoped (even
+    // through another alias), call or non-integer operation rejects it.
+    let mut resolved;
+    if !meta.scope_inert_leaf {
+        let Value::Closure(id) = registers[function_reg] else {
+            return None;
+        };
+        if !core.mapped_argument_aliases.is_empty() {
+            return None;
+        }
+        let scopes = &core.closures.get(id as usize)?.captured_env;
+        resolved = [FastOp::BASELINE; MAX_STEPS];
+        let scratch = &mut resolved[..leaf.len()];
+        scratch.copy_from_slice(leaf);
+        for op in scratch.iter_mut() {
+            if op.opcode != Op::LoadScoped {
+                continue;
+            }
+            let name = module.constant_pool.get(op.payload as usize)?.as_str()?;
+            let binding = scopes.iter().rev().find_map(|frame| frame.get(name))?;
+            let state = binding.state.try_borrow().ok()?;
+            if !state.initialized
+                || state.label != super::Label::Public
+                || state.live_export.is_some()
+            {
+                return None;
+            }
+            let Value::Int(value) = state.value else {
+                return None;
+            };
+            // integer_inputs checks the safe range. One LoadInt has the
+            // same one-tick, one-write cost as this Public LoadScoped.
+            *op = FastOp::with_dst(Op::LoadInt, u32::from(op.dst), value as u64)?;
+        }
+        leaf = scratch;
     }
 
     let condition = caller.slot(comparison.dst)?;

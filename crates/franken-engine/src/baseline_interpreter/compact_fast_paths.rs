@@ -1700,10 +1700,19 @@ mod parked_yield {
 
 const CALLBACK_REGISTERS: usize = 8;
 
-/// Caller-owned, already warm, zero-payload register windows. Private to
-/// this module so no intervening guest operation can invalidate the proof.
+/// A nested trampoline leaves both physical frames behind. An isolated
+/// trampoline moves the caller's files out and restores them on return.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CallbackPlacement {
+    Nested,
+    Isolated,
+}
+
+/// Private to this module so no guest operation can invalidate the proof
+/// between admission and the staged evaluation.
 #[derive(Clone, Copy)]
 struct CallbackWindow {
+    placement: CallbackPlacement,
     meta: FastCallFnMeta,
     body_limit: usize,
     wrapper_base: usize,
@@ -9833,6 +9842,49 @@ impl InterpreterCore {
         receiver: &Value,
         arguments: &[Value],
     ) -> Option<CallbackWindow> {
+        self.admit_callback_window(
+            module,
+            callee,
+            receiver,
+            arguments,
+            CallbackPlacement::Nested,
+        )
+    }
+
+    /// An existing Public result must survive the callback. The ordinary
+    /// dispatcher therefore parks the caller even for a same-module leaf.
+    /// The caller has already checked the aggregate label and preflighted
+    /// the owner, depth, argument count and snapshot.
+    pub(super) fn try_fast_isolated_public_callback(
+        &mut self,
+        module: &Ir3Module,
+        callee: &Value,
+        receiver: &Value,
+        arguments: &[Value],
+    ) -> Option<Value> {
+        if self.pending_hostcall_result_label != Some(Label::Public)
+            || self.active_inline_callback_context_label != Some(Label::Public)
+        {
+            return None;
+        }
+        let window = self.admit_callback_window(
+            module,
+            callee,
+            receiver,
+            arguments,
+            CallbackPlacement::Isolated,
+        )?;
+        self.run_public_callback(module, callee, arguments, window)
+    }
+
+    fn admit_callback_window(
+        &self,
+        module: &Ir3Module,
+        callee: &Value,
+        receiver: &Value,
+        arguments: &[Value],
+        placement: CallbackPlacement,
+    ) -> Option<CallbackWindow> {
         let (identity, program) = self.top_level_compact_tier1.as_ref()?;
         if !identity.matches(module)
             || !self.all_register_labels_public
@@ -9847,7 +9899,8 @@ impl InterpreterCore {
             || self.pending_exception_label != Label::Public
             || self.pending_return.is_some()
             || self.pending_finally_entry.is_some()
-            || self.pending_hostcall_result_label.is_some()
+            || (placement == CallbackPlacement::Nested
+                && self.pending_hostcall_result_label.is_some())
             || self.generator_delegation.is_some()
             || self
                 .active_execution_context_label()
@@ -9900,18 +9953,25 @@ impl InterpreterCore {
             return None;
         }
 
-        // Reuse storage warmed by an ordinary callback. Any growth, dirty tail
-        // or dynamically charged old payload goes through the normal clears.
-        let wrapper_base = self.register_base.checked_add(self.register_width)?;
+        // A nested callback writes warm, zero-payload registers. An
+        // isolated callback starts at zero in fresh, empty files, then
+        // discards both frames. The caller's dirty tail stays intact.
+        let wrapper_base = match placement {
+            CallbackPlacement::Nested => self.register_base.checked_add(self.register_width)?,
+            CallbackPlacement::Isolated => 0,
+        };
         let frame_base = wrapper_base.checked_add(wrapper_width)?;
         let physical_end = frame_base.checked_add(max_regs)?;
         let end = frame_base + width;
-        if physical_end > register_file_slot_limit(self.config.max_call_depth, max_regs)
-            || physical_end > self.registers.len().min(self.register_labels.len())
-            || self.register_dirty_end > end
-            || !self.registers[wrapper_base..end]
-                .iter()
-                .all(Self::static_register_value)
+        if physical_end > register_file_slot_limit(self.config.max_call_depth, max_regs) {
+            return None;
+        }
+        if placement == CallbackPlacement::Nested
+            && (physical_end > self.registers.len().min(self.register_labels.len())
+                || self.register_dirty_end > end
+                || !self.registers[wrapper_base..end]
+                    .iter()
+                    .all(Self::static_register_value))
         {
             return None;
         }
@@ -9931,6 +9991,15 @@ impl InterpreterCore {
             .saturating_add(2 * frame_bytes + MEMORY_ESTIMATE_SCOPE_FRAME_BASE_BYTES)
             .saturating_add(environment.map_or(0, Self::estimate_scope_chain_bytes))
             .saturating_add(Self::estimate_scope_chain_bytes(&self.scope_chain.frames));
+        // Both the parked caller and the live scope can be charged during
+        // an isolated call. Check the combined peak even though a successful
+        // staged evaluation allocates neither file.
+        let extra = match placement {
+            CallbackPlacement::Nested => extra,
+            CallbackPlacement::Isolated => {
+                extra.checked_add(self.module_execution_snapshot_memory_bytes())?
+            }
+        };
         let peak = self.estimated_memory_bytes.checked_add(extra)?;
         let (no_stress, _, objects, bytes) = self.fast_quantum_gc_params();
         if !no_stress
@@ -9948,6 +10017,7 @@ impl InterpreterCore {
             .get(function_index as usize + 1)
             .map_or(program.fast_ops_slice().len(), |next| next.entry as usize);
         Some(CallbackWindow {
+            placement,
             meta,
             body_limit,
             wrapper_base,
@@ -10043,6 +10113,14 @@ impl InterpreterCore {
                 Op::LoadNull => FastScalar::Null,
                 Op::LoadUndefined => FastScalar::Undefined,
                 Op::Move => lhs(),
+                // Parking may expose scope aliases or require a property
+                // observation under the temporary aggregate. Isolated
+                // evaluation covers register-only operations.
+                Op::GetPropertyStatic | Op::LoadScoped | Op::StoreScoped
+                    if window.placement == CallbackPlacement::Isolated =>
+                {
+                    return None;
+                }
                 Op::GetPropertyStatic => {
                     let key = module.constant_pool.get(op.payload as usize)?;
                     let value = self.callback_own_field(lhs(), key, &mut witness)?;
@@ -10132,7 +10210,18 @@ impl InterpreterCore {
         if let Some(hook) = call_hook {
             hook.record_unsampled_neutral_calls(1);
         }
-        self.publish_callback_frames(window, callee, arguments, value, &locals);
+        match window.placement {
+            CallbackPlacement::Nested => {
+                self.publish_callback_frames(window, callee, arguments, value, &locals);
+            }
+            CallbackPlacement::Isolated => {
+                // The caller's files and pending result are restored
+                // verbatim. Only the fact that a callback ran escapes.
+                self.mark_inline_callback_started();
+                self.gc_nested_request = None;
+                self.last_post_run_epoch = None;
+            }
+        }
         self.advance_public_callbacks(window, steps, body_writes, 1);
         self.instructions_executed = next;
         Some(value.into_value())
@@ -10178,8 +10267,11 @@ impl InterpreterCore {
     ) {
         let wrapper_width = window.frame_base - window.wrapper_base;
         let copied = (wrapper_width - 2).min(usize::from(window.meta.arity));
-        // Two clears, wrapper inputs, formal arguments, and body writes.
-        // mutate_registers_by_bytes has already advanced the epoch once.
+        // A nested call clears both frames. Frame publication has
+        // already advanced the epoch once. A single isolated call has
+        // no publication and only the callee clear (fresh wrapper file),
+        // so the same subtraction gives its exact remaining write count.
+        debug_assert!(window.placement == CallbackPlacement::Nested || count == 1);
         let writes = 2 + (wrapper_width + copied) as u64 + body_writes;
         self.seed_epoch = self
             .seed_epoch
@@ -12028,6 +12120,28 @@ mod tests {
         );
     }
 
+    #[test]
+    fn fast_tarjan_leaf_batch_reads_the_current_public_environment() {
+        assert_leaf_batch(
+            "function run(n) {
+                let delta=13;
+                function add(x,y) { return x+y+delta; }
+                let sum=4; for(let i=0;i<n;++i) sum+=add(i,1);
+                return sum;
+             } run(20000);",
+            1,
+        );
+        assert_leaf_batch(
+            "function run(n) {
+                const delta=3, scale=7;
+                function add(x,y) { return (x+delta)*scale-y; }
+                let sum=4; for(let i=0;i<n;++i) sum+=add(i,1)+add(i,2);
+                return sum;
+             } run(20000);",
+            2,
+        );
+    }
+
     fn assert_leaf_batch(source: &str, calls_per_trip: u64) {
         use super::{InterpreterError, leaf_loop};
         use crate::baseline_interpreter::EntryModuleIdentity;
@@ -12095,6 +12209,71 @@ mod tests {
         let start = fast.instructions_executed;
         let epoch = fast.seed_epoch;
         let original = fast.registers.value.clone();
+        if let Some(key) = module.instructions.iter().find_map(|op| match op {
+            Ir3Instruction::LoadScoped {
+                name_pool_index, ..
+            } => Some(*name_pool_index),
+            _ => None,
+        }) {
+            use super::{
+                FastOpcode, Label, MEMORY_ESTIMATE_CALL_FRAME_BASE_BYTES,
+                MEMORY_ESTIMATE_SCOPE_FRAME_BASE_BYTES,
+            };
+            let call = program.fast_ops_slice()[quantum.scc_lo as usize..header]
+                .iter()
+                .find(|op| op.opcode == FastOpcode::Call)
+                .unwrap();
+            let Value::Closure(cid) = original[fast.register_base + usize::from(call.lhs)] else {
+                panic!("expected a captured function");
+            };
+            let frames = &fast.closures.get(cid as usize).unwrap().captured_env;
+            let key = module.constant_pool[key as usize].as_str().unwrap();
+            let binding = frames
+                .iter()
+                .rev()
+                .find_map(|frame| frame.get(key))
+                .unwrap();
+            let cell = binding.state.clone();
+            let peak = fast.estimated_memory_bytes
+                + MEMORY_ESTIMATE_CALL_FRAME_BASE_BYTES
+                + (1 + frames.len() + fast.scope_chain.depth()) as u64
+                    * MEMORY_ESTIMATE_SCOPE_FRAME_BASE_BYTES;
+            let attempt = |core: &mut InterpreterCore, bytes| {
+                leaf_loop::attempt(
+                    core,
+                    &module,
+                    &program,
+                    quantum,
+                    leaf_loop::Limits {
+                        iterations: 113,
+                        calls: u64::MAX,
+                        ticks: u64::MAX,
+                        bytes,
+                        checkpoint: None,
+                        special_closures: u8::MAX,
+                    },
+                )
+            };
+            assert!(attempt(&mut fast, peak - 1).is_none());
+            {
+                let mut borrowed = cell.borrow_mut();
+                assert!(attempt(&mut fast, peak).is_none());
+                borrowed.label = Label::Secret;
+            }
+            assert!(attempt(&mut fast, peak).is_none());
+            cell.borrow_mut().label = Label::Public;
+            cell.borrow_mut().initialized = false;
+            assert!(attempt(&mut fast, peak).is_none());
+            cell.borrow_mut().initialized = true;
+            let value = cell.borrow().value.clone();
+            cell.borrow_mut().value = Value::Int(MAX_SAFE_INTEGER + 1);
+            assert!(attempt(&mut fast, peak).is_none());
+            cell.borrow_mut().value = value;
+            assert_eq!(fast.registers.value, original);
+            assert_eq!(fast.seed_epoch, epoch);
+            let mut boundary = at_header(true);
+            assert_eq!(attempt(&mut boundary, peak).unwrap().iterations, 113);
+        }
         for (iters, calls, ticks, bytes) in [
             (7, u64::MAX, u64::MAX, u64::MAX),
             (128, 8 * calls_per_trip - 1, u64::MAX, u64::MAX),
@@ -13619,6 +13798,197 @@ mod tests {
         assert!(stats.observations >= 3);
         assert_eq!(observed.tripwire_stats(), expected.tripwire_stats());
         assert_eq!(observed.decision_records(), expected.decision_records());
+    }
+
+    #[test]
+    fn public_callback_isolated_restores_the_caller_at_every_tripwire_sample() {
+        use crate::baseline_interpreter::{ClosureValue, EntryModuleIdentity};
+        use crate::ifc_artifacts::Label;
+        use std::sync::Arc;
+
+        let module = lower_script("function diff(a, b) { return a - b; } diff;");
+        let plan = Arc::new(CompactTier1Program::compile(&module).unwrap());
+        let make_core = || {
+            let mut config = InterpreterConfig::quickjs_defaults();
+            config.granted_capabilities = test_capabilities();
+            config.max_registers = 32;
+            let mut core = InterpreterCore::new(config, "isolated-callback");
+            core.top_level_compact_tier1 =
+                Some((EntryModuleIdentity::new(&module, None), Arc::clone(&plan)));
+            let previous = core.closures_memory_bytes();
+            core.closures.push(ClosureValue {
+                function_index: 1,
+                captured_env: core.scope_chain.snapshot(),
+            });
+            core.record_closure_program_provenance(0, &module);
+            core.apply_closures_memory_delta(previous).unwrap();
+            core.write_reg(0, Value::str("caller and destination"))
+                .unwrap();
+            core.write_reg(31, Value::str("end of caller")).unwrap();
+            core.active_inline_callback_context_label = Some(Label::Public);
+            core.replace_pending_hostcall_result_label(Some(Label::Public))
+                .unwrap();
+            let hook = budgeted_hooks();
+            core.hook = Some(hook.clone());
+            (core, hook)
+        };
+        let (mut fast, observed) = make_core();
+        let (mut reference, expected) = make_core();
+        let callee = Value::Closure(0);
+        let original = fast.registers.value.clone();
+        for i in 1..=2051 {
+            let mut args = vec![Value::Int(i), Value::Int(i / 2)];
+            match i {
+                7 => args.push(Value::Int(123)),
+                11 => args[0] = Value::str("31"),
+                12 => args[0] = Value::Float(Float64::new(-0.0)),
+                13 => args[0] = Value::Float(Float64::new(2.5)),
+                _ => {}
+            }
+            let label = Some(if i == 42 {
+                Label::Secret
+            } else {
+                Label::Public
+            });
+            let before = fast.tier_i_specialized_instructions_executed;
+            let (result, started) = fast.invoke_inline_method_call_tracking_callback_start(
+                Some(&module),
+                callee.clone(),
+                Value::Undefined,
+                args.clone(),
+                label.clone(),
+            );
+            reference
+                .preflight_inline_method_call_with_argument_label(
+                    Some(&module),
+                    &callee,
+                    args.len(),
+                    label.as_ref(),
+                )
+                .unwrap();
+            // Go directly to the ordinary CallMethod + Return trampoline.
+            let canonical = reference.invoke_inline_method_call_with_labels_preflighted(
+                Some(&module),
+                callee.clone(),
+                Value::Undefined,
+                args,
+                label,
+                None,
+            );
+            assert!(started);
+            assert_eq!(result, canonical, "call {i}");
+            if i == 2 {
+                assert_eq!(result.unwrap(), (Value::Int(1), Label::Public));
+                assert_eq!(fast.tier_i_specialized_instructions_executed - before, 4);
+            } else if i == 42 {
+                assert_eq!(result.unwrap(), (Value::Int(21), Label::Secret));
+            }
+            assert_eq!(fast.instructions_executed, reference.instructions_executed);
+            assert_eq!(fast.seed_epoch, reference.seed_epoch, "call {i}");
+            assert_eq!(fast.register_dirty_end, reference.register_dirty_end);
+            assert_eq!(fast.registers.value, original);
+            assert_eq!(fast.registers.value, reference.registers.value);
+            assert_eq!(fast.register_labels, reference.register_labels);
+            assert_eq!(fast.pending_hostcall_result_label, Some(Label::Public));
+            assert_eq!(
+                fast.pending_hostcall_result_label,
+                reference.pending_hostcall_result_label
+            );
+            assert_eq!(
+                fast.active_inline_callback_context_label,
+                reference.active_inline_callback_context_label
+            );
+            assert_eq!(
+                fast.estimated_memory_bytes,
+                reference.estimated_memory_bytes
+            );
+            assert_eq!(fast.module_snapshot_in_flight_bytes, 0);
+            assert_eq!(
+                fast.jit_function_call_counts,
+                reference.jit_function_call_counts
+            );
+        }
+        assert_eq!(observed.tripwire_stats().unwrap().calls, 2051);
+        assert_eq!(observed.tripwire_stats(), expected.tripwire_stats());
+        assert_eq!(observed.decision_records(), expected.decision_records());
+    }
+
+    #[test]
+    fn public_callback_isolated_refusals_do_not_consume_the_call() {
+        use crate::baseline_interpreter::EntryModuleIdentity;
+        use crate::ifc_artifacts::Label;
+        use std::sync::Arc;
+
+        let module = lower_script("function map(x, i) { return (i * 37 + 5) % 997; } map;");
+        let plan = Arc::new(CompactTier1Program::compile(&module).unwrap());
+        for case in [
+            "plain",
+            "no context",
+            "secret",
+            "fuel",
+            "cancel",
+            "snapshot",
+            "depth",
+        ] {
+            let mut config = InterpreterConfig::quickjs_defaults();
+            config.granted_capabilities = test_capabilities();
+            config.max_registers = 32;
+            let mut core = InterpreterCore::new(config, "isolated-refusal");
+            core.top_level_compact_tier1 =
+                Some((EntryModuleIdentity::new(&module, None), Arc::clone(&plan)));
+            core.active_inline_callback_context_label = Some(Label::Public);
+            core.replace_pending_hostcall_result_label(Some(Label::Public))
+                .unwrap();
+            let args = [Value::Undefined, Value::Int(3)];
+            let callee = Value::Function(1);
+            let preflight = core
+                .preflight_inline_method_call_with_labels(
+                    Some(&module),
+                    &callee,
+                    args.len(),
+                    Some(&Label::Public),
+                    None,
+                    0,
+                )
+                .unwrap();
+            match case {
+                "plain" => {}
+                "no context" => core.active_inline_callback_context_label = None,
+                "secret" => core
+                    .replace_pending_hostcall_result_label(Some(Label::Secret))
+                    .unwrap(),
+                "fuel" => core.config.instruction_budget = 3,
+                "cancel" => {
+                    let token = crate::checkpoint::CancellationToken::new();
+                    token.cancel();
+                    core.config.cancellation_token = Some(token);
+                }
+                "snapshot" => {
+                    core.config.max_total_memory_bytes = core
+                        .estimated_memory_bytes()
+                        .checked_add(preflight)
+                        .unwrap()
+                }
+                "depth" => core.config.max_call_depth = 1,
+                _ => unreachable!(),
+            }
+            let saved = core.pending_hostcall_result_label.clone();
+            let before = core.seed_epoch;
+            let registers = core.registers.value.clone();
+            let memory = core.estimated_memory_bytes;
+            let outcome =
+                core.try_fast_isolated_public_callback(&module, &callee, &Value::Undefined, &args);
+            if case == "plain" {
+                assert_eq!(outcome, Some(Value::Int(116)));
+            } else {
+                assert_eq!(outcome, None, "{case}");
+                assert_eq!(core.instructions_executed, 0, "{case}");
+                assert_eq!(core.seed_epoch, before, "{case}");
+            }
+            assert_eq!(core.pending_hostcall_result_label, saved);
+            assert_eq!(core.registers.value, registers);
+            assert_eq!(core.estimated_memory_bytes, memory);
+        }
     }
 
     #[test]

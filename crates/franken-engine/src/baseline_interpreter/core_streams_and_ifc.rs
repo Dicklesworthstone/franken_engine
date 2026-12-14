@@ -11950,12 +11950,25 @@ impl InterpreterCore {
         &mut self,
         mut values: BTreeMap<&'static str, Value>,
     ) -> Result<(), InterpreterError> {
+        // The registries overlap. Symbol, for example, has an early
+        // enumeration position and is also a standard constructor. Both
+        // visits would read the very same realm cell. A duplicate key
+        // would force the whole batch down the incremental shape path,
+        // retaining a copy of every prefix. Cache only the ordered names,
+        // so each realm still supplies its own values and feature set.
+        static ORDERED_KEYS: OnceLock<Box<[&str]>> = OnceLock::new();
+        let keys = ORDERED_KEYS.get_or_init(|| {
+            let mut seen = BTreeSet::new();
+            GLOBAL_OBJECT_MEMBERS
+                .iter()
+                .chain(STANDARD_CONSTRUCTOR_GLOBALS.iter())
+                .chain(GLOBAL_FUNCTION_VALUES.iter())
+                .copied()
+                .filter(|name| seen.insert(*name))
+                .collect()
+        });
         let mut members = Vec::with_capacity(values.len() + 8);
-        for &name in GLOBAL_OBJECT_MEMBERS
-            .iter()
-            .chain(STANDARD_CONSTRUCTOR_GLOBALS.iter())
-            .chain(GLOBAL_FUNCTION_VALUES.iter())
-        {
+        for &name in keys.iter() {
             if let Some(value) = values.get(name) {
                 members.push((name, value.clone()));
             } else if let Some(binding) = self.realm_dynamic_globals.get(name) {

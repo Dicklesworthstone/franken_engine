@@ -2466,6 +2466,48 @@ mod tests {
     }
 
     #[test]
+    fn global_seed_interns_the_complete_shape_in_first_occurrence_order() {
+        use super::super::InterpreterConfig;
+        use crate::capability::RuntimeCapability;
+
+        let mut config = InterpreterConfig::quickjs_defaults();
+        config.granted_capabilities = [
+            RuntimeCapability::VmDispatch,
+            RuntimeCapability::HeapAllocate,
+        ]
+        .into_iter()
+        .collect();
+        let mut core = InterpreterCore::new(config, "global-seed-shape");
+        core.inject_runtime_globals().expect("seed realm");
+        let mut found = false;
+        for layout in core.shape_table.descriptors.iter().flatten() {
+            let keys = layout
+                .keys
+                .iter()
+                .map(|key| key.as_str())
+                .collect::<Vec<_>>();
+            if !keys.starts_with(&["console", "performance"]) {
+                continue;
+            }
+            assert!(
+                keys.contains(&"WebAssembly"),
+                "intermediate global layout retained {keys:?}"
+            );
+            assert_eq!(keys.iter().filter(|&&key| key == "Symbol").count(), 1);
+            assert!(
+                keys.windows(3)
+                    .any(|w| w == ["Atomics", "Symbol", "setTimeout"])
+            );
+            found = true;
+        }
+        assert!(found, "global properties never acquired a shared layout");
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+    }
+
+    #[test]
     fn plain_batch_preserves_descriptor_and_name_guards() {
         let mut table = ShapeTable::default();
         let root = table.empty_plain_shape_id();

@@ -16232,14 +16232,25 @@ impl InterpreterCore {
         arguments: impl AsRef<[Value]> + Into<Vec<Value>>,
         argument_label: Option<Label>,
     ) -> Result<(Value, Label), InterpreterError> {
-        // Even an explicitly Public aggregate opens a new observation
-        // context. Only an inherited context is modeled by the fast path.
-        if argument_label.is_none()
-            && let Some(module) = module
-            && let Some(value) =
-                self.try_fast_public_callback(module, &callee, &receiver, arguments.as_ref())
-        {
-            return Ok((value, Label::Public));
+        if let Some(module) = module {
+            // An explicit aggregate opens a new observation context.
+            // Only reuse an already Public context when isolation will
+            // also preserve the caller's pending Public result.
+            let result = match argument_label.as_ref() {
+                None => {
+                    self.try_fast_public_callback(module, &callee, &receiver, arguments.as_ref())
+                }
+                Some(Label::Public) => self.try_fast_isolated_public_callback(
+                    module,
+                    &callee,
+                    &receiver,
+                    arguments.as_ref(),
+                ),
+                Some(_) => None,
+            };
+            if let Some(value) = result {
+                return Ok((value, Label::Public));
+            }
         }
         // Array iteration supplies fixed-size argument arrays. Move them
         // into a vector only when entering an actual nested call. Dynamic

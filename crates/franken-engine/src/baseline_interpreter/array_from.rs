@@ -723,7 +723,7 @@ impl InterpreterCore {
                     module,
                     mapper.clone(),
                     this_arg.clone(),
-                    vec![element, Value::Int(index as i64)],
+                    [element, Value::Int(index as i64)],
                     Some(context),
                 )?;
                 // Do not discard a returned label or let a later public

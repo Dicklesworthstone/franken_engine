@@ -347,6 +347,129 @@ fn packed_data_walk_reads_live_slots_without_materializing_their_maps() {
 }
 
 #[test]
+fn packed_data_walk_retains_fallback_edges_in_order_without_a_projection() {
+    let a = ObjectId(1);
+    let b = ObjectId(2);
+    let c = ObjectId(3);
+    let d = ObjectId(4);
+    let mut props = ObjectProperties::new();
+    props.insert("field".into(), Value::Object(a));
+    props.insert("02".into(), Value::Object(b));
+    props.insert_exact(JsString::from_code_units(&[0xdc00]), Value::Object(c));
+    props.insert_baseline_symbol_property(
+        core_symbol_id(WellKnownSymbol::ToStringTag.id()),
+        BaselineSymbolProperty::Data(Value::Object(d)),
+    );
+    assert!(props.is_ordinary_fallback());
+    let check = |props: &ObjectProperties, ids: &[ObjectId]| {
+        let expected = props
+            .to_ordered_string_map()
+            .all_data_values()
+            .filter_map(|value| {
+                if let Value::Object(id) = value {
+                    Some(ReachableNode::Object(*id))
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            expected,
+            ids.iter()
+                .copied()
+                .map(ReachableNode::Object)
+                .collect::<Vec<_>>()
+        );
+        for limit in 0..=expected.len() {
+            let mut observed = Vec::new();
+            let result = visit_data_objects(props, |node| {
+                if observed.len() == limit {
+                    return Err(InterpreterError::Cancelled);
+                }
+                observed.push(node);
+                Ok(())
+            });
+            assert_eq!(observed, expected[..limit]);
+            assert_eq!(
+                result,
+                if limit == expected.len() {
+                    Ok(())
+                } else {
+                    Err(InterpreterError::Cancelled)
+                }
+            );
+            assert!(!props.is_materialized_view_cached());
+        }
+    };
+    for i in 0..8192 {
+        props.insert_index(i, Value::Int(i64::from(i)));
+    }
+    assert_eq!(props.dense_elems.dense_len(), 8192);
+    check(&props, &[a, b, c]);
+    props.insert_index(18, Value::Float(1.25.into()));
+    check(&props, &[a, b, c]);
+    props.insert_index(27, Value::Object(b));
+    props.insert_index(1, Value::Object(c));
+    props.insert_index(19, Value::str("a long non-edge in the overflow table"));
+    props.insert_index(0, Value::Object(a));
+    props.insert_index(19, Value::Object(b));
+    assert_eq!(props.dense_elems.dense_len(), 8192);
+    check(&props, &[a, c, b, b, a, b, c]);
+    props.remove_index(19);
+    assert!(props.dense_elems.is_sparse());
+    check(&props, &[a, c, b, a, b, c]);
+}
+
+#[test]
+fn packed_data_walk_matches_mixed_storage_labels_and_work_at_every_edge() {
+    fn setup(core: &mut InterpreterCore) -> Value {
+        let child = core.alloc_object_with_prototype(None).unwrap();
+        let hidden = core.alloc_object_with_prototype(None).unwrap();
+        core.join_direct_object_mutation_label(hidden, &Label::Secret)
+            .unwrap();
+        let array = core
+            .alloc_array_from_values(&[Value::Object(child), Value::Int(2), Value::Object(child)])
+            .unwrap();
+        core.set_object_runtime_property(
+            array,
+            RuntimePropertyKey::String(JsString::from_code_units(&[0xd800])),
+            Value::Object(hidden),
+        )
+        .unwrap();
+        core.set_object_property(child, "cycle".into(), Value::Object(array))
+            .unwrap();
+        let props = &core.heap[array.0 as usize].properties;
+        assert!(props.is_ordinary_fallback());
+        assert_eq!(props.dense_elems.dense_len(), 3);
+        Value::Object(array)
+    }
+    for budget in 0..=6 {
+        let mut actual = core();
+        let mut expected = core();
+        let a = setup(&mut actual);
+        let b = setup(&mut expected);
+        for core in [&mut actual, &mut expected] {
+            core.config.instruction_budget = core.instructions_executed + budget;
+        }
+        let result = actual.json_observe_reachable_value(&a);
+        assert_eq!(result, expected.reference_observe(&b, ReachableEdges::Data));
+        assert_eq!(actual.instructions_executed, expected.instructions_executed);
+        assert_eq!(
+            actual.active_inline_callback_context_label,
+            expected.active_inline_callback_context_label
+        );
+        if budget == 6 {
+            assert_eq!(result, Ok(()));
+            assert_eq!(
+                actual.active_inline_callback_context_label,
+                Some(Label::Secret)
+            );
+        }
+        assert_accounted(&actual, 0);
+    }
+}
+
+#[test]
 fn packed_data_walk_matches_each_budget_prefix_after_mutations() {
     fn setup(core: &mut InterpreterCore) -> Value {
         let secret = core.alloc_object_with_prototype(None).unwrap();

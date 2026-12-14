@@ -281,20 +281,6 @@ fn visit_data_objects(
 ) -> Result<(), InterpreterError> {
     use crate::baseline_interpreter::dense_elems::OrdinaryProps;
 
-    let (slots, overflow): (&[TaggedVal], &[Value]) = match &properties.ordinary {
-        OrdinaryProps::Empty => (&[], &[]),
-        OrdinaryProps::ShapedInline { slots, .. } => (slots, &[]),
-        OrdinaryProps::ShapedOverflow(storage) => (&storage.slots, &storage.overflow),
-        OrdinaryProps::Fallback(_) => {
-            // This also covers sparse indices, accessors and exact-only keys.
-            for value in properties.all_data_values() {
-                if let Value::Object(child) = value {
-                    visit(ReachableNode::Object(*child))?;
-                }
-            }
-            return Ok(());
-        }
-    };
     let mut follow = |tag: TaggedVal, side: &[Value]| -> Result<(), InterpreterError> {
         if let Some(id) = tag.as_object_id() {
             visit(ReachableNode::Object(id))?;
@@ -312,6 +298,24 @@ fn visit_data_objects(
             follow(tag, &packed.overflow)?;
         }
     }
+    let (slots, overflow): (&[TaggedVal], &[Value]) = match &properties.ordinary {
+        OrdinaryProps::Empty => return Ok(()),
+        OrdinaryProps::ShapedInline { slots, .. } => (slots, &[]),
+        OrdinaryProps::ShapedOverflow(storage) => (&storage.slots, &storage.overflow),
+        OrdinaryProps::Fallback(map) => {
+            // Named entries can spill without moving any packed indices.
+            // all_data_values visits indices first, then ordinary and
+            // exact-only keys. On sparse promotion the map itself owns
+            // all the indices and the packed walk above is empty.
+            debug_assert!(properties.dense_elems.is_dense_empty() || !map.has_index_keys());
+            for value in map.all_data_values() {
+                if let Value::Object(child) = value {
+                    visit(ReachableNode::Object(*child))?;
+                }
+            }
+            return Ok(());
+        }
+    };
     for &tag in slots {
         follow(tag, overflow)?;
     }

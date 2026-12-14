@@ -5010,6 +5010,10 @@ test-support = []
 # so enabling it cannot fabricate a `Success` either (bd-kppha).
 tee-real-sdk = []
 
+[build-dependencies]
+# Use the same SHA-256 implementation as hash_tiers::ContentHash.
+sha2 = "0.10"
+
 [dependencies]
 frankenengine-core = { path = "../franken-core" }
 serde = { version = "1.0", features = ["derive", "rc"] }

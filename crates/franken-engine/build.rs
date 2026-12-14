@@ -1,5 +1,44 @@
 #![forbid(unsafe_code)]
 
+use sha2::{Digest, Sha256};
+use std::path::Path;
+
+// Each worker has the same embedded native programs. Compute their cache
+// identity once for the build. Watch the directory as well as file contents
+// so the set cannot go stale after a source is added or renamed.
+fn native_facade_digest(directory: &Path) -> std::io::Result<[u8; 32]> {
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(directory)? {
+        let entry = entry?;
+        if entry.path().extension() != Some(std::ffi::OsStr::new("js")) {
+            continue;
+        }
+        if !entry.file_type()?.is_file() {
+            return Err(std::io::Error::other("expected a regular native facade"));
+        }
+        names.push(
+            entry
+                .file_name()
+                .into_string()
+                .map_err(|_| std::io::Error::other("expected a UTF-8 native facade name"))?,
+        );
+    }
+    if names.is_empty() {
+        return Err(std::io::Error::other("missing native facade sources"));
+    }
+    names.sort_unstable();
+    let mut digest = Sha256::new();
+    digest.update(b"franken-engine.native-facade-sources.v1");
+    for name in names {
+        let bytes = std::fs::read(directory.join(&name))?;
+        digest.update((name.len() as u64).to_le_bytes());
+        digest.update(name.as_bytes());
+        digest.update((bytes.len() as u64).to_le_bytes());
+        digest.update(&bytes);
+    }
+    Ok(digest.finalize().into())
+}
+
 fn is_cargo_unit_hash(value: &str) -> bool {
     value.len() == 16 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
@@ -36,9 +75,15 @@ fn profile_directory_from_out_dir(out_dir: &std::path::Path) -> Option<String> {
 }
 
 fn main() {
-    // Only Cargo's profile metadata is consumed. The default package-wide watch
-    // otherwise recompiles the engine even when only a JS test fixture changes.
+    // Keep test fixtures outside the build inputs.
     println!("cargo:rerun-if-changed=build.rs");
+    let facades = Path::new("src/lowering_pipeline");
+    println!("cargo:rerun-if-changed={}", facades.display());
+    let digest = native_facade_digest(facades).expect("hash embedded native facade sources");
+    let out = std::env::var_os("OUT_DIR").expect("Cargo build output directory");
+    std::fs::write(Path::new(&out).join("native-facades.sha256"), digest)
+        .expect("write native facade cache identity");
+
     let profile_class = std::env::var("PROFILE").unwrap_or_else(|_| "unknown".to_string());
     let opt_level = std::env::var("OPT_LEVEL").unwrap_or_else(|_| "unknown".to_string());
     let debug_info = std::env::var("DEBUG").unwrap_or_else(|_| "unknown".to_string());

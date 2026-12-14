@@ -762,13 +762,21 @@ pub(crate) fn native_runtime_module_source_bytes(native: NativeBuiltinModule) ->
     native_runtime_wrapper(native).map(|(wrapper, source_bytes)| wrapper.len() + source_bytes)
 }
 
-/// Content hash over every statically embedded native builtin facade JS source
-/// file in `lowering_pipeline/`. Computed once per process and mixed into the
-/// zero-parse native IR3 cache key so any edit to any embedded facade source
-/// invalidates cached programs automatically (`RC-1210-5B`).
+/// The immutable native sources are hashed by the engine build. The loader
+/// still authenticates the runtime context, executable and persisted payload.
 pub(crate) fn native_facade_sources_digest() -> crate::hash_tiers::ContentHash {
-    static DIGEST: std::sync::OnceLock<crate::hash_tiers::ContentHash> = std::sync::OnceLock::new();
-    *DIGEST.get_or_init(|| {
+    crate::hash_tiers::ContentHash::from_bytes(*include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/native-facades.sha256"
+    )))
+}
+
+#[test]
+fn native_facade_sources_digest_matches_embedded_v1_cache_identity() {
+    // Independent of the build script's directory walk. Reassemble the
+    // original v1 frame from the actual embedded bytes in canonical order.
+    let mut buf = Vec::new();
+    {
         const EMBEDDED_SOURCES: &[(&str, &str)] = &[
             ("assert_module.js", include_str!("assert_module.js")),
             (
@@ -816,7 +824,6 @@ pub(crate) fn native_facade_sources_digest() -> crate::hash_tiers::ContentHash {
             ),
             ("zlib_module.js", include_str!("zlib_module.js")),
         ];
-        let mut buf = Vec::with_capacity(64 * 1024);
         buf.extend_from_slice(b"franken-engine.native-facade-sources.v1");
         for (name, src) in EMBEDDED_SOURCES {
             buf.extend_from_slice(&(name.len() as u64).to_le_bytes());
@@ -824,8 +831,11 @@ pub(crate) fn native_facade_sources_digest() -> crate::hash_tiers::ContentHash {
             buf.extend_from_slice(&(src.len() as u64).to_le_bytes());
             buf.extend_from_slice(src.as_bytes());
         }
-        crate::hash_tiers::ContentHash::compute(&buf)
-    })
+    }
+    let embedded = native_facade_sources_digest();
+    assert_eq!(embedded, crate::hash_tiers::ContentHash::compute(&buf));
+    *buf.last_mut().expect("nonempty facade frame") ^= 1;
+    assert_ne!(embedded, crate::hash_tiers::ContentHash::compute(&buf));
 }
 
 pub(crate) fn native_runtime_module_tree(

@@ -271,6 +271,53 @@ enum ReachableNode {
     FunctionBacking(ObjectId),
 }
 
+/// Follow exactly the object edges of `all_data_values` without building an
+/// ordered map for every packed array and shaped object in a JSON document.
+/// The order is significant even though the label join is commutative. An
+/// interrupted walk must have the same frontier and charge the same work.
+fn visit_data_objects(
+    properties: &ObjectProperties,
+    mut visit: impl FnMut(ReachableNode) -> Result<(), InterpreterError>,
+) -> Result<(), InterpreterError> {
+    use crate::baseline_interpreter::dense_elems::OrdinaryProps;
+
+    let (slots, overflow): (&[TaggedVal], &[Value]) = match &properties.ordinary {
+        OrdinaryProps::Empty => (&[], &[]),
+        OrdinaryProps::ShapedInline { slots, .. } => (slots, &[]),
+        OrdinaryProps::ShapedOverflow(storage) => (&storage.slots, &storage.overflow),
+        OrdinaryProps::Fallback(_) => {
+            // This also covers sparse indices, accessors and exact-only keys.
+            for value in properties.all_data_values() {
+                if let Value::Object(child) = value {
+                    visit(ReachableNode::Object(*child))?;
+                }
+            }
+            return Ok(());
+        }
+    };
+    let mut follow = |tag: TaggedVal, side: &[Value]| -> Result<(), InterpreterError> {
+        if let Some(id) = tag.as_object_id() {
+            visit(ReachableNode::Object(id))?;
+        } else if let Some(index) = tag.as_side_table()
+            && let Some(Value::Object(child)) = side.get(index as usize)
+        {
+            visit(ReachableNode::Object(*child))?;
+        }
+        Ok(())
+    };
+    // The GC can scan the side tables separately. Here each *live* reference
+    // belongs at its actual position, even when two slots point to one object.
+    if let DenseElems::PackedVal(packed) = &properties.dense_elems {
+        for &tag in &packed.values {
+            follow(tag, &packed.overflow)?;
+        }
+    }
+    for &tag in slots {
+        follow(tag, overflow)?;
+    }
+    Ok(())
+}
+
 impl InterpreterCore {
     fn inspected_reachable_node(
         &self,
@@ -457,13 +504,7 @@ impl InterpreterCore {
             visit(ReachableNode::Object(url.search_params))?;
         }
         match edges {
-            ReachableEdges::Data => {
-                for value in heap_object.properties.all_data_values() {
-                    if let Value::Object(child) = value {
-                        visit(ReachableNode::Object(*child))?;
-                    }
-                }
-            }
+            ReachableEdges::Data => visit_data_objects(&heap_object.properties, visit)?,
             ReachableEdges::Inspect => {
                 for value in heap_object.properties.all_data_values() {
                     if let Some(child) = self.inspected_reachable_node(module, value) {

@@ -290,6 +290,117 @@ fn graph(core: &mut InterpreterCore, seed: u32) -> ObjectId {
 }
 
 #[test]
+fn packed_data_walk_reads_live_slots_without_materializing_their_maps() {
+    let mut core = core();
+    let a = core.alloc_object_with_prototype(None).unwrap();
+    let b = core.alloc_object_with_prototype(None).unwrap();
+    let shaped = core
+        .alloc_object_with_properties(&[
+            ("z", Value::Object(a)),
+            ("wide", Value::str("text in the side table")),
+            ("n", Value::Int(7)),
+            ("a", Value::Object(b)),
+            ("again", Value::Object(a)),
+        ])
+        .unwrap();
+    let mut properties = core.heap[shaped.0 as usize].properties.clone();
+    assert!(properties.is_shaped());
+    // One carrier with both indexed and named data. Exercise the numeric
+    // lattice before widening to tagged elements with overflow storage.
+    for value in [
+        Value::Int(2),
+        Value::Float(1.25.into()),
+        Value::Object(b),
+        Value::str("not an edge"),
+        Value::Object(a),
+    ] {
+        properties.dense_elems.push_value(value).unwrap();
+        let expected = properties
+            .to_ordered_string_map()
+            .all_data_values()
+            .filter_map(|value| match value {
+                Value::Object(id) => Some(ReachableNode::Object(*id)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        for limit in 0..=expected.len() {
+            let mut actual = Vec::new();
+            let result = visit_data_objects(&properties, |node| {
+                if actual.len() == limit {
+                    return Err(InterpreterError::Cancelled);
+                }
+                actual.push(node);
+                Ok(())
+            });
+            assert_eq!(actual, expected[..limit]);
+            assert_eq!(result.is_ok(), limit == expected.len());
+        }
+        assert!(!properties.is_materialized_view_cached());
+    }
+    let mut ids = Vec::new();
+    visit_data_objects(&properties, |child| {
+        ids.push(child);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(ids, [b, a, a, b, a].map(ReachableNode::Object));
+}
+
+#[test]
+fn packed_data_walk_matches_each_budget_prefix_after_mutations() {
+    fn setup(core: &mut InterpreterCore) -> Value {
+        let secret = core.alloc_object_with_prototype(None).unwrap();
+        core.join_direct_object_mutation_label(secret, &Label::Secret)
+            .unwrap();
+        let plain = core.alloc_object_with_prototype(None).unwrap();
+        let array = core
+            .alloc_array_from_values(&[
+                Value::Object(plain),
+                Value::str("overwritten side entry"),
+                Value::Object(plain),
+            ])
+            .unwrap();
+        core.set_object_property(array, "1".into(), Value::Object(secret))
+            .unwrap();
+        let root = core
+            .alloc_object_with_properties(&[
+                ("z", Value::Object(array)),
+                ("wide", Value::str("retained side entry")),
+                ("a", Value::Object(plain)),
+                ("alias", Value::Object(array)),
+            ])
+            .unwrap();
+        core.set_object_property(plain, "cycle".into(), Value::Object(root))
+            .unwrap();
+        Value::Object(root)
+    }
+    for budget in 0..=10 {
+        let mut actual = core();
+        let mut expected = core();
+        let a = setup(&mut actual);
+        let b = setup(&mut expected);
+        for core in [&mut actual, &mut expected] {
+            core.config.instruction_budget = core.instructions_executed + budget;
+        }
+        let result = actual.json_observe_reachable_value(&a);
+        assert_eq!(result, expected.reference_observe(&b, ReachableEdges::Data));
+        assert_eq!(actual.instructions_executed, expected.instructions_executed);
+        assert_eq!(
+            actual.active_inline_callback_context_label,
+            expected.active_inline_callback_context_label
+        );
+        if budget == 10 {
+            assert_eq!(result, Ok(()));
+            assert_eq!(
+                actual.active_inline_callback_context_label,
+                Some(Label::Secret)
+            );
+        }
+        assert_accounted(&actual, 0);
+    }
+}
+
+#[test]
 fn graph_walk_matches_original_observations_and_work_refusal_prefixes() {
     for edges in [ReachableEdges::Data, ReachableEdges::Inspect] {
         for seed in 0..16 {

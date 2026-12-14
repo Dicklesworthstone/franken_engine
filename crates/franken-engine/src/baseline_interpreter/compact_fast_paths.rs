@@ -1340,8 +1340,8 @@ mod parked_yield {
     //! Resume a bounded scalar fragment directly in a parked generator.
     //!
     //! The ordinary path installs both activation records because a continuation
-    //! can run arbitrary guest code. From one suspension to the next, straight
-    //! numeric code with public inputs needs only a register prefix, a program
+    //! can run arbitrary guest code. From one suspension to the next, bounded
+    //! scalar branches with public inputs need only a register prefix, a program
     //! counter and one backedge. Stage every effect until the next yield, with
     //! the original caller and activation still intact on any failed proof.
 
@@ -1485,15 +1485,19 @@ mod parked_yield {
                     return None;
                 }
                 let result = match op.opcode {
-                    Op::Jump | Op::JumpIf | Op::JumpIfNot => {
+                    Op::Jump | Op::JumpIf | Op::JumpIfNot | Op::JumpIfNullish => {
                         let taken = if op.opcode == Op::Jump {
                             true
                         } else {
-                            let Scalar::Bool(condition) = *plan.slots.get(lhs)? else {
-                                return None;
-                            };
+                            // All input labels are Public and the staged ops
+                            // cannot raise them. No branch pushes a PC label.
+                            let condition = plan.slots.get(lhs)?.into_value();
                             plan.specialized += 1;
-                            condition == (op.opcode == Op::JumpIf)
+                            if op.opcode == Op::JumpIfNullish {
+                                condition.is_nullish()
+                            } else {
+                                condition.is_truthy() == (op.opcode == Op::JumpIf)
+                            }
                         };
                         if taken {
                             let target = usize::try_from(op.payload).ok()?;
@@ -1506,6 +1510,7 @@ mod parked_yield {
                     }
                     Op::Move => *plan.slots.get(lhs)?,
                     Op::LoadInt => primitive(&Value::Int(op.payload as i64))?,
+                    Op::LoadFloat => primitive(&Value::Float(f64::from_bits(op.payload).into()))?,
                     Op::LoadBool => Scalar::Bool(op.payload != 0),
                     Op::LoadUndefined => Scalar::Undefined,
                     Op::LoadNull => Scalar::Null,
@@ -1521,6 +1526,27 @@ mod parked_yield {
                         let delta = if op.opcode == Op::Inc { 1 } else { -1 };
                         plan.specialized += 1;
                         primitive(&Value::Int(n.checked_add(delta)?))?
+                    }
+                    Op::BitAnd | Op::BitOr | Op::BitXor | Op::Shl | Op::Shr | Op::Ushr => {
+                        let operand = |index: usize| {
+                            super::bitwise_operand(&plan.slots.get(index)?.into_value())
+                                .map(i64::from)
+                        };
+                        let result = op.integer_result(operand(lhs)?, operand(rhs)?)?;
+                        plan.specialized += 1;
+                        Scalar::Int(result)
+                    }
+                    Op::StrictEq | Op::StrictNotEq => {
+                        let x = *plan.slots.get(lhs)?;
+                        let y = *plan.slots.get(rhs)?;
+                        // Compact dispatch counts only numeric equality as
+                        // specialized. Other primitive pairs retain its path.
+                        let number = |v| matches!(v, Scalar::Int(_) | Scalar::Float(_));
+                        if !number(x) || !number(y) {
+                            return None;
+                        }
+                        plan.specialized += 1;
+                        x.callback_binary(op.opcode, y)?
                     }
                     Op::Add
                     | Op::Sub
@@ -11813,6 +11839,15 @@ mod tests {
             "function* f(n){for(let i=0;i<n;++i)yield -(i%2);} let it=f(200);it.next();it",
             "function* f(n){for(let i=0;i<n;++i)yield 1/(i%2);} let it=f(200);it.next();it",
             "function* f(n){while(n>0){yield n;--n;}} let it=f(200);it.next();it",
+            "function* f(n){for(let i=0;i<n;++i){if(i%2)yield i*3;else yield i/8;}}let it=f(200);it.next();it",
+            "function* f(n){for(let i=0;i<n;++i){yield -(i%3)?i+1:i;}}let it=f(200);it.next();it",
+            "function* f(n){for(let i=0;i<n;++i){yield (i%3)/2?i*2:i;}}let it=f(200);it.next();it",
+            "function* f(n){for(let i=0;i<n;++i){yield (i%2===1)?i*3:i/8;}}let it=f(200);it.next();it",
+            "function* f(n){for(let i=0;i<n;++i){yield (i%11)!==4?i:0;}}let it=f(200);it.next();it",
+            "function* f(n){for(let i=0;i<n;++i){yield (i%2?i:null)??7;}}let it=f(200);it.next();it",
+            "function* f(n){for(let i=0;i<n;++i){yield (i&1)?i*3:i/8;}}let it=f(200);it.next();it",
+            "function* f(n){for(let i=0;i<n;++i){yield ((-i>>>33)^i)|1;}}let it=f(200);it.next();it",
+            "function* f(n){for(let i=0;i<n;++i){yield 1/(i%2)?i:-1;}}let it=f(200);it.next();it",
         ] {
             let module = lower_script(source);
             let (mut fast, mut reference) = suspended_pair(&module);
@@ -11837,6 +11872,37 @@ mod tests {
                 assert_same_suspension(&fast, &reference);
             }
         }
+    }
+
+    #[test]
+    fn parked_generator_yield_discards_a_branch_when_the_selected_arm_needs_guest_code() {
+        let module = lower_script(
+            "function* f(n){for(let i=0;i<n;++i){if(i%2)yield {x:i};else yield i;}}
+             let it=f(5);it.next();it",
+        );
+        let (mut fast, mut reference) = suspended_pair(&module);
+        let heap_len = fast.heap.len();
+        assert!(
+            fast.try_parked_generator_yield(0, &Value::Undefined)
+                .is_none()
+        );
+        assert_eq!(fast.heap.len(), heap_len);
+        assert_same_suspension(&fast, &reference);
+        for _ in 1..5 {
+            let actual = fast.generator_next(&module, 0, Value::Undefined, super::Label::Public);
+            let expected =
+                reference.generator_next(&module, 0, Value::Undefined, super::Label::Public);
+            assert_eq!(actual, expected);
+            let (Value::Object(id), _) = actual.unwrap() else {
+                unreachable!("iterator result")
+            };
+            assert_eq!(fast.heap[id.0 as usize], reference.heap[id.0 as usize]);
+            assert_same_suspension(&fast, &reference);
+        }
+        assert_eq!(
+            fast.generator_next(&module, 0, Value::Undefined, super::Label::Public),
+            reference.generator_next(&module, 0, Value::Undefined, super::Label::Public),
+        );
     }
 
     #[test]

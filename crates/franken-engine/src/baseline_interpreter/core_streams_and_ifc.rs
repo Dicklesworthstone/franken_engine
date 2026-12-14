@@ -19383,6 +19383,9 @@ impl InterpreterCore {
             BuiltinFunctionKind::SetImmediate => "builtin:SetImmediate",
             BuiltinFunctionKind::ClearImmediate => "builtin:ClearImmediate",
             BuiltinFunctionKind::QueueMicrotask => "builtin:QueueMicrotask",
+            BuiltinFunctionKind::StandardConstructor => {
+                crate::capability::constructor_value_hostcall(&builtin.module_specifier)?
+            }
             // Writable realm clock/PRNG globals lower through LoadName +
             // property lookup (bd-1piai) rather than static HostCall ops; keep
             // their live capability and guardplane boundary aligned with direct

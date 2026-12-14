@@ -666,6 +666,141 @@ console.log(Math, globalThis.Math, Object.getOwnPropertyDescriptor(globalThis, '
 }
 
 #[test]
+fn live_globals_direct_constructors_preserve_guest_identity_and_new_target() {
+    for name in [
+        "Error",
+        "TypeError",
+        "RangeError",
+        "ReferenceError",
+        "SyntaxError",
+        "EvalError",
+        "URIError",
+        "AggregateError",
+        "RegExp",
+        "Map",
+        "Set",
+        "WeakMap",
+        "WeakSet",
+        "WeakRef",
+        "FinalizationRegistry",
+        "Proxy",
+        "URL",
+        "URLSearchParams",
+        "ArrayBuffer",
+        "DataView",
+        "Int8Array",
+        "Int16Array",
+        "Int32Array",
+        "Uint8Array",
+        "Uint8ClampedArray",
+        "Uint16Array",
+        "Uint32Array",
+        "Float32Array",
+        "Float64Array",
+        "BigInt64Array",
+        "BigUint64Array",
+    ] {
+        let source = format!(
+            r#"function Guest(n) {{ this.x = n; this.right = new.target === Guest; }}
+globalThis.{name} = Guest;
+const out = new {name}(41);
+console.log(out.x, out.right);"#
+        );
+        let result = run(&source, ParseGoal::Script).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(result, ["41 true"], "{name}");
+    }
+}
+
+#[test]
+fn live_globals_direct_construction_gets_the_reference_once_before_arguments() {
+    assert_script_output(
+        r#"
+let order = "";
+function Ctor(n) { order += "new"; this.n = n; }
+Object.defineProperty(globalThis, "Map", {
+    configurable: true, get() { order += "lookup "; return Ctor; }
+});
+function argument() { order += "arg "; return 42; }
+console.log(new Map(argument()).n, order);
+const original = Set;
+function C(n) { this.n = n; }
+function values() { globalThis.Set = C; return [5, 6]; }
+const old = new Set(values());
+console.log(old instanceof original, old.size, new Set(7).n);
+let n = 0;
+delete globalThis.ArrayBuffer;
+try { new ArrayBuffer(n++); } catch (e) { console.log(e.name, n); }
+globalThis.Proxy = { valueOf(){ n++; throw 7; } };
+try { new Proxy(n++, {}); } catch (e) { console.log(e.name, n); }
+"#,
+        &[
+            "42 lookup arg new",
+            "true 2 7",
+            "ReferenceError 0",
+            "TypeError 1",
+        ],
+    );
+    assert_script_output(
+        r#"
+const target = Map;
+let calls = 0;
+globalThis.Map = new Proxy(target, {
+    construct(t, args, nt) { ++calls; return { v: args[0] + ":" + (nt === globalThis.Map) }; }
+});
+console.log(new Map(8).v, calls);
+"#,
+        &["8:true 1"],
+    );
+}
+
+#[test]
+fn live_globals_conversion_calls_preserve_getters_and_abrupt_completion() {
+    assert_script_output(
+        r#"
+const convert = v => v + 7;
+globalThis.Number = convert;
+globalThis.Boolean = convert;
+globalThis.String = convert;
+globalThis.Symbol = convert;
+console.log(Number(1), Boolean(2), String(3), Symbol(4));
+let order = "";
+function first(x) { order += "first"; return x + 1; }
+Object.defineProperty(globalThis, "String", {
+    get() { order += "get "; return first; }, configurable: true
+});
+function arg() {
+    order += "argument ";
+    Object.defineProperty(globalThis, "String", { value: x => x - 1, configurable: true });
+    return 4;
+}
+console.log(String(arg()), String(4), order);
+let n = 0;
+Object.defineProperty(globalThis, "Number", { get() { throw 71; } });
+try { Number(n++); } catch (e) { console.log(n, e); }
+"#,
+        &["8 9 10 11", "5 3 get argument first", "0 71"],
+    );
+}
+
+#[test]
+fn live_globals_replaced_error_constructor_cannot_claim_a_finite_native_exception() {
+    let error = run(
+        r#"const unrelated = "hostcall<\"credential.read\"> secret";
+        globalThis.Error = function (message) { this.message = message; };
+        const out = {m: false};
+        try { throw new Error("test"); } catch (e) { out.m = e.message; }
+        out.m;"#,
+        ParseGoal::Script,
+    )
+    .expect_err("a replacement constructor is guest code");
+    assert!(
+        matches!(error.primary_error(), OrchestratorError::Lowering(_)),
+        "{error}"
+    );
+    assert!(error.to_string().contains("unauthorized flow"), "{error}");
+}
+
+#[test]
 fn strict_class_computed_keys_do_not_change_the_surrounding_script_mode() {
     assert_script_output(
         r#"

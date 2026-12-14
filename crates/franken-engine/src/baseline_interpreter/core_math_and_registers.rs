@@ -9432,6 +9432,36 @@ impl InterpreterCore {
             || Self::constructor_observes_arguments(builtin)
     }
 
+    /// Constructions that implement a distinct [[Construct]] algorithm bypass
+    /// dispatch_builtin_function's value gate. Authorize the selected native
+    /// before coercion, iterator consumption or a new.target prototype read.
+    /// Call-compatible constructors cross the value gate in the dispatcher.
+    pub(super) fn check_specialized_constructor_gate(
+        &mut self,
+        name: Option<&str>,
+    ) -> Result<(), InterpreterError> {
+        if let Some(name) = name
+            && (Self::buffer_family_constructor(name)
+                || matches!(
+                    name,
+                    "SharedArrayBuffer"
+                        | "RegExp"
+                        | "Proxy"
+                        | "Map"
+                        | "Set"
+                        | "WeakMap"
+                        | "WeakSet"
+                        | "WeakRef"
+                        | "FinalizationRegistry"
+                ))
+            && let Some(tag) = crate::capability::constructor_value_hostcall(name)
+        {
+            let ip = u32::try_from(self.ip).unwrap_or(u32::MAX);
+            check_hostcall_capability_gate(self, tag, ip)?;
+        }
+        Ok(())
+    }
+
     /// Native effect factories retain constructor/new.target provenance;
     /// DataView and buffered Fetch constructors retain conversion observations
     /// across prototype reads and final dispatch. Both Reflect.construct and a
@@ -9485,6 +9515,7 @@ impl InterpreterCore {
         let standard_name = (builtin.kind == BuiltinFunctionKind::StandardConstructor)
             .then(|| Self::standard_constructor_name(builtin).ok())
             .flatten();
+        self.check_specialized_constructor_gate(standard_name)?;
         if matches!(standard_name, Some("Crypto" | "SubtleCrypto" | "CryptoKey")) {
             return Err(self.throw_js_error("TypeError", "Illegal constructor".to_string()));
         }
@@ -14535,11 +14566,6 @@ impl InterpreterCore {
         })
     }
 
-    /// bd-9vouw.17: `[[Call]]` / `[[Construct]]` of a first-class standard
-    /// constructor. Each name routes to the implementation its direct call
-    /// already uses; `new` and plain calls share one path, as for every
-    /// builtin constructor here (so `new Number(1)` yields the primitive, the
-    /// same documented gap as `builtin:String`: boxed primitives are deferred).
     /// ArrayBuffer, DataView and the concrete typed array constructors,
     /// which construct through their `builtin:` hostcalls and throw when
     /// called without `new`.

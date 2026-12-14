@@ -17595,12 +17595,19 @@ fn check_global_object_assignment_pattern(
     Ok(())
 }
 
-/// Resolve a source console method once, then preserve the direct native sink
-/// only when that exact function value still names its intrinsic. A replaced
-/// method is an ordinary guest call, including its receiver and IFC effects.
+#[derive(Clone, Copy)]
+enum GuardedCallee<'a> {
+    ConsoleMethod(&'a Expression),
+    Conversion(&'a str),
+    Constructor(&'a str),
+}
+
+/// Resolve the reference before argument evaluation. Only a matching native
+/// function can take the explicit HostCall arm. Otherwise pass the saved
+/// value to the original kind of invocation, with its receiver if needed.
 #[allow(clippy::too_many_arguments)]
-fn lower_console_call_to_ir1(
-    callee: &Expression,
+fn lower_guarded_call_to_ir1(
+    callee: GuardedCallee<'_>,
     capability: &str,
     arguments: &[Expression],
     ops: &mut Vec<Ir1Op>,
@@ -17611,77 +17618,96 @@ fn lower_console_call_to_ir1(
     label_counter: &mut u32,
     span_table: &mut Ir1SpanCollector,
 ) -> Result<(), LoweringPipelineError> {
-    let Expression::Member {
-        object,
-        property,
-        computed,
-        ..
-    } = callee
-    else {
-        return Err(LoweringPipelineError::InvariantViolation {
-            detail: "console intrinsic guard requires a member reference",
-        });
-    };
     let arg_count =
         u32::try_from(arguments.len()).map_err(|_| LoweringPipelineError::TooManyArguments {
             count: arguments.len(),
             max: u32::MAX as usize,
         })?;
-    let receiver_binding = alloc_internal_binding(
-        bindings,
-        binding_lookup,
-        binding_index,
-        root_scope_id,
-        "console_receiver",
-    )?;
+    let receiver_binding = match callee {
+        GuardedCallee::ConsoleMethod(Expression::Member {
+            object,
+            property,
+            computed,
+            ..
+        }) => {
+            let receiver = alloc_internal_binding(
+                bindings,
+                binding_lookup,
+                binding_index,
+                root_scope_id,
+                "console_receiver",
+            )?;
+            lower_expression_to_ir1(
+                object,
+                ops,
+                bindings,
+                binding_lookup,
+                binding_index,
+                root_scope_id,
+                label_counter,
+                span_table,
+            )?;
+            ops.push(Ir1Op::StoreBinding {
+                binding_id: receiver,
+            });
+            let key = lower_member_property_key_to_ir1(
+                property,
+                *computed,
+                ops,
+                bindings,
+                binding_lookup,
+                binding_index,
+                root_scope_id,
+                label_counter,
+                span_table,
+            )?;
+            ops.push(Ir1Op::GetProperty { key });
+            Some(receiver)
+        }
+        GuardedCallee::ConsoleMethod(_) => {
+            return Err(LoweringPipelineError::InvariantViolation {
+                detail: "console intrinsic guard requires a member reference".to_string(),
+            });
+        }
+        GuardedCallee::Conversion(name) | GuardedCallee::Constructor(name) => {
+            ops.push(Ir1Op::LoadName {
+                name: name.to_string(),
+                allow_missing: false,
+            });
+            None
+        }
+    };
     let callee_binding = alloc_internal_binding(
         bindings,
         binding_lookup,
         binding_index,
         root_scope_id,
-        "console_callee",
+        if receiver_binding.is_some() {
+            "console_callee"
+        } else {
+            "native_callee"
+        },
     )?;
     let result_binding = alloc_internal_binding(
         bindings,
         binding_lookup,
         binding_index,
         root_scope_id,
-        "console_result",
+        if receiver_binding.is_some() {
+            "console_result"
+        } else {
+            "native_result"
+        },
     )?;
 
-    lower_expression_to_ir1(
-        object,
-        ops,
-        bindings,
-        binding_lookup,
-        binding_index,
-        root_scope_id,
-        label_counter,
-        span_table,
-    )?;
-    ops.push(Ir1Op::StoreBinding {
-        binding_id: receiver_binding,
-    });
-    let key = lower_member_property_key_to_ir1(
-        property,
-        *computed,
-        ops,
-        bindings,
-        binding_lookup,
-        binding_index,
-        root_scope_id,
-        label_counter,
-        span_table,
-    )?;
-    ops.push(Ir1Op::GetProperty { key });
     ops.push(Ir1Op::StoreBinding {
         binding_id: callee_binding,
     });
     ops.push(Ir1Op::Discard);
 
-    // Reading the member precedes all argument effects. Both branches consume
-    // the same saved values; neither a getter nor an argument runs twice.
-    let spread = stages_argument_array(arguments);
+    // Wide and spread bare calls use ReflectApply or ReflectConstruct in the
+    // caller. A spread console call retains the explicit sink in its IR.
+    let spread = receiver_binding.is_some() && stages_argument_array(arguments);
     let mut argument_bindings = Vec::with_capacity(if spread { 1 } else { arguments.len() });
     if spread {
         let array = Expression::ArrayLiteral(arguments.iter().cloned().map(Some).collect());
@@ -17724,7 +17750,11 @@ fn lower_console_call_to_ir1(
                 binding_lookup,
                 binding_index,
                 root_scope_id,
-                "console_argument",
+                if receiver_binding.is_some() {
+                    "console_argument"
+                } else {
+                    "native_argument"
+                },
             )?;
             ops.push(Ir1Op::StoreBinding {
                 binding_id: binding,
@@ -17739,13 +17769,23 @@ fn lower_console_call_to_ir1(
     ops.push(Ir1Op::LoadBinding {
         binding_id: callee_binding,
     });
-    ops.push(Ir1Op::LoadLiteral {
-        value: Ir1Literal::String(capability.into()),
-    });
-    ops.push(Ir1Op::HostCall {
-        capability: "builtin:IsConsoleIntrinsic".to_string(),
-        arg_count: 2,
-    });
+    match callee {
+        GuardedCallee::ConsoleMethod(_) => {
+            ops.push(Ir1Op::LoadLiteral {
+                value: Ir1Literal::String(capability.into()),
+            });
+            ops.push(Ir1Op::HostCall {
+                capability: "builtin:IsConsoleIntrinsic".to_string(),
+                arg_count: 2,
+            });
+        }
+        GuardedCallee::Conversion(name) | GuardedCallee::Constructor(name) => {
+            ops.push(Ir1Op::HostCall {
+                capability: format!("{}{name}", crate::capability::CONSTRUCTOR_GUARD_PREFIX),
+                arg_count: 1,
+            });
+        }
+    }
     ops.push(Ir1Op::JumpIfFalsyConsume {
         label_id: guest_label,
     });
@@ -17780,9 +17820,9 @@ fn lower_console_call_to_ir1(
     ops.push(Ir1Op::LoadBinding {
         binding_id: callee_binding,
     });
-    ops.push(Ir1Op::LoadBinding {
-        binding_id: receiver_binding,
-    });
+    if let Some(binding_id) = receiver_binding {
+        ops.push(Ir1Op::LoadBinding { binding_id });
+    }
     for binding in &argument_bindings {
         ops.push(Ir1Op::LoadBinding {
             binding_id: *binding,
@@ -17794,7 +17834,11 @@ fn lower_console_call_to_ir1(
             arg_count: 3,
         });
     } else {
-        ops.push(Ir1Op::CallMethod { arg_count });
+        ops.push(match callee {
+            GuardedCallee::ConsoleMethod(_) => Ir1Op::CallMethod { arg_count },
+            GuardedCallee::Conversion(_) => Ir1Op::Call { arg_count },
+            GuardedCallee::Constructor(_) => Ir1Op::Construct { arg_count },
+        });
     }
     ops.push(Ir1Op::StoreBinding {
         binding_id: result_binding,
@@ -20744,8 +20788,8 @@ fn lower_expression_to_ir1_inner(
             // Keep the native sink explicit for static IFC analysis, while
             // respecting source-level replacements, getters and deletions.
             if let Some(capability) = console_builtin_call_capability(callee, binding_lookup) {
-                return lower_console_call_to_ir1(
-                    callee,
+                return lower_guarded_call_to_ir1(
+                    GuardedCallee::ConsoleMethod(callee),
                     capability,
                     arguments,
                     ops,
@@ -21885,36 +21929,21 @@ fn lower_expression_to_ir1_inner(
                 });
                 return Ok(());
             }
-            if let Some(capability) = global_function_call_capability(callee, binding_lookup) {
-                // Remaining constructor conversions such as `String(value)`
-                // use the lowering-only builtin convention. Ordinary global
-                // functions take the live callee path below. The handlers
-                // read from `args.start` without a receiver placeholder, so
-                // arg_count is exactly `arguments.len()`.
-                let arg_count = arguments.len();
-                if arg_count > u32::MAX as usize {
-                    return Err(LoweringPipelineError::TooManyArguments {
-                        count: arg_count,
-                        max: u32::MAX as usize,
-                    });
-                }
-                for arg in arguments {
-                    lower_expression_to_ir1(
-                        arg,
-                        ops,
-                        bindings,
-                        binding_lookup,
-                        binding_index,
-                        root_scope_id,
-                        label_counter,
-                        span_table,
-                    )?;
-                }
-                ops.push(Ir1Op::HostCall {
-                    capability: capability.to_string(),
-                    arg_count: arg_count as u32,
-                });
-                return Ok(());
+            if let Expression::Identifier(name) = callee.as_ref()
+                && let Some(capability) = global_function_call_capability(callee, binding_lookup)
+            {
+                return lower_guarded_call_to_ir1(
+                    GuardedCallee::Conversion(name),
+                    capability,
+                    arguments,
+                    ops,
+                    bindings,
+                    binding_lookup,
+                    binding_index,
+                    root_scope_id,
+                    label_counter,
+                    span_table,
+                );
             }
             if let Some(capability) = string_literal_builtin_call_capability(callee) {
                 let arg_count = arguments.len().saturating_add(1);
@@ -23659,224 +23688,22 @@ fn lower_expression_to_ir1_inner(
                 });
                 return Ok(());
             }
-            // bd-dspwz: a confirmed EventEmitter export is now a real lexical
-            // builtin constructor reference. Let ordinary `New` lowering load
-            // and construct that value so post-initialization shadowing,
-            // identity, IFC, and `instanceof` all use the normal runtime path.
-            // `new Error(msg)` / error subclasses have no global binding on the
-            // eval scope path; recognize the constructor and route to the
-            // `builtin:<Name>` hostcall (bd-bg9l1.27.10), mirroring the other
-            // lowering-only constructors. Args are lowered onto the value stack;
-            // the callee is NOT loaded (it would resolve to undefined).
-            if let Some(capability) = error_constructor_capability(callee, binding_lookup) {
-                let arg_count = arguments.len();
-                if arg_count > u32::MAX as usize {
-                    return Err(LoweringPipelineError::TooManyArguments {
-                        count: arg_count,
-                        max: u32::MAX as usize,
-                    });
-                }
-                for arg in arguments {
-                    lower_expression_to_ir1(
-                        arg,
-                        ops,
-                        bindings,
-                        binding_lookup,
-                        binding_index,
-                        root_scope_id,
-                        label_counter,
-                        span_table,
-                    )?;
-                }
-                ops.push(Ir1Op::HostCall {
-                    capability: capability.to_string(),
-                    arg_count: arg_count as u32,
-                });
-                return Ok(());
-            }
-            // `new Map()` / `new Set()` (and Weak variants) likewise have no eval
-            // binding; route to the `builtin:Map`/`builtin:Set` constructor
-            // hostcalls (which allocate the real collection object with its
-            // internal storage), mirroring the error-constructor interception
-            // (bd-juodx). The optional iterable arg lowers onto the stack at
-            // args.start, matching the constructor impls.
-            if let Some(capability) = collection_constructor_capability(callee, binding_lookup) {
-                let arg_count = arguments.len();
-                if arg_count > u32::MAX as usize {
-                    return Err(LoweringPipelineError::TooManyArguments {
-                        count: arg_count,
-                        max: u32::MAX as usize,
-                    });
-                }
-                for arg in arguments {
-                    lower_expression_to_ir1(
-                        arg,
-                        ops,
-                        bindings,
-                        binding_lookup,
-                        binding_index,
-                        root_scope_id,
-                        label_counter,
-                        span_table,
-                    )?;
-                }
-                ops.push(Ir1Op::HostCall {
-                    capability: capability.to_string(),
-                    arg_count: arg_count as u32,
-                });
-                return Ok(());
-            }
-            // bd-8y0gs: WHATWG URL constructors are pure-compute globals with no
-            // eval-scope binding. Only the unshadowed bare constructor names are
-            // intercepted; local `URL` / `URLSearchParams` bindings retain ordinary
-            // JavaScript construction semantics and unsupported aliases fail closed.
-            if let Some(capability) = url_constructor_capability(callee, binding_lookup) {
-                let arg_count = arguments.len();
-                if arg_count > u32::MAX as usize {
-                    return Err(LoweringPipelineError::TooManyArguments {
-                        count: arg_count,
-                        max: u32::MAX as usize,
-                    });
-                }
-                for arg in arguments {
-                    lower_expression_to_ir1(
-                        arg,
-                        ops,
-                        bindings,
-                        binding_lookup,
-                        binding_index,
-                        root_scope_id,
-                        label_counter,
-                        span_table,
-                    )?;
-                }
-                ops.push(Ir1Op::HostCall {
-                    capability: capability.to_string(),
-                    arg_count: arg_count as u32,
-                });
-                return Ok(());
-            }
-            // `new ArrayBuffer(length)` is the root of the typed-array/DataView
-            // object model. Route the unshadowed global constructor to the runtime
-            // hostcall so allocation, zero-fill, byteLength, and budget failures
-            // all pass through the baseline interpreter's deterministic object
-            // model (bd-8enww.2.2).
-            if let Some(capability) = array_buffer_constructor_capability(callee, binding_lookup) {
-                let arg_count = arguments.len();
-                if arg_count > u32::MAX as usize {
-                    return Err(LoweringPipelineError::TooManyArguments {
-                        count: arg_count,
-                        max: u32::MAX as usize,
-                    });
-                }
-                for arg in arguments {
-                    lower_expression_to_ir1(
-                        arg,
-                        ops,
-                        bindings,
-                        binding_lookup,
-                        binding_index,
-                        root_scope_id,
-                        label_counter,
-                        span_table,
-                    )?;
-                }
-                ops.push(Ir1Op::HostCall {
-                    capability: capability.to_string(),
-                    arg_count: arg_count as u32,
-                });
-                return Ok(());
-            }
-            // Typed-array constructors are JS-visible globals with no eval-scope
-            // binding in this runtime. Route the BotGuard v1 constructor family to
-            // hostcalls over the ArrayBuffer object model (bd-8enww.2.3).
-            if let Some(capability) = typed_array_constructor_capability(callee, binding_lookup) {
-                let arg_count = arguments.len();
-                if arg_count > u32::MAX as usize {
-                    return Err(LoweringPipelineError::TooManyArguments {
-                        count: arg_count,
-                        max: u32::MAX as usize,
-                    });
-                }
-                for arg in arguments {
-                    lower_expression_to_ir1(
-                        arg,
-                        ops,
-                        bindings,
-                        binding_lookup,
-                        binding_index,
-                        root_scope_id,
-                        label_counter,
-                        span_table,
-                    )?;
-                }
-                ops.push(Ir1Op::HostCall {
-                    capability: capability.to_string(),
-                    arg_count: arg_count as u32,
-                });
-                return Ok(());
-            }
-            // `new DataView(buffer, byteOffset?, byteLength?)` shares the
-            // ArrayBuffer-backed memory model but uses byte-addressed, endian
-            // aware accessors instead of homogeneous indexed elements
-            // (bd-8enww.2.6).
-            if let Some(capability) = data_view_constructor_capability(callee, binding_lookup) {
-                let arg_count = arguments.len();
-                if arg_count > u32::MAX as usize {
-                    return Err(LoweringPipelineError::TooManyArguments {
-                        count: arg_count,
-                        max: u32::MAX as usize,
-                    });
-                }
-                for arg in arguments {
-                    lower_expression_to_ir1(
-                        arg,
-                        ops,
-                        bindings,
-                        binding_lookup,
-                        binding_index,
-                        root_scope_id,
-                        label_counter,
-                        span_table,
-                    )?;
-                }
-                ops.push(Ir1Op::HostCall {
-                    capability: capability.to_string(),
-                    arg_count: arg_count as u32,
-                });
-                return Ok(());
-            }
-            // `new Proxy(target, handler)` likewise has no eval binding; route to
-            // the `builtin:Proxy` constructor hostcall (which allocates the proxy
-            // object; member access then flows through the already-wired
-            // `proxy_aware_*` runtime seam), mirroring the collection/error
-            // constructor interception. Args lower onto the stack at args.start
-            // (target=arg0, handler=arg1) (bd-v93ds).
-            if let Some(capability) = proxy_constructor_capability(callee, binding_lookup) {
-                let arg_count = arguments.len();
-                if arg_count > u32::MAX as usize {
-                    return Err(LoweringPipelineError::TooManyArguments {
-                        count: arg_count,
-                        max: u32::MAX as usize,
-                    });
-                }
-                for arg in arguments {
-                    lower_expression_to_ir1(
-                        arg,
-                        ops,
-                        bindings,
-                        binding_lookup,
-                        binding_index,
-                        root_scope_id,
-                        label_counter,
-                        span_table,
-                    )?;
-                }
-                ops.push(Ir1Op::HostCall {
-                    capability: capability.to_string(),
-                    arg_count: arg_count as u32,
-                });
-                return Ok(());
+            if let Expression::Identifier(name) = callee.as_ref()
+                && !is_lexically_shadowed(binding_lookup, name)
+                && let Some(capability) = crate::capability::positional_constructor_hostcall(name)
+            {
+                return lower_guarded_call_to_ir1(
+                    GuardedCallee::Constructor(name),
+                    capability,
+                    arguments,
+                    ops,
+                    bindings,
+                    binding_lookup,
+                    binding_index,
+                    root_scope_id,
+                    label_counter,
+                    span_table,
+                );
             }
             lower_expression_to_ir1(
                 callee,

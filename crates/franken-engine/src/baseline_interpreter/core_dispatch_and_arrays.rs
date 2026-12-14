@@ -17615,6 +17615,7 @@ impl InterpreterCore {
                             == BuiltinFunctionKind::StandardConstructor)
                             .then(|| Self::standard_constructor_name(builtin).ok())
                             .flatten();
+                        self.check_specialized_constructor_gate(standard_name)?;
                         if let Some(name @ ("Symbol" | "BigInt")) = standard_name {
                             return Err(InterpreterError::TypeError {
                                 expected: "constructor".to_string(),

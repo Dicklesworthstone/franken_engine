@@ -8392,28 +8392,6 @@ pub(super) fn confirmed_fs_promises_destructure_locals(
     any_confirmed.then_some(locals)
 }
 
-/// Capability for a `new Proxy(target, handler)` constructor (bd-v93ds). Like the
-/// collection/error constructors, the bare `Proxy` global has no binding on
-/// the eval scope, so route the bare-identifier callee to the `builtin:Proxy`
-/// constructor hostcall (which allocates the proxy object; member access then
-/// flows through the already-wired `proxy_aware_*` runtime seam). Returns `None`
-/// when shadowed by a user binding in scope.
-pub(super) fn proxy_constructor_capability(
-    callee: &Expression,
-    binding_lookup: &BTreeMap<String, BindingId>,
-) -> Option<&'static str> {
-    let Expression::Identifier(name) = callee else {
-        return None;
-    };
-    if is_lexically_shadowed(binding_lookup, name) {
-        return None;
-    }
-    match name.as_str() {
-        "Proxy" => Some("builtin:Proxy"),
-        _ => None,
-    }
-}
-
 /// Capability for a `Reflect.<method>(...)` static member call (bd-v93ds).
 /// The `Reflect` global has no eval-scope binding, so recognize the member
 /// callee and route to the matching `builtin:Reflect*` hostcall (whose
@@ -8611,10 +8589,9 @@ pub(super) fn timers_module_call_capability(
         .and_then(timer_global_capability)
 }
 
-/// Capability for the remaining lowering-only constructor calls, such as
-/// `String(value)`. Ordinary global functions resolve their mutable realm
-/// bindings before evaluating arguments; their saved native values enforce
-/// the same hostcall capability when called.
+/// Positional conversions retain an explicit native arm when the saved
+/// callee has the original intrinsic identity. Other global functions use
+/// the first-class call path directly.
 pub(super) fn global_function_call_capability(
     callee: &Expression,
     binding_lookup: &BTreeMap<String, BindingId>,
@@ -8663,7 +8640,9 @@ pub(super) fn has_mutable_static_builtins(name: &str) -> bool {
 /// static `HostCall` instructions. Includes `has_mutable_static_builtins` plus
 /// the writable clock/PRNG globals (`Date`, `Math`, `performance`).
 pub(super) fn has_runtime_builtin_global_capability(name: &str) -> bool {
-    has_mutable_static_builtins(name) || matches!(name, "Date" | "Math" | "performance")
+    has_mutable_static_builtins(name)
+        || matches!(name, "Date" | "Math" | "performance")
+        || crate::capability::constructor_value_hostcall(name).is_some()
 }
 
 pub(super) fn is_mutable_static_builtin_receiver(
@@ -8737,26 +8716,11 @@ pub(crate) fn global_function_capability(name: &str) -> Option<&'static str> {
         "parseFloat" => Some("builtin:parseFloat"),
         "isNaN" => Some("builtin:isNaN"),
         "isFinite" => Some("builtin:isFinite"),
-        // `String([value])` is the standard callable conversion intrinsic. It
-        // is distinct from `new String` (boxed strings, still deferred) and
-        // from the static `String.*` member surface (bd-wgezf).
-        "String" => Some("builtin:String"),
-        // `Symbol([description])` — the bare `Symbol` global has no eval-scope
-        // binding, so route the call to the existing `builtin:Symbol` hostcall
-        // (which allocates a fresh, unique `__type:"symbol"` value; `typeof` of it
-        // already yields "symbol"). Member forms `Symbol.iterator`
-        // (`well_known_symbol_member`) and `Symbol.for` (a registry, bd-bn1z7
-        // follow-up) are handled elsewhere; this is the bare constructor call.
-        // Slot-0 description argument, no receiver — same convention as the other
-        // global function builtins above (bd-bn1z7).
-        "Symbol" => Some("builtin:Symbol"),
-        // `Number(value)` coercion function — the bare `Number` global has no
-        // eval-scope binding (only the `Number.is*`/`Number.parse*` static
-        // members were wired). Route the bare call to the existing `builtin:Number`
-        // coercion hostcall (`Number("42")`===42, `Number(true)`===1). Slot-0
-        // value argument, no receiver (bd-1trl5).
-        "Number" => Some("builtin:Number"),
-        "Boolean" => Some("builtin:Boolean"),
+        // Call-time conversions start at slot zero. Construction of a boxed
+        // primitive and the static member surface use their own paths.
+        "String" | "Symbol" | "Number" | "Boolean" => {
+            crate::capability::constructor_value_hostcall(name)
+        }
         // bd-9vouw.96: the HTML Standard's base64 pair (Node globals) and
         // ES2020 B.2.1's escape/unescape.
         "btoa" => Some("builtin:Btoa"),
@@ -9662,6 +9626,12 @@ pub(super) enum FlowValueShape {
     /// The runtime-injected global `Function` constructor. Construction from
     /// primitive source fragments produces a summarized callable.
     FunctionConstructor,
+    /// Only while the global surface is pristine. The Error constructor's
+    /// finite exception contract also requires primitive arguments.
+    NativeErrorConstructor,
+    /// A pristine String, Number, Boolean or Symbol called as a function
+    /// produces a primitive. Its argument can still run coercion hooks.
+    PrimitiveConversion,
     /// Global `Buffer` constructor read while no global-surface mutation or
     /// opaque operation has been observed in the lowering unit.
     BufferConstructor,
@@ -9726,7 +9696,13 @@ impl FlowValueShape {
     }
 
     pub(super) fn is_callable_callback(self) -> bool {
-        matches!(self, Self::Callable | Self::UnsummarizedCallable)
+        matches!(
+            self,
+            Self::Callable
+                | Self::UnsummarizedCallable
+                | Self::NativeErrorConstructor
+                | Self::PrimitiveConversion
+        )
     }
 
     pub(super) fn is_closed(self) -> bool {
@@ -9753,6 +9729,8 @@ pub(super) fn invalidate_nonprimitive_flow_shapes(values: &mut [FlowValue]) {
                 | FlowValueShape::UnsummarizedCallable
                 | FlowValueShape::ArrayIsArrayFunction
                 | FlowValueShape::FunctionConstructor
+                | FlowValueShape::NativeErrorConstructor
+                | FlowValueShape::PrimitiveConversion
                 | FlowValueShape::BufferConstructor
                 | FlowValueShape::BufferStaticFactoryMethod(_)
                 | FlowValueShape::BufferStaticPrimitiveMethod
@@ -9792,6 +9770,8 @@ pub(super) fn nonprimitive_binding_sweep_resets(shape: FlowValueShape) -> bool {
             | FlowValueShape::Callable
             | FlowValueShape::ArrayIsArrayFunction
             | FlowValueShape::FunctionConstructor
+            | FlowValueShape::NativeErrorConstructor
+            | FlowValueShape::PrimitiveConversion
             | FlowValueShape::BufferConstructor
             | FlowValueShape::BufferStaticFactoryMethod(_)
             | FlowValueShape::BufferStaticPrimitiveMethod
@@ -11681,6 +11661,14 @@ pub(super) fn ir2_catch_region_events<O: FlowOp>(
     Ok((starts, ends, labels))
 }
 
+/// A direct primitive argument cannot dispatch a guest coercion method.
+/// Keep the same requirement for an Error HostCall and a saved constructor.
+fn primitive_arguments(arguments: &[FlowValue]) -> bool {
+    arguments
+        .iter()
+        .all(|arg| matches!(arg.shape, FlowValueShape::Primitive))
+}
+
 pub(super) fn hostcall_exception_is_operand_derived(
     capability: &str,
     inputs: &[FlowValue],
@@ -11693,6 +11681,9 @@ pub(super) fn hostcall_exception_is_operand_derived(
     // The ordinary JoinInputs contract still preserves every input label.
     if capability == "builtin:IsConsoleIntrinsic" {
         return inputs.len() == 2;
+    }
+    if crate::capability::constructor_guard_name(capability).is_some() {
+        return inputs.len() == 1;
     }
 
     // bd-dign3: entropy completion callbacks stay inside the interpreter's
@@ -11917,9 +11908,7 @@ pub(super) fn hostcall_exception_is_operand_derived(
         | "builtin:ReferenceError"
         | "builtin:SyntaxError"
         | "builtin:EvalError"
-        | "builtin:URIError" => inputs
-            .iter()
-            .all(|value| value.shape == FlowValueShape::Primitive),
+        | "builtin:URIError" => primitive_arguments(inputs),
         // These two receiver-aware Buffer observations are finite only when
         // slot zero came from the dedicated authenticated Buffer shape and
         // every method argument is statically primitive. `pop_flow_values`
@@ -12106,6 +12095,7 @@ fn hostcall_mutation_kind(capability: &str) -> HostcallMutationKind {
     // Other wrappers retain conservative carrier aliases. Their aggregate
     // arguments are not a positional proof of a target's read-only behavior.
     if capability.starts_with("console:")
+        || crate::capability::constructor_guard_name(capability).is_some()
         || capability.starts_with("builtin:Console")
         || capability.starts_with("builtin:instanceof:")
         || capability.starts_with(STATIC_VALUE_CAPABILITY_PREFIX)
@@ -12550,23 +12540,24 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                     FlowValueShape::ConsoleNamespace
                 } else if matches!(name.as_str(), "undefined" | "NaN" | "Infinity") {
                     FlowValueShape::Primitive
-                } else if matches!(
-                    name.as_str(),
-                    "Error"
-                        | "TypeError"
-                        | "RangeError"
-                        | "SyntaxError"
-                        | "ReferenceError"
-                        | "URIError"
-                        | "EvalError"
-                        | "Array"
-                        | "Object"
-                        | "String"
-                        | "Number"
-                        | "Boolean"
-                        | "Symbol"
-                        | "BigInt"
-                ) {
+                } else if !*env.global_surface_mutated
+                    && matches!(
+                        name.as_str(),
+                        "Error"
+                            | "TypeError"
+                            | "RangeError"
+                            | "SyntaxError"
+                            | "ReferenceError"
+                            | "URIError"
+                            | "EvalError"
+                    )
+                {
+                    FlowValueShape::NativeErrorConstructor
+                } else if !*env.global_surface_mutated
+                    && matches!(name.as_str(), "String" | "Number" | "Boolean" | "Symbol")
+                {
+                    FlowValueShape::PrimitiveConversion
+                } else if matches!(name.as_str(), "Array" | "Object" | "BigInt") {
                     FlowValueShape::Callable
                 } else {
                     FlowValueShape::Unknown
@@ -12710,7 +12701,10 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                     };
                 let callee_is_summarized = matches!(
                     callee_shape,
-                    FlowValueShape::Callable | FlowValueShape::ArrayIsArrayFunction
+                    FlowValueShape::Callable
+                        | FlowValueShape::ArrayIsArrayFunction
+                        | FlowValueShape::NativeErrorConstructor
+                        | FlowValueShape::PrimitiveConversion
                 );
                 let args_label = join_flow_values(&inputs);
                 let mut call_mutation_label = if callee.opaque_external {
@@ -12747,12 +12741,19 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                         all_arg_cells.extend(cells);
                     }
                 }
-                // Any guest or deferred-loader call other than the pure
-                // `Array.isArray` intrinsic may mutate global bindings or
-                // return an alias to a global root (`Buffer`, `globalThis`,
-                // `require('node:buffer')`), because function summaries bound
-                // confidentiality labels rather than global-surface purity.
-                if callee_shape != FlowValueShape::ArrayIsArrayFunction {
+                // These two cases have neither guest callbacks nor a returned
+                // reference into the global object. Any other call can alter
+                // globals or return an alias, even with a known result label.
+                let pure_primitive_call = match callee_shape {
+                    FlowValueShape::ArrayIsArrayFunction => true,
+                    FlowValueShape::PrimitiveConversion => {
+                        !callee.opaque_external
+                            && !*env.global_surface_mutated
+                            && primitive_arguments(&inputs)
+                    }
+                    _ => false,
+                };
+                if !pure_primitive_call {
                     bindings_changed |= env.record_global_surface_mutation();
                 }
                 if inputs.len() >= 2 && all_arg_cells.len() >= 2 {
@@ -12783,7 +12784,7 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                 invalidate_heap_backed_binding_flow_shapes(&mut binding_flow_shapes);
                 invalidate_nonprimitive_flow_shapes(&mut value_stack);
                 invalidate_nonprimitive_binding_flow_shapes(&mut binding_flow_shapes);
-                let result_shape = if callee_shape == FlowValueShape::ArrayIsArrayFunction {
+                let result_shape = if pure_primitive_call {
                     FlowValueShape::Primitive
                 } else {
                     match callee_returns_callable {
@@ -13326,7 +13327,7 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                 let condition = pop_flow_value(&mut value_stack)?;
                 let label = condition.label;
                 // A pristine `console.<method>` guard emitted by
-                // `lower_console_call_to_ir1` (`builtin:IsConsoleIntrinsic` on
+                // `lower_guarded_call_to_ir1` (`builtin:IsConsoleIntrinsic` on
                 // an unmutated `ConsoleIntrinsicMethod`) always takes the
                 // native sink branch; preserve retained `BufferObject` /
                 // `ClosedResult` proofs across it while keeping normal branch
@@ -14175,12 +14176,17 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                         all_arg_cells.extend(cells);
                     }
                 }
+                let finite_error = matches!(callee_shape, FlowValueShape::NativeErrorConstructor)
+                    && !callee_opaque
+                    && !*env.global_surface_mutated
+                    && primitive_arguments(arguments);
                 if callee_opaque
-                    || !matches!(
-                        callee_shape,
-                        FlowValueShape::ArrayIsArrayFunction
-                            | FlowValueShape::EventEmitterConstructor
-                    )
+                    || (!finite_error
+                        && !matches!(
+                            callee_shape,
+                            FlowValueShape::ArrayIsArrayFunction
+                                | FlowValueShape::EventEmitterConstructor
+                        ))
                 {
                     bindings_changed |= env.record_global_surface_mutation();
                 }
@@ -14196,11 +14202,10 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                     // Callable-only native construction rejects with an
                     // engine-owned TypeError before invoking the builtin.
                     FlowValueShape::ArrayIsArrayFunction => true,
+                    FlowValueShape::NativeErrorConstructor => finite_error,
                     // Function source fragments cannot invoke guest coercion
                     // when every direct argument is already primitive.
-                    FlowValueShape::FunctionConstructor => arguments
-                        .iter()
-                        .all(|argument| argument.shape == FlowValueShape::Primitive),
+                    FlowValueShape::FunctionConstructor => primitive_arguments(arguments),
                     _ => false,
                 };
                 let result_shape = match callee_shape {
@@ -14650,7 +14655,10 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                 {
                     result_shape = FlowValueShape::Primitive;
                 }
-                if hostcall_is_operand_derived && capability.starts_with("builtin:instanceof:") {
+                if hostcall_is_operand_derived
+                    && (capability.starts_with("builtin:instanceof:")
+                        || crate::capability::constructor_guard_name(capability).is_some())
+                {
                     result_shape = FlowValueShape::Primitive;
                 }
                 // bd-53l89 slice 2: an Ed25519 signature is an engine-owned
@@ -16799,29 +16807,31 @@ pub(crate) fn sink_clearance_from_capability(capability: &str) -> Label {
     // keep their own hostcall gates; operand, callback and exception labels
     // must still reach the subsequent read/write or actual egress operation.
     // Deliberately exact: unauthenticated names must not inherit this contract.
-    if matches!(
-        capability,
-        "builtin:ToPropertyKey"
-            | "builtin:IsConsoleIntrinsic"
-            | "builtin:ReflectGet"
-            | "builtin:ReflectSet"
-            | "builtin:ReflectDefineProperty"
-            | "builtin:ReflectHas"
-            | "builtin:ReflectDeleteProperty"
-            | "builtin:ReflectGetPrototypeOf"
-            | "builtin:ReflectSetPrototypeOf"
-            | "builtin:ReflectIsExtensible"
-            | "builtin:ReflectPreventExtensions"
-            | "builtin:ObjectCreate"
-            | "builtin:ObjectDefineProperty"
-            | "builtin:ObjectGetPrototypeOf"
-            | "builtin:ObjectSetPrototypeOf"
-            | "builtin:ObjectIsExtensible"
-            | "builtin:ObjectPreventExtensions"
-            | "builtin:ArrayPrototypeSome"
-            | "builtin:StringPrototypeCharAt"
-            | "builtin:RequireObjectCoercible"
-    ) {
+    if crate::capability::constructor_guard_name(capability).is_some()
+        || matches!(
+            capability,
+            "builtin:ToPropertyKey"
+                | "builtin:IsConsoleIntrinsic"
+                | "builtin:ReflectGet"
+                | "builtin:ReflectSet"
+                | "builtin:ReflectDefineProperty"
+                | "builtin:ReflectHas"
+                | "builtin:ReflectDeleteProperty"
+                | "builtin:ReflectGetPrototypeOf"
+                | "builtin:ReflectSetPrototypeOf"
+                | "builtin:ReflectIsExtensible"
+                | "builtin:ReflectPreventExtensions"
+                | "builtin:ObjectCreate"
+                | "builtin:ObjectDefineProperty"
+                | "builtin:ObjectGetPrototypeOf"
+                | "builtin:ObjectSetPrototypeOf"
+                | "builtin:ObjectIsExtensible"
+                | "builtin:ObjectPreventExtensions"
+                | "builtin:ArrayPrototypeSome"
+                | "builtin:StringPrototypeCharAt"
+                | "builtin:RequireObjectCoercible"
+        )
+    {
         return Label::TopSecret;
     }
     // Proxy factories allocate only interpreter-owned target/handler carriers.
@@ -20453,148 +20463,6 @@ pub(super) fn builtin_constructor_name(
         "EvalError" => Some("EvalError"),
         "URIError" => Some("URIError"),
         "AggregateError" => Some("AggregateError"),
-        _ => None,
-    }
-}
-
-/// Capability string for `new <Name>(...)` on a known global error constructor
-/// (bd-bg9l1.27.10). Like other lowering-only constructors, the error
-/// constructors have no global binding on the `HybridRouter::eval` scope path,
-/// so `new Error(msg)` would
-/// otherwise resolve its callee to `undefined` and fault
-/// ("expected function, got undefined"). Recognize them here and route to the
-/// `builtin:<Name>` hostcall. Returns `None` when the name is shadowed by a user
-/// binding (`let Error = …`), so a local constructor is never reinterpreted.
-pub(super) fn error_constructor_capability(
-    callee: &Expression,
-    binding_lookup: &BTreeMap<String, BindingId>,
-) -> Option<&'static str> {
-    let Expression::Identifier(name) = callee else {
-        return None;
-    };
-    if is_lexically_shadowed(binding_lookup, name) {
-        return None;
-    }
-    match name.as_str() {
-        "Error" => Some("builtin:Error"),
-        "TypeError" => Some("builtin:TypeError"),
-        "RangeError" => Some("builtin:RangeError"),
-        "ReferenceError" => Some("builtin:ReferenceError"),
-        "SyntaxError" => Some("builtin:SyntaxError"),
-        "EvalError" => Some("builtin:EvalError"),
-        "URIError" => Some("builtin:URIError"),
-        "AggregateError" => Some("builtin:AggregateError"),
-        // `new RegExp(pattern, flags)`: the same lowering-only constructor
-        // hostcall that RegExp literals use.
-        "RegExp" => Some("builtin:RegExp"),
-        _ => None,
-    }
-}
-
-/// Capability for a `new Map()` / `new Set()` (and Weak variants) collection
-/// constructor (bd-juodx). Like the error constructors, these have no binding on
-/// the eval scope, so recognize the bare-identifier callee and route to the
-/// `builtin:<Name>` constructor hostcall. Returns `None` when shadowed by a user
-/// binding in scope.
-pub(super) fn collection_constructor_capability(
-    callee: &Expression,
-    binding_lookup: &BTreeMap<String, BindingId>,
-) -> Option<&'static str> {
-    let Expression::Identifier(name) = callee else {
-        return None;
-    };
-    if is_lexically_shadowed(binding_lookup, name) {
-        return None;
-    }
-    match name.as_str() {
-        "Map" => Some("builtin:Map"),
-        "Set" => Some("builtin:Set"),
-        "WeakMap" => Some("builtin:WeakMap"),
-        "WeakSet" => Some("builtin:WeakSet"),
-        "WeakRef" => Some("builtin:WeakRef"),
-        "FinalizationRegistry" => Some("builtin:FinalizationRegistry"),
-        _ => None,
-    }
-}
-
-/// Capabilities for the unshadowed WHATWG URL constructors (bd-8y0gs). The
-/// globals are also first-class constructor values (bd-9vouw.157): `URL` as
-/// a value constructs through the same builtin, so an alias, a subclass or
-/// `instanceof URL` sees the engine-owned objects this call builds.
-pub(super) fn url_constructor_capability(
-    callee: &Expression,
-    binding_lookup: &BTreeMap<String, BindingId>,
-) -> Option<&'static str> {
-    let Expression::Identifier(name) = callee else {
-        return None;
-    };
-    if is_lexically_shadowed(binding_lookup, name) {
-        return None;
-    }
-    match name.as_str() {
-        "URL" => Some("builtin:Url"),
-        "URLSearchParams" => Some("builtin:UrlSearchParams"),
-        _ => None,
-    }
-}
-
-/// Capability for `new ArrayBuffer(length)` (bd-8enww.2.2). Returns `None`
-/// when `ArrayBuffer` is shadowed by a user binding so local constructors retain
-/// ordinary `new` semantics.
-pub(super) fn array_buffer_constructor_capability(
-    callee: &Expression,
-    binding_lookup: &BTreeMap<String, BindingId>,
-) -> Option<&'static str> {
-    let Expression::Identifier(name) = callee else {
-        return None;
-    };
-    if is_lexically_shadowed(binding_lookup, name) {
-        return None;
-    }
-    match name.as_str() {
-        "ArrayBuffer" => Some("builtin:ArrayBuffer"),
-        _ => None,
-    }
-}
-
-pub(super) fn typed_array_constructor_capability(
-    callee: &Expression,
-    binding_lookup: &BTreeMap<String, BindingId>,
-) -> Option<&'static str> {
-    let Expression::Identifier(name) = callee else {
-        return None;
-    };
-    if is_lexically_shadowed(binding_lookup, name) {
-        return None;
-    }
-    match name.as_str() {
-        "Uint8Array" => Some("builtin:Uint8Array"),
-        "Int32Array" => Some("builtin:Int32Array"),
-        "Uint32Array" => Some("builtin:Uint32Array"),
-        "Int8Array" => Some("builtin:Int8Array"),
-        "Uint8ClampedArray" => Some("builtin:Uint8ClampedArray"),
-        "Int16Array" => Some("builtin:Int16Array"),
-        "Uint16Array" => Some("builtin:Uint16Array"),
-        "Float32Array" => Some("builtin:Float32Array"),
-        "Float64Array" => Some("builtin:Float64Array"),
-        "BigInt64Array" => Some("builtin:BigInt64Array"),
-        "BigUint64Array" => Some("builtin:BigUint64Array"),
-        _ => None,
-    }
-}
-
-pub(super) fn data_view_constructor_capability(
-    callee: &Expression,
-    binding_lookup: &BTreeMap<String, BindingId>,
-) -> Option<&'static str> {
-    let Expression::Identifier(name) = callee else {
-        return None;
-    };
-    if is_lexically_shadowed(binding_lookup, name) {
-        return None;
-    }
-    match name.as_str() {
-        "DataView" => Some("builtin:DataView"),
         _ => None,
     }
 }

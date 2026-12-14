@@ -10314,6 +10314,25 @@ impl InterpreterCore {
         args: RegRange,
         module: Option<&Ir3Module>,
     ) -> Result<Value, InterpreterError> {
+        if let Some(name) = crate::capability::constructor_guard_name(cap) {
+            if args.count != 1 {
+                return Err(InterpreterError::TypeError {
+                    expected: "one saved callee".to_string(),
+                    got: format!("{} argument(s)", args.count),
+                });
+            }
+            // Inspect the saved reference. A second global lookup here could
+            // invoke a getter twice or pick up a write from an argument.
+            // The value call retains any classified callee's provenance.
+            return Ok(Value::Bool(
+                matches!(self.get_register_label(args.start)?, Label::Public)
+                    && matches!(self.read_reg(args.start)?, Value::BuiltinFunction(b)
+                        if b.kind == BuiltinFunctionKind::StandardConstructor
+                            && b.bound_object.is_none()
+                            && b.iterator_handle.is_none()
+                            && &*b.module_specifier == name),
+            ));
+        }
         if let Some(name) = builtin_prototype_capability_name(cap) {
             if args.count != 0 {
                 return Err(InterpreterError::TypeError {

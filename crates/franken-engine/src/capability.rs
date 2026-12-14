@@ -19,6 +19,71 @@ use crate::ifc_artifacts::Label;
 /// The suffix is the exact inner capability whose result contract is reused.
 pub const APPLY_HOSTCALL_TARGET_PREFIX: &str = "builtin:ApplyHostCall:";
 
+/// Native positional constructors with a dedicated HostCall. The identifier
+/// and tag need not have the same spelling (for example, URL). This table
+/// also bounds the pure identity check used before native dispatch.
+pub(crate) fn positional_constructor_hostcall(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "Error" => "builtin:Error",
+        "TypeError" => "builtin:TypeError",
+        "RangeError" => "builtin:RangeError",
+        "ReferenceError" => "builtin:ReferenceError",
+        "SyntaxError" => "builtin:SyntaxError",
+        "EvalError" => "builtin:EvalError",
+        "URIError" => "builtin:URIError",
+        "AggregateError" => "builtin:AggregateError",
+        "RegExp" => "builtin:RegExp",
+        "Map" => "builtin:Map",
+        "Set" => "builtin:Set",
+        "WeakMap" => "builtin:WeakMap",
+        "WeakSet" => "builtin:WeakSet",
+        "WeakRef" => "builtin:WeakRef",
+        "FinalizationRegistry" => "builtin:FinalizationRegistry",
+        "Proxy" => "builtin:Proxy",
+        "URL" => "builtin:Url",
+        "URLSearchParams" => "builtin:UrlSearchParams",
+        "ArrayBuffer" => "builtin:ArrayBuffer",
+        "DataView" => "builtin:DataView",
+        "Int8Array" => "builtin:Int8Array",
+        "Int16Array" => "builtin:Int16Array",
+        "Int32Array" => "builtin:Int32Array",
+        "Uint8Array" => "builtin:Uint8Array",
+        "Uint8ClampedArray" => "builtin:Uint8ClampedArray",
+        "Uint16Array" => "builtin:Uint16Array",
+        "Uint32Array" => "builtin:Uint32Array",
+        "Float32Array" => "builtin:Float32Array",
+        "Float64Array" => "builtin:Float64Array",
+        "BigInt64Array" => "builtin:BigInt64Array",
+        "BigUint64Array" => "builtin:BigUint64Array",
+        _ => return None,
+    })
+}
+
+pub(crate) const CONSTRUCTOR_GUARD_PREFIX: &str = "builtin:constructor-is:";
+
+/// Exact authority for a saved native value. Some constructors have only
+/// the value path because their availability depends on the selected realm.
+pub(crate) fn constructor_value_hostcall(name: &str) -> Option<&'static str> {
+    match name {
+        "String" => Some("builtin:String"),
+        "Number" => Some("builtin:Number"),
+        "Boolean" => Some("builtin:Boolean"),
+        "Symbol" => Some("builtin:Symbol"),
+        "SharedArrayBuffer" => Some("builtin:SharedArrayBuffer"),
+        "Float16Array" => Some("builtin:Float16Array"),
+        _ => positional_constructor_hostcall(name),
+    }
+}
+
+/// Guarding a conversion or construction reads one internal identity.
+/// Invoking that value still requires the ordinary authority at the call.
+pub(crate) fn constructor_guard_name(tag: &str) -> Option<&str> {
+    tag.strip_prefix(CONSTRUCTOR_GUARD_PREFIX).filter(|name| {
+        matches!(*name, "String" | "Number" | "Boolean" | "Symbol")
+            || positional_constructor_hostcall(name).is_some()
+    })
+}
+
 /// Recover a statically bound argument-staging target only when the dispatch
 /// registry accepts the wrapper. Dynamic, empty and nested wrappers carry no
 /// such proof. The wrapper's own Builtin grant is still independently required.
@@ -271,6 +336,7 @@ fn internal_builtin_meta_tag(tag: &str) -> bool {
 /// not record one per call (bd-9vouw.76).
 pub fn is_language_operation_tag(tag: &str) -> bool {
     internal_builtin_meta_tag(tag)
+        || constructor_guard_name(tag).is_some()
         || is_disposal_operation(tag)
         || matches!(
             tag,
@@ -524,7 +590,10 @@ pub fn hostcall_registry_row(tag: &str) -> Option<HostcallRegistryRow<'_>> {
                 HostcallDispatchBinding::Builtin,
             )
         }
-        tag if tag.starts_with("builtin:proto:") || tag.starts_with("builtin:instanceof:") => {
+        tag if tag.starts_with("builtin:proto:")
+            || tag.starts_with("builtin:instanceof:")
+            || tag.starts_with(CONSTRUCTOR_GUARD_PREFIX) =>
+        {
             return None;
         }
         tag if tag.starts_with("builtin:") => (
@@ -2380,6 +2449,36 @@ mod tests {
             Some(RuntimeCapability::Builtin),
             "unregistered builtin names must not acquire Timer authority"
         );
+    }
+
+    #[test]
+    fn global_constructor_identity_checks_are_exact_and_do_not_grant_invocation() {
+        for name in ["Symbol", "String", "Error", "Uint8Array", "Map", "URL"] {
+            let tag = format!("{CONSTRUCTOR_GUARD_PREFIX}{name}");
+            assert_eq!(constructor_guard_name(&tag), Some(name));
+            let row = hostcall_registry_row(&tag).unwrap();
+            assert_eq!(row.authority, None);
+            assert_eq!(row.result_contract, HostcallResultContract::JoinInputs);
+            if let Some(target) = positional_constructor_hostcall(name) {
+                assert_eq!(
+                    hostcall_registry_row(target).unwrap().authority,
+                    Some(RuntimeCapability::Builtin)
+                );
+            }
+        }
+        for name in [
+            "",
+            "Map:",
+            "map",
+            "Symbol.iterator",
+            "URL\0",
+            "Fetch",
+            "builtin:Map",
+        ] {
+            let tag = format!("{CONSTRUCTOR_GUARD_PREFIX}{name}");
+            assert!(!is_language_operation_tag(&tag));
+            assert!(hostcall_registry_row(&tag).is_none());
+        }
     }
 
     #[test]

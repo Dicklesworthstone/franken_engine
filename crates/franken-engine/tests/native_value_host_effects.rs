@@ -501,6 +501,61 @@ fn direct_console_hostcall_still_has_one_live_decision_bd_9vouw_7() {
 }
 
 #[test]
+fn live_constructor_aliases_cross_the_exact_native_gate_once() {
+    for (tag, source) in [
+        ("builtin:Map", "const C = Map; new C();"),
+        ("builtin:Set", "const C = Set; new C();"),
+        ("builtin:Proxy", "const C = Proxy; new C({}, {});"),
+        ("builtin:RegExp", "const C = RegExp; new C('x');"),
+        ("builtin:Error", "const C = Error; new C('x');"),
+        ("builtin:ArrayBuffer", "const C = ArrayBuffer; new C(4);"),
+        ("builtin:Uint8Array", "const C = Uint8Array; new C(2);"),
+        ("builtin:String", "const convert = String; convert(9);"),
+        ("builtin:Boolean", "const convert = Boolean; convert(0);"),
+        ("builtin:Symbol", "const convert = Symbol; convert('x');"),
+    ] {
+        let module = lower(source);
+        assert_value_path(&module, tag);
+        assert!(
+            module
+                .required_capabilities
+                .iter()
+                .any(|cap| cap.0 == "builtin")
+        );
+        for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+            let allowed = execute(&module, lane, None, None).result.unwrap().result;
+            assert_eq!(
+                allowed
+                    .hostcall_decisions
+                    .iter()
+                    .filter(|d| d.capability.0 == tag && d.allowed)
+                    .count(),
+                1,
+                "{lane:?}: {source}"
+            );
+            let denied = execute(&module, lane, Some(RuntimeCapability::Builtin), None);
+            assert!(
+                matches!(denied.result,
+                    Err(InterpreterError::CapabilityDenied { ref capability }) if capability == tag
+                ),
+                "{lane:?}: {source}"
+            );
+            assert!(matches!(
+                only_decision(&denied.adapter, tag).operation,
+                GuardplaneOperation::Hostcall { allowed: false, .. }
+            ));
+            let contained = execute(&module, lane, None, Some(tag));
+            let decision = only_decision(&contained.adapter, tag);
+            assert_ne!(decision.action, HookAction::Allow);
+            assert_eq!(
+                contained.result.unwrap().result.requested_hook_action,
+                Some(decision.action)
+            );
+        }
+    }
+}
+
+#[test]
 fn clock_and_random_value_calls_require_builtin_authority_in_both_lanes() {
     let cases = [
         ("builtin:Date", "Date();"),

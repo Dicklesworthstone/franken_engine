@@ -13215,6 +13215,42 @@ impl InterpreterCore {
         Ok(true)
     }
 
+    /// Remember the structural digest, never the backing object. The two
+    /// finite spelling tables bound storage across all realms. Destructure
+    /// every identity field so a new field needs an explicit decision here.
+    pub(super) fn builtin_owner_slot(
+        builtin: &BuiltinFunction,
+    ) -> Option<&'static OnceLock<ContentHash>> {
+        let BuiltinFunction {
+            kind,
+            module_specifier,
+            iterator_handle: None,
+            bound_object: None,
+        } = builtin
+        else {
+            return None;
+        };
+        type Owners = BTreeMap<&'static str, OnceLock<ContentHash>>;
+        static CONSTRUCTORS: OnceLock<Owners> = OnceLock::new();
+        static STATICS: OnceLock<Owners> = OnceLock::new();
+        let owners = match kind {
+            BuiltinFunctionKind::StandardConstructor => CONSTRUCTORS.get_or_init(|| {
+                STANDARD_CONSTRUCTOR_GLOBALS
+                    .into_iter()
+                    .map(|name| (name, OnceLock::new()))
+                    .collect()
+            }),
+            BuiltinFunctionKind::StaticHostcall => STATICS.get_or_init(|| {
+                static_hostcall_index()
+                    .keys()
+                    .map(|&tag| (tag, OnceLock::new()))
+                    .collect()
+            }),
+            _ => return None,
+        };
+        owners.get(module_specifier.as_ref())
+    }
+
     /// The backing-object key of a built-in function: a built-in value
     /// carries no storage of its own, so its backing object is keyed by the
     /// built-in's identity (kind, specifier, bound state). Needs no module.
@@ -13232,6 +13268,10 @@ impl InterpreterCore {
         {
             return Ok((Self::bound_function_own_property_owner(), state));
         }
+        let slot = Self::builtin_owner_slot(builtin);
+        if let Some(owner) = slot.and_then(OnceLock::get) {
+            return Ok((*owner, 0));
+        }
         let identity =
             serde_json::to_vec(builtin).map_err(|error| InterpreterError::TypeError {
                 expected: "serializable built-in function identity".to_string(),
@@ -13241,7 +13281,13 @@ impl InterpreterCore {
         digest.update(b"FrankenEngine.BuiltinFunctionIdentity.v1");
         digest.update(&identity);
         let base_owner = ContentHash::from_bytes(digest.finalize().into());
-        Ok((Self::function_own_property_owner(5, &base_owner), 0))
+        let owner = Self::function_own_property_owner(5, &base_owner);
+        if let Some(slot) = slot {
+            // Concurrent first reads derive the same digest. Keep errors
+            // fallible on the original serialization path.
+            let _ = slot.set(owner);
+        }
+        Ok((owner, 0))
     }
 
     pub(super) fn bound_function_own_property_owner() -> ContentHash {

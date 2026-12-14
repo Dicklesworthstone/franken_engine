@@ -2,6 +2,90 @@
 use super::*;
 
 #[test]
+fn builtin_function_own_property_keys_are_canonical_and_realm_independent() {
+    let key = |function: &BuiltinFunction| {
+        InterpreterCore::builtin_function_own_property_key(function).expect("structural identity")
+    };
+    // Independent SHA-256 vectors for the two v1 domains, the serialized
+    // function (kind then module_specifier) and the built-in kind byte 5.
+    for (function, digest) in [
+        (
+            BuiltinFunction::standard_constructor("String"),
+            "7abeb9cefdd0e22ff1ab169a270acffd94a04d657defdd972dc72264cf4c0fa2",
+        ),
+        (
+            BuiltinFunction::static_hostcall("builtin:StringFromCharCode"),
+            "54721f98d5b29a41092ea86166a76416ae6f714b977112b472254d3a3be253d3",
+        ),
+    ] {
+        let (owner, index) = key(&function);
+        assert_eq!(owner.to_hex(), digest);
+        assert_eq!(index, 0);
+        for (bound_object, iterator_handle) in [
+            (Some(0), None),
+            (None, Some(0)),
+            (Some(u32::MAX), Some(u32::MAX)),
+        ] {
+            let captured = BuiltinFunction {
+                bound_object,
+                iterator_handle,
+                ..function.clone()
+            };
+            assert!(InterpreterCore::builtin_owner_slot(&captured).is_none());
+            assert_ne!(key(&captured), (owner, 0));
+        }
+    }
+
+    let mut keys = BTreeSet::new();
+    let constructors = STANDARD_CONSTRUCTOR_GLOBALS
+        .into_iter()
+        .map(BuiltinFunction::standard_constructor);
+    let statics = static_hostcall_index()
+        .keys()
+        .copied()
+        .map(BuiltinFunction::static_hostcall);
+    for function in constructors.chain(statics) {
+        let (owner, index) = key(&function);
+        assert_eq!(index, 0);
+        assert!(keys.insert(owner.to_hex()), "{function:?}");
+        let bytes = serde_json::to_vec(&function).unwrap();
+        let restored: BuiltinFunction = serde_json::from_slice(&bytes).unwrap();
+        let slot = InterpreterCore::builtin_owner_slot(&restored).unwrap();
+        assert_eq!(slot.get(), Some(&owner));
+        assert_eq!(key(&restored), (owner, 0));
+    }
+}
+
+#[test]
+fn builtin_function_own_property_keys_exclude_unknown_spellings_and_bound_state() {
+    for function in [
+        BuiltinFunction::static_hostcall("String"),
+        BuiltinFunction::standard_constructor("builtin:StringFromCharCode"),
+        BuiltinFunction::static_hostcall("builtin:EventsOnce"),
+        BuiltinFunction::static_hostcall("builtin:StringFromCharCode\0"),
+        BuiltinFunction::new_kind(BuiltinFunctionKind::Require),
+    ] {
+        assert!(InterpreterCore::builtin_owner_slot(&function).is_none());
+        let mut bytes = b"FrankenEngine.BuiltinFunctionIdentity.v1".to_vec();
+        serde_json::to_writer(&mut bytes, &function).unwrap();
+        let mut preimage = b"FrankenEngine.FunctionOwnPropertyObject.v1\x05".to_vec();
+        preimage.extend_from_slice(ContentHash::compute(&bytes).as_bytes());
+        assert_eq!(
+            InterpreterCore::builtin_function_own_property_key(&function).unwrap(),
+            (ContentHash::compute(&preimage), 0)
+        );
+    }
+    for index in [0, 1, u32::MAX] {
+        let bound = BuiltinFunction::bound_to(BuiltinFunctionKind::BoundFunction, ObjectId(index));
+        assert!(InterpreterCore::builtin_owner_slot(&bound).is_none());
+        assert_eq!(
+            InterpreterCore::builtin_function_own_property_key(&bound).unwrap(),
+            (InterpreterCore::bound_function_own_property_owner(), index)
+        );
+    }
+}
+
+#[test]
 fn static_hostcall_index_preserves_name_precedence_and_exact_tag_scope() {
     for (tag, owner, member) in [
         ("builtin:StringFromCharCode", "String", "fromCharCode"),

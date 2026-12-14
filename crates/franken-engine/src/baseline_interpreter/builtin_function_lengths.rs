@@ -9,6 +9,10 @@
 pub(super) const BUILTIN_FUNCTION_LENGTHS: &[(&str, &str, u8)] = &[
     ("%IteratorHelperPrototype%", "next", 0),
     ("%IteratorHelperPrototype%", "return", 0),
+    ("%IteratorPrototype%", "get [Symbol.toStringTag]", 0),
+    ("%IteratorPrototype%", "get constructor", 0),
+    ("%IteratorPrototype%", "set [Symbol.toStringTag]", 1),
+    ("%IteratorPrototype%", "set constructor", 1),
     ("%RegExpStringIteratorPrototype%", "next", 0),
     ("%WrapForValidIteratorPrototype%", "next", 0),
     ("%WrapForValidIteratorPrototype%", "return", 0),

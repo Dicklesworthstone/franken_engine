@@ -17,9 +17,9 @@
 //! and so does a bad argument (ES2025's argument validation closes the
 //! receiver).
 //!
-//! No-claim: a helper's generator state is one running flag (a reentrant
-//! `next` or `return` is a TypeError); Iterator.prototype's `constructor` and
-//! @@toStringTag are plain values, not the specification's accessors.
+//! A helper's generator state uses one running flag. Reentrant calls to
+//! next or return raise TypeError. The shared iterator prototype owns
+//! accessors for constructor and @@toStringTag.
 
 use super::*;
 
@@ -36,9 +36,31 @@ pub(super) const REGEXP_STRING_ITERATOR_PROTOTYPE: &str = "%RegExpStringIterator
 /// `IteratorHelperMethod` builtin, the owner and name give its `name` and
 /// `length` (builtin_function_lengths). %IteratorPrototype%'s methods are in
 /// Node's own-key order.
-pub(super) const ITERATOR_HELPER_METHODS: [(&str, &str, &str); 18] = [
+pub(super) const ITERATOR_HELPER_METHODS: [(&str, &str, &str); 22] = [
     ("Iterator.from", "Iterator", "from"),
     ("Iterator.concat", "Iterator", "concat"),
+    // The intrinsic owner keeps the descriptor functions out of the
+    // ordinary method list installed by the Iterator.prototype loop.
+    (
+        "Iterator.getConstructor",
+        ITERATOR_PROTOTYPE,
+        "get constructor",
+    ),
+    (
+        "Iterator.setConstructor",
+        ITERATOR_PROTOTYPE,
+        "set constructor",
+    ),
+    (
+        "Iterator.getTag",
+        ITERATOR_PROTOTYPE,
+        "get [Symbol.toStringTag]",
+    ),
+    (
+        "Iterator.setTag",
+        ITERATOR_PROTOTYPE,
+        "set [Symbol.toStringTag]",
+    ),
     ("Iterator.prototype.reduce", "Iterator.prototype", "reduce"),
     (
         "Iterator.prototype.toArray",
@@ -126,6 +148,91 @@ impl InterpreterCore {
         )
     }
 
+    pub(super) fn define_iterator_accessor(
+        &mut self,
+        prototype: ObjectId,
+        key: RuntimePropertyKey,
+        getter: &'static str,
+        setter: &'static str,
+    ) -> Result<(), InterpreterError> {
+        for (spec, kind) in [(getter, AccessorKind::Get), (setter, AccessorKind::Set)] {
+            self.define_accessor_property(prototype, key.clone(), helper_method(spec), kind)?;
+        }
+        self.set_own_property_attributes(
+            prototype,
+            &key,
+            PropertyAttributes {
+                writable: false,
+                enumerable: false,
+                configurable: true,
+            },
+        )
+    }
+
+    /// SetterThatIgnoresPrototypeProperties. Check the receiver's own
+    /// descriptor once. Creating a missing key must bypass inherited
+    /// setters, even on a descendant of a frozen iterator prototype.
+    fn iterator_prototype_set(
+        &mut self,
+        module: &Ir3Module,
+        receiver: Value,
+        key: RuntimePropertyKey,
+        value: Value,
+        label: Label,
+    ) -> Result<Value, InterpreterError> {
+        self.scoped_conversion(|core| {
+            core.json_observe_label(label)?;
+            let Some(object) = core.own_property_holder(Some(module), &receiver, true)? else {
+                return Err(InterpreterError::TypeError {
+                    expected: "object receiver for an Iterator.prototype setter".to_string(),
+                    got: receiver.type_name().to_string(),
+                });
+            };
+            if core.builtin_prototypes.get(ITERATOR_PROTOTYPE) == Some(&object) {
+                return Err(InterpreterError::TypeError {
+                    expected: "a receiver distinct from Iterator.prototype".to_string(),
+                    got: "Iterator.prototype".to_string(),
+                });
+            }
+            let own = core.proxy_aware_own_property_descriptor(Some(module), object, &key, 0)?;
+            core.observe_scoped_callback_result()?;
+            core.generic_species_output_write(object, &key, |core| {
+                if !matches!(own, Value::Undefined) {
+                    return core.generic_set_with_receiver(
+                        Some(module),
+                        object,
+                        &key,
+                        value,
+                        receiver,
+                    );
+                }
+                let fields = PropertyDescriptorFields {
+                    value: Some(value),
+                    writable: Some(true),
+                    enumerable: Some(true),
+                    configurable: Some(true),
+                    get: None,
+                    set: None,
+                };
+                if core.proxy_aware_define_own_property(
+                    Some(module),
+                    object,
+                    key.clone(),
+                    fields,
+                    0,
+                )? {
+                    Ok(())
+                } else {
+                    Err(InterpreterError::TypeError {
+                        expected: "definable property on iterator receiver".to_string(),
+                        got: "refused [[DefineOwnProperty]]".to_string(),
+                    })
+                }
+            })?;
+            Ok(Value::Undefined)
+        })
+    }
+
     pub(super) fn iterator_helper_method(
         &mut self,
         module: &Ir3Module,
@@ -143,6 +250,18 @@ impl InterpreterCore {
             Ok(core.builtin_arg(args, index)?.unwrap_or(Value::Undefined))
         };
         match specifier {
+            "Iterator.getConstructor" => Ok(Value::BuiltinFunction(
+                BuiltinFunction::standard_constructor("Iterator"),
+            )),
+            "Iterator.getTag" => Ok(Value::str("Iterator")),
+            "Iterator.setConstructor" | "Iterator.setTag" => {
+                let key = if specifier == "Iterator.setConstructor" {
+                    string_key("constructor")
+                } else {
+                    RuntimePropertyKey::Symbol(WellKnownSymbol::ToStringTag.id())
+                };
+                self.iterator_prototype_set(module, receiver, key, arg(self, 0)?, call_label)
+            }
             "Iterator.from" => {
                 let object = arg(self, 0)?;
                 self.iterator_from(module, object, &call_label)

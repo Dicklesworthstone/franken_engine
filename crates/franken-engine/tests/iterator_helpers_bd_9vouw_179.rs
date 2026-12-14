@@ -20,6 +20,64 @@ fn console_output(source: &str) -> Vec<String> {
         .collect()
 }
 
+/// Node 26.15.0. A missing key defines a data property, an existing key
+/// uses [[Set]]. Both first consult the receiver's own descriptor.
+#[test]
+fn iterator_constructor_and_tag_have_receiver_sensitive_setters() {
+    let source = r#"
+const root = Iterator.prototype;
+const keys = ["constructor", Symbol.toStringTag];
+const descriptors = keys.map(k => Object.getOwnPropertyDescriptor(root, k));
+Object.freeze(root);
+for (let i = 0; i < keys.length; ++i) {
+    const key = keys[i];
+    const original = key === "constructor" ? Iterator : "Iterator";
+    const d = descriptors[i];
+    console.log(d.get.name, d.set.name, d.get.length, d.set.length,
+                d.enumerable, d.configurable, "value" in d, "writable" in d);
+    console.log(d.get.call(null) === original, d.get.call({}) === original);
+    const child = Object.create(root);
+    child[key] = 17;
+    const own = Object.getOwnPropertyDescriptor(child, key);
+    console.log(own.value, own.writable, own.enumerable, own.configurable, root[key] === original);
+    for (const bad of [root, false, undefined, Object.preventExtensions({})]) {
+        try { d.set.call(bad, 1); } catch (e) { console.log(e.name); }
+    }
+    const target = {};
+    let trace = "";
+    const proxy = new Proxy(target, {
+        getOwnPropertyDescriptor(t, k) { trace += "g"; return Reflect.getOwnPropertyDescriptor(t, k); },
+        defineProperty(t, k, obj) { trace += "d"; return Reflect.defineProperty(t, k, obj); },
+        set(t, k, x, receiver) { trace += receiver === proxy ? "s" : "x"; t[k] = x; return true; }
+    });
+    d.set.call(proxy, 3);
+    d.set.call(proxy, 5);
+    console.log(trace, target[key]);
+}
+"#;
+    assert_eq!(
+        console_output(source),
+        [
+            "get constructor set constructor 0 1 false true false false",
+            "true true",
+            "17 true true true true",
+            "TypeError",
+            "TypeError",
+            "TypeError",
+            "TypeError",
+            "gdgs 5",
+            "get [Symbol.toStringTag] set [Symbol.toStringTag] 0 1 false true false false",
+            "true true",
+            "17 true true true true",
+            "TypeError",
+            "TypeError",
+            "TypeError",
+            "TypeError",
+            "gdgs 5",
+        ]
+    );
+}
+
 #[test]
 fn iterator_concat_is_absent_from_the_node_22_target_including_reflection() {
     let source = r#"
@@ -309,9 +367,31 @@ fn iterator_from_retains_hook_and_prototype_labels_on_success_and_failure() {
     use frankenengine_engine::lowering_pipeline::{LoweringContext, lower_ir0_to_ir3};
     use frankenengine_engine::parser::{CanonicalEs2020Parser, ParserOptions, ParserSource};
 
-    // The public iterators and callbacks exist before the labelled write.
-    // Only the callback's later read can introduce the secret observation.
+    // The public iterators, destinations and callbacks exist before the
+    // labelled write. The later observation must retain its provenance.
     let cases = [
+        (
+            r#"
+const child = Object.create(Iterator.prototype);
+child.constructor = '__iterator_from_payload__';
+child.constructor;
+"#,
+            Value::Int(17),
+            Value::Int(17),
+        ),
+        (
+            r#"
+const target = {};
+const proxy = new Proxy(target, {
+  defineProperty(t,k,d) {Object.defineProperty(t,k,d); return false;}
+});
+const setter = Object.getOwnPropertyDescriptor(Iterator.prototype, Symbol.toStringTag).set;
+try {setter.call(proxy, '__iterator_from_payload__');} catch (_) {}
+target[Symbol.toStringTag];
+"#,
+            Value::str("classified-tag"),
+            Value::str("classified-tag"),
+        ),
         (
             r#"
 const state = {value: 1};

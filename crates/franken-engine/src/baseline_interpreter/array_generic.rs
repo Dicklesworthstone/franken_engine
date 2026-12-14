@@ -2161,7 +2161,7 @@ impl InterpreterCore {
     /// and retain observations when a later definition or length write fails.
     /// The scoped callback floor also protects values handed to destination
     /// traps whose nested calls replace the pending result label.
-    fn generic_species_output_write(
+    pub(super) fn generic_species_output_write(
         &mut self,
         object: ObjectId,
         key: &RuntimePropertyKey,

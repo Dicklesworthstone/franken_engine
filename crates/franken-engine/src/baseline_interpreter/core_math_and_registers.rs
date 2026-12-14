@@ -12092,37 +12092,37 @@ impl InterpreterCore {
                 let value = Value::BuiltinFunction(BuiltinFunction::generator_iterator_self());
                 self.set_object_runtime_property(prototype, key.clone(), value)?;
                 self.set_own_property_attributes(prototype, &key, NON_ENUMERABLE_DATA_ATTRIBUTES)?;
-                // ES2025 27.1.4: the Iterator helpers, `constructor` and
-                // @@toStringTag (data properties here; the specification's
-                // are accessors) (bd-9vouw.179).
-                let mut members = vec![(
+                self.define_iterator_accessor(
+                    prototype,
                     RuntimePropertyKey::String(JsString::from("constructor")),
-                    Value::BuiltinFunction(BuiltinFunction::standard_constructor("Iterator")),
-                )];
-                members.extend(
-                    iterator_helpers::ITERATOR_HELPER_METHODS
-                        .iter()
-                        .filter(|(_, owner, _)| *owner == "Iterator.prototype")
-                        .map(|(specifier, _, name)| {
-                            (
-                                RuntimePropertyKey::String(JsString::from(*name)),
-                                iterator_helpers::helper_method(specifier),
-                            )
-                        }),
-                );
-                members.push((
-                    RuntimePropertyKey::Symbol(WellKnownSymbol::ToStringTag.id()),
-                    Value::str("Iterator"),
-                ));
-                if self.config.node_builtins.has_explicit_resource_management() {
-                    members.push((
-                        RuntimePropertyKey::Symbol(self.disposal_symbol(disposal::Hint::Sync)?),
-                        Value::BuiltinFunction(BuiltinFunction::new_kind(
-                            BuiltinFunctionKind::IteratorDispose,
-                        )),
-                    ));
+                    "Iterator.getConstructor",
+                    "Iterator.setConstructor",
+                )?;
+                for (specifier, owner, name) in iterator_helpers::ITERATOR_HELPER_METHODS {
+                    if owner != "Iterator.prototype" {
+                        continue;
+                    }
+                    let key = RuntimePropertyKey::String(JsString::from(name));
+                    let value = iterator_helpers::helper_method(specifier);
+                    self.set_object_runtime_property(prototype, key.clone(), value)?;
+                    self.set_own_property_attributes(
+                        prototype,
+                        &key,
+                        NON_ENUMERABLE_DATA_ATTRIBUTES,
+                    )?;
                 }
-                for (key, value) in members {
+                self.define_iterator_accessor(
+                    prototype,
+                    RuntimePropertyKey::Symbol(WellKnownSymbol::ToStringTag.id()),
+                    "Iterator.getTag",
+                    "Iterator.setTag",
+                )?;
+                if self.config.node_builtins.has_explicit_resource_management() {
+                    let key =
+                        RuntimePropertyKey::Symbol(self.disposal_symbol(disposal::Hint::Sync)?);
+                    let value = Value::BuiltinFunction(BuiltinFunction::new_kind(
+                        BuiltinFunctionKind::IteratorDispose,
+                    ));
                     self.set_object_runtime_property(prototype, key.clone(), value)?;
                     self.set_own_property_attributes(
                         prototype,

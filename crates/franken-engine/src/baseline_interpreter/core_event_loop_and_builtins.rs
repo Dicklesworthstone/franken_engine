@@ -4300,6 +4300,23 @@ impl InterpreterCore {
         {
             const CHUNK: usize = 64;
             let count = source_view.byte_length;
+            // Charge and expose exactly the same 64-byte steps. Only an
+            // uninterrupted, fully affordable copy can group writes. With
+            // a live cancellation token or a short budget, retain the poll
+            // before each block and the exact partially copied prefix (or
+            // suffix on a rightward overlap).
+            let steps = count.div_ceil(CHUNK) as u64;
+            let group = if self.config.cancellation_token.is_none()
+                && steps
+                    <= self
+                        .config
+                        .instruction_budget
+                        .saturating_sub(self.instructions_executed)
+            {
+                count
+            } else {
+                CHUNK
+            };
             let backwards =
                 aliases && target_start > source_start && target_start < source_start + count;
             let mut copied = 0usize;
@@ -4310,7 +4327,7 @@ impl InterpreterCore {
                     let label = self.json_parse_context_label()?;
                     self.join_binary_storage_label(target_id, &label)?;
                 }
-                let width = (count - copied).min(CHUNK);
+                let width = (count - copied).min(group);
                 let relative = if backwards {
                     count - copied - width
                 } else {
@@ -4318,19 +4335,16 @@ impl InterpreterCore {
                 };
                 let source = source_start + relative;
                 let target = target_start + relative;
-                if aliases {
-                    self.with_array_buffer_bytes_mut(target_view.buffer, |bytes| {
-                        bytes.copy_within(source..source + width, target);
-                    })?;
-                } else {
-                    let mut chunk = [0u8; CHUNK];
-                    self.with_array_buffer_bytes(source_view.buffer, |bytes| {
-                        chunk[..width].copy_from_slice(&bytes[source..source + width]);
-                    })?;
-                    self.with_array_buffer_bytes_mut(target_view.buffer, |bytes| {
-                        bytes[target..target + width].copy_from_slice(&chunk[..width]);
-                    })?;
-                }
+                self.copy_buffer_range(
+                    source_view.buffer,
+                    source..source + width,
+                    target_view.buffer,
+                    target,
+                    OverlappingCopy::Snapshot,
+                )?;
+                let further_steps = width.div_ceil(CHUNK) as u64 - 1;
+                self.instructions_executed += further_steps;
+                self.seed_epoch = self.seed_epoch.wrapping_add(further_steps);
                 copied += width;
             }
             return Ok(Value::Undefined);
@@ -17340,6 +17354,99 @@ mod typed_array_set_budget_tests {
             core.estimated_memory_bytes(),
             core.recompute_estimated_memory_bytes()
         );
+    }
+
+    #[test]
+    fn raw_set_groups_only_complete_uninterrupted_copies() {
+        // (source start, destination start, aliases)
+        for (from, to, aliases) in [(1, 4, true), (4, 1, true), (2, 2, true), (2, 5, false)] {
+            for count in [0_usize, 1, 63, 64, 65, 129, 259] {
+                let bytes: Vec<u8> = (0..count + 8).map(|i| (i * 37 + 9) as u8).collect();
+                for budget in 0..=count.div_ceil(64) {
+                    let mut expected = if aliases {
+                        bytes.clone()
+                    } else {
+                        vec![0; bytes.len()]
+                    };
+                    let width = count.min(budget * 64);
+                    let offset = if aliases && to > from && to < from + count {
+                        count - width
+                    } else {
+                        0
+                    };
+                    expected[to + offset..to + offset + width]
+                        .copy_from_slice(&bytes[from + offset..from + offset + width]);
+
+                    let execute = |poll: bool| {
+                        let mut core = core();
+                        let buffer = core.alloc_array_buffer_object(bytes.len()).unwrap();
+                        let dest = if aliases {
+                            buffer
+                        } else {
+                            core.alloc_array_buffer_object(bytes.len()).unwrap()
+                        };
+                        let source = core
+                            .alloc_typed_array_view_object(
+                                TypedArrayKind::Uint8,
+                                buffer,
+                                from,
+                                count,
+                                count,
+                            )
+                            .unwrap();
+                        let target = core
+                            .alloc_typed_array_view_object(
+                                TypedArrayKind::Uint8,
+                                dest,
+                                0,
+                                bytes.len(),
+                                bytes.len(),
+                            )
+                            .unwrap();
+                        let view = core.typed_array_view_for_object(target).unwrap().unwrap();
+                        core.with_array_buffer_bytes_mut(buffer, |v| v.copy_from_slice(&bytes))
+                            .unwrap();
+                        core.join_binary_storage_label(source, &Label::Secret)
+                            .unwrap();
+                        let start = core.instructions_executed;
+                        let epoch = core.seed_epoch;
+                        core.config.cancellation_token = poll.then(CancellationToken::new);
+                        core.config.instruction_budget = start + budget as u64;
+                        let result =
+                            core.typed_array_set_from_typed_array(target, &view, to as f64, source);
+                        if width < count {
+                            assert!(matches!(
+                                result,
+                                Err(InterpreterError::BudgetExhausted { .. })
+                            ));
+                        } else {
+                            assert_eq!(result, Ok(Value::Undefined));
+                        }
+                        assert_eq!(core.instructions_executed - start, budget as u64);
+                        core.with_array_buffer_bytes(dest, |actual| {
+                            assert_eq!(
+                                actual,
+                                expected.as_slice(),
+                                "from {from} to {to} count {count} budget {budget} poll {poll}"
+                            );
+                        })
+                        .unwrap();
+                        let label = if aliases || width != 0 {
+                            Label::Secret
+                        } else {
+                            Label::Public
+                        };
+                        assert_eq!(core.binary_storage_label(target), label);
+                        assert_accounted(&core);
+                        (
+                            core.seed_epoch.wrapping_sub(epoch),
+                            core.estimated_memory_bytes(),
+                        )
+                    };
+                    assert_eq!(execute(false), execute(true));
+                }
+            }
+        }
     }
 
     #[test]

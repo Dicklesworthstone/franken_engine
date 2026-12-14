@@ -16,7 +16,7 @@ use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use crate::hash_tiers::ContentHash;
 use rand::RngCore;
@@ -1628,6 +1628,94 @@ struct ExactBatchExpectation<'a> {
     entries_already_verified: bool,
 }
 
+// Limit speculative work on malformed batches and bound the number of threads
+// even when several orchestrators share a process. The caller always works.
+const EVIDENCE_WINDOW: usize = 512;
+const MIN_PARALLEL_ROWS: usize = 128;
+const MAX_EVIDENCE_HELPERS: usize = 3;
+static ACTIVE_EVIDENCE_HELPERS: AtomicUsize = AtomicUsize::new(0);
+
+struct EvidenceWorker<'a>(&'a AtomicUsize);
+
+impl<'a> EvidenceWorker<'a> {
+    fn try_acquire(active: &'a AtomicUsize) -> Option<Self> {
+        active
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n < MAX_EVIDENCE_HELPERS).then_some(n + 1)
+            })
+            .ok()
+            .map(|_| Self(active))
+    }
+}
+
+impl Drop for EvidenceWorker<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Prepare independent, side-effect-free rows. The caller still consumes each
+/// result in order, interleaving it with duplicate, policy, and chain checks.
+/// Row zero runs alone so an invalid first entry never fans out.
+pub(crate) fn prepare_evidence_rows<'a, T: Sync, U: Send + 'a>(
+    rows: &'a [T],
+    prepare: impl Fn(usize, &T) -> U + Sync + 'a,
+) -> impl ExactSizeIterator<Item = U> + 'a {
+    let width = if rows.len() > MIN_PARALLEL_ROWS {
+        std::thread::available_parallelism().map_or(1, usize::from)
+    } else {
+        1
+    };
+    prepare_evidence_rows_with_width(rows, prepare, width, &ACTIVE_EVIDENCE_HELPERS)
+}
+
+fn prepare_evidence_rows_with_width<'a, T: Sync, U: Send + 'a>(
+    rows: &'a [T],
+    prepare: impl Fn(usize, &T) -> U + Sync + 'a,
+    width: usize,
+    active: &'a AtomicUsize,
+) -> impl ExactSizeIterator<Item = U> + 'a {
+    let mut pending = Vec::new().into_iter();
+    (0..rows.len()).map(move |index| {
+        let count = (rows.len() - index).min(EVIDENCE_WINDOW);
+        if width > 1 && index > 0 && pending.len() == 0 && count >= MIN_PARALLEL_ROWS {
+            let workers = width.min(1 + MAX_EVIDENCE_HELPERS).min(count / 64);
+            let grain = count.div_ceil(workers);
+            let mut window = Vec::with_capacity(count);
+            window.resize_with(count, || None);
+            std::thread::scope(|scope| {
+                let fill = |offset: usize, slots: &mut [Option<U>]| {
+                    for (i, slot) in slots.iter_mut().enumerate() {
+                        *slot = Some(prepare(offset + i, &rows[offset + i]));
+                    }
+                };
+                let (lead, rest) = window.split_at_mut(grain);
+                for (i, chunk) in rest.chunks_mut(grain).enumerate() {
+                    let Some(permit) = EvidenceWorker::try_acquire(active) else {
+                        break;
+                    };
+                    let offset = index + (i + 1) * grain;
+                    let worker = std::thread::Builder::new().spawn_scoped(scope, move || {
+                        let _permit = permit;
+                        fill(offset, chunk);
+                    });
+                    if worker.is_err() {
+                        break;
+                    }
+                }
+                fill(index, lead);
+            });
+            pending = window.into_iter();
+        }
+        // A busy process or an OS spawn failure leaves unassigned slots.
+        // Perform the same full operation inline for every such slot.
+        pending
+            .next()
+            .flatten()
+            .unwrap_or_else(|| prepare(index, &rows[index]))
+    })
+}
+
 /// A signed, chained evidence batch pre-validated against an [`InMemoryLedger`]
 /// tip so fallible post-validation lifecycle work can commit without redoing
 /// per-entry Ed25519 verification when the ledger tip is unchanged.
@@ -1767,6 +1855,11 @@ impl EvidenceChainReceipt {
         let mut entry_ids = BTreeSet::new();
         let mut sequence = first_sequence;
         let mut previous = previous_chain_hash.map(str::to_string);
+        let mut checks = (!entries_already_verified).then(|| {
+            prepare_evidence_rows(entries, |_, entry| {
+                entry.verify_with_prepared_key(&trusted_identity, prepared_key)
+            })
+        });
 
         for entry in entries {
             if !entry_ids.insert(entry.entry_id.clone()) {
@@ -1791,10 +1884,10 @@ impl EvidenceChainReceipt {
                     ),
                 });
             }
-            if entries_already_verified {
-                entry.verify_claimed_identity(&trusted_identity)?;
+            if let Some(checks) = &mut checks {
+                checks.next().expect("one verification per entry")?;
             } else {
-                entry.verify_with_prepared_key(&trusted_identity, prepared_key)?;
+                entry.verify_claimed_identity(&trusted_identity)?;
             }
             let chain_hash =
                 Self::compute_link_hash(&ledger_id, &run_id, sequence, previous.as_deref(), entry)?;
@@ -1926,20 +2019,25 @@ impl EvidenceChainReceipt {
         let mut entry_ids = BTreeSet::new();
         let mut sequence = expected_first_sequence;
         let mut previous = expected_previous_chain_hash.map(str::to_string);
+        let mut checks = (!entries_already_verified).then(|| {
+            prepare_evidence_rows(entries, |_, entry| {
+                entry.verify_with_prepared_key(trusted_identity, prepared_key)
+            })
+        });
         for (entry, link) in entries.iter().zip(&self.links) {
             if !entry_ids.insert(entry.entry_id.clone()) {
                 return Err(LedgerError::DuplicateEntryId {
                     entry_id: entry.entry_id.clone(),
                 });
             }
-            if entries_already_verified {
+            if let Some(checks) = &mut checks {
+                checks.next().expect("one verification per entry")?;
+            } else {
                 // `InMemoryLedger::validate_chained_batch_inner` already verified
                 // each entry's schema, content IDs, provenance, and Ed25519
                 // signature; still enforce that every entry's signer matches
                 // this receipt's exact trusted identity.
                 entry.verify_claimed_identity(trusted_identity)?;
-            } else {
-                entry.verify_with_prepared_key(trusted_identity, prepared_key)?;
             }
             if entry.trace_id != self.run_id {
                 return Err(LedgerError::SchemaValidationFailed {
@@ -3049,7 +3147,28 @@ impl InMemoryLedger {
         )
     }
 
-    /// Atomically emit an exact batch whose signed chain receipt extends the
+    // Keep ID admission ahead of validation for the same row, and after
+    // validation of all earlier rows. Only the successful caller can commit.
+    fn validate_pending_entry_ids(
+        &self,
+        entries: &[EvidenceEntry],
+    ) -> Result<BTreeSet<String>, LedgerError> {
+        let mut pending_ids = BTreeSet::new();
+        let mut checks = prepare_evidence_rows(entries, |_, entry| self.validate_entry(entry));
+        for entry in entries {
+            if self.entry_ids.contains(&entry.entry_id)
+                || !pending_ids.insert(entry.entry_id.clone())
+            {
+                return Err(LedgerError::DuplicateEntryId {
+                    entry_id: entry.entry_id.clone(),
+                });
+            }
+            checks.next().expect("one validation per entry")?;
+        }
+        Ok(pending_ids)
+    }
+
+    /// Validate an exact batch whose signed chain receipt extends the
     /// currently bound ledger tip.
     fn validate_chained_batch_inner(
         &self,
@@ -3061,23 +3180,13 @@ impl InMemoryLedger {
                 reason: "evidence ledger must be bound before chained emission".to_string(),
             }
         })?;
-        let mut pending_ids = BTreeSet::new();
         let expected_run_id = entries
             .first()
             .map(|entry| entry.trace_id.as_str())
             .ok_or_else(|| LedgerError::SchemaValidationFailed {
                 reason: "evidence chain receipt cannot seal an empty batch".to_string(),
             })?;
-        for entry in entries {
-            if self.entry_ids.contains(&entry.entry_id)
-                || !pending_ids.insert(entry.entry_id.clone())
-            {
-                return Err(LedgerError::DuplicateEntryId {
-                    entry_id: entry.entry_id.clone(),
-                });
-            }
-            self.validate_entry(entry)?;
-        }
+        let pending_ids = self.validate_pending_entry_ids(entries)?;
         let registered = self.authorized_producer_for_envelope(receipt.signed_envelope())?;
         let trusted_identity = EvidenceVerificationIdentity {
             producer_id: receipt.signed_envelope().producer_id.clone(),
@@ -3148,17 +3257,7 @@ impl InMemoryLedger {
             .ok_or_else(|| LedgerError::SchemaValidationFailed {
                 reason: "evidence chain receipt cannot seal an empty batch".to_string(),
             })?;
-        let mut pending_ids = BTreeSet::new();
-        for entry in &entries {
-            if self.entry_ids.contains(&entry.entry_id)
-                || !pending_ids.insert(entry.entry_id.clone())
-            {
-                return Err(LedgerError::DuplicateEntryId {
-                    entry_id: entry.entry_id.clone(),
-                });
-            }
-            self.validate_entry(entry)?;
-        }
+        let pending_ids = self.validate_pending_entry_ids(&entries)?;
         let receipt = EvidenceChainReceipt::issue_with_authority_inner(
             ledger_id,
             self.evidence_chain_next_sequence,
@@ -3497,17 +3596,7 @@ impl EvidenceEmitter for InMemoryLedger {
                 reason: "bound evidence ledger requires an authenticated chain receipt".to_string(),
             });
         }
-        let mut pending_ids = std::collections::BTreeSet::new();
-        for entry in &entries {
-            if self.entry_ids.contains(&entry.entry_id)
-                || !pending_ids.insert(entry.entry_id.clone())
-            {
-                return Err(LedgerError::DuplicateEntryId {
-                    entry_id: entry.entry_id.clone(),
-                });
-            }
-            self.validate_entry(entry)?;
-        }
+        let pending_ids = self.validate_pending_entry_ids(&entries)?;
 
         self.entry_ids.extend(pending_ids);
         self.entries.extend(entries);
@@ -7654,6 +7743,113 @@ mod tests {
         })
         .build()
         .expect("chain entry")
+    }
+
+    #[test]
+    fn ordered_evidence_rows_cover_windows_tails_and_busy_workers_exactly_once() {
+        let rows: Vec<_> = (0..2 * EVIDENCE_WINDOW + 37).map(|i| i * 7).collect();
+        for (width, busy) in [(1, 0), (4, 0), (3, 2), (64, MAX_EVIDENCE_HELPERS)] {
+            let active = AtomicUsize::new(busy);
+            let calls: Vec<_> = rows.iter().map(|_| AtomicUsize::new(0)).collect();
+            let mut work = prepare_evidence_rows_with_width(
+                &rows,
+                |index, &value| {
+                    calls[index].fetch_add(1, Ordering::Relaxed);
+                    (index, value)
+                },
+                width,
+                &active,
+            );
+            assert_eq!(work.len(), rows.len());
+            assert_eq!(work.next(), Some((0, 0)));
+            assert!(calls[1..].iter().all(|n| n.load(Ordering::Relaxed) == 0));
+            assert_eq!(work.next(), Some((1, 7)));
+            assert!(
+                calls[EVIDENCE_WINDOW + 1..]
+                    .iter()
+                    .all(|n| n.load(Ordering::Relaxed) == 0)
+            );
+            assert!(work.eq(rows.iter().copied().enumerate().skip(2)));
+            assert!(calls.iter().all(|n| n.load(Ordering::Relaxed) == 1));
+            assert_eq!(active.load(Ordering::Relaxed), busy);
+        }
+    }
+
+    #[test]
+    fn ordered_evidence_checks_preserve_first_failure_and_atomic_commit() {
+        let authority = perf_runtime_authority();
+        let trusted = authority.verification_identity();
+        let entries: Vec<_> = (0..=MIN_PARALLEL_ROWS + 8)
+            .map(|i| bd_8yhg4_chain_entry(&authority, &format!("decision-{i}"), i as u64))
+            .collect();
+        let signing = EvidenceSigningAuthority::Runtime(authority);
+        let receipt = EvidenceChainReceipt::issue_with_authority(
+            "ordered-ledger",
+            0,
+            None,
+            &entries,
+            &signing,
+        )
+        .expect("seal exact signed entries");
+        let verify = |rows: &[EvidenceEntry]| {
+            receipt.verify_exact_batch(rows, &trusted, "ordered-ledger", "trace-bd-8yhg4", 0, None)
+        };
+        verify(&entries).expect("verify full batch");
+        let mut ledger =
+            InMemoryLedger::for_verification_identity(SecurityEpoch::from_raw(1), &trusted)
+                .expect("ledger");
+
+        // A genuine signature transplanted from another entry has the right
+        // key and epoch. Checking the envelope's identity alone would pass it.
+        let mut altered = entries.clone();
+        let last = altered.len() - 1;
+        altered[last].signed_envelope.signature = entries[0].signed_envelope.signature.clone();
+        let bad_signature = LedgerError::SchemaValidationFailed {
+            reason: "invalid evidence signature from producer: perf-h1-runtime".to_string(),
+        };
+        assert_eq!(verify(&altered), Err(bad_signature.clone()));
+        assert_eq!(
+            ledger.emit_batch(altered.clone()),
+            Err(bad_signature.clone())
+        );
+        assert!(ledger.is_empty() && ledger.entry_ids.is_empty());
+
+        ledger.bind_evidence_chain("ordered-ledger").expect("bind");
+        let duplicate = LedgerError::DuplicateEntryId {
+            entry_id: entries[1].entry_id.clone(),
+        };
+        altered[last].entry_id = entries[1].entry_id.clone();
+        assert_eq!(verify(&altered), Err(duplicate.clone()));
+        assert_eq!(
+            ledger.emit_chained_batch(altered.clone(), receipt.clone()),
+            Err(duplicate),
+        );
+        altered[4].signed_envelope.signature = entries[2].signed_envelope.signature.clone();
+        assert_eq!(verify(&altered), Err(bad_signature.clone()));
+        assert_eq!(
+            ledger.emit_chained_batch(altered.clone(), receipt.clone()),
+            Err(bad_signature.clone()),
+        );
+        assert_eq!(
+            ledger
+                .issue_and_validate_chained_batch_for_commit(altered, &signing)
+                .err(),
+            Some(bad_signature),
+        );
+        assert!(ledger.is_empty() && ledger.entry_ids.is_empty());
+        assert_eq!(ledger.evidence_chain_next_sequence, 0);
+        assert_eq!(ledger.evidence_chain_head, None);
+
+        let batch = ledger
+            .issue_and_validate_chained_batch_for_commit(entries.clone(), &signing)
+            .expect("retry original batch");
+        assert_eq!(batch.receipt(), &receipt);
+        ledger
+            .commit_validated_chained_batch(batch)
+            .expect("commit");
+        assert_eq!(ledger.entries(), entries);
+        assert_eq!(ledger.evidence_chain_next_sequence, entries.len() as u64);
+        assert_eq!(ledger.evidence_chain_head, Some(receipt.head_chain_hash));
     }
 
     #[test]

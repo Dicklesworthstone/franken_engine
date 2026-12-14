@@ -1,14 +1,16 @@
-//! Integer-only counted loops inside an already admitted Tier-I quantum.
+//! Integer-controlled counted loops inside an already admitted Tier-I quantum.
 //!
 //! The induction variable moves by one, the bound is invariant, and the
 //! straight-line body has no observable effects except register writes. The
 //! arithmetic runs in source order unless every intermediate of an affine
-//! integer recurrence has an exact range and degree proof. Until publication
+//! integer recurrence has an exact range and degree proof. Mixed Number
+//! bodies use the same integer trip and checkpoint proof, with one binary64
+//! operation per source arithmetic instruction. Until publication
 //! every change lives on the stack, so a failed guard resumes at the original
 //! header with the original registers and accounting.
 
 use super::compact_fast_paths::{FastOp, FastOpcode as Op};
-use super::{InterpreterCore, MAX_SAFE_INTEGER, MIN_SAFE_INTEGER, Value};
+use super::{InterpreterCore, MAX_SAFE_INTEGER, MIN_SAFE_INTEGER, Value, js_number_to_value};
 
 const WINDOW: usize = 32;
 const MAX_BODY: usize = 8;
@@ -178,6 +180,32 @@ fn binary(op: Op, a: i64, b: i64) -> Option<i64> {
 fn execute_body(body: &[FastOp], values: &mut [i64; WINDOW]) -> Option<()> {
     for op in body {
         values[slot(op.dst)] = binary(op.opcode, values[slot(op.lhs)], values[slot(op.rhs)])?;
+    }
+    Some(())
+}
+
+// Integer inputs have already passed the safe-integer guard. Converting
+// them to binary64 is exact. Every subsequent arithmetic instruction sees
+// the same Number whether its predecessor held an exact integer or a float.
+// Retag only the final writes. No reassociation or fused multiply-add is
+// valid here. Tier I leaves on NaN even if the next op overwrites that slot.
+#[inline]
+fn execute_number_body(body: &[FastOp], values: &mut [f64; WINDOW]) -> Option<()> {
+    for op in body {
+        let lhs = values[slot(op.lhs)];
+        let rhs = values[slot(op.rhs)];
+        let value = match op.opcode {
+            Op::Add => lhs + rhs,
+            Op::Sub => lhs - rhs,
+            Op::Mul => lhs * rhs,
+            Op::Div => lhs / rhs,
+            Op::Mod => lhs % rhs,
+            _ => return None,
+        };
+        if value.is_nan() {
+            return None;
+        }
+        values[slot(op.dst)] = value;
     }
     Some(())
 }
@@ -451,7 +479,9 @@ pub(super) fn attempt(
     let mut low = induction.counter;
     let mut high = low;
     let mut dirty = induction.counter.max(induction.condition);
+    let mut numbers = false;
     for op in body {
+        numbers |= op.opcode == Op::Div;
         if op.dst == induction.counter
             || op.dst == induction.bound
             || !InterpreterCore::static_register_value(registers.get(usize::from(op.dst))?)
@@ -471,7 +501,14 @@ pub(super) fn attempt(
                 if src == induction.condition {
                     return None;
                 }
-                values[index] = integer(registers, src)?;
+                if let Some(value) = integer(registers, src) {
+                    values[index] = value;
+                } else if matches!(registers.get(usize::from(src)), Some(Value::Float(f)) if !f.inner().is_nan())
+                {
+                    numbers = true;
+                } else {
+                    return None;
+                }
                 inputs |= 1 << index;
                 defined |= 1 << index;
             }
@@ -485,7 +522,20 @@ pub(super) fn attempt(
     let mut next = first_checkpoint;
     let mut iterations = 0;
     values[slot(induction.counter)] = induction.start;
-    let reduction = if count >= 64 {
+    let mut numeric = if numbers {
+        let mut frame = values.map(|n| n as f64);
+        for reg in low..=high {
+            if inputs & (1 << slot(reg)) != 0
+                && let Value::Float(value) = &registers[usize::from(reg)]
+            {
+                frame[slot(reg)] = value.inner();
+            }
+        }
+        Some(frame)
+    } else {
+        None
+    };
+    let reduction = if !numbers && count >= 64 {
         Reduction::prove(body, induction, &values, inputs & writes, count)
     } else {
         None
@@ -495,7 +545,12 @@ pub(super) fn attempt(
         if stop <= iterations {
             return None;
         }
-        if reduction.is_none() {
+        if let Some(frame) = &mut numeric {
+            for _ in iterations..stop {
+                execute_number_body(body, frame)?;
+                frame[slot(induction.counter)] += induction.stride as f64;
+            }
+        } else if reduction.is_none() {
             for _ in iterations..stop {
                 execute_body(body, &mut values)?;
                 values[slot(induction.counter)] += induction.stride;
@@ -530,7 +585,14 @@ pub(super) fn attempt(
         registers[condition] = Value::Bool(induction.jump_on_true);
     }
     for op in body {
-        registers[usize::from(op.dst)] = Value::Int(values[slot(op.dst)]);
+        let dst = slot(op.dst);
+        registers[usize::from(op.dst)] = match &numeric {
+            Some(frame) => js_number_to_value(frame[dst]),
+            None => Value::Int(values[dst]),
+        };
+    }
+    if numbers {
+        values[slot(induction.counter)] = induction.start + induction.stride * iterations as i64;
     }
     registers[usize::from(induction.counter)] = Value::Int(values[slot(induction.counter)]);
     if !test_first {
@@ -1023,6 +1085,125 @@ mod tests {
         assert_eq!(regs[35], Value::Int(172));
         assert_eq!(regs[39], Value::Bool(false));
         assert_eq!(regs[40], Value::Undefined);
+    }
+
+    #[test]
+    fn integer_loop_number_body_matches_every_poll_and_final_scratch_bit() {
+        let ops = [
+            instruction(Op::Mul, 3, 1, 4),
+            instruction(Op::Div, 3, 3, 5),
+            instruction(Op::Add, 0, 0, 3),
+            instruction(Op::Mul, 6, 0, 7),
+            instruction(Op::Sub, 0, 6, 8),
+            instruction(Op::Inc, 1, 1, 0),
+            instruction(Op::Lt, 3, 1, 2),
+            instruction(Op::JumpIf, 0, 3, 0),
+        ];
+        let initial = [
+            js_number_to_value(-0.25),
+            Value::Int(-13),
+            Value::Int(115),
+            Value::Undefined,
+            js_number_to_value(0.0625),
+            js_number_to_value(11.25),
+            Value::Undefined,
+            js_number_to_value(0.9997),
+            js_number_to_value(0.0001),
+        ];
+        for entry in [BODY_FIRST, Entry { body: 0, header: 6 }] {
+            let mut accumulator = -0.25;
+            for n in 1..=128u64 {
+                let i = -13 + n as i64 - 1;
+                let quotient = (i as f64 * 0.0625) / 11.25;
+                let product = (accumulator + quotient) * 0.9997;
+                accumulator = product - 0.0001;
+                let mut registers = initial.clone();
+                let mut polls = 0;
+                let batch = attempt(&mut registers, &ops, entry, 4096, 1, 8, || {
+                    polls += 1;
+                    polls == n
+                })
+                .unwrap();
+                let exited = n == 128 && entry.header == 0;
+                assert_eq!(
+                    (batch.iterations, batch.exited, batch.dirty_end),
+                    (n, exited, 7)
+                );
+                assert_eq!(polls, n.min(127));
+                let mut expected = initial.clone();
+                expected[0] = js_number_to_value(accumulator);
+                expected[1] = Value::Int(i + 1);
+                expected[3] = if entry.header == 0 {
+                    Value::Bool(!exited)
+                } else {
+                    js_number_to_value(quotient)
+                };
+                expected[6] = js_number_to_value(product);
+                assert_eq!(registers, expected, "prefix {n}");
+            }
+        }
+    }
+
+    #[test]
+    fn integer_loop_number_body_preserves_signed_zero_infinity_and_exact_results() {
+        for (opcode, a, b, expected) in [
+            (Op::Div, 1.0, -0.0, f64::NEG_INFINITY),
+            (Op::Div, 7.0, 2.0, 3.5),
+            (Op::Mul, -0.0, 4.0, -0.0),
+            (Op::Mul, f64::MAX, 2.0, f64::INFINITY),
+            (Op::Mod, -7.5, 2.5, -0.0),
+            (Op::Sub, 0.5, 0.5, 0.0),
+            (Op::Add, 0.25, 1.75, 2.0),
+            (
+                Op::Add,
+                0.5,
+                MAX_SAFE_INTEGER as f64,
+                9_007_199_254_740_992.0,
+            ),
+        ] {
+            let mut ops = sum();
+            ops[0] = instruction(opcode, 0, 4, 5);
+            let mut regs = registers().to_vec();
+            regs.extend([js_number_to_value(a), js_number_to_value(b)]);
+            let batch = advance(&mut regs, &ops, 64).unwrap();
+            assert_eq!(batch.iterations, 64);
+            assert_eq!(regs[0], js_number_to_value(expected));
+            if let Value::Float(value) = &regs[0] {
+                assert_eq!(value.inner().to_bits(), expected.to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn integer_loop_number_body_deoptimizes_before_publishing_even_overwritten_nan() {
+        let ops = [
+            instruction(Op::Sub, 5, 1, 4),
+            instruction(Op::Div, 0, 5, 5),
+            instruction(Op::Add, 0, 1, 4),
+            instruction(Op::Inc, 1, 1, 0),
+            instruction(Op::Lt, 3, 1, 2),
+            instruction(Op::JumpIf, 0, 3, 0),
+        ];
+        let mut regs = registers().to_vec();
+        regs.extend([Value::Int(69), Value::Undefined]);
+        let initial = regs.clone();
+        assert!(advance(&mut regs, &ops, 64).is_none());
+        assert_eq!(regs, initial);
+        for input in [
+            Value::str("3.5"),
+            js_number_to_value(f64::NAN),
+            Value::Int(MAX_SAFE_INTEGER + 1),
+        ] {
+            regs[4] = input;
+            let before = regs.clone();
+            assert!(advance(&mut regs, &ops, 32).is_none());
+            assert_eq!(regs, before);
+        }
+        let mut mixed = ops;
+        mixed[2].opcode = Op::BitXor;
+        let mut regs = initial.clone();
+        assert!(advance(&mut regs, &mixed, 32).is_none());
+        assert_eq!(regs, initial);
     }
 
     #[test]

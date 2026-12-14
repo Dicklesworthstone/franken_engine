@@ -6427,6 +6427,49 @@ fn nested_module_declarations_are_syntax_errors_even_inside_script_subgrammars()
 }
 
 #[test]
+fn spread_syntax_belongs_to_the_immediate_argument_or_literal() {
+    for goal in [ParseGoal::Script, ParseGoal::Module] {
+        for source in [
+            "f(...a, ...b,);",
+            "new F(...x = a, ...b);",
+            "f?.(...a ?? b);",
+            "[...x ? a : b, ...c];",
+            "[...(x = a, b)];",
+            "({...x, v: f(...a)});",
+            "((...xs) => [...xs])(...a);",
+            "[...[...x]] = a;",
+            "function f(...xs) { return g(...xs); }",
+        ] {
+            CanonicalEs2020Parser.parse(source, goal).expect(source);
+        }
+        for source in [
+            "...x;",
+            "if (false) { ...x; }",
+            "let y = ...x;",
+            "function f() { return ...x; }",
+            "let f = () => ...x;",
+            "(...x);",
+            "(a, ...x);",
+            "(x,);",
+            "(a,b,);",
+            "f((...x));",
+            "f(......x);",
+            "g(...a = ...b);",
+            "new F(a + ...x);",
+            "[...x ? ...a : b];",
+            "[......x];",
+            "[......x] = a;",
+            "({a: ...x} = a);",
+            "({[...x]: y});",
+            "x[...y];",
+        ] {
+            let error = CanonicalEs2020Parser.parse(source, goal).expect_err(source);
+            assert_eq!(error.code, ParseErrorCode::InvalidSyntax, "{source}");
+        }
+    }
+}
+
+#[test]
 fn assignment_targets_distinguish_references_defaults_and_grouped_values() {
     for goal in [ParseGoal::Script, ParseGoal::Module] {
         for source in [

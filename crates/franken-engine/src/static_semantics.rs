@@ -6977,7 +6977,7 @@ mod tests {
 
     #[test]
     fn module_scope_imports_do_not_leak_into_function_expressions() {
-        use crate::parser::{CanonicalEs2020Parser, Es2020Parser};
+        use crate::parser::{CanonicalEs2020Parser, Es2020Parser, ParseErrorCode};
         let prefix = "import {value, done} from './values.mjs';";
         for statement in [
             "(function() { const value = 2; let done = value; })();",
@@ -7001,7 +7001,6 @@ mod tests {
             "import value from './v'; var value;",
             "var value; import value from './v';",
             "import value from './v'; (() => { const value=1; let value; })();",
-            "import value from './v'; export {}; export {value}; export {value};",
         ] {
             let tree = CanonicalEs2020Parser
                 .parse(source, ParseGoal::Module)
@@ -7010,14 +7009,34 @@ mod tests {
             assert!(
                 result.errors.iter().any(|error| matches!(
                     error.kind,
-                    StaticErrorKind::DuplicateBinding
-                        | StaticErrorKind::LexicalVarCollision
-                        | StaticErrorKind::DuplicateExport
+                    StaticErrorKind::DuplicateBinding | StaticErrorKind::LexicalVarCollision
                 )),
                 "{source}: {:?}",
                 result.errors
             );
         }
+
+        // The parser already rejects a repeated public name. Check the
+        // analyzer independently for callers supplying a syntax tree.
+        let error = CanonicalEs2020Parser
+            .parse(
+                "import value from './v'; export {}; export {value}; export {value};",
+                ParseGoal::Module,
+            )
+            .unwrap_err();
+        assert_eq!(error.code, ParseErrorCode::InvalidSyntax);
+        assert!(error.message.contains("duplicate export name"));
+        let mut tree = CanonicalEs2020Parser
+            .parse(
+                "import value from './v'; export {}; export {value};",
+                ParseGoal::Module,
+            )
+            .unwrap();
+        assert!(analyze(&tree).passed());
+        tree.body.push(tree.body.last().unwrap().clone());
+        let result = analyze(&tree);
+        assert_eq!(result.errors.len(), 1);
+        assert_eq!(result.errors[0].kind, StaticErrorKind::DuplicateExport);
     }
 
     #[test]
@@ -7050,7 +7069,7 @@ mod tests {
 
     #[test]
     fn named_jumps_respect_iteration_chains_and_function_boundaries() {
-        use crate::parser::{CanonicalEs2020Parser, Es2020Parser};
+        use crate::parser::{CanonicalEs2020Parser, Es2020Parser, ParseErrorCode};
         use StaticErrorKind::{DuplicateLabel, InvalidContinueTarget, UndefinedLabel};
 
         for goal in [ParseGoal::Script, ParseGoal::Module] {
@@ -7085,7 +7104,6 @@ mod tests {
                 ("a:while(false){function f(){continue a;}}", UndefinedLabel),
                 ("a:{let f=()=>{break a;};}", UndefinedLabel),
                 ("a:{class X {m(){break a;}}}", UndefinedLabel),
-                ("a:{class X {static {break a;}}}", UndefinedLabel),
                 ("a:{let o={get x(){break a;}};}", UndefinedLabel),
             ] {
                 let tree = CanonicalEs2020Parser.parse(source, goal).expect(source);
@@ -7093,6 +7111,34 @@ mod tests {
                 assert_eq!(result.errors.len(), 1, "{source}: {:?}", result.errors);
                 assert_eq!(result.errors[0].kind, kind, "{source}");
             }
+
+            let error = CanonicalEs2020Parser
+                .parse("a:{class X {static {break a;}}}", goal)
+                .unwrap_err();
+            assert_eq!(error.code, ParseErrorCode::InvalidSyntax);
+            assert!(error.message.contains("class static block"));
+
+            // Move a copy of the parsed outer jump into the static
+            // block. Its target must no longer be in scope there.
+            let mut tree = CanonicalEs2020Parser
+                .parse("a:{class X {static {}}break a;}", goal)
+                .unwrap();
+            assert!(analyze(&tree).passed());
+            let Statement::Labeled(outer) = &mut tree.body[0] else {
+                panic!("missing outer label")
+            };
+            let Statement::Block(block) = outer.body.as_mut() else {
+                panic!("missing outer block")
+            };
+            let [Statement::ClassDeclaration(class), Statement::Break(jump)] =
+                block.body.as_mut_slice()
+            else {
+                panic!("missing class and jump")
+            };
+            class.body[0].body.body.push(Statement::Break(jump.clone()));
+            let result = analyze(&tree);
+            assert_eq!(result.errors.len(), 1);
+            assert_eq!(result.errors[0].kind, UndefinedLabel);
         }
     }
 

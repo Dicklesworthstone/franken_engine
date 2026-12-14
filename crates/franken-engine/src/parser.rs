@@ -7266,13 +7266,35 @@ fn split_var_declarator_assignment(segment: &str) -> (&str, Option<&str>) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExpressionSite {
+    Value,
+    ArgumentOrElement,
+}
+
 fn parse_expression(
     expression: &str,
     span: &SourceSpan,
     context: &mut ParseExecutionContext<'_>,
     recursion_depth: u64,
 ) -> ParseResult<Expression> {
-    let result = parse_expression_inner(expression, span, context, recursion_depth);
+    parse_expression_at(
+        expression,
+        span,
+        context,
+        recursion_depth,
+        ExpressionSite::Value,
+    )
+}
+
+fn parse_expression_at(
+    expression: &str,
+    span: &SourceSpan,
+    context: &mut ParseExecutionContext<'_>,
+    recursion_depth: u64,
+    site: ExpressionSite,
+) -> ParseResult<Expression> {
+    let result = parse_expression_inner(expression, span, context, recursion_depth, site);
     refine_error_span(result, expression, span, context)
 }
 
@@ -7281,6 +7303,7 @@ fn parse_expression_inner(
     span: &SourceSpan,
     context: &mut ParseExecutionContext<'_>,
     recursion_depth: u64,
+    site: ExpressionSite,
 ) -> ParseResult<Expression> {
     context.next_depth(recursion_depth);
     if recursion_depth > context.options.budget.max_recursion_depth {
@@ -7312,6 +7335,15 @@ fn parse_expression_inner(
     // `[...c ? x : y]` became a `??` or `?:` whose operand was the spread,
     // and the array held the operand's value instead of its elements.
     if let Some(rest) = expression.strip_prefix("...") {
+        if site == ExpressionSite::Value {
+            return Err(invalid_syntax_error(
+                "spread must be an argument or a literal element",
+                span,
+                context,
+            ));
+        }
+        // Only this element can begin with spread. Its operand and any
+        // expression inside parentheses follow ordinary expression grammar.
         let inner = parse_expression(rest.trim_start(), span, context, recursion_depth + 1)?;
         return Ok(Expression::SpreadElement(Box::new(inner)));
     }
@@ -7726,7 +7758,13 @@ fn parse_primary_expression(
         // collide with the operands: operands are evaluated as arguments in the
         // enclosing scope, never inside the arrow body.
         if split_top_level_commas(inner).len() > 1 {
-            let operands = parse_comma_separated_exprs(inner, span, context, recursion_depth + 1)?;
+            let operands = parse_comma_separated_exprs(
+                inner,
+                span,
+                context,
+                recursion_depth + 1,
+                ExpressionSite::Value,
+            )?;
             if operands.len() > 1 {
                 return Ok(build_sequence_expression(operands, span));
             }
@@ -8696,7 +8734,13 @@ fn parse_new_expression(
     let arguments = if args_src.is_empty() {
         Vec::new()
     } else {
-        parse_comma_separated_exprs(args_src, span, context, recursion_depth + 1)?
+        parse_comma_separated_exprs(
+            args_src,
+            span,
+            context,
+            recursion_depth + 1,
+            ExpressionSite::ArgumentOrElement,
+        )?
     };
     Ok(Expression::New {
         callee: Box::new(callee),
@@ -11135,11 +11179,16 @@ fn try_parse_postfix_with_min_base(
                     .function_sources
                     .position_of_slice(prev_call_site_slice.unwrap_or(open_paren_slice));
                 prev_call_site_slice = None;
-                let arguments =
-                    match parse_comma_separated_exprs(args_src, span, context, operand_depth) {
-                        Ok(a) => a,
-                        Err(e) => return Some(Err(e)),
-                    };
+                let arguments = match parse_comma_separated_exprs(
+                    args_src,
+                    span,
+                    context,
+                    operand_depth,
+                    ExpressionSite::ArgumentOrElement,
+                ) {
+                    Ok(a) => a,
+                    Err(e) => return Some(Err(e)),
+                };
                 if first_link && matches!(base_kind, PostfixBase::ImportCall) {
                     // ImportCall (ES2020 12.3.10): exactly one specifier; Node v22
                     // also accepts an options argument. No spread, no optional call.
@@ -11547,11 +11596,6 @@ fn parse_assignment_target_expression_inner(
     {
         return parse_array_literal(inner, span, context, recursion_depth, true);
     }
-    if let Some(rest) = source.strip_prefix("...") {
-        return Ok(Expression::SpreadElement(Box::new(
-            parse_assignment_target_expression(rest, span, context, recursion_depth + 1)?,
-        )));
-    }
     let target = parse_expression(source, span, context, recursion_depth)?;
     // Inside a pattern, `(x) = value` supplies a default for a reference.
     // In `(x = value)` the parentheses enclose the entire expression,
@@ -11620,9 +11664,24 @@ fn parse_array_literal(
             elements.push(None);
         } else {
             let element = if assignment_pattern {
-                parse_assignment_target_expression(p, span, context, recursion_depth + 1)?
+                if let Some(rest) = p.strip_prefix("...") {
+                    Expression::SpreadElement(Box::new(parse_assignment_target_expression(
+                        rest,
+                        span,
+                        context,
+                        recursion_depth + 2,
+                    )?))
+                } else {
+                    parse_assignment_target_expression(p, span, context, recursion_depth + 1)?
+                }
             } else {
-                parse_expression(p, span, context, recursion_depth + 1)?
+                parse_expression_at(
+                    p,
+                    span,
+                    context,
+                    recursion_depth + 1,
+                    ExpressionSite::ArgumentOrElement,
+                )?
             };
             if assignment_pattern
                 && let Expression::SpreadElement(target) = &element
@@ -12179,12 +12238,14 @@ fn split_top_level_commas(s: &str) -> Vec<&str> {
     parts
 }
 
-/// Parse a comma-separated list of expressions (for function call arguments).
+/// Parse arguments or a comma expression. Only an argument list permits
+/// spread and a final comma.
 fn parse_comma_separated_exprs(
     s: &str,
     span: &SourceSpan,
     context: &mut ParseExecutionContext<'_>,
     recursion_depth: u64,
+    site: ExpressionSite,
 ) -> ParseResult<Vec<Expression>> {
     let trimmed = s.trim();
     if trimmed.is_empty() {
@@ -12198,7 +12259,7 @@ fn parse_comma_separated_exprs(
             // Only a trailing comma after an element leaves an empty part
             // (`f(a,)`). An elision (`f(1,,2)`, `f(,)`) was dropped, so
             // `f(1,,2)` called f(1, 2) (bd-9vouw.453).
-            if index > 0 && index + 1 == parts.len() {
+            if site == ExpressionSite::ArgumentOrElement && index > 0 && index + 1 == parts.len() {
                 continue;
             }
             return Err(invalid_syntax_error(
@@ -12207,7 +12268,13 @@ fn parse_comma_separated_exprs(
                 context,
             ));
         }
-        exprs.push(parse_expression(p, span, context, recursion_depth + 1)?);
+        exprs.push(parse_expression_at(
+            p,
+            span,
+            context,
+            recursion_depth + 1,
+            site,
+        )?);
     }
     Ok(exprs)
 }
@@ -15401,7 +15468,13 @@ fn parse_expression_allowing_sequence(
     recursion_depth: u64,
 ) -> ParseResult<Expression> {
     if split_top_level_commas(src).len() > 1 {
-        let operands = parse_comma_separated_exprs(src, span, context, recursion_depth)?;
+        let operands = parse_comma_separated_exprs(
+            src,
+            span,
+            context,
+            recursion_depth,
+            ExpressionSite::Value,
+        )?;
         if operands.len() > 1 {
             return Ok(build_sequence_expression(operands, span));
         }

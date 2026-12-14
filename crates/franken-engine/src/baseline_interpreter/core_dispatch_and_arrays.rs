@@ -11739,11 +11739,6 @@ impl InterpreterCore {
             self.sync_estimated_memory_bytes()?;
             return outcome;
         }
-        let mut resume_completion = Some(LabeledReturn {
-            value: argument,
-            label: argument_label,
-        });
-
         let caller_depth = self.effective_call_depth();
         if caller_depth >= self.config.max_call_depth {
             return Err(InterpreterError::StackOverflow {
@@ -11752,6 +11747,19 @@ impl InterpreterCore {
             });
         }
 
+        if phase == GeneratorPhase::SuspendedYield
+            && resume_kind == GeneratorResumeKind::Next
+            && async_generator.is_none()
+            && !owner_is_foreign
+            && argument_label == Label::Public
+            && let Some(result) = self.try_parked_generator_yield(generator_index, &argument)
+        {
+            return result;
+        }
+        let mut resume_completion = Some(LabeledReturn {
+            value: argument,
+            label: argument_label,
+        });
         let mut start_heap_checkpoint = None;
         // bd-j9r60: the setup transfer below is accounted as one delta.
         let setup_transfer_bytes = self.generator_transfer_memory_bytes(generator_index);

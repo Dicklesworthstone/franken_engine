@@ -1374,6 +1374,372 @@ enum FastScalar {
     Closure(u32),
 }
 
+mod parked_yield {
+    //! Resume a bounded scalar fragment directly in a parked generator.
+    //!
+    //! The ordinary path installs both activation records because a continuation
+    //! can run arbitrary guest code. From one suspension to the next, straight
+    //! numeric code with public inputs needs only a register prefix, a program
+    //! counter and one backedge. Stage every effect until the next yield, with
+    //! the original caller and activation still intact on any failed proof.
+
+    use super::{FastOpcode as Op, FastScalar as Scalar};
+    use crate::baseline_interpreter::{
+        CompactTier1Program, GeneratorExecutionSnapshot, InterpreterCore, InterpreterError,
+        Ir3Module, Label, MAX_NATIVE_RUN_LOOP_DEPTH, MAX_SAFE_INTEGER,
+        MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES, MIN_SAFE_INTEGER, TaggedVal, Value, dense_elems,
+    };
+    use crate::ir_contract::Ir3Instruction;
+
+    const SLOTS: usize = 32;
+    const MAX_STEPS: u64 = 24;
+
+    struct Fragment {
+        slots: [Scalar; SLOTS],
+        writes: u32,
+        epochs: u64,
+        backedge: Option<usize>,
+        steps: u64,
+        specialized: u64,
+        next_ip: usize,
+        resume_dst: u32,
+        value: Scalar,
+    }
+
+    fn primitive(value: &Value) -> Option<Scalar> {
+        match Scalar::from_value(value)? {
+            Scalar::Int(n) if (MIN_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(&n) => {
+                Some(Scalar::Int(n))
+            }
+            Scalar::Float(f) if !f.is_nan() => Some(Scalar::Float(f)),
+            s @ (Scalar::Undefined | Scalar::Bool(_) | Scalar::Null) => Some(s),
+            _ => None,
+        }
+    }
+
+    impl Fragment {
+        fn write(&mut self, slot: usize, value: Scalar) -> Option<()> {
+            *self.slots.get_mut(slot)? = value;
+            self.writes |= 1 << slot;
+            self.epochs += 1;
+            Some(())
+        }
+
+        fn trace(
+            frame: &GeneratorExecutionSnapshot,
+            resume: u32,
+            argument: Scalar,
+            program: &CompactTier1Program,
+            module: &Ir3Module,
+            max_registers: u32,
+        ) -> Option<Self> {
+            let [call] = frame.call_stack.as_slice() else {
+                return None;
+            };
+            let limit = SLOTS
+                .min(max_registers as usize)
+                .min(frame.register_len)
+                .min(frame.register_label_len);
+            let len = frame.registers.len();
+            if frame.register_base != 0
+                || len > limit
+                || frame.register_labels.len() != len
+                || call.super_home_object.is_some()
+                || call.saved_scope_chain.is_some()
+                || frame.active_inline_callback_context_label.is_some()
+                || !frame.pc_label_stack.is_empty()
+                || frame.active_generated_function_artifact.is_some()
+                || frame.contained_codegen_grant.is_some()
+                || frame.delegation.is_some()
+                || !frame.finally_frames.is_empty()
+                || frame.pending_exception.is_some()
+                || frame.pending_return.is_some()
+                || !frame.suspended_abrupt_completions.is_empty()
+                || frame.pending_finally_entry.is_some()
+                || frame.pending_hostcall_result_label.is_some()
+                || frame
+                    .register_labels
+                    .iter()
+                    .any(|label| *label != Label::Public)
+            {
+                return None;
+            }
+            let mut plan = Self {
+                slots: [Scalar::Undefined; SLOTS],
+                writes: 0,
+                epochs: 0,
+                backedge: None,
+                steps: 0,
+                specialized: 0,
+                next_ip: frame.ip,
+                resume_dst: resume,
+                value: Scalar::Undefined,
+            };
+            for (slot, value) in plan.slots.iter_mut().zip(&frame.registers) {
+                *slot = primitive(value)?;
+            }
+            plan.write(resume as usize, argument)?;
+            let ops = program.fast_ops_slice();
+            for step in 1..=MAX_STEPS {
+                let ip = plan.next_ip;
+                plan.next_ip = ip.checked_add(1)?;
+                let op = ops.get(ip)?;
+                if op.opcode == Op::Baseline {
+                    let Ir3Instruction::Yield {
+                        value,
+                        resume_dst,
+                        delegate: false,
+                    } = *module.instructions.get(ip)?
+                    else {
+                        return None;
+                    };
+                    if value as usize >= limit || plan.backedge.is_none() {
+                        return None;
+                    }
+                    plan.value = plan.slots[value as usize];
+                    plan.resume_dst = resume_dst;
+                    plan.write(resume_dst as usize, Scalar::Undefined)?;
+                    // The two register vectors keep exactly their physical and
+                    // logical charge. Writes in the cleared tail are allowed when
+                    // they remain cleared, including a discarded resume argument.
+                    if len == 0
+                        || matches!(plan.slots[len - 1], Scalar::Undefined)
+                        || plan.slots[len..]
+                            .iter()
+                            .any(|s| !matches!(s, Scalar::Undefined))
+                        || (SLOTS - plan.writes.leading_zeros() as usize) > limit
+                    {
+                        return None;
+                    }
+                    plan.steps = step;
+                    return Some(plan);
+                }
+                // Only account cells admitted by the same module's compact plan.
+                // An unsupported compact opcode always retains normal dispatch.
+                program.instruction_at(ip)?;
+                let lhs = usize::from(op.lhs);
+                let rhs = usize::from(op.rhs);
+                if lhs >= limit || rhs >= limit {
+                    return None;
+                }
+                let result = match op.opcode {
+                    Op::Jump | Op::JumpIf | Op::JumpIfNot => {
+                        let taken = if op.opcode == Op::Jump {
+                            true
+                        } else {
+                            let Scalar::Bool(condition) = *plan.slots.get(lhs)? else {
+                                return None;
+                            };
+                            plan.specialized += 1;
+                            condition == (op.opcode == Op::JumpIf)
+                        };
+                        if taken {
+                            let target = usize::try_from(op.payload).ok()?;
+                            if target < ip && plan.backedge.replace(ip).is_some() {
+                                return None;
+                            }
+                            plan.next_ip = target;
+                        }
+                        continue;
+                    }
+                    Op::Move => *plan.slots.get(lhs)?,
+                    Op::LoadInt => primitive(&Value::Int(op.payload as i64))?,
+                    Op::LoadBool => Scalar::Bool(op.payload != 0),
+                    Op::LoadUndefined => Scalar::Undefined,
+                    Op::LoadNull => Scalar::Null,
+                    Op::UnaryNeg => match *plan.slots.get(lhs)? {
+                        Scalar::Int(n) => super::fast_js_number_to_non_nan_scalar(-(n as f64))?,
+                        Scalar::Float(f) => super::fast_js_number_to_non_nan_scalar(-f.inner())?,
+                        _ => return None,
+                    },
+                    Op::Inc | Op::Dec => {
+                        let Scalar::Int(n) = *plan.slots.get(lhs)? else {
+                            return None;
+                        };
+                        let delta = if op.opcode == Op::Inc { 1 } else { -1 };
+                        plan.specialized += 1;
+                        primitive(&Value::Int(n.checked_add(delta)?))?
+                    }
+                    Op::Add
+                    | Op::Sub
+                    | Op::Mul
+                    | Op::Div
+                    | Op::Mod
+                    | Op::Lt
+                    | Op::Lte
+                    | Op::Gt
+                    | Op::Gte => {
+                        plan.specialized += 1;
+                        plan.slots
+                            .get(lhs)?
+                            .callback_binary(op.opcode, *plan.slots.get(rhs)?)?
+                    }
+                    _ => return None,
+                };
+                plan.write(usize::from(op.dst), result)?;
+            }
+            None
+        }
+    }
+
+    impl InterpreterCore {
+        // When the caller is parked, its owned values and labels are charged in
+        // either representation. The additional costs are the live register
+        // prefix, per-alias keys, and caller metadata with separate snapshot
+        // charges. Reserve an upper bound even where the full transfer would
+        // release other bytes. The guest's own vector slots are already charged
+        // and its single call frame has no saved scope or codegen grant.
+        fn scalar_resume_ceiling(&self) -> Option<u64> {
+            use std::mem::size_of;
+            if self.call_stack.len() > 8
+                || self.scope_chain.frames.len() > 32
+                || self
+                    .call_stack
+                    .iter()
+                    .any(|frame| frame.saved_scope_chain.is_some())
+                || self.active_generated_function_artifact.is_some()
+            {
+                return None;
+            }
+            let register_slots = (self.register_dirty_end as u64)
+                .saturating_mul((size_of::<Value>() + size_of::<Label>()) as u64);
+            let handlers = (self.catch_frames.len() as u64)
+                .saturating_mul(size_of::<super::CatchFrame>() as u64);
+            let captures =
+                (self.pending_captures.len() as u64).saturating_mul(size_of::<u32>() as u64);
+            let module = self
+                .current_module_specifier
+                .as_deref()
+                .map_or(0, Self::estimate_string_bytes);
+            let parked = register_slots
+                .saturating_add(handlers)
+                .saturating_add(captures)
+                .saturating_add(module)
+                .saturating_add(Self::scope_chain_key_bytes(&self.scope_chain.frames));
+            let peak = self.estimated_memory_bytes.saturating_add(parked);
+            let with_result = peak
+                .saturating_add(MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES)
+                .saturating_add(size_of::<[TaggedVal; 2]>() as u64);
+            if self.memory_request_exceeds_budget(with_result, self.config.max_total_memory_bytes) {
+                return None;
+            }
+            Some(peak)
+        }
+
+        /// The caller has already checked generator state and JS call depth.
+        /// No pause or observable operation may occur in the staged prefix.
+        #[inline(never)]
+        pub(in crate::baseline_interpreter) fn try_parked_generator_yield(
+            &mut self,
+            generator_index: usize,
+            argument: &Value,
+        ) -> Option<Result<(Value, Label), InterpreterError>> {
+            if self.profiling_data.is_some()
+                || self.state_capture_tick.is_some()
+                || self
+                    .hook
+                    .as_ref()
+                    .is_some_and(|hook| hook.instruction_hooks_enabled())
+                || !self.pending_lazy_seeds.is_empty()
+                || !self.seeded_register_labels.is_empty()
+                || !self.mapped_argument_bindings.is_empty()
+                || self.generator_prologue_pending.is_some()
+                || self.suspend_at_generator_prologue
+                || self.native_run_loop_depth
+                    > self.config.max_call_depth.min(MAX_NATIVE_RUN_LOOP_DEPTH)
+                || self.heap_object_count_u32() >= self.config.max_heap_objects
+                || u32::try_from(self.heap.len()).is_err()
+            {
+                return None;
+            }
+            let (no_stress, _, trigger_objects, trigger_bytes) = self.fast_quantum_gc_params();
+            if !no_stress
+                || self.heap.live_len() >= trigger_objects
+                || self.scalar_resume_ceiling()? >= trigger_bytes
+            {
+                return None;
+            }
+            let generator = self.generators.get(generator_index)?;
+            let frame = generator.execution.as_ref()?;
+            let (identity, program) = self.top_level_compact_tier1.as_ref()?;
+            if !identity.matches(&generator.owner_module) {
+                return None;
+            }
+            let plan = Fragment::trace(
+                frame,
+                generator.resume_dst?,
+                primitive(argument)?,
+                program,
+                &generator.owner_module,
+                self.config.max_registers,
+            )?;
+            let executed = self.instructions_executed.checked_add(plan.steps)?;
+            if executed > self.config.instruction_budget {
+                return None;
+            }
+            if let Some(token) = self.config.cancellation_token.as_ref() {
+                let density = self.config.checkpoint_density;
+                if density == 0
+                    || density - self.instructions_executed % density <= plan.steps
+                    || token.is_cancelled()
+                {
+                    return None;
+                }
+            }
+            let edge = plan.backedge?;
+            if self.jit_get_loop_iteration_count(edge).saturating_add(1) == self.jit_hot_threshold {
+                return None;
+            }
+            let value = plan.value.into_value();
+            dense_elems::try_encode_lossless_inline_tagged(&value)?;
+            self.ensure_heap_allocation_allowed().ok()?;
+            // This is the last check, after proving the allocation can run.
+            // On a cold table it follows the very same value/done transitions
+            // as Yield. A full table or conflicting attributes keep the ordinary
+            // property writes and their individual admission boundaries.
+            self.shape_table.iterator_result_descriptor()?;
+
+            // Commit using the same allocator, shape storage and barrier as Yield.
+            // No changes to scopes or captured cells, even when the generator and
+            // caller share a frame map. Preserve the four take/install epochs.
+            self.instructions_executed = executed;
+            self.tier_i_instructions_executed = self
+                .tier_i_instructions_executed
+                .saturating_add(plan.steps - 1);
+            self.tier_i_specialized_instructions_executed = self
+                .tier_i_specialized_instructions_executed
+                .saturating_add(plan.specialized);
+            let promoted = self.jit_record_loop_iteration(edge);
+            debug_assert!(!promoted);
+            self.before_seed_surface_write();
+            self.seed_epoch = self.seed_epoch.wrapping_add(plan.epochs + 3);
+            let result = match self.create_iterator_result_object(value, &Label::Public, false) {
+                Ok(id) => id,
+                Err(error) => return Some(Err(error)),
+            };
+            let generator = &mut self.generators[generator_index];
+            let frame = generator
+                .execution
+                .as_mut()
+                .expect("non-reentrant allocation keeps the activation");
+            let mut writes = plan.writes;
+            while writes != 0 {
+                let index = writes.trailing_zeros() as usize;
+                writes &= writes - 1;
+                if let Some(slot) = frame.registers.get_mut(index) {
+                    plan.slots[index].write_into_static(slot);
+                }
+            }
+            frame.ip = plan.next_ip;
+            frame.register_dirty_end = frame
+                .register_dirty_end
+                .max(SLOTS - plan.writes.leading_zeros() as usize);
+            generator.resume_dst = Some(plan.resume_dst);
+            Some(Ok((Value::Object(result), Label::Public)))
+        }
+    }
+}
+
 const CALLBACK_REGISTERS: usize = 8;
 
 /// Caller-owned, already warm, zero-payload register windows. Private to
@@ -10631,6 +10997,202 @@ mod tests {
             crate::capability::RuntimeCapability::Builtin,
             crate::capability::RuntimeCapability::Console,
         ])
+    }
+
+    fn suspended_pair(
+        module: &crate::ir_contract::Ir3Module,
+    ) -> (InterpreterCore, InterpreterCore) {
+        let run = || {
+            let mut config = InterpreterConfig::quickjs_defaults();
+            config.granted_capabilities = test_capabilities();
+            let mut core = InterpreterCore::new(config, "parked-yield");
+            core.jit_set_hot_threshold(u64::MAX);
+            core.execute(module).expect("run through the first yield");
+            core
+        };
+        let mut fast = run();
+        let owner = fast.generators[0].owner_module.clone();
+        let identity = crate::baseline_interpreter::EntryModuleIdentity::new(module, Some(owner));
+        fast.top_level_compact_tier1 = Some((
+            identity,
+            std::sync::Arc::new(CompactTier1Program::compile(module).unwrap()),
+        ));
+        (fast, run())
+    }
+
+    fn assert_same_suspension(actual: &InterpreterCore, reference: &InterpreterCore) {
+        let a = &actual.generators[0];
+        let b = &reference.generators[0];
+        assert_eq!(a.phase, b.phase);
+        assert_eq!(a.resume_dst, b.resume_dst);
+        let x = a.execution.as_ref().unwrap();
+        let y = b.execution.as_ref().unwrap();
+        assert_eq!(
+            (
+                x.ip,
+                x.register_dirty_end,
+                x.register_len,
+                x.register_label_len
+            ),
+            (
+                y.ip,
+                y.register_dirty_end,
+                y.register_len,
+                y.register_label_len
+            )
+        );
+        assert_eq!(x.registers, y.registers);
+        assert_eq!(x.register_labels, y.register_labels);
+        assert_eq!(actual.registers.value, reference.registers.value);
+        assert_eq!(actual.ip, reference.ip);
+        assert_eq!(
+            actual.instructions_executed,
+            reference.instructions_executed
+        );
+        assert_eq!(actual.seed_epoch, reference.seed_epoch);
+        assert_eq!(
+            actual.nondeterminism_trace.deterministic_witness,
+            reference.nondeterminism_trace.deterministic_witness
+        );
+        assert_eq!(actual.events.len(), reference.events.len());
+        assert_eq!(actual.jit_get_statistics(), reference.jit_get_statistics());
+        assert_eq!(
+            actual.gc_get_remembered_set(),
+            reference.gc_get_remembered_set()
+        );
+        assert_eq!(
+            actual.estimated_memory_bytes(),
+            reference.estimated_memory_bytes()
+        );
+        assert_eq!(
+            actual.estimated_memory_bytes(),
+            actual.recompute_estimated_memory_bytes()
+        );
+    }
+
+    #[test]
+    fn parked_generator_yield_preserves_scalar_frame_and_iteration_results() {
+        for source in [
+            "function* f(){let i=0;while(true)yield i++;} let it=f();it.next();it",
+            "function* f(n){for(let i=0;i<n;++i)yield i%11;} let it=f(200);it.next();it",
+            "function* f(n){for(let i=0;i<n;++i)yield i/7;} let it=f(200);it.next();it",
+            "function* f(n){while(n>0){yield n;--n;}} let it=f(200);it.next();it",
+        ] {
+            let module = lower_script(source);
+            let (mut fast, mut reference) = suspended_pair(&module);
+            for step in 1..=64 {
+                let arg = if step % 2 == 0 {
+                    Value::Int(-1)
+                } else {
+                    Value::Undefined
+                };
+                let actual = fast
+                    .try_parked_generator_yield(0, &arg)
+                    .expect("parked scalar yield")
+                    .unwrap();
+                let expected = reference
+                    .generator_next(&module, 0, arg, super::Label::Public)
+                    .unwrap();
+                assert_eq!(actual, expected, "{source} at {step}");
+                let Value::Object(id) = actual.0 else {
+                    unreachable!("iterator result")
+                };
+                assert_eq!(fast.heap[id.0 as usize], reference.heap[id.0 as usize]);
+                assert_same_suspension(&fast, &reference);
+            }
+        }
+    }
+
+    #[test]
+    fn parked_generator_yield_declines_before_any_partial_effect() {
+        use super::Label;
+        let module =
+            lower_script("function* f(n){for(let i=0;i<n;++i)yield i;}let it=f(3);it.next();it");
+        let (mut fast, mut reference) = suspended_pair(&module);
+        let original_budget = fast.config.instruction_budget;
+        let limit = fast.config.max_total_memory_bytes;
+        let before = fast.heap.len();
+        for left in 0..5 {
+            fast.config.instruction_budget = fast.instructions_executed + left;
+            assert!(
+                fast.try_parked_generator_yield(0, &Value::Undefined)
+                    .is_none()
+            );
+            assert_same_suspension(&fast, &reference);
+        }
+        fast.config.instruction_budget = original_budget;
+        fast.config.max_total_memory_bytes = fast.estimated_memory_bytes();
+        assert!(
+            fast.try_parked_generator_yield(0, &Value::Undefined)
+                .is_none()
+        );
+        fast.config.max_total_memory_bytes = limit;
+        fast.set_gc_stress_interval(Some(1));
+        assert!(
+            fast.try_parked_generator_yield(0, &Value::Undefined)
+                .is_none()
+        );
+        fast.set_gc_stress_interval(None);
+        fast.config.cancellation_token = Some(crate::checkpoint::CancellationToken::new());
+        fast.config.checkpoint_density = 1;
+        assert!(
+            fast.try_parked_generator_yield(0, &Value::Undefined)
+                .is_none()
+        );
+        fast.config.cancellation_token = None;
+        assert!(
+            fast.try_parked_generator_yield(0, &Value::str("sent"))
+                .is_none()
+        );
+        assert_eq!(fast.heap.len(), before);
+        assert_same_suspension(&fast, &reference);
+        for _ in 0..2 {
+            let actual = fast
+                .try_parked_generator_yield(0, &Value::Undefined)
+                .unwrap()
+                .unwrap();
+            let expected = reference
+                .generator_next(&module, 0, Value::Undefined, Label::Public)
+                .unwrap();
+            assert_eq!(actual, expected);
+            assert_same_suspension(&fast, &reference);
+        }
+        assert!(
+            fast.try_parked_generator_yield(0, &Value::Undefined)
+                .is_none()
+        );
+        assert_same_suspension(&fast, &reference);
+        assert_eq!(
+            fast.generator_next(&module, 0, Value::Undefined, Label::Public),
+            reference.generator_next(&module, 0, Value::Undefined, Label::Public)
+        );
+    }
+
+    #[test]
+    fn parked_generator_yield_executes_under_the_public_entrypoint() {
+        let source = "function* numbers(n){for(let i=0;i<n;++i)yield i%17;}
+                    const it=numbers(128);let total=0;
+                    for(let k=0;k<128;++k)total+=it.next().value;
+                    total";
+        let module = lower_script(source);
+        let program = CompactTier1Program::compile(&module).unwrap();
+        for threshold in [1, 2, 7, 48] {
+            let run = |plan: Option<&CompactTier1Program>| {
+                let mut config = InterpreterConfig::quickjs_defaults();
+                config.granted_capabilities = test_capabilities();
+                let mut core = InterpreterCore::new(config, "yield-entry");
+                core.jit_set_hot_threshold(threshold);
+                let value = core
+                    .execute_with_trace_handoff(&module, plan, TraceHandoff::RetainInCore)
+                    .unwrap()
+                    .value;
+                assert_eq!(value, Value::Int((0..128).map(|i| i % 17).sum()));
+                core
+            };
+            let reference = run(None);
+            let actual = run(Some(&program));
+            assert_same_suspension(&actual, &reference);
+        }
     }
 
     fn assert_fast_matches_tier_r(source: &str, expected: Value, budget: u64) {

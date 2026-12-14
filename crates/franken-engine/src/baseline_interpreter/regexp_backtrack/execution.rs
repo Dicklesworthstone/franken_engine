@@ -183,6 +183,38 @@ impl Run<'_> {
             }
             self.steps_left -= 1;
             let advanced = match &regexp.program[pc] {
+                Inst::Emoji {
+                    family,
+                    width,
+                    backward,
+                    ignore_case,
+                } => {
+                    use super::super::regexp_syntax::MAX_EMOJI_WIDTH;
+                    let start = if *backward {
+                        position.checked_sub(*width)
+                    } else {
+                        Some(position)
+                    };
+                    if let Some(start) = start
+                        && let Some(points) = chars.get(start..start + width)
+                    {
+                        // Charge the complete fixed-width attempt before
+                        // touching the subject. Dispatch paid the first unit.
+                        self.charge(width - 1)?;
+                        let mut word = [0; MAX_EMOJI_WIDTH];
+                        for (dst, point) in word.iter_mut().zip(points) {
+                            *dst = point.0;
+                        }
+                        family
+                            .matches(
+                                &mut word[..*width],
+                                ignore_case.unwrap_or(regexp.ignore_case),
+                            )
+                            .then_some(if *backward { start } else { start + width })
+                    } else {
+                        None
+                    }
+                }
                 Inst::Scoped {
                     atom,
                     enabled,

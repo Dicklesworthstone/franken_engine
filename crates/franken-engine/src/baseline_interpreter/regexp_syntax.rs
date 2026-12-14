@@ -36,7 +36,7 @@ use std::borrow::Cow;
 use super::regexp_input::encode_code_unit;
 
 mod emoji_sequences;
-use emoji_sequences::Families;
+pub(super) use emoji_sequences::{Families, MAX_WIDTH as MAX_EMOJI_WIDTH};
 mod unicode_property;
 pub(super) use unicode_property::{UnicodeProperty, unicode_case_equivalents};
 
@@ -2596,6 +2596,109 @@ pub(super) fn unicode_property_escape_error(pattern: &str, flags: &str) -> Optio
         index += 4 + length;
     }
     None
+}
+
+/// The same set evaluation feeds both the automaton and the lookaround VM.
+/// Keep lone surrogate membership separate until after scalar set algebra.
+pub(super) struct VmClassSet {
+    pub ranges: Vec<(u32, u32)>,
+    pub emoji: Families,
+    pub strings: std::collections::BTreeSet<Vec<u32>>,
+}
+
+impl VmClassSet {
+    pub(super) fn property(name: &str) -> Option<Self> {
+        let emoji = Families::named(name)?;
+        Some(Self {
+            ranges: emoji.scalar_ranges().to_vec(),
+            emoji,
+            strings: Default::default(),
+        })
+    }
+
+    /// Leave scalar-only flat classes on the VM's direct predicate path.
+    pub(super) fn parse(
+        chars: &[char],
+        ignore_case: bool,
+    ) -> Result<Option<(Self, usize)>, String> {
+        let len = class_len(chars, 0, true);
+        let input = &chars[..len];
+        if !input
+            .windows(2)
+            .any(|pair| matches!(pair, [_, '['] | ['-', '-'] | ['&', '&'] | ['\\', 'q' | 'p']))
+        {
+            return Ok(None);
+        }
+        let mut translator = Translator {
+            chars: input.to_vec(),
+            index: 0,
+            out: String::new(),
+            unicode: true,
+            unicode_sets: true,
+            dot_all: false,
+            ignore_case,
+            property_classes: Default::default(),
+            named_groups: false,
+            wtf8: true,
+        };
+        if !translator.class_has_strings()
+            && !input
+                .windows(2)
+                .any(|pair| matches!(pair, [_, '['] | ['-', '-'] | ['&', '&']))
+        {
+            return Ok(None);
+        }
+        let value = translator
+            .class_set_value(0)
+            .filter(|_| translator.index == len)
+            .and_then(|value| Self::from_value(value, ignore_case))
+            .ok_or("Invalid Unicode set")?;
+        Ok(Some((value, len)))
+    }
+
+    fn from_value(value: ClassSetValue, ignore_case: bool) -> Option<Self> {
+        use regex_syntax::hir::{Class, HirKind};
+
+        let mut ranges: Vec<_> = value
+            .surrogates
+            .ranges
+            .into_iter()
+            .map(|(lo, hi)| (u32::from(lo), u32::from(hi)))
+            .collect();
+        if value.chars != NEVER {
+            // Only our own rendered one-code-point class reaches this parser.
+            // A singleton can simplify to a literal and an empty set to a
+            // byte class with no ranges.
+            let hir = regex_syntax::ParserBuilder::new()
+                .case_insensitive(ignore_case)
+                .build()
+                .parse(&value.chars)
+                .ok()?;
+            match hir.kind() {
+                HirKind::Class(Class::Unicode(class)) => ranges.extend(
+                    class
+                        .ranges()
+                        .iter()
+                        .map(|r| (u32::from(r.start()), u32::from(r.end()))),
+                ),
+                HirKind::Class(Class::Bytes(class)) if class.ranges().is_empty() => {}
+                HirKind::Literal(literal) => {
+                    let mut chars = std::str::from_utf8(&literal.0).ok()?.chars();
+                    let point = u32::from(chars.next()?);
+                    if chars.next().is_some() {
+                        return None;
+                    }
+                    ranges.push((point, point));
+                }
+                _ => return None,
+            }
+        }
+        Some(Self {
+            ranges,
+            emoji: value.emoji,
+            strings: value.strings,
+        })
+    }
 }
 
 fn valid_property_escape(body: &str, negated: bool, unicode_sets: bool) -> bool {

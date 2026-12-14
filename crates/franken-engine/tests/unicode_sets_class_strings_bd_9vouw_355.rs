@@ -67,6 +67,51 @@ console.log(Array.from(("\ud800"+"🏳️‍🌈"+"\udc00").matchAll(m), x=>x.in
 }
 
 #[test]
+fn emoji_properties_in_lookaround_and_backreferences() {
+    let source = r#"
+console.log(/(?<=\p{RGI_Emoji})!$/v.test("👍🏿!"), /(?<=\p{RGI_Emoji_ZWJ_Sequence})!$/v.test("😀‍😀!"));
+console.log(/^(\p{RGI_Emoji})\1$/v.test("🇺🇸🇺🇸"), /^(?=\p{RGI_Emoji_Flag_Sequence})\p{RGI_Emoji}$/v.test("🇦🇦"));
+console.log(/^(?=[\p{RGI_Emoji}--\p{Basic_Emoji}])\p{RGI_Emoji}$/v.test("👍🏾"));
+const m = /(?<=(\p{RGI_Emoji}))!/dv.exec("a👍🏿!");
+console.log(m[1], m.indices[1].join("-"), m.index);
+const f = /^(\p{RGI_Emoji})(\p{Emoji_Modifier})$/v.exec("👍🏿");
+console.log(f[1], f[2]);
+console.log(/^(?i:(\p{Basic_Emoji}))\1$/v.test("ⓜ️ⓜ️"), /^(?i:(\p{Basic_Emoji}))\1$/v.test("ⓜ️Ⓜ️"));
+console.log(/(?<=([\q{ab|a|x}]))!$/v.exec("ab!")[1], /(?<=([\q{ab|a|x}]))!$/v.exec("a!")[1]);
+console.log(/(?<=([\p{Cs}\q{ok}]))!$/v.exec("\ud800!")[1].charCodeAt(0));
+console.log(/^(?=[[a-z]--[a-j]])(.)\1$/v.test("xx"), /^(?=[[a-z]--[a-j]])(.)\1$/v.test("aa"));
+const unlisted = ["🇦🇦","🇦🇿","🇿🇿","😀‍😀","🙅🏽","❤","❤️"];
+console.log(unlisted.map(x=>/^(?=\p{RGI_Emoji}$)./v.test(x)?1:0).join());
+const tag = String.fromCodePoint(0x1f3f4,0xe0067,0xe0062,0xe0065,0xe006e,0xe0067,0xe007f);
+console.log(/^(?=\p{RGI_Emoji_Tag_Sequence}$)\p{RGI_Emoji}$/v.test(tag), /^(?=[\p{RGI_Emoji}--\p{RGI_Emoji_Tag_Sequence}]$)./v.test(tag));
+"#;
+    let outcome = HybridRouter::default()
+        .eval(source)
+        .expect("lookaround with Unicode sets");
+    let lines: Vec<&str> = outcome
+        .console_output
+        .iter()
+        .map(|event| event.message.as_str())
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "true false",
+            "true false",
+            "true",
+            "👍🏿 1-5 5",
+            "👍 🏿",
+            "true false",
+            "ab a",
+            "55296",
+            "true false",
+            "0,1,0,0,1,0,1",
+            "true false",
+        ]
+    );
+}
+
+#[test]
 fn unicode_sets_class_strings_follow_set_operations() {
     let source = r#"
 var K = '9️⃣';

@@ -10,10 +10,12 @@ use std::sync::OnceLock;
 use super::{ClassSetValue, push_char};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub(super) struct Families(u8);
+pub(in super::super) struct Families(u8);
 
 const BASIC: u8 = 1;
 const ALL: u8 = 63;
+/// Maximum number of code points in a Unicode 17 RGI sequence.
+pub(in super::super) const MAX_WIDTH: usize = 10;
 
 impl Families {
     pub(super) fn named(name: &str) -> Option<Self> {
@@ -48,6 +50,55 @@ impl Families {
         }
         result.emoji = self;
         result
+    }
+
+    pub(super) fn scalar_ranges(self) -> &'static [(u32, u32)] {
+        if self.0 & BASIC == 0 {
+            &[]
+        } else {
+            &table().ranges
+        }
+    }
+
+    /// One VM branch per possible width lets a suffix failure try a
+    /// shorter member. The scalar branch is a normal character class.
+    pub(in super::super) fn widths(self) -> impl Iterator<Item = usize> {
+        let widths = (!self.is_empty()).then(|| &table().widths);
+        (2..=MAX_WIDTH)
+            .rev()
+            .filter(move |&n| widths.is_some_and(|by_width| by_width[n].0 & self.0 != 0))
+    }
+
+    /// Exact membership for lookaround and backreferences. Build the
+    /// search index only for the requested case mode. Iterating over an
+    /// entire family per attempted match would make failures expensive.
+    pub(in super::super) fn matches(self, word: &mut [u32], ignore_case: bool) -> bool {
+        type Index = std::collections::BTreeMap<Box<[u32]>, Families>;
+        static INDEX: [OnceLock<Index>; 2] = [const { OnceLock::new() }; 2];
+        let normalize = |points: &mut [u32]| {
+            if ignore_case {
+                let mapper = icu_casemap::CaseMapper::new();
+                for point in points {
+                    if let Some(c) = char::from_u32(*point) {
+                        *point = u32::from(mapper.simple_fold(c));
+                    }
+                }
+            }
+        };
+        let index = INDEX[usize::from(ignore_case)].get_or_init(|| {
+            let mut index = Index::new();
+            for bit in 0..ALL.count_ones() {
+                let family = Self(1 << bit);
+                family.enumerate(|points| {
+                    let mut key = Box::<[u32]>::from(points);
+                    normalize(&mut key);
+                    index.entry(key).or_default().0 |= family.0;
+                });
+            }
+            index
+        });
+        normalize(word);
+        index.get(&*word).is_some_and(|found| self.0 & found.0 != 0)
     }
 
     /// The common case is a complete property or a combination of entire
@@ -99,6 +150,16 @@ impl Families {
             }
         }
     }
+
+    #[cfg(test)]
+    pub(in super::super) fn contains_sequence(
+        self,
+        mut matches: impl FnMut(&[u32]) -> bool,
+    ) -> bool {
+        let mut found = false;
+        self.enumerate(|seq| found |= matches(seq));
+        found
+    }
 }
 
 impl ClassSetValue {
@@ -118,7 +179,9 @@ struct Row {
 
 struct Table {
     scalars: String,
+    ranges: Vec<(u32, u32)>,
     sequences: Vec<Row>,
+    widths: [Families; MAX_WIDTH + 1],
 }
 
 fn literal(out: &mut String, c: char) {
@@ -143,7 +206,9 @@ fn table() -> &'static Table {
     static TABLE: OnceLock<Table> = OnceLock::new();
     TABLE.get_or_init(|| {
         let mut scalars = String::from("[");
+        let mut ranges = Vec::new();
         let mut sequences = Vec::new();
+        let mut widths = [Families::default(); MAX_WIDTH + 1];
         let mut family = Families::default();
         for line in include_str!("emoji_sequences.txt").lines() {
             if line.is_empty() || line.starts_with('#') {
@@ -168,12 +233,19 @@ fn table() -> &'static Table {
                 .collect();
             if let &[(lo, hi)] = columns.as_ref() {
                 range(&mut scalars, lo, hi);
+                ranges.push((u32::from(lo), u32::from(hi)));
             } else {
+                widths[columns.len()].0 |= family.0;
                 sequences.push(Row { family, columns });
             }
         }
         scalars.push(']');
         sequences.sort_by_key(|r| std::cmp::Reverse(r.columns.len()));
-        Table { scalars, sequences }
+        Table {
+            scalars,
+            ranges,
+            sequences,
+            widths,
+        }
     })
 }

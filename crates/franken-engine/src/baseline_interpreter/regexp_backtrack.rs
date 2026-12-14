@@ -48,7 +48,8 @@ use super::regexp_input::{
     RegExpInput, decode_wtf8_code_point, encode_code_unit, next_code_point_byte_offset,
 };
 use super::regexp_syntax::{
-    GroupModifiers, UnicodeProperty, parse_group_modifiers, unicode_case_equivalents,
+    Families, GroupModifiers, UnicodeProperty, VmClassSet, parse_group_modifiers,
+    unicode_case_equivalents,
 };
 
 mod execution;
@@ -818,6 +819,7 @@ enum Node {
     Char(char),
     Any,
     Class(usize),
+    Emoji(Families, usize),
     LineStart,
     LineEnd,
     WordBoundary {
@@ -876,6 +878,7 @@ fn automaton_diverges(node: &Node) -> bool {
         | Node::Char(_)
         | Node::Any
         | Node::Class(_)
+        | Node::Emoji(..)
         | Node::LineStart
         | Node::LineEnd
         | Node::WordBoundary { .. }
@@ -892,7 +895,7 @@ fn node_is_nullable(node: &Node) -> bool {
         | Node::WordBoundary { .. }
         | Node::Look { .. }
         | Node::BackRef(_) => true,
-        Node::Char(_) | Node::Any | Node::Class(_) => false,
+        Node::Char(_) | Node::Any | Node::Class(_) | Node::Emoji(..) => false,
         Node::Group { body, .. } => node_is_nullable(body),
         Node::Concat(nodes) => nodes.iter().all(node_is_nullable),
         Node::Alt(nodes) => nodes.iter().any(node_is_nullable),
@@ -933,6 +936,8 @@ struct Parser {
     /// Property escapes parsed so far (bounded by
     /// `regexp_syntax::MAX_PROPERTY_ESCAPES`).
     property_escapes: usize,
+    /// Bound expanded explicit disjunctions before allocating their nodes.
+    string_units: usize,
 }
 
 impl Parser {
@@ -954,6 +959,7 @@ impl Parser {
             depth: 0,
             property_sets: std::collections::HashMap::new(),
             property_escapes: 0,
+            string_units: 0,
         }
     }
 
@@ -976,6 +982,19 @@ impl Parser {
     }
 
     fn pattern(&mut self) -> Result<Node, String> {
+        // The shared Unicode-set parser consumes whole nested classes.
+        // Count their property escapes as well as standalone atoms before
+        // constructing any sets, using the public builder's same bound.
+        if self.unicode_sets
+            && self
+                .chars
+                .windows(3)
+                .filter(|s| matches!(*s, ['\\', 'p' | 'P', '{']))
+                .nth(super::regexp_syntax::MAX_PROPERTY_ESCAPES)
+                .is_some()
+        {
+            return Err(super::regexp_syntax::TOO_MANY_PROPERTY_ESCAPES.to_owned());
+        }
         let mut root = self.disjunction()?;
         if self.index < self.chars.len() {
             return Err("Unmatched ')'".to_string());
@@ -1363,7 +1382,15 @@ impl Parser {
             }
             'u' => self.atom_unicode_escape(),
             'p' | 'P' if self.unicode => {
-                let set = self.property_escape()?;
+                let text = self.property_text()?;
+                if self.unicode_sets
+                    && escaped == 'p'
+                    && let Some(name) = text.strip_prefix(r"\p{").and_then(|s| s.strip_suffix('}'))
+                    && let Some(value) = VmClassSet::property(name)
+                {
+                    return self.unicode_set(value);
+                }
+                let set = self.property_ranges(text)?;
                 Ok(self.add_class(set, false))
             }
             _ => {
@@ -1433,7 +1460,7 @@ impl Parser {
     }
 
     /// `\p{..}` or `\P{..}` with the cursor on the backslash.
-    fn property_escape(&mut self) -> Result<RangeSet, String> {
+    fn property_text(&mut self) -> Result<String, String> {
         if self.peek(2) != Some('{') {
             return Err("Invalid property name".to_string());
         }
@@ -1449,6 +1476,10 @@ impl Parser {
         if self.property_escapes > super::regexp_syntax::MAX_PROPERTY_ESCAPES {
             return Err(super::regexp_syntax::TOO_MANY_PROPERTY_ESCAPES.to_string());
         }
+        Ok(text)
+    }
+
+    fn property_ranges(&mut self, text: String) -> Result<RangeSet, String> {
         // In v mode folding precedes complementation. In u mode the
         // matcher folds candidates against the already complemented set.
         // Include the effective mode in the intra-pattern property cache.
@@ -1519,8 +1550,60 @@ impl Parser {
         Node::Class(self.classes.len() - 1)
     }
 
+    /// Order is the same in both directions. A lookbehind reverses each
+    /// alternative's traversal, never the longest-first choice of word.
+    fn unicode_set(&mut self, value: VmClassSet) -> Result<Node, String> {
+        let mut branches = Vec::new();
+        for width in value.emoji.widths() {
+            branches.push(Node::Emoji(value.emoji, width));
+        }
+        // The translator resolves mixed inputs to one explicit set. No
+        // expanded copies of complete emoji properties enter the program.
+        debug_assert!(value.strings.is_empty() || branches.is_empty());
+        let mut strings: Vec<_> = value.strings.into_iter().collect();
+        let empty = strings.first().is_some_and(Vec::is_empty);
+        for word in &strings {
+            self.string_units = self.string_units.saturating_add(word.len());
+            if self.string_units > MAX_PROGRAM_LEN {
+                return Err("Regular expression too large".to_owned());
+            }
+        }
+        strings.sort_by_key(|word| std::cmp::Reverse(word.len()));
+        for word in strings {
+            if !word.is_empty() {
+                branches.push(Node::Concat(
+                    word.into_iter().map(|p| self.code_point_atom(p)).collect(),
+                ));
+            }
+        }
+        if !value.ranges.is_empty() || (branches.is_empty() && !empty) {
+            branches.push(self.add_class(
+                RangeSet {
+                    ranges: value.ranges,
+                    properties: Vec::new(),
+                },
+                false,
+            ));
+        }
+        if empty {
+            branches.push(Node::Empty);
+        }
+        Ok(if branches.len() == 1 {
+            branches.pop().unwrap_or(Node::Empty)
+        } else {
+            Node::Alt(branches)
+        })
+    }
+
     /// A character class; the cursor is on the `[`.
     fn class(&mut self) -> Result<Node, String> {
+        if self.unicode_sets
+            && let Some((value, length)) =
+                VmClassSet::parse(&self.chars[self.index..], self.ignore_case)?
+        {
+            self.index += length;
+            return self.unicode_set(value);
+        }
         self.index += 1;
         let negated = self.peek(0) == Some('^');
         if negated {
@@ -1675,7 +1758,10 @@ impl Parser {
                 self.index += 2;
                 Ok(ClassAtom::Char(u32::from('u')))
             }
-            'p' | 'P' if self.unicode => Ok(ClassAtom::Set(self.property_escape()?)),
+            'p' | 'P' if self.unicode => {
+                let text = self.property_text()?;
+                Ok(ClassAtom::Set(self.property_ranges(text)?))
+            }
             _ => {
                 self.index += 1;
                 Ok(ClassAtom::Char(self.character_escape()))
@@ -1760,6 +1846,12 @@ enum ScopedAtom {
 }
 
 enum Inst {
+    Emoji {
+        family: Families,
+        width: usize,
+        backward: bool,
+        ignore_case: Option<bool>,
+    },
     Scoped {
         atom: ScopedAtom,
         enabled: bool,
@@ -1880,6 +1972,14 @@ impl Compiler {
             Node::Char(c) => self.atom(ScopedAtom::Char(*c), backward),
             Node::Any => self.atom(ScopedAtom::Any, backward),
             Node::Class(class) => self.atom(ScopedAtom::Class(*class), backward),
+            Node::Emoji(family, width) => {
+                self.push(Inst::Emoji {
+                    family: *family,
+                    width: *width,
+                    backward,
+                    ignore_case: self.modifiers.ignore_case,
+                });
+            }
             Node::LineStart => self.atom(ScopedAtom::LineStart, backward),
             Node::LineEnd => self.atom(ScopedAtom::LineEnd, backward),
             Node::WordBoundary { negated } => {
@@ -2610,6 +2710,50 @@ mod tests {
                 .map(|capture| capture.map(|text| text.as_utf8_projection().to_string()))
                 .collect(),
         ))
+    }
+
+    #[test]
+    fn v_sets_in_assertions_preserve_alternatives_and_code_units() {
+        let (index, captures) = exec(r"(?<=(\p{RGI_Emoji}))!", "v", "a👍🏿!").unwrap();
+        assert_eq!(index, 5);
+        assert_eq!(captures[1].as_deref(), Some("👍🏿"));
+        let (_, captures) = exec(r"^(\p{RGI_Emoji})(\p{Emoji_Modifier})$", "v", "👍🏿").unwrap();
+        assert_eq!(captures[1].as_deref(), Some("👍"));
+        assert_eq!(captures[2].as_deref(), Some("🏿"));
+        let (_, captures) = exec_string(
+            r"(?<=([\p{Cs}\q{ok}]))!",
+            "v",
+            &JsString::from_code_units(&[0xD800, 0x21]),
+        )
+        .unwrap();
+        assert_eq!(captures[1], Some(JsString::from_code_units(&[0xD800])));
+        for (pattern, text, expected) in [
+            (r"^(\p{RGI_Emoji})\1$", "🇺🇸🇺🇸", true),
+            (r"(?<=\p{RGI_Emoji_ZWJ_Sequence})!", "😀‍😀!", false),
+            (r"(?<=\p{RGI_Emoji_ZWJ_Sequence})!", "🏳️‍🌈!", true),
+            (
+                r"^(?=[\p{RGI_Emoji}--\p{Basic_Emoji}])\p{RGI_Emoji}$",
+                "👍🏾",
+                true,
+            ),
+            (
+                r"^(?=[\p{RGI_Emoji}--\p{Basic_Emoji}])\p{RGI_Emoji}$",
+                "👍",
+                false,
+            ),
+            (r"^(?i:(\p{Basic_Emoji}))\1$", "ⓜ️ⓜ️", true),
+            (r"^(?i:(\p{Basic_Emoji}))\1$", "ⓜ️Ⓜ️", false),
+            (r"^(?=[[a-z]--[a-j]])(.)\1$", "xx", true),
+            (r"^(?=[[a-z]--[a-j]])(.)\1$", "aa", false),
+            (r"^(?=[\q{ab|a|x}])([\q{ab|a}])\1$", "abab", true),
+            (r"^(?=a)[\q{xy|}]a$", "a", true),
+        ] {
+            assert_eq!(
+                exec(pattern, "v", text).is_some(),
+                expected,
+                "{pattern} {text}"
+            );
+        }
     }
 
     fn exec_string(

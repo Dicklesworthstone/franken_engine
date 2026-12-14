@@ -29,6 +29,38 @@ impl Run<'_> {
             }
             self.steps_left -= 1;
             let advanced = match &regexp.program[pc] {
+                Inst::Emoji {
+                    family,
+                    width,
+                    backward,
+                    ignore_case,
+                } => {
+                    let from = if *backward {
+                        position.checked_sub(*width)
+                    } else {
+                        Some(position)
+                    };
+                    if let Some(from) = from
+                        && from + width <= chars.len()
+                    {
+                        self.charge(width - 1)?;
+                        let fold = ignore_case.unwrap_or(regexp.ignore_case);
+                        let points = &chars[from..from + width];
+                        family
+                            .contains_sequence(|seq| {
+                                seq.len() == points.len()
+                                    && seq.iter().zip(points).all(|(&expected, &actual)| {
+                                        expected == actual.0
+                                            || (fold
+                                                && regexp.canonicalize_input(CodePoint(expected))
+                                                    == regexp.canonicalize_input(actual))
+                                    })
+                            })
+                            .then_some(if *backward { from } else { from + width })
+                    } else {
+                        None
+                    }
+                }
                 Inst::Scoped {
                     atom,
                     enabled,
@@ -315,6 +347,36 @@ fn shared_stack_matches_reference_captures_and_every_budget_boundary() {
                         assert!(run.stack.capacity() <= MAX_RETAINED_FRAMES);
                     }
                 }
+            }
+        }
+    }
+}
+
+#[test]
+fn emoji_words_match_explicit_enumeration_at_each_step_boundary() {
+    for (pattern, flags, text) in [
+        (r"^(\p{RGI_Emoji})(\p{Emoji_Modifier})$", "v", "👍🏿"),
+        (r"(?<=(\p{RGI_Emoji}))!", "v", "a👍🏿!"),
+        (r"(?<=(\p{RGI_Emoji_ZWJ_Sequence}))!", "v", "🏳️‍🌈!"),
+        (r"(\p{RGI_Emoji_Flag_Sequence})\1", "v", "🇺🇸🇺🇸"),
+        (r"^[\p{RGI_Emoji}--\p{Basic_Emoji}]$", "v", "😀‍😀"),
+        (r"(?i:\p{Basic_Emoji})", "v", "ⓜ️"),
+    ] {
+        let regexp = BacktrackRegExp::new(pattern, flags).unwrap();
+        let input = PreparedInput::new(text);
+        for sticky in [false, true] {
+            let (answer, left) = reference_search(&regexp, &input, 0, sticky, 1024);
+            assert!(answer.is_ok(), "{pattern}");
+            for budget in 0..=1025 - left {
+                let expected = reference_search(&regexp, &input, 0, sticky, budget);
+                let mut run = Run::new(&regexp, &input, budget);
+                let result = run.search(0, sticky);
+                assert_eq!(
+                    (result, run.steps_remaining()),
+                    expected,
+                    "{pattern} sticky={sticky} budget={budget}"
+                );
+                assert!(run.stack.is_empty());
             }
         }
     }

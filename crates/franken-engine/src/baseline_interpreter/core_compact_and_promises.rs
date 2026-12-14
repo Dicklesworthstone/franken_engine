@@ -13109,9 +13109,23 @@ impl InterpreterCore {
                     && Self::canonical_array_index_key(k).is_none()
                     && !matches!(v, Value::Accessor { .. })
             });
-            let (properties, shape_id) = if can_use_shape {
+            let root = if can_use_shape {
+                self.ensure_plain_object_shape_id(object_id)
+            } else {
+                shape_ic::SHAPE_ID_UNVERIFIED
+            };
+            let (properties, shape_id) = if let Some(batch) = self
+                .shape_table
+                .plain_batch_descriptor(root, props)
+                .and_then(|desc| {
+                    let id = desc.id;
+                    ObjectProperties::from_shaped_batch(desc, props)
+                        .map(|properties| (properties, id))
+                }) {
+                batch
+            } else if can_use_shape {
                 let mut props_obj = ObjectProperties::new();
-                let mut cur_shape = self.ensure_plain_object_shape_id(object_id);
+                let mut cur_shape = root;
                 let mut all_shaped = true;
                 for (key, value) in props {
                     if let Some(slot) = props_obj.ordinary_slot_of(key) {

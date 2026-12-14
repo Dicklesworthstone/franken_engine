@@ -1078,6 +1078,68 @@ impl ShapeTable {
             all_indices_writable,
             slots,
         };
+        self.intern_signature(signature, has_accessor)
+    }
+
+    /// A complete batch on a fresh object has no observable intermediate
+    /// shapes. Intern its final signature once, preserving insertion slots.
+    pub(super) fn plain_batch_descriptor(
+        &mut self,
+        root: u32,
+        props: &[(&str, Value)],
+    ) -> Option<Arc<ShapeDescriptor>> {
+        // Small batches usually reuse the single-key transition cache.
+        if props.len() <= 8
+            || props.len() > MAX_SHAPE_SLOTS
+            || self.metas.len().saturating_add(props.len()) > MAX_SHAPES
+        {
+            return None;
+        }
+        let parent = self.descriptor(root)?;
+        if !parent.is_empty()
+            || parent.is_array
+            || parent.is_frozen
+            || parent.is_builtin_prototype
+            || !parent.all_indices_writable
+        {
+            return None;
+        }
+        let mut remaining = MAX_SHAPE_NAME_BYTES;
+        let mut slots = Vec::with_capacity(props.len());
+        for (index, &(key, ref value)) in props.iter().enumerate() {
+            remaining = remaining.checked_sub(key.len())?;
+            if key == "__proto__"
+                || frankenengine_core::object_model::canonical_array_index(key).is_some()
+                || matches!(value, Value::Accessor { .. })
+            {
+                return None;
+            }
+            slots.push((key.to_owned(), u32::try_from(index).ok()?, true, false));
+        }
+        slots.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        if slots.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+            return None;
+        }
+        let id = self.intern_signature(
+            ShapeSignature {
+                is_array: false,
+                is_frozen: false,
+                is_builtin_prototype: false,
+                all_indices_writable: true,
+                slots,
+            },
+            false,
+        );
+        let desc = self.descriptor(id)?;
+        // Signatures only encode writability, so a descriptor created by
+        // another path may differ in configurability or enumerability.
+        desc.flags
+            .iter()
+            .all(|&flag| flag == SHAPE_FLAG_DEFAULT_DATA)
+            .then(|| Arc::clone(desc))
+    }
+
+    fn intern_signature(&mut self, signature: ShapeSignature, has_accessor: bool) -> u32 {
         if let Some(&existing) = self.by_signature.get(&signature) {
             return existing;
         }
@@ -2272,6 +2334,116 @@ mod tests {
         assert_eq!(chained_words, chained_canon);
         assert_eq!(chained_fast, chained_canon);
         assert_eq!(chained_fast.event_count, (33 * oids.len()) as u64);
+    }
+
+    #[test]
+    fn plain_batch_publishes_only_the_final_shape_and_matches_sequential_slots() {
+        use super::super::{Float64, InterpreterConfig, ObjectProperties};
+        let mut config = InterpreterConfig::quickjs_defaults();
+        config.granted_capabilities = [crate::capability::RuntimeCapability::HeapAllocate]
+            .into_iter()
+            .collect();
+        let mut core = InterpreterCore::new(config, "shape-batch");
+        let id = core.alloc_object_with_prototype(None).unwrap();
+        let root = core.ensure_plain_object_shape_id(id);
+        let before = core.shape_table.metas.len();
+        let names = (0..100).rev().map(|n| format!("p{n}")).collect::<Vec<_>>();
+        let props: Vec<_> = names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let value = match i {
+                    6 => Value::str("a string in overflow"),
+                    10 => Value::Float(Float64::new(-0.0)),
+                    30 => Value::Int(i64::MAX),
+                    82 => Value::Object(id),
+                    _ => Value::Int(i as i64),
+                };
+                (name.as_str(), value)
+            })
+            .collect();
+        core.set_plain_object_properties_batch(id, &props).unwrap();
+        let final_id = core.ensure_plain_object_shape_id(id);
+        assert_ne!(final_id, SHAPE_ID_UNVERIFIED);
+        assert_eq!(core.shape_table.metas.len(), before + 1);
+        let mut sequential = ObjectProperties::new();
+        let mut parent = root;
+        for (index, (key, value)) in props.iter().enumerate() {
+            let (shape, desc, slot) = core
+                .shape_table
+                .transition_add_property(parent, key, SHAPE_FLAG_DEFAULT_DATA)
+                .unwrap();
+            assert_eq!(slot, index);
+            assert_eq!(
+                sequential.push_shaped_slot(desc, value.clone()).unwrap(),
+                index
+            );
+            parent = shape;
+        }
+        assert_eq!(final_id, parent);
+        let result = &core.heap[id.0 as usize].properties;
+        assert!(result.is_shaped());
+        assert_eq!(result.exact_keys(), sequential.exact_keys());
+        assert_eq!(result.estimated_bytes(), sequential.estimated_bytes());
+        for (index, (name, value)) in props.iter().enumerate() {
+            assert_eq!(result.ordinary_slot_of(name), Some(index));
+            assert_eq!(result.get_ordinary_slot_value(index).as_ref(), Some(value));
+            assert_eq!(
+                result.get_ordinary_slot_tagged(index),
+                sequential.get_ordinary_slot_tagged(index)
+            );
+        }
+        let another = core.alloc_object_with_properties(&props).unwrap();
+        assert_eq!(core.ensure_plain_object_shape_id(another), final_id);
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+    }
+
+    #[test]
+    fn plain_batch_preserves_descriptor_and_name_guards() {
+        let mut table = ShapeTable::default();
+        let root = table.empty_plain_shape_id();
+        let mut props = ["a", "b", "c", "d", "e", "f", "g", "h", "i"].map(|k| (k, Value::Int(1)));
+        let original = props[8].clone();
+        let too_long = "x".repeat(MAX_SHAPE_NAME_BYTES);
+        for key in ["a", "1", "__proto__", too_long.as_str()] {
+            props[8] = (key, Value::Int(3));
+            assert!(table.plain_batch_descriptor(root, &props).is_none());
+        }
+        props[8] = (
+            "i",
+            Value::Accessor {
+                get: None,
+                set: None,
+            },
+        );
+        assert!(table.plain_batch_descriptor(root, &props).is_none());
+        props[8] = original;
+        assert!(
+            table
+                .plain_batch_descriptor(SHAPE_ID_UNVERIFIED, &props)
+                .is_none()
+        );
+        let mut parent = root;
+        for (name, _) in &props {
+            let flags = if *name == "i" {
+                SHAPE_FLAG_WRITABLE
+            } else {
+                SHAPE_FLAG_DEFAULT_DATA
+            };
+            parent = table
+                .transition_add_property(parent, name, flags)
+                .unwrap()
+                .0;
+        }
+        assert!(table.plain_batch_descriptor(root, &props).is_none());
+        assert!(table.plain_batch_descriptor(parent, &props).is_none());
+        table.clear();
+        let root = table.empty_plain_shape_id();
+        let desc = table.plain_batch_descriptor(root, &props).unwrap();
+        assert!(desc.flags.iter().all(|&f| f == SHAPE_FLAG_DEFAULT_DATA));
     }
 
     #[test]

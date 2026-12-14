@@ -1358,6 +1358,50 @@ impl Clone for ObjectProperties {
 }
 
 impl ObjectProperties {
+    /// Encode a complete immutable layout with the same tag and overflow
+    /// choices as sequential shaped writes. Check order before taking slots.
+    pub(super) fn from_shaped_batch(
+        shape: Arc<ShapeDescriptor>,
+        props: &[(&str, Value)],
+    ) -> Option<Self> {
+        if shape.len() != props.len() {
+            return None;
+        }
+        let mut slots = Vec::with_capacity(props.len());
+        let mut overflow = Vec::new();
+        let mut overflow_bytes = 0;
+        let mut live_overflow = 0;
+        for (key, (name, value)) in shape.keys.iter().zip(props) {
+            if key.as_str() != *name {
+                return None;
+            }
+            slots.push(
+                encode_tagged_into_overflow(
+                    value.clone(),
+                    &mut overflow,
+                    &mut overflow_bytes,
+                    &mut live_overflow,
+                )
+                .ok()?,
+            );
+        }
+        let ordinary = if overflow.is_empty() {
+            OrdinaryProps::ShapedInline { shape, slots }
+        } else {
+            OrdinaryProps::ShapedOverflow(Box::new(ShapeSlotsOverflow {
+                shape,
+                slots,
+                overflow,
+                overflow_bytes,
+                live_overflow,
+            }))
+        };
+        Some(Self {
+            ordinary,
+            ..Self::new()
+        })
+    }
+
     #[inline]
     pub fn new() -> Self {
         Self {

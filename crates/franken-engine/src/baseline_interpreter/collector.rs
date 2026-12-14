@@ -2338,6 +2338,7 @@ impl InterpreterCore {
             last_post_run_epoch: _,
             scope_chain,
             realm_dynamic_globals,
+            global_seeds,
             script_realm_lexicals,
             realm_global_object,
             process_global_object,
@@ -2559,6 +2560,10 @@ impl InterpreterCore {
                 .iter()
                 .for_each(|&(_, id)| m.derived_this_binding(id));
             m.scope_frames(&scope_chain.frames);
+            global_seeds
+                .entries
+                .values()
+                .for_each(|seed| m.value(&seed.value));
             realm_dynamic_globals
                 .values()
                 .chain(script_realm_lexicals.values())

@@ -292,6 +292,130 @@ console.log(boxed.call(42), boxed.call(false), boxed.call('ab'));
 }
 
 #[test]
+fn live_globals_namespaces_and_constructors_follow_the_realm_across_calls() {
+    let source = r#"
+const g = globalThis, log = console.log, nativeJSON = JSON, nativeArray = Array;
+function before() { return [JSON.parse(9), Array.isArray(7), new Array(3).count].join(':') }
+g.JSON = { n: 4, parse(x) { return this.n + x } };
+g.Array = function(n) { this.count = n + 2 };
+g.Array.isArray = function(v) { return this === g.Array ? v : 0 };
+log(JSON === g.JSON, Array === g.Array, before());
+JSON = nativeJSON;
+Array = nativeArray;
+log(g.JSON === nativeJSON, g.Array === nativeArray, JSON.parse('42'), Array.isArray([]));
+log((function(JSON, Array) {return JSON + Array})(40, 2));
+"#;
+    for goal in [ParseGoal::Script, ParseGoal::Module] {
+        assert_eq!(
+            run(source, goal).expect("live static calls"),
+            ["true true 13:7:5", "true true 42 true", "42"]
+        );
+    }
+}
+
+#[test]
+fn live_globals_accessor_callee_precedes_arguments_and_assignment_keeps_the_reference() {
+    assert_script_output(
+        r#"
+const g = globalThis, log = console.log, old = JSON, seen = [];
+const first = { parse(v) { seen.push(this === first ? 'call' : 'wrong'); return v + 1 } };
+Object.defineProperty(g, 'JSON', {configurable:true,
+    get() { seen.push('get'); return first },
+    set(v) { seen.push('set' + v) }
+});
+function argument() { seen.push('arg'); JSON = 8; return 6 }
+log(JSON.parse(argument()), seen.join(','));
+function replace() {
+    Object.defineProperty(g, 'JSON', {configurable:true, set(x){seen.push('new' + x)}});
+    return 17;
+}
+JSON = replace();
+log(seen.join(','));
+Object.defineProperty(g, 'JSON', {configurable:true, value:old, writable:false});
+try { (function(){'use strict'; JSON=4})(); } catch(e) {log(e.name)}
+log(JSON === old);
+"#,
+        &[
+            "7 get,arg,set8,call",
+            "get,arg,set8,call,new17",
+            "TypeError",
+            "true",
+        ],
+    );
+    assert_script_output(
+        r#"
+const g = globalThis, nativeConsole = console, print = console.log, trace = [];
+function wrap(v) {trace.push((this === console ? "wrap:" : "bad:")+v)}
+g.console = {log:wrap};
+function arg() { console.log = function(v) { trace.push("next:" + v) }; return "first" }
+console.log(arg());
+console.log("second");
+console = nativeConsole;
+print(trace.join(','), console === g.console);
+"#,
+        &["wrap:first,next:second true"],
+    );
+}
+
+#[test]
+fn live_globals_namespace_deletion_inheritance_and_global_aliases() {
+    assert_script_output(
+        r#"
+const g = globalThis, log = console.log, original = Reflect;
+const proto = Object.create(Object.getPrototypeOf(g));
+proto.Reflect = {key:23};
+Object.setPrototypeOf(g, proto);
+log(delete g.Reflect, Reflect.key, Object.hasOwn(g, "Reflect"));
+Reflect = original;
+log(g.Reflect === original, Object.hasOwn(g, "Reflect"));
+log(delete Atomics, typeof Atomics, 'Atomics' in g);
+log(delete g.console, typeof console, 'console' in g);
+try { console } catch(e) { log(e.name) }
+log(delete g.globalThis, typeof globalThis, (function(){return this === g})());
+"#,
+        &[
+            "true 23 false",
+            "true true",
+            "true undefined false",
+            "true undefined false",
+            "ReferenceError",
+            "true undefined true",
+        ],
+    );
+    assert_script_output(
+        r#"
+const g=globalThis, log=console.log;
+globalThis={v:5};global={v:7};
+log(g.globalThis.v, g.global.v, (function(){return this===g})());
+let calls=0;
+Object.defineProperty(g,"globalThis",{configurable:true,get(){calls++;throw 7}});
+log((function(){return this===g})(),calls);
+try {void globalThis} catch(e) {log(e,calls)}
+"#,
+        &["5 7 true", "true 0", "7 1"],
+    );
+}
+
+#[test]
+fn live_globals_warm_namespace_loads_observe_accessors_and_restore() {
+    assert_script_output(
+        r#"
+const world=globalThis, original=JSON;
+let calls=0,sum=0;
+function read() { return JSON === original ? 1 : JSON.tag }
+for(let i=0; i<512; i++) {
+    if(i===128) world.JSON={tag:2};
+    if(i===256) Object.defineProperty(world, 'JSON', {configurable:true, get(){calls++;return {tag:3}}});
+    if(i===384) Object.defineProperty(world, 'JSON', {configurable:true, value:original});
+    sum+=read();
+}
+console.log(sum,calls);
+"#,
+        &["896 256"],
+    );
+}
+
+#[test]
 fn live_globals_follow_replacements_and_preserve_intrinsic_identity() {
     let source = r#"
 const D=Date, M=Math, P=Promise;

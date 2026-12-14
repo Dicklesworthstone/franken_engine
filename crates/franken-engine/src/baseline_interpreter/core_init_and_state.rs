@@ -271,6 +271,9 @@ impl InterpreterCore {
             global.remove_binding(name);
         }
         self.realm_dynamic_globals.remove(name);
+        if let Some(seed) = self.global_seeds.entries.get_mut(name) {
+            seed.declared = true;
+        }
         self.apply_scope_closure_call_stack_realm_memory_delta(
             previous_scope_bytes,
             previous_closure_bytes,
@@ -355,7 +358,8 @@ impl InterpreterCore {
         // also observes accessors, inherited properties and returned labels.
         match self.load_runtime_name_labeled(name, false) {
             Err(error @ InterpreterError::UndefinedBinding { .. }) => {
-                if matches!(name, "Math" | "Date" | "Promise")
+                if (matches!(name, "Math" | "Date" | "Promise")
+                    || self.global_seeds.entries.contains_key(name))
                     && let Some(data) = self.global_object_data_property(name)
                 {
                     return Ok(data);
@@ -408,18 +412,26 @@ impl InterpreterCore {
         // GetBindingValue is provably that same own, public data value.
         // Replacements (including a labelled write of the very same value)
         // take the ordinary, observation-scoped property read below LoadName.
-        if matches!(name, "Math" | "Date" | "Promise")
+        let seed = self.global_seeds.original(name);
+        if (seed.is_some() || matches!(name, "Math" | "Date" | "Promise"))
             && let Some(global) = self.name_resolving_global_object()
-            && let Some(intrinsic) = self.realm_dynamic_globals.get(name)
             && !self.object_mutation_labels.contains_key(&global)
             && let Some(object) = self.heap.get(global.0 as usize)
             && object.property_labels_is_empty()
             && !object.properties.has_exact_only_keys()
             && let Some(value) = object.properties.get_value(name)
             && !matches!(value, Value::Accessor { .. })
-            && value == intrinsic.state()?.value
         {
-            return Ok(Some((value, Label::Public)));
+            let original = match seed {
+                Some(original) => *original == value,
+                None => match self.realm_dynamic_globals.get(name) {
+                    Some(intrinsic) => value == intrinsic.state()?.value,
+                    None => false,
+                },
+            };
+            if original {
+                return Ok(Some((value, Label::Public)));
+            }
         }
 
         // These are immutable global-object value properties, not mutable
@@ -1315,6 +1327,7 @@ impl InterpreterCore {
             last_post_run_epoch: None,
             scope_chain,
             realm_dynamic_globals: BTreeMap::new(),
+            global_seeds: GlobalSeeds::default(),
             script_realm_lexicals: BTreeMap::new(),
             realm_global_object: None,
             process_global_object: None,
@@ -16484,7 +16497,18 @@ fn global_lookup_witness_matches_the_full_key_encoding_in_order() {
 fn live_globals_do_not_hide_classified_writes_of_the_original_intrinsic() {
     let mut config = InterpreterConfig::quickjs_defaults();
     config.granted_capabilities = RuntimeCapability::ALL.into_iter().collect();
-    for name in ["Date", "Math", "Promise"] {
+    for name in [
+        "Date",
+        "Math",
+        "Promise",
+        "JSON",
+        "console",
+        "globalThis",
+        "Array",
+        "Reflect",
+        "Uint8Array",
+        "queueMicrotask",
+    ] {
         let mut core = InterpreterCore::new(config.clone(), "classified-global");
         core.inject_runtime_globals().expect("seed realm");
         let (original, label) = core.load_runtime_name_labeled(name, false).unwrap();
@@ -16501,6 +16525,60 @@ fn live_globals_do_not_hide_classified_writes_of_the_original_intrinsic() {
             core.load_global_object_name(None, name).unwrap(),
             Some((original, Label::Secret))
         );
+        core.inject_runtime_globals().expect("reuse realm");
+        assert!(core.lookup_runtime_binding(name).unwrap().is_none());
+        assert_eq!(
+            core.load_global_object_name(None, name).unwrap().unwrap().1,
+            Label::Secret
+        );
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+    }
+}
+
+#[test]
+fn live_globals_repeated_setup_does_not_restore_deleted_names_or_copy_namespace_cells() {
+    let mut config = InterpreterConfig::quickjs_defaults();
+    config.granted_capabilities = RuntimeCapability::ALL.into_iter().collect();
+    let mut core = InterpreterCore::new(config, "shared-globals");
+    core.inject_runtime_globals().unwrap();
+    let global = core.realm_global_object.unwrap();
+    assert!(core.scope_chain.binds("process"));
+    assert!(core.global_object_data_property("process").is_none());
+    for name in [
+        "JSON",
+        "Object",
+        "Reflect",
+        "console",
+        "globalThis",
+        "global",
+    ] {
+        assert!(!core.scope_chain.binds(name));
+        assert_eq!(
+            core.lookup_runtime_binding(name).unwrap().unwrap().0,
+            core.global_object_data_property(name).unwrap()
+        );
+        assert!(core.delete_runtime_name(name).unwrap());
+    }
+    let start = (core.heap_size(), core.estimated_memory_bytes());
+    for _ in 0..3 {
+        core.inject_runtime_globals().unwrap();
+        assert_eq!(core.realm_global_object, Some(global));
+        for name in [
+            "JSON",
+            "Object",
+            "Reflect",
+            "console",
+            "globalThis",
+            "global",
+        ] {
+            assert!(!core.scope_chain.binds(name));
+            assert!(core.lookup_runtime_binding(name).unwrap().is_none());
+            assert!(core.load_global_object_name(None, name).unwrap().is_none());
+        }
+        assert_eq!((core.heap_size(), core.estimated_memory_bytes()), start);
         assert_eq!(
             core.estimated_memory_bytes(),
             core.recompute_estimated_memory_bytes()

@@ -2637,7 +2637,10 @@ impl InterpreterCore {
         } else if self.scope_chain.binds(name) {
             return None;
         }
-        if self.realm_dynamic_globals.contains_key(name)
+        // A seeded public value can cost a single LoadName. The ordinary
+        // global-property IC always folds a witness and two observation ticks.
+        if self.global_seeds.original(name).is_some()
+            || self.realm_dynamic_globals.contains_key(name)
             || self.script_realm_lexicals.contains_key(name)
         {
             return None;

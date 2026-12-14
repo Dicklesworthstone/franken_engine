@@ -11595,6 +11595,7 @@ impl InterpreterCore {
         // Heap-backed realm values are recreated after the authoritative seed
         // reset. Keeping their binding cells here would retain stale ObjectIds.
         self.realm_dynamic_globals.clear();
+        self.global_seeds = GlobalSeeds::default();
         for (_, binding) in std::mem::take(&mut self.script_realm_lexicals) {
             self.closures.cold_cells.release_cell(&binding.state);
         }
@@ -11698,6 +11699,7 @@ impl InterpreterCore {
             .is_some_and(|global| global.0 as usize >= heap_checkpoint)
         {
             self.realm_global_object = None;
+            self.global_seeds = GlobalSeeds::default();
         }
         if self
             .process_global_object
@@ -11768,40 +11770,34 @@ impl InterpreterCore {
         &mut self,
         process: Value,
     ) -> Result<(), InterpreterError> {
-        // The modules of a program share one `console`, `performance`,
-        // `JSON`, `Reflect` and `Atomics` (bd-9vouw.297): a later module binds
-        // the realm global object's own property, so a member one module adds
-        // or replaces (reflect-metadata's `Reflect.defineMetadata`, a console
-        // wrapper) is seen by the others and `globalThis.console === console`.
-        // Each module made its own copies.
-        let console = self.realm_namespace_global("console", Self::console_core_module)?;
+        // Only the gated process object is a private binding. All ordinary
+        // names resolve through the same object in every Script and module.
+        // Re-entering a realm must not read accessors or restore deleted names.
+        self.inject_runtime_global_binding("process", process)?;
+        if self.realm_global_object.is_some() {
+            return Ok(());
+        }
+        let console = self.console_core_module()?;
         // bd-1piai: these ordinary JavaScript globals live in the realm-owned
         // name map, not in the replaceable module scope. Seed each one exactly
         // once so assignments, aliases, and nested module execution all observe
         // the same mutable binding and object identity.
-        let promise = if self.realm_global_object.is_some()
-            || self.realm_dynamic_globals.contains_key("Promise")
-        {
+        let promise = if self.realm_dynamic_globals.contains_key("Promise") {
             None
         } else {
             Some(self.alloc_promise_global()?)
         };
-        let math = if self.realm_global_object.is_some()
-            || self.realm_dynamic_globals.contains_key("Math")
-        {
+        let math = if self.realm_dynamic_globals.contains_key("Math") {
             None
         } else {
             Some(self.alloc_math_global()?)
         };
-        let date = if self.realm_global_object.is_some()
-            || self.realm_dynamic_globals.contains_key("Date")
-        {
+        let date = if self.realm_dynamic_globals.contains_key("Date") {
             None
         } else {
             Some(self.alloc_date_global()?)
         };
-        let performance =
-            self.realm_namespace_global("performance", Self::alloc_performance_global)?;
+        let performance = self.alloc_performance_global()?;
 
         if let Some(promise) = promise {
             self.put_realm_runtime_name("Promise", promise)?;
@@ -11812,49 +11808,15 @@ impl InterpreterCore {
         if let Some(date) = date {
             self.put_realm_runtime_name("Date", date)?;
         }
-        let json = self
-            .realm_namespace_global("JSON", |this| this.alloc_json_global().map(Value::Object))?;
-        let reflect = self.realm_namespace_global("Reflect", |this| {
-            this.alloc_reflect_global().map(Value::Object)
-        })?;
-        let atomics = self.realm_namespace_global("Atomics", |this| {
-            this.alloc_atomics_global().map(Value::Object)
-        })?;
-        let stateless = Self::stateless_global_values(self.config.node_builtins);
-        let mut batched_globals = Vec::with_capacity(stateless.len() + 6);
-        batched_globals.push(("process", process));
-        batched_globals.push(("console", console));
-        batched_globals.push(("performance", performance));
-        batched_globals.extend(stateless);
-        batched_globals.push(("JSON", json));
-        batched_globals.push(("Reflect", reflect));
-        batched_globals.push(("Atomics", atomics));
-        self.inject_runtime_global_bindings_batch(batched_globals)?;
-        self.seed_global_object()?;
-
-        // Ordinary global functions belong to the realm's object environment.
-        // Their temporary setup cells seed the initial global object, but must
-        // not shadow a later globalThis write, accessor, or deletion. Module
-        // setup reuses that object, so it also removes the freshly injected
-        // copies instead of resetting another module's replacements. Generated
-        // Function realms keep their separate, contained binding registry.
-        let previous_scope_bytes = self.scope_chain_memory_bytes();
-        let frame = self.scope_chain.current_mut()?;
-        for name in GLOBAL_FUNCTION_VALUES {
-            frame.remove_binding(name);
-        }
-        // This constructor resolves through the ordinary global object,
-        // including reassignment or deletion after the realm is seeded.
-        if self.config.node_builtins.has_binary16() {
-            frame.remove_binding("Float16Array");
-        }
-        if self.config.node_builtins.has_explicit_resource_management() {
-            for name in disposal::CONSTRUCTORS {
-                frame.remove_binding(name);
-            }
-        }
-        self.apply_scope_chain_memory_delta(previous_scope_bytes)?;
-        Ok(())
+        let mut values: BTreeMap<_, _> = Self::stateless_global_values(self.config.node_builtins)
+            .into_iter()
+            .collect();
+        values.insert("console", console);
+        values.insert("performance", performance);
+        values.insert("JSON", Value::Object(self.alloc_json_global()?));
+        values.insert("Reflect", Value::Object(self.alloc_reflect_global()?));
+        values.insert("Atomics", Value::Object(self.alloc_atomics_global()?));
+        self.seed_global_object(values)
     }
 
     /// The globals whose values hold no state of their own, so every realm
@@ -11904,9 +11866,8 @@ impl InterpreterCore {
         values
     }
 
-    /// A `JSON` namespace object (bd-9vouw.17): direct `JSON.stringify(v)`
-    /// calls stay intercepted at lowering; its members are the same
-    /// hostcalls, so `typeof JSON` and `const { parse } = JSON` work.
+    /// The initial JSON namespace supplies first-class callables. Both
+    /// direct calls and destructuring read the guest-visible members.
     pub(super) fn alloc_json_global(&mut self) -> Result<ObjectId, InterpreterError> {
         let json = self.alloc_object_with_properties(&[
             (
@@ -11949,10 +11910,8 @@ impl InterpreterCore {
         )
     }
 
-    /// `Reflect` as a first-class namespace object, like `JSON`: direct
-    /// `Reflect.get(o, k)` calls stay intercepted at lowering, and the
-    /// object's members are the same hostcalls, so `typeof Reflect`,
-    /// `const { ownKeys } = Reflect` and `Reflect.apply.call(...)` work.
+    /// Reflect exposes the same callables through direct member reads,
+    /// destructuring and invocation through Function.prototype.call.
     pub(super) fn alloc_reflect_global(&mut self) -> Result<ObjectId, InterpreterError> {
         let reflect_members: Vec<(&str, Value)> = REFLECT_MEMBERS
             .iter()
@@ -11979,76 +11938,22 @@ impl InterpreterCore {
         Ok(reflect)
     }
 
-    /// bd-9vouw.17: the global object, bound as `globalThis` and as Node's
-    /// `global`, seeded once per realm so every module sees the same
-    /// identity. It holds the standard intrinsics exactly as the bare
-    /// names resolve (`globalThis.Object === Object`), non-enumerable as in
-    /// Node, and never a host-authority binding: `process` stays reachable
-    /// only through the gated identifier. Its intrinsic members are a
-    /// snapshot of the bindings, which resolve first; a free name no binding
-    /// resolves reads and writes its properties (`realm_global_object`).
-    /// The namespace object a module binds as `name` (bd-9vouw.297): the
-    /// realm global object's own data property when it holds an object with
-    /// a Public stored label (the copy the first module seeded, or the one a
-    /// program assigned to `globalThis[name]`), else a fresh one from
-    /// `alloc`: before the global object exists, or when the program deleted
-    /// the property or stored a non-object, an accessor or a labelled value
-    /// there (binding that would drop its label).
-    pub(super) fn realm_namespace_global(
+    /// Build properties in the realm's defined order. The lookup table is
+    /// independent of that order and holds no guest variable cells.
+    fn seed_global_object(
         &mut self,
-        name: &str,
-        alloc: impl FnOnce(&mut Self) -> Result<Value, InterpreterError>,
-    ) -> Result<Value, InterpreterError> {
-        if let Some(global) = self.realm_global_object {
-            let key = RuntimePropertyKey::String(JsString::from(name));
-            if self.runtime_property_label(global, &key) == Label::Public
-                && let Some(value @ Value::Object(_)) = self
-                    .heap
-                    .get(global.0 as usize)
-                    .and_then(|object| object.own_runtime_property_value(&key))
-            {
-                return Ok(value);
-            }
-        }
-        alloc(self)
-    }
-
-    pub(super) fn seed_global_object(&mut self) -> Result<(), InterpreterError> {
-        // One global object per realm: a repeated injection keeps its identity.
-        let bound = self
-            .scope_chain
-            .frames
-            .last()
-            .and_then(|frame| frame.get("globalThis"))
-            .map(|binding| {
-                binding.state().map(|state| match state.value {
-                    Value::Object(global) => Some(global),
-                    _ => None,
-                })
-            })
-            .transpose()?
-            .flatten();
-        if let Some(global) = bound {
-            self.realm_global_object.get_or_insert(global);
-            return Ok(());
-        }
-        // A module's fresh scope chain binds the realm's existing object.
-        if let Some(global) = self.realm_global_object {
-            self.inject_runtime_global_bindings_batch(vec![
-                ("globalThis", Value::Object(global)),
-                ("global", Value::Object(global)),
-            ])?;
-            return Ok(());
-        }
-        let mut members = Vec::new();
-        for name in GLOBAL_OBJECT_MEMBERS
+        mut values: BTreeMap<&'static str, Value>,
+    ) -> Result<(), InterpreterError> {
+        let mut members = Vec::with_capacity(values.len() + 8);
+        for &name in GLOBAL_OBJECT_MEMBERS
             .iter()
             .chain(STANDARD_CONSTRUCTOR_GLOBALS.iter())
             .chain(GLOBAL_FUNCTION_VALUES.iter())
         {
-            if let Some(binding) = self.resolve_runtime_name_binding(name) {
-                let value = binding.state()?.value.clone();
-                members.push((*name, value));
+            if let Some(value) = values.get(name) {
+                members.push((name, value.clone()));
+            } else if let Some(binding) = self.realm_dynamic_globals.get(name) {
+                members.push((name, binding.state()?.value.clone()));
             }
         }
         if self.test262_async_completion.is_some() {
@@ -12092,72 +11997,46 @@ impl InterpreterCore {
             non_enum_keys,
             NON_ENUMERABLE_DATA_ATTRIBUTES,
         )?;
-        // A global-frame binding like `console` and `performance`, so a
-        // program's own top-level `global`/`globalThis` binding resolves
-        // the way theirs do (PREDECLARED_RUNTIME_GLOBALS in lowering).
-        self.inject_runtime_global_bindings_batch(vec![
-            ("globalThis", Value::Object(global)),
-            ("global", Value::Object(global)),
-        ])?;
         self.seed_read_only_global_values(global)?;
         self.seed_native_web_constructor_globals(global)?;
         self.seed_web_crypto_global(global)?;
+
+        // These names already charge ordinary global-property observations
+        // on every read. Preserve those ticks and their replay witnesses.
+        for name in GLOBAL_FUNCTION_VALUES {
+            values.remove(name);
+        }
+        values.remove("Float16Array");
+        for name in disposal::CONSTRUCTORS {
+            values.remove(name);
+        }
+        values.insert("globalThis", Value::Object(global));
+        values.insert("global", Value::Object(global));
+        let bytes = Self::saturating_sum(values.iter().map(|(name, value)| {
+            ScopeFrame::binding_key_bytes(name)
+                .saturating_add(std::mem::size_of::<GlobalSeed>() as u64)
+                .saturating_add(Self::estimate_value_bytes(value))
+        }));
+        self.apply_memory_component_delta(0, bytes)?;
+        self.global_seeds = GlobalSeeds {
+            entries: values
+                .into_iter()
+                .map(|(name, value)| {
+                    (
+                        name,
+                        GlobalSeed {
+                            value,
+                            declared: false,
+                        },
+                    )
+                })
+                .collect(),
+            bytes,
+        };
         self.realm_global_object = Some(global);
         Ok(())
     }
 
-    /// Batch-install runtime global bindings in the current scope frame with a
-    /// single before/after `scope_chain_memory_bytes()` pass instead of
-    /// O(N^2) per-binding rescans (`bd-perf-v8-qjs-gap-closure-e3bf8.7`).
-    pub(super) fn inject_runtime_global_bindings_batch(
-        &mut self,
-        bindings: Vec<(&str, Value)>,
-    ) -> Result<(), InterpreterError> {
-        if bindings.is_empty() {
-            return Ok(());
-        }
-        let previous_scope_bytes = self.scope_chain_memory_bytes();
-        let mut replaced = Vec::with_capacity(bindings.len());
-        {
-            let frame = self.scope_chain.current_mut()?;
-            for (name, value) in bindings {
-                let binding_name = name.to_string();
-                let old_binding = frame.declare(binding_name.clone(), BindingKind::Var);
-                let old_state = old_binding
-                    .as_ref()
-                    .map(ScopeBinding::snapshot_state)
-                    .transpose()?;
-                if let Some(binding) = frame.get_mut(name) {
-                    {
-                        let mut state = binding.state_mut()?;
-                        state.value = value;
-                        state.initialized = true;
-                    }
-                    self.closures.refresh_cell(&binding.state);
-                }
-                replaced.push((binding_name, old_binding, old_state));
-            }
-        }
-        if let Err(err) = self.apply_scope_chain_memory_delta(previous_scope_bytes) {
-            if let Ok(frame) = self.scope_chain.current_mut() {
-                for (name, old_binding, old_state) in replaced.into_iter().rev() {
-                    if let Some(old_binding) = old_binding {
-                        if let Some(old_state) = old_state {
-                            old_binding.restore_state(old_state)?;
-                            self.closures.refresh_cell(&old_binding.state);
-                        }
-                        frame.insert_binding(name, old_binding);
-                    } else {
-                        frame.remove_binding(&name);
-                    }
-                }
-            }
-            return Err(err);
-        }
-        Ok(())
-    }
-
-    #[cfg(test)]
     pub(super) fn inject_runtime_global_binding(
         &mut self,
         name: &str,
@@ -12167,7 +12046,6 @@ impl InterpreterCore {
         let (replaced, replaced_state) = {
             let frame = self.scope_chain.current_mut()?;
             let binding_name = name.to_string();
-            // perf: hot path - do get_mut first to avoid clone for declare()
             let replaced = frame.declare(binding_name, BindingKind::Var);
             let replaced_state = replaced
                 .as_ref()
@@ -15286,7 +15164,16 @@ impl InterpreterCore {
                 )?;
                 (state.value.clone(), state.label.clone())
             }
-            None => (Value::Undefined, Label::Public),
+            None => {
+                // The native provider retains this realm's original object
+                // even if the public name has been deleted or reassigned.
+                let original = self
+                    .global_seeds
+                    .entries
+                    .get("performance")
+                    .map_or(Value::Undefined, |seed| seed.value.clone());
+                (original, Label::Public)
+            }
         };
         let object = self.alloc_object_with_properties(&[("performance", performance)])?;
         // The mutable binding may carry provenance even when its value is a

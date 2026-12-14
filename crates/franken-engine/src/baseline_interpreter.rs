@@ -7543,6 +7543,31 @@ const GENERATED_REALM_OBJECT_GLOBALS: [&str; 9] = [
     "global",
 ];
 
+/// The original public value is a read guard, never a variable binding.
+/// An explicit Script declaration must retain ordinary property observations
+/// even if its value happens to be the original intrinsic.
+#[derive(Debug)]
+struct GlobalSeed {
+    value: Value,
+    declared: bool,
+}
+
+/// One copy per ordinary realm. Only the declaration flags can change, so
+/// the retained charge is constant until the realm rotates.
+#[derive(Debug, Default)]
+struct GlobalSeeds {
+    entries: BTreeMap<&'static str, GlobalSeed>,
+    bytes: u64,
+}
+
+impl GlobalSeeds {
+    #[inline]
+    fn original(&self, name: &str) -> Option<&Value> {
+        let seed = self.entries.get(name)?;
+        (!seed.declared).then_some(&seed.value)
+    }
+}
+
 /// Realm-owned provider objects, shared by bare and node-prefixed loads.
 const CRYPTO_MODULE_KEY: &str = "<module crypto>";
 const ZLIB_MODULE_KEY: &str = "<module zlib>";
@@ -20057,10 +20082,11 @@ pub struct InterpreterCore {
     /// environment for the duration of one top-level realm. Realm rotation
     /// clears the map before seed-backed heap ObjectIds can be reused.
     realm_dynamic_globals: BTreeMap<String, ScopeBinding>,
+    global_seeds: GlobalSeeds,
     /// Declarative global environment retained across separately evaluated Scripts.
     script_realm_lexicals: BTreeMap<String, ScopeBinding>,
     /// The realm's global object (`globalThis`, bd-9vouw.17): seeded once per
-    /// realm and bound in every module's scope chain. A free identifier that
+    /// realm and shared by every module. A free identifier that
     /// no binding resolves reads and writes its properties, own or inherited,
     /// as a global environment's object record does. Cleared with the realm.
     realm_global_object: Option<ObjectId>,

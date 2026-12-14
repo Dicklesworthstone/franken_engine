@@ -8561,8 +8561,8 @@ pub(super) fn is_process_exit_code_target(
 
 /// Capability tag for a recognized timer-global name (bd-1lw7r.13, extended
 /// for the Node-compat timers breadth under bd-suwvw). Single source of truth
-/// shared by the bare-call recognizer, the `require('timers')` member-call
-/// recognizer, and the usage-lookahead alias scan.
+/// shared by live name authority checks, the `require('timers')`
+/// member-call recognizer and the usage-lookahead alias scan.
 pub(super) fn timer_global_capability(name: &str) -> Option<&'static str> {
     match name {
         "setTimeout" => Some("builtin:SetTimeout"),
@@ -8591,46 +8591,24 @@ pub(super) fn timers_module_export_global(name: &str) -> Option<&'static str> {
     }
 }
 
-/// Capability for a bare global timer-builtin call (`setTimeout(fn, ms)` etc.)
-/// or a member call on the timers module (`require('timers').setTimeout(...)`
-/// / a confirmed `const timers = require('timers')` alias — bd-suwvw).
-///
-/// Unlike member-call string/array builtins, the globals are invoked as bare
-/// identifiers rather than member access, so they are not recognized by the
-/// member-callee capability helpers. Returns `None` when the identifier is
-/// shadowed by a user binding in scope (e.g. `let setTimeout = …`), so a
-/// local `setTimeout` is never reinterpreted as the host builtin (bd-1lw7r.13).
-/// (A shadowed-but-injected global still works through the first-class
-/// `BuiltinFunction` value path at runtime.)
-pub(super) fn timer_builtin_call_capability(
+/// Only an authenticated timers-module reference can name the export
+/// directly. A bare timer call must read its mutable binding before any
+/// argument effects. Native function values enforce Timer on invocation.
+pub(super) fn timers_module_call_capability(
     callee: &Expression,
     binding_lookup: &BTreeMap<String, BindingId>,
 ) -> Option<&'static str> {
-    match callee {
-        Expression::Identifier(name) => {
-            if is_lexically_shadowed(binding_lookup, name) {
-                return None;
-            }
-            timer_global_capability(name)
-        }
-        Expression::Member {
-            object,
-            property,
-            computed: false,
-            ..
-        } => {
-            // bd-suwvw: `timers.setTimeout(...)` on a confirmed timers-module
-            // alias (or an inline `require('timers')` receiver) lowers to the
-            // SAME builtin hostcall as the bare global, so the module and
-            // global forms share one timer machinery.
-            if !is_timers_module_object(object, binding_lookup) {
-                return None;
-            }
-            let method = well_formed_static_name(property)?;
-            timers_module_export_global(method).and_then(timer_global_capability)
-        }
-        _ => None,
-    }
+    let Expression::Member {
+        object,
+        property,
+        computed,
+        ..
+    } = callee
+    else {
+        return None;
+    };
+    timers_member_global_read(object, property, *computed, binding_lookup)
+        .and_then(timer_global_capability)
 }
 
 /// Capability for the remaining lowering-only constructor calls, such as

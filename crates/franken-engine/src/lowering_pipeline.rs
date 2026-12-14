@@ -2002,8 +2002,8 @@ fn lower_ir0_to_ir1_on_current_stack(
         binding_lookup.insert(child_process_module_alias_sentinel(&alias), 0);
     }
     // bd-suwvw: same usage-gated sentinel recording for `require('timers')`
-    // (member calls lower to the SAME `builtin:SetTimeout`/… hostcalls as the
-    // bare globals; member reads lower to the like-named injected runtime
+    // (member calls lower to native timer hostcalls, while bare globals
+    // use live name lookup. Member reads use the like-named injected runtime
     // global so `timers.setTimeout === setTimeout` holds) and
     // `require('timers/promises')` (member calls lower to
     // `builtin:TimersPromises*` hostcalls). Fail-closed exactly like path:
@@ -16379,9 +16379,7 @@ const PREDECLARED_RUNTIME_GLOBALS: &[&str] = &[
     "CryptoKey",
     // bd-suwvw: timer globals injected as first-class `BuiltinFunction`
     // values — bare references (`typeof setTimeout`, `const f = setTimeout`,
-    // identity comparisons) resolve through the runtime scope chain. Direct
-    // CALLS are still intercepted at lowering by
-    // `timer_builtin_call_capability` before any identifier load.
+    // identity comparisons) and direct calls resolve the same live value.
     "setTimeout",
     "clearTimeout",
     "setInterval",
@@ -21846,10 +21844,8 @@ fn lower_expression_to_ir1_inner(
                 });
                 return Ok(());
             }
-            if let Some(capability) = timer_builtin_call_capability(callee, binding_lookup) {
-                // Bare global timer builtins (`setTimeout`/`setInterval`/
-                // `clearTimeout`/`clearInterval`) are dispatched as host calls
-                // (bd-1lw7r.13). Their handlers read the meaningful arguments
+            if let Some(capability) = timers_module_call_capability(callee, binding_lookup) {
+                // Timers-module hostcalls read the meaningful arguments
                 // starting at `args.start + 1` (slot 0 is the function-call
                 // receiver slot), matching the string-builtin convention, so we
                 // push an `undefined` receiver placeholder ahead of the real

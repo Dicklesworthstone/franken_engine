@@ -255,6 +255,100 @@ fn console_value_methods_keep_exact_operation_names_in_both_lanes_bd_9vouw_7() {
 }
 
 #[test]
+fn bare_timer_calls_observe_getters_deletion_and_argument_side_effects() {
+    let cases = [
+        (
+            r#"let n = 0;
+            const f = setTimeout;
+            globalThis.setTimeout = function(v){ return 9 + v; };
+            function arg(){ n++; globalThis.setTimeout = f; return 7; }
+            console.log(setTimeout(arg()), n, setTimeout === f);"#,
+            "16 1 true",
+        ),
+        (
+            r#"let trace = "";
+            Object.defineProperty(globalThis, "queueMicrotask", {
+                configurable: true,
+                get(){
+                    trace += "get ";
+                    return function(fn){ trace += "call "; fn(); return 5; };
+                }
+            });
+            function arg(){ trace += "arg "; return function(){ trace += "ran"; }; }
+            console.log(queueMicrotask(arg()), trace);"#,
+            "5 get arg call ran",
+        ),
+        (
+            r#"delete globalThis.setImmediate;
+            let n = 0;
+            try { setImmediate(n++); } catch (e) { console.log(e.name, n); }"#,
+            "ReferenceError 0",
+        ),
+        (
+            r#"function arg(){
+                globalThis.setImmediate = function(){ return 10; };
+                return function(x){ console.log(x, setImmediate()); };
+            }
+            setImmediate(arg(), 123);"#,
+            "123 10",
+        ),
+        (
+            r#"for (const key of ["setTimeout", "clearTimeout", "setInterval",
+                "clearInterval", "setImmediate", "clearImmediate", "queueMicrotask"]) {
+                globalThis[key] = function(v){ return v + 10; };
+            }
+            console.log(setTimeout(1), clearTimeout(2), setInterval(3),
+                clearInterval(4), setImmediate(5), clearImmediate(6), queueMicrotask(7));"#,
+            "11 12 13 14 15 16 17",
+        ),
+    ];
+    for (source, expected) in cases {
+        let module = lower(source);
+        for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+            let result = execute(&module, lane, None, None).result.unwrap().result;
+            assert_eq!(result.console_output.len(), 1, "{lane:?}: {source}");
+            assert_eq!(
+                result.console_output[0].message, expected,
+                "{lane:?}: {source}"
+            );
+        }
+    }
+}
+
+#[test]
+fn bare_timer_calls_keep_static_authority_and_exact_runtime_denials() {
+    for (name, tag) in [
+        ("setTimeout", "builtin:SetTimeout"),
+        ("clearTimeout", "builtin:ClearTimeout"),
+        ("setInterval", "builtin:SetInterval"),
+        ("clearInterval", "builtin:ClearInterval"),
+        ("setImmediate", "builtin:SetImmediate"),
+        ("clearImmediate", "builtin:ClearImmediate"),
+        ("queueMicrotask", "builtin:QueueMicrotask"),
+    ] {
+        let module = lower(&format!("{name}(null);"));
+        assert_value_path(&module, tag);
+        assert!(
+            module
+                .required_capabilities
+                .iter()
+                .any(|cap| cap.0 == "timer")
+        );
+        for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+            let run = execute(&module, lane, Some(RuntimeCapability::Timer), Some(tag));
+            assert!(matches!(
+                run.result,
+                Err(InterpreterError::CapabilityDenied { ref capability }) if capability == tag
+            ));
+            assert!(matches!(
+                only_decision(&run.adapter, tag).operation,
+                GuardplaneOperation::Hostcall { allowed: false, .. }
+            ));
+        }
+    }
+}
+
+#[test]
 fn timer_values_require_authority_before_callback_validation_or_effects_bd_9vouw_7() {
     for (name, argument) in [
         ("setTimeout", "null"),

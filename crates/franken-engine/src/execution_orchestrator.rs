@@ -264,6 +264,12 @@ impl HostIoProvider for CellAuthorizedHostIoProvider {
         self.provider.filesystem_exception_provenance()
     }
 
+    fn network_revocation(
+        &self,
+    ) -> Option<frankenengine_extension_host::host_io::NetworkRevocation> {
+        self.provider.network_revocation()
+    }
+
     fn perform(&self, request: &HostIoRequest, granted: &[HostIoCapability]) -> HostIoOutcome {
         self.perform_controlled(request, granted, Arc::new(UnrestrictedHostIoControl))
     }
@@ -9185,6 +9191,73 @@ mod tests {
             version: "1.0.0".to_string(),
             metadata: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn cell_host_io_decorators_preserve_the_installed_network_revocation_scope() {
+        use frankenengine_extension_host::host_io::{
+            DenyAllHostIo, EnvironmentSnapshotHostIo, SandboxedHostIo,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let native = SandboxedHostIo::with_root(root.path()).unwrap();
+        let original_scope = native.network_revocation();
+        let snapshot =
+            EnvironmentSnapshotHostIo::with_provider(BTreeMap::new(), Arc::new(native)).unwrap();
+        let mut cell = ExecutionCell::with_context(
+            "cell-scope",
+            CellKind::Extension,
+            "trace-scope",
+            "decision-scope",
+            "policy-scope",
+        );
+        cell.bind_execution_authority(CellExecutionAuthority::new(
+            CellExecutionAuthoritySnapshot {
+                cell_id: "cell-scope".to_string(),
+                trace_id: "trace-scope".to_string(),
+                decision_id: "decision-scope".to_string(),
+                policy_id: "policy-scope".to_string(),
+                policy_epoch: SecurityEpoch::from_raw(1),
+                capabilities: BTreeSet::from([RuntimeCapability::VmDispatch]),
+                initial_ifc_label: Label::Public,
+                instruction_budget: 1,
+                memory_budget_bytes: 1024,
+            },
+            CancellationToken::new(),
+        ))
+        .unwrap();
+        let mut cx = ExecutionOrchestrator::build_cell_close_context("trace-scope", 100);
+        let gate = Arc::new(CxEffectGate::from_context(&cx));
+        cell.run_interpreter(|permit| {
+            let wrapped = CellAuthorizedHostIoProvider::new(
+                Arc::new(snapshot),
+                permit.clone(),
+                Arc::clone(&gate),
+                1,
+            );
+            let scope = wrapped.network_revocation().expect("installed network scope");
+            assert!(scope.same_scope(&original_scope));
+            scope.revoke();
+            assert!(original_scope.is_revoked());
+
+            let without_network = CellAuthorizedHostIoProvider::new(
+                Arc::new(DenyAllHostIo),
+                permit.clone(),
+                Arc::clone(&gate),
+                1,
+            );
+            assert!(without_network.network_revocation().is_none());
+            permit.settle_interpreter_budget(0).unwrap();
+            Ok::<_, ()>(())
+        })
+        .unwrap()
+        .unwrap();
+        cell.close(
+            &mut cx,
+            CancelReason::OperatorShutdown,
+            DrainDeadline::default(),
+        )
+        .unwrap();
     }
 
     fn assert_successful_post_cell_cleanup(error: &OrchestratorError) -> &PostCellFailure {

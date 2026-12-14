@@ -735,6 +735,10 @@ impl HostIoProvider for EnvironmentSnapshotHostIo {
         self.inner.filesystem_exception_provenance()
     }
 
+    fn network_revocation(&self) -> Option<NetworkRevocation> {
+        self.inner.network_revocation()
+    }
+
     fn perform(&self, request: &HostIoRequest, granted: &[HostIoCapability]) -> HostIoOutcome {
         match request {
             HostIoRequest::EnvRead { name } => self.read(name, granted),

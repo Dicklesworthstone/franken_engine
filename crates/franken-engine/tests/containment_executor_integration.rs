@@ -548,8 +548,8 @@ fn sandbox_revokes_network_unless_both_policy_controls_allow_it() {
 #[test]
 fn quarantine_interrupts_all_bound_provider_sockets_without_revoking_other_tenants() {
     use frankenengine_extension_host::host_io::{
-        HostIoCapability, HostIoError, HostIoProvider, HostIoRequest, HostIoResponse,
-        SandboxedHostIo,
+        EnvironmentSnapshotHostIo, HostIoCapability, HostIoError, HostIoProvider, HostIoRequest,
+        HostIoResponse, SandboxedHostIo,
     };
     use std::io::{Read, Write};
     use std::net::TcpListener;
@@ -559,12 +559,27 @@ fn quarantine_interrupts_all_bound_provider_sockets_without_revoking_other_tenan
     let root = tempfile::tempdir().unwrap();
     let mut executor = setup_executor();
     let mut requests = Vec::new();
-    for extension_id in ["ext-001", "ext-001", "ext-002"] {
-        let provider = SandboxedHostIo::with_root(root.path())
+    for (extension_id, with_environment) in
+        [("ext-001", false), ("ext-001", true), ("ext-002", true)]
+    {
+        let native = SandboxedHostIo::with_root(root.path())
             .unwrap()
             .with_network_timeout(Duration::from_secs(10))
             .unwrap();
-        let scope = provider.network_revocation();
+        let provider: std::sync::Arc<dyn HostIoProvider> = if with_environment {
+            std::sync::Arc::new(
+                EnvironmentSnapshotHostIo::with_provider(
+                    Default::default(),
+                    std::sync::Arc::new(native),
+                )
+                .unwrap(),
+            )
+        } else {
+            std::sync::Arc::new(native)
+        };
+        let scope = provider
+            .network_revocation()
+            .expect("the installed provider must expose its live network scope");
         executor.register_network_revocation(extension_id, scope.clone());
         // Reattaching the provider must not replace another live provider.
         executor.register_network_revocation(extension_id, scope.clone());

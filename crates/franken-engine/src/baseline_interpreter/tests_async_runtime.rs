@@ -15899,7 +15899,7 @@ fn test262_reference_token_retains_its_binding_exactly_once_and_rolls_back() {
         None,
         "item",
         Value::Int(7),
-        Label::Public,
+        &Label::Public,
         true,
         token,
     )

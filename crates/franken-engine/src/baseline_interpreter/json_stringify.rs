@@ -290,6 +290,164 @@ impl StringifyState {
     }
 }
 
+/// A borrowed JSON value for one visit. Object references, accessors, ropes,
+/// callables and values requiring hooks stay on the ordinary traversal.
+#[derive(Clone, Copy)]
+enum PlainJsonScalar<'a> {
+    Omitted,
+    Literal(&'static [u8]),
+    Integer(i64),
+    Number(f64),
+    Text(&'a str),
+}
+
+impl<'a> PlainJsonScalar<'a> {
+    #[inline]
+    fn read(value: &'a Value) -> Option<Self> {
+        Some(match value {
+            Value::Undefined | Value::Symbol(_) => Self::Omitted,
+            Value::Null => Self::Literal(b"null"),
+            Value::Bool(true) => Self::Literal(b"true"),
+            Value::Bool(false) => Self::Literal(b"false"),
+            Value::Int(n) => Self::Integer(*n),
+            Value::Float(n) => Self::Number(n.inner()),
+            Value::Str(s) if s.is_well_formed() && s.concat_parts().nodes == 0 => {
+                Self::Text(s.as_str()?)
+            }
+            _ => return None,
+        })
+    }
+
+    /// Bounds include a possible comma and the maximum six-byte escape
+    /// for each input byte. Use the same estimate as the leaf reservation.
+    #[inline]
+    fn bound(self, key: Option<&str>) -> usize {
+        let value = match self {
+            Self::Omitted if key.is_some() => return 0,
+            Self::Omitted | Self::Literal(_) => 5,
+            Self::Integer(_) | Self::Number(_) => 32,
+            Self::Text(text) => text.len().saturating_mul(6).saturating_add(2),
+        };
+        value.saturating_add(key.map_or(1, |k| k.len().saturating_mul(6).saturating_add(4)))
+    }
+
+    #[inline]
+    fn append(self, out: &mut Vec<u8>, key: Option<&str>, emitted: &mut bool) {
+        if matches!(self, Self::Omitted) && key.is_some() {
+            return;
+        }
+        if *emitted {
+            out.push(b',');
+        }
+        *emitted = true;
+        if let Some(key) = key {
+            push_quoted_utf8_raw(out, key);
+            out.push(b':');
+        }
+        match self {
+            Self::Omitted => out.extend_from_slice(b"null"),
+            Self::Literal(bytes) => out.extend_from_slice(bytes),
+            Self::Integer(n) => push_int_json_raw(out, n),
+            Self::Number(n) if n.is_finite() => {
+                out.extend_from_slice(ryu_js::Buffer::new().format(n).as_bytes());
+            }
+            Self::Number(_) => out.extend_from_slice(b"null"),
+            Self::Text(text) => push_quoted_utf8_raw(out, text),
+        }
+    }
+}
+
+/// Keep inline ASCII on the stack and borrow strings held by the object.
+/// The callback cannot retain a pointer past this visit.
+#[inline]
+fn with_json_scalar(
+    tag: TaggedVal,
+    overflow: &[Value],
+    visit: impl FnOnce(PlainJsonScalar<'_>) -> bool,
+) -> bool {
+    if let Some(index) = tag.as_side_table() {
+        return overflow
+            .get(index as usize)
+            .and_then(PlainJsonScalar::read)
+            .is_some_and(visit);
+    }
+    if let Some((bytes, len)) = tag.as_inline_str_bytes() {
+        return std::str::from_utf8(&bytes[..len])
+            .is_ok_and(|text| visit(PlainJsonScalar::Text(text)));
+    }
+    if tag.as_object_id().is_some() {
+        return false;
+    }
+    tag.try_to_scalar_value()
+        .as_ref()
+        .and_then(PlainJsonScalar::read)
+        .is_some_and(visit)
+}
+
+#[inline]
+fn json_shape_slots(properties: &ObjectProperties) -> Option<(&[TaggedVal], &[Value])> {
+    match &properties.ordinary {
+        dense_elems::OrdinaryProps::ShapedInline { slots, .. } => Some((slots, &[])),
+        dense_elems::OrdinaryProps::ShapedOverflow(data) => Some((&data.slots, &data.overflow)),
+        _ => None,
+    }
+}
+
+/// Consume only the prefix that can be emitted without any reserve,
+/// work charge, or nested visit. Leave the first other slot untouched
+/// so the regular path performs its exact quota and cancellation checks.
+#[inline]
+fn append_json_scalar_prefix<'a>(
+    out: &mut Vec<u8>,
+    emitted: &mut bool,
+    limit: usize,
+    entries: impl Iterator<Item = (Option<&'a str>, TaggedVal)>,
+    overflow: &[Value],
+) -> usize {
+    // Closing a nested container can itself reach the next poll. Even
+    // an omitted field must then return to the ordinary work check.
+    if out.len() > limit {
+        return 0;
+    }
+    let mut consumed = 0usize;
+    for (key, tag) in entries {
+        if !with_json_scalar(tag, overflow, |scalar| {
+            if scalar.bound(key) > limit.saturating_sub(out.len()) {
+                return false;
+            }
+            scalar.append(out, key, emitted);
+            true
+        }) {
+            break;
+        }
+        consumed += 1;
+    }
+    consumed
+}
+
+fn visit_plain_json_fields(
+    properties: &ObjectProperties,
+    mut visit: impl FnMut(&str, PlainJsonScalar<'_>) -> bool,
+) -> bool {
+    if properties.is_empty() {
+        return true;
+    }
+    if !properties.has_index_keys()
+        && let Some(shape) = properties.shape_descriptor()
+        && let Some((slots, overflow)) = json_shape_slots(properties)
+    {
+        return shape.keys.len() == slots.len()
+            && shape
+                .keys
+                .iter()
+                .zip(slots)
+                .all(|(key, &tag)| with_json_scalar(tag, overflow, |scalar| visit(key, scalar)));
+    }
+    properties
+        .iter()
+        .all(|(key, value)| PlainJsonScalar::read(value).is_some_and(|scalar| visit(key, scalar)))
+}
+
 impl InterpreterCore {
     pub(super) fn json_stringify_builtin(
         &mut self,
@@ -945,6 +1103,9 @@ impl InterpreterCore {
         let mut last_work_len: usize = 0;
         let mut frames: Vec<FastContainer> = Vec::new();
         let mut ancestors: Vec<ObjectId> = Vec::new();
+        // A successful fast traversal never runs guest code or installs
+        // host state. Fall back to the full per-object test if any exists.
+        let host_tables_empty = self.all_host_property_tables_empty();
 
         macro_rules! ensure_out_capacity {
             ($extra:expr) => {{
@@ -1198,7 +1359,8 @@ impl InterpreterCore {
                                         || obj.properties.exact_len() != obj.properties.len()
                                         || self.object_mutation_labels.contains_key(&oid)
                                         || self.is_module_namespace(oid)
-                                        || !self.object_is_free_of_host_tables(oid)
+                                        || (!host_tables_empty
+                                            && !self.object_is_free_of_host_tables(oid))
                                         || (!self.mapped_argument_bindings.is_empty()
                                             && self.mapped_argument_bindings.contains_key(&oid))
                                         || obj.properties.contains_key("toJSON")
@@ -1259,64 +1421,15 @@ impl InterpreterCore {
                                                     return None;
                                                 }
                                                 let mut bound = 2usize; // "{}"
-                                                let mut check_entry =
-                                                    |k: &str, v: &Value| -> bool {
-                                                        if v.is_callable() {
-                                                            return false;
-                                                        }
-                                                        let val_bound = match v {
-                                                            Value::Undefined | Value::Symbol(_) => {
-                                                                return true;
-                                                            }
-                                                            Value::Null | Value::Bool(_) => 5usize,
-                                                            Value::Int(_) | Value::Float(_) => {
-                                                                32usize
-                                                            }
-                                                            Value::Str(s)
-                                                                if s.is_well_formed()
-                                                                    && s.concat_parts().nodes
-                                                                        == 0 =>
-                                                            {
-                                                                let Some(text) = s.as_str() else {
-                                                                    return false;
-                                                                };
-                                                                let Some(b) = text
-                                                                    .len()
-                                                                    .checked_mul(6)
-                                                                    .and_then(|n| n.checked_add(2))
-                                                                else {
-                                                                    return false;
-                                                                };
-                                                                b
-                                                            }
-                                                            _ => return false,
-                                                        };
-                                                        let Some(key_bound) = k
-                                                            .len()
-                                                            .checked_mul(6)
-                                                            .and_then(|n| n.checked_add(4))
-                                                        else {
-                                                            return false;
-                                                        };
-                                                        let Some(next) = bound
-                                                            .checked_add(key_bound)
-                                                            .and_then(|n| n.checked_add(val_bound))
-                                                        else {
-                                                            return false;
-                                                        };
-                                                        bound = next;
+                                                let all_ok = visit_plain_json_fields(
+                                                    &obj.properties,
+                                                    |key, scalar| {
+                                                        bound = bound.saturating_add(
+                                                            scalar.bound(Some(key)),
+                                                        );
                                                         bound <= 4096
-                                                    };
-                                                let all_ok =
-                                                    match obj.properties.try_for_each_shaped_entry(
-                                                        |k, v| check_entry(k, &v),
-                                                    ) {
-                                                        Some(ok) => ok,
-                                                        None => obj
-                                                            .properties
-                                                            .iter()
-                                                            .all(|(k, v)| check_entry(k, v)),
-                                                    };
+                                                    },
+                                                );
                                                 if all_ok
                                                     && out.len().checked_add(bound)?
                                                         <= max_string_size
@@ -1336,61 +1449,18 @@ impl InterpreterCore {
                                             };
                                             out.push(b'{');
                                             let mut emitted = false;
-                                            let mut emit_entry = |k: &str, v: &Value| {
-                                                if matches!(v, Value::Undefined | Value::Symbol(_))
-                                                {
-                                                    return;
-                                                }
-                                                if emitted {
-                                                    out.push(b',');
-                                                }
-                                                emitted = true;
-                                                push_quoted_utf8_raw(&mut out, k);
-                                                out.push(b':');
-                                                match v {
-                                                    Value::Null => out.extend_from_slice(b"null"),
-                                                    Value::Bool(b) => {
-                                                        out.extend_from_slice(if *b {
-                                                            b"true"
-                                                        } else {
-                                                            b"false"
-                                                        })
-                                                    }
-                                                    Value::Int(n) => {
-                                                        push_int_json_raw(&mut out, *n);
-                                                    }
-                                                    Value::Float(f) => {
-                                                        let n = f.inner();
-                                                        if n.is_finite() {
-                                                            let mut rbuf = ryu_js::Buffer::new();
-                                                            out.extend_from_slice(
-                                                                rbuf.format(n).as_bytes(),
-                                                            );
-                                                        } else {
-                                                            out.extend_from_slice(b"null");
-                                                        }
-                                                    }
-                                                    Value::Str(s) => {
-                                                        if let Some(text) = s.as_str() {
-                                                            push_quoted_utf8_raw(&mut out, text);
-                                                        }
-                                                    }
-                                                    _ => unreachable!(
-                                                        "leaf object values validated above"
-                                                    ),
-                                                }
-                                            };
-                                            if obj
-                                                .properties
-                                                .try_for_each_shaped_entry(|k, v| {
-                                                    emit_entry(k, &v);
+                                            if !visit_plain_json_fields(
+                                                &obj.properties,
+                                                |key, scalar| {
+                                                    scalar.append(
+                                                        &mut out,
+                                                        Some(key),
+                                                        &mut emitted,
+                                                    );
                                                     true
-                                                })
-                                                .is_none()
-                                            {
-                                                for (k, v) in obj.properties.iter() {
-                                                    emit_entry(k, v);
-                                                }
+                                                },
+                                            ) {
+                                                return Ok(());
                                             }
                                             out.push(b'}');
                                         } else if let Some(shape) = self
@@ -1478,17 +1548,42 @@ impl InterpreterCore {
                         completed = true;
                         return Ok(());
                     };
+                    let scalar_limit = out
+                        .capacity()
+                        .min(max_string_size)
+                        .min(last_work_len.saturating_add(255));
                     match frame {
                         FastContainer::Array {
-                            object, next, len, ..
+                            object,
+                            next,
+                            len,
+                            emitted,
                         } if *next < *len => {
+                            let Some(obj) = self.heap.get(object.0 as usize) else {
+                                return Ok(());
+                            };
+                            if let DenseElems::PackedVal(data) = &obj.properties.dense_elems
+                                && data.values.len() >= *len as usize
+                                && data.values[*next as usize].as_object_id().is_none()
+                            {
+                                let entries = data
+                                    .values
+                                    .range(*next as usize..*len as usize)
+                                    .map(|&tag| (None, tag));
+                                *next += append_json_scalar_prefix(
+                                    &mut out,
+                                    emitted,
+                                    scalar_limit,
+                                    entries,
+                                    &data.overflow,
+                                ) as u32;
+                                if *next == *len {
+                                    continue;
+                                }
+                            }
                             let idx = *next;
                             *next += 1;
-                            let Some(elem) = self
-                                .heap
-                                .get(object.0 as usize)
-                                .and_then(|o| o.properties.get_index_value(idx))
-                            else {
+                            let Some(elem) = obj.properties.get_index_value(idx) else {
                                 return Ok(());
                             };
                             current_val = Some(elem);
@@ -1498,13 +1593,30 @@ impl InterpreterCore {
                             object,
                             shape,
                             next,
-                            ..
+                            emitted,
                         } if *next < shape.keys.len() => {
-                            let Some(value) = self
-                                .heap
-                                .get(object.0 as usize)
-                                .and_then(|o| o.properties.get_ordinary_slot_value(*next))
-                            else {
+                            let Some(obj) = self.heap.get(object.0 as usize) else {
+                                return Ok(());
+                            };
+                            if let Some((slots, overflow)) = json_shape_slots(&obj.properties)
+                                && slots.len() == shape.keys.len()
+                            {
+                                let entries = shape.keys[*next..]
+                                    .iter()
+                                    .zip(&slots[*next..])
+                                    .map(|(key, &tag)| (Some(key.as_str()), tag));
+                                *next += append_json_scalar_prefix(
+                                    &mut out,
+                                    emitted,
+                                    scalar_limit,
+                                    entries,
+                                    overflow,
+                                );
+                                if *next == shape.keys.len() {
+                                    continue;
+                                }
+                            }
+                            let Some(value) = obj.properties.get_ordinary_slot_value(*next) else {
                                 return Ok(());
                             };
                             *next += 1;
@@ -2405,6 +2517,100 @@ mod tests {
         core.set_object_property(row, "z".to_string(), Value::Object(row))
             .unwrap();
         assert_eq!(core.try_fast_json_stringify_plain(&input).unwrap(), None);
+        assert_accounted(&core);
+    }
+
+    #[test]
+    fn plain_json_slots_preserve_omission_escaping_and_the_first_nested_value() {
+        let overflow = [Value::str("a\nlong π"), Value::Object(ObjectId(7))];
+        let tags = [
+            TaggedVal::UNDEFINED,
+            TaggedVal::from_inline_str("\0\"\\").unwrap(),
+            TaggedVal::from_f64(-0.0),
+            TaggedVal::from_f64(f64::INFINITY),
+            TaggedVal::from_side_table(0),
+            TaggedVal::from_f64(f64::NAN),
+            TaggedVal::from_object_id(ObjectId(42)),
+            TaggedVal::from_smi(5),
+        ];
+        let mut out = Vec::with_capacity(256);
+        let mut emitted = false;
+        let entries = tags.into_iter().map(|tag| (None, tag));
+        assert_eq!(
+            append_json_scalar_prefix(&mut out, &mut emitted, 255, entries, &overflow),
+            6
+        );
+        assert!(emitted);
+        assert_eq!(
+            std::str::from_utf8(&out).unwrap(),
+            r#"null,"\u0000\"\\",0,null,"a\nlong π",null"#
+        );
+        out.clear();
+        emitted = false;
+        let entries = [
+            (Some("omit"), tags[0]),
+            (Some("key\t"), tags[4]),
+            (Some("skip"), tags[0]),
+            (Some("a"), tags[2]),
+            (Some("nested"), TaggedVal::from_side_table(1)),
+            (Some("tail"), tags[7]),
+        ];
+        assert_eq!(
+            append_json_scalar_prefix(&mut out, &mut emitted, 255, entries.into_iter(), &overflow),
+            4
+        );
+        assert_eq!(
+            std::str::from_utf8(&out).unwrap(),
+            r#""key\t":"a\nlong π","a":0"#
+        );
+    }
+
+    #[test]
+    fn plain_json_slots_stop_before_growth_or_a_pending_poll() {
+        let mut out = Vec::with_capacity(512);
+        let capacity = out.capacity();
+        out.resize(250, b'x');
+        let mut emitted = true;
+        for (limit, tag) in [
+            (255, TaggedVal::from_inline_str("x").unwrap()),
+            (249, TaggedVal::UNDEFINED),
+            (capacity, TaggedVal::from_side_table(3)),
+        ] {
+            let entries = std::iter::once((Some("k"), tag));
+            assert_eq!(
+                append_json_scalar_prefix(&mut out, &mut emitted, limit, entries, &[]),
+                0
+            );
+            assert!(emitted);
+            assert_eq!(out.as_slice(), &[b'x'; 250]);
+            assert_eq!(out.capacity(), capacity);
+        }
+    }
+
+    #[test]
+    fn plain_json_packed_array_keeps_exact_poll_counts_and_budget_failure() {
+        let mut core = core();
+        // The first true completes byte five, then each ",true" adds five.
+        // Polls on items 52 and 104 follow the root and container charges.
+        let id = core
+            .alloc_array_from_values(&vec![Value::Bool(true); 104])
+            .unwrap();
+        let value = Value::Object(id);
+        let before = core.instructions_executed;
+        core.config.instruction_budget = before + 3;
+        assert!(matches!(
+            core.try_fast_json_stringify_plain(&value),
+            Err(InterpreterError::BudgetExhausted { executed, budget })
+                if executed == before + 3 && budget == executed
+        ));
+        assert_accounted(&core);
+        core.config.instruction_budget += 4;
+        let expected = format!("[{}true]", "true,".repeat(103));
+        assert_eq!(
+            core.try_fast_json_stringify_plain(&value).unwrap(),
+            Some(Value::str(expected))
+        );
+        assert_eq!(core.instructions_executed, before + 7);
         assert_accounted(&core);
     }
 

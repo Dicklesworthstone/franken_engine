@@ -655,6 +655,18 @@ impl JsString {
         }
     }
 
+    /// Decode one Latin-1 character per byte. Every character is in the
+    /// BMP, so the input length is also the exact JavaScript length.
+    pub fn from_latin1_bytes(bytes: &[u8]) -> Self {
+        if bytes.is_empty() {
+            return Self::empty();
+        }
+        let text: String = bytes.iter().copied().map(char::from).collect();
+        Self {
+            utf8: Text::well_formed(Arc::from(text), bytes.len()),
+        }
+    }
+
     /// Construct a `JsString` from a string slice already known to be pure ASCII,
     /// skipping the redundant `is_ascii()` byte scan on hot ASCII string builders.
     #[inline]
@@ -673,12 +685,28 @@ impl JsString {
     /// that starts a character is one unit and a four-byte lead (a
     /// supplementary character) one more.
     fn well_formed(utf8: Arc<str>) -> Self {
+        const HIGH: u64 = 0x8080_8080_8080_8080;
         if utf8.is_ascii() {
             return Self {
                 utf8: Text::Ascii(utf8),
             };
         }
-        let utf16_len = utf8.bytes().fold(0, |count, byte| {
+        // Bit 7 counts every byte except 10xxxxxx. Bit 6 counts the
+        // second code unit of each 1111xxxx lead. We only inspect the
+        // high bit after shifting by at most three, so neighboring bytes
+        // cannot affect those tests, even across a word boundary. A
+        // scalar split across words is counted at its lead byte.
+        let (words, tail) = utf8.as_bytes().as_chunks::<8>();
+        let count = words.iter().fold(0usize, |count, &bytes| {
+            let word = u64::from_ne_bytes(bytes);
+            let high = word & HIGH;
+            let leads = high & (word << 1);
+            let continuations = high ^ leads;
+            let pairs = leads & (word << 2) & (word << 3);
+            let units = (HIGH ^ continuations) | (pairs >> 1);
+            count + units.count_ones() as usize
+        });
+        let utf16_len = tail.iter().fold(count, |count, &byte| {
             count + usize::from(byte & 0xC0 != 0x80) + usize::from(byte >= 0xF0)
         });
         Self {
@@ -1857,6 +1885,45 @@ mod tests {
         // The Deref'd str view projects to U+FFFD instead.
         let projected: Vec<u16> = str::encode_utf16(&s).collect();
         assert_eq!(projected, vec![0xFFFD]);
+    }
+
+    #[test]
+    fn utf16_len_tracks_all_scalar_widths_across_word_boundaries() {
+        let mut page = String::new();
+        let check = |page: &str| {
+            for prefix in 0..8 {
+                let text = format!("{}{page}", "x".repeat(prefix));
+                let value = JsString::from(text.as_str());
+                assert_eq!(value.utf16_len(), text.encode_utf16().count());
+                assert_eq!(value.as_str(), Some(text.as_str()));
+            }
+        };
+        for ch in (0..=0x10ffff).filter_map(char::from_u32) {
+            page.push(ch);
+            if page.len() >= 8192 {
+                check(&page);
+                page.clear();
+            }
+        }
+        check(&page);
+        for text in ["", "é", "π😺", "𝄞AB", "𐀀𝄞", "७€𐀀", "a\0λ🦀\u{fffd}"] {
+            check(text);
+        }
+    }
+
+    #[test]
+    fn latin1_bytes_preserve_each_value_and_its_utf16_position() {
+        let all: Vec<_> = (0..=u8::MAX).cycle().take(769).collect();
+        for len in [0, 1, 127, 128, 129, 255, 256, 511, 512, 769] {
+            let bytes = &all[..len];
+            let text = JsString::from_latin1_bytes(bytes);
+            assert_eq!(text.utf16_len(), len);
+            assert_eq!(text.is_ascii(), len <= 128);
+            assert_eq!(
+                text.code_units_vec(),
+                bytes.iter().copied().map(u16::from).collect::<Vec<_>>()
+            );
+        }
     }
 
     #[test]

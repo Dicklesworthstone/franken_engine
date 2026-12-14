@@ -6367,18 +6367,23 @@ impl InterpreterCore {
             });
         self.check_temporary_memory_budget(maximum_output)?;
 
+        // All of these decoders agree on pure ASCII. The safe UTF-8
+        // conversion borrows the input. Preserve the same memory
+        // admission even if we only need the final string allocation.
+        if matches!(encoding, "utf8" | "utf-8" | "ascii" | "latin1" | "binary")
+            && bytes.is_ascii()
+            && let Ok(text) = std::str::from_utf8(bytes)
+        {
+            return Ok(JsString::from_well_formed_ascii(text));
+        }
         match encoding {
-            "utf8" | "utf-8" => Ok(String::from_utf8_lossy(bytes).into_owned().into()),
+            "utf8" | "utf-8" => Ok(JsString::from(String::from_utf8_lossy(bytes).as_ref())),
             "ascii" => Ok(bytes
                 .iter()
                 .map(|byte| char::from(*byte & 0x7f))
                 .collect::<String>()
                 .into()),
-            "latin1" | "binary" => Ok(bytes
-                .iter()
-                .map(|byte| char::from(*byte))
-                .collect::<String>()
-                .into()),
+            "latin1" | "binary" => Ok(JsString::from_latin1_bytes(bytes)),
             "ucs2" | "ucs-2" | "utf16le" | "utf-16le" => {
                 let units = bytes
                     .as_chunks::<2>()

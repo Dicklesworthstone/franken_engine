@@ -2482,6 +2482,67 @@ struct CapabilityWitnessRevocationBinding {
     watches: [RevocationWatch; 2],
 }
 
+// Keep the finalized effects owned by the orchestrator until cell close
+// and evidence commit both succeed. Ordinary I/O already supplies a dense
+// transcript. Materializing both failure views on every successful file
+// read would copy the entire payload twice. An ordered journal, however,
+// can contain incomplete reservations and must keep its exact records.
+#[derive(Default)]
+enum RetainedHostEffects {
+    #[default]
+    Empty,
+    Ordered {
+        entries: Vec<HostEffectJournalEntry>,
+        records: Vec<HostEffectJournalAttemptRecord>,
+    },
+    Io {
+        transcript: Vec<(HostIoRequest, HostIoOutcome)>,
+        entries: OnceLock<Vec<HostEffectJournalEntry>>,
+        records: OnceLock<Vec<HostEffectJournalAttemptRecord>>,
+    },
+}
+
+impl RetainedHostEffects {
+    fn entries(&self) -> &[HostEffectJournalEntry] {
+        match self {
+            Self::Empty => &[],
+            Self::Ordered { entries, .. } => entries,
+            Self::Io {
+                transcript,
+                entries,
+                ..
+            } => entries.get_or_init(|| {
+                transcript
+                    .iter()
+                    .map(|(request, outcome)| HostEffectJournalEntry::HostIo {
+                        request: request.clone(),
+                        outcome: outcome.clone(),
+                    })
+                    .collect()
+            }),
+        }
+    }
+
+    fn records(&self) -> &[HostEffectJournalAttemptRecord] {
+        match self {
+            Self::Empty => &[],
+            Self::Ordered { records, .. } => records,
+            Self::Io { records, .. } => records.get_or_init(|| {
+                self.entries()
+                    .iter()
+                    .cloned()
+                    .enumerate()
+                    .map(|(index, entry)| HostEffectJournalAttemptRecord::Completed {
+                        sequence: u64::try_from(index)
+                            .expect("host-effect journal sequence must fit in u64"),
+                        entry,
+                    })
+                    .collect()
+            }),
+        }
+    }
+}
+
 pub struct ExecutionOrchestrator {
     config: OrchestratorConfig,
     /// Explicit lowering-time ambient grant for the submitted top-level unit.
@@ -2536,8 +2597,7 @@ pub struct ExecutionOrchestrator {
     /// An admitted process attempt supplies its own execution-wide journal.
     host_io_journal: Option<Arc<InMemoryHostEffectJournal>>,
     process_spawn_attempt: Option<InstalledProcessSpawnAttempt>,
-    last_failed_host_effect_journal: Vec<HostEffectJournalEntry>,
-    last_failed_host_effect_journal_records: Vec<HostEffectJournalAttemptRecord>,
+    retained_host_effects: RetainedHostEffects,
     /// Trace of the most recent execution attempt that returned an error, bound
     /// as soon as the attempt's identifiers exist. A product caller labelling
     /// the retained failure journal must use the same trace the successful path
@@ -2928,8 +2988,7 @@ impl ExecutionOrchestrator {
             host_io_recorder: None,
             host_io_journal: None,
             process_spawn_attempt: None,
-            last_failed_host_effect_journal: Vec::new(),
-            last_failed_host_effect_journal_records: Vec::new(),
+            retained_host_effects: RetainedHostEffects::Empty,
             last_failed_trace_id: None,
             last_failed_console_output: Arc::default(),
             failed_execution_capture: Arc::default(),
@@ -4298,7 +4357,7 @@ impl ExecutionOrchestrator {
     /// of losing the evidence prefix when JavaScript execution aborts.
     #[must_use]
     pub fn last_failed_host_effect_journal(&self) -> &[HostEffectJournalEntry] {
-        &self.last_failed_host_effect_journal
+        self.retained_host_effects.entries()
     }
 
     /// Total journal state for the most recent failed attempt. Unlike the
@@ -4306,7 +4365,7 @@ impl ExecutionOrchestrator {
     /// positions and later completed crossings with absolute sequence numbers.
     #[must_use]
     pub fn last_failed_host_effect_journal_records(&self) -> &[HostEffectJournalAttemptRecord] {
-        &self.last_failed_host_effect_journal_records
+        self.retained_host_effects.records()
     }
 
     /// Trace identifier of the most recent execution attempt that returned an
@@ -4857,8 +4916,7 @@ impl ExecutionOrchestrator {
         // the authority and reuse it for a later, unrelated package.
         let process_spawn_attempt = self.process_spawn_attempt.clone();
         self.module_source_integrity = self.module_source_integrity.new_attempt();
-        self.last_failed_host_effect_journal.clear();
-        self.last_failed_host_effect_journal_records.clear();
+        self.retained_host_effects = RetainedHostEffects::Empty;
         self.last_cx_effect_receipts.clear();
         self.last_failed_trace_id = None;
         self.failed_execution_capture = Arc::default();
@@ -5180,8 +5238,10 @@ impl ExecutionOrchestrator {
                 match journal.finish_execution() {
                     Ok(entries) => entries,
                     Err(error) => {
-                        self.last_failed_host_effect_journal = journal.attempt_entries();
-                        self.last_failed_host_effect_journal_records = journal.attempt_records();
+                        self.retained_host_effects = RetainedHostEffects::Ordered {
+                            entries: journal.attempt_entries(),
+                            records: journal.attempt_records(),
+                        };
                         let finish_error =
                             OrchestratorError::Interpreter(InterpreterError::InternalError {
                                 details: format!(
@@ -5202,7 +5262,7 @@ impl ExecutionOrchestrator {
             } else {
                 Vec::new()
             };
-            let host_effect_transcript = if host_effect_journal.is_some() {
+            let mut host_effect_transcript = if host_effect_journal.is_some() {
                 host_effect_journal_entries
                     .iter()
                     .filter_map(|entry| match entry {
@@ -5243,39 +5303,23 @@ impl ExecutionOrchestrator {
             } else {
                 Vec::new()
             };
-            // Retain the finalized prefix until the *entire* orchestration path
-            // succeeds. Any later cancellation, evidence, or containment failure
-            // must not erase already-performed effects from product receipts.
-            //
-            // Legacy recorder installations have no journal entries. Preserve
-            // their transcript too, so failure receipts retain every completed
-            // or denied crossing regardless of which effect source was installed.
-            self.last_failed_host_effect_journal = if host_effect_journal.is_some() {
-                host_effect_journal_entries.clone()
+            // Hold the authoritative source through all remaining fallible
+            // phases. The separate I/O projection of a joint journal can
+            // already go into the pending result.
+            self.retained_host_effects = if let Some(journal) = host_effect_journal.as_deref() {
+                RetainedHostEffects::Ordered {
+                    entries: host_effect_journal_entries,
+                    records: journal.attempt_records(),
+                }
+            } else if host_effect_transcript.is_empty() {
+                RetainedHostEffects::Empty
             } else {
-                host_effect_transcript
-                    .iter()
-                    .map(|(request, outcome)| HostEffectJournalEntry::HostIo {
-                        request: request.clone(),
-                        outcome: outcome.clone(),
-                    })
-                    .collect()
+                RetainedHostEffects::Io {
+                    transcript: std::mem::take(&mut host_effect_transcript),
+                    entries: OnceLock::new(),
+                    records: OnceLock::new(),
+                }
             };
-            self.last_failed_host_effect_journal_records =
-                if let Some(journal) = host_effect_journal.as_deref() {
-                    journal.attempt_records()
-                } else {
-                    self.last_failed_host_effect_journal
-                        .iter()
-                        .cloned()
-                        .enumerate()
-                        .map(|(index, entry)| HostEffectJournalAttemptRecord::Completed {
-                            sequence: u64::try_from(index)
-                                .expect("host-effect journal sequence must fit in u64"),
-                            entry,
-                        })
-                        .collect()
-                };
             // Resolver replay is an input boundary just like host I/O.
             // A caught mismatch or an unconsumed tail must prevent both a
             // success receipt and certification of a matching failure prefix.
@@ -5343,9 +5387,12 @@ impl ExecutionOrchestrator {
                     let host_effects_recorded = self.host_io.is_none()
                         || self.host_io_recorder.is_some()
                         || host_effect_journal.is_some();
-                    let has_process_effect = host_effect_journal_entries
-                        .iter()
-                        .any(|entry| matches!(entry, HostEffectJournalEntry::ProcessSpawn { .. }));
+                    let has_process_effect = matches!(
+                        &self.retained_host_effects,
+                        RetainedHostEffects::Ordered { entries, .. } if entries
+                            .iter()
+                            .any(|entry| matches!(entry, HostEffectJournalEntry::ProcessSpawn { .. }))
+                    );
                     if host_effects_recorded
                         && !has_process_effect
                         && module_inputs_recorded
@@ -5362,7 +5409,10 @@ impl ExecutionOrchestrator {
                             console_output: capture.console_output,
                             dropped_console_entries: capture.dropped_console_entries,
                             randomness_transcript: capture.randomness_transcript,
-                            host_effect_transcript,
+                            host_effect_transcript: match &self.retained_host_effects {
+                                RetainedHostEffects::Io { transcript, .. } => transcript.clone(),
+                                _ => host_effect_transcript,
+                            },
                             imported_module_hashes,
                             delivered_modules,
                         };
@@ -5607,7 +5657,7 @@ impl ExecutionOrchestrator {
                 finalize_result: None,
                 cell_execution_transcript: None,
                 host_effect_transcript,
-                host_effect_journal: host_effect_journal_entries,
+                host_effect_journal: Vec::new(),
                 cx_effect_receipts: Vec::new(),
                 imported_module_hashes,
                 nondeterminism_trace: exec_result.nondeterminism_trace.clone(),
@@ -5733,8 +5783,15 @@ impl ExecutionOrchestrator {
                     self.adaptive_router_fallback_reason = staged.fallback_reason;
                 }
                 self.execution_counter = self.execution_counter.saturating_add(1);
-                self.last_failed_host_effect_journal.clear();
-                self.last_failed_host_effect_journal_records.clear();
+                match std::mem::take(&mut self.retained_host_effects) {
+                    RetainedHostEffects::Io { transcript, .. } => {
+                        result.host_effect_transcript = transcript;
+                    }
+                    RetainedHostEffects::Ordered { entries, .. } => {
+                        result.host_effect_journal = entries;
+                    }
+                    RetainedHostEffects::Empty => {}
+                }
                 self.last_failed_trace_id = None;
                 Ok(result)
             }
@@ -9576,6 +9633,104 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn retained_host_effects_keep_late_cancellation_and_reset_after_success() {
+        use frankenengine_extension_host::host_io::{
+            HostIoResponse, InMemoryHostIoTranscript, SandboxedHostIo,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let first = vec![b'a'; 65_537];
+        let next = b"second";
+        let file = root.path().join("input.txt");
+        let mut package = package_with_source("require('fs').readFileSync('input.txt', 'utf8');");
+        package.capabilities.push("fs_read".to_string());
+        for ordered in [false, true] {
+            std::fs::write(&file, &first).unwrap();
+            let provider = Arc::new(SandboxedHostIo::with_root(root.path()).unwrap());
+            let mut orch = ExecutionOrchestrator::with_defaults();
+            if ordered {
+                orch.set_host_io_with_journal(
+                    provider,
+                    Arc::new(InMemoryHostEffectJournal::recording()),
+                );
+            } else {
+                orch.set_host_io(
+                    provider,
+                    Some(Arc::new(InMemoryHostIoTranscript::recording())),
+                );
+            }
+            orch.set_cancellation_token(CancellationToken::new());
+            orch.cancel_after_execution_override = true;
+            let error = orch
+                .execute(&package)
+                .expect_err("post-dispatch cancellation");
+            assert!(matches!(
+                error.primary_error(),
+                OrchestratorError::Interpreter(InterpreterError::Cancelled)
+            ));
+            assert!(orch.last_failed_trace_id().is_some());
+            if !ordered {
+                let RetainedHostEffects::Io {
+                    entries, records, ..
+                } = &orch.retained_host_effects
+                else {
+                    panic!("expected the original I/O transcript");
+                };
+                assert!(entries.get().is_none() && records.get().is_none());
+            }
+            // Harvest records first, after the live bytes have changed.
+            std::fs::write(&file, next).unwrap();
+            let expected = HostEffectJournalEntry::HostIo {
+                request: HostIoRequest::FsRead {
+                    path: "input.txt".into(),
+                },
+                outcome: Ok(HostIoResponse::FsRead {
+                    bytes: first.clone(),
+                }),
+            };
+            assert_eq!(
+                orch.last_failed_host_effect_journal_records(),
+                &[HostEffectJournalAttemptRecord::Completed {
+                    sequence: 0,
+                    entry: expected.clone(),
+                }]
+            );
+            assert_eq!(orch.last_failed_host_effect_journal(), &[expected]);
+            orch.set_cancellation_token(CancellationToken::new());
+            let result = orch
+                .execute(&package)
+                .expect("next attempt reads fresh bytes");
+            let expected: (HostIoRequest, HostIoOutcome) = (
+                HostIoRequest::FsRead {
+                    path: "input.txt".into(),
+                },
+                Ok(HostIoResponse::FsRead {
+                    bytes: next.to_vec(),
+                }),
+            );
+            assert_eq!(
+                result.host_effect_transcript,
+                std::slice::from_ref(&expected)
+            );
+            if ordered {
+                assert_eq!(
+                    result.host_effect_journal,
+                    [HostEffectJournalEntry::HostIo {
+                        request: expected.0,
+                        outcome: expected.1,
+                    }]
+                );
+            } else {
+                assert!(result.host_effect_journal.is_empty());
+            }
+            assert!(orch.last_failed_host_effect_journal().is_empty());
+            assert!(orch.last_failed_host_effect_journal_records().is_empty());
+            assert!(orch.last_failed_trace_id().is_none());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn failed_execution_replay_preserves_quota_denial_without_live_redispatch() {
         use frankenengine_extension_host::host_io::budget::{
             BudgetedHostIo, HostIoBudgetLimits, HostIoWorkBudget,
@@ -10344,12 +10499,13 @@ mod tests {
                     reason: "previous-attempt".to_string(),
                 }),
             };
-            orchestrator.last_failed_host_effect_journal = vec![previous_effect.clone()];
-            orchestrator.last_failed_host_effect_journal_records =
-                vec![HostEffectJournalAttemptRecord::Completed {
+            orchestrator.retained_host_effects = RetainedHostEffects::Ordered {
+                entries: vec![previous_effect.clone()],
+                records: vec![HostEffectJournalAttemptRecord::Completed {
                     sequence: 0,
                     entry: previous_effect,
-                }];
+                }],
+            };
             let attempts = orchestrator.attempt_counter;
             let executions = orchestrator.execution_count();
             let authority = authority_for_attempt_test();

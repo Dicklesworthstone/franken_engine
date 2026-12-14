@@ -10546,6 +10546,46 @@ fn decode_fs_read_result_preserves_exact_utf16_code_units() {
 }
 
 #[test]
+fn decode_fs_read_result_preserves_binary_and_malformed_text_boundaries() {
+    let mut core = test_interpreter();
+    let latin: Vec<u8> = (0..=u8::MAX).cycle().take(769).collect();
+    let ascii: Vec<u8> = (0..=127).cycle().take(769).collect();
+    for bytes in [
+        &b""[..],
+        ascii.as_slice(),
+        latin.as_slice(),
+        b"0123456\xf0\x9d\x84\x9e\xe2\x82",
+        b"\xef\xbb\xbf\xc0\x80\xed\xa0\x80\xf4\x90\x80\x80",
+    ] {
+        for encoding in ["utf8", "UTF-8", "ascii", "binary", "latin1"] {
+            let expected: Vec<u16> = match encoding {
+                "ascii" => bytes.iter().map(|b| u16::from(b & 0x7f)).collect(),
+                "binary" | "latin1" => bytes.iter().copied().map(u16::from).collect(),
+                _ => String::from_utf8_lossy(bytes).encode_utf16().collect(),
+            };
+            let Value::Str(value) = core.decode_fs_read_result(bytes, Some(encoding)).unwrap()
+            else {
+                panic!("{encoding} must decode text");
+            };
+            assert_eq!(value.utf16_len(), expected.len(), "{encoding}");
+            assert_eq!(value.code_units_vec(), expected, "{encoding}");
+        }
+    }
+
+    core.sync_estimated_memory_bytes().unwrap();
+    let before = core.estimated_memory_bytes();
+    core.config.max_total_memory_bytes =
+        before + MEMORY_ESTIMATE_STRING_BASE_BYTES + 3 * u64::try_from(ascii.len()).unwrap() - 1;
+    assert!(matches!(
+        core.decode_fs_read_result(&ascii, Some("utf8")),
+        Err(InterpreterError::MemoryBudgetExceeded { .. })
+    ));
+    core.config.max_total_memory_bytes += 1;
+    let admitted = core.decode_fs_read_result(&ascii, Some("utf8")).unwrap();
+    assert_eq!(admitted, Value::str(std::str::from_utf8(&ascii).unwrap()));
+}
+
+#[test]
 fn decode_fs_read_result_admits_string_memory_before_decoding() {
     for encoding in [
         "utf8",

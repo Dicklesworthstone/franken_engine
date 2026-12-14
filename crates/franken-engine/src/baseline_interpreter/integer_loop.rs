@@ -796,7 +796,7 @@ mod tests {
                 instruction(Op::JumpIf, 0, 3, 0),
             ];
             let induction =
-                Induction::recognize(&regs, ops[4], ops[5], ops[6], BODY_FIRST).unwrap();
+                Induction::recognize(&regs, &ops[..4], ops[4], ops[5], ops[6], BODY_FIRST).unwrap();
             let mut values = [0; WINDOW];
             values[..8].copy_from_slice(&[seed, start, end, 0, 11, 0, 0, modulus]);
             let proof = Reduction::prove(&ops[..4], induction, &values, 1, count).unwrap();
@@ -859,7 +859,7 @@ mod tests {
                 .map(Value::Int)
                 .collect::<Vec<_>>();
             let induction =
-                Induction::recognize(&regs, ops[4], ops[5], ops[6], BODY_FIRST).unwrap();
+                Induction::recognize(&regs, &ops[..4], ops[4], ops[5], ops[6], BODY_FIRST).unwrap();
             let proof = Reduction::prove(&ops[..4], induction, &values, 1, count).unwrap();
             assert_eq!(proof.factor, factor);
             assert_eq!(proof.after(seed, 0), Some(seed));
@@ -900,7 +900,8 @@ mod tests {
             instruction(Op::JumpIf, 0, 3, 0),
         ];
         let induction =
-            Induction::recognize(&registers(), ops[3], ops[4], ops[5], BODY_FIRST).unwrap();
+            Induction::recognize(&registers(), &ops[..3], ops[3], ops[4], ops[5], BODY_FIRST)
+                .unwrap();
         for (seed, factor, modulus) in [
             (-1, 7, 73),
             (9, -1, 73),

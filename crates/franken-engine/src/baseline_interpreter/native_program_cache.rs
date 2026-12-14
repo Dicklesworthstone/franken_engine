@@ -8,9 +8,9 @@
 //! tampered/corrupt disk envelope, disabled cache, or oversized program falls
 //! back cleanly to normal lowering.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -20,16 +20,17 @@ use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use super::Ir0Module;
 use super::{InterpreterCore, Ir3Module, Label, LoweringContext, NativeBuiltinModule};
+use crate::ast::FunctionSourceText;
 use crate::hash_tiers::ContentHash;
-use crate::ir_contract::{Ir3InstructionLocation, IrSchemaVersion};
+use crate::ir_contract::{Ir3Instruction, Ir3InstructionLocation, IrSchemaVersion, RegRange};
 use crate::js_string::JsString;
 
 const MAX_ENTRIES: usize = 32;
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_PERSISTED_FILE_BYTES: u64 = 32 * 1024 * 1024;
-const PERSISTENT_FRAME_MAGIC: &[u8; 12] = b"FRKNCIR3\x01\x00\x00\x00";
+const PERSISTENT_FRAME_MAGIC: &[u8; 12] = b"FRKNCIR3\x02\x00\x00\x00";
 const PERSISTENT_HEADER_LEN: usize = 12 + 32 + 32 + 8;
-const PERSISTENT_CACHE_SCHEMA_VERSION: &str = "franken-engine.native-ir3-cache.v1";
+const PERSISTENT_CACHE_SCHEMA_VERSION: &str = "franken-engine.native-ir3-cache.v2";
 
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -151,12 +152,160 @@ pub(super) struct CompiledNativeProgram {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PersistedNativeProgramPayload {
     module: Ir3Module,
+    instruction_count: u32,
+    source_owners: Vec<String>,
+    source_ranges: Vec<[u32; 4]>,
+    // The logical charge includes unused Vec capacity as well as payloads.
+    capacities: [u32; 5],
+    retained_bytes: u64,
     instruction_locations: Vec<[u32; 4]>,
     flow_ceiling: Label,
     static_bounded_ceiling: Option<Label>,
     cjs_scan_summary: CjsExportScanSummary,
+}
+
+// Only the private cache uses this encoding. The public IR, canonical hash
+// and replay formats are unchanged. Fixed fields are little-endian and
+// unaligned. Complex or newly added instruction variants use the ordinary
+// serde representation in the metadata, with a zero byte in the stream.
+trait CacheOperand: Sized {
+    fn append(self, bytes: &mut Vec<u8>);
+    fn read_from(bytes: &mut &[u8]) -> Option<Self>;
+}
+
+macro_rules! integer_operands {
+    ($($ty:ty),+) => {$(
+        impl CacheOperand for $ty {
+            fn append(self, bytes: &mut Vec<u8>) {
+                bytes.extend_from_slice(&self.to_le_bytes());
+            }
+
+            fn read_from(bytes: &mut &[u8]) -> Option<Self> {
+                let (head, rest) = bytes.split_first_chunk()?;
+                *bytes = rest;
+                Some(Self::from_le_bytes(*head))
+            }
+        }
+    )+};
+}
+
+integer_operands!(u8, u32, i64, u64);
+
+impl CacheOperand for bool {
+    fn append(self, bytes: &mut Vec<u8>) {
+        bytes.push(u8::from(self));
+    }
+
+    fn read_from(bytes: &mut &[u8]) -> Option<Self> {
+        match u8::read_from(bytes)? {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
+    }
+}
+
+impl CacheOperand for RegRange {
+    fn append(self, bytes: &mut Vec<u8>) {
+        self.start.append(bytes);
+        self.count.append(bytes);
+    }
+
+    fn read_from(bytes: &mut &[u8]) -> Option<Self> {
+        Some(Self {
+            start: u32::read_from(bytes)?,
+            count: u32::read_from(bytes)?,
+        })
+    }
+}
+
+// One table defines both directions. No enum layout, host pointer width or
+// compile-time discriminant is part of the frame. Renumbering needs a new key.
+macro_rules! fixed_instructions {
+    ($($tag:literal => $kind:ident { $($field:ident),* }),+ $(,)?) => {
+        fn append_instruction(bytes: &mut Vec<u8>, op: &Ir3Instruction) -> bool {
+            match op {
+                $(Ir3Instruction::$kind { $($field),* } => {
+                    bytes.push($tag);
+                    $($field.append(bytes);)*
+                    true
+                },)+
+                _ => {
+                    bytes.push(0);
+                    false
+                }
+            }
+        }
+
+        fn read_instruction(
+            bytes: &mut &[u8],
+            other: &mut impl Iterator<Item = Ir3Instruction>,
+        ) -> Option<Ir3Instruction> {
+            match u8::read_from(bytes)? {
+                0 => other.next(),
+                $($tag => Some(Ir3Instruction::$kind {
+                    $($field: CacheOperand::read_from(bytes)?),*
+                }),)+
+                _ => None,
+            }
+        }
+    };
+}
+
+fixed_instructions! {
+    1 => LoadScoped { dst, name_pool_index },
+    2 => GetPropertyStatic { obj, key_pool_index, dst },
+    3 => Move { dst, src },
+    4 => LoadStr { dst, pool_index },
+    5 => Call { callee, args, dst },
+    6 => DeclareBinding { name_pool_index, kind },
+    7 => JumpIf { cond, target },
+    8 => InitBinding { name_pool_index, src },
+    9 => CreateClosure { dst, function_index, capture_count },
+    10 => LoadInt { dst, value },
+    11 => StoreScoped { src, name_pool_index },
+    12 => JumpIfNot { cond, target },
+    13 => Jump { target },
+    14 => CreateDataProperty { obj, key, val },
+    15 => SetPropertyStatic { obj, key_pool_index, val },
+    16 => Return { value },
+    17 => LoadBool { dst, value },
+    18 => ReturnUndefined {},
+    19 => LoadUndefined { dst },
+    20 => StrictNotEq { dst, lhs, rhs },
+    21 => StrictEq { dst, lhs, rhs },
+    22 => CallMethod { receiver, callee, args, dst },
+    23 => PushScope {},
+    24 => LoadThis { dst },
+    25 => PopScope {},
+    26 => GetProperty { obj, key, dst },
+    27 => SetProperty { obj, key, val },
+    28 => NewObject { dst },
+    29 => LoadNull { dst },
+    30 => NewArray { dst },
+    31 => ArrayPush { array, element },
+    32 => Add { dst, lhs, rhs },
+    33 => Sub { dst, lhs, rhs },
+    34 => Mul { dst, lhs, rhs },
+    35 => Div { dst, lhs, rhs },
+    36 => Mod { dst, lhs, rhs },
+    37 => Lt { dst, lhs, rhs },
+    38 => Lte { dst, lhs, rhs },
+    39 => Gt { dst, lhs, rhs },
+    40 => Gte { dst, lhs, rhs },
+    41 => LoadName { dst, name_pool_index, allow_missing },
+    42 => LoadFloat { dst, bits },
+    43 => LogicalNot { dst, src },
+    44 => TypeOf { dst, src },
+    45 => Halt {},
+    46 => Throw { value },
+    47 => EndTry {},
+    48 => JumpIfNullish { cond, target },
+    49 => PushCapture { name_pool_index },
+    50 => CreateArrowClosure { dst, function_index, capture_count },
 }
 
 struct Entry {
@@ -250,7 +399,7 @@ fn resolve_persistent_cache_dir() -> Option<PathBuf> {
         return Some(
             PathBuf::from(xdg)
                 .join("franken_engine")
-                .join("native_ir3_v1"),
+                .join("native_ir3_v2"),
         );
     }
     let home = std::env::var_os("HOME")?;
@@ -261,7 +410,7 @@ fn resolve_persistent_cache_dir() -> Option<PathBuf> {
         PathBuf::from(home)
             .join(".cache")
             .join("franken_engine")
-            .join("native_ir3_v1"),
+            .join("native_ir3_v2"),
     )
 }
 
@@ -269,39 +418,141 @@ fn cache_entry_path(dir: &Path, key_hash: &ContentHash) -> PathBuf {
     dir.join(format!("{}.frkncir3", key_hash.to_hex()))
 }
 
-fn load_from_disk_in_dir(
-    dir: &Path,
-    key: &NativeProgramKey,
-    exe_fingerprint: &ContentHash,
-) -> Option<CompiledNativeProgram> {
-    let key_hash = key.persistent_key_hash(exe_fingerprint);
-    let path = cache_entry_path(dir, &key_hash);
-    let meta = fs::metadata(&path).ok()?;
-    if !meta.is_file() || meta.len() > MAX_PERSISTED_FILE_BYTES {
+fn encode_payload(program: &CompiledNativeProgram) -> Option<Vec<u8>> {
+    let original = &program.module;
+    let retained_bytes = InterpreterCore::retained_module_program_bytes(original, "");
+    if retained_bytes > MAX_BYTES {
         return None;
     }
-    let bytes = fs::read(&path).ok()?;
-    if bytes.len() < PERSISTENT_HEADER_LEN || &bytes[..12] != PERSISTENT_FRAME_MAGIC {
+    let capacities = [
+        original.instructions.capacity().try_into().ok()?,
+        original.constant_pool.capacity().try_into().ok()?,
+        original.function_table.capacity().try_into().ok()?,
+        original.required_capabilities.capacity().try_into().ok()?,
+        original
+            .specialization
+            .as_ref()
+            .map_or(0, |s| s.proof_input_ids.capacity())
+            .try_into()
+            .ok()?,
+    ];
+    let mut payload = vec![0; 4];
+    let mut module = (**original).clone();
+    module
+        .instructions
+        .retain(|op| !append_instruction(&mut payload, op));
+    let stream_len = u32::try_from(payload.len() - 4).ok()?;
+    payload[..4].copy_from_slice(&stream_len.to_le_bytes());
+
+    // Number owners by first occurrence in function-index order. The pointer
+    // serves only as an identity check while the original Arcs are live. Two
+    // different allocations with equal text must still be charged separately.
+    let mut owners = BTreeMap::new();
+    let mut source_owners = Vec::new();
+    let mut source_ranges = Vec::with_capacity(module.function_sources.len());
+    for (&index, source) in &module.function_sources {
+        let (owner, range) = source.backing_range();
+        let owner_id = *owners.entry(owner.as_ptr()).or_insert_with(|| {
+            source_owners.push(owner.to_owned());
+            source_owners.len() - 1
+        });
+        source_ranges.push([
+            index,
+            owner_id.try_into().ok()?,
+            range.start.try_into().ok()?,
+            range.end.try_into().ok()?,
+        ]);
+    }
+    module.function_sources.clear();
+    let instruction_locations = module
+        .instruction_locations
+        .drain(..)
+        .map(|loc| {
+            [
+                loc.instruction_start,
+                loc.instruction_end,
+                loc.line,
+                loc.column,
+            ]
+        })
+        .collect();
+    let metadata = PersistedNativeProgramPayload {
+        module,
+        instruction_count: original.instructions.len().try_into().ok()?,
+        source_owners,
+        source_ranges,
+        capacities,
+        retained_bytes,
+        instruction_locations,
+        flow_ceiling: program.flow_ceiling.clone(),
+        static_bounded_ceiling: program.static_bounded_ceiling.clone(),
+        cjs_scan_summary: program.cjs_scan_summary.clone(),
+    };
+    serde_json::to_writer(&mut payload, &metadata).ok()?;
+    Some(payload)
+}
+
+// Bound all requested allocations together before accepting their sizes. The
+// caller checks the *entire* reconstructed program charge again before reuse.
+fn restore_capacity<T>(items: &mut Vec<T>, target: u32, available: &mut u64) -> Option<()> {
+    let target = usize::try_from(target).ok()?;
+    let additional = target.checked_sub(items.len())?;
+    let bytes = target.checked_mul(std::mem::size_of::<T>())?;
+    *available = available.checked_sub(bytes as u64)?;
+    if items.capacity() > target {
+        *items = std::mem::take(items).into_boxed_slice().into_vec();
+    }
+    items.try_reserve_exact(additional).ok()?;
+    (items.capacity() == target).then_some(())
+}
+
+fn decode_payload(mut payload: &[u8]) -> Option<CompiledNativeProgram> {
+    let stream_len = usize::try_from(u32::read_from(&mut payload)?).ok()?;
+    let (mut stream, metadata) = payload.split_at_checked(stream_len)?;
+    let persisted: PersistedNativeProgramPayload = serde_json::from_slice(metadata).ok()?;
+    let mut module = persisted.module;
+    let count = usize::try_from(persisted.instruction_count).ok()?;
+    if module.header.schema_version != IrSchemaVersion::CURRENT
+        || !module.function_sources.is_empty()
+        || persisted.retained_bytes > MAX_BYTES
+        || persisted.instruction_count > persisted.capacities[0]
+        || count > stream.len()
+        || module.instructions.len() > count
+    {
         return None;
     }
-    let stored_key_hash = &bytes[12..44];
-    if stored_key_hash != key_hash.as_bytes() {
+    let [ops, strings, functions, caps, proofs] = persisted.capacities;
+    let mut available = persisted.retained_bytes;
+    let mut other = std::mem::take(&mut module.instructions).into_iter();
+    restore_capacity(&mut module.instructions, ops, &mut available)?;
+    restore_capacity(&mut module.constant_pool, strings, &mut available)?;
+    restore_capacity(&mut module.function_table, functions, &mut available)?;
+    restore_capacity(&mut module.required_capabilities, caps, &mut available)?;
+    if let Some(linkage) = &mut module.specialization {
+        restore_capacity(&mut linkage.proof_input_ids, proofs, &mut available)?;
+    } else if proofs != 0 {
         return None;
     }
-    let stored_payload_sha = &bytes[44..76];
-    let payload_len = u64::from_le_bytes(bytes[76..84].try_into().ok()?) as usize;
-    let payload = &bytes[84..];
-    if payload.len() != payload_len {
+    for _ in 0..count {
+        module
+            .instructions
+            .push(read_instruction(&mut stream, &mut other)?);
+    }
+    if !stream.is_empty() || other.next().is_some() {
         return None;
     }
-    if ContentHash::compute(payload).as_bytes() != stored_payload_sha {
-        return None;
+    let owners: Vec<Arc<str>> = persisted.source_owners.into_iter().map(Arc::from).collect();
+    for [index, owner, start, end] in persisted.source_ranges {
+        let source = FunctionSourceText::new(
+            owners.get(owner as usize)?.clone(),
+            start as usize,
+            end as usize,
+        )?;
+        if module.function_sources.insert(index, source).is_some() {
+            return None;
+        }
     }
-    let mut persisted: PersistedNativeProgramPayload = serde_json::from_slice(payload).ok()?;
-    if persisted.module.header.schema_version != IrSchemaVersion::CURRENT {
-        return None;
-    }
-    persisted.module.instruction_locations = persisted
+    module.instruction_locations = persisted
         .instruction_locations
         .into_iter()
         .map(
@@ -313,12 +564,75 @@ fn load_from_disk_in_dir(
             },
         )
         .collect();
+    if InterpreterCore::retained_module_program_bytes(&module, "") != persisted.retained_bytes {
+        return None;
+    }
     Some(CompiledNativeProgram {
-        module: Arc::new(persisted.module),
+        module: Arc::new(module),
         flow_ceiling: persisted.flow_ceiling,
         static_bounded_ceiling: persisted.static_bounded_ceiling,
         cjs_scan_summary: persisted.cjs_scan_summary,
     })
+}
+
+fn load_from_disk_in_dir(
+    dir: &Path,
+    key: &NativeProgramKey,
+    exe_fingerprint: &ContentHash,
+) -> Option<CompiledNativeProgram> {
+    let key_hash = key.persistent_key_hash(exe_fingerprint);
+    let path = cache_entry_path(dir, &key_hash);
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{Mode, OFlags, open};
+        fs::File::from(
+            open(
+                &path,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .ok()?,
+        )
+    };
+    #[cfg(not(unix))]
+    let file = fs::File::open(&path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_PERSISTED_FILE_BYTES {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.uid() != rustix::process::geteuid().as_raw()
+            || meta.mode() & 0o077 != 0
+            || meta.nlink() != 1
+        {
+            return None;
+        }
+    }
+    let mut bytes = vec![0; usize::try_from(meta.len()).ok()?];
+    let mut reader = file;
+    reader.read_exact(&mut bytes).ok()?;
+    if reader.read(&mut [0]).ok()? != 0 {
+        return None;
+    }
+    if bytes.len() < PERSISTENT_HEADER_LEN || &bytes[..12] != PERSISTENT_FRAME_MAGIC {
+        return None;
+    }
+    let stored_key_hash = &bytes[12..44];
+    if stored_key_hash != key_hash.as_bytes() {
+        return None;
+    }
+    let stored_payload_sha = &bytes[44..76];
+    let payload_len = usize::try_from(u64::from_le_bytes(bytes[76..84].try_into().ok()?)).ok()?;
+    let payload = &bytes[84..];
+    if payload.len() != payload_len {
+        return None;
+    }
+    if ContentHash::compute(payload).as_bytes() != stored_payload_sha {
+        return None;
+    }
+    decode_payload(payload)
 }
 
 fn store_to_disk_in_dir(
@@ -335,27 +649,7 @@ fn store_to_disk_in_dir(
     if final_path.is_file() {
         return;
     }
-    let instruction_locations = program
-        .module
-        .instruction_locations
-        .iter()
-        .map(|loc| {
-            [
-                loc.instruction_start,
-                loc.instruction_end,
-                loc.line,
-                loc.column,
-            ]
-        })
-        .collect();
-    let persisted = PersistedNativeProgramPayload {
-        module: (*program.module).clone(),
-        instruction_locations,
-        flow_ceiling: program.flow_ceiling.clone(),
-        static_bounded_ceiling: program.static_bounded_ceiling.clone(),
-        cjs_scan_summary: program.cjs_scan_summary.clone(),
-    };
-    let Ok(payload) = serde_json::to_vec(&persisted) else {
+    let Some(payload) = encode_payload(program) else {
         return;
     };
     if (PERSISTENT_HEADER_LEN + payload.len()) as u64 > MAX_PERSISTED_FILE_BYTES {
@@ -647,6 +941,147 @@ mod tests {
     }
 
     #[test]
+    fn packed_ops_preserve_field_order_exact_bits_and_uncommon_operands() {
+        let mut compiled = program();
+        let module = Arc::make_mut(&mut compiled.module);
+        module.instructions = vec![
+            Ir3Instruction::LoadBool {
+                dst: 7,
+                value: true,
+            },
+            Ir3Instruction::LoadBigInt {
+                dst: 8,
+                value: "-19999999999999999999".into(),
+            },
+            Ir3Instruction::LoadFloat {
+                dst: 9,
+                bits: (-0.0f64).to_bits(),
+            },
+            Ir3Instruction::LoadFloat {
+                dst: 10,
+                bits: 0x7ff8_0000_0000_0342,
+            },
+            Ir3Instruction::CallMethod {
+                receiver: 31,
+                callee: 5,
+                args: RegRange {
+                    start: 17,
+                    count: 2,
+                },
+                dst: 19,
+            },
+            Ir3Instruction::LoadInt {
+                dst: u32::MAX,
+                value: i64::MIN,
+            },
+            Ir3Instruction::BeginTry {
+                catch_target: 11,
+                finally_target: Some(12),
+            },
+            Ir3Instruction::JumpIfNot { cond: 9, target: 8 },
+            Ir3Instruction::ReturnUndefined,
+        ];
+        let payload = encode_payload(&compiled).unwrap();
+        // Little-endian LoadBool, the metadata marker, then LoadFloat.
+        assert_eq!(&payload[4..12], &[17, 7, 0, 0, 0, 1, 0, 42]);
+        let decoded = decode_payload(&payload).unwrap();
+        assert_eq!(decoded.module.instructions, compiled.module.instructions);
+        assert_eq!(
+            decoded.module.content_hash(),
+            compiled.module.content_hash()
+        );
+
+        for offset in 0..payload.len() {
+            assert!(decode_payload(&payload[..offset]).is_none(), "{offset}");
+        }
+        for (index, invalid) in [(4, 255), (9, 2), (10, 18)] {
+            let mut corrupted = payload.clone();
+            corrupted[index] = invalid;
+            assert!(decode_payload(&corrupted).is_none());
+        }
+    }
+
+    #[test]
+    fn packed_metadata_preserves_distinct_source_owners_ranges_and_memory_admission() {
+        let mut compiled = program();
+        let module = Arc::make_mut(&mut compiled.module);
+        module.instructions.reserve_exact(53);
+        module.instructions.push(Ir3Instruction::Halt);
+        module.constant_pool.reserve_exact(29);
+        module.constant_pool.push(JsString::from("text"));
+        module.required_capabilities.reserve_exact(11);
+        module.function_table.reserve_exact(17);
+        let text = "π outer() { function inner() {} }";
+        let owner: Arc<str> = Arc::from(text);
+        let inner = text.find("function").unwrap();
+        module.function_sources.insert(
+            1,
+            FunctionSourceText::new(owner.clone(), 0, text.len()).unwrap(),
+        );
+        module.function_sources.insert(
+            2,
+            FunctionSourceText::new(owner, inner, text.len() - 2).unwrap(),
+        );
+        module
+            .function_sources
+            .insert(3, FunctionSourceText::from(text));
+        let expected = InterpreterCore::retained_module_program_bytes(module, "node:fs");
+        let payload = encode_payload(&compiled).unwrap();
+        let decoded = decode_payload(&payload).unwrap();
+        let sources = &decoded.module.function_sources;
+        assert_eq!(sources[&2].as_str(), "function inner() {}");
+        assert!(sources[&1].shares_backing(&sources[&2]));
+        assert!(!sources[&1].shares_backing(&sources[&3]));
+        assert_eq!(
+            InterpreterCore::retained_module_program_bytes(&decoded.module, "node:fs"),
+            expected
+        );
+        assert_eq!(decoded.module, compiled.module);
+        assert_eq!(encode_payload(&decoded).unwrap(), payload);
+
+        let len = u32::from_le_bytes(payload[..4].try_into().unwrap()) as usize;
+        let (prefix, metadata) = payload.split_at(4 + len);
+        let rejects = |change: fn(&mut PersistedNativeProgramPayload)| {
+            let mut fields = serde_json::from_slice(metadata).unwrap();
+            change(&mut fields);
+            let mut bytes = prefix.to_vec();
+            serde_json::to_writer(&mut bytes, &fields).unwrap();
+            assert!(decode_payload(&bytes).is_none());
+        };
+        rejects(|fields| fields.capacities[0] = u32::MAX);
+        rejects(|fields| fields.capacities[1] = 0);
+        rejects(|fields| fields.instruction_count = 0);
+        rejects(|fields| fields.instruction_count = u32::MAX);
+        rejects(|fields| fields.retained_bytes += 1);
+        rejects(|fields| fields.source_ranges[0][1] = 2);
+        rejects(|fields| fields.source_ranges[0][2] = 1);
+        rejects(|fields| fields.source_ranges[1][0] = 1);
+        rejects(|fields| fields.source_ranges[2][3] = u32::MAX);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn persistent_cache_requires_a_single_private_regular_file() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let alternate = tempfile::tempdir().unwrap();
+        let key = key("let value = 42;");
+        let exe = ContentHash::compute(b"image");
+        store_to_disk_in_dir(dir.path(), &key, &program(), &exe);
+        let hash = key.persistent_key_hash(&exe);
+        let path = cache_entry_path(dir.path(), &hash);
+        let target = cache_entry_path(alternate.path(), &hash);
+        assert!(load_from_disk_in_dir(dir.path(), &key, &exe).is_some());
+        symlink(&path, &target).unwrap();
+        assert!(load_from_disk_in_dir(alternate.path(), &key, &exe).is_none());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(load_from_disk_in_dir(dir.path(), &key, &exe).is_none());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::hard_link(&path, dir.path().join("link")).unwrap();
+        assert!(load_from_disk_in_dir(dir.path(), &key, &exe).is_none());
+    }
+
+    #[test]
     fn persistent_disk_cache_roundtrips_bit_identical_and_rejects_tampering() {
         let dir = tempfile::tempdir().expect("temp cache dir");
         let syntax = ir0("function add(x) { return x + 2; } add(40);");
@@ -681,6 +1116,10 @@ mod tests {
             load_from_disk_in_dir(dir.path(), &key, &exe_fp).expect("persisted entry must load");
         assert_eq!(reloaded.module.as_ref(), &lowered.ir3);
         assert_eq!(reloaded.module.content_hash(), lowered.ir3.content_hash());
+        assert_eq!(
+            InterpreterCore::retained_module_program_bytes(&reloaded.module, "node:fs"),
+            InterpreterCore::retained_module_program_bytes(&lowered.ir3, "node:fs"),
+        );
         assert_eq!(
             reloaded.module.instruction_locations,
             lowered.ir3.instruction_locations

@@ -202,6 +202,13 @@ impl FunctionSourceText {
     pub(crate) fn shares_backing(&self, other: &Self) -> bool {
         std::sync::Arc::ptr_eq(&self.source, &other.source)
     }
+
+    /// Native program persistence needs the owner and offsets to reconstruct
+    /// the original sharing and retained memory charge. Public serialization
+    /// continues to expose only this function's text.
+    pub(crate) fn backing_range(&self) -> (&str, std::ops::Range<usize>) {
+        (&self.source, self.start..self.end)
+    }
 }
 
 impl From<&str> for FunctionSourceText {

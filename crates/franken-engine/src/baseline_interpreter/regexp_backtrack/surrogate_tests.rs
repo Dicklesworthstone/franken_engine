@@ -216,7 +216,7 @@ fn byte_automaton_failures_are_errors_instead_of_lossy_matches() {
             .set(Err(Wtf8CompileError::SizeLimit(1)))
             .is_ok()
     );
-    let regexp = CompiledRegExp::Automaton(automaton);
+    let regexp = CompiledRegExp::Automaton(Rc::new(automaton));
     assert!(matches!(
         regexp.captures_at_input(&subject, &input, 0, false),
         Err(InterpreterError::RangeError { .. })

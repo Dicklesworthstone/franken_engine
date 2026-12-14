@@ -2251,7 +2251,7 @@ impl std::ops::Deref for Wtf8RegexRef<'_> {
     }
 }
 
-/// Cached clones of a pattern share the two lazy decisions. Neither holds
+/// Handles to a pattern share the two lazy decisions. Neither holds
 /// any subject text or per-match offsets.
 #[derive(Default)]
 struct AlternateMatchers {
@@ -2262,7 +2262,6 @@ struct AlternateMatchers {
 /// Compiled `regex` automaton with an on-demand WTF-8 byte matcher for
 /// Unicode (`u`/`v`) subjects that contain unpaired UTF-16 surrogates
 /// (bd-ufeaw).
-#[derive(Clone)]
 pub(super) struct AutomatonRegExp {
     utf8: Regex,
     pattern: String,
@@ -2271,7 +2270,7 @@ pub(super) struct AutomatonRegExp {
     /// a cached entry cannot lazily retain a larger DFA than the RegExp cache
     /// budget allows.
     cache_limits: Option<(usize, usize)>,
-    alternate: Rc<AlternateMatchers>,
+    alternate: AlternateMatchers,
 }
 
 /// A native syntax diagnostic can contain the entire expanded pattern. Cache
@@ -2294,7 +2293,7 @@ impl AutomatonRegExp {
             pattern,
             flags,
             cache_limits,
-            alternate: Rc::default(),
+            alternate: AlternateMatchers::default(),
         }
     }
 
@@ -2385,7 +2384,10 @@ impl AutomatonRegExp {
 
 #[derive(Clone)]
 pub(super) enum CompiledRegExp {
-    Automaton(AutomatonRegExp),
+    // Regex::clone shares compiled code but creates a fresh search pool.
+    // Keep the bounded lazy DFA warm across calls on this interpreter.
+    // Subject, captures and lastIndex stay with the individual operation.
+    Automaton(Rc<AutomatonRegExp>),
     Backtracking(Rc<BacktrackRegExp>),
 }
 
@@ -2401,12 +2403,12 @@ impl CompiledRegExp {
     }
 
     pub(super) fn automaton(utf8: Regex, pattern: &str, flags: &str) -> Self {
-        Self::Automaton(AutomatonRegExp::new(
+        Self::Automaton(Rc::new(AutomatonRegExp::new(
             utf8,
             pattern.to_string(),
             flags.to_string(),
             None,
-        ))
+        )))
     }
 
     pub(super) fn automaton_with_cache_limits(
@@ -2416,12 +2418,12 @@ impl CompiledRegExp {
         max_program_bytes: usize,
         max_dfa_bytes: usize,
     ) -> Self {
-        Self::Automaton(AutomatonRegExp::new(
+        Self::Automaton(Rc::new(AutomatonRegExp::new(
             utf8,
             pattern.to_string(),
             flags.to_string(),
             Some((max_program_bytes, max_dfa_bytes)),
-        ))
+        )))
     }
 
     /// Group names by group number; group 0 (the whole match) has none.
@@ -3604,6 +3606,47 @@ mod tests {
     /// UTF-8 automaton, falling back to an uncached one-shot compile if the
     /// WTF-8 expansion exceeds the cache limit rather than retaining an
     /// oversized DFA or degrading to U+FFFD projection (bd-ufeaw).
+    #[test]
+    fn compiled_automaton_cache_reuses_search_state_without_sharing_offsets() {
+        fn engine() -> InterpreterCore {
+            InterpreterCore::new(InterpreterConfig::quickjs_defaults(), "regexp-cache-test")
+        }
+        fn shared(regexp: &CompiledRegExp) -> &Rc<super::AutomatonRegExp> {
+            let CompiledRegExp::Automaton(automaton) = regexp else {
+                panic!("expected the native automaton");
+            };
+            automaton
+        }
+
+        let core = engine();
+        let pattern = "([a-z]+)([0-9]+)";
+        let first = core.compile_regexp_pattern(pattern, "g").unwrap();
+        let saved = first.captures_at("ab5 cd23", 3, false).unwrap();
+        let second = core.compile_regexp_pattern(pattern, "g").unwrap();
+        assert!(Rc::ptr_eq(shared(&first), shared(&second)));
+        assert_eq!(second.captures_at("x4", 1, true).unwrap(), None);
+        assert_eq!(
+            second.captures_at("x4", 0, true).unwrap(),
+            Some(vec![Some((0, 2)), Some((0, 1)), Some((1, 2))])
+        );
+        assert_eq!(saved, Some(vec![Some((4, 8)), Some((4, 6)), Some((6, 8))]));
+        let insensitive = core.compile_regexp_pattern(pattern, "gi").unwrap();
+        assert!(!Rc::ptr_eq(shared(&first), shared(&insensitive)));
+        assert!(insensitive.captures_at("Y3", 0, true).unwrap().is_some());
+        assert_eq!(first.captures_at("Y3", 0, true).unwrap(), None);
+        let other_realm = engine().compile_regexp_pattern(pattern, "g").unwrap();
+        assert!(!Rc::ptr_eq(shared(&first), shared(&other_realm)));
+
+        for n in 0..super::super::REGEXP_CACHE_ENTRIES {
+            core.compile_regexp_pattern(&format!("pattern{n}"), "")
+                .unwrap();
+        }
+        let fresh = core.compile_regexp_pattern(pattern, "g").unwrap();
+        assert!(!Rc::ptr_eq(shared(&first), shared(&fresh)));
+        assert_eq!(fresh.captures_at("ab5 cd23", 3, false).unwrap(), saved);
+        assert_eq!(first.captures_at("ab5 cd23", 3, false).unwrap(), saved);
+    }
+
     #[test]
     fn cached_wtf8_automaton_respects_cache_limits_and_preserves_matching() {
         let pattern = r"\p{C}";

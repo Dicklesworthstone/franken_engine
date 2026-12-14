@@ -5,6 +5,7 @@ use std::error::Error;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 use chrono::{NaiveDate, Utc};
@@ -12,8 +13,8 @@ use frankenengine_engine::ast::ParseGoal;
 use frankenengine_engine::baseline_interpreter::{LaneChoice, Test262AsyncCompletion};
 use frankenengine_engine::runtime_config::NodeBuiltinTarget;
 use frankenengine_engine::test262_harness::{
-    Test262ExecutionSources, Test262Harness, Test262HarnessLayout, Test262Variant,
-    restore_legacy_async_source,
+    Test262ExecutionSources, Test262Harness, Test262HarnessError, Test262HarnessLayout,
+    Test262Variant, restore_legacy_async_source,
 };
 use frankenengine_engine::test262_release_gate::{
     Test262EvidenceCollector, Test262GateRunner, Test262HighWaterMark, Test262ObservedResult,
@@ -377,6 +378,56 @@ impl Test262CaseVector {
     }
 }
 
+/// A validated guest and its ordered, immutable setup Scripts. Share bytes
+/// by content only. Names, scheduling and realm state belong to each case.
+struct LiveCase {
+    guest: Test262CaseVector,
+    setup: Vec<(String, Arc<str>)>,
+}
+
+impl LiveCase {
+    fn prepare(mut guest: Test262CaseVector, bodies: &mut BTreeSet<Arc<str>>) -> io::Result<Self> {
+        let mut setup = Vec::new();
+        if let Some(layout) = guest.harness_layout.take() {
+            let parts = layout.split(&guest.source).map_err(io::Error::other)?;
+            setup.reserve(parts.setup.len());
+            for (name, body) in parts.setup {
+                let shared = if let Some(existing) = bodies.get(body) {
+                    Arc::clone(existing)
+                } else {
+                    let shared = Arc::<str>::from(body);
+                    bodies.insert(Arc::clone(&shared));
+                    shared
+                };
+                setup.push((name.to_owned(), shared));
+            }
+            // A borrowed suffix must also release the original allocation.
+            guest.source = parts.test.into_owned();
+        }
+        Ok(Self { guest, setup })
+    }
+
+    fn sources(&self) -> Test262ExecutionSources<'_> {
+        Test262ExecutionSources {
+            setup: self
+                .setup
+                .iter()
+                .map(|(name, body)| (name.as_str(), body.as_ref()))
+                .collect(),
+            test: self.guest.source.as_str().into(),
+        }
+    }
+
+    fn execute(&self, args: &CliArgs) -> (Test262ObservedResult, Test262CaseExecutionArtifact) {
+        execute_case_with_builtins(
+            &self.guest,
+            rerun_command_for_case(args, &self.guest.test_id),
+            args.node_builtins,
+            Ok(self.sources()),
+        )
+    }
+}
+
 // An absent flag identifies a historical wire format. An explicit flag must be
 // a boolean, including on legacy-shaped sources whose metadata says otherwise.
 fn deserialize_async_flag<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
@@ -498,6 +549,14 @@ fn parse_case_vectors(content: &str) -> io::Result<Vec<Test262CaseVector>> {
 fn validate_case_vectors(
     mut vectors: Vec<Test262CaseVector>,
 ) -> io::Result<Vec<Test262CaseVector>> {
+    validate_case_batch(&mut vectors, &mut BTreeSet::new())?;
+    Ok(vectors)
+}
+
+fn validate_case_batch(
+    vectors: &mut [Test262CaseVector],
+    seen: &mut BTreeSet<String>,
+) -> io::Result<()> {
     if vectors.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -505,10 +564,9 @@ fn validate_case_vectors(
         ));
     }
 
-    let mut seen = BTreeSet::new();
-    for vector in &mut vectors {
+    for vector in vectors {
         if let Some(layout) = &vector.harness_layout {
-            layout.split(&vector.source).map_err(|detail| {
+            vector.execution_sources().map_err(|detail| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!(
@@ -611,7 +669,7 @@ fn validate_case_vectors(
             ));
         }
     }
-    Ok(vectors)
+    Ok(())
 }
 
 fn is_development_sample_test_id(test_id: &str) -> bool {
@@ -770,6 +828,7 @@ fn execute_case_with_builtins(
     case: &Test262CaseVector,
     rerun_command: String,
     node_builtins: NodeBuiltinTarget,
+    sources: Result<Test262ExecutionSources<'_>, &'static str>,
 ) -> (Test262ObservedResult, Test262CaseExecutionArtifact) {
     let start = Instant::now();
     let expected = case.expected_value.trim();
@@ -782,7 +841,6 @@ fn execute_case_with_builtins(
     } else {
         expected.strip_prefix("THROW:").map(|name| (None, name))
     };
-    let sources = case.execution_sources();
     let eval_result = match &sources {
         Err(detail) => Err(EvalError::invariant_violation(*detail).into()),
         Ok(parts) if matches!(negative, Some((Some("parse" | "early"), _))) => {
@@ -945,39 +1003,50 @@ fn execute_case_with_builtins(
 /// `Test262Harness` (the `--suite-path` path). This is what turns the provisional
 /// curated smoke into a real-corpus denominator: the harness walks the pinned
 /// checkout, filters by the ES2020 profile, and the (deterministically sorted)
-/// prefix of `sample_count` cases is run. Returns the runner's own
-/// `Test262CaseVector` type (validated) so the downstream execution path is
-/// identical to the `--case-vectors` file path.
-fn vectors_from_suite(suite: &Path, args: &CliArgs) -> io::Result<Vec<Test262CaseVector>> {
+/// prefix of `sample_count` cases is run. Validate the entire selection
+/// before running any guest, including duplicates across variant batches.
+fn vectors_from_suite(suite: &Path, args: &CliArgs) -> io::Result<Vec<LiveCase>> {
     let pins = Test262PinSet::load_toml(&args.pins_path)?;
     let profile = Test262Profile::load_toml(&args.profile_path)?;
     let harness = Test262Harness::new(suite.to_path_buf(), pins.clone(), profile);
     let cases = harness
         .extract_selected_cases(args.sample_count, args.single_test_id.as_deref())
         .map_err(|err| io::Error::other(format!("test262 suite extraction failed: {err}")))?;
-    let harness_vectors = harness
-        .generate_case_vectors(&cases)
-        .map_err(io::Error::other)?;
-    let vectors: Vec<Test262CaseVector> = harness_vectors
-        .into_iter()
-        .map(|v| Test262CaseVector {
-            test_id: v.test_id,
-            variant: v.variant,
-            harness_layout: v.harness_layout,
-            es2020_clause: v.es2020_clause,
-            source: v.source,
-            expected_value: v.expected_value,
-            async_test: Some(v.async_test),
-            parse_goal: v.parse_goal,
-            // The harness emits a free-form lane string; the runner picks the lane
-            // by its own default (hybrid) and the gate records it per case.
-            runtime_lane: RuntimeLane::default(),
-            deterministic_seed: v.deterministic_seed,
-            origin_commit: Some(pins.test262_commit.clone()),
-            origin_url: None,
+    let mut vectors = Vec::with_capacity(cases.len().saturating_mul(2));
+    let mut seen = BTreeSet::new();
+    let mut bodies = BTreeSet::new();
+    harness
+        .visit_case_vectors(&cases, |_, v| {
+            let mut vector = Test262CaseVector {
+                test_id: v.test_id,
+                variant: v.variant,
+                harness_layout: v.harness_layout,
+                es2020_clause: v.es2020_clause,
+                source: v.source,
+                expected_value: v.expected_value,
+                async_test: Some(v.async_test),
+                parse_goal: v.parse_goal,
+                // The harness emits a free-form lane string; the runner picks the lane
+                // by its own default (hybrid) and the gate records it per case.
+                runtime_lane: RuntimeLane::default(),
+                deterministic_seed: v.deterministic_seed,
+                origin_commit: Some(pins.test262_commit.clone()),
+                origin_url: None,
+            };
+            let case = validate_case_batch(std::slice::from_mut(&mut vector), &mut seen)
+                .and_then(|()| LiveCase::prepare(vector, &mut bodies))
+                .map_err(|error| Test262HarnessError::ParseError(error.to_string()))?;
+            vectors.push(case);
+            Ok(())
         })
-        .collect();
-    validate_case_vectors(vectors)
+        .map_err(io::Error::other)?;
+    if vectors.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "case vectors must include at least one test",
+        ));
+    }
+    Ok(vectors)
 }
 
 fn execute_live_case_vectors(
@@ -988,12 +1057,18 @@ fn execute_live_case_vectors(
 )> {
     let all_vectors = match args.suite_path.as_ref() {
         Some(suite) => vectors_from_suite(suite, args)?,
-        None => load_case_vectors(&args.case_vectors_path)?,
+        None => {
+            let mut bodies = BTreeSet::new();
+            load_case_vectors(&args.case_vectors_path)?
+                .into_iter()
+                .map(|case| LiveCase::prepare(case, &mut bodies))
+                .collect::<io::Result<_>>()?
+        }
     };
-    let selected: Vec<Test262CaseVector> = match args.single_test_id.as_ref() {
+    let selected: Vec<LiveCase> = match args.single_test_id.as_ref() {
         Some(single) => all_vectors
             .into_iter()
-            .filter(|vector| vector.test_id == *single)
+            .filter(|case| case.guest.test_id == *single)
             .collect(),
         None => all_vectors,
     };
@@ -1015,9 +1090,7 @@ fn execute_live_case_vectors(
         let mut observed_results = Vec::with_capacity(selected.len());
         let mut case_artifacts = Vec::with_capacity(selected.len());
         for case in &selected {
-            let rerun_command = rerun_command_for_case(args, case.test_id.as_str());
-            let (observed, artifact) =
-                execute_case_with_builtins(case, rerun_command, args.node_builtins);
+            let (observed, artifact) = case.execute(args);
             observed_results.push(observed);
             case_artifacts.push(artifact);
         }
@@ -1037,10 +1110,7 @@ fn execute_live_case_vectors(
                         if idx >= selected.len() {
                             break;
                         }
-                        let case = &selected[idx];
-                        let rerun_command = rerun_command_for_case(args, case.test_id.as_str());
-                        let result =
-                            execute_case_with_builtins(case, rerun_command, args.node_builtins);
+                        let result = selected[idx].execute(args);
                         let mut guard = slots.lock().unwrap_or_else(|e| e.into_inner());
                         guard[idx] = Some(result);
                     }
@@ -1221,7 +1291,12 @@ mod tests {
         case: &Test262CaseVector,
         rerun_command: String,
     ) -> (Test262ObservedResult, Test262CaseExecutionArtifact) {
-        execute_case_with_builtins(case, rerun_command, NodeBuiltinTarget::default())
+        execute_case_with_builtins(
+            case,
+            rerun_command,
+            NodeBuiltinTarget::default(),
+            case.execution_sources(),
+        )
     }
 
     fn sample_line(test_id: &str, outcome: Test262ObservedOutcome) -> String {
@@ -1511,6 +1586,66 @@ mod tests {
     }
 
     #[test]
+    fn live_cases_share_only_exact_setup_text_and_execute_in_fresh_realms() {
+        let args = parse_cli_args(&["--suite-path", "suite"]).unwrap();
+        let mut bodies = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        let mut cases = Vec::new();
+        let first = "var count = (globalThis.count || 0) + 1; // π\r\n";
+        let next = "if(count !== 1) throw new RangeError(); count++;";
+        for (index, strict) in [false, true].into_iter().enumerate() {
+            let mut wire = setup_vector(
+                &[first, next, "// empty helper"],
+                "if (count !== 2) throw new Error(); count = 9;",
+                strict,
+            );
+            wire.test_id = format!("language/shared-{index}.js");
+            validate_case_batch(std::slice::from_mut(&mut wire), &mut seen).unwrap();
+            let case = LiveCase::prepare(wire.clone(), &mut bodies).unwrap();
+            let before = wire.execution_sources().unwrap();
+            let actual = case.sources();
+            assert_eq!(before.setup, actual.setup);
+            assert_eq!(before.test, actual.test);
+            assert_eq!(actual.setup[0].1, first);
+            assert!(!case.guest.source.contains(first));
+            let (_, original) =
+                execute_case_vector(&wire, rerun_command_for_case(&args, &wire.test_id));
+            for _ in 0..2 {
+                let (outcome, compact) = case.execute(&args);
+                assert_eq!(outcome.outcome, Test262ObservedOutcome::Pass);
+                let without_time = |artifact: &Test262CaseExecutionArtifact| {
+                    let mut row = serde_json::to_value(artifact).unwrap();
+                    row.as_object_mut().unwrap().remove("duration_us");
+                    row
+                };
+                assert_eq!(without_time(&original), without_time(&compact));
+            }
+            cases.push(case);
+        }
+        assert_eq!(bodies.len(), 3);
+        assert!(Arc::ptr_eq(&cases[0].setup[0].1, &cases[1].setup[0].1));
+        let variant = setup_vector(&[&first.replace('π', "λ"), next], "1;", false);
+        let other = LiveCase::prepare(variant, &mut bodies).unwrap();
+        assert!(!Arc::ptr_eq(&cases[0].setup[0].1, &other.setup[0].1));
+        assert!(Arc::ptr_eq(&cases[0].setup[1].1, &other.setup[1].1));
+        assert_eq!(bodies.len(), 4);
+    }
+
+    #[test]
+    fn live_cases_reject_duplicate_ids_across_batches_and_malformed_boundaries() {
+        let mut seen = BTreeSet::new();
+        let mut first = setup_vector(&["var n = 1;"], "n;", false);
+        validate_case_batch(std::slice::from_mut(&mut first), &mut seen).unwrap();
+        let mut duplicate = setup_vector(&["var n = 2;"], "n;", false);
+        let error =
+            validate_case_batch(std::slice::from_mut(&mut duplicate), &mut seen).unwrap_err();
+        assert!(error.to_string().contains("duplicate case vector"));
+        let mut broken = setup_vector(&["// π"], "0;", true);
+        broken.harness_layout.as_mut().unwrap().scripts[0].byte_len -= 1;
+        assert!(LiveCase::prepare(broken, &mut BTreeSet::new()).is_err());
+    }
+
+    #[test]
     fn node_builtins_are_shared_by_setup_and_guest_and_retained_in_reruns() {
         for invalid in [
             &["--node-builtins"][..],
@@ -1547,8 +1682,12 @@ mod tests {
                     command.contains(&format!("--node-builtins {name}")),
                     name != "node22"
                 );
-                let (result, artifact) =
-                    execute_case_with_builtins(&case, command, args.node_builtins);
+                let (result, artifact) = execute_case_with_builtins(
+                    &case,
+                    command,
+                    args.node_builtins,
+                    case.execution_sources(),
+                );
                 assert_eq!(result.outcome, Test262ObservedOutcome::Pass, "{artifact:?}");
                 assert_eq!(artifact.node_builtins, args.node_builtins);
                 if name != "node22" {

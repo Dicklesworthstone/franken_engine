@@ -382,7 +382,9 @@ impl Test262Harness {
         Ok(vectors)
     }
 
-    fn visit_case_vectors(
+    /// Visit each expanded variant in runner order. Keep the helper snapshot
+    /// shared across the selection without retaining prior expanded sources.
+    pub fn visit_case_vectors(
         &self,
         test_cases: &[Test262TestCase],
         mut visit: impl FnMut(usize, Test262CaseVector) -> Result<(), Test262HarnessError>,

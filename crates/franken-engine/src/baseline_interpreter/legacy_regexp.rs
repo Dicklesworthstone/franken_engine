@@ -22,6 +22,10 @@ pub(super) struct LegacyRegExpMatch {
     /// retain byte spans; code-unit matching records exact UTF-16 spans.
     spans: Vec<Option<(usize, usize)>>,
     utf16_spans: bool,
+    /// Byte offset corresponding to the whole match's UTF-16 end when an
+    /// exec could borrow a malformed string's projection. The immutable
+    /// input above already keeps this offset's backing allocation alive.
+    projected_byte_end: Option<std::num::NonZeroUsize>,
     label: Option<Label>,
 }
 
@@ -65,12 +69,14 @@ impl InterpreterCore {
             record.spans.clear();
             record.spans.push(Some(span));
             record.utf16_spans = false;
+            record.projected_byte_end = None;
             record.label = label;
         } else {
             self.legacy_regexp_match = Some(LegacyRegExpMatch {
                 input,
                 spans: vec![Some(span)],
                 utf16_spans: false,
+                projected_byte_end: None,
                 label,
             });
         }
@@ -91,6 +97,7 @@ impl InterpreterCore {
             input: input.clone(),
             spans: spans.to_vec(),
             utf16_spans: false,
+            projected_byte_end: None,
             label: None,
         });
         self.legacy_regexp_generation = self.legacy_regexp_generation.wrapping_add(1);
@@ -104,15 +111,39 @@ impl InterpreterCore {
     ) {
         if input.retained_bytes() == 0 && subject.is_well_formed() {
             self.record_legacy_regexp_match_shared(subject, spans);
-        } else if spans.first().is_some_and(Option::is_some) {
+        } else if let Some(Some((_, end))) = spans.first() {
             self.legacy_regexp_match = Some(LegacyRegExpMatch {
                 input: subject.clone(),
                 spans: input.unit_spans(spans),
                 utf16_spans: true,
+                projected_byte_end: if input.retained_bytes() == 0 {
+                    std::num::NonZeroUsize::new(*end)
+                } else {
+                    None
+                },
                 label: None,
             });
             self.legacy_regexp_generation = self.legacy_regexp_generation.wrapping_add(1);
         }
+    }
+
+    /// Only a continuation at this exact boundary of the same projection
+    /// can use the checkpoint. Rewinding lastIndex, switching subjects or
+    /// recording another match naturally discards it.
+    pub(super) fn previous_projected_byte_end(
+        &self,
+        subject: &JsString,
+        start: usize,
+    ) -> Option<usize> {
+        let record = self.legacy_regexp_match.as_ref()?;
+        let byte = record.projected_byte_end?;
+        let (_, end) = record.spans.first().copied().flatten()?;
+        (end == start
+            && std::ptr::eq(
+                record.input.as_utf8_projection(),
+                subject.as_utf8_projection(),
+            ))
+        .then_some(byte.get())
     }
 
     /// After a builtin call that began at `generation`: a match it recorded

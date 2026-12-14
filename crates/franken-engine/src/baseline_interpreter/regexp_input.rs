@@ -23,7 +23,8 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use super::{
-    Captures, InterpreterCore, InterpreterError, JsString, MEMORY_ESTIMATE_STRING_BASE_BYTES,
+    Captures, CompiledRegExp, InterpreterCore, InterpreterError, JsString,
+    MEMORY_ESTIMATE_STRING_BASE_BYTES,
 };
 
 const SURROGATE_BASE: u32 = 0xF0000;
@@ -119,7 +120,9 @@ pub(super) fn decode_wtf8_code_point(bytes: &[u8], at: usize) -> (u32, usize) {
 enum RegExpCarrier<'a> {
     Borrowed {
         subject: &'a JsString,
-        text: &'a str,
+        /// Previous (UTF-16, byte) boundary for an exec continuation on
+        /// an exact-unit string, which has no sparse projection index.
+        checkpoint: Option<(usize, usize)>,
     },
     Encoded(String),
     Wtf8(Vec<u8>),
@@ -186,7 +189,7 @@ impl<'a> RegExpInput<'a> {
         let carrier = if bytes == 0 {
             RegExpCarrier::Borrowed {
                 subject: input,
-                text: input.as_utf8_projection(),
+                checkpoint: None,
             }
         } else if full_unicode {
             RegExpCarrier::Wtf8(Self::encode_wtf8(input))
@@ -226,7 +229,7 @@ impl<'a> RegExpInput<'a> {
 
     pub(super) fn as_bytes(&self) -> &[u8] {
         match &self.carrier {
-            RegExpCarrier::Borrowed { text, .. } => text.as_bytes(),
+            RegExpCarrier::Borrowed { subject, .. } => subject.as_utf8_projection().as_bytes(),
             RegExpCarrier::Encoded(text) => text.as_bytes(),
             RegExpCarrier::Wtf8(bytes) => bytes.as_slice(),
         }
@@ -238,7 +241,7 @@ impl<'a> RegExpInput<'a> {
 
     pub(super) fn utf8_text(&self) -> Option<&str> {
         match &self.carrier {
-            RegExpCarrier::Borrowed { text, .. } => Some(text),
+            RegExpCarrier::Borrowed { subject, .. } => Some(subject.as_utf8_projection()),
             RegExpCarrier::Encoded(text) => Some(text),
             RegExpCarrier::Wtf8(_) => None,
         }
@@ -260,6 +263,15 @@ impl<'a> RegExpInput<'a> {
     pub(super) fn unit_index(&self, byte: usize) -> usize {
         if self.ascii {
             byte
+        } else if let RegExpCarrier::Borrowed {
+            subject,
+            checkpoint: Some((unit, offset)),
+        } = &self.carrier
+            && byte >= *offset
+        {
+            unit + subject.as_utf8_projection()[*offset..byte]
+                .encode_utf16()
+                .count()
         } else if let RegExpCarrier::Borrowed { subject, .. } = &self.carrier
             && let Some(unit) = subject.utf16_offset_for_byte(byte)
         {
@@ -270,7 +282,7 @@ impl<'a> RegExpInput<'a> {
     }
 
     pub(super) fn unit_length_bytes(&self, bytes: &[u8]) -> usize {
-        if self.full_unicode {
+        if self.full_unicode || matches!(self.carrier, RegExpCarrier::Borrowed { .. }) {
             bytes.iter().fold(0usize, |units, &byte| {
                 units + usize::from(byte & 0xC0 != 0x80) + usize::from(byte >= 0xF0)
             })
@@ -284,7 +296,16 @@ impl<'a> RegExpInput<'a> {
         if self.ascii {
             return index.min(bytes.len());
         }
-        if let RegExpCarrier::Borrowed { subject, .. } = &self.carrier {
+        if let RegExpCarrier::Borrowed {
+            subject,
+            checkpoint,
+        } = &self.carrier
+        {
+            if let Some((unit, byte)) = checkpoint
+                && *unit == index
+            {
+                return *byte;
+            }
             return subject.utf8_byte_offset(index);
         }
         let mut units = 0usize;
@@ -674,6 +695,36 @@ impl InterpreterCore {
         Ok(())
     }
 
+    /// Exec only decodes captured spans. A verified ASCII-only automaton
+    /// never reads a surrogate as part of a match, even if a non-Unicode
+    /// lastIndex selects the second half of a pair. Split and replacement
+    /// can return unmatched text and must keep their lossless carrier.
+    pub(super) fn prepare_regexp_exec_input<'a>(
+        &self,
+        regex: &CompiledRegExp,
+        subject: &'a JsString,
+        start: usize,
+        full_unicode: bool,
+    ) -> Result<RegExpInput<'a>, InterpreterError> {
+        if RegExpInput::needs_encoding(subject, full_unicode)
+            && regex.permits_ascii_exec_projection()
+        {
+            let checkpoint = self
+                .previous_projected_byte_end(subject, start)
+                .map(|byte| (start, byte));
+            return Ok(RegExpInput {
+                carrier: RegExpCarrier::Borrowed {
+                    subject,
+                    checkpoint,
+                },
+                full_unicode,
+                ascii: false,
+                temporary_charge: None,
+            });
+        }
+        self.prepare_regexp_input(subject, full_unicode)
+    }
+
     pub(super) fn prepare_regexp_input<'a>(
         &self,
         input: &'a JsString,
@@ -727,6 +778,152 @@ mod tests {
             }
             assert_eq!(core.estimated_memory_bytes(), before);
         }
+    }
+
+    #[test]
+    fn exec_projection_matches_encoded_captures_at_every_utf16_start() {
+        let mut core = core();
+        let before = core.estimated_memory_bytes();
+        core.config.max_total_memory_bytes = before;
+        // Include both halves of a pair, actual U+FFFD and U+F0000, and
+        // lone halves on either side of an otherwise matching run.
+        let mut units: Vec<_> = "😀a1 \u{fffd}b é\u{f0000}a99".encode_utf16().collect();
+        let well_formed = JsString::from_code_units(&units);
+        units.extend([0xd800, 97, 49, 0xdc00, 98, 0xdfff]);
+        let exact = JsString::from_code_units(&units);
+        for (subject, flags) in [(&well_formed, "dg"), (&exact, "dg"), (&exact, "dgu")] {
+            let unicode = flags.contains('u');
+            let encoded = RegExpInput::new(subject, unicode);
+            assert_ne!(encoded.retained_bytes(), 0);
+            for pattern in [r"a(\d+)", r"(?<first>[a-z])([0-9]*)", r"(a|b)(1)?", "b"] {
+                let regex = core.compile_regexp_pattern(pattern, flags).unwrap();
+                for start in 0..=subject.utf16_len() {
+                    let input = core
+                        .prepare_regexp_exec_input(&regex, subject, start, unicode)
+                        .unwrap();
+                    assert_eq!(input.retained_bytes(), 0, "/{pattern}/{flags}");
+                    assert_eq!(
+                        input.unit_length_bytes(input.as_bytes()),
+                        subject.utf16_len()
+                    );
+                    for sticky in [false, true] {
+                        let captures = |source: &RegExpInput<'_>| {
+                            regex
+                                .captures_at_input(
+                                    subject,
+                                    source,
+                                    source.byte_index(start),
+                                    sticky,
+                                )
+                                .unwrap()
+                                .map(|spans| {
+                                    let values = spans
+                                        .iter()
+                                        .map(|span| {
+                                            span.map(|(from, to)| {
+                                                core.decode_regexp_span(subject, source, from, to)
+                                                    .unwrap()
+                                            })
+                                        })
+                                        .collect::<Vec<_>>();
+                                    (source.unit_spans(&spans), values)
+                                })
+                        };
+                        assert_eq!(
+                            captures(&input),
+                            captures(&encoded),
+                            "/{pattern}/{flags} start={start} sticky={sticky}"
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(core.estimated_memory_bytes(), before);
+    }
+
+    #[test]
+    fn exec_projection_excludes_surrogate_sensitive_and_empty_patterns() {
+        let mut core = core();
+        let exact = JsString::from_code_units(&[0xd800, 97, 0xdc00]);
+        core.config.max_total_memory_bytes = core.estimated_memory_bytes();
+        for (pattern, flags) in [
+            ("", "g"),
+            ("a*", "gu"),
+            ("a|", "g"),
+            ("^a", "gu"),
+            (r"\ba", "g"),
+            ("[^a]", "g"),
+            (".", "su"),
+            ("a", "ig"),
+            (r"\p{Surrogate}|a", "gu"),
+            (r"\uD800|a", "gu"),
+            (r"\uDC00", "g"),
+            ("\u{fffd}", "gu"),
+            ("(?<=.)a", "u"),
+        ] {
+            let regex = core.compile_regexp_pattern(pattern, flags).unwrap();
+            assert!(!regex.permits_ascii_exec_projection(), "/{pattern}/{flags}");
+            assert!(matches!(
+                core.prepare_regexp_exec_input(&regex, &exact, 0, flags.contains('u')),
+                Err(InterpreterError::MemoryBudgetExceeded { .. })
+            ));
+        }
+        assert_eq!(core.regexp_temporary_bytes.get(), 0);
+    }
+
+    #[test]
+    fn exec_continuation_reuses_only_the_recorded_subject_and_boundary() {
+        use super::super::{Label, Value};
+        let mut core = core();
+        let subject = JsString::from_code_units(&[0xd800, 97, 0xd83d, 0xde00, 97, 0xdc00]);
+        let other = JsString::from_code_units(&[98, 97, 0xd800, 97, 0xdc00]);
+        let re = core.compile_regexp_pattern("(a)", "dgu").unwrap();
+        let generation = core.legacy_regexp_generation;
+        let (_, end) = core
+            .regexp_exec_at(&re, &subject, 0, false, true, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(end, 2);
+        core.label_legacy_regexp_match(generation, &Label::Secret);
+        assert_eq!(
+            core.previous_projected_byte_end(&subject.clone(), end),
+            Some(4)
+        );
+        assert_eq!(core.previous_projected_byte_end(&other, end), None);
+        assert_eq!(core.previous_projected_byte_end(&subject, 1), None);
+        assert_eq!(
+            core.legacy_regexp_static_value("rightContext").unwrap(),
+            Value::Str(JsString::from_code_units(&[0xd83d, 0xde00, 97, 0xdc00]))
+        );
+        assert_eq!(core.legacy_regexp_read_label, Some(Label::Secret));
+        let resumed = core
+            .prepare_regexp_exec_input(&re, &subject, end, true)
+            .unwrap();
+        assert_eq!(resumed.byte_index(end), 4);
+        assert_eq!(resumed.unit_index(8), 4);
+        assert_eq!(resumed.unit_index(3), 1);
+        assert!(
+            core.regexp_exec_at(&re, &subject, end, true, true, true)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(core.previous_projected_byte_end(&subject, end), Some(4));
+        let (_, next) = core
+            .regexp_exec_at(&re, &subject, end, false, true, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(next, 5);
+        assert_eq!(core.previous_projected_byte_end(&subject, next), Some(9));
+        assert_eq!(
+            core.legacy_regexp_static_value("$1").unwrap(),
+            Value::str("a")
+        );
+        assert_eq!(
+            core.legacy_regexp_static_value("leftContext").unwrap(),
+            Value::Str(JsString::from_code_units(&[0xd800, 97, 0xd83d, 0xde00]))
+        );
+        core.record_legacy_regexp_single_span(JsString::from("a"), (0, 1), None);
+        assert_eq!(core.previous_projected_byte_end(&subject, next), None);
     }
 
     #[test]

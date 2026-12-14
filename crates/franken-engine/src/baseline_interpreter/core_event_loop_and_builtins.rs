@@ -11936,7 +11936,7 @@ impl InterpreterCore {
         has_indices: bool,
         full_unicode: bool,
     ) -> Result<Option<(Value, usize)>, InterpreterError> {
-        let input = self.prepare_regexp_input(subject, full_unicode)?;
+        let input = self.prepare_regexp_exec_input(regex, subject, start, full_unicode)?;
         let Some(spans) =
             regex.captures_at_input(subject, &input, input.byte_index(start), sticky)?
         else {

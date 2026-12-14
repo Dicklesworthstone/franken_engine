@@ -2068,11 +2068,17 @@ impl std::ops::Deref for Wtf8RegexRef<'_> {
     }
 }
 
-/// A compiled RegExp: the `regex` crate's automaton for patterns it can
-/// express (rewritten by `regexp_syntax`), this module's matcher otherwise.
+/// Cached clones of a pattern share the two lazy decisions. Neither holds
+/// any subject text or per-match offsets.
+#[derive(Default)]
+struct AlternateMatchers {
+    wtf8: std::cell::OnceCell<Result<regex::bytes::Regex, Wtf8CompileError>>,
+    ascii_exec: std::cell::OnceCell<bool>,
+}
+
 /// Compiled `regex` automaton with an on-demand WTF-8 byte matcher for
 /// Unicode (`u`/`v`) subjects that contain unpaired UTF-16 surrogates
-/// (bd-ufeaw). Well-formed subjects pay zero extra compile or memory cost.
+/// (bd-ufeaw).
 #[derive(Clone)]
 pub(super) struct AutomatonRegExp {
     utf8: Regex,
@@ -2082,7 +2088,7 @@ pub(super) struct AutomatonRegExp {
     /// a cached entry cannot lazily retain a larger DFA than the RegExp cache
     /// budget allows.
     cache_limits: Option<(usize, usize)>,
-    wtf8: Rc<std::cell::OnceCell<Result<regex::bytes::Regex, Wtf8CompileError>>>,
+    alternate: Rc<AlternateMatchers>,
 }
 
 /// A native syntax diagnostic can contain the entire expanded pattern. Cache
@@ -2105,8 +2111,54 @@ impl AutomatonRegExp {
             pattern,
             flags,
             cache_limits,
-            wtf8: Rc::new(std::cell::OnceCell::new()),
+            alternate: Rc::default(),
         }
+    }
+
+    /// An exec match wholly inside an ASCII run is invariant when the
+    /// surrounding non-ASCII runs change representation. In particular,
+    /// turning a pair into one scalar or a lone surrogate into U+FFFD cannot
+    /// introduce a start, remove a start, or change any capture. Empty
+    /// matches and positional assertions would invalidate this argument.
+    fn proves_ascii_exec(&self) -> bool {
+        use regex_syntax::hir::{Class, HirKind};
+
+        let translated = self.utf8.as_str();
+        // Only analyze bounded, cached translations, and only on first use
+        // with a subject that would otherwise need encoding.
+        if self.cache_limits.is_none()
+            || translated.len() > super::REGEXP_CACHE_MAX_PATTERN_BYTES
+            || self.pattern.len() > super::REGEXP_CACHE_MAX_PATTERN_BYTES
+            || self.flags.contains(['i', 'v'])
+        {
+            return false;
+        }
+        let Ok(hir) = regex_syntax::ParserBuilder::new()
+            .multi_line(self.flags.contains('m'))
+            .dot_matches_new_line(self.flags.contains('s'))
+            .build()
+            .parse(translated)
+        else {
+            return false;
+        };
+        if hir.properties().minimum_len().unwrap_or(0) == 0 {
+            return false;
+        }
+        let mut pending = vec![&hir];
+        while let Some(node) = pending.pop() {
+            match node.kind() {
+                HirKind::Literal(literal) if !literal.0.is_ascii() => return false,
+                HirKind::Class(Class::Unicode(class)) if !class.is_ascii() => return false,
+                HirKind::Class(Class::Bytes(class)) if !class.is_ascii() => return false,
+                HirKind::Look(_) => return false,
+                _ => pending.extend(node.kind().subs()),
+            }
+        }
+        // The scalar translation of a Unicode pattern can omit surrogate
+        // alternatives that the WTF-8 translation retains.
+        !self.flags.contains('u')
+            || super::regexp_syntax::js_pattern_to_rust_wtf8(&self.pattern, &self.flags)
+                == translated
     }
 
     fn build_wtf8_regex(
@@ -2131,6 +2183,7 @@ impl AutomatonRegExp {
 
     fn wtf8_regex(&self) -> Result<Wtf8RegexRef<'_>, InterpreterError> {
         match self
+            .alternate
             .wtf8
             .get_or_init(|| self.build_wtf8_regex(self.cache_limits))
         {
@@ -2154,6 +2207,16 @@ pub(super) enum CompiledRegExp {
 }
 
 impl CompiledRegExp {
+    pub(super) fn permits_ascii_exec_projection(&self) -> bool {
+        match self {
+            Self::Automaton(automaton) => *automaton
+                .alternate
+                .ascii_exec
+                .get_or_init(|| automaton.proves_ascii_exec()),
+            Self::Backtracking(_) => false,
+        }
+    }
+
     pub(super) fn automaton(utf8: Regex, pattern: &str, flags: &str) -> Self {
         Self::Automaton(AutomatonRegExp::new(
             utf8,
@@ -3173,7 +3236,7 @@ mod tests {
         assert_eq!(found, Some(vec![Some((1, 4))]));
         if let CompiledRegExp::Automaton(automaton) = &capped {
             assert!(
-                automaton.wtf8.get().is_some_and(Result::is_err),
+                automaton.alternate.wtf8.get().is_some_and(Result::is_err),
                 "oversized WTF-8 regex must not be retained in the cached OnceCell"
             );
         } else {
@@ -3194,7 +3257,7 @@ mod tests {
         assert_eq!(found_cached, Some(vec![Some((1, 4))]));
         if let CompiledRegExp::Automaton(automaton) = &cached {
             assert!(
-                automaton.wtf8.get().is_some_and(Result::is_ok),
+                automaton.alternate.wtf8.get().is_some_and(Result::is_ok),
                 "within-limit WTF-8 regex should be cached in OnceCell"
             );
         } else {

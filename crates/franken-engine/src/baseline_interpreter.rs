@@ -4571,6 +4571,8 @@ pub enum BuiltinFunctionKind {
     Uint8ToHex,
     Uint8SetFromHex,
     MathF16round,
+    /// Append only. Existing ordinals participate in deterministic state hashes.
+    ErrorIsError,
 }
 
 /// Annex B B.2.2.2-14: each String HTML method's tag and attribute name.
@@ -6736,6 +6738,7 @@ impl BuiltinFunction {
                 .map_or("get", |(_, _, name)| name),
             BuiltinFunctionKind::ErrorPrototypeToString => "toString",
             BuiltinFunctionKind::ErrorCaptureStackTrace => "captureStackTrace",
+            BuiltinFunctionKind::ErrorIsError => "isError",
             BuiltinFunctionKind::ArrayBufferSlice => "slice",
             BuiltinFunctionKind::WeakRefDeref => "deref",
             BuiltinFunctionKind::FinalizationRegistryMethod => ["register", "unregister"]
@@ -7001,7 +7004,7 @@ impl BuiltinFunction {
             K::BigIntAsIntN | K::BigIntAsUintN => "BigInt",
             K::BigIntToString | K::BigIntToLocaleString | K::BigIntValueOf => "BigInt.prototype",
             K::ErrorPrototypeToString => "Error.prototype",
-            K::ErrorCaptureStackTrace => "Error",
+            K::ErrorCaptureStackTrace | K::ErrorIsError => "Error",
             K::ArrayBufferSlice => "ArrayBuffer.prototype",
             K::WeakRefDeref => "WeakRef.prototype",
             K::FinalizationRegistryMethod => "FinalizationRegistry.prototype",
@@ -7105,7 +7108,8 @@ impl BuiltinFunction {
         }
         let fixed = match self.kind {
             K::Uint8ToBase64 | K::Uint8ToHex => Some(0),
-            K::RegExpEscape
+            K::ErrorIsError
+            | K::RegExpEscape
             | K::Uint8FromBase64
             | K::Uint8FromHex
             | K::Uint8SetFromBase64

@@ -3294,6 +3294,18 @@ impl InterpreterCore {
                     args,
                 )
             }
+            BuiltinFunctionKind::ErrorIsError => {
+                // [[ErrorData]] is private to the argument itself. Never
+                // unwrap proxies, consult a prototype, or read a getter.
+                if args.count != 0 {
+                    let label = self.get_register_label(args.start)?.clone();
+                    self.join_into_pending_hostcall_result_label(Some(label))?;
+                }
+                Ok(Value::Bool(matches!(
+                    self.arg_or_undefined(args, 0)?,
+                    Value::Object(id) if self.inspect_is_error(id)
+                )))
+            }
             BuiltinFunctionKind::ErrorCaptureStackTrace => {
                 // V8 Error.captureStackTrace(target[, constructorOpt]): give
                 // `target` a non-enumerable `stack` whose first line is

@@ -2,6 +2,97 @@
 use super::*;
 
 #[test]
+fn error_is_error_checks_only_the_private_brand_and_follows_the_builtin_target() {
+    let source = r#"
+        const own = Object.hasOwn(Error, 'isError');
+        let result = [own, typeof TypeError.isError].join('|');
+        if (own) {
+            class Fault extends Error {}
+            const f = Error.isError;
+            const desc = Object.getOwnPropertyDescriptor(Error, 'isError');
+            const real = new Fault('missing');
+            const fake = Object.create(Error.prototype);
+            let touches = 0;
+            Object.defineProperty(fake, 'name', { get() { ++touches; throw 1; } });
+            const h = Proxy.revocable(real, {
+                get() { ++touches; throw 2; },
+                getPrototypeOf() { ++touches; throw 3; }
+            });
+            const wrapped = f(h.proxy);
+            h.revoke();
+            Object.setPrototypeOf(real, null);
+            let caught = false;
+            try { new f(null); } catch (e) { caught = f(e) && e instanceof TypeError; }
+            const inherited = RangeError.isError(new TypeError());
+            Error.isError = () => 'overridden';
+            const replaced = TypeError.isError(42);
+            delete Error.isError;
+            result = [result, f.name, f.length, desc.enumerable, desc.configurable,
+                desc.writable, f(), f('Error'), f(Error.prototype), f(real), f(fake),
+                wrapped, f(h.proxy), touches, caught, inherited, replaced, typeof TypeError.isError].join('|');
+        }
+        result;
+    "#;
+    let tree = crate::parser_api_stability::parse_script(source).unwrap();
+    let module = lower_ir0_to_ir3(
+        &Ir0Module::from_syntax_tree(tree, "brand.js"),
+        &LoweringContext::new("brand", "brand", "builtin-only"),
+    )
+    .unwrap()
+    .ir3;
+    let available = concat!(
+        "true|function|isError|1|false|true|true|false|false|false|true|",
+        "false|false|false|0|true|true|overridden|undefined"
+    );
+    for (target, expected) in [
+        (NodeBuiltinTarget::Node22, "false|undefined"),
+        (NodeBuiltinTarget::Node24, available),
+        (NodeBuiltinTarget::Node26, available),
+    ] {
+        let execution = ExecutionConfig {
+            node_builtins: target,
+            ..ExecutionConfig::default()
+        };
+        for mut config in [
+            InterpreterConfig::deterministic_from_config(&execution),
+            InterpreterConfig::throughput_from_config(&execution),
+        ] {
+            config.granted_capabilities = [
+                RuntimeCapability::VmDispatch,
+                RuntimeCapability::HeapAllocate,
+                RuntimeCapability::Builtin,
+            ]
+            .into_iter()
+            .collect();
+            let mut core = InterpreterCore::new(config, "brand");
+            assert_eq!(core.execute(&module).unwrap().value, Value::str(expected));
+            if target == NodeBuiltinTarget::Node22 {
+                continue;
+            }
+            // Borrowing the function through another builtin must not
+            // discard the label of an argument that fails the check.
+            core.write_reg_with_label(1, Value::Int(7), Label::Secret)
+                .unwrap();
+            core.clear_pending_hostcall_result_label();
+            let result = core
+                .dispatch_builtin_function(
+                    &module,
+                    &BuiltinFunction::new_kind(BuiltinFunctionKind::ErrorIsError),
+                    RegRange { start: 1, count: 1 },
+                    None,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(result, Value::Bool(false));
+            assert_eq!(
+                core.take_pending_hostcall_result_label(),
+                Some(Label::Secret)
+            );
+        }
+    }
+}
+
+#[test]
 fn uri_decode_percent_octets_match_strict_utf8_without_reinterpreting_results() {
     use std::fmt::Write as _;
     let check = |bytes: &[u8]| {

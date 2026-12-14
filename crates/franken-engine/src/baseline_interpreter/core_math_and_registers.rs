@@ -14184,7 +14184,7 @@ impl InterpreterCore {
                 );
                 keys.extend(["dispose", "asyncDispose"]);
             }
-            "Error" => keys.push("stackTraceLimit"),
+            "Error" => keys.extend(["isError", "stackTraceLimit"]),
             "RegExp" => keys.push("escape"),
             "Uint8Array" => keys.extend(["BYTES_PER_ELEMENT", "fromBase64", "fromHex"]),
             _ if TypedArrayKind::from_type_name(name).is_some() => keys.push("BYTES_PER_ELEMENT"),
@@ -14292,6 +14292,15 @@ impl InterpreterCore {
             "asUintN" if name == "BigInt" => Value::BuiltinFunction(BuiltinFunction::new_kind(
                 BuiltinFunctionKind::BigIntAsUintN,
             )),
+            "isError"
+                if name == "Error"
+                    && matches!(
+                        self.config.node_builtins,
+                        NodeBuiltinTarget::Node24 | NodeBuiltinTarget::Node26
+                    ) =>
+            {
+                Value::BuiltinFunction(BuiltinFunction::new_kind(BuiltinFunctionKind::ErrorIsError))
+            }
             // V8 statics that Node code relies on: Error.captureStackTrace
             // and Error.stackTraceLimit (10, as in V8).
             "captureStackTrace" if name == "Error" => Value::BuiltinFunction(

@@ -1,5 +1,5 @@
 //! Safe-Rust monotone element-kind lattice (`DenseElems`) and hash-consed
-//! out-of-line `ShapeSlots` property carrier (`ObjectProperties`) for Lever 4B
+//! shared shapes with compact property slots (`ObjectProperties`) for Lever 4B
 //! (`RC-1210-4B`, `bd-rc-2026-12-10-epic-jjbob.16`).
 //!
 //! Architectural properties (`#![forbid(unsafe_code)]`, deterministic `BTreeMap` only):
@@ -10,8 +10,8 @@
 //!   O(1) GC root skipping for `Empty`/`PackedSmi`/`PackedF64`.
 //! - **Ordinary named properties (`OrdinaryProps`)** share immutable
 //!   `Arc<ShapeDescriptor>` key tables across all instances of a shape and store
-//!   only flat `Vec<TaggedVal>` slots (`8 B/prop`) on each object, eliminating
-//!   per-object key duplication (~220 B/prop -> 8 B/prop).
+//!   one eight-byte tag per property. The first three tags fit in the
+//!   property carrier. Larger shapes share the same slice interface.
 //! - **Zero split-brain**: `ObjectProperties` exposes zero-materialization hot
 //!   methods (`get_value`, `get_index_value`, `get_index_tagged`,
 //!   `get_ordinary_slot_tagged`, `overwrite_ordinary_slot_tagged`,
@@ -1325,13 +1325,117 @@ impl DenseElems {
     }
 }
 
+const INLINE_SHAPE_WORDS: usize = 3;
+
+/// Most object literals, iterator results and array length slots need
+/// just a few tags. Store them in the space already budgeted for the
+/// ordinary property carrier. A fourth slot moves the prefix once into a
+/// growable vector. Only the occupied slice participates in reads, roots,
+/// equality and guest memory accounting.
+#[derive(Debug, Clone)]
+pub(crate) enum ShapeWords {
+    Inline {
+        len: u8,
+        tags: [TaggedVal; INLINE_SHAPE_WORDS],
+    },
+    Grow(Vec<TaggedVal>),
+}
+
+impl Default for ShapeWords {
+    #[inline]
+    fn default() -> Self {
+        Self::Inline {
+            len: 0,
+            tags: [TaggedVal::UNDEFINED; INLINE_SHAPE_WORDS],
+        }
+    }
+}
+
+impl ShapeWords {
+    #[inline]
+    fn with_capacity(capacity: usize) -> Self {
+        if capacity <= INLINE_SHAPE_WORDS {
+            Self::default()
+        } else {
+            Self::Grow(Vec::with_capacity(capacity))
+        }
+    }
+
+    #[inline]
+    fn from_slice(values: &[TaggedVal]) -> Self {
+        if values.len() > INLINE_SHAPE_WORDS {
+            return Self::Grow(values.to_vec());
+        }
+        let mut tags = [TaggedVal::UNDEFINED; INLINE_SHAPE_WORDS];
+        tags[..values.len()].copy_from_slice(values);
+        Self::Inline {
+            len: values.len() as u8,
+            tags,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, value: TaggedVal) {
+        match self {
+            Self::Inline { len, tags } if usize::from(*len) < tags.len() => {
+                tags[usize::from(*len)] = value;
+                *len += 1;
+            }
+            Self::Inline { tags, .. } => {
+                let mut values = Vec::with_capacity(tags.len() + 1);
+                values.extend_from_slice(tags);
+                values.push(value);
+                *self = Self::Grow(values);
+            }
+            Self::Grow(values) => values.push(value),
+        }
+    }
+
+    fn reserve(&mut self, additional: usize) {
+        match self {
+            Self::Inline { len, tags } => {
+                let used = usize::from(*len);
+                let needed = used.saturating_add(additional);
+                if needed > tags.len() {
+                    let mut values = Vec::with_capacity(needed);
+                    values.extend_from_slice(&tags[..used]);
+                    *self = Self::Grow(values);
+                }
+            }
+            Self::Grow(values) => values.reserve(additional),
+        }
+    }
+}
+
+impl std::ops::Deref for ShapeWords {
+    type Target = [TaggedVal];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Inline { len, tags } => &tags[..usize::from(*len)],
+            Self::Grow(values) => values,
+        }
+    }
+}
+
+impl std::ops::DerefMut for ShapeWords {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::Inline { len, tags } => &mut tags[..usize::from(*len)],
+            Self::Grow(values) => values,
+        }
+    }
+}
+
 /// Out-of-line storage for a shaped object that holds at least one non-inline
 /// property value (e.g. a string > 6 bytes, non-ASCII string, BigInt, or Builtin).
 /// Property keys are STILL shared via `Arc<ShapeDescriptor>` (zero per-object key cost).
 #[derive(Debug, Clone)]
 pub(crate) struct ShapeSlotsOverflow {
     pub(crate) shape: Arc<ShapeDescriptor>,
-    pub(crate) slots: Vec<TaggedVal>,
+    pub(crate) slots: ShapeWords,
     pub(crate) overflow: Vec<Value>,
     pub(crate) overflow_bytes: u64,
     pub(crate) live_overflow: usize,
@@ -1346,7 +1450,7 @@ pub(crate) enum OrdinaryProps {
     /// `TaggedVal` slots (`8 B/prop`, ZERO per-object key strings!).
     ShapedInline {
         shape: Arc<ShapeDescriptor>,
-        slots: Vec<TaggedVal>,
+        slots: ShapeWords,
     },
     /// Shaped object with one or more non-inline values in `overflow` (`8 B/prop`
     /// + real overflow value bytes; keys STILL shared in `ShapeDescriptor`).
@@ -1400,7 +1504,7 @@ impl ObjectProperties {
         if shape.len() != props.len() {
             return None;
         }
-        let mut slots = Vec::with_capacity(props.len());
+        let mut slots = ShapeWords::with_capacity(props.len());
         let mut overflow = Vec::new();
         let mut overflow_bytes = 0;
         let mut live_overflow = 0;
@@ -1569,7 +1673,7 @@ impl ObjectProperties {
                 OrdinaryProps::Empty => OrderedStringMap::new(),
                 OrdinaryProps::ShapedInline { shape, slots } => {
                     let mut map = OrderedStringMap::with_ordinary_capacity(slots.len());
-                    for (key, tv) in shape.keys.iter().zip(slots) {
+                    for (key, &tv) in shape.keys.iter().zip(slots.iter()) {
                         let val = tv.try_to_scalar_value().unwrap_or(Value::Undefined);
                         map.insert_new_ordinary_shared_unchecked(Arc::clone(key), val);
                     }
@@ -1577,7 +1681,7 @@ impl ObjectProperties {
                 }
                 OrdinaryProps::ShapedOverflow(mut ov) => {
                     let mut map = OrderedStringMap::with_ordinary_capacity(ov.slots.len());
-                    for (key, tv) in ov.shape.keys.iter().zip(ov.slots) {
+                    for (key, &tv) in ov.shape.keys.iter().zip(ov.slots.iter()) {
                         let val = if let Some(idx) = tv.as_side_table() {
                             std::mem::replace(&mut ov.overflow[idx as usize], Value::Undefined)
                         } else {
@@ -1827,12 +1931,12 @@ impl ObjectProperties {
         match &self.ordinary {
             OrdinaryProps::Empty => {}
             OrdinaryProps::ShapedInline { slots, .. } => {
-                for &tv in slots {
+                for &tv in slots.iter() {
                     visit_tagged(ctx, tv);
                 }
             }
             OrdinaryProps::ShapedOverflow(ov) => {
-                for &tv in &ov.slots {
+                for &tv in ov.slots.iter() {
                     if tv.as_side_table().is_none() {
                         visit_tagged(ctx, tv);
                     }
@@ -2158,8 +2262,6 @@ impl ObjectProperties {
                 }
                 // Upgrade ShapedInline -> ShapedOverflow to hold the non-inline value
                 // while keeping the shared ShapeDescriptor and 8B/prop slots!
-                let shape = Arc::clone(shape);
-                let mut slots = std::mem::take(slots);
                 let mut overflow = Vec::with_capacity(2);
                 let mut overflow_bytes = 0u64;
                 let mut live_overflow = 0usize;
@@ -2169,6 +2271,8 @@ impl ObjectProperties {
                     &mut overflow_bytes,
                     &mut live_overflow,
                 )?;
+                let shape = Arc::clone(shape);
+                let mut slots = std::mem::take(slots);
                 slots[slot] = tv;
                 self.ordinary = OrdinaryProps::ShapedOverflow(Box::new(ShapeSlotsOverflow {
                     shape,
@@ -2234,11 +2338,9 @@ impl ObjectProperties {
                     return Err(value);
                 }
                 if let Some(tv) = try_encode_lossless_inline_tagged(&value) {
-                    let mut slots = Vec::with_capacity(4);
-                    slots.push(tv);
                     self.ordinary = OrdinaryProps::ShapedInline {
                         shape: next_shape,
-                        slots,
+                        slots: ShapeWords::from_slice(&[tv]),
                     };
                     return Ok(0);
                 }
@@ -2251,11 +2353,9 @@ impl ObjectProperties {
                     &mut overflow_bytes,
                     &mut live_overflow,
                 )?;
-                let mut slots = Vec::with_capacity(4);
-                slots.push(tv);
                 self.ordinary = OrdinaryProps::ShapedOverflow(Box::new(ShapeSlotsOverflow {
                     shape: next_shape,
-                    slots,
+                    slots: ShapeWords::from_slice(&[tv]),
                     overflow,
                     overflow_bytes,
                     live_overflow,
@@ -2272,7 +2372,6 @@ impl ObjectProperties {
                     *shape = next_shape;
                     return Ok(slot);
                 }
-                let mut slots = std::mem::take(slots);
                 let mut overflow = Vec::with_capacity(2);
                 let mut overflow_bytes = 0u64;
                 let mut live_overflow = 0usize;
@@ -2282,6 +2381,7 @@ impl ObjectProperties {
                     &mut overflow_bytes,
                     &mut live_overflow,
                 )?;
+                let mut slots = std::mem::take(slots);
                 let slot = slots.len();
                 slots.push(tv);
                 self.ordinary = OrdinaryProps::ShapedOverflow(Box::new(ShapeSlotsOverflow {
@@ -2341,7 +2441,7 @@ impl ObjectProperties {
         self.invalidate_view();
         self.ordinary = OrdinaryProps::ShapedInline {
             shape,
-            slots: Vec::from(slots),
+            slots: ShapeWords::from_slice(slots),
         };
         Ok(slots.len() - 1)
     }
@@ -2363,7 +2463,7 @@ impl ObjectProperties {
             {
                 self.ordinary = OrdinaryProps::ShapedInline {
                     shape: desc,
-                    slots: vec![TaggedVal::from_smi(smi)],
+                    slots: ShapeWords::from_slice(&[TaggedVal::from_smi(smi)]),
                 };
                 return 0;
             }
@@ -3385,7 +3485,7 @@ impl PartialEq for ObjectProperties {
             ) = (&self.ordinary, &other.ordinary)
             && (Arc::ptr_eq(sa, sb) || sa.keys == sb.keys)
         {
-            return va == vb;
+            return va[..] == vb[..];
         }
         if let Some(false) = fast_indices_equal {
             return false;
@@ -3423,6 +3523,150 @@ impl<'de> Deserialize<'de> for ObjectProperties {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn data_shape(keys: &[&str]) -> Arc<ShapeDescriptor> {
+        let id = keys.len() as u32;
+        ShapeDescriptor::new(
+            id,
+            (id > 1).then(|| id - 1),
+            ShapeDescriptorFlags {
+                is_array: false,
+                is_frozen: false,
+                is_builtin_prototype: false,
+                all_indices_writable: true,
+            },
+            keys.iter().map(|k| Arc::new((*k).into())).collect(),
+            vec![SHAPE_FLAG_DEFAULT_DATA; keys.len()],
+        )
+    }
+
+    #[test]
+    fn shaped_slots_spill_once_and_keep_only_the_occupied_prefix_observable() {
+        let keys = ["b", "a", "child", "d", "e", "f", "g", "h", "i", "j"];
+        let values = [
+            Value::Int(7),
+            Value::Float(Float64::new(-0.0)),
+            Value::Object(super::super::ObjectId(17)),
+            Value::Bool(false),
+            Value::Undefined,
+            Value::Str("six123".into()),
+            Value::Null,
+            Value::Int(i64::from(u32::MAX)),
+            Value::Float(Float64::new(1.25)),
+            Value::Int(-9),
+        ];
+        let mut props = ObjectProperties::new();
+        let mut tags = vec![];
+        for (i, value) in values.iter().enumerate() {
+            let shape = data_shape(&keys[..=i]);
+            assert_eq!(
+                props.push_shaped_slot(Arc::clone(&shape), value.clone()),
+                Ok(i)
+            );
+            tags.push(try_encode_lossless_inline_tagged(value).unwrap());
+            let mut batch = ObjectProperties::new();
+            assert_eq!(batch.init_shaped_inline(shape, &tags), Ok(i));
+            for obj in [&props, &batch] {
+                let OrdinaryProps::ShapedInline { slots, .. } = &obj.ordinary else {
+                    panic!("unexpected storage for slot {i}");
+                };
+                assert_eq!(matches!(slots, ShapeWords::Inline { .. }), i < 3);
+                assert_eq!(obj.ordinary_estimated_bytes(), 8 * (i as u64 + 1));
+                assert_eq!(obj.get_ordinary_slot_value(i + 1), None);
+                for (j, expected) in values[..=i].iter().enumerate() {
+                    assert_eq!(obj.get_ordinary_slot_value(j).as_ref(), Some(expected));
+                }
+                let mut roots = vec![];
+                obj.visit_gc_roots_with(
+                    &mut roots,
+                    |v, tag| v.push(tag),
+                    |_, _| panic!("unexpected overflow"),
+                );
+                assert_eq!(roots, tags);
+                assert!(!obj.is_materialized_view_cached());
+            }
+            assert_eq!(props, batch);
+            batch.reserve_plain_keys(16);
+            assert!(matches!(
+                batch.ordinary,
+                OrdinaryProps::ShapedInline {
+                    slots: ShapeWords::Grow(_),
+                    ..
+                }
+            ));
+            assert_eq!(props, batch);
+            assert_eq!(props.estimated_bytes(), batch.estimated_bytes());
+        }
+    }
+
+    #[test]
+    fn shaped_slots_cover_array_length_overflow_mutation_and_dictionary_conversion() {
+        let mut array = ObjectProperties::new();
+        assert_eq!(array.init_array_length_shaped(2, None), 0);
+        assert!(matches!(
+            array.ordinary,
+            OrdinaryProps::ShapedInline {
+                slots: ShapeWords::Inline { len: 1, .. },
+                ..
+            }
+        ));
+        assert_eq!(array.get_ordinary_slot_value(0), Some(Value::Int(2)));
+
+        let keys = ["z", "a", "k", "m"];
+        let long = Value::Str("outside the tag".into());
+        let child = Value::Object(super::super::ObjectId(42));
+        let mut p = ObjectProperties::from_shaped_batch(
+            data_shape(&keys[..2]),
+            &[("z", child.clone()), ("a", Value::Int(7))],
+        )
+        .unwrap();
+        let original = p.clone();
+        assert_eq!(p.get("a"), Some(&Value::Int(7)));
+        assert!(p.is_materialized_view_cached());
+        p.overwrite_ordinary_slot_value(1, long.clone()).unwrap();
+        assert!(!p.is_materialized_view_cached());
+        assert_eq!(original.get_ordinary_slot_value(1), Some(Value::Int(7)));
+        let direct = ObjectProperties::from_shaped_batch(
+            data_shape(&keys[..2]),
+            &[("z", child.clone()), ("a", long.clone())],
+        )
+        .unwrap();
+        assert_eq!(p, direct);
+        assert_eq!(
+            p.push_shaped_slot(data_shape(&keys[..3]), Value::Bool(true)),
+            Ok(2)
+        );
+        let OrdinaryProps::ShapedOverflow(ov) = &p.ordinary else {
+            panic!("missing overflow")
+        };
+        assert!(matches!(ov.slots, ShapeWords::Inline { len: 3, .. }));
+        assert_eq!(p.push_shaped_slot(data_shape(&keys), Value::Int(4)), Ok(3));
+        let OrdinaryProps::ShapedOverflow(ov) = &p.ordinary else {
+            panic!("lost overflow")
+        };
+        assert!(matches!(ov.slots, ShapeWords::Grow(_)));
+        let mut visited = vec![];
+        p.visit_gc_roots_with(
+            &mut visited,
+            |v, tag| v.push(tag.try_to_scalar_value().unwrap()),
+            |v, value| v.push(value.clone()),
+        );
+        assert_eq!(
+            visited,
+            [child, Value::Bool(true), Value::Int(4), long.clone()]
+        );
+        assert_eq!(p.exact_keys(), keys.map(JsString::from));
+        assert_eq!(
+            p.ordinary_estimated_bytes(),
+            4 * 8 + 32 + InterpreterCore::estimate_value_bytes(&long)
+        );
+        let wire = serde_json::to_string(&p).unwrap();
+        assert_eq!(serde_json::from_str::<ObjectProperties>(&wire).unwrap(), p);
+        assert_eq!(p.remove("a"), Some(long));
+        assert_eq!(p.exact_keys(), ["z", "k", "m"].map(JsString::from));
+        assert_eq!(p.get("k"), Some(&Value::Bool(true)));
+        assert_eq!(p.get("a"), None);
+    }
 
     #[test]
     fn dense_elems_range_edits_match_vec_splice_across_widths_and_heads() {

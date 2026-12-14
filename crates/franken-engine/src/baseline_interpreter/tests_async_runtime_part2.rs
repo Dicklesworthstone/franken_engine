@@ -14102,6 +14102,52 @@ fn array_length_truncation_classification_skips_growth_scans() {
 }
 
 #[test]
+fn array_length_truncation_uses_physical_suffix_without_materializing_packed_entries() {
+    let assert_suffixes = |object: &HeapObject| {
+        let reference = object.properties.clone();
+        for len in [0_u32, 1, 39, 61, 127, 128, 129, u32::MAX] {
+            let expected: Vec<_> = reference
+                .keys()
+                .filter(|key| canonical_array_index(key).is_some_and(|index| index >= len))
+                .cloned()
+                .collect();
+            assert_eq!(
+                InterpreterCore::array_length_truncation_keys(object, i64::from(len)),
+                Some(expected),
+                "length {len}"
+            );
+        }
+    };
+    for value in [
+        Value::Int(3),
+        Value::Float(Float64::new(-0.0)),
+        Value::str("a string stored outside the inline slot"),
+    ] {
+        let mut object = HeapObject {
+            is_array: true,
+            ..Default::default()
+        };
+        for index in 0..129 {
+            object.properties.insert_index(index, value.clone());
+        }
+        assert_eq!(object.properties.shift_dense_index_values(129), Some(value));
+        // A public write can leave a last element beyond visible length.
+        // Ordinary names, including non-canonical numeric strings, survive.
+        object.properties.insert("length".into(), Value::Int(127));
+        for name in ["unit", "040", "-0", "4294967295"] {
+            object.properties.insert(name.into(), Value::Bool(true));
+        }
+        assert_eq!(object.properties.dense_elems_len(), 128);
+        assert_suffixes(&object);
+        assert!(!object.properties.is_materialized_view_cached());
+
+        assert!(object.properties.remove_index(61).is_some());
+        assert!(object.properties.is_dense_sparse());
+        assert_suffixes(&object);
+    }
+}
+
+#[test]
 fn public_sparse_array_state_keeps_conservative_length_truncation() {
     let mut core = test_interpreter();
     let array = core

@@ -570,6 +570,16 @@ impl InterpreterCore {
                 let text = self.builtin_arg_text(Some(module), args, 0)?;
                 Ok(js_number_to_value(Self::parse_date_string(&text)))
             }
+            BuiltinFunctionKind::RegExpEscape => {
+                let argument = self.arg_or_undefined(args, 0)?;
+                let Value::Str(input) = argument else {
+                    return Err(InterpreterError::TypeError {
+                        expected: "string for RegExp.escape".to_string(),
+                        got: argument.type_name().to_string(),
+                    });
+                };
+                self.regexp_escape_literal(input).map(Value::Str)
+            }
             BuiltinFunctionKind::RegExpPrototypeExec => {
                 let receiver = receiver.unwrap_or(Value::Undefined);
                 // ES2020 21.2.5.2.1: after the receiver check, ToString(string)

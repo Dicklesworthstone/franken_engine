@@ -4560,6 +4560,7 @@ pub enum BuiltinFunctionKind {
     MapGetOrInsertComputed,
     WeakMapGetOrInsert,
     WeakMapGetOrInsertComputed,
+    RegExpEscape,
 }
 
 /// Annex B B.2.2.2-14: each String HTML method's tag and attribute name.
@@ -6506,6 +6507,7 @@ impl BuiltinFunction {
             | BuiltinFunctionKind::PromiseAllSettledRejectElement
             | BuiltinFunctionKind::PromiseAnyRejectElement => "",
             BuiltinFunctionKind::RegExpTest => "test",
+            BuiltinFunctionKind::RegExpEscape => "escape",
             BuiltinFunctionKind::ObjectHasOwnProperty => "hasOwnProperty",
             BuiltinFunctionKind::ObjectPrototypePropertyIsEnumerable => "propertyIsEnumerable",
             BuiltinFunctionKind::ObjectPrototypeValueOf => "valueOf",
@@ -6952,6 +6954,7 @@ impl BuiltinFunction {
             | K::RegExpTest
             | K::RegExpPrototypeToString
             | K::RegExpPrototypeCompile => "RegExp.prototype",
+            K::RegExpEscape => "RegExp",
             K::DateNow | K::DateParse | K::DateUtc => "Date",
             K::DateGetTime | K::DatePrototypeMethod | K::DatePrototypeToPrimitive => {
                 "Date.prototype"
@@ -7078,6 +7081,7 @@ impl BuiltinFunction {
                 .map(|(_, _, length)| length);
         }
         let fixed = match self.kind {
+            K::RegExpEscape => Some(1),
             K::MapGetOrInsert
             | K::MapGetOrInsertComputed
             | K::WeakMapGetOrInsert

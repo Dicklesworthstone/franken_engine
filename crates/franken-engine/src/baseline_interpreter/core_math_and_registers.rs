@@ -14094,6 +14094,7 @@ impl InterpreterCore {
                 keys.extend(["dispose", "asyncDispose"]);
             }
             "Error" => keys.push("stackTraceLimit"),
+            "RegExp" => keys.push("escape"),
             _ if TypedArrayKind::from_type_name(name).is_some() => keys.push("BYTES_PER_ELEMENT"),
             _ => {}
         }
@@ -14205,6 +14206,15 @@ impl InterpreterCore {
                 BuiltinFunction::new_kind(BuiltinFunctionKind::ErrorCaptureStackTrace),
             ),
             "stackTraceLimit" if name == "Error" => Value::Int(10),
+            "escape"
+                if name == "RegExp"
+                    && matches!(
+                        self.config.node_builtins,
+                        NodeBuiltinTarget::Node24 | NodeBuiltinTarget::Node26
+                    ) =>
+            {
+                Value::BuiltinFunction(BuiltinFunction::new_kind(BuiltinFunctionKind::RegExpEscape))
+            }
             // bd-9vouw.113: RegExp.$1, lastMatch, ... from the last match.
             key if name == "RegExp" && is_legacy_regexp_static(key) => {
                 self.legacy_regexp_static_value(key)?

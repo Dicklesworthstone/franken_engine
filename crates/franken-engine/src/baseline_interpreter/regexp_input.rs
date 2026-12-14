@@ -433,7 +433,123 @@ impl RegExpOutput {
     }
 }
 
+/// A literal embedded in a pattern has different quoting rules from
+/// RegExp.prototype.source. In particular identity escapes are invalid for
+/// many ASCII punctuators in Unicode mode.
+enum LiteralEscape {
+    Plain(char),
+    Slash(char),
+    Hex(u16),
+}
+
+impl LiteralEscape {
+    fn classify(code: Result<char, std::char::DecodeUtf16Error>, first: bool) -> Self {
+        let c = match code {
+            Ok(c) => c,
+            Err(lone) => return Self::Hex(lone.unpaired_surrogate()),
+        };
+        match c {
+            '^' | '$' | '\\' | '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|'
+            | '/' => Self::Slash(c),
+            '\t' => Self::Slash('t'),
+            '\n' => Self::Slash('n'),
+            '\u{000b}' => Self::Slash('v'),
+            '\u{000c}' => Self::Slash('f'),
+            '\r' => Self::Slash('r'),
+            // After the syntax characters above, every ASCII punctuation
+            // character except underscore is an OtherPunctuator.
+            _ if (first && c.is_ascii_alphanumeric())
+                || (c != '_' && c.is_ascii_punctuation())
+                || super::primitive_conversion::is_js_whitespace(c) =>
+            {
+                Self::Hex(c as u16)
+            }
+            _ => Self::Plain(c),
+        }
+    }
+
+    fn byte_len(&self) -> usize {
+        match self {
+            Self::Plain(c) => c.len_utf8(),
+            Self::Slash(_) => 2,
+            Self::Hex(0..=0xff) => 4,
+            Self::Hex(_) => 6,
+        }
+    }
+
+    fn append(self, out: &mut String) {
+        match self {
+            Self::Plain(c) => out.push(c),
+            Self::Slash(c) => {
+                out.push('\\');
+                out.push(c);
+            }
+            Self::Hex(unit) => {
+                const DIGITS: &[u8; 16] = b"0123456789abcdef";
+                let digit = |n: u16| char::from(DIGITS[usize::from(n & 15)]);
+                if unit <= 0xff {
+                    out.push_str("\\x");
+                } else {
+                    out.push_str("\\u");
+                    out.push(digit(unit >> 12));
+                    out.push(digit(unit >> 8));
+                }
+                out.push(digit(unit >> 4));
+                out.push(digit(unit));
+            }
+        }
+    }
+}
+
 impl InterpreterCore {
+    fn walk_regexp_literal(
+        &mut self,
+        text: &JsString,
+        mut visit: impl FnMut(LiteralEscape),
+    ) -> Result<(), InterpreterError> {
+        let step = |(index, point): (usize, _)| {
+            if index.is_multiple_of(64) {
+                self.json_charge_work()?;
+            }
+            visit(LiteralEscape::classify(point, index == 0));
+            Ok(())
+        };
+        if text.concat_parts().nodes == 0
+            && let Some(s) = text.as_str()
+        {
+            s.chars().map(Ok).enumerate().try_for_each(step)
+        } else {
+            // Avoid joining a rope or substituting U+FFFD for lone units.
+            char::decode_utf16(text.encode_utf16())
+                .enumerate()
+                .try_for_each(step)
+        }
+    }
+
+    pub(super) fn regexp_escape_literal(
+        &mut self,
+        text: JsString,
+    ) -> Result<JsString, InterpreterError> {
+        // Every substitution increases the projected byte length. An equal
+        // length therefore means the original string can be shared directly.
+        let mut bytes = 0usize;
+        self.walk_regexp_literal(&text, |part| bytes = bytes.saturating_add(part.byte_len()))?;
+        self.check_string_limit(bytes)?;
+        if bytes == text.len() {
+            return Ok(text);
+        }
+        // The temporary and the final Arc<str> coexist during publication.
+        let mut charge = self.reserve_regexp_temporary(bytes as u64)?;
+        let mut out = String::with_capacity(bytes);
+        self.reconcile_regexp_capacity(&mut charge, out.capacity() as u64)?;
+        self.check_temporary_memory_budget(
+            MEMORY_ESTIMATE_STRING_BASE_BYTES.saturating_add(bytes as u64),
+        )?;
+        self.walk_regexp_literal(&text, |part| part.append(&mut out))?;
+        debug_assert_eq!(out.len(), bytes);
+        Ok(JsString::from(out))
+    }
+
     /// Decode a matched byte span `(from, to)` from `input`, sharing `subject`
     /// directly when the span covers the whole subject (avoiding full-string
     /// decode and temporary-budget overhead on full-subject matches such as
@@ -748,6 +864,107 @@ mod tests {
         let mut config = InterpreterConfig::quickjs_defaults();
         config.granted_capabilities = [RuntimeCapability::HeapAllocate].into_iter().collect();
         InterpreterCore::new(config, "regexp-temporary-reservations")
+    }
+
+    #[test]
+    fn regexp_escape_preserves_code_points_and_distinguishes_lone_units() {
+        let mut core = core();
+        for (text, expected) in [
+            ("", ""),
+            ("7ab9", r"\x37ab9"),
+            ("a1_é", r"\x611_é"),
+            (" a.b/c,d-e", r"\x20a\.b\/c\x2cd\x2de"),
+            (
+                "\0\u{0008}\t\n\u{000b}\u{000c}\r",
+                "\0\u{0008}\\t\\n\\v\\f\\r",
+            ),
+            (
+                "é$\u{00a0}\u{0085}\u{feff}\u{2028}\u{3000}",
+                "é\\$\\xa0\u{0085}\\ufeff\\u2028\\u3000",
+            ),
+            (
+                "[]\\^{}|+*<>=:&@!%~'\"",
+                r"\[\]\\\^\{\}\|\+\*\x3c\x3e\x3d\x3a\x26\x40\x21\x25\x7e\x27\x22",
+            ),
+            ("💛\u{fffd}", "💛\u{fffd}"),
+        ] {
+            assert_eq!(
+                core.regexp_escape_literal(JsString::from(text))
+                    .unwrap()
+                    .as_str(),
+                Some(expected)
+            );
+        }
+        let units = [0xd800, 0x5a, 0xdfff, 0xd83d, 0xdc9b];
+        assert_eq!(
+            core.regexp_escape_literal(JsString::from_code_units(&units))
+                .unwrap()
+                .as_str(),
+            Some(r"\ud800Z\udfff💛")
+        );
+        // Feed every code unit in order. The adjacent high and low units at
+        // the DBFF/DC00 boundary form a pair. This fingerprint comes from
+        // RegExp.escape in Node 26.15.0 followed by the same UTF-16 fold.
+        let units: Vec<_> = (0..=u16::MAX).collect();
+        let escaped = core
+            .regexp_escape_literal(JsString::from_code_units(&units))
+            .unwrap();
+        assert_eq!(escaped.utf16_len(), 75_930);
+        let fingerprint = escaped.encode_utf16().fold(0_i32, |acc, unit| {
+            acc.wrapping_mul(31).wrapping_add(i32::from(unit))
+        });
+        assert_eq!(fingerprint, -1_155_266_452);
+    }
+
+    #[test]
+    fn regexp_escape_budgets_the_projected_output_and_both_linear_passes() {
+        use super::super::CancellationToken;
+        let mut core = core();
+        let text = JsString::from("-".repeat(65));
+        core.config.instruction_budget = 3;
+        assert!(matches!(
+            core.regexp_escape_literal(text.clone()),
+            Err(InterpreterError::BudgetExhausted { .. })
+        ));
+        assert_eq!(core.instructions_executed, 3);
+        assert_eq!(core.regexp_temporary_bytes.get(), 0);
+        core.config.instruction_budget = 1024;
+        core.config.max_string_size = 259;
+        assert!(matches!(
+            core.regexp_escape_literal(text.clone()),
+            Err(InterpreterError::StringLimitExceeded {
+                length: 260,
+                max: 259
+            })
+        ));
+        core.config.max_string_size = 260;
+        let before = core.estimated_memory_bytes();
+        let peak = before + 2 * 260 + MEMORY_ESTIMATE_STRING_BASE_BYTES;
+        core.config.max_total_memory_bytes = peak - 1;
+        assert!(matches!(
+            core.regexp_escape_literal(text.clone()),
+            Err(InterpreterError::MemoryBudgetExceeded { .. })
+        ));
+        assert_eq!(core.regexp_temporary_bytes.get(), 0);
+        core.config.max_total_memory_bytes = peak;
+        let start = core.instructions_executed;
+        let output = core.regexp_escape_literal(text.clone()).unwrap();
+        assert_eq!(core.instructions_executed - start, 4);
+        assert_eq!(output, JsString::from(r"\x2d".repeat(65)));
+        assert_eq!(core.estimated_memory_bytes(), before);
+        core.config.max_total_memory_bytes = before;
+        let plain = JsString::from("_".repeat(65));
+        let ptr = plain.as_utf8_projection().as_ptr();
+        let shared = core.regexp_escape_literal(plain).unwrap();
+        assert_eq!(shared.as_utf8_projection().as_ptr(), ptr);
+        let token = CancellationToken::new();
+        token.cancel();
+        core.config.cancellation_token = Some(token);
+        assert!(matches!(
+            core.regexp_escape_literal(text),
+            Err(InterpreterError::Cancelled)
+        ));
+        assert_eq!(core.regexp_temporary_bytes.get(), 0);
     }
 
     #[test]

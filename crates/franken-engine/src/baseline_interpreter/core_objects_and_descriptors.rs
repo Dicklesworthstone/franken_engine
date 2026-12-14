@@ -8532,16 +8532,8 @@ impl InterpreterCore {
         let telemetry = !is_language_operation_tag(cap);
         let args_hash = (telemetry && self.telemetry_recorder.remaining_capacity() > 0)
             .then(|| self.hostcall_arguments_hash(args));
-        if cap.starts_with("builtin:Math") {
-            for offset in 0..args.count {
-                if let Value::BigInt(_) = self.read_reg(args.start + offset)? {
-                    return Err(InterpreterError::TypeError {
-                        expected: "Number argument for a Math function".to_string(),
-                        got: "bigint (cannot convert a BigInt value to a number)".to_string(),
-                    });
-                }
-            }
-        }
+        // Math consumers apply ToNumber only when they reach each argument.
+        // Even a later BigInt cannot preempt valueOf on an earlier argument.
         self.gc_enter_builtin();
         let outcome = match prepared_data_view {
             Some(prepared) => self

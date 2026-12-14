@@ -1,5 +1,5 @@
-//! bd-9vouw.63: every `Math.*` function applies ES2020 ToNumber to each
-//! argument, in argument order.
+//! Each `Math.*` function applies ES2020 ToNumber in order, only to the
+//! arguments it consumes (bd-9vouw.63, bd-9vouw.533).
 //!
 //! Before the change most Math arms matched `Int`/`Float` and returned NaN
 //! for everything else: `Math.floor('5')`, `Math.sqrt('16')`, `Math.ceil(null)`
@@ -7,7 +7,8 @@
 //! arms hand-rolled a partial conversion (`'  7 '` parsed as NaN), objects
 //! with `valueOf` were NaN, and Symbol/BigInt arguments returned NaN instead
 //! of throwing TypeError. Each program runs through the real `frankenctl`
-//! binary; expected lines were produced by Node v22.2.0 on the identical text.
+//! binary. Expected lines were produced by Node v22.2.0 or v22.11.0 on
+//! the identical text.
 //! Transcendental results are compared at 12 significant digits so the test
 //! checks argument conversion, not last-ulp libm agreement with V8.
 //! No-claim: string-to-number edge cases beyond these (hex, exponent forms)
@@ -18,8 +19,38 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// (name, source, Node v22.2.0 output)
+/// (name, source, Node 22 output)
 const CASES: &[(&str, &str, &str)] = &[
+    (
+        "surplus_arguments",
+        r#"console.log(Math.sqrt(4,9n),Math.floor(3.9,1n),Math.pow(2,3,7n),Math.imul(3,5,8n),Math.fround(2,3n),Math.atan2(0,1,7n));"#,
+        "2 3 8 15 2 0",
+    ),
+    (
+        "prior_coercions_and_guest_exceptions",
+        r#"let trace="";
+const a={valueOf(){trace+="a";return 3;}}, b={valueOf(){trace+="b";throw 41;}};
+try{Math.max(a,2n,b);}catch(e){trace+=e.name;}
+try{Math.min(NaN,b,2n);}catch(e){trace+=e;}
+try{Math.hypot(Infinity,a,2n);}catch(e){trace+=e.name;}
+try{Math.imul(b,2n);}catch(e){trace+=e;}
+console.log(trace);"#,
+        "aTypeErrorb41aTypeErrorb41",
+    ),
+    (
+        "aliased_and_spread_arguments",
+        r#"let log="";
+const a={valueOf(){log+="a";return NaN;}}, b={valueOf(){log+="b";return 1;}}, c={valueOf(){log+="c";throw "guest";}};
+for(const name of ["max","min","hypot","pow","atan2","imul","sqrt","fround"]){
+  const f=Math[name];
+  for(const args of [[a,2n,b],[a,b,c],[c,2n]]){
+    try{f(...args);log+="ok";}catch(e){log+=e==="guest"?"g":e.name;}
+  }
+  log+="|";
+}
+console.log(log);"#,
+        "aTypeErrorabcgcg|aTypeErrorabcgcg|aTypeErrorabcgcg|aTypeErrorabokcg|aTypeErrorabokcg|aTypeErrorabokcg|aokaokcg|aokaokcg|",
+    ),
     (
         "unary_strings",
         "const f=['abs','ceil','floor','round','sqrt','trunc','sign','cbrt','fround','log2','log10','clz32','atan','asinh','acosh','exp','log','sin','cos','tan']; console.log(f.map(n => n + '=' + Math[n]('4').toPrecision(12)).join(' '));",

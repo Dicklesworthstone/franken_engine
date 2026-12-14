@@ -1515,6 +1515,21 @@ impl InterpreterCore {
                                                 if !obj.property_attributes_is_empty() {
                                                     return None;
                                                 }
+                                                // A nested sibling has already needed a frame
+                                                // here. Probe live tags before decoding strings
+                                                // or sizing a leaf that cannot be emitted. Shape
+                                                // identity alone says nothing about the values.
+                                                if matches!(
+                                                    slots.get(depth),
+                                                    Some(FastContainer::Shaped { .. })
+                                                ) && json_shape_slots(&obj.properties)
+                                                    .is_some_and(|(tags, _)| {
+                                                        tags.iter()
+                                                            .any(|tag| tag.as_object_id().is_some())
+                                                    })
+                                                {
+                                                    return None;
+                                                }
                                                 let mut bound = 2usize; // "{}"
                                                 let all_ok = visit_plain_json_fields(
                                                     &obj.properties,
@@ -1674,6 +1689,19 @@ impl InterpreterCore {
                             let Some(obj) = self.heap.get(object.0 as usize) else {
                                 return Ok(());
                             };
+                            // In a dense sequence of objects the scalar prefix
+                            // is empty on every trip. Read the child once and
+                            // let the normal visit check its labels and ancestry.
+                            if let DenseElems::PackedVal(data) = &obj.properties.dense_elems
+                                && let Some(id) = data
+                                    .values
+                                    .get(*next as usize)
+                                    .and_then(|tag| tag.as_object_id())
+                            {
+                                *next += 1;
+                                current_val = Some(Value::Object(id));
+                                break;
+                            }
                             *next = append_packed_json_prefix(
                                 &mut out,
                                 emitted,
@@ -2748,6 +2776,40 @@ mod tests {
             assert_eq!(out.as_slice(), &[b'x'; 250]);
             assert_eq!(out.capacity(), capacity);
         }
+    }
+
+    #[test]
+    fn plain_json_mixed_siblings_use_live_tags_and_charge_each_container() {
+        let mut core = core();
+        let child = core.alloc_array_from_values(&[Value::Int(7)]).unwrap();
+        let mut rows = Vec::new();
+        for value in [Value::Object(child), Value::Int(9), Value::Object(child)] {
+            let row = core
+                .alloc_object_with_properties(&[
+                    ("id", Value::Int(4)),
+                    ("name", Value::str("a\"b")),
+                    ("slot", value),
+                    ("tail", Value::Bool(true)),
+                ])
+                .unwrap();
+            rows.push(Value::Object(row));
+        }
+        let input = Value::Object(core.alloc_array_from_values(&rows).unwrap());
+        let expected = concat!(
+            r#"[{"id":4,"name":"a\"b","slot":[7],"tail":true},"#,
+            r#"{"id":4,"name":"a\"b","slot":9,"tail":true},"#,
+            r#"{"id":4,"name":"a\"b","slot":[7],"tail":true}]"#,
+        );
+        // One entry charge, the root array, three objects and two visits to
+        // the same array. The entire result fits before the byte poll.
+        let budget = core.instructions_executed + 7;
+        core.config.instruction_budget = budget;
+        assert_eq!(
+            core.try_fast_json_stringify_plain(&input).unwrap(),
+            Some(Value::str(expected))
+        );
+        assert_eq!(core.instructions_executed, budget);
+        assert_accounted(&core);
     }
 
     #[test]

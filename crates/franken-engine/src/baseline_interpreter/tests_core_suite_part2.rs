@@ -3456,6 +3456,112 @@ fn generator_start_budget_failure_preserves_suspended_start_phase() {
 }
 
 #[test]
+fn iterator_result_reads_match_generic_get_at_each_observation_boundary() {
+    use crate::deterministic_replay::WitnessMode;
+
+    let module = test_module(vec![Ir3Instruction::Halt]);
+    for mode in [
+        WitnessMode::CanonicalPropertyResolution,
+        WitnessMode::CompactDiagnosticTuple,
+        WitnessMode::BoundaryOnly,
+    ] {
+        for scoped in [false, true] {
+            for (key, label) in [
+                ("done", Label::Public),
+                ("value", Label::Secret),
+                (
+                    "value",
+                    Label::Custom {
+                        name: "result".repeat(12),
+                        level: 8,
+                    },
+                ),
+            ] {
+                let run = |generic: bool, budget, tight, deny| {
+                    let mut core = quickjs_test_core();
+                    core.config.witness_mode = mode;
+                    let result = core.generator_result_object(Value::Int(17), false).unwrap();
+                    let Value::Object(id) = result else {
+                        unreachable!()
+                    };
+                    core.set_own_property_label(id, key, &label).unwrap();
+                    core.replace_pending_hostcall_result_label(Some(Label::Confidential))
+                        .unwrap();
+                    if scoped {
+                        core.active_inline_callback_context_label = Some(Label::Public);
+                    }
+                    let mut hook = RecordingHook::allow_all();
+                    if deny {
+                        hook.property_action = HookAction::Terminate("denied".into());
+                    }
+                    let hook = Arc::new(hook);
+                    core.set_hook(hook.clone());
+                    core.config.instruction_budget = budget;
+                    if tight {
+                        core.config.max_total_memory_bytes = core.estimated_memory_bytes();
+                    }
+                    let outcome = FORCE_GENERIC_OWN_PROPERTY_READS.with(|force| {
+                        let previous = force.replace(generic);
+                        let outcome = core.iterator_result_property(&module, &result, key);
+                        force.set(previous);
+                        outcome
+                    });
+                    assert_eq!(hook.records().len(), 1);
+                    if deny || (scoped && budget < 2) {
+                        assert!(outcome.is_err());
+                    } else if tight && matches!(label, Label::Custom { .. }) {
+                        assert!(matches!(
+                            outcome,
+                            Err(InterpreterError::MemoryBudgetExceeded { .. })
+                        ));
+                    } else {
+                        assert_eq!(
+                            outcome,
+                            Ok(if key == "done" {
+                                Value::Bool(false)
+                            } else {
+                                Value::Int(17)
+                            })
+                        );
+                        assert_eq!(
+                            core.pending_hostcall_result_label,
+                            Some(Label::Confidential.join(&label))
+                        );
+                        assert_eq!(core.instructions_executed, if scoped { 2 } else { 0 });
+                    }
+                    assert_eq!(
+                        core.estimated_memory_bytes(),
+                        core.recompute_estimated_memory_bytes()
+                    );
+                    (
+                        outcome,
+                        core.instructions_executed,
+                        core.estimated_memory_bytes(),
+                        core.seed_epoch,
+                        core.pending_hostcall_result_label.clone(),
+                        core.active_inline_callback_context_label.clone(),
+                        core.nondeterminism_trace_ref().clone(),
+                        hook.records(),
+                    )
+                };
+                for (budget, tight, deny) in [
+                    (0, false, false),
+                    (1, false, false),
+                    (2, false, false),
+                    (2, true, false),
+                    (2, false, true),
+                ] {
+                    assert_eq!(
+                        run(false, budget, tight, deny),
+                        run(true, budget, tight, deny)
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn generator_next_updates_memory_incrementally() {
     let mut module = test_module_with_pool(
         vec![

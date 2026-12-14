@@ -2722,6 +2722,18 @@ impl InterpreterCore {
         self.iterator_protocol_property_at_depth(module, object_id, key, receiver, 0)
     }
 
+    #[inline]
+    fn observe_scoped_property_selection(
+        &mut self,
+        object_id: ObjectId,
+        key: &RuntimePropertyKey,
+    ) -> Result<(), InterpreterError> {
+        if self.active_inline_callback_context_label.is_some() {
+            self.reflect_observe_selected_property(object_id, key)?;
+        }
+        Ok(())
+    }
+
     fn iterator_protocol_property_at_depth(
         &mut self,
         module: Option<&Ir3Module>,
@@ -2733,10 +2745,20 @@ impl InterpreterCore {
         if let Some(module) = module {
             self.run_pre_runtime_property_access_hook(module, object_id, key)?;
         }
-        if self.active_inline_callback_context_label.is_some() {
-            self.reflect_observe_selected_property(object_id, key)?;
-        }
-        let stored_label = self.runtime_property_label(object_id, key);
+        self.observe_scoped_property_selection(object_id, key)?;
+        // Most IteratorResults own both fields. Read an ordinary data slot
+        // together with its label after the hook. No guest code can change it
+        // before Get. Keep accessors, backing objects and recursive lookups on
+        // the general path, including any observable replacement of next.
+        let (direct, stored_label) = if depth == 0
+            && matches!(receiver, Value::Object(id) if id == object_id)
+            && key.as_str().is_some()
+            && let Some((value, Some(label))) = self.ordinary_own_property_fast_read(object_id, key)
+        {
+            (Some(value), label)
+        } else {
+            (None, self.runtime_property_label(object_id, key))
+        };
         // Publish before Get: a getter that throws still carries the property
         // selection provenance. Successful callback labels join this value.
         let prior_label = self
@@ -2746,7 +2768,17 @@ impl InterpreterCore {
             .join(&stored_label);
         self.replace_pending_hostcall_result_label(Some(prior_label.clone()))?;
         self.observe_scoped_callback_result()?;
-        let value = self.proxy_aware_get_runtime_property(module, object_id, key, receiver, depth);
+        let value = if let Some(value) = direct {
+            // Repeat the same charged observation as the non-proxy Get.
+            // Its failure must still run the pending-label join below.
+            self.observe_scoped_property_selection(object_id, key)
+                .map(|()| {
+                    self.capture_property_resolution_found(key, object_id, depth);
+                    value
+                })
+        } else {
+            self.proxy_aware_get_runtime_property(module, object_id, key, receiver, depth)
+        };
         let label = self
             .pending_hostcall_result_label
             .as_ref()
@@ -10175,9 +10207,7 @@ impl InterpreterCore {
             self.record_import_meta_contract_access(key, true);
         }
         let Some((target, handler)) = self.active_proxy_record(object_id)? else {
-            if self.active_inline_callback_context_label.is_some() {
-                self.reflect_observe_selected_property(object_id, key)?;
-            }
+            self.observe_scoped_property_selection(object_id, key)?;
             return self.prototype_chain_get_with_receiver_runtime_at_depth(
                 module, object_id, key, receiver, depth,
             );

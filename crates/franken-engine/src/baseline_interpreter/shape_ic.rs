@@ -767,6 +767,12 @@ pub(super) struct ShapeTable {
 }
 
 const MAX_SHAPES: usize = 4096;
+// Each shape retains a signature and a slot map. Retaining every prefix of
+// a growing dictionary would duplicate a quadratic number of names, even
+// with MAX_SHAPES. Bound both dimensions, including the cost of long keys.
+// The ordinary map handles the rest. Dense array indices do not occupy slots.
+const MAX_SHAPE_SLOTS: usize = 128;
+const MAX_SHAPE_NAME_BYTES: usize = 4096;
 
 impl ShapeTable {
     pub(super) fn clear(&mut self) {
@@ -862,8 +868,8 @@ impl ShapeTable {
     ///
     /// Returns `Some((to_shape_id, shared_descriptor, new_slot))` or `None` if
     /// `from_shape_id` is invalid/frozen/non-descriptor, `key` is already owned,
-    /// `key == "__proto__"`, `key` is a canonical array index, or `MAX_SHAPES`
-    /// is reached.
+    /// `key == "__proto__"`, `key` is a canonical array index, or a shape
+    /// or table limit would be exceeded.
     pub(super) fn transition_add_property(
         &mut self,
         from_shape_id: u32,
@@ -871,6 +877,7 @@ impl ShapeTable {
         attr_flags: u8,
     ) -> Option<(u32, Arc<ShapeDescriptor>, usize)> {
         if from_shape_id == SHAPE_ID_UNVERIFIED
+            || key.len() > MAX_SHAPE_NAME_BYTES
             || key == "__proto__"
             || frankenengine_core::object_model::canonical_array_index(key).is_some()
         {
@@ -896,6 +903,7 @@ impl ShapeTable {
         }
         let parent_desc = self.descriptor(from_shape_id)?.clone();
         if parent_desc.is_frozen
+            || parent_desc.len() >= MAX_SHAPE_SLOTS
             || parent_desc.slot_of(key).is_some()
             || (parent_desc.is_array && key == "length")
         {
@@ -903,10 +911,12 @@ impl ShapeTable {
         }
         let new_slot = parent_desc.len();
         let new_slot_u32 = u32::try_from(new_slot).ok()?;
-        let writable = (attr_flags & SHAPE_FLAG_WRITABLE) != 0;
-
+        let mut remaining = MAX_SHAPE_NAME_BYTES - key.len();
         let mut keys = Vec::with_capacity(new_slot + 1);
-        keys.extend(parent_desc.keys.iter().cloned());
+        for name in parent_desc.keys.iter() {
+            remaining = remaining.checked_sub(name.len())?;
+            keys.push(Arc::clone(name));
+        }
         keys.push(Arc::new(key.to_string()));
         let mut flags = Vec::with_capacity(new_slot + 1);
         flags.extend_from_slice(&parent_desc.flags);
@@ -980,13 +990,12 @@ impl ShapeTable {
         self.descriptors.push(Some(Arc::clone(&desc)));
         self.by_signature.insert(signature, to_id);
         self.link_transition(from_shape_id, key, attr_flags, to_id);
-        let _ = writable;
         Some((to_id, desc, new_slot))
     }
 
     /// Verify and assign (or reuse) a deterministic `ShapeId` for an ordinary
     /// plain-data `HeapObject`. Returns `SHAPE_ID_UNVERIFIED` (0) when the
-    /// object has exotic/proxy/host/tainted state or when the table is full.
+    /// object has exotic/proxy/host/tainted state or exceeds a cache limit.
     pub(super) fn intern_plain_object(
         &mut self,
         object: &HeapObject,
@@ -996,16 +1005,21 @@ impl ShapeTable {
         // never bypass stored IFC labels, and no deleted canonical prototype
         // virtual keys so deleting a prototype method never re-interns a
         // pre-deletion shape.
-        if !object.property_labels_exact_empty() || !object.deleted_virtual_keys_is_empty() {
+        if object.properties.ordinary_len() > MAX_SHAPE_SLOTS
+            || !object.property_labels_exact_empty()
+            || !object.deleted_virtual_keys_is_empty()
+        {
             return SHAPE_ID_UNVERIFIED;
         }
         let ordinary_entries = object.properties.ordinary_slot_meta();
         let mut slots = Vec::with_capacity(ordinary_entries.len());
         let mut has_accessor = false;
+        let mut remaining = MAX_SHAPE_NAME_BYTES;
         for (name, slot, is_accessor) in &ordinary_entries {
-            if *name == "__proto__" {
+            if name.len() > remaining || *name == "__proto__" {
                 return SHAPE_ID_UNVERIFIED;
             }
+            remaining -= name.len();
             let Ok(slot_u32) = u32::try_from(*slot) else {
                 return SHAPE_ID_UNVERIFIED;
             };
@@ -1371,7 +1385,8 @@ impl InterpreterCore {
         let Some(object) = self.heap.get(object_id.0 as usize) else {
             return SHAPE_ID_UNVERIFIED;
         };
-        if object.is_import_meta
+        if object.properties.ordinary_len() > MAX_SHAPE_SLOTS
+            || object.is_import_meta
             || object.primitive_value().is_some()
             || object.array_buffer.is_some()
             || object.typed_array.is_some()
@@ -2216,6 +2231,109 @@ mod tests {
         assert_eq!(chained_words, chained_canon);
         assert_eq!(chained_fast, chained_canon);
         assert_eq!(chained_fast.event_count, (33 * oids.len()) as u64);
+    }
+
+    #[test]
+    fn wide_objects_leave_shared_shapes_without_losing_order_or_accounting() {
+        let mut config = super::super::InterpreterConfig::quickjs_defaults();
+        config.granted_capabilities = [crate::capability::RuntimeCapability::HeapAllocate]
+            .into_iter()
+            .collect();
+        let mut core = InterpreterCore::new(config, "shape-width");
+        let first = core.alloc_object_with_prototype(None).unwrap();
+        let second = core.alloc_object_with_prototype(None).unwrap();
+        let index = first.0 as usize;
+        let entry = |n: usize| (format!("key{n}"), Value::Int(n as i64));
+        let mut map_bytes = 0;
+        for i in 0..MAX_SHAPE_SLOTS {
+            let (key, value) = entry(i);
+            map_bytes += InterpreterCore::estimate_property_entry_bytes(&key, &value);
+            for id in [first, second] {
+                core.set_object_property(id, key.clone(), value.clone())
+                    .unwrap();
+            }
+        }
+        let last = core.ensure_plain_object_shape_id(first);
+        assert_ne!(last, SHAPE_ID_UNVERIFIED);
+        assert_eq!(last, core.ensure_plain_object_shape_id(second));
+        assert!(core.heap[index].properties.is_shaped());
+        let shapes = core.shape_table.metas.len();
+        let (key, value) = entry(MAX_SHAPE_SLOTS);
+        map_bytes += InterpreterCore::estimate_property_entry_bytes(&key, &value);
+        let before = core.estimated_memory_bytes();
+        let after = before - core.heap[index].properties.ordinary_estimated_bytes() + map_bytes;
+        let limit = core.config.max_total_memory_bytes;
+        core.gc_clear_remembered_set();
+        core.config.max_total_memory_bytes = after - 1;
+        assert!(matches!(
+            core.set_object_property(first, key.clone(), value.clone()),
+            Err(super::super::InterpreterError::MemoryBudgetExceeded { .. })
+        ));
+        assert!(!core.gc_is_remembered(first));
+        assert_eq!(core.estimated_memory_bytes(), before);
+        assert_eq!(core.heap.slot_shape_id(index), Some(last));
+        assert!(!core.heap[index].properties.contains_key(&key));
+
+        core.config.max_total_memory_bytes = after;
+        core.set_object_property(first, key, value).unwrap();
+        assert!(core.gc_is_remembered(first));
+        assert_eq!(core.estimated_memory_bytes(), after);
+        assert!(core.heap[index].properties.is_fallback_only());
+        core.config.max_total_memory_bytes = limit;
+        for i in MAX_SHAPE_SLOTS + 1..2048 {
+            let (key, value) = entry(i);
+            core.set_object_property(first, key, value).unwrap();
+            assert_eq!(
+                core.ensure_plain_object_shape_id(first),
+                SHAPE_ID_UNVERIFIED
+            );
+        }
+        let properties = &core.heap[index].properties;
+        for i in 0..2048 {
+            let (key, value) = entry(i);
+            assert_eq!(properties.ordinary_key_at_slot(i), Some(key.as_str()));
+            assert_eq!(properties.get_value(&key), Some(value));
+        }
+        assert_eq!(core.shape_table.metas.len(), shapes);
+        assert_eq!(core.heap.slot_shape_id(second.0 as usize), Some(last));
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+    }
+
+    #[test]
+    fn name_budget_applies_to_transitions_and_direct_interning_but_excludes_indices() {
+        let mut table = ShapeTable::default();
+        let root = table.empty_plain_shape_id();
+        let name = "λ".repeat(MAX_SHAPE_NAME_BYTES / 2);
+        let (last, _, _) = table
+            .transition_add_property(root, &name, SHAPE_FLAG_DEFAULT_DATA)
+            .unwrap();
+        let mut object = HeapObject::new();
+        object.properties.insert(name.clone(), Value::Int(1));
+        for i in 0..1024 {
+            object.properties.insert(i.to_string(), Value::Int(i));
+        }
+        assert_eq!(table.intern_plain_object(&object, false), last);
+        let count = table.metas.len();
+        assert!(
+            table
+                .transition_add_property(last, "x", SHAPE_FLAG_DEFAULT_DATA)
+                .is_none()
+        );
+        let huge = name + "x";
+        assert!(
+            table
+                .transition_add_property(root, &huge, SHAPE_FLAG_DEFAULT_DATA)
+                .is_none()
+        );
+        object.properties.insert("x".into(), Value::Int(2));
+        assert_eq!(
+            table.intern_plain_object(&object, false),
+            SHAPE_ID_UNVERIFIED
+        );
+        assert_eq!(table.metas.len(), count);
     }
 
     #[test]

@@ -9708,7 +9708,7 @@ impl Heap {
         Ok((old_bytes, new_bytes))
     }
 
-    /// Overwrite an existing dense array element in place in a single heap
+    /// Overwrite an existing own indexed data slot in a single heap
     /// lookup when `slot.shape_id` is verified and satisfies `shape_ok`.
     #[inline(always)]
     pub(super) fn overwrite_plain_dense_index_ref_if_shape(
@@ -9734,12 +9734,9 @@ impl Heap {
         if !shape_ok(shape_id) {
             return DenseIndexOverwrite::Rejected;
         }
-        if slot.object.is_array
-            && !slot.object.is_frozen
-            && slot
-                .object
-                .cached_dense_length
-                .is_some_and(|len| elem_index < len)
+        let is_array = slot.object.is_array;
+        if !slot.object.is_frozen
+            && (!is_array || slot.object.cached_dense_length.is_some_and(|len| elem_index < len))
             && !slot.object.properties.has_exact_only_keys()
             && slot.object.property_labels_exact_empty()
         {
@@ -9749,13 +9746,18 @@ impl Heap {
                     .properties
                     .overwrite_dense_index_ref_same_kind(elem_index, value)
                 {
-                    return DenseIndexOverwrite::Written;
+                    return DenseIndexOverwrite::Written { is_array };
                 }
             } else if let Some(existing) = slot.object.properties.get_index_mut(elem_index)
                 && overwrite_static_slot_from_ref(existing, value)
             {
-                return DenseIndexOverwrite::Written;
+                return DenseIndexOverwrite::Written { is_array };
             }
+        }
+        if !is_array {
+            // A missing ordinary index may select an inherited setter.
+            // Only arrays can use the separate append protocol.
+            return DenseIndexOverwrite::Rejected;
         }
         DenseIndexOverwrite::NeedsFallback {
             cached_dense_length: slot.object.cached_dense_length,
@@ -10822,11 +10824,11 @@ impl Heap {
     }
 }
 
-/// Outcome of single-lookup shape-guarded dense array index overwrite.
+/// Outcome of a single-lookup shape-guarded index overwrite.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum DenseIndexOverwrite {
     /// Verified shape passed `shape_ok` and the element was overwritten in place.
-    Written,
+    Written { is_array: bool },
     /// Verified shape passed `shape_ok`, but write needs append/non-static fallback.
     NeedsFallback { cached_dense_length: Option<u32> },
     /// Slot had `SHAPE_ID_UNVERIFIED`; caller should intern shape once and retry.

@@ -9329,7 +9329,7 @@ impl InterpreterCore {
             .saturating_add(Self::estimate_label_bytes(&next_label));
         let original_object = self.heap[response.0 as usize].clone();
         let previous_estimated_bytes = self.estimated_memory_bytes;
-        let result = (|| {
+        let result: Result<(), InterpreterError> = (|| {
             self.set_object_property(response, "statusCode".to_string(), Value::Int(status))?;
             self.set_object_property(
                 response,

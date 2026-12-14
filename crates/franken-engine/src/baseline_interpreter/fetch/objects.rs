@@ -692,7 +692,7 @@ impl InterpreterCore {
         let mut index = 0usize;
         loop {
             let mut scratch = 0;
-            let result = (|| {
+            let result: Result<bool, InterpreterError> = (|| {
                 let Some((name, value)) = self.fetch_headers_row(id, index, &mut scratch)? else {
                     return Ok(false);
                 };

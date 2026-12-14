@@ -7655,7 +7655,7 @@ impl InterpreterCore {
             for (index, value) in values.iter().enumerate() {
                 Self::write_typed_array_element_bytes(kind, bytes, index, value)?;
             }
-            Ok(())
+            Ok::<(), InterpreterError>(())
         })??;
         Ok(view)
     }

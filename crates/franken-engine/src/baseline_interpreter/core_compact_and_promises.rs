@@ -3526,7 +3526,7 @@ impl InterpreterCore {
                         None => false,
                     },
                 };
-                Ok(has_cause)
+                Ok::<bool, InterpreterError>(has_cause)
             })?;
             let has_callback_label = self.pending_hostcall_result_label.clone();
             self.observe_scoped_callback_result()?;

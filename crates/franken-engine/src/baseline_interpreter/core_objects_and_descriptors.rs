@@ -5997,7 +5997,7 @@ impl InterpreterCore {
                     message: "randomFillSync range exceeds backing storage".to_string(),
                 })?;
             destination.copy_from_slice(&bytes);
-            Ok(())
+            Ok::<(), InterpreterError>(())
         })??;
         self.join_binary_storage_label(buffer, &output_label)?;
         self.replace_pending_hostcall_result_label(Some(output_label))?;

@@ -6943,11 +6943,11 @@ impl InterpreterCore {
         name: &JsString,
     ) -> Result<(), InterpreterError> {
         let mut walk = ModuleExportWalk::default();
-        let outcome = (|| {
+        let outcome: Result<(), InterpreterError> = (|| {
             self.queue_module_export_walk(&mut walk, specifier, name)?;
             while let Some(key) = walk.pending.pop_first() {
                 let key_bytes = Self::module_export_key_bytes(&key.0, &key.1);
-                let result = (|| {
+                let result: Result<(), InterpreterError> = (|| {
                     let resolution = self.resolve_module_export(&key.0, &key.1)?;
                     if matches!(resolution, ModuleExportResolution::Resolved(_)) {
                         return Ok(());
@@ -6958,7 +6958,7 @@ impl InterpreterCore {
                         temporary_bytes: bytes,
                     } = self.module_export_dependents(&key.0, &key.1)?;
                     self.json_reserve_temporary(bytes)?;
-                    let result = (|| {
+                    let result: Result<(), InterpreterError> = (|| {
                         let mut states = cells
                             .iter()
                             .map(|cell| {

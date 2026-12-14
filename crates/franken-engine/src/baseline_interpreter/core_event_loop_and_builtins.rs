@@ -5126,7 +5126,7 @@ impl InterpreterCore {
                         &value,
                     )?;
                 }
-                Ok(())
+                Ok::<(), InterpreterError>(())
             })??;
         }
         Ok(Value::Object(target_id))
@@ -5407,7 +5407,7 @@ impl InterpreterCore {
                         value,
                     )?;
                 }
-                Ok(())
+                Ok::<(), InterpreterError>(())
             })??;
             if sort_label != Label::Public {
                 self.join_binary_storage_label(target_id, &sort_label)?;
@@ -7473,7 +7473,7 @@ impl InterpreterCore {
                         message: "Buffer write exceeds backing storage".to_string(),
                     })?;
                 slot.copy_from_slice(&bytes[..width]);
-                Ok(())
+                Ok::<(), InterpreterError>(())
             })??;
             Ok(Value::Int(
                 i64::try_from(offset.saturating_add(width)).unwrap_or(i64::MAX),
@@ -7739,7 +7739,7 @@ impl InterpreterCore {
                 }
             })?;
             slot.copy_from_slice(&bytes[..written]);
-            Ok(())
+            Ok::<(), InterpreterError>(())
         })??;
         Ok(Value::Int(i64::try_from(written).unwrap_or(i64::MAX)))
     }
@@ -7951,7 +7951,7 @@ impl InterpreterCore {
             for chunk in range.chunks_exact_mut(width) {
                 chunk.reverse();
             }
-            Ok(())
+            Ok::<(), InterpreterError>(())
         })??;
         Ok(Value::Object(object_id))
     }
@@ -8307,7 +8307,7 @@ impl InterpreterCore {
                     ),
                 })?;
             slot.copy_from_slice(&bytes[..width]);
-            Ok(())
+            Ok::<(), InterpreterError>(())
         })??;
         Ok(Value::Undefined)
     }

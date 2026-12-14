@@ -2354,12 +2354,7 @@ impl InterpreterCore {
                 super::dense_elems::SHAPE_FLAG_DEFAULT_DATA,
             )
         {
-            let val_bytes = Self::estimate_value_bytes(&val);
-            let predicted_bytes = 8u64.saturating_add(if val_bytes > 0 {
-                32u64.saturating_add(val_bytes)
-            } else {
-                0
-            });
+            let predicted_bytes = super::dense_elems::shaped_entry_bytes(&val);
             let check_mem = est_mem.saturating_add(predicted_bytes);
             if self.memory_request_exceeds_budget(check_mem, self.config.max_total_memory_bytes) {
                 return None;
@@ -2386,6 +2381,11 @@ impl InterpreterCore {
                 };
                 return Some(steps);
             }
+            return None;
+        }
+        // A shape-to-map conversion must first charge the old entries
+        // at their new widths. Leave that transition to the general path.
+        if self.heap.get(object_id.0 as usize)?.properties.is_shaped() {
             return None;
         }
         let new_bytes = Self::estimate_property_entry_bytes(key_str, &val);
@@ -3010,13 +3010,14 @@ impl InterpreterCore {
         let Some(val) = copy_fast_property_value(&self.registers.value[val_phys]) else {
             return false;
         };
-        let new_val_bytes = Self::estimate_value_bytes(&val);
-        let old_val_bytes = self
+        let Some((old_val_bytes, new_val_bytes)) = self
             .heap
             .value
             .get(oid.0 as usize)
-            .and_then(|obj| obj.properties.get_ordinary_slot_value(prop_slot))
-            .map_or(0, |v| Self::estimate_value_bytes(&v));
+            .and_then(|obj| obj.properties.ordinary_overwrite_delta(prop_slot, &val))
+        else {
+            return false;
+        };
         let next_mem = est_mem
             .saturating_sub(old_val_bytes)
             .saturating_add(new_val_bytes);
@@ -5455,11 +5456,7 @@ impl InterpreterCore {
                                             o.properties.is_plain_empty()
                                                 || o.properties.is_shaped()
                                         }) {
-                                        let pred = 8u64.saturating_add(if val_bytes > 0 {
-                                            32u64.saturating_add(val_bytes)
-                                        } else {
-                                            0
-                                        });
+                                        let pred = super::dense_elems::shaped_entry_bytes(&val);
                                         if est_mem.saturating_add(pred) > max_base_mem {
                                             break;
                                         }
@@ -5477,6 +5474,15 @@ impl InterpreterCore {
                                             Err(_) => break,
                                         }
                                     } else {
+                                        if *entry_base_bytes == 8
+                                            || self
+                                                .heap
+                                                .value
+                                                .get(oid.0 as usize)
+                                                .is_none_or(|o| o.properties.is_shaped())
+                                        {
+                                            break;
+                                        }
                                         let new_bytes = entry_base_bytes.saturating_add(val_bytes);
                                         if est_mem.saturating_add(new_bytes) > max_base_mem {
                                             break;
@@ -6259,11 +6265,7 @@ impl InterpreterCore {
                             && self.heap.value.get(oid.0 as usize).is_some_and(|o| {
                                 o.properties.is_plain_empty() || o.properties.is_shaped()
                             }) {
-                            let pred = 8u64.saturating_add(if val_bytes > 0 {
-                                32u64.saturating_add(val_bytes)
-                            } else {
-                                0
-                            });
+                            let pred = super::dense_elems::shaped_entry_bytes(&val);
                             if est_mem.saturating_add(pred) > max_base_mem {
                                 break;
                             }
@@ -6278,6 +6280,15 @@ impl InterpreterCore {
                                 Err(_) => break,
                             }
                         } else {
+                            if *entry_base_bytes == 8
+                                || self
+                                    .heap
+                                    .value
+                                    .get(oid.0 as usize)
+                                    .is_none_or(|o| o.properties.is_shaped())
+                            {
+                                break;
+                            }
                             let new_bytes = entry_base_bytes.saturating_add(val_bytes);
                             if est_mem.saturating_add(new_bytes) > max_base_mem {
                                 break;
@@ -6354,12 +6365,7 @@ impl InterpreterCore {
                                 &key_arc,
                                 super::dense_elems::SHAPE_FLAG_DEFAULT_DATA,
                             ) {
-                        let val_bytes = Self::estimate_value_bytes(&val);
-                        let pred = 8u64.saturating_add(if val_bytes > 0 {
-                            32u64.saturating_add(val_bytes)
-                        } else {
-                            0
-                        });
+                        let pred = super::dense_elems::shaped_entry_bytes(&val);
                         if est_mem.saturating_add(pred) > max_base_mem {
                             break;
                         }
@@ -6381,6 +6387,15 @@ impl InterpreterCore {
                         };
                         (0u64, added)
                     } else {
+                        if self
+                            .heap
+                            .value
+                            .get(oid.0 as usize)
+                            .is_none_or(|o| o.properties.is_shaped())
+                            || Self::canonical_array_index_key(key_str).is_some()
+                        {
+                            break;
+                        }
                         let new_bytes = Self::estimate_property_entry_bytes(key_str, &val);
                         if est_mem.saturating_add(new_bytes) > max_base_mem {
                             break;

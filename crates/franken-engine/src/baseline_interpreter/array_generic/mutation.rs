@@ -1542,6 +1542,75 @@ mod tests {
     }
 
     #[test]
+    fn shaped_data_stores_charge_lossless_tags_before_publishing() {
+        let wide = Value::Str("a payload longer than an inline tag".into());
+        let extra = 32 + InterpreterCore::estimate_value_bytes(&wide);
+        for (value, overflow) in [
+            (Value::Int(i64::MAX), 32),
+            (Value::Float(Float64::new(4_294_967_296.0)), 32),
+            (Value::Float(Float64::new(-0.0)), 0),
+            (Value::Str("abc".into()), 0),
+            (wide, extra),
+        ] {
+            for existing in [false, true] {
+                let (_, mut core) = bd_ojvo1_test_core();
+                let id = core.alloc_object_with_prototype(None).unwrap();
+                let slot = id.0 as usize;
+                let key = RuntimePropertyKey::String("x".into());
+                if existing {
+                    core.set_object_property(id, "x".into(), Value::Int(7))
+                        .unwrap();
+                    assert!(core.heap[slot].properties.is_shaped());
+                    assert_eq!(core.plain_store_observation_steps(id, &key), Some(1));
+                    assert!(!core.heap[slot].properties.is_materialized_view_cached());
+                }
+                let start = core.estimated_memory_bytes();
+                let epoch = core.seed_epoch;
+                let target = start + overflow + if existing { 0 } else { 8 };
+                core.gc_clear_remembered_set();
+                let write = |core: &mut InterpreterCore| {
+                    core.set_object_runtime_property_ref(id, &key, value.clone())
+                };
+                if target > start {
+                    core.config.max_total_memory_bytes = target - 1;
+                    assert!(matches!(
+                        write(&mut core),
+                        Err(InterpreterError::MemoryBudgetExceeded { .. })
+                    ));
+                    assert_eq!(core.estimated_memory_bytes(), start);
+                    assert_eq!(core.seed_epoch, epoch);
+                    assert!(!core.gc_is_remembered(id));
+                    assert_eq!(
+                        core.heap[slot].properties.get_value("x"),
+                        existing.then_some(Value::Int(7))
+                    );
+                }
+                core.config.max_total_memory_bytes = target;
+                write(&mut core).unwrap();
+                assert_eq!(core.seed_epoch, epoch + 1);
+                assert!(core.gc_is_remembered(id));
+                let properties = &core.heap[slot].properties;
+                assert!(properties.is_shaped());
+                assert!(!properties.is_materialized_view_cached());
+                assert_eq!(properties.estimated_bytes(), 8 + overflow);
+                let found = properties.get_value("x").unwrap();
+                assert_eq!(found, value);
+                if let Value::Float(expected) = &value {
+                    assert!(matches!(found, Value::Float(actual)
+                        if actual.0.to_bits() == expected.0.to_bits()));
+                }
+                assert_eq!(core.estimated_memory_bytes(), target);
+                assert_eq!(core.recompute_estimated_memory_bytes(), target);
+                core.set_object_property(id, "x".into(), Value::Null)
+                    .unwrap();
+                assert_eq!(core.estimated_memory_bytes(), target - overflow);
+                assert_eq!(core.recompute_estimated_memory_bytes(), target - overflow);
+                assert!(core.heap[slot].properties.is_shaped());
+            }
+        }
+    }
+
+    #[test]
     fn packed_set_tests_descriptors_and_updates_length_without_a_projection() {
         let (_, mut core) = bd_ojvo1_test_core();
         let id = core

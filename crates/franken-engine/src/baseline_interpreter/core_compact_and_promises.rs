@@ -7539,52 +7539,36 @@ impl InterpreterCore {
     ) -> Result<(), InterpreterError> {
         if let RuntimePropertyKey::String(js_key) = key
             && let Some(name) = js_key.as_str()
-            && self.try_update_existing_ordinary_data_property(object_id, name, &value)?
+            && let Some(object) = self.heap.get(object_id.0 as usize)
+            && !object.is_array
+            && !object.is_frozen
+            && !object.properties.has_exact_only_keys()
+            && let Some(slot) = object.properties.ordinary_slot_of(name)
+            && let Some(delta) = object.properties.ordinary_overwrite_delta(slot, &value)
+            && (self.mapped_argument_aliases.is_empty()
+                || self.mapped_argument_binding(object_id, name).is_none())
         {
-            return Ok(());
+            return self.write_ordinary_data_slot(object_id, slot, value, delta);
         }
         self.set_object_runtime_property(object_id, key.clone(), value)
     }
 
-    /// Zero-allocation in-place update for an existing ordinary string data
-    /// property on a non-array, non-frozen object without mapped-argument
-    /// aliasing. Returns `Ok(true)` if updated in place, or `Ok(false)` to
-    /// delegate to the general property-store path.
-    pub(super) fn try_update_existing_ordinary_data_property(
+    /// The caller has selected an existing data slot and ruled out mapped
+    /// arguments. Keep the receiver's representation, including an inline
+    /// string or a side-table cell, through both admission and publication.
+    pub(super) fn write_ordinary_data_slot(
         &mut self,
         object_id: ObjectId,
-        key: &str,
-        value: &Value,
-    ) -> Result<bool, InterpreterError> {
-        let heap_index = object_id.0 as usize;
-        let Some(object) = self.heap.get(heap_index) else {
-            return Ok(false);
-        };
-        if object.is_array
-            || object.is_frozen
-            || object.properties.exact_len() != object.properties.len()
-        {
-            return Ok(false);
-        }
-        let Some(existing) = object.properties.get(key) else {
-            return Ok(false);
-        };
-        if matches!(existing, Value::Accessor { .. }) {
-            return Ok(false);
-        }
-        if !self.mapped_argument_aliases.is_empty()
-            && self.mapped_argument_binding(object_id, key).is_some()
-        {
-            return Ok(false);
-        }
-        validate_symbol_value(&self.symbol_state, value).map_err(|got| {
+        slot: usize,
+        value: Value,
+        (previous_bytes, new_bytes): (u64, u64),
+    ) -> Result<(), InterpreterError> {
+        validate_symbol_value(&self.symbol_state, &value).map_err(|got| {
             InterpreterError::TypeError {
                 expected: "resolved Symbol value".to_string(),
                 got,
             }
         })?;
-        let previous_bytes = Self::estimate_property_entry_bytes(key, existing);
-        let new_bytes = Self::estimate_property_entry_bytes(key, value);
         let requested_bytes = self
             .estimated_memory_bytes
             .saturating_sub(previous_bytes)
@@ -7592,17 +7576,26 @@ impl InterpreterCore {
         if self.memory_request_exceeds_budget(requested_bytes, self.config.max_total_memory_bytes) {
             return Err(self.memory_budget_error(requested_bytes, self.heap_object_count_u32()));
         }
-        let value_owned = value.clone();
+        let heap_index = object_id.0 as usize;
         self.mutate_heap(|heap| {
-            if let Some(object) = heap.get_mut(heap_index)
-                && let Some(slot) = object.properties.get_mut(key)
+            // The heap's scalar path excludes Symbols. This path validates
+            // them above and keeps their out-of-line representation.
+            if let Err(value) =
+                heap.overwrite_plain_ordinary_slot_with_delta(heap_index, slot, value)
             {
-                *slot = value_owned;
+                heap[heap_index]
+                    .properties
+                    .overwrite_ordinary_slot_value(slot, value)
+                    .map_err(|_| InterpreterError::TypeError {
+                        expected: "writable data slot".to_string(),
+                        got: "incompatible property".to_string(),
+                    })?;
             }
-        });
+            Ok::<_, InterpreterError>(())
+        })?;
         self.estimated_memory_bytes = requested_bytes;
         self.gc_write_barrier(object_id);
-        Ok(true)
+        Ok(())
     }
 
     fn capture_index_property_resolution_found(
@@ -10256,13 +10249,8 @@ impl InterpreterCore {
             if !ordinary(object, current) {
                 return None;
             }
-            let found_ref = if object.properties.exact_len() == object.properties.len() {
-                object.properties.get(name)
-            } else {
-                None
-            };
-            if let Some(found) = found_ref {
-                let writable_data = !matches!(found, Value::Accessor { .. })
+            if object.contains_own_runtime_property(key) {
+                let writable_data = Self::own_accessor_for_set(object, key).is_none()
                     && object.own_property_attributes(key).writable;
                 let public = if object.property_labels_is_empty() {
                     true
@@ -10274,17 +10262,6 @@ impl InterpreterCore {
                 };
                 // An inherited key is defined on the receiver, which must
                 // take new properties.
-                let definable = current == object_id || receiver.extensible();
-                return (writable_data && public && definable).then_some(steps);
-            } else if object.properties.exact_len() != object.properties.len()
-                && let Some(found) = object.own_runtime_property_value(key)
-            {
-                let writable_data = !matches!(found, Value::Accessor { .. })
-                    && object.own_property_attributes(key).writable;
-                let public = matches!(
-                    self.own_stored_runtime_property_label(current, key),
-                    Label::Public
-                );
                 let definable = current == object_id || receiver.extensible();
                 return (writable_data && public && definable).then_some(steps);
             }

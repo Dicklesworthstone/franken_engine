@@ -8885,6 +8885,14 @@ impl InterpreterCore {
             None
         };
 
+        if !object.is_array
+            && object.properties.is_shaped()
+            && let Some(slot) = object.properties.ordinary_slot_of(&key)
+            && let Some(delta) = object.properties.ordinary_overwrite_delta(slot, &value)
+        {
+            return self.write_ordinary_data_slot(object_id, slot, value, delta);
+        }
+
         // Fast path: adding a brand-new plain non-index data property onto an
         // empty or shaped non-array object transitions through the shared
         // ShapeTransitionTree at 8 B/prop (with zero OrderedStringMap fallback).
@@ -8908,11 +8916,7 @@ impl InterpreterCore {
                 .shape_table
                 .transition_add_property(from_shape_id, &key, dense_elems::SHAPE_FLAG_DEFAULT_DATA)
             {
-                let predicted_delta = if TaggedVal::try_from_scalar_value(&value).is_some() {
-                    8u64
-                } else {
-                    8u64.saturating_add(Self::estimate_value_bytes(&value))
-                };
+                let predicted_delta = dense_elems::shaped_entry_bytes(&value);
                 let requested_bytes = self.estimated_memory_bytes.saturating_add(predicted_delta);
                 if self.memory_request_exceeds_budget(
                     requested_bytes,

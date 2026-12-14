@@ -630,16 +630,13 @@ impl InterpreterCore {
                     return None;
                 }
                 let slot = object.properties.ordinary_slot_of(name)?;
-                let existing = object.properties.get_ordinary_slot(slot)?;
-                if matches!(existing, Value::Accessor { .. }) {
-                    return None;
-                }
+                let delta = object.properties.ordinary_overwrite_delta(slot, &value)?;
                 if !object.own_property_attributes(&key).writable {
                     return None;
                 }
-                Some((slot, Self::estimate_property_entry_bytes(name, existing)))
+                Some((slot, delta))
             });
-            if let Some((slot, previous_bytes)) = fast_slot_and_bytes {
+            if let Some((slot, delta)) = fast_slot_and_bytes {
                 if self.active_inline_callback_context_label.is_some() {
                     if strict {
                         self.json_charge_work()?;
@@ -649,38 +646,7 @@ impl InterpreterCore {
                         self.json_charge_work()?;
                     }
                 }
-                validate_symbol_value(&self.symbol_state, &value).map_err(|got| {
-                    InterpreterError::TypeError {
-                        expected: "resolved Symbol value".to_string(),
-                        got,
-                    }
-                })?;
-                let new_bytes = Self::estimate_property_entry_bytes(name, &value);
-                let requested_bytes = self
-                    .estimated_memory_bytes
-                    .saturating_sub(previous_bytes)
-                    .saturating_add(new_bytes);
-                if self.memory_request_exceeds_budget(
-                    requested_bytes,
-                    self.config.max_total_memory_bytes,
-                ) {
-                    return Err(
-                        self.memory_budget_error(requested_bytes, self.heap_object_count_u32())
-                    );
-                }
-                let heap_index = global.0 as usize;
-                self.mutate_heap(|heap| {
-                    if let Err(fallback_value) =
-                        heap.overwrite_plain_ordinary_slot_with_delta(heap_index, slot, value)
-                        && let Some(object) = heap.get_mut(heap_index)
-                        && let Some(cell) = object.properties.get_ordinary_slot_mut(slot)
-                    {
-                        *cell = fallback_value;
-                    }
-                });
-                self.estimated_memory_bytes = requested_bytes;
-                self.gc_write_barrier(global);
-                return Ok(());
+                return self.write_ordinary_data_slot(global, slot, value, delta);
             }
         }
 

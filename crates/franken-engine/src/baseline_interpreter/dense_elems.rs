@@ -180,8 +180,7 @@ pub(crate) fn static_array_length_descriptor() -> &'static Arc<ShapeDescriptor> 
 pub struct PackedValElems {
     pub(crate) values: VecDeque<TaggedVal>,
     pub(crate) overflow: Vec<Value>,
-    /// Exact cached memory bytes of `overflow` (`32 + estimate_value_bytes(v)`
-    /// per live overflow slot) so `estimated_bytes()` stays O(1).
+    /// Charge 32 bytes per retained cell plus each live value's payload.
     pub(crate) overflow_bytes: u64,
     pub(crate) live_overflow: usize,
 }
@@ -388,6 +387,45 @@ pub(crate) fn try_encode_lossless_inline_tagged(value: &Value) -> Option<TaggedV
         | Value::BuiltinFunction(_)
         | Value::Accessor { .. } => None,
     }
+}
+
+/// The extra allocation depends on lossless encodability, not the size
+/// of the value. A short string can fit in the tag. A floating-point
+/// payload that cannot round-trip can require an entire overflow cell.
+#[inline]
+fn overflow_charge(value: &Value) -> u64 {
+    if try_encode_lossless_inline_tagged(value).is_some() {
+        0
+    } else {
+        32u64.saturating_add(InterpreterCore::estimate_value_bytes(value))
+    }
+}
+
+#[inline]
+pub(super) fn shaped_entry_bytes(value: &Value) -> u64 {
+    8u64.saturating_add(overflow_charge(value))
+}
+
+/// Returns (released bytes, acquired bytes) for a single tagged overwrite.
+/// A replacement reuses the cell. An inline replacement may also release
+/// the other dead cells in the same compaction.
+#[inline]
+fn tagged_overwrite_delta(
+    tag: TaggedVal,
+    count: usize,
+    overflow: &[Value],
+    live: usize,
+    value: &Value,
+) -> (u64, u64) {
+    let Some(index) = tag.as_side_table() else {
+        return (0, overflow_charge(value));
+    };
+    let old = InterpreterCore::estimate_value_bytes(&overflow[index as usize]);
+    if try_encode_lossless_inline_tagged(value).is_none() {
+        return (old, InterpreterCore::estimate_value_bytes(value));
+    }
+    let released = reclaimable_cells(count, overflow.len(), live - 1) as u64;
+    (old.saturating_add(32 * released), 0)
 }
 
 /// Decode a `TaggedVal` stored in `PackedValElems` or `ShapeSlots` back to [`Value`].
@@ -880,11 +918,7 @@ impl DenseElems {
             wide = true;
             // Every value admissible to PackedF64 also fits a tagged
             // slot. Only non-inline PackedVal entries need extra storage.
-            if try_encode_lossless_inline_tagged(value).is_none() {
-                overflow = overflow
-                    .saturating_add(32)
-                    .saturating_add(InterpreterCore::estimate_value_bytes(value));
-            }
+            overflow = overflow.saturating_add(overflow_charge(value));
         }
         let widened = if wide && narrow { len as u64 * 4 } else { 0 };
         let added = values.len() as u64 * if wide { 8 } else { 4 };
@@ -1647,6 +1681,42 @@ impl ObjectProperties {
                 }
             }
             OrdinaryProps::Empty | OrdinaryProps::Fallback(_) => false,
+        }
+    }
+
+    /// Project a data-slot overwrite without building a view, cloning
+    /// the previous payload or losing its shape. Accessors need [[Set]].
+    #[inline]
+    pub(super) fn ordinary_overwrite_delta(
+        &self,
+        slot: usize,
+        value: &Value,
+    ) -> Option<(u64, u64)> {
+        if matches!(value, Value::Accessor { .. }) {
+            return None;
+        }
+        match &self.ordinary {
+            OrdinaryProps::Empty => None,
+            OrdinaryProps::ShapedInline { slots, .. } => {
+                slots.get(slot).map(|_| (0, overflow_charge(value)))
+            }
+            OrdinaryProps::ShapedOverflow(ov) => Some(tagged_overwrite_delta(
+                *ov.slots.get(slot)?,
+                ov.slots.len(),
+                &ov.overflow,
+                ov.live_overflow,
+                value,
+            )),
+            OrdinaryProps::Fallback(map) => {
+                let old = map.get_ordinary_slot(slot)?;
+                if matches!(old, Value::Accessor { .. }) {
+                    return None;
+                }
+                Some((
+                    InterpreterCore::estimate_value_bytes(old),
+                    InterpreterCore::estimate_value_bytes(value),
+                ))
+            }
         }
     }
 

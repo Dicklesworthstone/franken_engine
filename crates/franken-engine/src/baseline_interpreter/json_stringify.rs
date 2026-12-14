@@ -1139,18 +1139,31 @@ impl InterpreterCore {
                 emitted: bool,
             },
             Object {
+                object: ObjectId,
                 entries: Vec<(String, Value)>,
                 next: usize,
                 emitted: bool,
             },
         }
 
+        // Only slots[..depth] are ancestors. Reuse storage at the same depth
+        // across siblings, including a descriptor shared by adjacent objects.
+        // The slow object case releases its snapshots as soon as it closes.
+        #[inline]
+        fn enter(slots: &mut Vec<FastContainer>, depth: usize, frame: FastContainer) {
+            if let Some(slot) = slots.get_mut(depth) {
+                *slot = frame;
+            } else {
+                slots.push(frame);
+            }
+        }
+
         let max_string_size = self.config.max_string_size;
         let mut out: Vec<u8> = Vec::new();
         let mut charged: u64 = 0;
         let mut last_work_len: usize = 0;
-        let mut frames: Vec<FastContainer> = Vec::new();
-        let mut ancestors: Vec<ObjectId> = Vec::new();
+        let mut slots: Vec<FastContainer> = Vec::new();
+        let mut depth = 0usize;
         // A successful fast traversal never runs guest code or installs
         // host state. Fall back to the full per-object test if any exists.
         let host_tables_empty = self.all_host_property_tables_empty();
@@ -1239,6 +1252,7 @@ impl InterpreterCore {
             let mut current_val: Option<Value> = Some(input.clone());
             loop {
                 if let Some(val) = current_val.take() {
+                    let frames = &mut slots[..depth];
                     let in_array = frames
                         .last()
                         .is_some_and(|frame| matches!(frame, FastContainer::Array { .. }));
@@ -1386,7 +1400,13 @@ impl InterpreterCore {
                                 }
                             }
                             Value::Object(oid) => {
-                                if frames.len() >= MAX_FAST_DEPTH || ancestors.contains(&oid) {
+                                if depth >= MAX_FAST_DEPTH
+                                    || frames.iter().any(|frame| match frame {
+                                        FastContainer::Array { object, .. }
+                                        | FastContainer::Shaped { object, .. }
+                                        | FastContainer::Object { object, .. } => *object == oid,
+                                    })
+                                {
                                     break;
                                 }
                                 let container_kind = {
@@ -1473,13 +1493,17 @@ impl InterpreterCore {
                                         if next == len && out.len() < limit {
                                             out.push(b']');
                                         } else {
-                                            ancestors.push(oid);
-                                            frames.push(FastContainer::Array {
-                                                object: oid,
-                                                next,
-                                                len,
-                                                emitted,
-                                            });
+                                            enter(
+                                                &mut slots,
+                                                depth,
+                                                FastContainer::Array {
+                                                    object: oid,
+                                                    next,
+                                                    len,
+                                                    emitted,
+                                                },
+                                            );
+                                            depth += 1;
                                         }
                                     }
                                     Err(prop_count) => {
@@ -1549,21 +1573,36 @@ impl InterpreterCore {
                                                             != 0
                                                     })
                                             })
-                                            .cloned()
                                         {
-                                            // Shape keys follow insertion order. No guest
-                                            // code runs on this path, so a suspended frame
-                                            // can read each live slot without snapshotting
-                                            // the object or materializing an ordered map.
+                                            // Shape keys follow insertion order. Keep the
+                                            // immutable keys only on exact descriptor identity.
+                                            // All values come from the new object's live slots.
+                                            if let Some(FastContainer::Shaped {
+                                                object,
+                                                shape: previous,
+                                                next,
+                                                emitted,
+                                            }) = slots.get_mut(depth)
+                                                && Arc::ptr_eq(previous, shape)
+                                            {
+                                                *object = oid;
+                                                *next = 0;
+                                                *emitted = false;
+                                            } else {
+                                                enter(
+                                                    &mut slots,
+                                                    depth,
+                                                    FastContainer::Shaped {
+                                                        object: oid,
+                                                        shape: Arc::clone(shape),
+                                                        next: 0,
+                                                        emitted: false,
+                                                    },
+                                                );
+                                            }
+                                            depth += 1;
                                             ensure_out_capacity!(1);
                                             out.push(b'{');
-                                            ancestors.push(oid);
-                                            frames.push(FastContainer::Shaped {
-                                                object: oid,
-                                                shape,
-                                                next: 0,
-                                                emitted: false,
-                                            });
                                         } else {
                                             let entries_bytes = (prop_count as u64).saturating_mul(
                                                 std::mem::size_of::<(String, Value)>() as u64,
@@ -1594,12 +1633,17 @@ impl InterpreterCore {
                                             }
                                             ensure_out_capacity!(1);
                                             out.push(b'{');
-                                            ancestors.push(oid);
-                                            frames.push(FastContainer::Object {
-                                                entries,
-                                                next: 0,
-                                                emitted: false,
-                                            });
+                                            enter(
+                                                &mut slots,
+                                                depth,
+                                                FastContainer::Object {
+                                                    object: oid,
+                                                    entries,
+                                                    next: 0,
+                                                    emitted: false,
+                                                },
+                                            );
+                                            depth += 1;
                                         }
                                     }
                                 }
@@ -1615,7 +1659,7 @@ impl InterpreterCore {
 
                 // Advance top frame or finish.
                 loop {
-                    let Some(frame) = frames.last_mut() else {
+                    let Some(frame) = slots[..depth].last_mut() else {
                         completed = true;
                         return Ok(());
                     };
@@ -1706,8 +1750,10 @@ impl InterpreterCore {
                             let is_arr = matches!(frame, FastContainer::Array { .. });
                             ensure_out_capacity!(1);
                             out.push(if is_arr { b']' } else { b'}' });
-                            frames.pop();
-                            ancestors.pop();
+                            if let FastContainer::Object { entries, .. } = frame {
+                                *entries = Vec::new();
+                            }
+                            depth -= 1;
                         }
                     }
                 }
@@ -1715,8 +1761,7 @@ impl InterpreterCore {
             Ok(())
         })();
 
-        drop(frames);
-        drop(ancestors);
+        drop(slots);
         let outcome = match result {
             Err(error) => Err(error),
             Ok(()) if completed => {
@@ -2587,6 +2632,52 @@ mod tests {
             )),
         );
         core.set_object_property(row, "z".to_string(), Value::Object(row))
+            .unwrap();
+        assert_eq!(core.try_fast_json_stringify_plain(&input).unwrap(), None);
+        assert_accounted(&core);
+    }
+
+    #[test]
+    fn plain_fast_siblings_reuse_only_keys_and_retire_the_previous_ancestor() {
+        let mut core = core();
+        let child = core.alloc_array_from_values(&[Value::Int(3)]).unwrap();
+        let first = core
+            .alloc_object_with_properties(&[("x", Value::Int(1)), ("y", Value::Object(child))])
+            .unwrap();
+        let second = core
+            .alloc_object_with_properties(&[("x", Value::Undefined), ("y", Value::Object(first))])
+            .unwrap();
+        let other = core
+            .alloc_object_with_properties(&[("z", Value::Object(child)), ("x", Value::Int(-1))])
+            .unwrap();
+        let shape = |id: ObjectId| {
+            core.heap[id.0 as usize]
+                .properties
+                .shape_descriptor()
+                .unwrap()
+        };
+        assert!(Arc::ptr_eq(shape(first), shape(second)));
+        assert!(!Arc::ptr_eq(shape(first), shape(other)));
+        let root = core
+            .alloc_array_from_values(&[
+                Value::Object(first),
+                Value::Object(second),
+                Value::Object(other),
+                Value::Object(first),
+            ])
+            .unwrap();
+        let input = Value::Object(root);
+        let before = core.instructions_executed;
+        assert_eq!(
+            core.try_fast_json_stringify_plain(&input).unwrap(),
+            Some(Value::str(
+                r#"[{"x":1,"y":[3]},{"y":{"x":1,"y":[3]}},{"z":[3],"x":-1},{"x":1,"y":[3]}]"#
+            )),
+        );
+        // One entry poll, one root visit, then 2 + 3 + 2 + 2 containers.
+        assert_eq!(core.instructions_executed, before + 11);
+        assert_accounted(&core);
+        core.set_object_property(child, "0".to_string(), Value::Object(second))
             .unwrap();
         assert_eq!(core.try_fast_json_stringify_plain(&input).unwrap(), None);
         assert_accounted(&core);

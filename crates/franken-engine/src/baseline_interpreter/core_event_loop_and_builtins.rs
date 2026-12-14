@@ -6350,7 +6350,7 @@ impl InterpreterCore {
                     .collect::<Vec<_>>();
                 Ok(JsString::from_code_units(&units))
             }
-            "hex" => Ok(hex::encode(bytes).into()),
+            "hex" => uint8_codec::lower_hex(bytes),
             "base64" => Ok(base64::engine::general_purpose::STANDARD
                 .encode(bytes)
                 .into()),

@@ -57,6 +57,55 @@ fn assert_fixture(source: &str, expected: &str) {
 }
 
 #[test]
+fn async_disposal_uses_the_intrinsic_for_scalars_null_and_thenables() {
+    let program = module(
+        r#"
+const events = [];
+const stack = new AsyncDisposableStack();
+stack.defer(() => { events.push("last"); return 19; });
+stack.use(null);
+stack.defer(() => ({
+    get then() {
+        events.push("get");
+        return resolve => { events.push("call"); resolve(1); };
+    }
+}));
+const pending = stack.disposeAsync();
+events.push("caller");
+pending.then(
+    value => console.log(value, events.join(","), stack.disposed),
+    reason => console.log("rejected", reason.name, reason.message)
+);
+"#,
+    );
+    for target in [NodeBuiltinTarget::Node24, NodeBuiltinTarget::Node26] {
+        for throughput in [false, true] {
+            for stress in [None, Some(7)] {
+                let mut cfg = config(throughput);
+                cfg.node_builtins = target;
+                let mut core = InterpreterCore::new(cfg, "disposal-resolution");
+                core.set_gc_stress_interval(stress);
+                let result = core.execute(&program).expect("dispose the entire stack");
+                let messages: Vec<_> = result
+                    .console_output
+                    .iter()
+                    .map(|entry| entry.message.as_str())
+                    .collect();
+                assert_eq!(
+                    messages,
+                    ["undefined get,caller,call,last true"],
+                    "{target:?} throughput={throughput} stress={stress:?}"
+                );
+                assert_eq!(
+                    core.estimated_memory_bytes(),
+                    core.recompute_estimated_memory_bytes()
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn promise_try_invokes_the_constructor_before_the_callback_on_node_targets() {
     let active = module(
         r#"

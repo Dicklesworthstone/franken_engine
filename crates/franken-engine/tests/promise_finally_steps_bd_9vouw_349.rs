@@ -14,6 +14,31 @@
 use frankenengine_engine::HybridRouter;
 
 #[test]
+fn finally_uses_the_intrinsic_for_missing_constructor_and_null_species() {
+    let source = r#"
+const a = Promise.resolve(7);
+const b = Promise.reject(8);
+Object.defineProperty(a, "constructor", { value: undefined });
+Object.defineProperty(b, "constructor", { value: { [Symbol.species]: null } });
+let seen = 0;
+const cleanup = () => ({ get then() { seen++; return done => done(9); } });
+const pa = a.finally(cleanup);
+const pb = b.finally(cleanup);
+Promise.all([pa, pb.catch(reason => -reason)]).then(
+    values => console.log(values.join(), seen),
+    e => console.log("failure", e.name, e.message)
+);
+"#;
+    let result = HybridRouter::default().eval(source).expect("run finally");
+    let output: Vec<_> = result
+        .console_output
+        .iter()
+        .map(|entry| entry.message.as_str())
+        .collect();
+    assert_eq!(output, ["7,-8 2"]);
+}
+
+#[test]
 fn finally_runs_the_specified_observable_steps() {
     let source = r#"
 var log = [];

@@ -183,13 +183,15 @@ impl InterpreterCore {
         outcome
     }
 
-    /// Whether `value` is this realm's %Promise%.
+    /// Whether `value` is this realm's %Promise%. Disposal and the default
+    /// species of finally carry an internal constructor reference. Promise
+    /// has its own global object, so it is absent from the table used by
+    /// standard_constructor_name. Never consult a replaced global here.
     pub(super) fn is_intrinsic_promise_constructor(value: &Value) -> bool {
         matches!(value, Value::BuiltinFunction(builtin)
             if Self::materialized_global_prototype_name(builtin) == Some("Promise")
                 || (builtin.kind == BuiltinFunctionKind::StandardConstructor
-                    && Self::standard_constructor_name(builtin)
-                        .is_ok_and(|name| name == "Promise")))
+                    && &*builtin.module_specifier == "Promise"))
     }
 
     /// The engine promise of `record` when its resolve and reject are that

@@ -18,11 +18,12 @@ const SLOTS: usize = u64::BITS as usize;
 const MAX_STEPS: usize = 32;
 const MIN_TRIPS: u64 = 8;
 
-pub(super) struct Limits {
+pub(super) struct Limits<'a> {
     pub iterations: u64,
     pub ticks: u64,
     pub bytes: u64,
     pub special_closures: u8,
+    pub checkpoint: Option<&'a crate::checkpoint::CheckpointGuard>,
 }
 
 pub(super) struct Batch {
@@ -196,7 +197,7 @@ impl Body {
             }
             trips += 1;
         }
-        (trips >= MIN_TRIPS).then_some(trips)
+        Some(trips)
     }
 }
 
@@ -223,7 +224,7 @@ pub(super) fn attempt(
     module: &Ir3Module,
     program: &CompactTier1Program,
     quantum: CompactLoopQuantum,
-    limits: Limits,
+    limits: Limits<'_>,
 ) -> Option<Batch> {
     let lo = quantum.scc_lo as usize;
     let header = core.ip;
@@ -350,7 +351,37 @@ pub(super) fn attempt(
         }
     }
     let jump_on_true = branch.opcode == Op::JumpIf;
-    let iterations = plan.run(cap, comparison, jump_on_true)?;
+    // The entire plan operates on private scalars. Poll at least as often
+    // as the dispatch guard requires, including at the end of a partial
+    // chunk. A pending epoch discards all speculative work and leaves the
+    // guard and VM at the original header for normal cancellation handling.
+    // Only the quantum epilogue may advance the guard for committed ticks.
+    let interval = if limits.checkpoint.is_some() {
+        core.config.checkpoint_density / per_trip
+    } else {
+        cap
+    };
+    if interval == 0 {
+        return None;
+    }
+    let mut iterations = 0;
+    while iterations < cap {
+        let wanted = interval.min(cap - iterations);
+        let completed = plan.run(wanted, comparison, jump_on_true)?;
+        if limits
+            .checkpoint
+            .is_some_and(crate::checkpoint::CheckpointGuard::is_cancel_pending)
+        {
+            return None;
+        }
+        iterations += completed;
+        if completed < wanted {
+            break;
+        }
+    }
+    if iterations < MIN_TRIPS {
+        return None;
+    }
 
     // Commit the state just before the next header, including the last
     // callee's unused registers (the ordinary call clears them to undefined).

@@ -3670,10 +3670,10 @@ impl InterpreterCore {
                         quantum,
                         leaf_loop::Limits {
                             iterations: initial_iters_left.min(unsampled_calls_remaining),
-                            // Leave the entire last iteration and any poll
-                            // or budget boundary to ordinary dispatch.
-                            ticks: next_checkpoint_tick
-                                .min(budget_limit)
+                            // The plan polls in scratch. Leave the budget
+                            // boundary and last partial trip to dispatch.
+                            checkpoint: checkpoint_guard.as_ref(),
+                            ticks: budget_limit
                                 .saturating_sub(exec_ticks)
                                 .saturating_sub(max_iter_cost.max(8)),
                             bytes: if gc_safe_at_depth {
@@ -3699,6 +3699,14 @@ impl InterpreterCore {
                     total_writes = batch.writes;
                     max_reg_written_end = batch.dirty_end;
                     exec_ticks += batch.ticks;
+                    break;
+                } else if ip == header_ip
+                    && checkpoint_guard
+                        .as_ref()
+                        .is_some_and(|guard| guard.is_cancel_pending())
+                {
+                    // A speculative batch saw cancellation. Return without
+                    // executing an opcode or publishing any scratch writes.
                     break;
                 }
             }
@@ -9962,6 +9970,7 @@ mod tests {
                         iterations: iters,
                         ticks,
                         bytes,
+                        checkpoint: None,
                         special_closures: u8::MAX
                     },
                 )
@@ -9969,6 +9978,46 @@ mod tests {
             );
             assert_eq!(fast.registers.value, original);
         }
+        use crate::checkpoint::{CancellationToken, CheckpointGuard, DensityConfig, LoopSite};
+        let token = CancellationToken::new();
+        let guard = || {
+            CheckpointGuard::new(
+                LoopSite::BytecodeDispatch,
+                "leaf-batch",
+                "leaf-batch",
+                DensityConfig {
+                    max_iterations: 37,
+                    max_total_iterations: 500_000,
+                },
+                token.clone(),
+            )
+        };
+        fast.config.checkpoint_density = 37;
+        let cancelled = guard();
+        token.cancel();
+        token.reset();
+        assert!(cancelled.is_cancel_pending());
+        assert!(
+            leaf_loop::attempt(
+                &mut fast,
+                &module,
+                &program,
+                quantum,
+                leaf_loop::Limits {
+                    iterations: 113,
+                    ticks: u64::MAX,
+                    bytes: u64::MAX,
+                    special_closures: u8::MAX,
+                    checkpoint: Some(&cancelled),
+                },
+            )
+            .is_none()
+        );
+        assert_eq!(fast.registers.value, original);
+        assert_eq!(fast.register_dirty_end, reference.register_dirty_end);
+        assert_eq!(cancelled.total_iterations(), 0);
+
+        let live = guard();
         let batch = leaf_loop::attempt(
             &mut fast,
             &module,
@@ -9979,13 +10028,36 @@ mod tests {
                 ticks: u64::MAX,
                 bytes: u64::MAX,
                 special_closures: u8::MAX,
+                checkpoint: None,
             },
         )
         .expect("warm arithmetic call and overlapping source/result window");
+        assert!(batch.ticks > 20 * fast.config.checkpoint_density);
+        assert_eq!(live.total_iterations(), 0);
         assert_eq!(batch.iterations, 113);
         assert_eq!(fast.ip, header);
         assert_eq!(fast.instructions_executed, start);
         assert_eq!(fast.seed_epoch, epoch);
+        // The real quantum should reuse one plan over many polls and
+        // advance the guard for exactly the committed opcodes, once.
+        let mut guarded = at_header();
+        guarded.config.checkpoint_density = 37;
+        guarded.config.instruction_budget =
+            start + batch.ticks + u64::from(quantum.max_iter_cost).max(8);
+        let mut checkpoint = Some(live);
+        assert!(guarded.execute_hoisted_fast_tarjan_quantum(
+            &module,
+            &program,
+            quantum,
+            &mut checkpoint,
+        ));
+        let committed = checkpoint.unwrap();
+        assert_eq!(committed.total_iterations(), batch.ticks);
+        assert_eq!(committed.virtual_time(), batch.ticks);
+        assert_eq!(guarded.ip, header);
+        assert_eq!(guarded.registers.value, fast.registers.value);
+        assert_eq!(guarded.seed_epoch, epoch + batch.writes);
+        assert_eq!(guarded.instructions_executed, start + batch.ticks);
         reference.config.instruction_budget = start + batch.ticks;
         assert!(matches!(
             reference.run_loop_labeled_with_compact_tier1(&module, None),

@@ -921,6 +921,7 @@ mod console_confidentiality_tests {
             .expect("Error.prototype");
         let secret_prototype = secret(&mut c, Some(error_prototype));
         let error = object(&mut c, Some(secret_prototype));
+        assert!(!c.inspect_is_error(error));
         assert!(
             !console_allows(&mut c, error),
             "inherited Secret error field printed"
@@ -933,6 +934,45 @@ mod console_confidentiality_tests {
             console_allows(&mut c, plain),
             "non-error prototype over-tainted"
         );
+    }
+
+    #[test]
+    fn inherited_error_text_on_a_replaced_chain_has_the_displayed_provenance() {
+        for private in [false, true] {
+            for shadowed in [false, true] {
+                let mut c = core();
+                let base = object(&mut c, None);
+                c.set_object_property(base, "message".to_owned(), Value::str("inherited text"))
+                    .unwrap();
+                if private {
+                    c.join_direct_object_mutation_label(base, &Label::Secret)
+                        .unwrap();
+                }
+                let middle = object(&mut c, Some(base));
+                let error = object(&mut c, Some(middle));
+                c.initialize_error_object(error, NativeErrorKind::Error, None)
+                    .unwrap();
+                assert!(c.inspect_is_error(error));
+                c.set_object_property(error, "name".to_owned(), Value::str("Error"))
+                    .unwrap();
+                c.set_object_property(error, "stack".to_owned(), Value::str(""))
+                    .unwrap();
+                if shadowed {
+                    c.set_object_property(middle, "message".to_owned(), Value::str("local text"))
+                        .unwrap();
+                }
+                let text = c
+                    .inspect_with_depth(None, &Value::Object(error), 2)
+                    .unwrap();
+                assert_eq!(text.contains("inherited text"), !shadowed, "{text}");
+                assert_eq!(text.contains("local text"), shadowed, "{text}");
+                assert_eq!(
+                    console_allows(&mut c, error),
+                    !private || shadowed,
+                    "{text}"
+                );
+            }
+        }
     }
 }
 

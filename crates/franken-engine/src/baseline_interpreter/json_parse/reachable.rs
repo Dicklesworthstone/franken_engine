@@ -539,10 +539,40 @@ impl InterpreterCore {
                         }
                     }
                 }
-                // Error name/message can be inherited. Ordinary object
-                // prototypes and accessor functions remain outside this set.
-                if self.inspect_is_error(object)
-                    && let Some(prototype) = heap_object.prototype
+                // Formatting an Error reads inherited plain data with
+                // chain_data_property, even after its prototype is replaced.
+                // Follow the same links and stop when all fields are shadowed.
+                // Keep the immediate explicit prototype for the constructor
+                // prefix, including objects inheriting an Error prototype
+                // without the internal brand checked by Error.isError.
+                if self.inspect_is_error(object) {
+                    let mut fields = [Some("name"), Some("message"), Some("stack")];
+                    let mut current = object;
+                    for depth in 1..MAX_PROTOTYPE_CHAIN_DEPTH {
+                        let Some(owner) = self.heap.get(current.0 as usize) else {
+                            break;
+                        };
+                        for field in &mut fields {
+                            if field.is_some_and(|key| owner.properties.get(key).is_some()) {
+                                *field = None;
+                            }
+                        }
+                        if fields.iter().all(Option::is_none) {
+                            if depth == 1
+                                && let Some(prototype) = owner.prototype
+                            {
+                                visit(ReachableNode::Object(prototype))?;
+                            }
+                            break;
+                        }
+                        let Some(prototype) = self.observable_prototype_link(owner, current) else {
+                            break;
+                        };
+                        visit(ReachableNode::Object(prototype))?;
+                        current = prototype;
+                    }
+                } else if let Some(prototype) = heap_object.prototype
+                    && self.chain_has_error_prototype(prototype)
                 {
                     visit(ReachableNode::Object(prototype))?;
                 }

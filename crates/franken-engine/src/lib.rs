@@ -2741,8 +2741,75 @@ pub(crate) struct EvalObservation {
 
 #[derive(Debug)]
 struct Test262Setup {
-    scripts: Vec<Ir3Module>,
+    scripts: Vec<std::sync::Arc<Ir3Module>>,
     failed: std::sync::OnceLock<usize>,
+}
+
+/// Per-worker reuse of successfully lowered Test262 Scripts. A cache owns
+/// only source bytes and immutable code. Every invocation still instantiates
+/// the Script in a new realm and charges the full guest execution budget.
+#[derive(Default)]
+pub struct Test262HelperCache {
+    entries: std::collections::VecDeque<CachedHelper>,
+    bytes: u64,
+}
+
+struct CachedHelper {
+    scope: &'static str,
+    source: Box<str>,
+    module: std::sync::Arc<Ir3Module>,
+    bytes: u64,
+}
+
+impl Test262HelperCache {
+    const MAX_ENTRIES: usize = 32;
+    const MAX_BYTES: u64 = 4 * 1024 * 1024;
+
+    fn lookup(
+        &mut self,
+        scope: &str,
+        label: &str,
+        source: &str,
+    ) -> Option<std::sync::Arc<Ir3Module>> {
+        let index = self.entries.iter().position(|entry| {
+            entry.scope == scope
+                && entry.module.header.source_label == label
+                && entry.source.as_ref() == source
+        })?;
+        let entry = self.entries.remove(index)?;
+        let module = std::sync::Arc::clone(&entry.module);
+        self.entries.push_front(entry);
+        Some(module)
+    }
+
+    fn insert(&mut self, scope: &'static str, source: &str, module: &std::sync::Arc<Ir3Module>) {
+        let bytes = baseline_interpreter::InterpreterCore::retained_module_program_bytes(
+            module,
+            &module.header.source_label,
+        )
+        .saturating_add(source.len() as u64);
+        if bytes > Self::MAX_BYTES {
+            return;
+        }
+        while self.entries.len() >= Self::MAX_ENTRIES || self.bytes > Self::MAX_BYTES - bytes {
+            let Some(evicted) = self.entries.pop_back() else {
+                return;
+            };
+            self.bytes -= evicted.bytes;
+        }
+        self.bytes += bytes;
+        self.entries.push_front(CachedHelper {
+            scope,
+            source: source.into(),
+            module: std::sync::Arc::clone(module),
+            bytes,
+        });
+    }
+}
+
+struct Test262Scripts<'a> {
+    helpers: &'a [(&'a str, &'a str)],
+    cache: Option<&'a mut Test262HelperCache>,
 }
 
 /// Evaluate through the trusted frontend and retain the identity of a known
@@ -2812,13 +2879,36 @@ impl HybridRouter {
         ),
         Box<EvalDiagnostic>,
     > {
+        self.eval_test262_with_setup_cache(sources, goal, lane, asynchronous, None)
+    }
+
+    /// Reuse helper code across a worker's cases. The cache key includes
+    /// the exact source, Script identity (including order) and trace scope.
+    /// Runtime built-ins are selected afresh by the executing router.
+    pub fn eval_test262_with_setup_cache(
+        &self,
+        sources: &test262_harness::Test262ExecutionSources<'_>,
+        goal: Option<ParseGoal>,
+        lane: Option<LaneChoice>,
+        asynchronous: bool,
+        cache: Option<&mut Test262HelperCache>,
+    ) -> Result<
+        (
+            EvalOutcome,
+            Option<baseline_interpreter::Test262AsyncCompletion>,
+        ),
+        Box<EvalDiagnostic>,
+    > {
         let completion = asynchronous.then(AsyncCompletionSink::default);
         let outcome = eval_observed_with_diagnostics(
             &sources.test,
             goal,
             lane,
             completion.clone(),
-            Some(&sources.setup),
+            Some(Test262Scripts {
+                helpers: &sources.setup,
+                cache,
+            }),
             self.node_builtins,
         )?;
         Ok((
@@ -2844,7 +2934,7 @@ fn eval_observed_with_diagnostics(
     goal: Option<ParseGoal>,
     lane: Option<LaneChoice>,
     async_completion: Option<AsyncCompletionSink>,
-    test262: Option<&[(&str, &str)]>,
+    test262: Option<Test262Scripts<'_>>,
     node_builtins: runtime_config::NodeBuiltinTarget,
 ) -> Result<EvalOutcome, Box<EvalDiagnostic>> {
     let scope = match lane {
@@ -2852,26 +2942,41 @@ fn eval_observed_with_diagnostics(
         Some(LaneChoice::V8) => "v8",
         None => "hybrid",
     };
-    let helpers = test262.unwrap_or_default();
+    let is_test262 = test262.is_some();
+    let Test262Scripts { helpers, mut cache } = test262.unwrap_or(Test262Scripts {
+        helpers: &[],
+        cache: None,
+    });
     let setup = if helpers.is_empty() {
         None
     } else {
         let mut scripts = Vec::with_capacity(helpers.len());
         for (index, &(name, script)) in helpers.iter().enumerate() {
             let label = format!("<test262:{index}:{name}>");
+            if let Some(module) = cache
+                .as_deref_mut()
+                .and_then(|c| c.lookup(scope, &label, script))
+            {
+                scripts.push(module);
+                continue;
+            }
             let mut input = prepare_eval_input(script, scope, Some(ParseGoal::Script), true)
                 .map_err(|failure| test262_setup_error(&label, failure.error))?;
-            scripts.push(
+            let module = std::sync::Arc::new(
                 lower_prepared_eval(&mut input, &label, true)
                     .map_err(|failure| test262_setup_error(&label, failure.error))?,
             );
+            if let Some(cache) = cache.as_deref_mut() {
+                cache.insert(scope, script, &module);
+            }
+            scripts.push(module);
         }
         Some(std::sync::Arc::new(Test262Setup {
             scripts,
             failed: Default::default(),
         }))
     };
-    let source = prepare_eval_input(source, scope, goal, test262.is_some())?;
+    let source = prepare_eval_input(source, scope, goal, is_test262)?;
     let (lane, reason) = if let Some(lane) = lane {
         (lane, RouteReason::DirectEngineInvocation)
     } else {
@@ -3239,7 +3344,7 @@ fn execute_prepared_eval(
 
 fn eval_lane_router_for_ir3(
     ir3: &Ir3Module,
-    setup: &[Ir3Module],
+    setup: &[std::sync::Arc<Ir3Module>],
     budgets: EngineEvalBudgets,
     lane: LaneChoice,
 ) -> Result<LaneRouter, InterpreterError> {
@@ -3248,7 +3353,7 @@ fn eval_lane_router_for_ir3(
         RuntimeCapability::HeapAllocate,
     ]);
 
-    let modules = std::iter::once(ir3).chain(setup);
+    let modules = std::iter::once(ir3).chain(setup.iter().map(std::sync::Arc::as_ref));
     for capability in modules
         .clone()
         .flat_map(|module| &module.required_capabilities)
@@ -4183,6 +4288,124 @@ mod tests {
         let prepared = prepare_eval_source(&displaced, "test", None).unwrap();
         assert!(!prepared.source_ingestion.normalization_applied);
         assert_eq!(prepared.prepared_source, displaced);
+    }
+
+    #[test]
+    fn test262_cached_helpers_reuse_only_code_and_keep_fresh_realms() {
+        use runtime_config::NodeBuiltinTarget::{Node22, Node26};
+        let mut cache = Test262HelperCache::default();
+        let helper = "let x=40; function advance(){return ++x;}";
+        let sources = test262_harness::Test262ExecutionSources {
+            setup: vec![("counter.js", helper), ("use.js", "advance();")],
+            test: "advance() + ':' + typeof Atomics.pause;".into(),
+        };
+        for lane in [None, Some(LaneChoice::QuickJs), Some(LaneChoice::V8)] {
+            for (target, expected) in [(Node22, "42:undefined"), (Node26, "42:function")] {
+                let router = HybridRouter::with_node_builtins(target);
+                let ordinary = router
+                    .eval_test262_with_setup(&sources, Some(ParseGoal::Script), lane, false)
+                    .unwrap();
+                assert_eq!(ordinary.0.value, expected);
+                for _ in 0..2 {
+                    let cached = router
+                        .eval_test262_with_setup_cache(
+                            &sources,
+                            Some(ParseGoal::Script),
+                            lane,
+                            false,
+                            Some(&mut cache),
+                        )
+                        .unwrap();
+                    assert_eq!(cached, ordinary);
+                }
+            }
+        }
+        assert_eq!(cache.entries.len(), 6);
+        let label = "<test262:0:counter.js>";
+        let first = cache.lookup("hybrid", label, helper).unwrap();
+        assert!(std::sync::Arc::ptr_eq(
+            &first,
+            &cache.lookup("hybrid", label, helper).unwrap()
+        ));
+        assert!(!std::sync::Arc::ptr_eq(
+            &first,
+            &cache.lookup("v8", label, helper).unwrap()
+        ));
+        assert!(
+            cache
+                .lookup("hybrid", "<test262:1:counter.js>", helper)
+                .is_none()
+        );
+        assert!(
+            cache
+                .lookup("hybrid", label, &helper.replace("40", "41"))
+                .is_none()
+        );
+        let changed = test262_harness::Test262ExecutionSources {
+            setup: vec![("counter.js", "throw new RangeError();")],
+            test: "throw new TypeError();".into(),
+        };
+        let router = HybridRouter::default();
+        for _ in 0..2 {
+            let failure = router
+                .eval_test262_with_setup_cache(&changed, None, None, false, Some(&mut cache))
+                .unwrap_err();
+            assert!(
+                failure
+                    .error
+                    .stack_frames
+                    .iter()
+                    .any(|frame| frame.stage == "test262_setup")
+            );
+        }
+        let original = router
+            .eval_test262_with_setup_cache(
+                &sources,
+                Some(ParseGoal::Script),
+                None,
+                false,
+                Some(&mut cache),
+            )
+            .unwrap();
+        assert_eq!(original.0.value, "42:undefined");
+    }
+
+    #[test]
+    fn test262_helper_cache_is_bounded_and_never_admits_failed_lowering() {
+        let router = HybridRouter::default();
+        let mut cache = Test262HelperCache::default();
+        let invalid = test262_harness::Test262ExecutionSources {
+            setup: vec![("first.js", "let x = ;")],
+            test: "42;".into(),
+        };
+        assert!(
+            router
+                .eval_test262_with_setup_cache(&invalid, None, None, false, Some(&mut cache))
+                .is_err()
+        );
+        assert_eq!(cache.bytes, 0);
+        assert!(cache.entries.is_empty());
+        let mut input = prepare_eval_input("42;", "hybrid", Some(ParseGoal::Script), true).unwrap();
+        let module =
+            std::sync::Arc::new(lower_prepared_eval(&mut input, "<test262:0:a.js>", true).unwrap());
+        for n in 0..=Test262HelperCache::MAX_ENTRIES {
+            cache.insert("hybrid", &format!("42;//{n}"), &module);
+        }
+        assert_eq!(cache.entries.len(), Test262HelperCache::MAX_ENTRIES);
+        assert!(
+            cache
+                .lookup("hybrid", "<test262:0:a.js>", "42;//0")
+                .is_none()
+        );
+        let big = " ".repeat((Test262HelperCache::MAX_BYTES / 2) as usize);
+        cache.insert("hybrid", &big, &module);
+        cache.insert("hybrid", &format!("{big}\n"), &module);
+        assert_eq!(cache.entries.len(), 1);
+        assert_eq!(cache.bytes, cache.entries[0].bytes);
+        assert!(cache.bytes <= Test262HelperCache::MAX_BYTES);
+        cache.insert("hybrid", &big.repeat(2), &module);
+        assert_eq!(cache.entries.len(), 1);
+        assert_eq!(cache.bytes, cache.entries[0].bytes);
     }
 
     #[test]

@@ -22,7 +22,8 @@ use frankenengine_engine::test262_release_gate::{
     next_high_water_mark,
 };
 use frankenengine_engine::{
-    EvalDiagnostic, EvalError, EvalErrorClass, HybridRouter, validate_javascript,
+    EvalDiagnostic, EvalError, EvalErrorClass, HybridRouter, Test262HelperCache,
+    validate_javascript,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -418,12 +419,17 @@ impl LiveCase {
         }
     }
 
-    fn execute(&self, args: &CliArgs) -> (Test262ObservedResult, Test262CaseExecutionArtifact) {
+    fn execute(
+        &self,
+        args: &CliArgs,
+        cache: &mut Test262HelperCache,
+    ) -> (Test262ObservedResult, Test262CaseExecutionArtifact) {
         execute_case_with_builtins(
             &self.guest,
             rerun_command_for_case(args, &self.guest.test_id),
             args.node_builtins,
             Ok(self.sources()),
+            Some(cache),
         )
     }
 }
@@ -759,6 +765,7 @@ fn evaluate_case_vector(
     case: &Test262CaseVector,
     sources: &Test262ExecutionSources<'_>,
     node_builtins: NodeBuiltinTarget,
+    cache: Option<&mut Test262HelperCache>,
 ) -> Result<CaseCompletion, Box<EvalDiagnostic>> {
     let lane = match case.runtime_lane {
         RuntimeLane::Hybrid => None,
@@ -766,11 +773,12 @@ fn evaluate_case_vector(
         RuntimeLane::V8 => Some(LaneChoice::V8),
     };
     let asynchronous = case.async_test == Some(true);
-    let evaluation = HybridRouter::with_node_builtins(node_builtins).eval_test262_with_setup(
+    let evaluation = HybridRouter::with_node_builtins(node_builtins).eval_test262_with_setup_cache(
         sources,
         case.parse_goal,
         lane,
         asynchronous,
+        cache,
     );
     if asynchronous {
         let (result, completion) = match evaluation {
@@ -829,6 +837,7 @@ fn execute_case_with_builtins(
     rerun_command: String,
     node_builtins: NodeBuiltinTarget,
     sources: Result<Test262ExecutionSources<'_>, &'static str>,
+    cache: Option<&mut Test262HelperCache>,
 ) -> (Test262ObservedResult, Test262CaseExecutionArtifact) {
     let start = Instant::now();
     let expected = case.expected_value.trim();
@@ -846,7 +855,7 @@ fn execute_case_with_builtins(
         Ok(parts) if matches!(negative, Some((Some("parse" | "early"), _))) => {
             validate_javascript(&parts.test, case.parse_goal).map(|()| CaseCompletion::Parsed)
         }
-        Ok(parts) => evaluate_case_vector(case, parts, node_builtins),
+        Ok(parts) => evaluate_case_vector(case, parts, node_builtins, cache),
     };
     let elapsed_us = start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
 
@@ -1089,8 +1098,9 @@ fn execute_live_case_vectors(
     let (observed_results, case_artifacts) = if worker_count == 1 {
         let mut observed_results = Vec::with_capacity(selected.len());
         let mut case_artifacts = Vec::with_capacity(selected.len());
-        for case in &selected {
-            let (observed, artifact) = case.execute(args);
+        let mut cache = Test262HelperCache::default();
+        for case in selected {
+            let (observed, artifact) = case.execute(args, &mut cache);
             observed_results.push(observed);
             case_artifacts.push(artifact);
         }
@@ -1105,12 +1115,13 @@ fn execute_live_case_vectors(
         std::thread::scope(|scope| {
             for _ in 0..worker_count {
                 scope.spawn(|| {
+                    let mut cache = Test262HelperCache::default();
                     loop {
                         let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         if idx >= selected.len() {
                             break;
                         }
-                        let result = selected[idx].execute(args);
+                        let result = selected[idx].execute(args, &mut cache);
                         let mut guard = slots.lock().unwrap_or_else(|e| e.into_inner());
                         guard[idx] = Some(result);
                     }
@@ -1296,6 +1307,7 @@ mod tests {
             rerun_command,
             NodeBuiltinTarget::default(),
             case.execution_sources(),
+            None,
         )
     }
 
@@ -1591,6 +1603,7 @@ mod tests {
         let mut bodies = BTreeSet::new();
         let mut seen = BTreeSet::new();
         let mut cases = Vec::new();
+        let mut cache = Test262HelperCache::default();
         let first = "var count = (globalThis.count || 0) + 1; // π\r\n";
         let next = "if(count !== 1) throw new RangeError(); count++;";
         for (index, strict) in [false, true].into_iter().enumerate() {
@@ -1611,7 +1624,7 @@ mod tests {
             let (_, original) =
                 execute_case_vector(&wire, rerun_command_for_case(&args, &wire.test_id));
             for _ in 0..2 {
-                let (outcome, compact) = case.execute(&args);
+                let (outcome, compact) = case.execute(&args, &mut cache);
                 assert_eq!(outcome.outcome, Test262ObservedOutcome::Pass);
                 let without_time = |artifact: &Test262CaseExecutionArtifact| {
                     let mut row = serde_json::to_value(artifact).unwrap();
@@ -1687,6 +1700,7 @@ mod tests {
                     command,
                     args.node_builtins,
                     case.execution_sources(),
+                    None,
                 );
                 assert_eq!(result.outcome, Test262ObservedOutcome::Pass, "{artifact:?}");
                 assert_eq!(artifact.node_builtins, args.node_builtins);
@@ -1916,7 +1930,7 @@ mod tests {
             for goal in [None, Some(ParseGoal::Script)] {
                 case.parse_goal = goal;
                 assert!(matches!(
-                    evaluate_case_vector(&case, &case.execution_sources().unwrap(), NodeBuiltinTarget::default()).unwrap(),
+                    evaluate_case_vector(&case, &case.execution_sources().unwrap(), NodeBuiltinTarget::default(), None).unwrap(),
                     CaseCompletion::Returned(value) if value == "42"
                 ));
             }
@@ -1925,7 +1939,8 @@ mod tests {
                 evaluate_case_vector(
                     &case,
                     &case.execution_sources().unwrap(),
-                    NodeBuiltinTarget::default()
+                    NodeBuiltinTarget::default(),
+                    None,
                 )
                 .unwrap_err()
                 .error
@@ -1939,7 +1954,8 @@ mod tests {
             evaluate_case_vector(
                 &case,
                 &case.execution_sources().unwrap(),
-                NodeBuiltinTarget::default()
+                NodeBuiltinTarget::default(),
+                None,
             )
             .unwrap_err()
             .error

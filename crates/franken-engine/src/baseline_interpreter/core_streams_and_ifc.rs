@@ -9342,7 +9342,13 @@ impl InterpreterCore {
         compact_tier1: Option<&CompactTier1Program>,
         trace_handoff: TraceHandoff,
     ) -> Result<ExecutionResult, InterpreterError> {
-        self.execute_with_setup_scripts(module, compact_tier1, trace_handoff, &[], |_| {})
+        self.execute_with_setup_scripts(
+            module,
+            compact_tier1,
+            trace_handoff,
+            &[] as &[Ir3Module],
+            |_| {},
+        )
     }
 
     /// Execute the Test262 harness Scripts in the entry realm before linking
@@ -9351,7 +9357,7 @@ impl InterpreterCore {
         &mut self,
         module: &Ir3Module,
         compact_tier1: Option<&CompactTier1Program>,
-        setup: &[Ir3Module],
+        setup: &[impl std::borrow::Borrow<Ir3Module>],
         on_setup_failure: impl FnOnce(usize),
     ) -> Result<ExecutionResult, InterpreterError> {
         self.execute_with_setup_scripts(
@@ -9368,7 +9374,7 @@ impl InterpreterCore {
         module: &Ir3Module,
         compact_tier1: Option<&CompactTier1Program>,
         trace_handoff: TraceHandoff,
-        setup: &[Ir3Module],
+        setup: &[impl std::borrow::Borrow<Ir3Module>],
         on_setup_failure: impl FnOnce(usize),
     ) -> Result<ExecutionResult, InterpreterError> {
         if let Some(state) = &mut self.test262_async_completion {
@@ -9387,7 +9393,9 @@ impl InterpreterCore {
         let entry_specifier = self.prepare_execution(module)?;
         self.process_exit_code = None;
         for (index, helper) in setup.iter().enumerate() {
-            if let Err(error) = self.run_test262_setup_script(helper) {
+            if let Err(error) =
+                self.run_test262_setup_script(std::borrow::Borrow::<Ir3Module>::borrow(helper))
+            {
                 on_setup_failure(index);
                 return Err(error);
             }
@@ -13094,7 +13102,7 @@ impl InterpreterCore {
         bytes
     }
 
-    pub(super) fn retained_module_program_bytes(module: &Ir3Module, specifier: &str) -> u64 {
+    pub(crate) fn retained_module_program_bytes(module: &Ir3Module, specifier: &str) -> u64 {
         let instruction_slots = u64::try_from(module.instructions.capacity())
             .unwrap_or(u64::MAX)
             .saturating_mul(std::mem::size_of::<Ir3Instruction>() as u64);

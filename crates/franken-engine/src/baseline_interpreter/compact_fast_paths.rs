@@ -63,15 +63,14 @@ struct FastGlobalNameKey {
     active_closure_id: Option<u32>,
 }
 
-/// An original realm object is read like a binding in Tier R. Recheck
+/// An original realm value is read like a binding in Tier R. Recheck
 /// the slot on every read because an overwrite can preserve the shape.
 /// The proof lives for one quantum, never across guest reentry.
-#[derive(Clone, Copy)]
-struct RealmObjectSlot {
+struct RealmValueSlot {
     name_index: u32,
     shape: u32,
     slot: usize,
-    original: ObjectId,
+    original: Value,
 }
 
 #[repr(u8)]
@@ -1113,6 +1112,14 @@ fn copy_fast_value(value: &Value) -> Option<Value> {
         return Some(Value::Str(s.clone()));
     }
     copy_static_value(value)
+}
+
+/// LoadName and LoadScoped can publish a native function through the
+/// budgeted register writer. This does not admit it to uncharged moves,
+/// return windows or heap stores.
+#[inline]
+fn fast_name_value(value: &Value) -> bool {
+    matches!(value, Value::Str(_) | Value::BuiltinFunction(_)) || copy_static_value(value).is_some()
 }
 
 #[cold]
@@ -3630,28 +3637,35 @@ impl InterpreterCore {
     /// caching the location. A replacement needs the ordinary property
     /// observations, including when a getter returns the original object.
     #[inline]
-    fn quantum_realm_object(
+    fn quantum_realm_value(
         &mut self,
         module: &Ir3Module,
         name_index: u32,
         global: ObjectId,
-        cached: &mut Option<RealmObjectSlot>,
-    ) -> Option<ObjectId> {
-        if let Some(entry) = *cached
+        cached: &mut Option<RealmValueSlot>,
+    ) -> Option<Value> {
+        if let Some(entry) = cached.as_ref()
             && entry.name_index == name_index
         {
             let (shape, object) = self.heap.value.get_with_shape(global.0 as usize)?;
-            return (shape == entry.shape
-                && matches!(object.properties.get_ordinary_slot_value(entry.slot),
-                    Some(Value::Object(id)) if id == entry.original))
-            .then_some(entry.original);
+            if shape != entry.shape
+                || !object.property_labels_is_empty()
+                || object.properties.has_exact_only_keys()
+            {
+                return None;
+            }
+            let current = object.properties.get_ordinary_slot_value(entry.slot)?;
+            return (current == entry.original).then_some(current);
         }
         let name = module.constant_pool.get(name_index as usize)?.as_str()?;
-        if name != "Math" || self.resolve_runtime_name_binding(name).is_some() {
+        if self.resolve_runtime_name_binding(name).is_some() {
             return None;
         }
-        let (Value::Object(original), Label::Public) =
-            self.load_runtime_name_labeled(name, false).ok()?
+        // After excluding declarative bindings, only the public intrinsic
+        // and seed checks in lookup_runtime_binding can return these kinds.
+        // An ordinary global variable still needs the three-tick property IC.
+        let (original @ (Value::Object(_) | Value::BuiltinFunction(_)), Label::Public) =
+            self.lookup_runtime_binding(name).ok()??
         else {
             return None;
         };
@@ -3659,11 +3673,11 @@ impl InterpreterCore {
         if let Some(meta) = self.shape_table.meta(shape)
             && let Some(&(slot, _)) = meta.key_slots.get(name)
         {
-            *cached = Some(RealmObjectSlot {
+            *cached = Some(RealmValueSlot {
                 name_index,
                 shape,
                 slot,
-                original,
+                original: original.clone(),
             });
         }
         Some(original)
@@ -3739,7 +3753,7 @@ impl InterpreterCore {
             .value
             .get(key.gid.0 as usize)
             .and_then(|obj| obj.properties.get_ordinary_slot_value(slot))
-            .filter(|v| copy_fast_value(v).is_some())?;
+            .filter(fast_name_value)?;
         witness.fold_into_mode(self.config.witness_mode, read_witness);
         *ic_slot = populated;
         Some(val)
@@ -4236,7 +4250,7 @@ impl InterpreterCore {
 
         // Flat register-window fast call stack for verified fast-callable callees.
         let mut fast_frames: Vec<FastFrame> = Vec::new();
-        let mut realm_object_slot = None;
+        let mut realm_value_slot = None;
         let outer_receiver = self.quantum_outer_receiver();
         let mut active_closure_id: Option<u32> = None;
         let mut cur_scope_depth = base_scope_depth;
@@ -4977,14 +4991,18 @@ impl InterpreterCore {
                     let ic_slot = &mut ic_table.slots[ip];
                     if fast_frames.is_empty()
                         && matches!(ic_slot, IpIcSlot::Empty)
-                        && let Some(id) = self.quantum_realm_object(
+                        && let Some(value) = self.quantum_realm_value(
                             module,
                             op.payload as u32,
                             gid,
-                            &mut realm_object_slot,
+                            &mut realm_value_slot,
                         )
                     {
-                        write_object_reg!(dst, id);
+                        if let Value::Object(id) = value {
+                            write_object_reg!(dst, id);
+                        } else if !write_any_reg!(dst, value) {
+                            break;
+                        }
                         exec_ticks += 1;
                         ip += 1;
                         continue;
@@ -5019,7 +5037,7 @@ impl InterpreterCore {
                                     ip += 1;
                                     continue;
                                 }
-                                if copy_fast_value(&v_owned).is_some() {
+                                if fast_name_value(&v_owned) {
                                     witness.fold_into_mode(witness_mode, &mut read_witness);
                                     Some(v_owned)
                                 } else {
@@ -5173,10 +5191,10 @@ impl InterpreterCore {
                             let Ok(state) = rc.try_borrow() else {
                                 break;
                             };
-                            let Some(val) = copy_fast_value(&state.value) else {
+                            if !fast_name_value(&state.value) {
                                 break;
-                            };
-                            val
+                            }
+                            state.value.clone()
                         };
                         if !write_any_reg!(dst, val) {
                             break;
@@ -8064,6 +8082,7 @@ impl InterpreterCore {
                             !strict
                         }
                         (Value::Object(a), Value::Object(b)) => a == b,
+                        (Value::BuiltinFunction(a), Value::BuiltinFunction(b)) => a == b,
                         (Value::Str(a), Value::Str(b)) => a == b,
                         _ => break,
                     };
@@ -12503,6 +12522,72 @@ mod tests {
     }
 
     #[test]
+    fn global_name_quantum_rechecks_public_values_even_without_a_shape_change() {
+        for name in ["JSON", "Object", "setTimeout", "Date"] {
+            let module = lower_script(&format!("{name};"));
+            let index = module
+                .instructions
+                .iter()
+                .find_map(|op| match op {
+                    Ir3Instruction::LoadName {
+                        name_pool_index, ..
+                    } if module.constant_pool[*name_pool_index as usize].as_str() == Some(name) => {
+                        Some(*name_pool_index)
+                    }
+                    _ => None,
+                })
+                .expect("free identifier");
+            let mut cfg = InterpreterConfig::quickjs_defaults();
+            cfg.granted_capabilities = test_capabilities();
+            let mut core = InterpreterCore::new(cfg, "realm-slot");
+            core.inject_runtime_globals().unwrap();
+            let global = core.name_resolving_global_object().unwrap();
+            let original = core.global_object_data_property(name).unwrap();
+            let mut slot = None;
+            for _ in 0..2 {
+                assert_eq!(
+                    core.quantum_realm_value(&module, index, global, &mut slot),
+                    Some(original.clone()),
+                    "{name}"
+                );
+            }
+            let shape = slot.as_ref().expect("public data slot").shape;
+            let replacement = core.global_object_data_property("Array").unwrap();
+            core.put_runtime_name(name, replacement, false).unwrap();
+            assert_eq!(core.ensure_plain_object_shape_id(global), shape);
+            assert_eq!(
+                core.quantum_realm_value(&module, index, global, &mut slot),
+                None
+            );
+            assert_eq!(
+                core.quantum_realm_value(&module, index, global, &mut None),
+                None
+            );
+            core.put_runtime_name(name, original.clone(), false)
+                .unwrap();
+            assert_eq!(core.ensure_plain_object_shape_id(global), shape);
+            assert_eq!(
+                core.quantum_realm_value(&module, index, global, &mut slot),
+                Some(original)
+            );
+            core.heap
+                .value
+                .get_mut(global.0 as usize)
+                .unwrap()
+                .property_labels_mut()
+                .insert(name.to_string(), super::Label::Secret);
+            assert_eq!(
+                core.quantum_realm_value(&module, index, global, &mut slot),
+                None
+            );
+            assert_eq!(
+                core.quantum_realm_value(&module, index, global, &mut None),
+                None
+            );
+        }
+    }
+
+    #[test]
     fn fast_method_math_keeps_telemetry_order_live_bindings_and_budget_edges() {
         use crate::deterministic_replay::WitnessMode;
         use crate::hostcall_telemetry::{RecorderConfig, TelemetryRecorder};
@@ -12542,6 +12627,43 @@ mod tests {
             }
             s + n;"#,
                 98832,
+            ),
+            (
+                r#"const J = JSON, O = Object;
+            let n = 0;
+            for (let i=0; i<257; ++i) {
+                if (J === JSON) ++n;
+                if (O == Object) ++n;
+                if (Array !== O) ++n;
+            }
+            n;"#,
+                771,
+            ),
+            (
+                r#"const intrinsic = Object, J = JSON;
+            let n = 0, reads = 0;
+            for (let i=0; i<512; ++i) {
+                if (i===100) globalThis.Object = Array;
+                if (i===200) globalThis.Object = intrinsic;
+                if (i===300) intrinsic.defineProperty(globalThis, "JSON", {
+                    get(){ ++reads; return J; }, configurable: true
+                });
+                if (Object === intrinsic) ++n;
+                if (JSON === J) ++n;
+            }
+            n + reads;"#,
+                1136,
+            ),
+            (
+                r#"let expected = JSON;
+            function same(JSON){ return expected === JSON; }
+            let n = 0;
+            for (let i=0; i<333; ++i) {
+                if (same(i)) ++n;
+                if (same(expected)) ++n;
+            }
+            n;"#,
+                333,
             ),
         ];
         for (index, (source, answer)) in cases.into_iter().enumerate() {

@@ -4,6 +4,8 @@
 //! `map`, `filter`, `take`, `drop` and `flatMap`, which return iterator
 //! helpers (%IteratorHelperPrototype%), and the eager `reduce`, `toArray`,
 //! `forEach`, `some`, `every` and `find`.
+//! Node 26 also exposes `Iterator.concat`. It remembers how to open each
+//! input at construction and consumes at most one iterator at a time.
 //!
 //! A helper is an ordinary object whose hidden slots hold its kind, the
 //! underlying iterator record (the iterator and its `next` method, read once),
@@ -34,8 +36,9 @@ pub(super) const REGEXP_STRING_ITERATOR_PROTOTYPE: &str = "%RegExpStringIterator
 /// `IteratorHelperMethod` builtin, the owner and name give its `name` and
 /// `length` (builtin_function_lengths). %IteratorPrototype%'s methods are in
 /// Node's own-key order.
-pub(super) const ITERATOR_HELPER_METHODS: [(&str, &str, &str); 17] = [
+pub(super) const ITERATOR_HELPER_METHODS: [(&str, &str, &str); 18] = [
     ("Iterator.from", "Iterator", "from"),
+    ("Iterator.concat", "Iterator", "concat"),
     ("Iterator.prototype.reduce", "Iterator.prototype", "reduce"),
     (
         "Iterator.prototype.toArray",
@@ -102,6 +105,17 @@ fn string_key(key: &str) -> RuntimePropertyKey {
     RuntimePropertyKey::String(JsString::from(key))
 }
 
+impl IteratorHelperSlots {
+    fn finish(&mut self) {
+        self.done = true;
+        if self.kind == IteratorHelperKind::Concat {
+            self.iterated = Value::Undefined;
+            self.inner = Value::Undefined;
+            self.inner_next = Value::Undefined;
+        }
+    }
+}
+
 impl InterpreterCore {
     /// `new Iterator()` (and Reflect.construct with Iterator as NewTarget):
     /// Iterator is abstract (ES2025 27.1.3.1), Node's message.
@@ -119,12 +133,7 @@ impl InterpreterCore {
         args: RegRange,
         receiver: Option<Value>,
     ) -> Result<Value, InterpreterError> {
-        let specifier = builtin
-            .module_specifier
-            .0
-            .as_deref()
-            .unwrap_or_default()
-            .to_string();
+        let specifier = builtin.module_specifier.0.as_deref().unwrap_or_default();
         let receiver = receiver.unwrap_or(Value::Undefined);
         let mut call_label = self.join_arg_range_label(args)?;
         if let Some(exec_ctx) = self.active_execution_context_label() {
@@ -133,10 +142,13 @@ impl InterpreterCore {
         let arg = |core: &Self, index: u32| -> Result<Value, InterpreterError> {
             Ok(core.builtin_arg(args, index)?.unwrap_or(Value::Undefined))
         };
-        match specifier.as_str() {
+        match specifier {
             "Iterator.from" => {
                 let object = arg(self, 0)?;
                 self.iterator_from(module, object, &call_label)
+            }
+            "Iterator.concat" if self.config.node_builtins.has_iterator_concat() => {
+                self.iterator_concat(module, args, call_label)
             }
             "IteratorHelper.next" => self.iterator_helper_next(module, &receiver, &call_label),
             "RegExpStringIterator.next" => {
@@ -145,15 +157,15 @@ impl InterpreterCore {
             "IteratorHelper.return" => self.iterator_helper_return(module, &receiver, &call_label),
             "WrapForValidIterator.next" => {
                 let wrapper = self.iterator_helper_receiver(&receiver, true, "next")?;
-                let slots = self.iterator_helper_slots_cloned(wrapper)?;
+                let slots = self.iterator_helper_slots(wrapper)?;
                 let mut wrapper_label = call_label;
                 if let Some(lbl) = self.object_mutation_labels.get(&wrapper) {
                     wrapper_label = wrapper_label.join(lbl);
                 }
                 let (result, next_label) = self.invoke_inline_method_call_with_argument_label(
                     Some(module),
-                    slots.next,
-                    slots.iterated,
+                    slots.next.clone(),
+                    slots.iterated.clone(),
                     Vec::new(),
                     (wrapper_label != Label::Public).then(|| wrapper_label.clone()),
                 )?;
@@ -168,7 +180,7 @@ impl InterpreterCore {
             }
             "WrapForValidIterator.return" => {
                 let wrapper = self.iterator_helper_receiver(&receiver, true, "return")?;
-                let iterated = self.iterator_helper_slots_cloned(wrapper)?.iterated;
+                let iterated = self.iterator_helper_slots(wrapper)?.iterated.clone();
                 let mut wrapper_label = call_label;
                 if let Some(lbl) = self.object_mutation_labels.get(&wrapper) {
                     wrapper_label = wrapper_label.join(lbl);
@@ -251,14 +263,13 @@ impl InterpreterCore {
         })
     }
 
-    fn iterator_helper_slots_cloned(
+    fn iterator_helper_slots(
         &self,
         id: ObjectId,
-    ) -> Result<IteratorHelperSlots, InterpreterError> {
+    ) -> Result<&IteratorHelperSlots, InterpreterError> {
         self.heap
             .get(id.0 as usize)
             .and_then(HeapObject::iterator_helper_slots)
-            .cloned()
             .ok_or_else(|| InterpreterError::InternalError {
                 details: "iterator helper lost its internal slots".to_string(),
             })
@@ -508,7 +519,11 @@ impl InterpreterCore {
             done_label = done_label.join(&self.runtime_property_label(res_id, &done_key));
         }
         self.clear_pending_hostcall_result_label();
-        let is_done = self.iterator_result_done(module, &result)?;
+        // The result was checked above. Reuse the key from the label
+        // lookup, keeping the full property protocol for getters and proxies.
+        let is_done = self
+            .iterator_protocol_value_property(Some(module), result.clone(), &done_key)?
+            .is_truthy();
         if let Some(pending) = self.take_pending_hostcall_result_label() {
             done_label = done_label.join(&pending);
         }
@@ -521,7 +536,7 @@ impl InterpreterCore {
             value_label = value_label.join(&self.runtime_property_label(res_id, &value_key));
         }
         self.clear_pending_hostcall_result_label();
-        let value = self.iterator_result_property(module, &result, "value")?;
+        let value = self.iterator_protocol_value_property(Some(module), result, &value_key)?;
         if let Some(pending) = self.take_pending_hostcall_result_label() {
             value_label = value_label.join(&pending);
         }
@@ -693,6 +708,25 @@ impl InterpreterCore {
             helper_kind_from_name(kind).ok_or_else(|| InterpreterError::InternalError {
                 details: format!("unknown iterator helper kind {kind}"),
             })?;
+        self.allocate_iterator_helper(
+            helper_kind,
+            receiver,
+            next,
+            callback,
+            remaining,
+            helper_label,
+        )
+    }
+
+    fn allocate_iterator_helper(
+        &mut self,
+        helper_kind: IteratorHelperKind,
+        receiver: Value,
+        next: Value,
+        callback: Value,
+        remaining: Value,
+        helper_label: Label,
+    ) -> Result<Value, InterpreterError> {
         let prototype = self.ensure_builtin_prototype(ITERATOR_HELPER_PROTOTYPE)?;
         let helper = self.alloc_object_with_prototype(Some(prototype))?;
         self.set_host_slots(
@@ -717,6 +751,137 @@ impl InterpreterCore {
         Ok(Value::Object(helper))
     }
 
+    /// Get each @@iterator once, in argument order, before opening any
+    /// input. Keep the receiver alongside its method in a private, traced
+    /// array. Its elements count against the normal heap budget and cannot
+    /// inherit getters or expose the list to a guest.
+    fn iterator_concat(
+        &mut self,
+        module: &Ir3Module,
+        args: RegRange,
+        mut label: Label,
+    ) -> Result<Value, InterpreterError> {
+        if args.count > u32::MAX / 2 {
+            return Err(InterpreterError::InternalError {
+                details: "iterator input list exceeds the register limit".to_string(),
+            });
+        }
+        // Getters may execute arbitrary code while the list is rooted
+        // only in this native frame.
+        self.gc_nested_request = None;
+        let entries = self.alloc_array_with_prototype(None)?;
+        let key = RuntimePropertyKey::Symbol(WellKnownSymbol::Iterator.id());
+        for index in 0..args.count {
+            self.json_charge_work()?;
+            let value = self.builtin_arg(args, index)?.unwrap_or(Value::Undefined);
+            if !value.is_object_like() {
+                self.join_pending_array_result_label(&label)?;
+                return Err(InterpreterError::TypeError {
+                    expected: "an iterable object".to_string(),
+                    got: value.type_name().to_string(),
+                });
+            }
+            if let Value::Object(id) = value {
+                label = label.join(&self.runtime_property_label(id, &key));
+                if let Some(mutation) = self.object_mutation_labels.get(&id) {
+                    label = label.join(mutation);
+                }
+            }
+            self.clear_pending_hostcall_result_label();
+            let method = self.get_v(module, &value, &key)?;
+            self.observe_scoped_callback_result()?;
+            if let Some(pending) = self.take_pending_hostcall_result_label() {
+                label = label.join(&pending);
+            }
+            if !method.is_callable() {
+                self.join_pending_array_result_label(&label)?;
+                return Err(InterpreterError::TypeError {
+                    expected: "a callable iterator method".to_string(),
+                    got: method.type_name().to_string(),
+                });
+            }
+            self.set_object_property(entries, (2 * index).to_string(), value)?;
+            self.set_object_property(entries, (2 * index + 1).to_string(), method)?;
+        }
+        self.allocate_iterator_helper(
+            IteratorHelperKind::Concat,
+            Value::Object(entries),
+            Value::Undefined,
+            Value::Undefined,
+            Value::Int(i64::from(args.count)),
+            label,
+        )
+    }
+
+    fn iterator_concat_step(
+        &mut self,
+        module: &Ir3Module,
+        helper: ObjectId,
+        step_label: &Label,
+    ) -> Result<(Option<(Value, Label)>, Label), InterpreterError> {
+        let mut label = step_label.clone();
+        loop {
+            self.json_charge_work()?;
+            let slots = self.iterator_helper_slots(helper)?;
+            if !matches!(slots.inner, Value::Undefined) {
+                let inner = slots.inner.clone();
+                let next = slots.inner_next.clone();
+                let (step, done_label) =
+                    self.iterator_helper_step_value(module, &inner, &next, &label)?;
+                // Whether an input finished determines which iterator all
+                // future next/return calls will observe.
+                if done_label != Label::Public {
+                    self.join_object_mutation_label(helper, &done_label)?;
+                }
+                if step.is_some() {
+                    return Ok((step, done_label));
+                }
+                label = done_label;
+                self.mutate_iterator_helper_slots(helper, |state| {
+                    state.inner = Value::Undefined;
+                    state.inner_next = Value::Undefined;
+                })?;
+                continue;
+            }
+            let invalid = || InterpreterError::InternalError {
+                details: "invalid iterator input list".to_string(),
+            };
+            let (Value::Object(entries), Value::Int(count)) = (&slots.iterated, &slots.remaining)
+            else {
+                return Err(invalid());
+            };
+            if slots.counter >= *count {
+                return Ok((None, label));
+            }
+            let index = u32::try_from(slots.counter)
+                .ok()
+                .and_then(|i| i.checked_mul(2))
+                .ok_or_else(invalid)?;
+            let pair = &self
+                .heap
+                .get(entries.0 as usize)
+                .ok_or_else(invalid)?
+                .properties;
+            let value = pair.get_index_value(index).ok_or_else(invalid)?;
+            let method = pair.get_index_value(index + 1).ok_or_else(invalid)?;
+            if let Value::Object(id) = value
+                && let Some(mutation) = self.object_mutation_labels.get(&id)
+            {
+                label = label.join(mutation);
+            }
+            let (inner, inner_next, opened) = self.iterator_open(module, value, method, label)?;
+            label = opened;
+            if label != Label::Public {
+                self.join_object_mutation_label(helper, &label)?;
+            }
+            self.mutate_iterator_helper_slots(helper, |state| {
+                state.inner = inner;
+                state.inner_next = inner_next;
+                state.counter += 1;
+            })?;
+        }
+    }
+
     fn iterator_helper_next(
         &mut self,
         module: &Ir3Module,
@@ -724,7 +889,7 @@ impl InterpreterCore {
         call_label: &Label,
     ) -> Result<Value, InterpreterError> {
         let helper = self.iterator_helper_receiver(receiver, false, "next")?;
-        let slots = self.iterator_helper_slots_cloned(helper)?;
+        let slots = self.iterator_helper_slots(helper)?;
         let mut step_label = call_label.clone();
         if let Some(lbl) = self.object_mutation_labels.get(&helper) {
             step_label = step_label.join(lbl);
@@ -754,7 +919,7 @@ impl InterpreterCore {
                 self.alloc_iterator_result_object_with_label(Some(value), &value_label, &done_label)
             }
             Ok((None, done_label)) => {
-                self.mutate_iterator_helper_slots(helper, |state| state.done = true)?;
+                self.mutate_iterator_helper_slots(helper, IteratorHelperSlots::finish)?;
                 if done_label != Label::Public {
                     self.join_object_mutation_label(helper, &done_label)?;
                     self.replace_pending_hostcall_result_label(Some(done_label.clone()))?;
@@ -764,7 +929,7 @@ impl InterpreterCore {
                 self.alloc_iterator_result_object_with_label(None, &done_label, &done_label)
             }
             Err(error) => {
-                self.mutate_iterator_helper_slots(helper, |state| state.done = true)?;
+                self.mutate_iterator_helper_slots(helper, IteratorHelperSlots::finish)?;
                 Err(error)
             }
         }
@@ -788,11 +953,11 @@ impl InterpreterCore {
         helper: ObjectId,
         step_label: &Label,
     ) -> Result<(Option<(Value, Label)>, Label), InterpreterError> {
-        let slots = self.iterator_helper_slots_cloned(helper)?;
+        let slots = self.iterator_helper_slots(helper)?;
         let kind = slots.kind;
-        let iterated = slots.iterated;
-        let next = slots.next;
-        let callback = slots.callback;
+        let iterated = slots.iterated.clone();
+        let next = slots.next.clone();
+        let callback = slots.callback.clone();
         match kind {
             IteratorHelperKind::Map => {
                 let (step, done_label) =
@@ -800,7 +965,7 @@ impl InterpreterCore {
                 let Some((value, value_label)) = step else {
                     return Ok((None, done_label));
                 };
-                let counter = self.iterator_helper_slots_cloned(helper)?.counter;
+                let counter = self.iterator_helper_slots(helper)?.counter;
                 let arg_label = value_label.join(&done_label);
                 let (mapped, mapped_label) = match self
                     .invoke_inline_method_call_with_argument_label(
@@ -829,7 +994,7 @@ impl InterpreterCore {
                     let Some((value, value_label)) = step else {
                         return Ok((None, filter_label));
                     };
-                    let counter = self.iterator_helper_slots_cloned(helper)?.counter;
+                    let counter = self.iterator_helper_slots(helper)?.counter;
                     let arg_label = value_label.join(&filter_label);
                     let (selected, selected_label) =
                         match self.invoke_inline_method_call_with_argument_label(
@@ -890,12 +1055,14 @@ impl InterpreterCore {
             IteratorHelperKind::FlatMap => {
                 let mut flat_label = step_label.clone();
                 loop {
-                    let current = self.iterator_helper_slots_cloned(helper)?;
+                    let current = self.iterator_helper_slots(helper)?;
                     if !matches!(current.inner, Value::Undefined) {
+                        let inner = current.inner.clone();
+                        let inner_next = current.inner_next.clone();
                         match self.iterator_helper_step_value(
                             module,
-                            &current.inner,
-                            &current.inner_next,
+                            &inner,
+                            &inner_next,
                             &flat_label,
                         ) {
                             Ok((Some((value, value_label)), done_label)) => {
@@ -926,7 +1093,7 @@ impl InterpreterCore {
                     let Some((value, value_label)) = step else {
                         return Ok((None, flat_label));
                     };
-                    let counter = self.iterator_helper_slots_cloned(helper)?.counter;
+                    let counter = self.iterator_helper_slots(helper)?.counter;
                     let arg_label = value_label.join(&flat_label);
                     let flattened = self
                         .invoke_inline_method_call_with_argument_label(
@@ -962,6 +1129,7 @@ impl InterpreterCore {
                     self.iterator_helper_bump(helper, counter)?;
                 }
             }
+            IteratorHelperKind::Concat => self.iterator_concat_step(module, helper, step_label),
             IteratorHelperKind::Wrap => Err(InterpreterError::InternalError {
                 details: "unexpected wrap helper in iterator_helper_step".to_string(),
             }),
@@ -969,7 +1137,7 @@ impl InterpreterCore {
     }
 
     fn iterator_helper_remaining(&self, helper: ObjectId) -> Result<f64, InterpreterError> {
-        Ok(match self.iterator_helper_slots_cloned(helper)?.remaining {
+        Ok(match self.iterator_helper_slots(helper)?.remaining {
             Value::Float(remaining) => remaining.inner(),
             Value::Int(remaining) => remaining as f64,
             _ => 0.0,
@@ -985,7 +1153,7 @@ impl InterpreterCore {
         call_label: &Label,
     ) -> Result<Value, InterpreterError> {
         let helper = self.iterator_helper_receiver(receiver, false, "return")?;
-        let slots = self.iterator_helper_slots_cloned(helper)?;
+        let slots = self.iterator_helper_slots(helper)?;
         let mut ret_label = call_label.clone();
         if let Some(lbl) = self.object_mutation_labels.get(&helper) {
             ret_label = ret_label.join(lbl);
@@ -1002,9 +1170,32 @@ impl InterpreterCore {
             }
             return self.alloc_iterator_result_object_with_label(None, &ret_label, &ret_label);
         }
+        let inner = slots.inner.clone();
+        if slots.kind == IteratorHelperKind::Concat {
+            // Only the active iterator has opened. Reentrant next/return
+            // during its close must see a running generator.
+            self.mutate_iterator_helper_slots(helper, |state| state.running = true)?;
+            let closed = if matches!(inner, Value::Undefined) {
+                Ok(())
+            } else {
+                self.iterator_helper_close(module, &inner)
+            };
+            self.mutate_iterator_helper_slots(helper, |state| {
+                state.running = false;
+                state.finish();
+            })?;
+            closed?;
+            if let Some(label) = self.take_pending_hostcall_result_label() {
+                ret_label = ret_label.join(&label);
+            }
+            if ret_label != Label::Public {
+                self.join_object_mutation_label(helper, &ret_label)?;
+                self.replace_pending_hostcall_result_label(Some(ret_label.clone()))?;
+            }
+            return self.alloc_iterator_result_object_with_label(None, &ret_label, &ret_label);
+        }
+        let iterated = slots.iterated.clone();
         self.mutate_iterator_helper_slots(helper, |state| state.done = true)?;
-        let iterated = slots.iterated;
-        let inner = slots.inner;
         if !matches!(inner, Value::Undefined) {
             self.mutate_iterator_helper_slots(helper, |state| state.inner = Value::Undefined)?;
             if let Err(error) = self.iterator_helper_close(module, &inner) {
@@ -1048,6 +1239,16 @@ impl InterpreterCore {
         if let Some(get_label) = self.take_pending_hostcall_result_label() {
             label = label.join(&get_label);
         }
+        self.iterator_open(module, value, method, label)
+    }
+
+    fn iterator_open(
+        &mut self,
+        module: &Ir3Module,
+        value: Value,
+        method: Value,
+        mut label: Label,
+    ) -> Result<(Value, Value, Label), InterpreterError> {
         let iterator = if matches!(method, Value::Undefined | Value::Null) {
             value
         } else {
@@ -1417,6 +1618,210 @@ mod to_array_resource_tests {
     use crate::ir_contract::Ir0Module;
     use crate::lowering_pipeline::{LoweringContext, lower_ir0_to_ir3};
     use crate::parser_api_stability::parse_script;
+
+    fn run_concat(source: &str, target: NodeBuiltinTarget, expected: &str) {
+        let tree = parse_script(source).expect("concat fixture parses");
+        let module = lower_ir0_to_ir3(
+            &Ir0Module::from_syntax_tree(tree, "concat.js"),
+            &LoweringContext::new("concat", "protocol", "native"),
+        )
+        .expect("concat fixture lowers")
+        .ir3;
+        let execution = ExecutionConfig {
+            node_builtins: target,
+            ..ExecutionConfig::default()
+        };
+        for mut config in [
+            InterpreterConfig::deterministic_from_config(&execution),
+            InterpreterConfig::throughput_from_config(&execution),
+        ] {
+            config.granted_capabilities.extend([
+                RuntimeCapability::VmDispatch,
+                RuntimeCapability::HeapAllocate,
+                RuntimeCapability::Builtin,
+            ]);
+            let mut core = InterpreterCore::new(config, "concat");
+            let outcome = core.execute(&module).expect("concat fixture runs");
+            assert_eq!(outcome.value, Value::str(expected), "{target:?}");
+            assert_eq!(
+                core.estimated_memory_bytes(),
+                core.recompute_estimated_memory_bytes()
+            );
+        }
+    }
+
+    #[test]
+    fn iterator_concat_uses_the_recorded_target_and_iterator_helper_prototype() {
+        let source = r#"
+            const concat = Iterator.concat;
+            let result = typeof concat;
+            if (result === 'function') {
+                const d = Object.getOwnPropertyDescriptor(Iterator, 'concat');
+                const order = Object.getOwnPropertyNames(Iterator);
+                const sequence = concat([1], [], new Set([2, 3]));
+                result = [concat.name, concat.length, d.writable, d.enumerable, d.configurable,
+                    order.indexOf('from') < order.indexOf('concat'), sequence instanceof Iterator,
+                    concat().next().done, sequence.map(x => x * 2).toArray().join(',')].join('|');
+            }
+            result;
+        "#;
+        for target in [NodeBuiltinTarget::Node22, NodeBuiltinTarget::Node24] {
+            run_concat(source, target, "undefined");
+        }
+        run_concat(
+            source,
+            NodeBuiltinTarget::Node26,
+            "concat|0|true|false|true|true|true|true|2,4,6",
+        );
+    }
+
+    #[test]
+    fn iterator_concat_caches_openers_but_reads_live_inputs_and_closes_only_the_active_one() {
+        run_concat(
+            r#"
+                let trace = '';
+                function source(id, value) {
+                    return {
+                        value,
+                        get [Symbol.iterator]() {
+                            trace += 'get' + id;
+                            return function () {
+                                trace += 'open' + id;
+                                let v = this.value;
+                                return {
+                                    next() { return {value: v++, done: false}; },
+                                    return() { trace += 'close' + id; return {}; }
+                                };
+                            };
+                        }
+                    };
+                }
+                const a = source('A', 1);
+                const b = source('B', 100);
+                const rows = Iterator.concat([], a, b);
+                a.value = 20;
+                Object.defineProperty(a, Symbol.iterator, { value: null });
+                const before = trace;
+                const values = rows.take(2).toArray();
+                [before, values.join(','), trace, rows.next().done].join('|');
+            "#,
+            NodeBuiltinTarget::Node26,
+            "getAgetB|20,21|getAgetBopenAcloseA|true",
+        );
+    }
+
+    #[test]
+    fn iterator_concat_finishes_on_throw_and_rejects_reentrancy_during_next_and_close() {
+        // IteratorStepValue propagates a throw directly. IteratorClose is
+        // required only on abrupt resumption of a suspended yield.
+        run_concat(
+            r#"
+                const token = {};
+                let closed = 0;
+                let caught = 0;
+                let opens = 0;
+                const src = {
+                    [Symbol.iterator]() { ++opens; return this; },
+                    next() {
+                        try { rows.return(); } catch (e) { if (e instanceof TypeError) ++caught; }
+                        throw token;
+                    },
+                    return() { ++closed; return {}; }
+                };
+                try { Iterator.concat(src, 'bad'); } catch (e) { if (e instanceof TypeError) ++caught; }
+                try { Iterator.concat({ next() {} }); } catch (e) { if (e instanceof TypeError) ++caught; }
+                Iterator.concat(src).return();
+                let rows = Iterator.concat(src, src);
+                try { rows.next(); } catch (e) { if (e === token) ++caught; }
+                const done = rows.next().done;
+                src.next = function () { return { value: 1, done: false }; };
+                src.return = function () {
+                    ++closed;
+                    try { rows.next(); } catch (e) { if (e instanceof TypeError) ++caught; }
+                    throw token;
+                };
+                rows = Iterator.concat(src);
+                rows.next();
+                try { rows.return(); } catch (e) { if (e === token) ++caught; }
+                [opens, closed, caught, done, rows.next().done, rows.return().done].join('|');
+            "#,
+            NodeBuiltinTarget::Node26,
+            "2|1|6|true|true|true",
+        );
+    }
+
+    #[test]
+    fn iterator_concat_carries_completion_labels_across_empty_inputs_and_cancels_before_open() {
+        let tree = parse_script(
+            r#"
+            const stop = { done: true };
+            const item = { done: false, value: 42 };
+            const first = { [Symbol.iterator]() { return this; }, next() { return stop; } };
+            const last = { [Symbol.iterator]() { return this; }, next() { return item; } };
+            ({ stop, item, helper: Iterator.concat(first, last), other: Iterator.concat(first) });
+            "#,
+        )
+        .unwrap();
+        let module = lower_ir0_to_ir3(
+            &Ir0Module::from_syntax_tree(tree, "concat-label.js"),
+            &LoweringContext::new("concat", "labels", "native"),
+        )
+        .unwrap()
+        .ir3;
+        let mut config = InterpreterConfig::quickjs_defaults();
+        config.node_builtins = NodeBuiltinTarget::Node26;
+        config.granted_capabilities.extend([
+            RuntimeCapability::VmDispatch,
+            RuntimeCapability::HeapAllocate,
+            RuntimeCapability::Builtin,
+        ]);
+        let mut core = InterpreterCore::new(config, "concat");
+        let Value::Object(root) = core.execute(&module).unwrap().value else {
+            panic!("expected concat fixture");
+        };
+        let object = |name| match property(&core, root, name) {
+            Value::Object(id) => id,
+            _ => panic!("missing {name}"),
+        };
+        let (stop, item, helper, other) = (
+            object("stop"),
+            object("item"),
+            object("helper"),
+            object("other"),
+        );
+        core.set_own_runtime_property_label(stop, &string_key("done"), &Label::Confidential)
+            .unwrap();
+        core.set_own_runtime_property_label(item, &string_key("value"), &Label::Secret)
+            .unwrap();
+        for _ in 0..2 {
+            let Value::Object(result) = core
+                .iterator_helper_next(&module, &Value::Object(helper), &Label::Public)
+                .unwrap()
+            else {
+                panic!("expected iterator result");
+            };
+            assert_eq!(property(&core, result, "value"), Value::Int(42));
+            assert!(
+                core.runtime_property_label(result, &string_key("done")) >= Label::Confidential
+            );
+            assert!(core.runtime_property_label(result, &string_key("value")) >= Label::Secret);
+        }
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        core.config.cancellation_token = Some(cancel);
+        assert!(matches!(
+            core.iterator_helper_next(&module, &Value::Object(other), &Label::Public),
+            Err(InterpreterError::Cancelled)
+        ));
+        let slots = core.iterator_helper_slots(other).unwrap();
+        assert!(slots.done && !slots.running);
+        assert_eq!(slots.counter, 0);
+        assert!(matches!(slots.iterated, Value::Undefined));
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+    }
 
     fn fixture() -> (InterpreterCore, Ir3Module, ObjectId, ObjectId) {
         let source = r#"({

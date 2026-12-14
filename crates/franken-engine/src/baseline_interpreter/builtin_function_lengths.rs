@@ -236,6 +236,7 @@ pub(super) const BUILTIN_FUNCTION_LENGTHS: &[(&str, &str, u8)] = &[
     ("Intl.Segmenter.prototype", "segment", 1),
     ("Intl.Segments", "[Symbol.iterator]", 0),
     ("Intl.Segments", "containing", 1),
+    ("Iterator", "concat", 0),
     ("Iterator", "from", 1),
     ("Iterator.prototype", "drop", 1),
     ("Iterator.prototype", "every", 1),

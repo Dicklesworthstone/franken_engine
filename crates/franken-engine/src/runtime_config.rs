@@ -89,7 +89,7 @@ pub enum NodeBuiltinTarget {
     Node22,
     /// Coalescing byte reads and Atomics.pause.
     Node24,
-    /// Chunk-preserving byte reads and Atomics.pause.
+    /// Chunk-preserving byte reads, Atomics.pause and Iterator.concat.
     Node26,
 }
 
@@ -104,6 +104,10 @@ impl NodeBuiltinTarget {
 
     pub(crate) fn has_atomics_pause(self) -> bool {
         matches!(self, Self::Node24 | Self::Node26)
+    }
+
+    pub(crate) fn has_iterator_concat(self) -> bool {
+        matches!(self, Self::Node26)
     }
 }
 

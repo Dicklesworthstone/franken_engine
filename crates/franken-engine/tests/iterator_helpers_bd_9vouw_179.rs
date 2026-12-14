@@ -20,6 +20,15 @@ fn console_output(source: &str) -> Vec<String> {
         .collect()
 }
 
+#[test]
+fn iterator_concat_is_absent_from_the_node_22_target_including_reflection() {
+    let source = r#"
+        console.log(typeof Iterator.concat, Object.hasOwn(Iterator, 'concat'),
+            Object.getOwnPropertyNames(Iterator).includes('concat'), typeof Iterator.from);
+    "#;
+    assert_eq!(console_output(source), ["undefined false false function"]);
+}
+
 /// map, filter, take, drop and flatMap over array iterators and an infinite generator.
 #[test]
 fn lazy_helpers_over_arrays_and_generators() {

@@ -13958,6 +13958,17 @@ impl InterpreterCore {
     /// `standard_constructor_own_static` decides which ones it has.
     pub(super) fn standard_constructor_candidate_keys(name: &str) -> Vec<&'static str> {
         let mut keys = vec!["prototype"];
+        if name == "Iterator" {
+            // Reflect the creation order (from before concat). The sorted
+            // arity index uses a different order. The target determines
+            // which candidates actually have an own descriptor.
+            keys.extend(
+                iterator_helpers::ITERATOR_HELPER_METHODS
+                    .iter()
+                    .filter_map(|&(_, owner, key)| (owner == name).then_some(key)),
+            );
+            return keys;
+        }
         keys.extend(
             builtin_function_lengths::BUILTIN_FUNCTION_LENGTHS
                 .iter()
@@ -14061,6 +14072,9 @@ impl InterpreterCore {
             }
             "poolSize" if name == "Buffer" => Value::Int(8192),
             "from" if name == "Iterator" => iterator_helpers::helper_method("Iterator.from"),
+            "concat" if name == "Iterator" && self.config.node_builtins.has_iterator_concat() => {
+                iterator_helpers::helper_method("Iterator.concat")
+            }
             key if name == "AbortSignal" && Self::abort_signal_static(key).is_some() => {
                 Self::abort_signal_static(key).expect("guarded above")
             }

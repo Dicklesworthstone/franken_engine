@@ -11427,6 +11427,7 @@ enum IteratorHelperKind {
     Take,
     Drop,
     Wrap,
+    Concat,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -1278,6 +1278,13 @@ fn format_i64_stack(n: i64, buf: &mut [u8; 24]) -> &str {
     std::str::from_utf8(format_i64_bytes(n, buf)).expect("decimal ASCII digits are valid UTF-8")
 }
 
+/// A method's receiver and its home for super lookup are independent.
+/// In particular an arrow stored as a property keeps its lexical receiver.
+struct FastMethodBinding {
+    this_object: Option<ObjectId>,
+    super_home_object: Option<ObjectId>,
+}
+
 /// Compact frame stored on the local fast call stack while executing verified
 /// fast-callable functions inside `execute_hoisted_fast_tarjan_quantum`.
 #[derive(Debug, Clone, Copy)]
@@ -2641,33 +2648,27 @@ impl InterpreterCore {
         }
     }
 
-    /// Cold resolver for `Op::CallMethod` closure metadata: returns `None` when
-    /// the call must bail to Tier-R, `Some(home_object)` when Tier-I may call.
+    /// Resolve both bindings before consuming a call or touching a register.
     #[cold]
     #[inline(never)]
-    fn resolve_closure_method_home_cold(
+    fn resolve_closure_method_cold(
         &self,
         module: &Ir3Module,
         cid: u32,
         mask: u8,
-    ) -> Option<Option<ObjectId>> {
-        if ((mask & SPECIAL_CLOSURE_GENERATED) != 0
-            && self.closure_generated_function_artifacts.contains_key(&cid))
-            || ((mask & SPECIAL_CLOSURE_LEXICAL_SUPER) != 0
-                && self.closure_lexical_super_metadata.contains_key(&cid))
-            || ((mask & SPECIAL_CLOSURE_ARROW_THIS) != 0
-                && self.arrow_lexical_this.contains_key(&cid))
-            || ((mask & SPECIAL_CLOSURE_ARROW_DERIVED) != 0
-                && self.arrow_derived_this.contains_key(&cid))
-            || ((mask & SPECIAL_CLOSURE_FOREIGN_ORIGIN) != 0
-                && self
-                    .closure_module_origins
-                    .get(&cid)
-                    .is_some_and(|origin| origin != &module.header.source_label))
-        {
+        receiver: ObjectId,
+    ) -> Option<FastMethodBinding> {
+        if mask & SPECIAL_CLOSURE_ARROW_THIS != 0 && self.arrow_lexical_this.contains_key(&cid) {
+            return Some(FastMethodBinding {
+                this_object: self.fast_bare_closure_this(module, cid, mask)?,
+                super_home_object: None,
+            });
+        }
+        let other = mask & !(SPECIAL_CLOSURE_METHOD | SPECIAL_CLOSURE_ARROW_THIS);
+        if other != 0 && self.closure_has_special_call_meta(module, cid, other) {
             return None;
         }
-        if (mask & SPECIAL_CLOSURE_METHOD) != 0
+        let super_home_object = if (mask & SPECIAL_CLOSURE_METHOD) != 0
             && let Some(meta) = self.closure_method_metadata.get(&cid)
         {
             if !matches!(meta.definition_label, Label::Public)
@@ -2676,9 +2677,14 @@ impl InterpreterCore {
             {
                 return None;
             }
-            return Some(Some(meta.home_object));
-        }
-        Some(None)
+            Some(meta.home_object)
+        } else {
+            None
+        };
+        Some(FastMethodBinding {
+            this_object: Some(receiver),
+            super_home_object,
+        })
     }
 
     #[inline(never)]
@@ -7353,6 +7359,7 @@ impl InterpreterCore {
                             else {
                                 break;
                             };
+                            let mut this_object = Some(recv_oid);
                             let (
                                 func_idx,
                                 callee_closure_id,
@@ -7363,14 +7370,16 @@ impl InterpreterCore {
                                 Value::Function(idx) => (*idx, None, None, cur_scope_depth, 0),
                                 Value::Closure(cid) => {
                                     let method_home = if special_closure_meta_mask != 0 {
-                                        let Some(home) = self.resolve_closure_method_home_cold(
+                                        let Some(binding) = self.resolve_closure_method_cold(
                                             module,
                                             *cid,
                                             special_closure_meta_mask,
+                                            recv_oid,
                                         ) else {
                                             break;
                                         };
-                                        home
+                                        this_object = binding.this_object;
+                                        binding.super_home_object
                                     } else {
                                         None
                                     };
@@ -7502,7 +7511,7 @@ impl InterpreterCore {
                                 func_idx,
                                 closure_id: callee_closure_id,
                                 scope_inert_leaf: meta.scope_inert_leaf,
-                                this_object: Some(recv_oid),
+                                this_object,
                                 new_target: None,
                                 construct_this: None,
                                 super_home_object,
@@ -12744,6 +12753,49 @@ mod tests {
     }
 
     #[test]
+    fn fast_method_arrow_binding_distinguishes_undefined_from_the_property_receiver() {
+        use super::Label;
+
+        let module = lower_script("const owner={make(){return ()=>this}}; owner.make();");
+        let mut config = InterpreterConfig::quickjs_defaults();
+        config.granted_capabilities = test_capabilities();
+        let mut core = InterpreterCore::new(config, "borrowed-arrow");
+        let Value::Closure(id) = core.execute(&module).unwrap().value else {
+            unreachable!("factory returns an arrow")
+        };
+        let receiver = core.alloc_object_with_prototype(None).unwrap();
+        let (Value::Object(owner), Label::Public) = core.arrow_lexical_this.get(&id).unwrap()
+        else {
+            unreachable!("lexical receiver")
+        };
+        let owner = *owner;
+        assert_ne!(receiver, owner);
+        let resolve = |core: &InterpreterCore| {
+            core.resolve_closure_method_cold(
+                &module,
+                id,
+                core.special_closure_meta_mask(&module),
+                receiver,
+            )
+        };
+        let binding = resolve(&core).unwrap();
+        assert_eq!(binding.this_object, Some(owner));
+        assert_eq!(binding.super_home_object, None);
+        for value in [Value::Object(owner), Value::Undefined] {
+            core.arrow_lexical_this.insert(id, (value, Label::Secret));
+            assert!(resolve(&core).is_none());
+        }
+        core.arrow_lexical_this
+            .insert(id, (Value::Int(7), Label::Public));
+        assert!(resolve(&core).is_none());
+        core.arrow_lexical_this
+            .insert(id, (Value::Undefined, Label::Public));
+        let binding = resolve(&core).unwrap();
+        assert_eq!(binding.this_object, None);
+        assert_eq!(binding.super_home_object, None);
+    }
+
+    #[test]
     fn fast_method_arrow_calls_keep_the_outer_receiver_and_constructor_rules() {
         for (source, expected) in [
             (
@@ -12760,6 +12812,16 @@ mod tests {
                 "function make(){'use strict';return n=>this===undefined?n+3:9}
               let f=make(),s=0;for(let i=0;i<80;i++)s+=f(i);s;",
                 3400,
+            ),
+            (
+                "function make(){'use strict';return n=>this===undefined?n+3:9}
+              let o={f:make()},s=0;for(let i=0;i<80;i++)s+=o.f(i);s;",
+                3400,
+            ),
+            (
+                "const p={f(){return this.x}},o={__proto__:p,x:7,make(){return ()=>super.f()}};
+              let b={f:o.make(),x:99},s=0;for(let i=0;i<80;i++)s+=b.f();s;",
+                560,
             ),
             (
                 "function make(){'use strict';return n=>this+n}
@@ -13223,7 +13285,7 @@ mod tests {
                         foreign
                     );
                     assert_eq!(
-                        core.resolve_closure_method_home_cold(caller, id, mask)
+                        core.resolve_closure_method_cold(caller, id, mask, super::ObjectId(0))
                             .is_none(),
                         foreign
                     );

@@ -16,6 +16,7 @@
 //! - IFC non-interference (strictly Public-only admission; any taint/accessor/proxy/miss bails at exact IP)
 //! - `#![forbid(unsafe_code)]`, zero `#[allow]`.
 
+mod branch_loop;
 mod leaf_loop;
 
 use std::collections::VecDeque;
@@ -1687,6 +1688,61 @@ fn fast_js_number_to_non_nan_scalar(value: f64) -> Option<FastScalar> {
         None
     } else {
         Some(FastScalar::Float(Float64::new(value)))
+    }
+}
+
+impl FastOp {
+    /// Both register-only integer plans validate their windows before forming
+    /// a bit mask. No branch or call can reuse a previous non-integer value.
+    fn integer_inputs(self) -> Option<u64> {
+        use FastOpcode as Op;
+        Some(match self.opcode {
+            Op::LoadInt
+                if (MIN_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(&(self.payload as i64)) =>
+            {
+                0
+            }
+            Op::Move | Op::Inc | Op::Dec => 1 << self.lhs,
+            Op::Add
+            | Op::Sub
+            | Op::Mul
+            | Op::Mod
+            | Op::BitXor
+            | Op::BitOr
+            | Op::BitAnd
+            | Op::Shl
+            | Op::Shr
+            | Op::Ushr => (1 << self.lhs) | (1 << self.rhs),
+            _ => return None,
+        })
+    }
+
+    /// Exit a speculative plan at the first operation that would change the
+    /// number representation, including negative zero, overflow or NaN.
+    #[inline(always)]
+    fn integer_result(self, x: i64, y: i64) -> Option<i64> {
+        use FastOpcode as Op;
+        let value = match self.opcode {
+            Op::LoadInt => return Some(self.payload as i64),
+            Op::Move => return Some(x),
+            Op::Inc => fast_js_int_add(x, 1),
+            Op::Dec => fast_js_int_sub(x, 1),
+            Op::Add => fast_js_int_add(x, y),
+            Op::Sub => fast_js_int_sub(x, y),
+            Op::Mul => fast_js_int_mul(x, y),
+            Op::Mod => fast_js_int_mod(x, y),
+            Op::BitXor => return Some(i64::from((x ^ y) as i32)),
+            Op::BitAnd => return Some(i64::from((x & y) as i32)),
+            Op::BitOr => return Some(i64::from((x | y) as i32)),
+            Op::Shl => return Some(i64::from((x as i32).wrapping_shl(y as u32))),
+            Op::Shr => return Some(i64::from((x as i32).wrapping_shr(y as u32))),
+            Op::Ushr => return Some(i64::from((x as u32).wrapping_shr(y as u32))),
+            _ => return None,
+        };
+        match value {
+            FastScalar::Int(n) => Some(n),
+            _ => None,
+        }
     }
 }
 
@@ -3514,6 +3570,45 @@ impl InterpreterCore {
                     // header and polls before any next trip or final test.
                     iters_left -= batch.iterations - 1;
                 }
+            }
+        }
+
+        // Acyclic integer branches return to the comparison with just one
+        // backedge per trip. Different paths have different write and tick
+        // counts. Do not feed a partially executed quantum to this plan.
+        if exec_ticks == initial_exec_ticks
+            && (5..=branch_loop::MAX_BODY + 2).contains(&scc_contiguous_len)
+            && header_ip + 2 == scc_lo + scc_contiguous_len
+            && iters_left >= 8
+            && (!gc_safe_at_depth
+                || (self.heap.value.live_len() < gc_trigger_objects && est_mem < gc_trigger_bytes))
+            && let Some(ops) = fast_ops.get(scc_lo..header_ip + 2)
+        {
+            let backedge = header_ip + 1;
+            let previous = self.jit_loop_iteration_counts.get(backedge);
+            let before_promotion = jit_hot_threshold.wrapping_sub(previous).wrapping_sub(1);
+            if let Some(batch) = branch_loop::attempt(
+                &mut self.registers.value[base..base + frame_limit],
+                ops,
+                scc_lo,
+                iters_left.min(before_promotion),
+                next_checkpoint_tick.saturating_sub(exec_ticks),
+                checkpoint_density,
+                || {
+                    checkpoint_guard
+                        .as_ref()
+                        .is_some_and(|guard| guard.is_cancel_pending())
+                },
+            ) {
+                exec_ticks += batch.ticks;
+                total_writes = batch.writes;
+                max_reg_written_end = max_reg_written_end.max(base + batch.dirty_end);
+                tracked_backedge_ip = backedge;
+                tracked_backedge_base = previous;
+                tracked_backedge_delta = batch.iterations;
+                // Ordinary dispatch accounts for the last arrival at the
+                // header, checking the budget and polling before another trip.
+                iters_left -= batch.iterations - 1;
             }
         }
 
@@ -12334,12 +12429,78 @@ mod tests {
     }
 
     #[test]
+    fn fast_tarjan_branch_mixed_paths_publish_the_real_compiled_registers() {
+        let module =
+            lower_script("let s=4; for(let i=0;i<2000;++i){if ((i&1)===0) s+=i; else s-=i;} s;");
+        let program = CompactTier1Program::compile(&module).unwrap();
+        let at_header = || {
+            let mut cfg = InterpreterConfig::quickjs_defaults();
+            cfg.granted_capabilities = test_capabilities();
+            let mut core = InterpreterCore::new(cfg, "branch-prefix");
+            core.prepare_execution(&module).unwrap();
+            for budget in 300..340 {
+                core.config.instruction_budget = budget;
+                assert!(matches!(
+                    core.run_loop_labeled_with_compact_tier1(&module, None),
+                    Err(super::InterpreterError::BudgetExhausted { .. })
+                ));
+                if program.fast_loop_quantum_at(core.ip).is_some() {
+                    break;
+                }
+            }
+            core
+        };
+        let mut fast = at_header();
+        let mut reference = at_header();
+        let quantum = program.fast_loop_quantum_at(fast.ip).unwrap();
+        let lo = quantum.scc_lo as usize;
+        let end = lo + quantum.scc_contiguous_len as usize;
+        assert_eq!(fast.ip + 2, end);
+        let trips = 103;
+        let mut snapshot = fast.registers.value.clone();
+        let batch = super::branch_loop::attempt(
+            &mut snapshot[fast.register_base..],
+            &program.fast_ops_slice()[lo..end],
+            lo,
+            trips,
+            13,
+            37,
+            || false,
+        )
+        .expect("admit the lowered conditional");
+        assert_eq!(batch.iterations, trips);
+        reference.config.instruction_budget = reference.instructions_executed + batch.ticks;
+        fast.config.instruction_budget =
+            fast.instructions_executed + trips * u64::from(quantum.max_iter_cost);
+        assert!(fast.execute_hoisted_fast_tarjan_quantum(&module, &program, quantum, &mut None));
+        assert!(matches!(
+            reference.run_loop_labeled_with_compact_tier1(&module, None),
+            Err(super::InterpreterError::BudgetExhausted { .. })
+        ));
+        assert_eq!(snapshot, reference.registers.value);
+        assert_eq!(fast.registers.value, reference.registers.value);
+        assert_eq!(fast.ip, reference.ip);
+        assert_eq!(fast.seed_epoch, reference.seed_epoch);
+        assert_eq!(fast.instructions_executed, reference.instructions_executed);
+        assert_eq!(
+            fast.jit_loop_iteration_counts.get(end - 1),
+            reference.jit_loop_iteration_counts.get(end - 1)
+        );
+        assert_eq!(fast.events, reference.events);
+    }
+
+    #[test]
     fn integer_loop_partial_budgets_and_promotions_match_scalar_execution() {
         for source in [
             "let n=5; for(let i=5000;i>=0;--i) n+=i*3; n;",
             "let n=7; for(let i=0;i<5021;++i) n=(n*83+i)%777037; n;",
             "let n=9007199254740899; for(let i=2;i<800;++i) n+=i; n;",
             "let n=1; for(let i=384;i>=-10;--i) n=((i-1)*0)%8; Object.is(n,-0);",
+            "let n=3; for(let i=0;i<501;++i) {if ((i&1)===0) n+=i; else n-=i;} n;",
+            "let n=2; for(let i=525;i>0;--i){if((i&3)===0||i>412)n++;if(i>44&&i<=90)n+=i;} n;",
+            "let n=9007199254740220; for(let i=0;i<517;++i) {if (i>=60) n+=i;} n;",
+            "let n=3; for(let i=0;i<400;++i){if (i===275) n='a'; else n+=1;} n;",
+            "let n=0; for(let i=0;i<380;++i){if(i===350)n=-3*0;else if(i<350)n=i;} Object.is(n,-0);",
         ] {
             let module = lower_script(source);
             let program = CompactTier1Program::compile(&module).unwrap();

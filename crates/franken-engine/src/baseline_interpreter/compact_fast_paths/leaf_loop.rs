@@ -5,10 +5,10 @@
 //! both the caller and the last callee can be published together.
 
 use super::{
-    CompactLoopQuantum, CompactTier1Program, FastOp, FastOpcode as Op, FastScalar, InterpreterCore,
-    Ir3Module, MAX_SAFE_INTEGER, MEMORY_ESTIMATE_CALL_FRAME_BASE_BYTES,
+    CompactLoopQuantum, CompactTier1Program, FastOp, FastOpcode as Op, InterpreterCore, Ir3Module,
+    MAX_SAFE_INTEGER, MEMORY_ESTIMATE_CALL_FRAME_BASE_BYTES,
     MEMORY_ESTIMATE_SCOPE_FRAME_BASE_BYTES, MIN_SAFE_INTEGER, Value, all_static_registers,
-    fast_js_int_add, fast_js_int_mod, fast_js_int_mul, fast_js_int_sub, register_file_slot_limit,
+    register_file_slot_limit,
 };
 
 // One mask covers both windows. The frame sizes and register operands are
@@ -78,26 +78,12 @@ impl Body {
     }
 
     fn emit(&mut self, op: Op, dst: usize, lhs: usize, rhs: usize, literal: u64) -> Option<()> {
-        let required = match op {
-            Op::LoadInt if (MIN_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(&(literal as i64)) => 0,
-            Op::Move | Op::Inc | Op::Dec => 1 << lhs,
-            Op::Add
-            | Op::Sub
-            | Op::Mul
-            | Op::Mod
-            | Op::BitXor
-            | Op::BitOr
-            | Op::BitAnd
-            | Op::Shl
-            | Op::Shr
-            | Op::Ushr => (1 << lhs) | (1 << rhs),
-            _ => return None,
-        };
+        let step = FastOp::new(op, 0, dst as u16, lhs as u16, rhs as u16, literal);
+        let required = step.integer_inputs()?;
         if self.defined & required != required {
             return None;
         }
-        *self.steps.get_mut(self.count)? =
-            FastOp::new(op, 0, dst as u16, lhs as u16, rhs as u16, literal);
+        *self.steps.get_mut(self.count)? = step;
         self.count += 1;
         self.written |= 1 << dst;
         self.defined |= 1 << dst;
@@ -176,38 +162,11 @@ impl Body {
             for op in &self.steps[..self.count] {
                 let x = registers[usize::from(op.lhs)];
                 let y = registers[usize::from(op.rhs)];
-                let value = match op.opcode {
-                    Op::LoadInt => op.payload as i64,
-                    Op::Move => x,
-                    Op::Inc => integer(fast_js_int_add(x, 1))?,
-                    Op::Dec => integer(fast_js_int_sub(x, 1))?,
-                    Op::Add => integer(fast_js_int_add(x, y))?,
-                    Op::Sub => integer(fast_js_int_sub(x, y))?,
-                    Op::Mul => integer(fast_js_int_mul(x, y))?,
-                    Op::Mod => integer(fast_js_int_mod(x, y))?,
-                    Op::BitXor => i64::from((x as i32) ^ (y as i32)),
-                    Op::BitAnd => i64::from((x as i32) & (y as i32)),
-                    Op::BitOr => i64::from((x as i32) | (y as i32)),
-                    Op::Shl => i64::from((x as i32).wrapping_shl(y as u32 & 31)),
-                    Op::Shr => i64::from((x as i32).wrapping_shr(y as u32 & 31)),
-                    Op::Ushr => i64::from((x as u32).wrapping_shr(y as u32 & 31)),
-                    _ => return None,
-                };
-                registers[usize::from(op.dst)] = value;
+                registers[usize::from(op.dst)] = op.integer_result(x, y)?;
             }
             trips += 1;
         }
         Some(trips)
-    }
-}
-
-#[inline]
-fn integer(scalar: FastScalar) -> Option<i64> {
-    match scalar {
-        FastScalar::Int(n) => Some(n),
-        // Includes overflow, negative zero and NaN. Replay from the original
-        // header to preserve the operation that produced the first double.
-        _ => None,
     }
 }
 

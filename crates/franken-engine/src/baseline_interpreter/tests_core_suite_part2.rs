@@ -10,6 +10,81 @@ use crate::ir_contract::{
 use std::sync::{Arc, Mutex};
 
 #[test]
+fn hostcall_arguments_hash_matches_the_complete_serde_frame_at_all_boundaries() {
+    fn reference(values: &[Value]) -> ContentHash {
+        let mut frame = b"hostcall-args/v1\n".to_vec();
+        frame.extend_from_slice(&(values.len() as u32).to_le_bytes());
+        for value in values {
+            let wire = serde_json::to_vec(value).unwrap();
+            frame.extend_from_slice(&(wire.len() as u64).to_le_bytes());
+            frame.extend_from_slice(&wire);
+        }
+        ContentHash::compute(&frame)
+    }
+
+    let mut core = quickjs_test_core();
+    core.register_base = 2;
+    let start = 1u32;
+    let mut check = |values: &[Value]| {
+        for (i, value) in values.iter().enumerate() {
+            core.write_reg(start + i as u32, value.clone()).unwrap();
+        }
+        assert_eq!(
+            core.hostcall_arguments_hash(RegRange {
+                start,
+                count: values.len() as u32
+            }),
+            reference(values)
+        );
+    };
+    let left = JsString::from("á".repeat(512));
+    let right = JsString::from("z".repeat(4096));
+    let rope = left.concat(&right);
+    check(&[
+        Value::Undefined,
+        Value::Null,
+        Value::Bool(true),
+        Value::Int(i64::MIN),
+        Value::Float(Float64::new(-0.0)),
+        Value::Float(Float64::new(f64::NAN)),
+        Value::Float(Float64::new(f64::INFINITY)),
+        Value::BigInt("123456789012345678901".into()),
+        Value::Object(ObjectId(8)),
+        Value::Function(0),
+        Value::Str(JsString::from_code_units(&[0xd800, 0x20, 0xdc00])),
+        Value::Str(rope),
+        Value::str("é航💎\u{2028}\u{2029}"),
+        Value::BuiltinFunction(BuiltinFunction::new_kind(BuiltinFunctionKind::Uint8ToHex)),
+    ]);
+    for len in [0, 1, 7, 31, 32, 33, 63, 64, 65, 257, 786432] {
+        check(&[Value::Str("a".repeat(len).into()), Value::str("hex")]);
+    }
+    // Exercise every control character, quote and slash in each SIMD lane,
+    // as well as a scalar tail and adjacent ordinary bytes.
+    for byte in (0u8..=32).chain([b'"', b'/', b'\\', 127]) {
+        for position in 0..65 {
+            let mut input = [b'x'; 65];
+            input[position] = byte;
+            check(&[Value::str(std::str::from_utf8(&input).unwrap())]);
+        }
+    }
+    assert_eq!(
+        core.hostcall_arguments_hash(RegRange {
+            start: u32::MAX,
+            count: 0
+        }),
+        reference(&[])
+    );
+    let invalid = ContentHash::compute(b"hostcall-args/unreadable");
+    for (start, count) in [(u32::MAX, 1), (u32::MAX, 2), (0, u32::MAX), (3, u32::MAX)] {
+        assert_eq!(
+            core.hostcall_arguments_hash(RegRange { start, count }),
+            invalid
+        );
+    }
+}
+
+#[test]
 fn exact_active_empty_array_length_growth_is_memory_exact_bd_b12xs_5() {
     let mut core = quickjs_test_core();
     let array = core

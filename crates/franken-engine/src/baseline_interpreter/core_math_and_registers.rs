@@ -15795,26 +15795,71 @@ impl InterpreterCore {
     /// schema-stable "unreadable args" sentinel so telemetry can never break
     /// the hot path.
     pub(super) fn hostcall_arguments_hash(&self, args: RegRange) -> ContentHash {
-        let mut buf: Vec<u8> = Vec::with_capacity((args.count as usize).saturating_mul(32));
-        buf.extend_from_slice(b"hostcall-args/v1\n");
-        buf.extend_from_slice(&args.count.to_le_bytes());
-        for i in 0..args.count {
-            let Some(reg) = args.start.checked_add(i) else {
-                return ContentHash::compute(b"hostcall-args/unreadable");
-            };
-            let reg_index = self.register_base + reg as usize;
-            let Some(value) = self.registers.value.get(reg_index) else {
-                return ContentHash::compute(b"hostcall-args/unreadable");
-            };
-            match serde_json::to_vec(value) {
-                Ok(bytes) => {
-                    buf.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-                    buf.extend_from_slice(&bytes);
-                }
-                Err(_) => return ContentHash::compute(b"hostcall-args/unreadable"),
+        let unreadable = || ContentHash::compute(b"hostcall-args/unreadable");
+        let mut digest = Sha256::new();
+        digest.update(b"hostcall-args/v1\n");
+        digest.update(args.count.to_le_bytes());
+        if args.count == 0 {
+            return ContentHash::from_bytes(digest.finalize().into());
+        }
+        // Check the whole range before reserving scratch space. A malformed
+        // register count must not turn into a multi-gigabyte allocation.
+        let Some(start) = self.register_base.checked_add(args.start as usize) else {
+            return unreadable();
+        };
+        let Some(values) = self
+            .registers
+            .value
+            .get(start..)
+            .and_then(|tail| tail.get(..args.count as usize))
+            .filter(|_| args.start.checked_add(args.count - 1).is_some())
+        else {
+            return unreadable();
+        };
+        let mut scratch = Vec::new();
+        for value in values {
+            // The v1 argument frame contains the length of the externally
+            // tagged serde value, followed by its exact compact JSON. Borrow
+            // a contiguous unescaped payload directly. The serializer owns
+            // all escaping, rope traversal and exact UTF-16 wire maps.
+            if let Value::Str(text) = value
+                && text.concat_parts().nodes == 0
+                && let Some(s) = text.as_str()
+                && Self::plain_json_argument(s.as_bytes())
+            {
+                const OPEN: &[u8] = b"{\"Str\":\"";
+                const CLOSE: &[u8] = b"\"}";
+                digest.update(((OPEN.len() + s.len() + CLOSE.len()) as u64).to_le_bytes());
+                digest.update(OPEN);
+                digest.update(s.as_bytes());
+                digest.update(CLOSE);
+                continue;
+            }
+            scratch.clear();
+            if serde_json::to_writer(&mut scratch, value).is_err() {
+                return unreadable();
+            }
+            digest.update((scratch.len() as u64).to_le_bytes());
+            digest.update(&scratch);
+        }
+        ContentHash::from_bytes(digest.finalize().into())
+    }
+
+    fn plain_json_argument(bytes: &[u8]) -> bool {
+        let escape = |&byte: &u8| matches!(byte, 0..=0x1f | b'"' | b'\\');
+        let (blocks, tail) = bytes.as_chunks::<32>();
+        // A fixed-width, branch-free reduction lets LLVM vectorize the
+        // common long run of ordinary bytes, even on unaligned slices.
+        for block in blocks {
+            let mut needs_escape = false;
+            for byte in block {
+                needs_escape |= escape(byte);
+            }
+            if needs_escape {
+                return false;
             }
         }
-        ContentHash::compute(&buf)
+        !tail.iter().any(escape)
     }
 
     // -- Structured events -------------------------------------------------

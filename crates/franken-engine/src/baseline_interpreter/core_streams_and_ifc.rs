@@ -11833,6 +11833,11 @@ impl InterpreterCore {
         if self.config.node_builtins.has_binary16() {
             frame.remove_binding("Float16Array");
         }
+        if self.config.node_builtins.has_explicit_resource_management() {
+            for name in disposal::CONSTRUCTORS {
+                frame.remove_binding(name);
+            }
+        }
         self.apply_scope_chain_memory_delta(previous_scope_bytes)?;
         Ok(())
     }
@@ -11862,6 +11867,10 @@ impl InterpreterCore {
         }
         for name in STANDARD_CONSTRUCTOR_GLOBALS {
             if name == "Float16Array" && !target.has_binary16() {
+                continue;
+            }
+            if disposal::CONSTRUCTORS.contains(&name) && !target.has_explicit_resource_management()
+            {
                 continue;
             }
             values.push((

@@ -483,18 +483,8 @@ impl InterpreterCore {
             return None;
         };
         (builtin.kind == BuiltinFunctionKind::StandardConstructor
-            && matches!(
-                Self::standard_constructor_name(builtin).ok(),
-                Some(
-                    "EvalError"
-                        | "RangeError"
-                        | "ReferenceError"
-                        | "SyntaxError"
-                        | "TypeError"
-                        | "URIError"
-                        | "AggregateError"
-                )
-            ))
+            && Self::standard_constructor_name(builtin)
+                .is_ok_and(|name| name != "Error" && ERROR_PROTOTYPE_NAMES.contains(&name)))
         .then(|| Value::BuiltinFunction(BuiltinFunction::standard_constructor("Error")))
     }
 

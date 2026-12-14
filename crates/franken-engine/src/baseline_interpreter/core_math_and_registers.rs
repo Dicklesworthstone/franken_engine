@@ -9419,8 +9419,10 @@ impl InterpreterCore {
     fn constructor_observes_arguments(builtin: &BuiltinFunction) -> bool {
         builtin.kind == BuiltinFunctionKind::StandardConstructor
             && Self::standard_constructor_name(builtin).is_ok_and(|name| {
-                matches!(name, "DataView" | "Headers" | "Response" | "Request")
-                    || temporal::class(name).is_some()
+                matches!(
+                    name,
+                    "DataView" | "Headers" | "Response" | "Request" | "SuppressedError"
+                ) || temporal::class(name).is_some()
             })
     }
 
@@ -9595,6 +9597,15 @@ impl InterpreterCore {
             return Ok(Value::Object(
                 self.alloc_object_with_prototype(Some(prototype))?,
             ));
+        }
+        if standard_name == Some("SuppressedError") {
+            let kind = if matches!(new_target, Value::BuiltinFunction(target) if target == builtin)
+            {
+                NativeErrorKind::SuppressedError
+            } else {
+                NativeErrorKind::Other
+            };
+            return self.construct_suppressed_error(module, args, prototype, kind);
         }
         let mut result = match (standard_name, prepared_data_view, prepared_array_buffer) {
             (_, Some(prepared), _) => self.dispatch_prepared_data_view_hostcall(args, prepared)?,
@@ -11603,7 +11614,9 @@ impl InterpreterCore {
                 Some(self.ensure_builtin_prototype(ITERATOR_PROTOTYPE)?)
             }
             "TypeError" | "RangeError" | "ReferenceError" | "SyntaxError" | "EvalError"
-            | "URIError" | "AggregateError" => Some(self.ensure_builtin_prototype("Error")?),
+            | "URIError" | "AggregateError" | "SuppressedError" => {
+                Some(self.ensure_builtin_prototype("Error")?)
+            }
             // ES2020 22.2.6: the concrete typed array prototypes inherit the
             // shared methods from %TypedArray.prototype%, whose own
             // [[Prototype]] is %Object.prototype% (22.2.3).
@@ -14346,7 +14359,7 @@ impl InterpreterCore {
                 | "Iterator"
                 | TYPED_ARRAY_INTRINSIC => 0,
                 "RegExp" | "AggregateError" | "Proxy" => 2,
-                "Buffer" => 3,
+                "Buffer" | "SuppressedError" => 3,
                 name if TypedArrayKind::from_type_name(name).is_some() => 3,
                 _ => temporal::class(name).map_or(1, |class| class.length),
             }),
@@ -14526,6 +14539,15 @@ impl InterpreterCore {
             "Error" | "TypeError" | "RangeError" | "ReferenceError" | "SyntaxError"
             | "EvalError" | "URIError" => self.construct_error_object(Some(module), name, args),
             "AggregateError" => self.construct_aggregate_error(Some(module), args),
+            "SuppressedError" => {
+                let prototype = self.ensure_builtin_prototype(name)?;
+                self.construct_suppressed_error(
+                    module,
+                    args,
+                    prototype,
+                    NativeErrorKind::SuppressedError,
+                )
+            }
             "Number" => self.dispatch_builtin_hostcall("builtin:Number", args, Some(module)),
             "String" => self.dispatch_builtin_hostcall("builtin:String", args, Some(module)),
             "Boolean" => self.dispatch_builtin_hostcall("builtin:Boolean", args, Some(module)),
@@ -14950,16 +14972,6 @@ impl InterpreterCore {
     }
 
     pub(super) fn chain_has_error_prototype(&self, object_id: ObjectId) -> bool {
-        const ERROR_PROTOTYPES: [&str; 8] = [
-            "Error",
-            "TypeError",
-            "RangeError",
-            "ReferenceError",
-            "SyntaxError",
-            "EvalError",
-            "URIError",
-            "AggregateError",
-        ];
         let mut current = Some(object_id);
         let mut depth = 0u32;
         while let Some(id) = current {
@@ -14967,7 +14979,7 @@ impl InterpreterCore {
                 return false;
             }
             if self.builtin_prototypes.iter().any(|(name, prototype)| {
-                *prototype == id && ERROR_PROTOTYPES.contains(&name.as_str())
+                *prototype == id && ERROR_PROTOTYPE_NAMES.contains(&name.as_str())
             }) {
                 return true;
             }

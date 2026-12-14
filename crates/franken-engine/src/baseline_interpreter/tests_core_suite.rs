@@ -9765,6 +9765,54 @@ fn symbol_allocations_charge_their_own_record_bd_9vouw_332() {
 }
 
 #[test]
+fn suppressed_error_operands_have_distinct_ifc_labels() {
+    let mut core = quickjs_test_core();
+    core.config.node_builtins = NodeBuiltinTarget::Node26;
+    let module = test_module(vec![Ir3Instruction::Halt]);
+    let prototype = core.ensure_builtin_prototype("SuppressedError").unwrap();
+    for (a, b) in [
+        (Label::Secret, Label::Public),
+        (Label::Public, Label::Secret),
+    ] {
+        core.write_reg_with_label(0, Value::Int(23), a.clone())
+            .unwrap();
+        core.write_reg_with_label(1, Value::Int(25), b.clone())
+            .unwrap();
+        core.write_reg_with_label(2, Value::str("m"), Label::Public)
+            .unwrap();
+        let value = core
+            .construct_suppressed_error(
+                &module,
+                RegRange { start: 0, count: 3 },
+                prototype,
+                NativeErrorKind::SuppressedError,
+            )
+            .unwrap();
+        let id = match value {
+            Value::Object(id) => Some(id),
+            _ => None,
+        }
+        .expect("a native SuppressedError instance");
+        assert_eq!(
+            core.heap[id.0 as usize].error_data(),
+            Some(NativeErrorKind::SuppressedError)
+        );
+        for (key, label) in [
+            ("error", a),
+            ("suppressed", b),
+            ("message", Label::Public),
+            ("stack", Label::Public),
+        ] {
+            assert_eq!(
+                core.runtime_property_label(id, &RuntimePropertyKey::from(key)),
+                label,
+                "{key}"
+            );
+        }
+    }
+}
+
+#[test]
 fn error_message_and_stack_keep_utf16_and_guest_labels() {
     let mut core = quickjs_test_core();
     let module = test_module(vec![Ir3Instruction::Halt]);

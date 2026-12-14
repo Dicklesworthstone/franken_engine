@@ -612,6 +612,7 @@ pub(super) const BUILTIN_FUNCTION_LENGTHS: &[(&str, &str, u8)] = &[
     ("globalThis", "SharedArrayBuffer", 1),
     ("globalThis", "String", 1),
     ("globalThis", "SubtleCrypto", 0),
+    ("globalThis", "SuppressedError", 3),
     ("globalThis", "Symbol", 0),
     ("globalThis", "SyntaxError", 1),
     ("globalThis", "TextDecoder", 0),

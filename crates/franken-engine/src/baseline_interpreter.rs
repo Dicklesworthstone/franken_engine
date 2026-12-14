@@ -1563,6 +1563,7 @@ fn canonical_builtin_prototype_name(name: &str) -> Option<&'static str> {
         "EvalError" => Some("EvalError"),
         "URIError" => Some("URIError"),
         "AggregateError" => Some("AggregateError"),
+        "SuppressedError" => Some("SuppressedError"),
         "EventEmitter" => Some("EventEmitter"),
         "ArrayBuffer" => Some("ArrayBuffer"),
         "SharedArrayBuffer" => Some("SharedArrayBuffer"),
@@ -7382,7 +7383,7 @@ impl DynamicFunctionKind {
 /// Every name has a canonical builtin prototype (`ensure_builtin_prototype`),
 /// which is also the prototype engine-created instances use, so `instanceof`,
 /// `x.constructor === X` and `class E extends X` agree with the instances.
-pub(crate) const STANDARD_CONSTRUCTOR_GLOBALS: [&str; 57] = [
+pub(crate) const STANDARD_CONSTRUCTOR_GLOBALS: [&str; 58] = [
     "Object",
     "Array",
     "Number",
@@ -7399,6 +7400,7 @@ pub(crate) const STANDARD_CONSTRUCTOR_GLOBALS: [&str; 57] = [
     "EvalError",
     "URIError",
     "AggregateError",
+    "SuppressedError",
     "RegExp",
     "WeakMap",
     "WeakSet",
@@ -11298,6 +11300,7 @@ enum NativeErrorKind {
     URIError,
     AggregateError,
     Other,
+    SuppressedError,
 }
 
 impl NativeErrorKind {
@@ -11311,6 +11314,7 @@ impl NativeErrorKind {
             "EvalError" => Self::EvalError,
             "URIError" => Self::URIError,
             "AggregateError" => Self::AggregateError,
+            "SuppressedError" => Self::SuppressedError,
             _ => Self::Other,
         }
     }
@@ -11325,6 +11329,7 @@ impl NativeErrorKind {
             Self::EvalError => "EvalError",
             Self::URIError => "URIError",
             Self::AggregateError => "AggregateError",
+            Self::SuppressedError => "SuppressedError",
             Self::Other => return None,
         })
     }
@@ -11932,7 +11937,7 @@ fn regexp_symbol_method_key(symbol: SymbolId) -> Option<&'static str> {
 
 /// Prototypes that carry `name` and `message` (ES2020 19.5.3, 19.5.6.3;
 /// ES2021 20.5.7.3 for AggregateError).
-const ERROR_PROTOTYPE_NAMES: [&str; 8] = [
+const ERROR_PROTOTYPE_NAMES: [&str; 9] = [
     "Error",
     "TypeError",
     "RangeError",
@@ -11941,6 +11946,7 @@ const ERROR_PROTOTYPE_NAMES: [&str; 8] = [
     "EvalError",
     "URIError",
     "AggregateError",
+    "SuppressedError",
 ];
 
 /// What [[Set]] of a typed array does with a canonical numeric key

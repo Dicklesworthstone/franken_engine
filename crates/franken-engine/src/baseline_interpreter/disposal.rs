@@ -5,6 +5,7 @@
 use super::*;
 
 const SYMBOLS: &str = "\0franken-engine/disposal-symbols";
+pub(super) const CONSTRUCTORS: [&str; 1] = ["SuppressedError"];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Hint {
@@ -13,6 +14,54 @@ pub(super) enum Hint {
 }
 
 impl InterpreterCore {
+    /// Only message is coerced. Neither error operand is inspected and
+    /// SuppressedError never performs InstallErrorCause on a fourth argument.
+    pub(super) fn construct_suppressed_error(
+        &mut self,
+        module: &Ir3Module,
+        args: RegRange,
+        prototype: ObjectId,
+        kind: NativeErrorKind,
+    ) -> Result<Value, InterpreterError> {
+        let context = self.clone_active_execution_context_label()?;
+        let argument = |index: u32| -> Result<_, InterpreterError> {
+            let Some(value) = self.builtin_arg(args, index)? else {
+                return Ok((Value::Undefined, context.clone()));
+            };
+            let label = context.join(self.get_register_label(args.start.saturating_add(index))?);
+            Ok((value, label))
+        };
+        let operands = [argument(0)?, argument(1)?];
+        let id = self.alloc_object_with_prototype(Some(prototype))?;
+        let pins = self.gc_pin_network_values([Value::Object(id)]);
+        let converted = self.error_message_with_label_from_args(
+            Some(module),
+            RegRange {
+                start: args.start.saturating_add(2),
+                count: args.count.saturating_sub(2),
+            },
+        );
+        self.gc_unpin_network_values(pins);
+        let (message, label) = converted?;
+        self.initialize_error_object_with_label(id, kind, message, &label)?;
+        self.install_suppressed_errors(id, operands)?;
+        Ok(Value::Object(id))
+    }
+
+    fn install_suppressed_errors(
+        &mut self,
+        id: ObjectId,
+        operands: [(Value, Label); 2],
+    ) -> Result<(), InterpreterError> {
+        for (name, (value, label)) in ["error", "suppressed"].into_iter().zip(operands) {
+            let key = RuntimePropertyKey::from(name);
+            self.set_own_runtime_property_label(id, &key, &label)?;
+            self.set_object_property(id, name.to_string(), value)?;
+            self.set_own_property_attributes(id, &key, NON_ENUMERABLE_DATA_ATTRIBUTES)?;
+        }
+        Ok(())
+    }
+
     /// GetMethod and Call are both observable. Unlike IteratorClose the
     /// return value need not be an object. Both targeted Node versions pass
     /// a single undefined argument for async disposal and none for sync.

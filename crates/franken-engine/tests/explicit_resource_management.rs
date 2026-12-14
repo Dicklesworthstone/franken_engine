@@ -20,6 +20,91 @@ fn modern(source: &str, expected: &[&str]) {
 }
 
 #[test]
+fn suppressed_error_checks_its_target_and_preserves_opaque_operands() {
+    let old = HybridRouter::with_node_builtins(Node22)
+        .eval("console.log(typeof SuppressedError, 'SuppressedError' in globalThis)")
+        .unwrap();
+    assert_eq!(old.console_output[0].message, "undefined false");
+    modern(
+        r#"
+const C = globalThis.SuppressedError;
+const d = Object.getOwnPropertyDescriptor(globalThis,"SuppressedError");
+console.log(d.value===C,d.writable,d.enumerable,d.configurable,C.length,C.name,Object.getPrototypeOf(C)===Error);
+const p = C.prototype;
+console.log(Object.getPrototypeOf(p)===Error.prototype,p.constructor===C,p.name,p.message==="",Object.getOwnPropertyNames(p).join());
+const a={}, b=Symbol(), e = C(a,b,{toString(){return "reason";}},{cause:9});
+console.log(e instanceof C,e instanceof Error,e.error===a,e.suppressed===b,String(e),Object.keys(e).length,"cause" in e);
+for(const k of ["message","error","suppressed"]){
+    const d=Object.getOwnPropertyDescriptor(e,k);
+    console.log(k,d.writable,d.enumerable,d.configurable);
+}
+console.log(Object.getOwnPropertyNames(e).join(),Object.prototype.toString.call(e));
+const empty = new C();
+console.log(Object.hasOwn(empty,"message"),Object.hasOwn(empty,"error"),Object.hasOwn(empty,"suppressed"),empty.suppressed===undefined,empty.error===undefined);
+"#,
+        &[
+            "true true false true 3 SuppressedError true",
+            "true true SuppressedError true constructor,name,message",
+            "true true true true SuppressedError: reason 0 false",
+            "message true false true",
+            "error true false true",
+            "suppressed true false true",
+            "stack,message,error,suppressed [object Error]",
+            "false true true true true",
+        ],
+    );
+}
+
+#[test]
+fn suppressed_error_gets_new_target_prototype_before_message_coercion() {
+    modern(
+        r#"
+const C=SuppressedError, log=[];
+const nt=new Proxy(function(){},{get(t,k){log.push(k);return 1;}});
+const e=Reflect.construct(C,[1,2,{toString(){log.push("string");return "x";}}],nt);
+console.log(log.join(),Object.getPrototypeOf(e)===C.prototype,e.error,e.suppressed);
+class Derived extends C { constructor(){ super(3,4,"ok"); } }
+const s = new Derived();
+console.log(Object.getPrototypeOf(s)===Derived.prototype,s instanceof Derived,s instanceof C,s instanceof Error,s.message,s.error,s.suppressed);
+function T(){} T.prototype = {custom:1};
+const o=Reflect.construct(C, [7,8],T);
+console.log(Object.getPrototypeOf(o)===T.prototype,o.custom,o.error,o.suppressed,Object.prototype.toString.call(o));
+"#,
+        &[
+            "prototype,string true 1 2",
+            "true true true true ok 3 4",
+            "true 1 7 8 [object Error]",
+        ],
+    );
+}
+
+#[test]
+fn suppressed_error_bypasses_prototype_setters_but_coerces_the_message() {
+    modern(
+        r#"
+const C=SuppressedError, x={}, src={toString(){throw x}};
+try{new C(1,2,src)}catch(e){console.log(e===x)}
+try{C(1,2,Symbol())}catch(e){console.log(e instanceof TypeError)}
+const a=C(src,src,"\ud800");console.log(a.error===src,a.suppressed===src,a.message.charCodeAt(0));
+let calls=0;
+Object.defineProperty(C.prototype,"error",{set(){calls++;}});
+const b=new C(undefined,null,undefined);
+console.log(calls,Object.hasOwn(b,"error"),Object.hasOwn(b,"message"),b.suppressed===null);
+globalThis.SuppressedError=9;console.log(SuppressedError);
+console.log(delete globalThis.SuppressedError, typeof SuppressedError, C(4,5).error);
+"#,
+        &[
+            "true",
+            "true",
+            "true true 55296",
+            "0 true false true",
+            "9",
+            "true undefined 4",
+        ],
+    );
+}
+
+#[test]
 fn native_errors_keep_property_order_and_utf16() {
     let source = r#"
 for (const e of [new Error("m"), TypeError("m", {cause:42}), new AggregateError([7], "m", {cause:9})]) {

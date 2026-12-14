@@ -7,7 +7,7 @@
 //! then runs weighted Tarjan SCC + Kahn AARA loop bounding.
 //!
 //! Every admitted fast path preserves exact bit-for-bit Tier-R equivalence for:
-//! - `instructions_executed` (exact per-op weights: `LoadName` = 3, `SetProperty` = 5, others = 1)
+//! - `instructions_executed` (including both observations on a global property read)
 //! - `seed_epoch` and `register_dirty_end`
 //! - `nondeterminism_trace.deterministic_witness` (`PropertyResolution`)
 //! - `estimated_memory_bytes` and `registers_value_bytes`
@@ -61,6 +61,17 @@ struct FastGlobalNameKey {
     pool_idx: u32,
     scope_stamp: u64,
     active_closure_id: Option<u32>,
+}
+
+/// An original realm object is read like a binding in Tier R. Recheck
+/// the slot on every read because an overwrite can preserve the shape.
+/// The proof lives for one quantum, never across guest reentry.
+#[derive(Clone, Copy)]
+struct RealmObjectSlot {
+    name_index: u32,
+    shape: u32,
+    slot: usize,
+    original: ObjectId,
 }
 
 #[repr(u8)]
@@ -1183,8 +1194,32 @@ fn copy_public_prop_value(
         Value::Closure(cid) => {
             is_public_closure_prop(closure_meta, *cid).then_some(Value::Closure(*cid))
         }
+        Value::BuiltinFunction(b) if is_numeric_math_builtin(b) => Some(value.clone()),
         other => copy_static_value(other),
     }
+}
+
+#[inline]
+fn is_numeric_math_builtin(builtin: &super::BuiltinFunction) -> bool {
+    use BuiltinFunctionKind as K;
+    matches!(
+        builtin.kind,
+        K::MathAbs
+            | K::MathCeil
+            | K::MathFloor
+            | K::MathRound
+            | K::MathTrunc
+            | K::MathMin
+            | K::MathMax
+            | K::MathSqrt
+            | K::MathPow
+            | K::MathImul
+            | K::MathAtan2
+            | K::MathHypot
+            | K::MathFround
+    ) && builtin.bound_object.is_none()
+        && builtin.iterator_handle.is_none()
+        && builtin.module_specifier.is_empty()
 }
 
 /// Copy a fast value safe for plain property writes (excludes `Value::Symbol`
@@ -3149,6 +3184,94 @@ impl InterpreterCore {
         self.register_width = current_width;
     }
 
+    /// Only the outer activation has its actual lexical scope installed.
+    /// Check the same binding and own-value conditions as LoadName before
+    /// caching the location. A replacement needs the ordinary property
+    /// observations, including when a getter returns the original object.
+    #[inline]
+    fn quantum_realm_object(
+        &mut self,
+        module: &Ir3Module,
+        name_index: u32,
+        global: ObjectId,
+        cached: &mut Option<RealmObjectSlot>,
+    ) -> Option<ObjectId> {
+        if let Some(entry) = *cached
+            && entry.name_index == name_index
+        {
+            let (shape, object) = self.heap.value.get_with_shape(global.0 as usize)?;
+            return (shape == entry.shape
+                && matches!(object.properties.get_ordinary_slot_value(entry.slot),
+                    Some(Value::Object(id)) if id == entry.original))
+            .then_some(entry.original);
+        }
+        let name = module.constant_pool.get(name_index as usize)?.as_str()?;
+        if name != "Math" || self.resolve_runtime_name_binding(name).is_some() {
+            return None;
+        }
+        let (Value::Object(original), Label::Public) =
+            self.load_runtime_name_labeled(name, false).ok()?
+        else {
+            return None;
+        };
+        let shape = self.ensure_plain_object_shape_id(global);
+        if let Some(meta) = self.shape_table.meta(shape)
+            && let Some(&(slot, _)) = meta.key_slots.get(name)
+        {
+            *cached = Some(RealmObjectSlot {
+                name_index,
+                shape,
+                slot,
+                original,
+            });
+        }
+        Some(original)
+    }
+
+    /// A numeric Math call has no guest effects. The normal dispatcher
+    /// handles every retained event, including its argument digest. Once
+    /// full, record the identical refusal at the call's completion tick.
+    /// No fallible work may follow that counter update.
+    fn quantum_numeric_call(
+        &mut self,
+        callee: usize,
+        receiver: Option<usize>,
+        args: std::ops::Range<usize>,
+        tick: u64,
+    ) -> Option<FastScalar> {
+        if self.telemetry_recorder.remaining_capacity() != 0
+            || !self.inline_callback_start_probes.is_empty()
+        {
+            return None;
+        }
+        let Value::BuiltinFunction(builtin) = &self.registers.value[callee] else {
+            return None;
+        };
+        if !is_numeric_math_builtin(builtin)
+            || Self::native_value_host_effect_tag(builtin).is_some()
+        {
+            return None;
+        }
+        // A public register can still point at an object with private
+        // backing storage. Match finish_builtin_dispatch's receiver join.
+        if let Some(index) = receiver
+            && let Value::Object(id) = self.registers.value[index]
+            && (self.binary_storage_label_ref(id).is_some()
+                || self.stream_state_label_ref(id).is_some()
+                || self.url_state_label_ref(id).is_some()
+                || self.cluster_state_label_ref(id).is_some())
+        {
+            return None;
+        }
+        let value = Self::numeric_math_result(builtin.kind, self.registers.value.get(args)?)?;
+        let result = FastScalar::from_value(&value)?;
+        if !self.telemetry_recorder.refuse_while_full(tick) {
+            return None;
+        }
+        self.builtin_dispatch_hit_unknown_member = false;
+        Some(result)
+    }
+
     #[cold]
     #[inline(never)]
     fn fast_load_name_ic_miss(
@@ -3585,6 +3708,7 @@ impl InterpreterCore {
 
         // Flat register-window fast call stack for verified fast-callable callees.
         let mut fast_frames: Vec<FastFrame> = Vec::new();
+        let mut realm_object_slot = None;
         let outer_receiver = self.quantum_outer_receiver();
         let mut active_closure_id: Option<u32> = None;
         let mut cur_scope_depth = base_scope_depth;
@@ -4294,6 +4418,20 @@ impl InterpreterCore {
                         break;
                     };
                     let ic_slot = &mut ic_table.slots[ip];
+                    if fast_frames.is_empty()
+                        && matches!(ic_slot, IpIcSlot::Empty)
+                        && let Some(id) = self.quantum_realm_object(
+                            module,
+                            op.payload as u32,
+                            gid,
+                            &mut realm_object_slot,
+                        )
+                    {
+                        write_object_reg!(dst, id);
+                        exec_ticks += 1;
+                        ip += 1;
+                        continue;
+                    }
                     // Resolution is speculative until the destination write
                     // fits. On refusal Tier R retries this IP and owns its
                     // witness, including the failing instruction's event.
@@ -4567,9 +4705,6 @@ impl InterpreterCore {
                     ip += 1;
                 }
                 Op::Call => {
-                    if call_hooks_enabled && unsampled_calls_remaining == 0 {
-                        break;
-                    }
                     let dst = op.dst;
                     let callee_reg = usize::from(op.lhs);
                     let args_start = usize::from(op.rhs);
@@ -4582,6 +4717,25 @@ impl InterpreterCore {
                     }
                     let (func_idx, callee_closure_id, callee_base_scope_depth, captured_env_len) =
                         match &self.registers.value[base + callee_reg] {
+                            Value::BuiltinFunction(_) => {
+                                if args_start.saturating_add(args_count) > frame_limit {
+                                    break;
+                                }
+                                let start = base + args_start;
+                                let Some(result) = self.quantum_numeric_call(
+                                    base + callee_reg,
+                                    None,
+                                    start..start + args_count,
+                                    exec_ticks + 1,
+                                ) else {
+                                    break;
+                                };
+                                write_fast_scalar!(usize::from(dst), result);
+                                exec_ticks += 1;
+                                ip += 1;
+                                continue;
+                            }
+                            _ if call_hooks_enabled && unsampled_calls_remaining == 0 => break,
                             Value::Function(idx) => (*idx, None, cur_scope_depth, 0),
                             Value::Closure(cid) => {
                                 if special_closure_meta_mask != 0
@@ -6690,7 +6844,20 @@ impl InterpreterCore {
                             exec_ticks += 1;
                             ip += 1;
                         }
-                        _ => break,
+                        _ => {
+                            let start = base + args_start;
+                            let Some(result) = self.quantum_numeric_call(
+                                base + callee_reg,
+                                Some(base + recv_reg),
+                                start..start + args_count,
+                                exec_ticks + 1,
+                            ) else {
+                                break;
+                            };
+                            write_fast_scalar!(dst, result);
+                            exec_ticks += 1;
+                            ip += 1;
+                        }
                     }
                 }
                 Op::CreateDataProperty => {
@@ -11077,6 +11244,222 @@ mod tests {
         assert_eq!(observed.decision_records(), reference.decision_records());
         // The loop must resume after each sample, including the fourth.
         assert!(fast.tier_i_specialized_instructions_executed >= 4099 * 24);
+    }
+
+    #[test]
+    fn fast_method_numeric_math_matches_hostcall_tags_and_float_bits() {
+        use crate::baseline_interpreter::{BuiltinFunction, BuiltinFunctionKind as K};
+        use crate::hostcall_telemetry::{RecorderConfig, TelemetryRecorder};
+        use crate::ir_contract::RegRange;
+
+        let mut cfg = InterpreterConfig::quickjs_defaults();
+        cfg.granted_capabilities = test_capabilities();
+        let mut core = InterpreterCore::new(cfg, "math-exact");
+        core.telemetry_recorder = TelemetryRecorder::new(RecorderConfig {
+            channel_capacity: 0,
+            ..Default::default()
+        });
+        let float = |x| Value::Float(Float64::new(x));
+        let inputs = [
+            Value::Int(i64::MIN),
+            Value::Int(-1),
+            Value::Int(0),
+            Value::Int(9_007_199_254_740_993),
+            Value::Int(i64::MAX),
+            float(f64::NEG_INFINITY),
+            float(-1.5),
+            float(-0.5),
+            float(-0.0),
+            float(0.0),
+            float(f64::from_bits(1)),
+            float(0.5f64.next_down()),
+            float(0.5),
+            float(f64::MAX),
+            float(f64::INFINITY),
+            float(f64::NAN),
+        ];
+        let mut calls = 0;
+        for (kind, arity) in [
+            (K::MathCeil, 1),
+            (K::MathFloor, 1),
+            (K::MathRound, 1),
+            (K::MathAbs, 1),
+            (K::MathSqrt, 1),
+            (K::MathFround, 1),
+            (K::MathTrunc, 1),
+            (K::MathImul, 2),
+            (K::MathAtan2, 2),
+            (K::MathPow, 2),
+            (K::MathMax, 2),
+            (K::MathMin, 2),
+            (K::MathHypot, 2),
+        ] {
+            let tag = format!("builtin:{kind:?}");
+            core.seed_register(0, Value::BuiltinFunction(BuiltinFunction::new_kind(kind)))
+                .unwrap();
+            let args = RegRange {
+                start: 1,
+                count: arity,
+            };
+            for a in &inputs {
+                core.seed_register(1, a.clone()).unwrap();
+                for b in inputs
+                    .iter()
+                    .take(if arity == 1 { 1 } else { inputs.len() })
+                {
+                    core.seed_register(2, b.clone()).unwrap();
+                    let expected = core.dispatch_builtin_hostcall(&tag, args, None).unwrap();
+                    let actual = core
+                        .quantum_numeric_call(0, None, 1..1 + arity as usize, 1)
+                        .unwrap();
+                    let mut result = Value::Undefined;
+                    actual.write_into_static(&mut result);
+                    match (&result, &expected) {
+                        (Value::Float(x), Value::Float(y)) => {
+                            assert_eq!(
+                                x.inner().to_bits(),
+                                y.inner().to_bits(),
+                                "{tag} {a:?} {b:?}"
+                            );
+                        }
+                        _ => assert_eq!(result, expected, "{tag} {a:?} {b:?}"),
+                    }
+                    calls += 1;
+                }
+            }
+            core.seed_register(1, Value::str("8")).unwrap();
+            assert!(
+                core.quantum_numeric_call(0, None, 1..1 + arity as usize, 1)
+                    .is_none()
+            );
+        }
+        // The slow and fast calls each refused one record. Speculative
+        // nonnumeric calls must leave no extra trace before falling back.
+        assert_eq!(
+            core.telemetry_recorder.drop_counts().channel_full,
+            calls * 2
+        );
+    }
+
+    #[test]
+    fn fast_method_math_keeps_telemetry_order_live_bindings_and_budget_edges() {
+        use crate::deterministic_replay::WitnessMode;
+        use crate::hostcall_telemetry::{RecorderConfig, TelemetryRecorder};
+
+        let cases = [
+            (
+                r#"const absolute = Math.abs;
+            let sum = 0;
+            for (let i=0; i<257; ++i) {
+                sum += Math.max(i % 7, 3);
+                sum += absolute(i - 97);
+            }
+            sum;"#,
+                18461,
+            ),
+            (
+                r#"const orig = Math, m = orig.abs;
+            let s = 0;
+            for (let i=0; i<1024; ++i) {
+                if (i===210) orig.abs = x => x + 5;
+                if (i===362) globalThis.Math = {abs: x => x - 3};
+                if (i===640) { globalThis.Math = orig; orig.abs = m; }
+                s += Math.abs(50 - i);
+            }
+            s;"#,
+                152982,
+            ),
+            (
+                r#"const original = Math;
+            let n = 0, s = 0;
+            const alt = {get abs(){ ++n; return original.abs; }};
+            for (let i=0; i<600; ++i) {
+                if (i===100) Object.defineProperty(globalThis, "Math", {
+                    get(){ ++n; return alt; }, configurable: true
+                });
+                s += Math.abs(i - 211);
+            }
+            s + n;"#,
+                98832,
+            ),
+        ];
+        for (index, (source, answer)) in cases.into_iter().enumerate() {
+            let module = lower_script(source);
+            let program = CompactTier1Program::compile(&module).unwrap();
+            for mode in [
+                WitnessMode::CanonicalPropertyResolution,
+                WitnessMode::BoundaryOnly,
+                WitnessMode::CompactDiagnosticTuple,
+            ] {
+                for (capacity, budget) in [
+                    (0, 1_000_000),
+                    (3, 1_000_000),
+                    (4096, 1_000_000),
+                    (9, 382),
+                    (9, 383),
+                    (9, 384),
+                    (9, 385),
+                ] {
+                    let run = |plan| {
+                        let mut cfg = InterpreterConfig::quickjs_defaults();
+                        cfg.granted_capabilities = test_capabilities();
+                        cfg.instruction_budget = budget;
+                        cfg.witness_mode = mode;
+                        let mut core = InterpreterCore::new(cfg, "math-tripwires");
+                        let hook = budgeted_hooks();
+                        core.set_hook(hook.clone());
+                        core.telemetry_recorder = TelemetryRecorder::new(RecorderConfig {
+                            channel_capacity: capacity,
+                            ..Default::default()
+                        });
+                        let result = core
+                            .execute_with_trace_handoff(&module, plan, TraceHandoff::RetainInCore)
+                            .map(|r| (r.value, r.completion_label));
+                        (core, hook, result)
+                    };
+                    let (slow, reference, expected) = run(None);
+                    let (fast, observed, actual) = run(Some(&program));
+                    assert_eq!(
+                        actual, expected,
+                        "case={index} {mode:?} capacity={capacity} budget={budget}"
+                    );
+                    if budget == 1_000_000 {
+                        assert_eq!(actual.unwrap().0, Value::Int(answer));
+                        if index == 0 {
+                            assert_eq!(fast.telemetry_recorder.len(), capacity.min(514));
+                            assert_eq!(
+                                fast.telemetry_recorder.drop_counts().channel_full,
+                                514u64.saturating_sub(capacity as u64)
+                            );
+                            if capacity == 3 && mode == WitnessMode::BoundaryOnly {
+                                assert!(fast.tier_i_specialized_instructions_executed > 257 * 10);
+                            }
+                        }
+                    } else {
+                        assert!(matches!(
+                            actual,
+                            Err(super::InterpreterError::BudgetExhausted { .. })
+                        ));
+                    }
+                    assert_eq!(fast.instructions_executed, slow.instructions_executed);
+                    assert_eq!(fast.nondeterminism_trace, slow.nondeterminism_trace);
+                    assert_eq!(fast.events, slow.events);
+                    assert_eq!(fast.seed_epoch, slow.seed_epoch);
+                    assert_eq!(fast.estimated_memory_bytes, slow.estimated_memory_bytes);
+                    assert_eq!(fast.register_dirty_end, slow.register_dirty_end);
+                    assert_eq!(fast.registers.value, slow.registers.value);
+                    assert_eq!(fast.register_labels, slow.register_labels);
+                    assert_eq!(fast.gc_get_remembered_set(), slow.gc_get_remembered_set());
+                    assert_eq!(observed.tripwire_stats(), reference.tripwire_stats());
+                    assert_eq!(observed.decision_records(), reference.decision_records());
+                    let a = fast.hostcall_telemetry();
+                    let b = slow.hostcall_telemetry();
+                    assert_eq!(a.records(), b.records());
+                    assert_eq!(a.rolling_hash(), b.rolling_hash());
+                    assert_eq!(a.drop_counts(), b.drop_counts());
+                }
+            }
+        }
     }
 
     #[test]

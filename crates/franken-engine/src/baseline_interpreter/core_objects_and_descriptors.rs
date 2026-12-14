@@ -848,6 +848,108 @@ impl InterpreterCore {
         Ok(Self::coerce_to_float(&number).unwrap_or(f64::NAN))
     }
 
+    fn math_round_number(input: f64) -> Value {
+        // Ties go toward positive infinity. Adding 0.5 first would lose
+        // the distinction between 0.5 and its immediate predecessor.
+        if !input.is_finite() {
+            return js_number_to_value(input);
+        }
+        let floor = input.floor();
+        let rounded = if input - floor >= 0.5 {
+            floor + 1.0
+        } else {
+            floor
+        };
+        if rounded == 0.0 && input.is_sign_negative() {
+            Value::Float(Float64::new(-0.0))
+        } else {
+            js_number_to_value(rounded)
+        }
+    }
+
+    /// Scale the sum of squares as larger magnitudes arrive. Subtract the
+    /// previous addition error before each addition. The iterator must be
+    /// exhausted even after infinity so later conversions can still throw.
+    fn scaled_hypot<E>(values: impl Iterator<Item = Result<f64, E>>) -> Result<Value, E> {
+        let mut scale = 0.0;
+        let mut sum = 0.0;
+        let mut correction = 0.0;
+        let mut has_infinity = false;
+        let mut has_nan = false;
+        for value in values {
+            let magnitude = value?.abs();
+            if magnitude.is_nan() {
+                has_nan = true;
+            } else if magnitude.is_infinite() {
+                has_infinity = true;
+            } else if magnitude > 0.0 {
+                if magnitude > scale {
+                    let ratio = scale / magnitude;
+                    sum *= ratio * ratio;
+                    correction *= ratio * ratio;
+                    scale = magnitude;
+                }
+                let ratio = magnitude / scale;
+                let term = ratio * ratio - correction;
+                let next = sum + term;
+                correction = (next - sum) - term;
+                sum = next;
+            }
+        }
+        let result = if has_infinity {
+            f64::INFINITY
+        } else if has_nan {
+            f64::NAN
+        } else {
+            scale * sum.sqrt()
+        };
+        Ok(Value::Float(result.into()))
+    }
+
+    /// Numeric-only calls cannot enter the guest, allocate, throw or depend
+    /// on the receiver. Leave any conversion and all other arities to the
+    /// ordinary hostcall so its exact coercion and error order applies.
+    pub(super) fn numeric_math_result(kind: BuiltinFunctionKind, args: &[Value]) -> Option<Value> {
+        use BuiltinFunctionKind as K;
+        fn number(value: &Value) -> Option<f64> {
+            match value {
+                Value::Int(n) => Some(*n as f64),
+                Value::Float(f) => Some(f.inner()),
+                _ => None,
+            }
+        }
+        fn int32(value: &Value) -> Option<i32> {
+            match value {
+                Value::Int(n) => Some(*n as i32),
+                Value::Float(f) => Some(InterpreterCore::js_to_int32(f.inner())),
+                _ => None,
+            }
+        }
+        Some(match (kind, args) {
+            (K::MathMax | K::MathMin, values) => {
+                return Self::numeric_extremum(values, kind == K::MathMax);
+            }
+            (K::MathAbs, [Value::Int(n)]) => Value::Int(n.saturating_abs()),
+            (K::MathAbs, [Value::Float(f)]) => Value::Float(Float64::new(f.inner().abs())),
+            (K::MathFloor | K::MathCeil | K::MathTrunc | K::MathRound, [Value::Int(n)]) => {
+                Value::Int(*n)
+            }
+            (K::MathFloor, [x]) => js_number_to_value(number(x)?.floor()),
+            (K::MathCeil, [x]) => js_number_to_value(number(x)?.ceil()),
+            (K::MathTrunc, [x]) => js_number_to_value(number(x)?.trunc()),
+            (K::MathRound, [x]) => Self::math_round_number(number(x)?),
+            (K::MathSqrt, [x]) => js_number_to_value(number(x)?.sqrt()),
+            (K::MathFround, [x]) => Value::Float(Float64::new(number(x)? as f32 as f64)),
+            (K::MathImul, [x, y]) => Value::Int(i64::from(int32(x)?.wrapping_mul(int32(y)?))),
+            (K::MathPow, [x, y]) => js_number_to_value(js_exponentiate(number(x)?, number(y)?)),
+            (K::MathAtan2, [y, x]) => Value::Float(number(y)?.atan2(number(x)?).into()),
+            (K::MathHypot, values) => {
+                return Self::scaled_hypot(values.iter().map(|x| number(x).ok_or(()))).ok();
+            }
+            _ => return None,
+        })
+    }
+
     /// ES2020 7.2.10 SameValue.
     pub(super) fn same_value(a: &Value, b: &Value) -> bool {
         match (a, b) {
@@ -12958,28 +13060,7 @@ impl InterpreterCore {
                         Value::Int(n) => Ok(Value::Int(n)), // Integer is already rounded
                         other => {
                             let input = Self::coerce_to_float(&other).unwrap_or(f64::NAN);
-                            // JavaScript `Math.round`: nearest integer, ties
-                            // toward +Infinity. `floor(x + 0.5)` is WRONG for
-                            // arguments just below 0.5 — e.g.
-                            // `0.49999999999999994 + 0.5` rounds up to exactly
-                            // `1.0`, so the naive form returns 1 instead of 0.
-                            // Round off the true fractional part instead.
-                            let val = if input.is_nan() || input.is_infinite() {
-                                input
-                            } else {
-                                let floor = input.floor();
-                                if input - floor >= 0.5 {
-                                    floor + 1.0
-                                } else {
-                                    floor
-                                }
-                            };
-                            // ES2020 20.2.2.28: a zero result from -0.5 <= x < 0 or from -0 is -0.
-                            if val == 0.0 && input.is_sign_negative() {
-                                Ok(Value::Float(Float64::new(-0.0)))
-                            } else {
-                                Ok(js_number_to_value(val))
-                            }
+                            Ok(Self::math_round_number(input))
                         }
                     }
                 } else {
@@ -15444,45 +15525,7 @@ impl InterpreterCore {
 
             // Removed duplicate ArrayPrototypeFlatMap - implementation at line ~13119 is more complete
             "builtin:MathHypot" => {
-                // Sum normalized squares so a representable norm survives
-                // even when squaring the inputs would overflow or underflow.
-                let mut scale = 0.0;
-                let mut sum = 0.0;
-                let mut correction = 0.0;
-                let mut has_infinity = false;
-                let mut has_nan = false;
-                for i in 0..args.count {
-                    let magnitude = self.math_number_at(args, i, module)?.abs();
-                    if magnitude.is_nan() {
-                        has_nan = true;
-                    } else if magnitude.is_infinite() {
-                        has_infinity = true;
-                    } else if magnitude > 0.0 {
-                        if magnitude > scale {
-                            let ratio = scale / magnitude;
-                            sum *= ratio * ratio;
-                            correction *= ratio * ratio;
-                            scale = magnitude;
-                        }
-                        let ratio = magnitude / scale;
-                        let term = ratio * ratio - correction;
-                        let next = sum + term;
-                        correction = (next - sum) - term;
-                        sum = next;
-                    }
-                }
-
-                // ES2020 20.2.2.18 steps 4-5: an infinite argument makes the
-                // result +Infinity even beside a NaN.
-                let result = if has_infinity {
-                    f64::INFINITY
-                } else if has_nan {
-                    f64::NAN
-                } else {
-                    scale * sum.sqrt()
-                };
-
-                Ok(Value::Float(result.into()))
+                Self::scaled_hypot((0..args.count).map(|i| self.math_number_at(args, i, module)))
             }
 
             // Removed duplicate ArrayPrototypeCopyWithin - implementation at line ~13993 has better ES2015 compliance

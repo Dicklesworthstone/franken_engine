@@ -857,6 +857,13 @@ impl ShapeTable {
         self.descriptor(id).cloned()
     }
 
+    /// Probe a previously completed CreateIterResultObject transition.
+    /// A speculative resume must leave a cold or exhausted table alone.
+    #[inline]
+    pub(super) fn has_iterator_result_descriptor(&self) -> bool {
+        self.descriptor(self.iterator_result_shape_id).is_some()
+    }
+
     /// Follow exactly the two ordinary transitions used by CreateIterResultObject.
     /// Reuse the final descriptor until the table is cleared.
     #[inline]
@@ -2609,19 +2616,24 @@ mod tests {
     #[test]
     fn iterator_result_descriptor_obeys_reset_and_attribute_conflicts() {
         let mut table = ShapeTable::default();
+        assert!(!table.has_iterator_result_descriptor());
         let first = table.iterator_result_descriptor().unwrap();
+        assert!(table.has_iterator_result_descriptor());
         assert!(Arc::ptr_eq(
             &first,
             &table.iterator_result_descriptor().unwrap()
         ));
         table.clear();
+        assert!(!table.has_iterator_result_descriptor());
         let root = table.empty_plain_shape_id();
         table
             .transition_add_property(root, "value", SHAPE_FLAG_WRITABLE)
             .unwrap();
         assert!(table.iterator_result_descriptor().is_none());
+        assert!(!table.has_iterator_result_descriptor());
         table.clear();
         let fresh = table.iterator_result_descriptor().unwrap();
+        assert!(table.has_iterator_result_descriptor());
         assert_eq!(first, fresh);
         assert!(!Arc::ptr_eq(&first, &fresh));
     }

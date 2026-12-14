@@ -1644,11 +1644,11 @@ mod parked_yield {
             let value = plan.value.into_value();
             dense_elems::try_encode_lossless_inline_tagged(&value)?;
             self.ensure_heap_allocation_allowed().ok()?;
-            // This is the last check, after proving the allocation can run.
-            // On a cold table it follows the very same value/done transitions
-            // as Yield. A full table or conflicting attributes keep the ordinary
-            // property writes and their individual admission boundaries.
-            self.shape_table.iterator_result_descriptor()?;
+            // Only ordinary Yield may populate the shape table. Even a failed
+            // second transition could leave a new "value" prefix behind.
+            if !self.shape_table.has_iterator_result_descriptor() {
+                return None;
+            }
 
             // Commit using the same allocator, shape storage and barrier as Yield.
             // No changes to scopes or captured cells, even when the generator and
@@ -11412,6 +11412,35 @@ mod tests {
             actual.estimated_memory_bytes(),
             actual.recompute_estimated_memory_bytes()
         );
+    }
+
+    #[test]
+    fn parked_generator_yield_leaves_a_cold_result_shape_to_ordinary_resume() {
+        let module =
+            lower_script("function* f(){let i=0;while(true)yield i++;} let it=f();it.next();it");
+        let (mut fast, mut reference) = suspended_pair(&module);
+        assert!(fast.shape_table.has_iterator_result_descriptor());
+        fast.shape_table.clear();
+        reference.shape_table.clear();
+        assert!(
+            fast.try_parked_generator_yield(0, &Value::Undefined)
+                .is_none()
+        );
+        assert!(!fast.shape_table.has_iterator_result_descriptor());
+        assert_same_suspension(&fast, &reference);
+        let next = |core: &mut InterpreterCore| {
+            core.generator_next(&module, 0, Value::Undefined, super::Label::Public)
+                .unwrap()
+        };
+        assert_eq!(next(&mut fast), next(&mut reference));
+        assert!(fast.shape_table.has_iterator_result_descriptor());
+        assert_same_suspension(&fast, &reference);
+        let actual = fast
+            .try_parked_generator_yield(0, &Value::Undefined)
+            .expect("warm descriptor")
+            .unwrap();
+        assert_eq!(actual, next(&mut reference));
+        assert_same_suspension(&fast, &reference);
     }
 
     #[test]

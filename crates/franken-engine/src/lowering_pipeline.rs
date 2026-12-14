@@ -425,6 +425,20 @@ fn runtime_lexical_binding_name(binding_id: BindingId, source_name: &str) -> Str
     format!("{RUNTIME_LEXICAL_BINDING_NAME_PREFIX}{binding_id}\0{source_name}")
 }
 
+/// Display a lexical binding with its source spelling. Keep the scoped
+/// identity intact in the IR, binding cells and replay payloads.
+pub(crate) fn binding_diagnostic_name(name: &str) -> &str {
+    if let Some((id, source)) = name
+        .strip_prefix(RUNTIME_LEXICAL_BINDING_NAME_PREFIX)
+        .and_then(|encoded| encoded.split_once('\0'))
+        && id.parse::<BindingId>().is_ok()
+        && !source.is_empty()
+    {
+        return source;
+    }
+    name
+}
+
 fn runtime_scope_binding_name(
     binding_id: BindingId,
     runtime_names: &BTreeMap<BindingId, String>,

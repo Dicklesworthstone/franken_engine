@@ -16510,15 +16510,18 @@ impl fmt::Display for InterpreterError {
                 write!(f, "uncaught exception: {value}")
             }
             Self::UninitializedBinding { name } => {
+                let name = crate::lowering_pipeline::binding_diagnostic_name(name);
                 write!(
                     f,
                     "cannot access '{name}' before initialization (temporal dead zone)"
                 )
             }
             Self::UndefinedBinding { name } => {
+                let name = crate::lowering_pipeline::binding_diagnostic_name(name);
                 write!(f, "{name} is not defined")
             }
             Self::ConstAssignment { name } => {
+                let name = crate::lowering_pipeline::binding_diagnostic_name(name);
                 write!(f, "assignment to constant variable '{name}'")
             }
             Self::StringLimitExceeded { length, max } => {

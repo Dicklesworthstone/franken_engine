@@ -2191,6 +2191,13 @@ impl fmt::Display for OrchestratorError {
             Self::ResourceCertificateRejected { detail } => {
                 write!(f, "aara resource certificate rejected: {detail}")
             }
+            Self::Interpreter(
+                e @ (InterpreterError::UninitializedBinding { .. }
+                | InterpreterError::UndefinedBinding { .. }),
+            ) => write!(f, "interpreter: ReferenceError: {e}"),
+            Self::Interpreter(e @ InterpreterError::ConstAssignment { .. }) => {
+                write!(f, "interpreter: TypeError: {e}")
+            }
             Self::Interpreter(e) => write!(f, "interpreter: {e}"),
             Self::WorkBudget(e) => write!(f, "execution work admission: {e}"),
             Self::Ledger(e) => write!(f, "ledger: {e}"),
@@ -13556,6 +13563,35 @@ mod tests {
     }
 
     // -- OrchestratorError Display --------------------------------------------
+
+    #[test]
+    fn orchestrator_error_display_reports_binding_type_and_source_spelling() {
+        let name = "\0runtime-lexical\x0042\0π".to_owned();
+        let error = InterpreterError::UninitializedBinding { name: name.clone() };
+        assert_eq!(
+            error.to_string(),
+            "cannot access 'π' before initialization (temporal dead zone)"
+        );
+        assert_eq!(
+            OrchestratorError::Interpreter(error).to_string(),
+            "interpreter: ReferenceError: cannot access 'π' before initialization (temporal dead zone)"
+        );
+        assert_eq!(
+            OrchestratorError::Interpreter(InterpreterError::ConstAssignment { name }).to_string(),
+            "interpreter: TypeError: assignment to constant variable 'π'"
+        );
+        let missing = InterpreterError::UndefinedBinding {
+            name: "lost".into(),
+        };
+        assert_eq!(
+            OrchestratorError::Interpreter(missing).to_string(),
+            "interpreter: ReferenceError: lost is not defined"
+        );
+        assert_eq!(
+            OrchestratorError::Interpreter(InterpreterError::Cancelled).to_string(),
+            "interpreter: execution cancelled"
+        );
+    }
 
     #[test]
     fn orchestrator_error_display_empty_source() {

@@ -3956,6 +3956,22 @@ fn alien2_ir3_output_is_byte_identical_golden() {
 }
 
 #[test]
+fn lowering_bindings_diagnostics_leave_source_names_and_invalid_ids_alone() {
+    for id in [0, 7, BindingId::MAX] {
+        let encoded = runtime_lexical_binding_name(id, "π");
+        assert_eq!(binding_diagnostic_name(&encoded), "π");
+    }
+    for plain in [
+        "π",
+        "runtime-lexical",
+        "\0runtime-lexical\0invalid\0a",
+        "\0runtime-lexical\0",
+    ] {
+        assert_eq!(binding_diagnostic_name(plain), plain);
+    }
+}
+
+#[test]
 fn lowering_bindings_preserve_hoisted_ids_and_sparse_declaration_order() {
     let scope = ScopeId { depth: 0, index: 0 };
     let mut bindings = LoweringBindings::default();

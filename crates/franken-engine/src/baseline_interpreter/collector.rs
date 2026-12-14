@@ -720,7 +720,7 @@ impl GcMarker {
             generator_delegation,
             register_labels: _,
             register_label_bytes: _,
-            register_dirty_end: _,
+            register_dirty_end,
             active_inline_callback_context_label: _,
             pc_label_stack: _,
             call_stack,
@@ -742,7 +742,13 @@ impl GcMarker {
             active_generated_function_artifact: _,
         } = execution;
         self.delegation(generator_delegation);
-        registers.iter().for_each(|value| self.value(value));
+        // A module snapshot parks the caller's whole file, including its
+        // cleared spare slots. Only the dirty prefix can carry references.
+        // It can extend beyond the current frame (e.g. a returned callee),
+        // so the active frame's width is not a substitute for this bound.
+        let (dirty, clear) = registers.split_at((*register_dirty_end).min(registers.len()));
+        debug_assert!(clear.iter().all(|value| matches!(value, Value::Undefined)));
+        dirty.iter().for_each(|value| self.value(value));
         call_stack.iter().for_each(|frame| self.call_frame(frame));
         call_stack_derived_this_bindings
             .iter()
@@ -4353,6 +4359,44 @@ mod tests {
             Ok(Ok(result)) => format!("{:?}", result.value),
             Ok(Err(error)) => format!("error: {error:?}"),
             Err(_) => "panic".to_string(),
+        }
+    }
+
+    #[test]
+    fn parked_caller_pins_the_last_dirty_register_across_nested_collection() {
+        let last = InterpreterConfig::quickjs_defaults().max_registers - 1;
+        for reg in [0, 7, last] {
+            let mut core = carrier_core();
+            let live = core.alloc_object_with_prototype(None).expect("caller");
+            let garbage = core.alloc_object_with_prototype(None).expect("unreachable");
+            core.write_reg_with_label(reg, Value::Object(live), Label::Secret)
+                .expect("caller register");
+            // A returned callee may have left dirty slots above the active
+            // window. The snapshot still owns them until it is restored.
+            core.register_width = 1;
+            core.gc_enter_run_loop();
+            core.gc.safe_depth = Some(1);
+            core.gc_enter_builtin();
+            let snapshot = core.isolate_module_execution().expect("park caller");
+            assert_eq!(snapshot.register_dirty_end, reg as usize + 1);
+            assert_eq!(core.register_dirty_end, 0);
+            let arm = core.gc_arm_nested(&[GcPin::ModuleExecution(&snapshot)]);
+            assert!(arm.is_some());
+            core.gc_enter_run_loop();
+            core.collect_garbage();
+            assert!(core.heap.get(live.0 as usize).is_some());
+            assert!(core.heap.is_reclaimed(garbage.0 as usize));
+            core.gc_exit_run_loop();
+            core.gc_disarm_nested(arm);
+            core.restore_module_execution(snapshot, true);
+            core.gc_exit_builtin();
+            core.gc_exit_run_loop();
+            assert_eq!(core.read_reg(reg).unwrap(), Value::Object(live));
+            assert_eq!(core.get_register_label(reg).unwrap(), &Label::Secret);
+
+            core.write_reg(reg, Value::Undefined).unwrap();
+            core.collect_garbage();
+            assert!(core.heap.is_reclaimed(live.0 as usize));
         }
     }
 

@@ -13412,7 +13412,7 @@ impl InterpreterCore {
                 && self.pc_label_stack.is_empty()
                 && !self.gc_safe_point_due()
                 && let Some(program) = compact_tier1
-                && let Some(quantum) = program.fast_loop_quantum_at(self.ip)
+                && let Some(quantum) = program.fast_dispatch_quantum_at(self.ip)
                 && self.execute_hoisted_fast_tarjan_quantum(
                     module,
                     program,
@@ -13501,11 +13501,8 @@ impl InterpreterCore {
 
             // [RC-E1] Hoist budget, safepoint, PC-label, and trampoline checks
             // to basic-block entry for straight-line Compact Tier-I runs.
-            // Yield whenever straight-line fallthrough reaches a Tarjan loop
-            // header (`ran_any`) so a loop that bailed to Tier-R on an earlier
-            // iteration (e.g., cold IC / lazy constructor prototype) immediately
-            // re-enters `execute_hoisted_fast_tarjan_quantum` on the next
-            // iteration instead of stepping past the header and staying in Tier-R.
+            // Yield at a loop header or the beginning of a global access run.
+            // The IC runner can resume here even after an earlier side exit.
             if self.profiling_data.is_none()
                 && checkpoint_guard.is_none()
                 && self.state_capture_tick.is_none()
@@ -13522,7 +13519,7 @@ impl InterpreterCore {
                 for &cell in block {
                     if (ran_any
                         && self.all_register_labels_public
-                        && (program.fast_loop_quantum_at(self.ip).is_some()
+                        && (program.fast_dispatch_quantum_at(self.ip).is_some()
                             || program.loop_quantum_at(self.ip).is_some()))
                         || self.compact_instruction_needs_baseline(&cell)
                     {

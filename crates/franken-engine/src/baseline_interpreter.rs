@@ -17260,6 +17260,8 @@ impl EntryModuleIdentity {
 /// When `max_iter_cost > 0` at `header_ip`, every path starting at `header_ip`
 /// that stays within `scc_id` without re-entering `header_ip` is acyclic and
 /// executes at most `max_iter_cost` Compact Tier-I instructions.
+/// A positive cost with tag zero in the FastOp table denotes a single
+/// straight-line range. It has no backedge and no SCC membership.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CompactLoopQuantum {
     pub(crate) max_iter_cost: u16,
@@ -18372,11 +18374,17 @@ impl CompactTier1Program {
     }
 
     #[inline(always)]
-    fn fast_loop_quantum_at(&self, ip: usize) -> Option<CompactLoopQuantum> {
+    fn fast_dispatch_quantum_at(&self, ip: usize) -> Option<CompactLoopQuantum> {
         self.fast_loop_quanta
             .get(ip)
             .copied()
             .filter(|q| q.max_iter_cost >= 1)
+    }
+
+    #[cfg(test)]
+    fn fast_loop_quantum_at(&self, ip: usize) -> Option<CompactLoopQuantum> {
+        self.fast_dispatch_quantum_at(ip)
+            .filter(|q| q.header_scc_id != 0)
     }
 
     #[inline(always)]

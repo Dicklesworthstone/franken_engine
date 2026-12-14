@@ -1019,7 +1019,92 @@ fn compute_fast_tarjan_loop_quanta(
         }
     }
 
+    plan_global_runs(ops, &mut quanta);
     (scc_ids.into(), quanta.into())
+}
+
+/// A call, getter, or other side exit can leave a long sequence of arithmetic
+/// and global accesses before the next loop header. Give the dispatcher a
+/// second entry into the existing IC runner. The range is strictly linear:
+/// every admitted op either advances one IP or hands that same IP to Tier R.
+/// A backedge is only a profitability hint. No reachability or dominance
+/// assumption about the surrounding loop is required.
+fn plan_global_runs(ops: &[FastOp], quanta: &mut [CompactLoopQuantum]) {
+    use FastOpcode as Op;
+    let mut floor = ops.len();
+    let mut end = ops.len();
+    while end != 0 {
+        let last = ops[end - 1];
+        if matches!(
+            last.opcode,
+            Op::Jump | Op::JumpIf | Op::JumpIfNot | Op::JumpIfNullish
+        ) && let Ok(target) = usize::try_from(last.payload)
+            && target < end - 1
+        {
+            floor = floor.min(target);
+        }
+        let mut start = end;
+        let mut cost = 0u32;
+        let mut names = 0;
+        // Bound both admission cost and distance to a checkpoint. Do not
+        // replace a Tarjan header or cross one when the outer loop bails.
+        while start > floor && end - start < 64 && quanta[start - 1].max_iter_cost == 0 {
+            let opcode = ops[start - 1].opcode;
+            match opcode {
+                Op::LoadName | Op::PutName => names += 1,
+                Op::LoadInt
+                | Op::LoadFloat
+                | Op::LoadBool
+                | Op::LoadNull
+                | Op::LoadUndefined
+                | Op::Move
+                | Op::Add
+                | Op::Sub
+                | Op::Mul
+                | Op::Div
+                | Op::Mod
+                | Op::UnaryNeg
+                | Op::UnaryPlus
+                | Op::Inc
+                | Op::Dec
+                | Op::LogicalNot
+                | Op::BitNot
+                | Op::Void
+                | Op::Lt
+                | Op::Lte
+                | Op::Gt
+                | Op::Gte
+                | Op::StrictEq
+                | Op::StrictNotEq
+                | Op::BitAnd
+                | Op::BitOr
+                | Op::BitXor
+                | Op::Shl
+                | Op::Shr
+                | Op::Ushr => {}
+                _ => break,
+            }
+            cost += fast_op_budget_weight(opcode);
+            start -= 1;
+        }
+        // Short runs cannot amortize IC table and register publication.
+        if names >= 4
+            && end - start >= 12
+            && let (Ok(lo), Ok(len), Ok(cost)) = (
+                u32::try_from(start),
+                u32::try_from(end - start),
+                u16::try_from(cost),
+            )
+        {
+            quanta[start] = CompactLoopQuantum {
+                max_iter_cost: cost,
+                header_scc_id: 0,
+                scc_lo: lo,
+                scc_contiguous_len: len,
+            };
+        }
+        end = start.min(end - 1);
+    }
 }
 
 /// Copy any zero-dynamic-byte `Value` without touching heap allocations.
@@ -3329,8 +3414,13 @@ impl InterpreterCore {
         let (gc_no_stress, gc_safe_at_depth, gc_trigger_objects, gc_trigger_bytes) =
             self.fast_quantum_gc_params();
         let checkpoint_density = self.config.checkpoint_density;
+        let linear = quantum.header_scc_id == 0;
         if checkpoint_guard.as_ref().is_some_and(|guard| {
-            guard.is_cancel_pending() || checkpoint_density <= u64::from(quantum.max_iter_cost)
+            let cost = u64::from(quantum.max_iter_cost);
+            guard.is_cancel_pending()
+                || checkpoint_density <= cost
+                || (linear
+                    && checkpoint_density - self.instructions_executed % checkpoint_density <= cost)
         }) {
             return false;
         }
@@ -3384,6 +3474,14 @@ impl InterpreterCore {
         let Some(max_base_mem) = self.fast_quantum_max_base_mem(self.config.max_total_memory_bytes)
         else {
             return false;
+        };
+        // A straight-line run has no heap allocation op and no backedge at
+        // which to check GC pressure. Leave a growing string or binding that
+        // reaches the byte threshold to ordinary dispatch.
+        let max_base_mem = if linear && gc_safe_at_depth {
+            max_base_mem.min(gc_trigger_bytes.saturating_sub(1))
+        } else {
+            max_base_mem
         };
         if self.estimated_memory_bytes > max_base_mem {
             return false;
@@ -3527,7 +3625,8 @@ impl InterpreterCore {
         // A straight-line, register-only SCC can advance without dispatching
         // every opcode. Keep the final trip at a promotion threshold in the
         // regular loop so the event observes its exact instruction tick.
-        if (3..=11).contains(&scc_contiguous_len)
+        if !linear
+            && (3..=11).contains(&scc_contiguous_len)
             && scc_contiguous_len as u64 <= max_iter_cost
             && iters_left >= 8
             && (!gc_safe_at_depth
@@ -3577,7 +3676,8 @@ impl InterpreterCore {
         // Acyclic integer branches return to the comparison with just one
         // backedge per trip. Different paths have different write and tick
         // counts. Do not feed a partially executed quantum to this plan.
-        if exec_ticks == initial_exec_ticks
+        if !linear
+            && exec_ticks == initial_exec_ticks
             && (5..=branch_loop::MAX_BODY + 2).contains(&scc_contiguous_len)
             && header_ip + 2 == scc_lo + scc_contiguous_len
             && iters_left >= 8
@@ -3952,7 +4052,8 @@ impl InterpreterCore {
                     {
                         break;
                     }
-                } else if ip == header_ip
+                } else if !linear
+                    && ip == header_ip
                     && (!gc_safe_at_depth || self.heap.value.live_len() < gc_trigger_objects)
                     && let Some(batch) = leaf_loop::attempt(
                         self,
@@ -4000,7 +4101,8 @@ impl InterpreterCore {
                     // executing an opcode or publishing any scratch writes.
                     break;
                 }
-                if ip == header_ip
+                if !linear
+                    && ip == header_ip
                     && !shape_loop_ineligible
                     && quantum.scc_contiguous_len >= 3
                     && (!gc_safe_at_depth
@@ -4174,6 +4276,16 @@ impl InterpreterCore {
                     ip += 1;
                 }
                 Op::LoadName => {
+                    // Property observations poll for cancellation even
+                    // between dispatch checkpoints. Leave the entire read
+                    // (including its witness) to Tier R on cancellation.
+                    if linear
+                        && checkpoint_guard
+                            .as_ref()
+                            .is_some_and(|guard| guard.is_cancel_pending())
+                    {
+                        break;
+                    }
                     let dst = usize::from(op.dst);
                     if dst >= frame_limit {
                         break;
@@ -10315,6 +10427,157 @@ mod tests {
             core_i.tier_i_specialized_instructions_executed > 0,
             "expected specialized Tier-I execution for:\n{source}"
         );
+    }
+
+    const GLOBAL_RUN: &str = r#"
+        var a=3,b=5,i=0,v=0;
+        while(i<6) {
+            v=Math.abs(i);
+            a=(a+v)&255;
+            b=(b+a*97)&4095;
+            a=(a+b*23)&65535;
+            i++;
+        }
+        a+b+v
+    "#;
+
+    #[test]
+    fn global_run_after_call_stops_at_the_same_ip_as_scalar_dispatch() {
+        use crate::baseline_interpreter::InterpreterError;
+        use crate::checkpoint::{CancellationToken, CheckpointGuard, DensityConfig, LoopSite};
+
+        let module = lower_script(GLOBAL_RUN);
+        let program = CompactTier1Program::compile(&module).unwrap();
+        let (start, quantum) = (0..module.instructions.len())
+            .find_map(|ip| {
+                let q = program.fast_dispatch_quantum_at(ip)?;
+                (q.header_scc_id == 0).then_some((ip, q))
+            })
+            .expect("global arithmetic after a call should admit a linear run");
+        assert_eq!(quantum.scc_lo as usize, start);
+        assert!(program.fast_loop_quantum_at(start).is_none());
+        let end = start + quantum.scc_contiguous_len as usize;
+        let body = &module.instructions[start..end];
+        let reads = body
+            .iter()
+            .filter(|op| matches!(op, Ir3Instruction::LoadName { .. }))
+            .count();
+        assert!(reads >= 4);
+        let cost = u64::from(quantum.max_iter_cost);
+        assert_eq!(cost, (body.len() + 2 * reads) as u64);
+
+        // Stop scalar dispatch immediately after the call. Use a fresh
+        // core for every budget so a cut inside a property observation can
+        // never alter the next prefix.
+        let prefix = |budget| {
+            let mut cfg = InterpreterConfig::quickjs_defaults();
+            cfg.granted_capabilities = test_capabilities();
+            cfg.instruction_budget = budget;
+            let mut core = InterpreterCore::new(cfg, "global-run");
+            core.prepare_execution(&module).unwrap();
+            assert!(matches!(
+                core.run_loop_labeled_with_compact_tier1(&module, None),
+                Err(InterpreterError::BudgetExhausted { .. })
+            ));
+            core
+        };
+        let mut fast = (1..=128)
+            .map(prefix)
+            .find(|core| core.ip == start)
+            .expect("first iteration must reach the run");
+        let before = fast.instructions_executed;
+        let reference = prefix(before + cost);
+        assert_eq!(reference.ip, end);
+        let token = CancellationToken::new();
+        let guard = |token: CancellationToken| {
+            Some(CheckpointGuard::new(
+                LoopSite::BytecodeDispatch,
+                "global-run",
+                "global-run",
+                DensityConfig {
+                    max_iterations: 1000,
+                    max_total_iterations: 1000,
+                },
+                token,
+            ))
+        };
+        let mut live = guard(token.clone());
+        fast.config.instruction_budget = before + cost - 1;
+        assert!(!fast.execute_hoisted_fast_tarjan_quantum(&module, &program, quantum, &mut live));
+        fast.config.instruction_budget += 1;
+        fast.config.checkpoint_density = before + cost;
+        assert!(!fast.execute_hoisted_fast_tarjan_quantum(&module, &program, quantum, &mut live));
+        fast.config.checkpoint_density = 1000;
+        let mut cancelled = guard(token.clone());
+        token.cancel();
+        assert!(!fast.execute_hoisted_fast_tarjan_quantum(
+            &module,
+            &program,
+            quantum,
+            &mut cancelled
+        ));
+        assert_eq!(fast.instructions_executed, before);
+        assert_eq!(fast.ip, start);
+        assert_eq!(live.take().unwrap().total_iterations(), 0);
+        let mut live = guard(CancellationToken::new());
+        assert!(fast.execute_hoisted_fast_tarjan_quantum(&module, &program, quantum, &mut live));
+        assert_eq!(live.unwrap().total_iterations(), body.len() as u64);
+        assert_eq!(fast.ip, end);
+        assert_eq!(fast.instructions_executed, before + cost);
+        assert_eq!(fast.nondeterminism_trace, reference.nondeterminism_trace);
+        assert_eq!(fast.registers.value, reference.registers.value);
+        assert_eq!(fast.register_labels, reference.register_labels);
+        assert_eq!(
+            fast.estimated_memory_bytes,
+            reference.estimated_memory_bytes
+        );
+        assert_eq!(fast.seed_epoch, reference.seed_epoch);
+        for key in ["a", "b", "v", "i"] {
+            assert_eq!(
+                fast.global_object_data_property(key),
+                reference.global_object_data_property(key)
+            );
+        }
+    }
+
+    #[test]
+    fn global_run_revalidates_a_getter_installed_between_iterations() {
+        let changing = r#"
+            var a=3,b=5,i=0,v=0,t=0;
+            globalThis.r=11;
+            while(i<32) {
+                if(i===12) Object.defineProperty(globalThis,"r",{
+                    get(){t++;return 13;}, configurable:true
+                });
+                v=String.fromCharCode(i).length;
+                a=(a+v)&255;
+                b=(b+a*97)&4095;
+                a=(a+b*23+r)&65535;
+                i++;
+            }
+            a+b+t
+        "#;
+        for (src, expected) in [(GLOBAL_RUN, 11949), (changing, 44098)] {
+            let module = lower_script(src);
+            let program = CompactTier1Program::compile(&module).unwrap();
+            let run = |plan| {
+                let mut config = InterpreterConfig::quickjs_defaults();
+                config.granted_capabilities = test_capabilities();
+                let mut core = InterpreterCore::new(config, "global-run");
+                let result = core
+                    .execute_with_trace_handoff(&module, plan, TraceHandoff::RetainInCore)
+                    .unwrap();
+                assert_eq!(result.value, Value::Int(expected));
+                (
+                    result.instructions_executed,
+                    core.seed_epoch,
+                    core.estimated_memory_bytes,
+                    core.gc_get_remembered_set(),
+                    core.nondeterminism_trace.clone(),
+                )
+            };
+            assert_eq!(run(Some(&program)), run(None));
+        }
     }
 
     fn budgeted_hooks() -> std::sync::Arc<crate::guardplane_adapter::GuardplaneAdapter> {

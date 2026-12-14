@@ -551,7 +551,7 @@ The gap between "in scope" and "out of scope" is intentionally explicit. The goa
 
 ## Walk-Through of a Hostcall
 
-A hostcall is the only way control or data leaves a JavaScript context. The architectural sketch below traces every target membrane for a call such as `host.fs.readFile('/etc/passwd')`; on the current `frankenctl run` / `ExecutionOrchestrator` path, capability set-membership, HostIo confidentiality, guardplane host-effect + budgeted tripwire hooks, and attached `aara_resource_certificate::ResourceCertificate` budget enforcement are wired live, while `CapabilityProfile::subsumes` and runtime `ifc.check_flow` remain separate library/governance surfaces (`bd-9vouw.8`).
+A hostcall is the only way control or data leaves a JavaScript context. The architectural sketch below traces every target membrane for a call such as `host.fs.readFile('/etc/passwd')`; on the current `frankenctl run` / `ExecutionOrchestrator` path, capability set-membership, runtime `ifc.check_flow` + HostIo sink confidentiality (`bd-9vouw.8`), guardplane host-effect + budgeted tripwire hooks, and attached `aara_resource_consumer` / `ResourceCertificate` budget enforcement are wired live, while `CapabilityProfile::subsumes` remains on the remote-computation/authority-migration surfaces.
 
 ```mermaid
 sequenceDiagram
@@ -590,7 +590,7 @@ sequenceDiagram
 
 A few things to notice:
 
-- **Fail-closed membranes (live vs. target).** On live hostcalls, unknown tags, missing `granted_capabilities` set membership, and static/HostIo IFC violations fail closed; `aara_resource_consumer` certificate decrement and runtime `ifc.check_flow` enforcement are not yet wired into the interpreter hostcall dispatch (`bd-9vouw.8`).
+- **Fail-closed membranes (live vs. target).** On live hostcalls, unknown tags, missing `granted_capabilities` set membership, static + runtime `ifc.check_flow` / HostIo IFC violations (`bd-9vouw.8`), and attached `aara_resource_consumer` `ResourceCertificate` budgets fail closed; standalone `CapabilityProfile::subsumes` remains on the remote-computation/authority-migration surfaces.
 - **Evidence emission.** Live host-effect decisions emit signed `EvidenceEntry` records sealed into an `EvidenceChainReceipt` batch and feed the guardplane hook (`guardplane_hook_scope=host_effects`).
 - **Replay-safe.** Decision inputs on the replayable path (policy snapshot, capability grants, security epoch, and witness hashes) are content-hashed and recorded so strict replay checks the same decision surface.
 - **Composes with the guardplane.** Step 10 is what makes a *pattern* of hostcalls (not just one) actionable for containment.

@@ -2259,7 +2259,11 @@ impl InterpreterCore {
                 continue_at = Some(prototype);
             }
         }
-        let keys = self.collect_for_in_keys_continuing(module, object_id, &leading, continue_at)?;
+        let keys = if let Some(keys) = self.linked_namespace_names(object_id, true)? {
+            keys
+        } else {
+            self.collect_for_in_keys_continuing(module, object_id, &leading, continue_at)?
+        };
         let trace_index =
             self.start_iteration_trace(IterationKind::ForIn, || format!("object:{}", object_id.0));
         if self.iteration_traced(trace_index) {
@@ -6904,6 +6908,15 @@ impl InterpreterCore {
                     self.observable_prototype_link(object, id),
                 )
             };
+            if property_value.is_none()
+                && let Some(name) = key.string()
+                && self.pending_namespace_export(id, name)
+                && !self.linking_named_import(module, id, name)
+            {
+                return Err(InterpreterError::UninitializedBinding {
+                    name: name.to_string(),
+                });
+            }
             if let Some(val) = property_value {
                 // Capture property resolution success for deterministic replay
                 self.capture_property_resolution_found(key, id, depth);
@@ -10258,18 +10271,145 @@ impl InterpreterCore {
     /// namespace. The tag check keeps ordinary property stores on their fast
     /// path. Source modules and native providers use the same exotic methods.
     pub(super) fn is_module_namespace(&self, object_id: ObjectId) -> bool {
+        self.module_namespace_record(object_id).is_some()
+    }
+
+    fn module_namespace_record(&self, object_id: ObjectId) -> Option<&ModuleRuntimeRecord> {
         let tag = RuntimePropertyKey::Symbol(WellKnownSymbol::ToStringTag.id());
         if !matches!(
             self.heap.get(object_id.0 as usize)
                 .and_then(|object| object.own_runtime_property_value(&tag)),
             Some(Value::Str(value)) if value.as_str() == Some("Module")
         ) {
-            return false;
+            return None;
         }
         self.module_state
             .modules
             .values()
-            .any(|record| record.namespace_object == object_id)
+            .find(|record| record.namespace_object == object_id)
+    }
+
+    /// Only linked source modules have a closed set of declarations. A
+    /// CommonJS projection or a native provider still owns its own keys.
+    fn linked_namespace(&self, id: ObjectId) -> Option<&ModuleRuntimeRecord> {
+        let object = self.heap.get(id.0 as usize)?;
+        if !object.is_non_extensible || object.prototype.is_some() {
+            return None;
+        }
+        self.module_namespace_record(id).filter(|record| {
+            record.linkage_complete
+                && !record.linkage_opaque
+                && record.cjs_module_object.is_none()
+                && record.compiled_module.is_some()
+        })
+    }
+
+    /// A declaration exists before its first publication. Test membership
+    /// independently of the value: an actual export of undefined is ready.
+    pub(super) fn pending_namespace_export(&self, id: ObjectId, name: &JsString) -> bool {
+        self.linked_namespace(id).is_some_and(|record| {
+            !record.exports.contains_key(name)
+                && (record.local_export_bindings.contains_key(name)
+                    || record.star_exports.get(name) == Some(&StarExportOrigin::Provided))
+        })
+    }
+
+    pub(super) fn check_namespace_descriptor(
+        &self,
+        id: ObjectId,
+        key: &RuntimePropertyKey,
+    ) -> Result<(), InterpreterError> {
+        if let Some(name) = key.string()
+            && self.pending_namespace_export(id, name)
+        {
+            return Err(InterpreterError::UninitializedBinding {
+                name: name.to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Module namespace [[OwnPropertyKeys]] returns *names* without reading
+    /// values, in UTF-16 order even for array-index spellings. Readiness is
+    /// checked by the subsequent descriptor or value operation.
+    pub(super) fn linked_namespace_names(
+        &self,
+        id: ObjectId,
+        read_descriptors: bool,
+    ) -> Result<Option<Vec<JsString>>, InterpreterError> {
+        let Some(record) = self.linked_namespace(id) else {
+            return Ok(None);
+        };
+        let names = record.exports.keys().chain(
+            record
+                .local_export_bindings
+                .keys()
+                .chain(record.star_exports.iter().filter_map(|(name, origin)| {
+                    (*origin == StarExportOrigin::Provided).then_some(name)
+                }))
+                .filter(|name| !record.exports.contains_key(*name)),
+        );
+        let bytes = names.clone().fold(0u64, |total, name| {
+            total
+                .saturating_add(std::mem::size_of::<JsString>() as u64)
+                .saturating_add(Self::estimate_js_string_bytes(name))
+        });
+        self.check_temporary_memory_budget(bytes)?;
+        let mut names: Vec<_> = names.cloned().collect();
+        names.sort_unstable_by(JsString::utf16_cmp);
+        names.dedup();
+        if read_descriptors
+            && let Some(name) = names
+                .iter()
+                .find(|name| !record.exports.contains_key(*name))
+        {
+            return Err(InterpreterError::UninitializedBinding {
+                name: name.to_string(),
+            });
+        }
+        Ok(Some(names))
+    }
+
+    /// A static named import links a cell. Its compiler-emitted read and
+    /// immediately following InitBinding install a watcher that initializes
+    /// the cell on publication. Only a guest value read observes the TDZ.
+    fn linking_named_import(
+        &self,
+        module: Option<&Ir3Module>,
+        id: ObjectId,
+        name: &JsString,
+    ) -> bool {
+        let Some(module) = module else {
+            return false;
+        };
+        let (obj, dst) = match module.instructions.get(self.ip) {
+            Some(Ir3Instruction::GetPropertyStatic {
+                obj,
+                key_pool_index,
+                dst,
+            }) if module.constant_pool.get(*key_pool_index as usize) == Some(name) => (*obj, *dst),
+            Some(Ir3Instruction::GetProperty { obj, key, dst }) => {
+                if !matches!(self.read_reg(*key), Ok(Value::Str(property)) if &property == name) {
+                    return false;
+                }
+                (*obj, *dst)
+            }
+            _ => return false,
+        };
+        let Some(Ir3Instruction::InitBinding {
+            name_pool_index,
+            src,
+        }) = module.instructions.get(self.ip.saturating_add(1))
+        else {
+            return false;
+        };
+        if *src != dst || !matches!(self.read_reg(obj), Ok(Value::Object(owner)) if owner == id) {
+            return false;
+        }
+        let local = Self::scoped_constant_name(module, *name_pool_index);
+        self.scope_chain
+            .resolve(local.as_ref())
+            .is_some_and(|(_, binding)| binding.kind == BindingKind::Import)
     }
 
     /// When `[[Set]]` of `key` on `object_id` (its own receiver) takes the
@@ -10846,6 +10986,9 @@ impl InterpreterCore {
                     .get(id.0 as usize)
                     .ok_or(InterpreterError::ObjectNotFound { id: id.0 })?;
                 if object.contains_own_runtime_property(key)
+                    || key
+                        .string()
+                        .is_some_and(|name| self.pending_namespace_export(id, name))
                     || self.prototype_getter_at(id, key).is_some()
                     || (key.as_str().is_some_and(is_legacy_regexp_static)
                         && self.is_regexp_constructor_backing(id))
@@ -10926,6 +11069,12 @@ impl InterpreterCore {
         }
         let Some((target, handler)) = self.active_proxy_record(object_id)? else {
             self.validate_executable_property_key(key)?;
+            if key
+                .string()
+                .is_some_and(|name| self.pending_namespace_export(object_id, name))
+            {
+                return Ok(false);
+            }
             // bd-9vouw.93: a canonical prototype's virtual own property (a
             // method, `constructor`, @@iterator) is configurable, so deleting
             // it, or a stored property shadowing it, leaves it absent:
@@ -11005,6 +11154,15 @@ impl InterpreterCore {
         &self,
         object_id: ObjectId,
     ) -> Result<Vec<Value>, InterpreterError> {
+        if let Some(names) = self.linked_namespace_names(object_id, false)? {
+            return Ok(names
+                .into_iter()
+                .map(Value::Str)
+                .chain(std::iter::once(Value::Symbol(
+                    WellKnownSymbol::ToStringTag.id(),
+                )))
+                .collect());
+        }
         let mut keys: Vec<Value> = self
             .indexed_own_entries(object_id)?
             .into_iter()
@@ -11207,6 +11365,11 @@ impl InterpreterCore {
             });
         }
         if self.active_proxy_record(object_id)?.is_none() {
+            if self.pending_namespace_export(object_id, key) {
+                return Err(InterpreterError::UninitializedBinding {
+                    name: key.to_string(),
+                });
+            }
             return Ok(self.ordinary_own_string_key_is_enumerable(object_id, key));
         }
         // Enumeration consumes [[GetOwnProperty]], including the complete
@@ -11525,6 +11688,7 @@ impl InterpreterCore {
                 got: format!("depth {depth}"),
             });
         }
+        self.check_namespace_descriptor(object_id, key)?;
         if self.active_proxy_record(object_id)?.is_some() {
             // Copying consumes the same checked [[GetOwnProperty]] operation
             // as key/value enumeration, including Symbol-keyed descriptors.

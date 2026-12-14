@@ -875,6 +875,97 @@ fn required_binding_validation_preserves_commonjs_default_and_published_names() 
 }
 
 #[test]
+fn namespace_export_names_are_visible_before_their_values() {
+    let source = r#"
+        import * as ns from './app.mjs';
+        function observe(f) {
+            try { return String(f()); } catch (e) { return e.name; }
+        }
+        console.log('later' in ns, Reflect.has(ns,'alias'), 'absent' in ns, ns.absent);
+        console.log(Object.getOwnPropertyNames(ns).join(','), Reflect.ownKeys(ns).length);
+        console.log(Reflect.set(ns,'later',1),Reflect.deleteProperty(ns,'later'));
+        console.log(observe(() => ns.later), observe(() => Reflect.get(ns,'alias')));
+        console.log(observe(() => Object.hasOwn(ns,'later')),
+                    observe(() => Object.getOwnPropertyDescriptor(ns,'alias')));
+        console.log(observe(() => Object.prototype.hasOwnProperty.call(ns,'later')),
+                    observe(() => Object.prototype.propertyIsEnumerable.call(ns,'alias')));
+        console.log(observe(() => Reflect.getOwnPropertyDescriptor(new Proxy(ns,{}),'later')),
+                    observe(() => Reflect.defineProperty(ns,'later',{writable:true})));
+        console.log(observe(() => Object.keys(ns)), observe(() => Object.values(ns)),
+                    observe(() => Object.entries(ns)));
+        console.log(observe(() => Object.getOwnPropertyDescriptors(ns)),
+                    observe(() => new Proxy(ns,{}).alias));
+        export let later = undefined;
+        export {later as alias};
+        console.log(Object.keys(ns).join(','), ns.alias, Object.hasOwn(ns,'later'));
+        later = 23;
+        console.log(ns.later, ns.alias, Object.getOwnPropertyDescriptor(ns,'alias').value);
+    "#;
+    assert_output(
+        &[("app.mjs", source)],
+        &[
+            "true true false undefined",
+            "alias,later 3",
+            "false false",
+            "ReferenceError ReferenceError",
+            "ReferenceError ReferenceError",
+            "ReferenceError ReferenceError",
+            "ReferenceError ReferenceError",
+            "ReferenceError ReferenceError ReferenceError",
+            "ReferenceError ReferenceError",
+            "alias,later undefined true",
+            "23 23 23",
+        ],
+    );
+}
+
+#[test]
+fn namespace_export_star_links_cells_without_reading_them() {
+    let source = r#"
+        import * as local from './app.mjs';
+        import * as barrel from './barrel.mjs';
+        import {y as alias} from './barrel.mjs';
+        function read(f) { try { return String(f()); } catch(e) { return e.name; } }
+        console.log(Object.getOwnPropertyNames(barrel).join(','), 'default' in barrel);
+        console.log(read(() => local.default),read(() => barrel.y),read(() => alias));
+        console.log(read(() => { for(let k in barrel) { return k; } }));
+        export let y=12;
+        export default 34;
+        console.log(alias,barrel.y,local.default);
+        y=56;
+        console.log(barrel.y,alias);
+    "#;
+    assert_output(
+        &[
+            ("app.mjs", source),
+            ("barrel.mjs", "export * from './app.mjs';"),
+        ],
+        &[
+            "y false",
+            "ReferenceError ReferenceError ReferenceError",
+            "ReferenceError",
+            "12 12 34",
+            "56 56",
+        ],
+    );
+}
+
+#[test]
+fn namespace_export_keys_use_code_units_even_for_index_spellings() {
+    let source = r#"
+        import * as self from './app.mjs';
+        console.log(Object.getOwnPropertyNames(self).join(','));
+        const a=1; const b=2; const c=3; const d=4;
+        export {a as '10', b as '2', c as '😀', d as 'Ａ'};
+        console.log(Object.keys(self).join(','), Object.values(self).join(','));
+    "#;
+    assert_output(
+        &[("app.mjs", source)],
+        &["10,2,😀,Ａ", "10,2,😀,Ａ 1,2,3,4"],
+    );
+}
+
+#[test]
 fn cyclic_required_bindings_preserve_the_temporal_dead_zone() {
     assert_output(
         &[

@@ -4963,11 +4963,12 @@ impl InterpreterCore {
                 }
                 if let Value::Object(object_id) = &receiver {
                     self.join_pending_hostcall_stream_label(*object_id)?;
+                    let key = self.executable_property_key_from_value(&property);
+                    self.check_namespace_descriptor(*object_id, &key)?;
                     // A Proxy answers through [[GetOwnProperty]] (its
                     // getOwnPropertyDescriptor trap, else its target's), as
                     // hasOwnProperty does (bd-9vouw.236); every key read false.
                     if self.active_proxy_record(*object_id)?.is_some() {
-                        let key = self.executable_property_key_from_value(&property);
                         let descriptor = self.proxy_aware_own_property_descriptor(
                             Some(module),
                             *object_id,

@@ -12417,12 +12417,15 @@ impl InterpreterCore {
         module: Option<&Ir3Module>,
         object_id: ObjectId,
     ) -> Result<LabeledOwnPropertyEntries, InterpreterError> {
-        let keys = self
-            .heap
-            .get(object_id.0 as usize)
-            .ok_or(InterpreterError::ObjectNotFound { id: object_id.0 })?
-            .properties
-            .exact_keys();
+        let keys = if let Some(keys) = self.linked_namespace_names(object_id, true)? {
+            keys
+        } else {
+            self.heap
+                .get(object_id.0 as usize)
+                .ok_or(InterpreterError::ObjectNotFound { id: object_id.0 })?
+                .properties
+                .exact_keys()
+        };
         let prior_pending = self.take_pending_hostcall_result_label();
         let structural_label = self.stream_state_label(object_id);
         let mut entries = Vec::with_capacity(keys.len());

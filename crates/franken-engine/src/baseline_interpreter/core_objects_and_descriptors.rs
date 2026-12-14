@@ -1062,6 +1062,7 @@ impl InterpreterCore {
             // SameValue exposes the retained export through a success boolean
             // (or a caught refusal), including through Reflect and proxies.
             self.reflect_observe_selected_property(obj_id, &key)?;
+            self.check_namespace_descriptor(obj_id, &key)?;
             let current = self
                 .heap
                 .get(obj_id.0 as usize)
@@ -11527,6 +11528,11 @@ impl InterpreterCore {
                         Ok(Value::Object(array_id))
                     }
                     Value::Object(obj_id) => {
+                        if let Some(names) = self.linked_namespace_names(obj_id, true)? {
+                            self.join_pending_hostcall_object_state_label(obj_id)?;
+                            let keys: Vec<_> = names.into_iter().map(Value::Str).collect();
+                            return Ok(Value::Object(self.alloc_array_from_values(&keys)?));
+                        }
                         let mut key_values = self
                             .indexed_own_entries(obj_id)?
                             .into_iter()
@@ -15005,6 +15011,11 @@ impl InterpreterCore {
                         Ok(Value::Object(array_id))
                     }
                     Value::Object(obj_id) => {
+                        if let Some(names) = self.linked_namespace_names(obj_id, false)? {
+                            self.join_pending_hostcall_object_state_label(obj_id)?;
+                            let keys: Vec<_> = names.into_iter().map(Value::Str).collect();
+                            return Ok(Value::Object(self.alloc_array_from_values(&keys)?));
+                        }
                         let mut property_name_values = self
                             .indexed_own_entries(obj_id)?
                             .into_iter()
@@ -16107,6 +16118,8 @@ impl InterpreterCore {
                 // All ordinary own properties are enumerable in this simplified
                 // model; Writable state mirrors are inherited accessors.
                 self.join_pending_hostcall_object_state_label(object_id)?;
+                let key = self.executable_property_key_from_value(&prop_val);
+                self.check_namespace_descriptor(object_id, &key)?;
                 Ok(Value::Bool(self.object_own_property_contains(
                     &Value::Object(object_id),
                     &prop_val,

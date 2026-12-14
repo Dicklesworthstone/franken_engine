@@ -13366,6 +13366,7 @@ impl InterpreterCore {
             // A typed array owns exactly its valid integer indices among
             // the numeric keys (ES2024 10.4.5.1).
             let key = self.executable_property_key_from_value(property);
+            self.check_namespace_descriptor(*object_id, &key)?;
             if let Some(name) = key.as_str()
                 && let Some(valid) = self.typed_array_numeric_key_is_valid(*object_id, name)?
             {

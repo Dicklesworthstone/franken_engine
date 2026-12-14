@@ -1143,7 +1143,8 @@ impl InterpreterCore {
                     .unwrap_or(&Label::Public),
             );
         self.replace_pending_hostcall_result_label(Some(label))?;
-        self.observe_scoped_callback_result()
+        self.observe_scoped_callback_result()?;
+        self.check_namespace_descriptor(object, key)
     }
 
     /// Proxy [[Get]] observes the target descriptor after the trap has run.

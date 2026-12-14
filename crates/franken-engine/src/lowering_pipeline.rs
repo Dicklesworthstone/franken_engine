@@ -17666,7 +17666,7 @@ fn lower_guarded_call_to_ir1(
         }
         GuardedCallee::ConsoleMethod(_) => {
             return Err(LoweringPipelineError::InvariantViolation {
-                detail: "console intrinsic guard requires a member reference".to_string(),
+                detail: "console intrinsic guard requires a member reference",
             });
         }
         GuardedCallee::Conversion(name) | GuardedCallee::Constructor(name) => {

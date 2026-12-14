@@ -4449,6 +4449,74 @@ mod ifc_taint_closures_rc_c1 {
     }
 
     #[test]
+    fn uncaught_constructed_values_use_only_public_source_metadata() {
+        for (body, expected) in [
+            ("throw new BatchIssue();", "[object BatchIssue]"),
+            (
+                "try { throw new BatchIssue('missing'); } finally { void 0; }",
+                "[object BatchIssue]: missing",
+            ),
+            (
+                "let e = new BatchIssue('missing'); e.constructor = Date; throw e;",
+                "[object BatchIssue]: missing",
+            ),
+            (
+                "Object.defineProperty(BatchIssue, 'name', {get(){throw 1;}});
+                 BatchIssue.prototype.toString = function(){throw 2;};
+                 let e = new BatchIssue();
+                 Object.defineProperty(e, 'message', {get(){throw 3;}});
+                 throw e;",
+                "[object BatchIssue]",
+            ),
+            (
+                "Object.defineProperty(BatchIssue.prototype, 'constructor', {get(){throw 4;}});
+                 throw new BatchIssue('missing');",
+                "[object]: missing",
+            ),
+            (
+                "BatchIssue.prototype = {constructor: BatchIssue}; throw new BatchIssue();",
+                "[object]",
+            ),
+            (
+                "function Impostor(){} BatchIssue.prototype.constructor=Impostor;
+                 throw new BatchIssue();",
+                "[object]",
+            ),
+            (
+                "throw {constructor:BatchIssue, message:'missing'};",
+                "[object]: missing",
+            ),
+            ("throw Object.create(BatchIssue.prototype);", "[object]"),
+            ("throw new RangeError('missing');", "RangeError: missing"),
+            (
+                "if (__secretPayload === 'selected') throw new BatchIssue();",
+                "[object]",
+            ),
+            (
+                "let e = new BatchIssue(); e.detail=__secretPayload; throw e;",
+                "[object]",
+            ),
+        ] {
+            let module = module_for(&format!(
+                "function BatchIssue(text){{this.message=text||'';}} {body}"
+            ));
+            let compact = CompactTier1Program::compile(&module).expect("compile throw");
+            for use_compact in [false, true] {
+                let mut core = core_with_secret_box("selected");
+                let result = if use_compact {
+                    core.execute_ephemeral_with_compact_tier1(&module, &compact)
+                } else {
+                    core.execute(&module)
+                };
+                let Err(InterpreterError::UncaughtException { value }) = result else {
+                    panic!("{body}: {result:?}");
+                };
+                assert_eq!(value, expected, "{body}, compact={use_compact}");
+            }
+        }
+    }
+
+    #[test]
     fn implicit_flow_repeated_conditions_retain_the_label_until_the_join() {
         for output in ["score", "42"] {
             let module = module_for(&format!(

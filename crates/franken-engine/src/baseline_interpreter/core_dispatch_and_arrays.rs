@@ -8382,7 +8382,60 @@ impl InterpreterCore {
         }
     }
 
+    /// Identify an explicitly thrown instance from the allocation index and
+    /// the original prototype registered for the constructor's own module.
+    /// Never execute user code to print a diagnostic. In particular, reading
+    /// obj.constructor.name or calling toString could invoke another throw.
+    fn public_throw_constructor(&self, module: &Ir3Module, id: ObjectId) -> Option<String> {
+        use frankenengine_core::parser::{is_identifier_part_char, is_identifier_start_char};
+
+        let instance = self.heap.get(id.0 as usize)?;
+        let index = instance.constructor_function?;
+        let proto_id = instance.prototype?;
+        let proto = self.heap.get(proto_id.0 as usize)?;
+        if self.object_mutation_labels.contains_key(&id)
+            || self.object_mutation_labels.contains_key(&proto_id)
+            || !instance.property_labels_exact_empty()
+            || !proto.property_labels_exact_empty()
+        {
+            return None;
+        }
+        let constructor = proto.properties.get("constructor")?;
+        if self.constructor_function_index(constructor).ok()? != index {
+            return None;
+        }
+        let origin = self.foreign_closure_module(constructor, module).ok()?;
+        let owner = origin.as_deref().unwrap_or(module);
+        let key = match constructor {
+            Value::Function(_) => (Self::function_prototype_owner_id(owner), index),
+            Value::Closure(closure) => (Self::closure_prototype_owner_id(owner), *closure),
+            _ => return None,
+        };
+        if self.function_prototypes.get(&key) != Some(&proto_id) {
+            return None;
+        }
+        // Use the source name, even if the public name property was replaced.
+        // Keep internal compiler names, empty names and control bytes out.
+        let name = owner.function_table.get(index as usize)?.name.as_deref()?;
+        let mut chars = name.chars();
+        if name.len() > 128
+            || !is_identifier_start_char(chars.next()?)
+            || !chars.all(is_identifier_part_char)
+        {
+            return None;
+        }
+        Some(format!("[object {name}]"))
+    }
+
     pub(super) fn uncaught_exception_description(&self, value: &Value) -> String {
+        self.describe_uncaught_exception(value, None)
+    }
+
+    fn describe_uncaught_exception(
+        &self,
+        value: &Value,
+        public_origin: Option<&Ir3Module>,
+    ) -> String {
         match value {
             Value::Str(s) => s.to_string(),
             Value::Int(n) => n.to_string(),
@@ -8391,14 +8444,12 @@ impl InterpreterCore {
             Value::Undefined => "undefined".to_string(),
             Value::Null => "null".to_string(),
             Value::Object(id) => self.error_object_to_string(*id).unwrap_or_else(|| {
-                // Non-Error throwables (Test262's `Test262Error`, plain
-                // `{ message }` objects) still carry a message; surface it so
-                // the failure is diagnosable.
+                let kind = public_origin.and_then(|m| self.public_throw_constructor(m, *id));
                 match self.chain_data_property(*id, "message") {
                     Some(Value::Str(message)) if !message.is_empty() => {
-                        format!("[object]: {message}")
+                        format!("{}: {message}", kind.as_deref().unwrap_or("[object]"))
                     }
-                    _ => "[object]".to_string(),
+                    _ => kind.unwrap_or_else(|| "[object]".to_string()),
                 }
             }),
             _ => "[object]".to_string(),
@@ -18127,6 +18178,7 @@ impl InterpreterCore {
                         self.select_exception_target(Some(module), frame);
                     } else {
                         // No catch handler found — uncaught exception.
+                        let public_origin = (thrown_label == Label::Public).then_some(module);
                         if self.reject_nearest_async_boundary(thrown.clone(), thrown_label)? {
                             continue;
                         }
@@ -18134,7 +18186,7 @@ impl InterpreterCore {
                         self.clear_finally_frames();
                         self.pending_finally_entry = None;
                         return Err(InterpreterError::UncaughtException {
-                            value: self.uncaught_exception_description(&thrown),
+                            value: self.describe_uncaught_exception(&thrown, public_origin),
                         });
                     }
                 }
@@ -18158,7 +18210,6 @@ impl InterpreterCore {
                     match self.take_finally_completion() {
                         Some(AbruptCompletion::Exception(thrown, thrown_label)) => {
                             self.clear_pending_abrupt_slots();
-                            let desc = self.uncaught_exception_description(&thrown);
                             self.pending_exception = Some(thrown);
                             self.pending_exception_label = thrown_label;
                             if let Some(frame) = self.pop_exception_target_frame()? {
@@ -18175,6 +18226,13 @@ impl InterpreterCore {
                                         .to_string(),
                                 });
                             } else {
+                                let desc = self.describe_uncaught_exception(
+                                    self.pending_exception
+                                        .as_ref()
+                                        .expect("owned finally exception remained pending"),
+                                    (self.pending_exception_label == Label::Public)
+                                        .then_some(module),
+                                );
                                 self.clear_suspended_abrupt_completions();
                                 self.clear_finally_frames();
                                 self.pending_finally_entry = None;

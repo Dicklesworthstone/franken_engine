@@ -9521,6 +9521,22 @@ impl InterpreterCore {
         } else {
             None
         };
+        // ES2024 25.1.4.1 / 25.2.3.1 + AllocateArrayBuffer step 3a:
+        // coerce byteLength & options.maxByteLength and check byteLength <= maxByteLength
+        // before OrdinaryCreateFromConstructor reads newTarget.prototype.
+        let prepared_array_buffer = match standard_name {
+            Some("ArrayBuffer") => Some((
+                "builtin:ArrayBuffer",
+                false,
+                self.prepare_array_buffer_arguments(Some(module), args)?,
+            )),
+            Some("SharedArrayBuffer") => Some((
+                "builtin:SharedArrayBuffer",
+                true,
+                self.prepare_array_buffer_arguments(Some(module), args)?,
+            )),
+            _ => None,
+        };
         // All argument coercions and the validity checks precede an
         // observable newTarget.prototype read, even through Reflect.construct.
         let prepared_time = if let Some(class) = standard_name.and_then(temporal::class) {
@@ -9545,18 +9561,24 @@ impl InterpreterCore {
         self.observe_scoped_callback_result()?;
         let prototype = match self.prototype_link_for_value(Some(module), &prototype_value)? {
             Some(Some(prototype)) => prototype,
-            _ if matches!(
-                builtin.kind,
-                BuiltinFunctionKind::NativeChildProcessFunction
-                    | BuiltinFunctionKind::NativeNetFunction
-            ) =>
-            {
-                self.ensure_builtin_prototype("Object")?
+            _ => {
+                // ES2020 9.1.14 step 4a -> 7.3.22 GetFunctionRealm(constructor):
+                // throws TypeError if newTarget (unwrapping bound functions/proxies)
+                // is a revoked Proxy.
+                self.ensure_function_realm_accessible(new_target)?;
+                if matches!(
+                    builtin.kind,
+                    BuiltinFunctionKind::NativeChildProcessFunction
+                        | BuiltinFunctionKind::NativeNetFunction
+                ) {
+                    self.ensure_builtin_prototype("Object")?
+                } else {
+                    self.default_constructor_prototype_for_value(
+                        module,
+                        &Value::BuiltinFunction(builtin.clone()),
+                    )?
+                }
             }
-            _ => self.default_constructor_prototype_for_value(
-                module,
-                &Value::BuiltinFunction(builtin.clone()),
-            )?,
         };
         if let Some(value) = prepared_time {
             return self.temporal_object(value, Some(prototype));
@@ -9574,9 +9596,12 @@ impl InterpreterCore {
                 self.alloc_object_with_prototype(Some(prototype))?,
             ));
         }
-        let mut result = match (standard_name, prepared_data_view) {
-            (_, Some(prepared)) => self.dispatch_prepared_data_view_hostcall(args, prepared)?,
-            (standard_name, None) => match standard_name {
+        let mut result = match (standard_name, prepared_data_view, prepared_array_buffer) {
+            (_, Some(prepared), _) => self.dispatch_prepared_data_view_hostcall(args, prepared)?,
+            (_, None, Some((cap, shared, prepared))) => {
+                self.dispatch_prepared_array_buffer_hostcall(cap, args, prepared, shared)?
+            }
+            (standard_name, None, None) => match standard_name {
                 _ if builtin.kind == BuiltinFunctionKind::IntlConstructor => {
                     self.construct_intl_service(module, &builtin.module_specifier, args)?
                 }
@@ -10266,8 +10291,10 @@ impl InterpreterCore {
         module: &Ir3Module,
         value: &Value,
     ) -> Result<Option<ObjectId>, InterpreterError> {
-        if let Some((value, _)) = self.constructor_prototype_override(module, value)? {
-            return self.constructed_prototype_link(module, value).map(Some);
+        if let Some((proto_value, _)) = self.constructor_prototype_override(module, value)? {
+            return self
+                .constructed_prototype_link(module, value, proto_value)
+                .map(Some);
         }
         // A callable proxy newTarget (bd-9vouw.132): GetPrototypeFromConstructor
         // reads its `prototype` through [[Get]], so its get trap or its target
@@ -10279,20 +10306,68 @@ impl InterpreterCore {
         {
             let key = RuntimePropertyKey::String(JsString::from("prototype"));
             let prototype = self.get_v(module, value, &key)?;
-            return self.constructed_prototype_link(module, prototype).map(Some);
+            return self
+                .constructed_prototype_link(module, value, prototype)
+                .map(Some);
         }
         Ok(None)
     }
 
+    /// ES2020 7.3.22 GetFunctionRealm(obj) accessibility check: unwraps bound
+    /// functions and proxies; throws TypeError if any reached Proxy is revoked.
+    pub(super) fn ensure_function_realm_accessible(
+        &self,
+        value: &Value,
+    ) -> Result<(), InterpreterError> {
+        let mut current = value.clone();
+        for depth in 0..MAX_PROTOTYPE_CHAIN_DEPTH {
+            match &current {
+                Value::BuiltinFunction(builtin)
+                    if builtin.kind == BuiltinFunctionKind::BoundFunction =>
+                {
+                    let (target, ..) = self.bound_function_parts(builtin)?;
+                    current = target;
+                }
+                Value::BuiltinFunction(builtin)
+                    if builtin.kind == BuiltinFunctionKind::CallableProxy =>
+                {
+                    let proxy_id = Self::callable_proxy_record_id(builtin)?;
+                    // `active_proxy_record` throws TypeError if revoked.
+                    let Some((target_id, _)) = self.active_proxy_record(proxy_id)? else {
+                        return Ok(());
+                    };
+                    current = self.proxy_trap_target(proxy_id, target_id);
+                }
+                Value::Object(object_id) => {
+                    // `active_proxy_record` throws TypeError if revoked.
+                    let Some((target_id, _)) = self.active_proxy_record(*object_id)? else {
+                        return Ok(());
+                    };
+                    current = self.proxy_trap_target(*object_id, target_id);
+                }
+                _ => return Ok(()),
+            }
+            if depth + 1 == MAX_PROTOTYPE_CHAIN_DEPTH {
+                return Err(InterpreterError::StackOverflow {
+                    depth: depth as usize + 1,
+                    max: MAX_PROTOTYPE_CHAIN_DEPTH as usize,
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// GetPrototypeFromConstructor step 3-4 (ES2020 9.1.14) for a
-    /// `prototype` value read from the constructor: an object is the link,
+    /// `prototype` value read from `constructor`: an object is the link,
     /// and so is a function, through its own-property backing object
     /// (prototype_link_for_value; `F.prototype = fn; new F()` inherits fn's
     /// properties and `fn.isPrototypeOf` holds, Test262 S13.2.2_A1);
-    /// anything else falls back to %Object.prototype%.
+    /// anything else calls GetFunctionRealm(constructor) and falls back to
+    /// %Object.prototype%.
     pub(super) fn constructed_prototype_link(
         &mut self,
         module: &Ir3Module,
+        constructor: &Value,
         prototype: Value,
     ) -> Result<ObjectId, InterpreterError> {
         match prototype {
@@ -10300,10 +10375,16 @@ impl InterpreterCore {
             value if value.is_callable() || Self::has_exotic_backing_object(&value) => {
                 match self.prototype_link_for_value(Some(module), &value)? {
                     Some(Some(link)) => Ok(link),
-                    _ => self.ensure_builtin_prototype("Object"),
+                    _ => {
+                        self.ensure_function_realm_accessible(constructor)?;
+                        self.ensure_builtin_prototype("Object")
+                    }
                 }
             }
-            _ => self.ensure_builtin_prototype("Object"),
+            _ => {
+                self.ensure_function_realm_accessible(constructor)?;
+                self.ensure_builtin_prototype("Object")
+            }
         }
     }
 

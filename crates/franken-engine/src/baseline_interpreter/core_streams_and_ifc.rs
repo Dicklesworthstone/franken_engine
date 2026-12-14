@@ -550,29 +550,7 @@ impl InterpreterCore {
             }
             return Err(error);
         }
-        let key = "readableFlowing";
-        let previous_bytes = self
-            .heap
-            .get(object_id.0 as usize)
-            .and_then(|object| object.properties.get(key))
-            .map(|value| Self::estimate_property_entry_bytes(key, value));
-        self.mutate_heap(|heap| {
-            if let Some(flowing_slot) = heap
-                .get_mut(object_id.0 as usize)
-                .and_then(|object| object.properties.get_mut(key))
-            {
-                *flowing_slot = Value::Bool(flowing);
-            }
-        });
-        if let Some(previous_bytes) = previous_bytes {
-            self.estimated_memory_bytes = self
-                .estimated_memory_bytes
-                .saturating_sub(previous_bytes)
-                .saturating_add(Self::estimate_property_entry_bytes(
-                    key,
-                    &Value::Bool(flowing),
-                ));
-        }
+        self.mirror_existing_property_value(object_id, "readableFlowing", Value::Bool(flowing));
         Ok(())
     }
 
@@ -2117,30 +2095,49 @@ impl InterpreterCore {
         self.try_clone_readable_state(state).map(Some)
     }
 
+    /// Overwrite an already-present ordinary property mirror without forcing
+    /// shaped/dense storage into `OrderedStringMap`, keeping `estimated_memory_bytes`
+    /// exact. A guest-deleted property remains absent.
+    pub(super) fn mirror_existing_property_value(
+        &mut self,
+        object_id: ObjectId,
+        key: &'static str,
+        value: Value,
+    ) {
+        let Some(before) = self
+            .heap
+            .get(object_id.0 as usize)
+            .filter(|object| object.properties.contains_key(key))
+            .map(|object| object.properties.estimated_bytes())
+        else {
+            return;
+        };
+        let mut after = before;
+        self.mutate_heap(|heap| {
+            if let Some(object) = heap.get_mut(object_id.0 as usize) {
+                if object.properties.has_exact_only_keys() {
+                    if let Some(slot) = object.properties.get_mut(key) {
+                        *slot = value;
+                    }
+                } else {
+                    object.properties.insert(key.to_string(), value);
+                }
+                after = object.properties.estimated_bytes();
+            }
+        });
+        if before != after {
+            self.estimated_memory_bytes = self
+                .estimated_memory_bytes
+                .saturating_sub(before)
+                .saturating_add(after);
+        }
+    }
+
     /// Update the existing public length mirror after the internal transition
     /// has been preflighted. A guest-deleted mirror stays deleted.
     pub(super) fn mirror_readable_length(&mut self, object_id: ObjectId, length: usize) {
-        let key = "readableLength";
         let value = Value::Int(i64::try_from(length).unwrap_or(i64::MAX));
-        let previous_bytes = self
-            .heap
-            .get(object_id.0 as usize)
-            .and_then(|object| object.properties.get(key))
-            .map(|previous| Self::estimate_property_entry_bytes(key, previous));
-        self.mutate_heap(|heap| {
-            if let Some(slot) = heap
-                .get_mut(object_id.0 as usize)
-                .and_then(|object| object.properties.get_mut(key))
-            {
-                *slot = value.clone();
-            }
-        });
-        if let Some(previous_bytes) = previous_bytes {
-            self.estimated_memory_bytes = self
-                .estimated_memory_bytes
-                .saturating_sub(previous_bytes)
-                .saturating_add(Self::estimate_property_entry_bytes(key, &value));
-        }
+        self.mirror_existing_property_value(object_id, "readableLength", value);
     }
 
     /// Update an existing public boolean mirror after its authoritative
@@ -2152,26 +2149,7 @@ impl InterpreterCore {
         key: &'static str,
         value: bool,
     ) {
-        let value = Value::Bool(value);
-        let previous_bytes = self
-            .heap
-            .get(object_id.0 as usize)
-            .and_then(|object| object.properties.get(key))
-            .map(|previous| Self::estimate_property_entry_bytes(key, previous));
-        self.mutate_heap(|heap| {
-            if let Some(slot) = heap
-                .get_mut(object_id.0 as usize)
-                .and_then(|object| object.properties.get_mut(key))
-            {
-                *slot = value.clone();
-            }
-        });
-        if let Some(previous_bytes) = previous_bytes {
-            self.estimated_memory_bytes = self
-                .estimated_memory_bytes
-                .saturating_sub(previous_bytes)
-                .saturating_add(Self::estimate_property_entry_bytes(key, &value));
-        }
+        self.mirror_existing_property_value(object_id, key, Value::Bool(value));
     }
 
     pub(super) fn readable_decode_utf8_bytes(
@@ -18941,6 +18919,7 @@ impl InterpreterCore {
         self.finish_property_write_observation(observation, outcome)?;
         let prototype = self.constructed_prototype_link(
             module,
+            &new_target,
             prototype_value.expect("a successful prototype read supplied its value"),
         )?;
         self.invoke_generated_function_artifact(

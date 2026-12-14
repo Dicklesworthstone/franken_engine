@@ -12757,25 +12757,7 @@ impl InterpreterCore {
         value: usize,
     ) {
         let value = Value::Int(i64::try_from(value).unwrap_or(i64::MAX));
-        let previous_bytes = self
-            .heap
-            .get(object_id.0 as usize)
-            .and_then(|object| object.properties.get(key))
-            .map(|previous| Self::estimate_property_entry_bytes(key, previous));
-        self.mutate_heap(|heap| {
-            if let Some(slot) = heap
-                .get_mut(object_id.0 as usize)
-                .and_then(|object| object.properties.get_mut(key))
-            {
-                *slot = value.clone();
-            }
-        });
-        if let Some(previous_bytes) = previous_bytes {
-            self.estimated_memory_bytes = self
-                .estimated_memory_bytes
-                .saturating_sub(previous_bytes)
-                .saturating_add(Self::estimate_property_entry_bytes(key, &value));
-        }
+        self.mirror_existing_property_value(object_id, key, value);
     }
 
     pub(super) fn mirror_writable_bool(

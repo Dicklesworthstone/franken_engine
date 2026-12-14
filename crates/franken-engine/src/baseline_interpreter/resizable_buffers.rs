@@ -104,22 +104,28 @@ fn refresh_view_object(
     true
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct PreparedArrayBuffer {
+    byte_length: usize,
+    max_byte_length: Option<usize>,
+    label: Label,
+}
+
 impl InterpreterCore {
-    /// ES2024 25.1.4.1 ArrayBuffer(length, options) and 25.2.3.1
-    /// SharedArrayBuffer(length, options), after the NewTarget check: a
-    /// `maxByteLength` option makes the buffer resizable (growable).
-    pub(super) fn construct_array_buffer(
+    /// ES2024 25.1.4.1 steps 2-3 & 25.1.2.1 step 3a (`AllocateArrayBuffer`):
+    /// coerce `length` and `options.maxByteLength` and check `byteLength <= maxByteLength`
+    /// BEFORE `OrdinaryCreateFromConstructor(NewTarget, ...)`.
+    pub(super) fn prepare_array_buffer_arguments(
         &mut self,
         module: Option<&Ir3Module>,
         args: RegRange,
-        shared: bool,
-    ) -> Result<ObjectId, InterpreterError> {
+    ) -> Result<PreparedArrayBuffer, InterpreterError> {
         let prior_pending = self.take_pending_hostcall_result_label();
         let mut label = self.join_arg_range_label(args)?;
         if let Some(exec_ctx) = self.active_execution_context_label() {
             label = label.join(exec_ctx);
         }
-        let outcome: Result<ObjectId, InterpreterError> = (|| {
+        let outcome: Result<(usize, Option<usize>), InterpreterError> = (|| {
             self.clear_pending_hostcall_result_label();
             let byte_length = self.array_buffer_byte_length_from_args(module, args)?;
             if let Some(len_label) = self.take_pending_hostcall_result_label() {
@@ -136,6 +142,38 @@ impl InterpreterCore {
                     message: format!("byteLength {byte_length} exceeds maxByteLength {max}"),
                 });
             }
+            Ok((byte_length, max_byte_length))
+        })();
+        let restored = match prior_pending {
+            Some(prev) => prev.join(&label),
+            None => label.clone(),
+        };
+        if restored != Label::Public {
+            self.join_into_pending_hostcall_result_label(Some(restored))?;
+            self.observe_scoped_callback_result()?;
+        } else if outcome.is_err() && self.pending_hostcall_result_label.is_some() {
+            self.observe_scoped_callback_result()?;
+        }
+        let (byte_length, max_byte_length) = outcome?;
+        Ok(PreparedArrayBuffer {
+            byte_length,
+            max_byte_length,
+            label,
+        })
+    }
+
+    fn finish_prepared_array_buffer(
+        &mut self,
+        prepared: PreparedArrayBuffer,
+        shared: bool,
+    ) -> Result<ObjectId, InterpreterError> {
+        let prior_pending = self.take_pending_hostcall_result_label();
+        let PreparedArrayBuffer {
+            byte_length,
+            max_byte_length,
+            label,
+        } = prepared;
+        let outcome: Result<ObjectId, InterpreterError> = (|| {
             let buffer = self.alloc_buffer_object(byte_length, shared)?;
             if max_byte_length.is_some() {
                 self.mutate_heap(|heap| {
@@ -169,6 +207,56 @@ impl InterpreterCore {
             self.observe_scoped_callback_result()?;
         }
         outcome
+    }
+
+    /// Complete an `ArrayBuffer` or `SharedArrayBuffer` construction whose
+    /// arguments were already validated before `GetPrototypeFromConstructor`,
+    /// preserving GC nesting, telemetry, and any label carried by `newTarget.prototype`.
+    pub(super) fn dispatch_prepared_array_buffer_hostcall(
+        &mut self,
+        cap: &str,
+        args: RegRange,
+        prepared: PreparedArrayBuffer,
+        shared: bool,
+    ) -> Result<Value, InterpreterError> {
+        let proto_pending = self.take_pending_hostcall_result_label();
+        self.builtin_dispatch_hit_unknown_member = false;
+        let telemetry = !is_language_operation_tag(cap);
+        let args_hash = (telemetry && self.telemetry_recorder.remaining_capacity() > 0)
+            .then(|| self.hostcall_arguments_hash(args));
+        if let Some(proto_label) = proto_pending {
+            self.join_into_pending_hostcall_result_label(Some(proto_label))?;
+        }
+        self.gc_enter_builtin();
+        let outcome = self
+            .finish_prepared_array_buffer(prepared, shared)
+            .map(Value::Object);
+        self.gc_exit_builtin();
+        if telemetry {
+            let timestamp_ns = self.instructions_executed;
+            match args_hash {
+                Some(args_hash) => {
+                    self.record_hostcall_telemetry(cap, args, timestamp_ns, args_hash, &outcome);
+                }
+                None => {
+                    self.telemetry_recorder.refuse_while_full(timestamp_ns);
+                }
+            }
+        }
+        outcome
+    }
+
+    /// ES2024 25.1.4.1 ArrayBuffer(length, options) and 25.2.3.1
+    /// SharedArrayBuffer(length, options), after the NewTarget check: a
+    /// `maxByteLength` option makes the buffer resizable (growable).
+    pub(super) fn construct_array_buffer(
+        &mut self,
+        module: Option<&Ir3Module>,
+        args: RegRange,
+        shared: bool,
+    ) -> Result<ObjectId, InterpreterError> {
+        let prepared = self.prepare_array_buffer_arguments(module, args)?;
+        self.finish_prepared_array_buffer(prepared, shared)
     }
 
     /// ES2024 25.1.3.7 GetArrayBufferMaxByteLengthOption(options).
@@ -768,5 +856,98 @@ impl InterpreterCore {
             });
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast::ParseGoal;
+    use crate::capability::RuntimeCapability;
+    use crate::ir_contract::Ir0Module;
+    use crate::lowering_pipeline::{LoweringContext, lower_ir0_to_ir3};
+    use crate::parser::{CanonicalEs2020Parser, ParserOptions, ParserSource};
+
+    #[test]
+    fn get_function_realm_revoked_proxy_and_array_buffer_validation_order() {
+        let source = r#"
+            // 1. Proxy get trap revokes and returns undefined -> GetFunctionRealm throws TypeError.
+            const h1 = Proxy.revocable(function() {}, { get() { h1.revoke(); } });
+            let r1 = 'no-throw';
+            try { new h1.proxy(); } catch (e) { r1 = e.name; }
+
+            // 2. Proxy get trap revokes but returns an Object -> GetFunctionRealm NOT called.
+            const custom = { tag: 42 };
+            const h2 = Proxy.revocable(function() {}, { get() { h2.revoke(); return custom; } });
+            const r2 = Object.getPrototypeOf(new h2.proxy()) === custom;
+
+            // 3. Builtin constructor Reflect.construct(Array, [], revoked-on-get proxy) -> TypeError.
+            const h3 = Proxy.revocable(function() {}, { get() { h3.revoke(); return 123; } });
+            let r3 = 'no-throw';
+            try { Reflect.construct(Array, [], h3.proxy); } catch (e) { r3 = e.name; }
+
+            // 4. Bound function over revoked proxy as newTarget -> GetFunctionRealm unwraps BoundFunction -> TypeError.
+            const h3b = Proxy.revocable(function() {}, {});
+            const b3b = h3b.proxy.bind(null);
+            h3b.revoke();
+            let r3b = 'no-throw';
+            try { Reflect.construct(function() {}, [], b3b); } catch (e) { r3b = e.name; }
+
+            // 5. ArrayBuffer and SharedArrayBuffer validate byteLength <= maxByteLength BEFORE reading newTarget.prototype.
+            let r4 = 'no-throw';
+            let r4s = 'no-throw';
+            const nt = Object.defineProperty(function(){}.bind(null), 'prototype', {
+                get() { throw new Error('proto-getter'); }
+            });
+            try { Reflect.construct(ArrayBuffer, [10, { maxByteLength: 0 }], nt); }
+            catch (e) { r4 = e.name; }
+            try { Reflect.construct(SharedArrayBuffer, [10, { maxByteLength: 0 }], nt); }
+            catch (e) { r4s = e.name; }
+
+            // 6. Valid resizable ArrayBuffer reads args once and is reentrant-safe across prototype getter.
+            const customAbProto = Object.create(ArrayBuffer.prototype);
+            let getterCalls = 0, lenCalls = 0, maxCalls = 0;
+            const nt2 = Object.defineProperty(function(){}.bind(null), 'prototype', {
+                get() { getterCalls++; new ArrayBuffer(2); return customAbProto; }
+            });
+            const ab = Reflect.construct(
+                ArrayBuffer,
+                [{ valueOf() { lenCalls++; return 8; } }, { get maxByteLength() { maxCalls++; return 16; } }],
+                nt2
+            );
+
+            r1 === 'TypeError' && r2 && r3 === 'TypeError' && r3b === 'TypeError' &&
+                r4 === 'RangeError' && r4s === 'RangeError' &&
+                Object.getPrototypeOf(ab) === customAbProto &&
+                ab.byteLength === 8 && ab.maxByteLength === 16 &&
+                getterCalls === 1 && lenCalls === 1 && maxCalls === 1;
+        "#;
+        let tree = CanonicalEs2020Parser
+            .parse_with_options(
+                ParserSource {
+                    label: "ab-order-and-realm.js".into(),
+                    text: source.into(),
+                },
+                ParseGoal::Script,
+                &ParserOptions::default(),
+            )
+            .expect("parse");
+        let module = lower_ir0_to_ir3(
+            &Ir0Module::from_syntax_tree(tree, "ab-order-and-realm.js"),
+            &LoweringContext::new("ab-realm-trace", "ab-realm-decision", "ab-realm-policy"),
+        )
+        .expect("lower")
+        .ir3;
+        let mut config = InterpreterConfig::quickjs_defaults();
+        config.granted_capabilities = [
+            RuntimeCapability::VmDispatch,
+            RuntimeCapability::HeapAllocate,
+            RuntimeCapability::Builtin,
+        ]
+        .into_iter()
+        .collect();
+        let mut interp = InterpreterCore::new(config, "ab-order-and-realm");
+        let result = interp.execute(&module).expect("execute");
+        assert_eq!(result.value, Value::Bool(true));
     }
 }

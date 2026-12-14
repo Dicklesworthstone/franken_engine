@@ -189,14 +189,26 @@ impl InterpreterCore {
             .heap
             .get(object_id.0 as usize)
             .ok_or(InterpreterError::ObjectNotFound { id: object_id.0 })?;
-        let old_value =
-            object
-                .properties
-                .get(&key)
-                .ok_or_else(|| InterpreterError::InternalError {
+        let (old_prop_bytes, new_prop_bytes) = if object.properties.has_exact_only_keys() {
+            let old_value =
+                object
+                    .properties
+                    .get(&key)
+                    .ok_or_else(|| InterpreterError::InternalError {
+                        details: "mapped argument lost its own data property".to_string(),
+                    })?;
+            (
+                Self::estimate_value_bytes(old_value),
+                Self::estimate_value_bytes(&value),
+            )
+        } else {
+            if !object.properties.contains_key(&key) {
+                return Err(InterpreterError::InternalError {
                     details: "mapped argument lost its own data property".to_string(),
-                })?;
-        let old_value_bytes = Self::estimate_value_bytes(old_value);
+                });
+            }
+            object.properties.insert_delta(&key, &value)
+        };
         let label_bytes = |label: &Label| {
             MEMORY_ESTIMATE_MAP_ENTRY_BYTES
                 .saturating_add(Self::estimate_string_bytes(&key).saturating_mul(2))
@@ -213,18 +225,22 @@ impl InterpreterCore {
         };
         let next = self.apply_memory_component_delta(
             previous_payload_bytes
-                .saturating_add(old_value_bytes)
+                .saturating_add(old_prop_bytes)
                 .saturating_add(old_label_bytes),
             Self::estimate_binding_cell_payload_bytes(cell)
-                .saturating_add(Self::estimate_value_bytes(&value))
+                .saturating_add(new_prop_bytes)
                 .saturating_add(new_label_bytes),
         )?;
         self.mutate_heap(|heap| {
             let object = &mut heap[object_id.0 as usize];
-            *object
-                .properties
-                .get_mut(&key)
-                .expect("mapped argument exists") = value;
+            if object.properties.has_exact_only_keys() {
+                *object
+                    .properties
+                    .get_mut(&key)
+                    .expect("mapped argument exists") = value;
+            } else {
+                object.properties.insert(key.clone(), value);
+            }
             if matches!(label, Label::Public) {
                 if !object.property_labels_exact_empty() {
                     object.property_labels_mut().remove(&key);

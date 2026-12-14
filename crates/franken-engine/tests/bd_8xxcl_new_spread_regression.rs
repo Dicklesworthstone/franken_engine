@@ -25,6 +25,65 @@ fn eval(src: &str) -> String {
 }
 
 #[test]
+fn new_with_spread_passes_positional_arguments_to_builtins() {
+    let src = r#"
+        const word=new Uint8Array(...[[1,2,3]]);
+        const buffer=new ArrayBuffer(...[9]);
+        const view=new DataView(...[buffer,2],...[4]);
+        const map=new Map(...[[["ok",7]]]);
+        const err=new Error(...["e",{cause:42}]);
+        const re=new RegExp(...['a','i']);
+        const url=new URL(...["/p","https://example.org/a"]);
+        const p=new Proxy(...[{x:4},{}]);
+        [word.join(','),buffer.byteLength,view.byteOffset,view.byteLength,map.get("ok"),
+         err.message,err.cause,re.test('A'),url.pathname,p.x].join(":");
+    "#;
+    assert_eq!(eval(src), "1,2,3:9:2:4:7:e:42:true:/p:4");
+}
+
+#[test]
+fn new_with_spread_captures_the_target_before_evaluating_and_iterating_arguments() {
+    let src = r#"
+        const log=[], M=Map;
+        const args={ [Symbol.iterator](){
+            log.push('iterator');
+            globalThis.Map=function(){this.x='new'};
+            return [[[1,2]]].values()
+        }};
+        const m=new Map(...args);
+        [m instanceof M, m.get(1), new Map(...[]).x,log.join(',')].join(':');
+    "#;
+    assert_eq!(eval(src), "true:2:new:iterator");
+    let src = r#"
+        var seen=[]; var Native=Uint8Array;
+        Object.defineProperty(globalThis,'Uint8Array',{
+            get:function(){seen.push('target');return Native},configurable:true
+        });
+        function xs(){seen.push('args');return [[40,2]]}
+        var value=new Uint8Array(...xs());
+        seen.join('/') + ':' + (value[0]+value[1]);
+    "#;
+    assert_eq!(eval(src), "target/args:42");
+    let src = r#"
+        const trace=[];
+        const xs={ [Symbol.iterator](){trace.push("iter");throw 9}};
+        try {new DataView(...xs,trace.push("late"))}catch(e){trace.push(e)}
+        trace.join(",");
+    "#;
+    assert_eq!(eval(src), "iter,9");
+}
+
+#[test]
+fn new_with_wide_arguments_uses_the_same_live_target() {
+    let args = (0..65).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+    let src = format!(
+        "globalThis.Set=function(){{this.n=arguments.length;this.last=arguments[64]}}; \
+        var p=new Set({args}); p.n+':'+p.last;"
+    );
+    assert_eq!(eval(&src), "65:64");
+}
+
+#[test]
 fn new_with_variable_spread_expands_into_params() {
     // Array declared before the function decl (collision-free per bd-jr2be).
     assert_eq!(

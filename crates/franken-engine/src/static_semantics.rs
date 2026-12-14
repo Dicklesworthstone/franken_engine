@@ -97,6 +97,8 @@ pub enum StaticErrorKind {
     UndefinedLabel,
     /// A named continue targets a statement other than a loop.
     InvalidContinueTarget,
+    /// A named export without a source references no local module binding.
+    UndeclaredExport,
 }
 
 impl StaticErrorKind {
@@ -125,6 +127,7 @@ impl StaticErrorKind {
             Self::DuplicateLabel => "duplicate_label",
             Self::UndefinedLabel => "undefined_label",
             Self::InvalidContinueTarget => "invalid_continue_target",
+            Self::UndeclaredExport => "undeclared_export",
         }
     }
 
@@ -154,6 +157,7 @@ impl StaticErrorKind {
             Self::DuplicateLabel => "FE-STATIC-DIAG-DUP-LABEL-0021",
             Self::UndefinedLabel => "FE-STATIC-DIAG-UNDEFINED-LABEL-0022",
             Self::InvalidContinueTarget => "FE-STATIC-DIAG-CONTINUE-TARGET-0023",
+            Self::UndeclaredExport => "FE-STATIC-DIAG-UNDECLARED-EXPORT-0024",
         }
     }
 }
@@ -534,6 +538,41 @@ pub fn analyze_with_strict_mode(tree: &SyntaxTree, script_strict: bool) -> Stati
             &mut lexical_names,
             &mut var_names,
         );
+    }
+
+    // ExportedBindings are checked against the complete ModuleItemList.
+    // Imports and hoisted var declarations participate, ambient names do
+    // not. Read the local half of the canonical clause without allocating
+    // another name table. The parser already cooked identifier escapes.
+    if is_module && !state.export_names.is_empty() {
+        for statement in &tree.body {
+            let Statement::Export(export) = statement else {
+                continue;
+            };
+            let ExportKind::NamedClause(clause) = &export.kind else {
+                continue;
+            };
+            if clause.source().is_some() {
+                continue;
+            }
+            let Some(list) = clause
+                .canonical_head()
+                .trim()
+                .strip_prefix('{')
+                .and_then(|list| list.strip_suffix('}'))
+            else {
+                continue;
+            };
+            for name in list.split(',').filter_map(|s| s.split_whitespace().next()) {
+                if !lexical_names.contains_key(name) && !var_names.contains_key(name) {
+                    state.push_error(
+                        StaticErrorKind::UndeclaredExport,
+                        format!("exported binding '{name}' is not declared in this module"),
+                        export.span,
+                    );
+                }
+            }
+        }
     }
 
     // Second pass: detect TDZ violations in expression statements
@@ -3477,6 +3516,7 @@ mod tests {
             StaticErrorKind::DuplicateLabel,
             StaticErrorKind::UndefinedLabel,
             StaticErrorKind::InvalidContinueTarget,
+            StaticErrorKind::UndeclaredExport,
         ];
         for kind in kinds {
             let json = serde_json::to_string(&kind).expect("serialize derived Serialize");
@@ -3670,6 +3710,7 @@ mod tests {
             StaticErrorKind::DuplicateLabel,
             StaticErrorKind::UndefinedLabel,
             StaticErrorKind::InvalidContinueTarget,
+            StaticErrorKind::UndeclaredExport,
         ];
         let codes: BTreeSet<&str> = kinds.iter().map(|k| k.diagnostic_code()).collect();
         assert_eq!(codes.len(), kinds.len(), "diagnostic codes must be unique");
@@ -4729,6 +4770,7 @@ mod tests {
             StaticErrorKind::DuplicateLabel,
             StaticErrorKind::UndefinedLabel,
             StaticErrorKind::InvalidContinueTarget,
+            StaticErrorKind::UndeclaredExport,
         ];
         for kind in new_kinds {
             assert!(!kind.diagnostic_code().is_empty());
@@ -5146,9 +5188,10 @@ mod tests {
             StaticErrorKind::DuplicateLabel,
             StaticErrorKind::UndefinedLabel,
             StaticErrorKind::InvalidContinueTarget,
+            StaticErrorKind::UndeclaredExport,
         ];
         let strs: BTreeSet<String> = kinds.iter().map(|k| k.to_string()).collect();
-        assert_eq!(kinds.len(), 23);
+        assert_eq!(kinds.len(), 24);
         assert_eq!(strs.len(), kinds.len(), "Display outputs must be distinct");
     }
 
@@ -5178,6 +5221,7 @@ mod tests {
             StaticErrorKind::DuplicateLabel,
             StaticErrorKind::UndefinedLabel,
             StaticErrorKind::InvalidContinueTarget,
+            StaticErrorKind::UndeclaredExport,
         ];
         for kind in kinds {
             assert_eq!(kind.to_string(), kind.as_str());
@@ -5252,6 +5296,7 @@ mod tests {
             StaticErrorKind::DuplicateLabel,
             StaticErrorKind::UndefinedLabel,
             StaticErrorKind::InvalidContinueTarget,
+            StaticErrorKind::UndeclaredExport,
         ];
         for kind in kinds {
             assert!(
@@ -6699,6 +6744,62 @@ mod tests {
     }
 
     #[test]
+    fn named_local_exports_use_the_full_module_scope() {
+        use crate::parser::Es2020Parser;
+
+        let parse = |source: &str| {
+            crate::parser::CanonicalEs2020Parser
+                .parse(source, ParseGoal::Module)
+                .unwrap_or_else(|e| panic!("{source}: {e:?}"))
+        };
+        for source in [
+            "export {x as price}; const x = 1;",
+            "export {x as 'units, as from', x as 'left } right'}; const x = 42;",
+            "export {x as 'unit price'}; import {value as x} from './prices.mjs';",
+            "export {x}; export default function x() {}",
+            "export {x}; export default class x {}",
+            "export {x}; let {price:x}={price:1};",
+            "export {x}; if (false) { var [x] = [1]; }",
+            "export {x}; for (var x of []) {}",
+            "export {x}; for (var x in {}) {}",
+            "export {x}; try {} catch (err) { var x; }",
+            "export {x}; switch(1) { case 0: var x; }",
+            "export {x}; label: { var x; break label; }",
+            "export {x as price} from './dep.mjs';",
+            "export * as prices from './dep.mjs';",
+            "export {}; export {} from './dep.mjs';",
+            r"export {\u0078}; let x = 1;",
+        ] {
+            let result = analyze(&parse(source));
+            assert!(result.passed(), "{source}: {:?}", result.errors);
+        }
+        for source in [
+            "export {Number};",
+            "globalThis.x = 1; export {x};",
+            "export {x as price};",
+            "export {x as 'unit price'}; let price = 3;",
+            "function f(x) {} export {x};",
+            "class C { static { var x; } } export {x};",
+            "{let x;} export {x};",
+            "for (let x of []) {} export {x};",
+            "if (false) {function x(){}} export {x};",
+            "import { x as y } from './dep.mjs'; export {x};",
+            "export {x} from './dep.mjs'; export {x as price};",
+        ] {
+            let tree = parse(source);
+            let Some(Statement::Export(export)) = tree.body.last() else {
+                panic!("{source}");
+            };
+            let result = analyze(&tree);
+            let [failure] = result.errors.as_slice() else {
+                panic!("{source}: {:?}", result.errors);
+            };
+            assert_eq!(failure.kind, StaticErrorKind::UndeclaredExport, "{source}");
+            assert_eq!(failure.span, export.span);
+        }
+    }
+
+    #[test]
     fn distinct_named_exports_ok() {
         let tree = make_tree(
             ParseGoal::Module,
@@ -6711,9 +6812,13 @@ mod tests {
                     kind: ExportKind::NamedClause("{ c }".into()),
                     span: span(2),
                 }),
+                var_decl(VariableDeclarationKind::Let, "a", None, 3),
+                var_decl(VariableDeclarationKind::Let, "b", None, 4),
+                var_decl(VariableDeclarationKind::Let, "c", None, 5),
             ],
         );
         let result = analyze(&tree);
+        assert!(result.passed(), "{:?}", result.errors);
         assert!(
             !result
                 .errors
@@ -6754,6 +6859,7 @@ mod tests {
             StaticErrorKind::DuplicateLabel,
             StaticErrorKind::UndefinedLabel,
             StaticErrorKind::InvalidContinueTarget,
+            StaticErrorKind::UndeclaredExport,
         ];
         for kind in &all_kinds {
             let s = kind.as_str();

@@ -10242,6 +10242,17 @@ impl InterpreterCore {
         }
 
         match cap {
+            "builtin:StreamPreserveChunks" => {
+                if args.count != 0 {
+                    return Err(InterpreterError::TypeError {
+                        expected: "zero stream target arguments".to_string(),
+                        got: format!("{} arguments", args.count),
+                    });
+                }
+                Ok(Value::Bool(
+                    self.config.node_builtins.preserve_readable_chunks(),
+                ))
+            }
             "builtin:IsConsoleIntrinsic" => {
                 if args.count != 2 {
                     return Err(InterpreterError::TypeError {

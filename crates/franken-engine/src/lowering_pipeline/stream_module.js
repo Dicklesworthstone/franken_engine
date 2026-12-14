@@ -6,6 +6,9 @@
   // process.nextTick queue (placeholders the lowering rewrite resolves).
   const EventEmitter = __franken_stream_events;
   const StringDecoder = __franken_stream_string_decoder.StringDecoder;
+  // The same compiled factory can run under different recorded Node
+  // targets. Capture the setting when this realm initializes the module.
+  const preserveReadableChunks = __franken_stream_preserve_chunks();
   // process.nextTick's queue, through an intrinsic that is only ever called.
   function nextTick(callback, a, b, c, d) {
     const argc = arguments.length;
@@ -826,7 +829,9 @@
     if (n <= 0 || (state.length === 0 && state.ended)) return 0;
     if (state.objectMode) return 1;
     if (Number.isNaN(n)) {
-      if (state.flowing && state.length) return state.buffer.first().length;
+      if (state.length && (state.flowing || (preserveReadableChunks && !state.decoder))) {
+        return state.buffer.first().length;
+      }
       return state.length;
     }
     if (n <= state.length) return n;

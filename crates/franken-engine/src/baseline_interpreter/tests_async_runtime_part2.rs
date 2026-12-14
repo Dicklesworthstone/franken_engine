@@ -5522,6 +5522,72 @@ fn readable_enqueue_peak_is_exact_atomic_and_ifc_preserving_bd_71jw4() {
 }
 
 #[test]
+fn readable_raw_factory_selects_the_recorded_target_at_execution() {
+    let source = r#"
+        const { Readable } = require('node:stream');
+        const values = [];
+        for (const encoded of [false, true]) {
+            for (const size of [undefined, 'nan', 4]) {
+                const r = new Readable({read() {}});
+                if (encoded) r.setEncoding('utf8');
+                const a = Buffer.from('abc');
+                r.push(a);
+                r.push('def');
+                r.push(null);
+                const v = r.read(size);
+                values.push(String(v) + ':' + r.readableLength + ':' + (a === v));
+            }
+        }
+        values.join('|');
+    "#;
+    let module = lower_ir0_to_ir3(
+        &Ir0Module::from_syntax_tree(
+            crate::parser_api_stability::parse_script(source).unwrap(),
+            "stream.js",
+        ),
+        &LoweringContext::new("stream", "stream", "stream"),
+    )
+    .unwrap()
+    .ir3;
+    let joined = "abcdef:0:false|abcdef:0:false|abcd:2:false";
+    let chunks = "abc:3:true|abc:3:true|abcd:2:false";
+    // Alternate targets on exactly the same program and native factory.
+    // Cached code must never bake in the first execution's choice.
+    for (target, raw) in [
+        (NodeBuiltinTarget::Node24, joined),
+        (NodeBuiltinTarget::Node26, chunks),
+        (NodeBuiltinTarget::Node22, joined),
+    ] {
+        let execution = ExecutionConfig {
+            node_builtins: target,
+            ..ExecutionConfig::default()
+        };
+        for mut config in [
+            InterpreterConfig::deterministic_from_config(&execution),
+            InterpreterConfig::throughput_from_config(&execution),
+        ] {
+            config.granted_capabilities = [
+                RuntimeCapability::VmDispatch,
+                RuntimeCapability::HeapAllocate,
+                RuntimeCapability::Builtin,
+                RuntimeCapability::ModuleLoad,
+                RuntimeCapability::Timer,
+            ]
+            .into_iter()
+            .collect();
+            config.instruction_budget = DEFAULT_V8_BUDGET;
+            let mut core = InterpreterCore::new(config, "readable-factory");
+            let outcome = core.execute(&module).unwrap();
+            assert_eq!(
+                outcome.value,
+                Value::str(format!("{raw}|{joined}")),
+                "{target:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn readable_raw_chunk_boundaries_preserve_identity_views_and_metering() {
     let fixture = || {
         let mut core = test_interpreter();

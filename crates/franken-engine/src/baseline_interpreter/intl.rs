@@ -881,7 +881,7 @@ impl InterpreterCore {
             }
             "segment" if service == "Segmenter" => {
                 let input = arg(self, 0)?;
-                let input = self.intl_to_string(module, input)?;
+                let input = self.intl_to_js_string(module, input)?;
                 if let Some(pending) = self.take_pending_hostcall_result_label() {
                     observed = observed.join(&pending);
                 }
@@ -2917,6 +2917,17 @@ impl InterpreterCore {
         module: &Ir3Module,
         value: Value,
     ) -> Result<String, InterpreterError> {
+        self.intl_to_js_string(module, value)
+            .map(|text| text.to_string())
+    }
+
+    /// ToString without discarding unpaired UTF-16 code units. Algorithms
+    /// returning input substrings must retain this carrier through coercion.
+    fn intl_to_js_string(
+        &mut self,
+        module: &Ir3Module,
+        value: Value,
+    ) -> Result<JsString, InterpreterError> {
         let mut observed = self
             .take_pending_hostcall_result_label()
             .unwrap_or(Label::Public);
@@ -2932,10 +2943,11 @@ impl InterpreterCore {
         if observed != Label::Public {
             self.replace_pending_hostcall_result_label(Some(observed))?;
         }
-        if matches!(primitive, Value::Symbol(_)) {
-            return Err(Self::symbol_to_string_error());
+        match primitive {
+            Value::Str(text) => Ok(text),
+            Value::Symbol(_) => Err(Self::symbol_to_string_error()),
+            other => Ok(JsString::from(self.value_to_string(&other))),
         }
-        Ok(self.value_to_string(&primitive))
     }
 }
 

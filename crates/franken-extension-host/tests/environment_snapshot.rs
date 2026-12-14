@@ -231,11 +231,8 @@ fn environment_snapshot_preserves_network_scope_through_clones_and_nested_wrappe
                 Err(HostIoError::Denied { .. })
             ));
             assert!(matches!(
-                provider.perform_controlled(
-                    request,
-                    &granted,
-                    Arc::new(UnrestrictedHostIoControl),
-                ),
+                provider
+                    .perform_controlled(request, &granted, Arc::new(UnrestrictedHostIoControl),),
                 Err(HostIoError::Denied { .. })
             ));
         }
@@ -288,8 +285,7 @@ fn environment_snapshot_revocation_interrupts_real_io_without_revoking_another_s
             .with_network_timeout(Duration::from_secs(10))
             .unwrap();
         let provider =
-            EnvironmentSnapshotHostIo::with_provider(Default::default(), Arc::new(native))
-                .unwrap();
+            EnvironmentSnapshotHostIo::with_provider(Default::default(), Arc::new(native)).unwrap();
         let scope = provider.network_revocation().expect("live network scope");
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();

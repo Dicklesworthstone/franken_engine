@@ -59,3 +59,69 @@ console.log('a\u{1F44D}\u{1F3FD}b\u{1F600}'.replace(/\p{RGI_Emoji}/gv, '[E]'), [
         ]
     );
 }
+
+#[test]
+fn intl_segmenter_preserves_lone_surrogates_through_public_dispatch() {
+    // Exact code-unit output captured from the independent V8 Intl
+    // implementation; this exercises guest coercion and the real VM path.
+    let source = r#"const units = (text) => {
+  const result = [];
+  for (let i = 0; i < text.length; i++) result.push(text.charCodeAt(i).toString(16));
+  return result.join(',');
+};
+const input = '\ud800A\udc00\u{1f600}\ud800\u0301. B';
+for (const granularity of ['grapheme', 'word', 'sentence']) {
+  const segments = new Intl.Segmenter('en', { granularity }).segment(input);
+  console.log(granularity, [...segments].map(record =>
+    record.index + ':' + units(record.segment) + ':' + (record.input === input) +
+    ':' + (record.isWordLike === undefined ? '-' : record.isWordLike)).join('|'));
+  const indices = [];
+  for (let i = 0; i <= input.length; i++) {
+    const record = segments.containing(i);
+    indices.push(record === undefined ? '-' : record.index + ':' + units(record.segment));
+  }
+  console.log(indices.join('|'), segments.containing(-1));
+}
+const loneCases = ['\ud800', '\udc00', '\ud800\ud800', '\udc00\ud800', '\ud800\udc00'];
+for (const text of loneCases) {
+  console.log(units(text), [...new Intl.Segmenter().segment(text)]
+    .map(record => units(record.segment) + '@' + record.index).join('|'));
+}
+let coercions = 0;
+const converted = new Intl.Segmenter().segment({
+  [Symbol.toPrimitive](hint) {
+    coercions++;
+    if (hint !== 'string') throw new Error('wrong hint');
+    return '\udc00';
+  }
+});
+console.log(coercions, units(converted.containing().input), units([...converted][0].segment));
+try { new Intl.Segmenter().segment(Symbol('refuse')); } catch (error) {
+  console.log(error.constructor.name);
+}"#;
+    let lines: Vec<String> = HybridRouter::default()
+        .eval(source)
+        .unwrap_or_else(|error| panic!("evaluation failed: {error}"))
+        .console_output
+        .into_iter()
+        .map(|entry| entry.message)
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            r#"grapheme 0:d800:true:-|1:41:true:-|2:dc00:true:-|3:d83d,de00:true:-|5:d800,301:true:-|7:2e:true:-|8:20:true:-|9:42:true:-"#,
+            r#"0:d800|1:41|2:dc00|3:d83d,de00|3:d83d,de00|5:d800,301|5:d800,301|7:2e|8:20|9:42|- undefined"#,
+            r#"word 0:d800:true:false|1:41:true:true|2:dc00:true:false|3:d83d,de00:true:false|5:d800,301:true:false|7:2e:true:false|8:20:true:false|9:42:true:true"#,
+            r#"0:d800|1:41|2:dc00|3:d83d,de00|3:d83d,de00|5:d800,301|5:d800,301|7:2e|8:20|9:42|- undefined"#,
+            r#"sentence 0:d800,41,dc00,d83d,de00,d800,301,2e,20:true:-|9:42:true:-"#,
+            r#"0:d800,41,dc00,d83d,de00,d800,301,2e,20|0:d800,41,dc00,d83d,de00,d800,301,2e,20|0:d800,41,dc00,d83d,de00,d800,301,2e,20|0:d800,41,dc00,d83d,de00,d800,301,2e,20|0:d800,41,dc00,d83d,de00,d800,301,2e,20|0:d800,41,dc00,d83d,de00,d800,301,2e,20|0:d800,41,dc00,d83d,de00,d800,301,2e,20|0:d800,41,dc00,d83d,de00,d800,301,2e,20|0:d800,41,dc00,d83d,de00,d800,301,2e,20|9:42|- undefined"#,
+            r#"d800 d800@0"#,
+            r#"dc00 dc00@0"#,
+            r#"d800,d800 d800@0|d800@1"#,
+            r#"dc00,d800 dc00@0|d800@1"#,
+            r#"d800,dc00 d800,dc00@0"#,
+            r#"1 dc00 dc00"#,
+            r#"TypeError"#,
+        ]
+    );
+}

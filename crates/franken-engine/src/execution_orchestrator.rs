@@ -9235,7 +9235,9 @@ mod tests {
                 Arc::clone(&gate),
                 1,
             );
-            let scope = wrapped.network_revocation().expect("installed network scope");
+            let scope = wrapped
+                .network_revocation()
+                .expect("installed network scope");
             assert!(scope.same_scope(&original_scope));
             scope.revoke();
             assert!(original_scope.is_revoked());

@@ -12,8 +12,9 @@
 //! (Han, Hiragana, Katakana, Thai, Lao, Khmer, Myanmar) is refused with a
 //! TypeError instead of answering differently from Node. No-claim: no
 //! locale tailoring; `isWordLike` is "the segment has a letter or digit";
-//! methods remain bound own properties rather than prototype methods;
-//! a lone surrogate in the input is read as U+FFFD.
+//! methods remain bound own properties rather than prototype methods.
+//! Boundary detection uses the scalar projection, but input and segment
+//! records retain the original UTF-16, including every unpaired surrogate.
 //!
 //! Canonical data and iterator cursors are private heap objects reached
 //! through builtin bound-object edges, which the collector traces. Neither
@@ -75,7 +76,7 @@ impl InterpreterCore {
     pub(super) fn intl_segment(
         &mut self,
         resolved: ObjectId,
-        input: String,
+        input: JsString,
     ) -> Result<Value, InterpreterError> {
         let mut observed = self
             .take_pending_hostcall_result_label()
@@ -96,7 +97,7 @@ impl InterpreterCore {
         };
         // Keep the input admission limit. Actual rows are additionally charged
         // through normal property writes, including every numeric key and value.
-        let code_units = u64::try_from(input.encode_utf16().count()).unwrap_or(u64::MAX);
+        let code_units = u64::try_from(input.utf16_len()).unwrap_or(u64::MAX);
         let transient = code_units.saturating_mul(SEGMENT_NATIVE_BYTES_PER_CODE_UNIT);
         let requested = self.estimated_memory_bytes.saturating_add(transient);
         if self.memory_request_exceeds_budget(requested, self.config.max_total_memory_bytes) {
@@ -113,21 +114,23 @@ impl InterpreterCore {
         {
             return Err(Self::intl_segmenter_refusal(script));
         }
-        let input = JsString::from(input);
-        let text = input
-            .as_str()
-            .expect("Intl.Segmenter input originates from a Rust String");
+        // UAX #29 gives unpaired surrogates and U+FFFD the same Other break
+        // properties for all three granularities. The projection replaces
+        // each unpaired surrogate with one BMP scalar, so UTF-16 boundaries
+        // remain exact. Only boundary detection may use this lossy view;
+        // returned text is sliced from the original carrier below.
+        let text = input.as_utf8_projection();
         // Non-enumerable properties on the public object are not internal
         // slots: guests can still read and overwrite them. Only bound native
         // methods retain this private, null-prototype storage object.
         let storage = self.alloc_object_with_prototype(None)?;
         self.set_object_property(storage, "__input".to_string(), Value::Str(input.clone()))?;
         let count = match granularity.as_str() {
-            "word" => self.segment_store_pieces(storage, text.split_word_bounds(), true)?,
+            "word" => self.segment_store_pieces(storage, &input, text.split_word_bounds(), true)?,
             "sentence" => {
-                self.segment_store_pieces(storage, text.split_sentence_bounds(), false)?
+                self.segment_store_pieces(storage, &input, text.split_sentence_bounds(), false)?
             }
-            _ => self.segment_store_pieces(storage, text.graphemes(true), false)?,
+            _ => self.segment_store_pieces(storage, &input, text.graphemes(true), false)?,
         };
         let count = i64::try_from(count).map_err(|_| Self::segment_state_error())?;
         // Publish the row count only after every row was successfully charged.
@@ -502,6 +505,7 @@ impl InterpreterCore {
     fn segment_store_pieces<'a>(
         &mut self,
         storage: ObjectId,
+        input: &JsString,
         mut pieces: impl Iterator<Item = &'a str>,
         word_granularity: bool,
     ) -> Result<usize, InterpreterError> {
@@ -516,9 +520,34 @@ impl InterpreterCore {
             }
             let slots = Self::segment_row_slots(count)?;
             let start = i64::try_from(index).map_err(|_| Self::segment_state_error())?;
-            let temporary = Self::estimate_string_bytes(piece);
+            // Exact-unit backing has constant-time UTF-16 offsets. Reuse the
+            // old direct slice path for well-formed inputs; malformed inputs
+            // copy only this piece's original units, never its lossy text.
+            let exact_end = if input.is_well_formed() {
+                None
+            } else {
+                let end = index
+                    .checked_add(piece.encode_utf16().count())
+                    .filter(|end| *end <= input.utf16_len())
+                    .ok_or_else(Self::segment_state_error)?;
+                Some(end)
+            };
+            let temporary = if let Some(end) = exact_end {
+                // from_code_units may retain both projection and exact-unit
+                // buffers, and transiently own a String while building its
+                // Arc. Admit those copies before materializing the slice.
+                Self::estimate_string_bytes(piece)
+                    .saturating_mul(2)
+                    .saturating_add(MEMORY_ESTIMATE_STRING_BASE_BYTES)
+                    .saturating_add(((end - index) as u64).saturating_mul(2))
+            } else {
+                Self::estimate_string_bytes(piece)
+            };
             self.json_reserve_temporary(temporary)?;
-            let text = JsString::from(piece);
+            let text = match exact_end {
+                Some(end) => input.utf16_slice(index, end),
+                None => JsString::from(piece),
+            };
             let length = text.utf16_len();
             let stored = self.set_object_property(storage, slots[0].to_string(), Value::Str(text));
             self.json_release_temporary(temporary);
@@ -623,7 +652,7 @@ mod tests {
             .alloc_object_with_properties(&[("granularity", Value::str(granularity))])
             .expect("resolved options");
         let segments = object(
-            core.intl_segment(resolved, text.to_string())
+            core.intl_segment(resolved, JsString::from(text))
                 .expect("segments"),
         );
         (segments, bound(core, segments, "containing"))
@@ -736,9 +765,9 @@ mod tests {
             let mut core = InterpreterCore::new(test_config(), "segment-stream");
             let storage = core.alloc_object_with_prototype(None).unwrap();
             let count = if word_granularity {
-                core.segment_store_pieces(storage, text.split_word_bounds(), true)
+                core.segment_store_pieces(storage, &input, text.split_word_bounds(), true)
             } else {
-                core.segment_store_pieces(storage, text.graphemes(true), false)
+                core.segment_store_pieces(storage, &input, text.graphemes(true), false)
             }
             .expect("stream rows");
             core.set_object_property(storage, "__count".to_string(), Value::Int(count as i64))
@@ -760,7 +789,7 @@ mod tests {
         let mut core = InterpreterCore::new(test_config(), "sentence-stream");
         let storage = core.alloc_object_with_prototype(None).unwrap();
         let count = core
-            .segment_store_pieces(storage, text.split_sentence_bounds(), false)
+            .segment_store_pieces(storage, &input, text.split_sentence_bounds(), false)
             .expect("stream sentence");
         assert_eq!(count, 1);
         core.set_object_property(storage, "__count".to_string(), Value::Int(count as i64))
@@ -787,7 +816,12 @@ mod tests {
         let before_bytes = core.estimated_memory_bytes;
         for word_granularity in [false, true] {
             let count = core
-                .segment_store_pieces(storage, std::iter::empty::<&str>(), word_granularity)
+                .segment_store_pieces(
+                    storage,
+                    &JsString::empty(),
+                    std::iter::empty::<&str>(),
+                    word_granularity,
+                )
                 .expect("empty stream");
             assert_eq!(count, 0);
             assert_eq!(core.heap.len(), before);
@@ -1144,7 +1178,7 @@ console.log(s.containing(3).segment, [...s].map(v => v.segment).join('|'));
         let before_bytes = core.estimated_memory_bytes;
         core.config.max_total_memory_bytes =
             before_bytes + input.len() as u64 * SEGMENT_NATIVE_BYTES_PER_CODE_UNIT - 1;
-        assert!(core.intl_segment(resolved, input).is_err());
+        assert!(core.intl_segment(resolved, input.into()).is_err());
         assert_eq!(core.heap.len(), before_heap);
         assert_eq!(core.estimated_memory_bytes, before_bytes);
     }
@@ -1192,7 +1226,7 @@ console.log(Object.keys(words.containing(2)).join(','), words.containing(2).isWo
                 .alloc_object_with_properties(&[("granularity", Value::str(granularity))])
                 .unwrap();
             let before = core.heap.len();
-            let segments = object(core.intl_segment(resolved, text).unwrap());
+            let segments = object(core.intl_segment(resolved, text.into()).unwrap());
             let storage = bound(&core, segments, "containing");
             let (input, count) = core.segment_storage_info(storage).unwrap();
             assert!(count > 1000);
@@ -1223,7 +1257,10 @@ console.log(Object.keys(words.containing(2)).join(','), words.containing(2).isWo
         core.config.instruction_budget = 0;
         let before_heap = core.heap.len();
         let before_bytes = core.estimated_memory_bytes;
-        assert!(core.intl_segment(resolved, "x".repeat(1024)).is_err());
+        assert!(
+            core.intl_segment(resolved, "x".repeat(1024).into())
+                .is_err()
+        );
         assert_eq!(core.heap.len(), before_heap);
         assert_eq!(core.estimated_memory_bytes, before_bytes);
     }
@@ -1240,7 +1277,10 @@ console.log(Object.keys(words.containing(2)).join(','), words.containing(2).isWo
         });
         let before_heap = core.heap.len();
         let before_bytes = core.estimated_memory_bytes;
-        assert!(core.segment_store_pieces(storage, pieces, false).is_err());
+        assert!(
+            core.segment_store_pieces(storage, &JsString::from("x"), pieces, false)
+                .is_err()
+        );
         assert_eq!(pulled.get(), 0);
         assert_eq!(core.heap.len(), before_heap);
         assert_eq!(core.estimated_memory_bytes, before_bytes);
@@ -1259,13 +1299,160 @@ console.log(Object.keys(words.containing(2)).join(','), words.containing(2).isWo
         // Admit the text reservation, but not its first charged property.
         core.config.max_total_memory_bytes = before + prior_temporary + temporary + 1;
         assert!(
-            core.segment_store_pieces(storage, std::iter::once(piece.as_str()), false)
-                .is_err()
+            core.segment_store_pieces(
+                storage,
+                &JsString::from(piece.as_str()),
+                std::iter::once(piece.as_str()),
+                false,
+            )
+            .is_err()
         );
         assert_eq!(core.estimated_memory_bytes, before);
         assert_eq!(core.json_parse_temporary_bytes, prior_temporary);
         assert!(core.heap[storage.0 as usize].properties.is_empty());
         assert!(core.segment_data_at(storage, 0).is_err());
+        core.json_release_temporary(37);
+    }
+
+    #[test]
+    fn exact_utf16_segments_and_containing_preserve_original_code_units() {
+        // Boundaries independently captured from Intl.Segmenter for all
+        // granularities: lone high/low units, an astral pair, a combining
+        // mark after a lone high unit, punctuation and a sentence boundary.
+        let units = [
+            0xd800, 0x0041, 0xdc00, 0xd83d, 0xde00, 0xd800, 0x0301, 0x002e, 0x0020, 0x0042,
+        ];
+        let input = JsString::from_code_units(&units);
+        assert!(!input.is_well_formed());
+        for granularity in ["grapheme", "word", "sentence"] {
+            let mut core = InterpreterCore::new(test_config(), "segment-exact-utf16");
+            let resolved = core
+                .alloc_object_with_properties(&[("granularity", Value::str(granularity))])
+                .unwrap();
+            let segments = object(core.intl_segment(resolved, input.clone()).unwrap());
+            let storage = bound(&core, segments, "containing");
+            let (stored_input, count) = core.segment_storage_info(storage).unwrap();
+            assert_eq!(stored_input.code_units_vec(), units);
+            let boundaries: &[usize] = if granularity == "sentence" {
+                &[0, 9, 10]
+            } else {
+                &[0, 1, 2, 3, 5, 7, 8, 9, 10]
+            };
+            assert_eq!(count, boundaries.len() - 1);
+            for (slot, endpoints) in boundaries.windows(2).enumerate() {
+                let start = endpoints[0];
+                let end = endpoints[1];
+                let canonical = core.segment_data_at(storage, slot).unwrap();
+                assert_eq!(canonical.0.code_units_vec(), units[start..end]);
+                assert_eq!(canonical.1, start);
+                assert_eq!(
+                    canonical.2,
+                    (granularity == "word").then_some(matches!(start, 1 | 9))
+                );
+                for position in start..end {
+                    let record = object(
+                        core.segment_containing(storage, &stored_input, count, position)
+                            .unwrap(),
+                    );
+                    assert_eq!(
+                        string_property(&core, record, "segment").code_units_vec(),
+                        units[start..end]
+                    );
+                    assert_eq!(
+                        string_property(&core, record, "input").code_units_vec(),
+                        units
+                    );
+                    assert_eq!(
+                        core.heap[record.0 as usize].properties.get("index"),
+                        Some(&Value::Int(start as i64))
+                    );
+                }
+            }
+            assert_eq!(
+                core.segment_containing(storage, &stored_input, count, units.len())
+                    .unwrap(),
+                Value::Undefined
+            );
+        }
+    }
+
+    #[test]
+    fn exact_utf16_segment_state_keeps_provenance_and_survives_collection() {
+        let mut core = InterpreterCore::new(test_config(), "segment-exact-gc-ifc");
+        let input = JsString::from_code_units(&[0xd800, 0x0301, 0xdc00]);
+        let resolved = core
+            .alloc_object_with_properties(&[("granularity", Value::str("grapheme"))])
+            .unwrap();
+        core.replace_pending_hostcall_result_label(Some(Label::Secret))
+            .unwrap();
+        let segments = object(core.intl_segment(resolved, input.clone()).unwrap());
+        assert_eq!(
+            core.take_pending_hostcall_result_label(),
+            Some(Label::Secret)
+        );
+        let storage = bound(&core, segments, "containing");
+        core.seed_register(0, Value::Object(segments)).unwrap();
+        collect_at_safe_point(&mut core, "collect exact Segments");
+        assert_eq!(
+            core.object_mutation_labels.get(&storage),
+            Some(&Label::Secret)
+        );
+        let iterator = object(core.segment_iterator(storage).unwrap());
+        let state = bound(&core, iterator, "next");
+        core.seed_register(0, Value::Object(iterator)).unwrap();
+        collect_at_safe_point(&mut core, "collect exact iterator");
+        let record = delivered(&mut core, state).unwrap();
+        assert_eq!(
+            string_property(&core, record, "segment").code_units_vec(),
+            [0xd800, 0x0301]
+        );
+        assert_eq!(string_property(&core, record, "input"), &input);
+        for name in ["segment", "index", "input"] {
+            assert_eq!(core.own_property_label(record, name), Label::Secret);
+        }
+        assert_eq!(
+            core.take_pending_hostcall_result_label(),
+            Some(Label::Secret)
+        );
+        let last = delivered(&mut core, state).unwrap();
+        assert_eq!(
+            string_property(&core, last, "segment").code_units_vec(),
+            [0xdc00]
+        );
+        assert!(delivered(&mut core, state).is_none());
+    }
+
+    #[test]
+    fn exact_utf16_segment_admission_preserves_budget_and_outer_scratch() {
+        let input = JsString::from_code_units(&[0xd800; 128]);
+        let mut core = InterpreterCore::new(test_config(), "segment-exact-admission");
+        let resolved = core.alloc_object_with_prototype(None).unwrap();
+        let before_heap = core.heap.len();
+        let before_bytes = core.estimated_memory_bytes;
+        core.config.max_total_memory_bytes =
+            before_bytes + input.utf16_len() as u64 * SEGMENT_NATIVE_BYTES_PER_CODE_UNIT - 1;
+        assert!(core.intl_segment(resolved, input.clone()).is_err());
+        assert_eq!(core.heap.len(), before_heap);
+        assert_eq!(core.estimated_memory_bytes, before_bytes);
+
+        let mut core = InterpreterCore::new(test_config(), "segment-exact-row");
+        let storage = core.alloc_object_with_prototype(None).unwrap();
+        core.json_reserve_temporary(37).unwrap();
+        let before_bytes = core.estimated_memory_bytes;
+        let before_temporary = core.json_parse_temporary_bytes;
+        let projection = input.as_utf8_projection();
+        // A projection-only reservation cannot admit the exact-unit copy.
+        core.config.max_total_memory_bytes = before_bytes
+            + before_temporary
+            + InterpreterCore::estimate_string_bytes(projection)
+            + 1;
+        assert!(
+            core.segment_store_pieces(storage, &input, std::iter::once(projection), false)
+                .is_err()
+        );
+        assert!(core.heap[storage.0 as usize].properties.is_empty());
+        assert_eq!(core.estimated_memory_bytes, before_bytes);
+        assert_eq!(core.json_parse_temporary_bytes, before_temporary);
         core.json_release_temporary(37);
     }
 

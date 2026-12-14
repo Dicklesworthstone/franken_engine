@@ -13,6 +13,55 @@
 use frankenengine_engine::HybridRouter;
 
 #[test]
+fn class_set_early_errors_and_escapes_use_the_same_grammar_as_the_matchers() {
+    let source = r#"
+let bad = 0;
+for (const p of [
+    "[^\\q{ab}--\\q{ab}]", "[^\\q{ab}&&\\q{cd}]", "[^\\q{|a}]",
+    "[[^\\q{ab}]&&a]", "[^\\p{RGI_Emoji}--\\p{RGI_Emoji}]",
+    "[a--b&&c]", "[ab--cd]", "[a&&b-z]", "[\\q{!!}]", "[\\q{\\d}]"
+]) {
+    try { new RegExp(p, "v"); }
+    catch (e) { if (e instanceof SyntaxError) ++bad; else throw e; }
+}
+console.log(bad);
+const cases = [
+    "[^a--\\p{RGI_Emoji}]", "[^\\p{RGI_Emoji}&&\\p{Emoji}]",
+    "[^\\q{aa}&&a]", "[^\\q{\\u{1F600}}]", "[^\\q{\\uD83D\\uDE00}]",
+    "[\\q{\\}|\\{|\\||a\\u{7d}}]"
+];
+for (const p of cases) {
+    const r = new RegExp("^" + p + "$", "v");
+    console.log(["a","😀","{","}","|","a}"].map(s=>r.test(s)?1:0).join(""));
+}
+console.log(/^\u{0000000001f604}$/u.test("😄"), /(?=[\u{0000000061}-b])a/v.test("a"));
+console.log(/^[\q{\u{000000000001f604}|a}]$/v.test("😄"), /[\q{a\|b|\u{000007d}}]/v.test("a|b"));
+"#;
+    let outcome = HybridRouter::default()
+        .eval(source)
+        .expect("valid v classes and caught early errors");
+    let lines: Vec<&str> = outcome
+        .console_output
+        .iter()
+        .map(|line| line.message.as_str())
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "10",
+            "011110",
+            "101110",
+            "111110",
+            "101110",
+            "101110",
+            "001111",
+            "true true",
+            "true true"
+        ]
+    );
+}
+
+#[test]
 fn emoji_string_properties_are_exact_in_atoms_and_class_operations() {
     let source = r#"
 const u = String.fromCodePoint;

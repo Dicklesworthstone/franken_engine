@@ -48,7 +48,7 @@ use super::regexp_input::{
     RegExpInput, decode_wtf8_code_point, encode_code_unit, next_code_point_byte_offset,
 };
 use super::regexp_syntax::{
-    Families, GroupModifiers, UnicodeProperty, VmClassSet, parse_group_modifiers,
+    Families, GroupModifiers, UnicodeProperty, VmClassSet, hex_value, parse_group_modifiers,
     unicode_case_equivalents,
 };
 
@@ -1772,17 +1772,6 @@ impl Parser {
 
 fn char_from(value: u32) -> char {
     char::from_u32(value).unwrap_or('\u{FFFD}')
-}
-
-/// `count` hex digits at `index`.
-fn hex_value(chars: &[char], index: usize, count: usize) -> Option<u32> {
-    let digits = chars.get(index..index + count)?;
-    if count == 0 || count > 6 || !digits.iter().all(char::is_ascii_hexdigit) {
-        return None;
-    }
-    u32::from_str_radix(&digits.iter().collect::<String>(), 16)
-        .ok()
-        .filter(|&value| value <= 0x10_FFFF)
 }
 
 /// Capturing groups in a pattern, and whether any is named.

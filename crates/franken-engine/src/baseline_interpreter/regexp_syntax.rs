@@ -309,6 +309,21 @@ struct Translator {
 }
 
 impl Translator {
+    fn for_unicode_set(chars: Vec<char>, ignore_case: bool) -> Self {
+        Self {
+            chars,
+            index: 0,
+            out: String::new(),
+            unicode: true,
+            unicode_sets: true,
+            dot_all: false,
+            ignore_case,
+            property_classes: Default::default(),
+            named_groups: false,
+            wtf8: true,
+        }
+    }
+
     fn peek(&self, offset: usize) -> Option<char> {
         self.chars.get(self.index + offset).copied()
     }
@@ -1358,15 +1373,18 @@ fn push_identity_escape(out: &mut String, escaped: char) {
     }
 }
 
-/// `count` hex digits at `index`.
-fn hex_value(chars: &[char], index: usize, count: usize) -> Option<u32> {
+/// Fixed-width and braced escapes share the same code point limit.
+/// A braced escape may have arbitrarily many leading zeroes.
+pub(super) fn hex_value(chars: &[char], index: usize, count: usize) -> Option<u32> {
     let digits = chars.get(index..index + count)?;
-    if count == 0 || count > 6 || !digits.iter().all(char::is_ascii_hexdigit) {
+    if digits.is_empty() {
         return None;
     }
-    u32::from_str_radix(&digits.iter().collect::<String>(), 16)
-        .ok()
-        .filter(|&value| value <= 0x10FFFF)
+    digits.iter().try_fold(0u32, |value, c| {
+        // The previous prefix is at most 0x10_FFFF, so the shift fits.
+        let value = (value << 4) | c.to_digit(16)?;
+        (value <= 0x10_FFFF).then_some(value)
+    })
 }
 
 fn is_in(unit: u32, (first, last): (u32, u32)) -> bool {
@@ -2363,14 +2381,9 @@ fn unicode_escape(
         },
         'u' if chars.get(next) == Some(&'{') => {
             let close = closing(next, '}').ok_or("Invalid Unicode escape")?;
-            let body: String = chars[next + 1..close].iter().collect();
-            let code_point = (!body.is_empty() && body.chars().all(|c| c.is_ascii_hexdigit()))
-                .then(|| u32::from_str_radix(&body, 16).ok())
-                .flatten();
-            match code_point {
-                Some(value) if value <= 0x10_FFFF => Ok(close + 1),
-                _ => Err("Invalid Unicode escape"),
-            }
+            hex_value(chars, next + 1, close - next - 1)
+                .map(|_| close + 1)
+                .ok_or("Invalid Unicode escape")
         }
         'u' if hex(next, 4) => Ok(next + 4),
         'u' => Err("Invalid Unicode escape"),
@@ -2397,100 +2410,187 @@ fn unicode_escape(
     }
 }
 
-/// The early error of a class under the `v` flag (ES2024 22.2.1): an
-/// unescaped ClassSetSyntaxCharacter (`(`, `)`, `{`, `}`, `/`, `|`, or a
-/// `-` that starts a class or ends one and is no `--`), a
-/// ClassSetReservedDoublePunctuator (`!!`, `##`, `^^`, ...), or an `&&`
-/// with no operand on one side. `regex` reads these as literal characters,
-/// so `/[(]/v` and `/[!!]/v` compiled (bd-9vouw.400). Only the caller's
-/// `v` patterns reach here; `None` when every class is well formed.
+/// Validate before either matcher simplifies the operands. MayContainStrings
+/// depends on the grammar even when the resulting set would be empty.
 pub(super) fn unicode_sets_class_error(pattern: &str) -> Option<&'static str> {
-    const INVALID_CHARACTER: &str = "Invalid character in character class";
-    const INVALID_OPERATION: &str = "Invalid set operation in character class";
-    const UNTERMINATED: &str = "Unterminated character class";
-    const DOUBLE_PUNCTUATORS: &str = "&!#$%*+,.:;<=>?@^`~";
-    let chars: Vec<char> = pattern.chars().collect();
-    let mut index = 0;
-    while let Some(&c) = chars.get(index) {
+    if !pattern.as_bytes().contains(&b'[') {
+        return None;
+    }
+    let mut parser = Translator::for_unicode_set(pattern.chars().collect(), false);
+    while let Some(c) = parser.peek(0) {
         match c {
-            '\\' => {
-                index += 2;
-                continue;
+            '\\' => parser.index += 2,
+            '[' => {
+                if let Err(message) = parser.check_class_set() {
+                    return Some(message);
+                }
             }
-            '[' => {}
-            _ => {
-                index += 1;
-                continue;
-            }
+            _ => parser.index += 1,
         }
-        let mut depth = 0usize;
-        // Just after a class's `[` (or `[^`): nothing to operate on yet.
-        let mut fresh = false;
+    }
+    None
+}
+
+const INVALID_SET_CHARACTER: &str = "Invalid character in character class";
+const INVALID_SET_OPERATION: &str = "Invalid set operation in character class";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SetForm {
+    Empty,
+    Single,
+    Union,
+    Intersection,
+    Subtraction,
+}
+
+struct CheckedSet {
+    form: SetForm,
+    negated: bool,
+    strings: bool,
+}
+
+impl CheckedSet {
+    fn add(&mut self, strings: bool) {
+        match self.form {
+            SetForm::Empty => {
+                self.form = SetForm::Single;
+                self.strings = strings;
+            }
+            SetForm::Single | SetForm::Union => {
+                self.form = SetForm::Union;
+                self.strings |= strings;
+            }
+            SetForm::Intersection => self.strings &= strings,
+            // Only the left operand can contribute strings.
+            SetForm::Subtraction => {}
+        }
+    }
+}
+
+impl Translator {
+    fn start_checked_set(&mut self) -> CheckedSet {
+        self.index += 1;
+        let negated = self.peek(0) == Some('^');
+        self.index += usize::from(negated);
+        CheckedSet {
+            form: SetForm::Empty,
+            negated,
+            strings: false,
+        }
+    }
+
+    /// One frame per bracket pair keeps the native stack bounded. A range
+    /// makes the expression a union, even if it is the only term.
+    fn check_class_set(&mut self) -> Result<(), &'static str> {
+        let mut parents: Vec<CheckedSet> = Vec::new();
+        let mut set = self.start_checked_set();
         loop {
-            let Some(&c) = chars.get(index) else {
-                return Some(UNTERMINATED);
-            };
-            let next = chars.get(index + 1).copied();
-            match c {
-                '\\' => {
-                    let braced = matches!(next, Some('p' | 'P' | 'q' | 'u'))
-                        && chars.get(index + 2) == Some(&'{');
-                    if braced {
-                        let Some(close) = chars[index + 3..].iter().position(|&ch| ch == '}')
-                        else {
-                            return Some(UNTERMINATED);
-                        };
-                        index += close + 4;
-                    } else {
-                        index += 2;
+            if self.peek(0).ok_or("Unterminated character class")? == ']' {
+                self.index += 1;
+                if set.negated && set.strings {
+                    return Err("Negated character class may contain strings");
+                }
+                let Some(mut parent) = parents.pop() else {
+                    return Ok(());
+                };
+                parent.add(set.strings);
+                set = parent;
+                continue;
+            }
+            if set.form != SetForm::Empty {
+                let op = match (self.peek(0), self.peek(1)) {
+                    (Some('&'), Some('&')) if self.peek(2) == Some('&') => {
+                        return Err(INVALID_SET_OPERATION);
                     }
-                    fresh = false;
+                    (Some('&'), Some('&')) => SetForm::Intersection,
+                    (Some('-'), Some('-')) => SetForm::Subtraction,
+                    _ => SetForm::Union,
+                };
+                if set.form != SetForm::Single && set.form != op {
+                    return Err(INVALID_SET_OPERATION);
                 }
-                '[' => {
-                    depth += 1;
-                    index += 1;
-                    if chars.get(index) == Some(&'^') {
-                        index += 1;
+                if op != SetForm::Union {
+                    set.form = op;
+                    self.index += 2;
+                }
+            }
+            match (self.peek(0), self.peek(1)) {
+                (Some('['), _) => {
+                    parents.push(set);
+                    set = self.start_checked_set();
+                }
+                (Some('\\'), Some('q')) if self.peek(2) == Some('{') => {
+                    set.add(self.check_class_strings()?);
+                }
+                (Some('\\'), Some(escape @ ('p' | 'P'))) => {
+                    let end = unicode_escape(&self.chars, self.index, true, 0)?;
+                    let body: String = self.chars[self.index + 3..end - 1].iter().collect();
+                    let strings = Families::named(&body).is_some();
+                    if strings && escape == 'P' {
+                        return Err("Invalid property name");
                     }
-                    fresh = true;
+                    set.add(strings);
+                    self.index = end;
                 }
-                ']' => {
-                    depth -= 1;
-                    index += 1;
-                    fresh = false;
-                    if depth == 0 {
-                        break;
-                    }
-                }
-                '(' | ')' | '{' | '}' | '/' | '|' => return Some(INVALID_CHARACTER),
-                '-' if next == Some('-') => {
-                    index += 2;
-                    fresh = false;
-                }
-                '-' => {
-                    if fresh || next == Some(']') {
-                        return Some(INVALID_CHARACTER);
-                    }
-                    index += 1;
-                }
-                '&' if next == Some('&') => {
-                    if fresh || matches!(chars.get(index + 2), Some('&' | ']') | None) {
-                        return Some(INVALID_OPERATION);
-                    }
-                    index += 2;
-                    fresh = false;
-                }
-                _ if next == Some(c) && DOUBLE_PUNCTUATORS.contains(c) => {
-                    return Some(INVALID_OPERATION);
+                (Some('\\'), Some(escape)) if class_escape_body(escape).is_some() => {
+                    self.index += 2;
+                    set.add(false);
                 }
                 _ => {
-                    index += 1;
-                    fresh = false;
+                    let first = self.checked_set_character()?;
+                    set.add(false);
+                    if self.peek(0) == Some('-') && self.peek(1) != Some('-') {
+                        if matches!(set.form, SetForm::Intersection | SetForm::Subtraction) {
+                            return Err(INVALID_SET_OPERATION);
+                        }
+                        self.index += 1;
+                        if self.checked_set_character()? < first {
+                            return Err("Range out of order in character class");
+                        }
+                        set.form = SetForm::Union;
+                    }
                 }
             }
         }
     }
-    None
+
+    /// Each alternative must contain exactly one ClassSetCharacter to be
+    /// safe under negation. An empty alternative counts as a string.
+    fn check_class_strings(&mut self) -> Result<bool, &'static str> {
+        self.index += 3;
+        let mut length = 0usize;
+        let mut strings = false;
+        loop {
+            match self.peek(0) {
+                Some(c @ ('|' | '}')) => {
+                    self.index += 1;
+                    strings |= length != 1;
+                    if c == '}' {
+                        return Ok(strings);
+                    }
+                    length = 0;
+                }
+                _ => {
+                    self.checked_set_character()?;
+                    length += 1;
+                }
+            }
+        }
+    }
+
+    fn checked_set_character(&mut self) -> Result<u32, &'static str> {
+        const RESERVED: &str = "&!#%,:;<=>@`~";
+        const DOUBLE: &str = "&!#$%*+,.:;<=>?@^`~";
+        let c = self.peek(0).ok_or("Unterminated character class")?;
+        if c == '\\' {
+            if !self.peek(1).is_some_and(|escape| RESERVED.contains(escape)) {
+                unicode_escape(&self.chars, self.index, true, 0)?;
+            }
+        } else if self.peek(1) == Some(c) && DOUBLE.contains(c) {
+            return Err(INVALID_SET_OPERATION);
+        }
+        self.class_set_character().ok_or(INVALID_SET_CHARACTER)
+    }
 }
 
 /// An omitted flag inherits the enclosing mode. A flag after the minus
@@ -2629,18 +2729,7 @@ impl VmClassSet {
         {
             return Ok(None);
         }
-        let mut translator = Translator {
-            chars: input.to_vec(),
-            index: 0,
-            out: String::new(),
-            unicode: true,
-            unicode_sets: true,
-            dot_all: false,
-            ignore_case,
-            property_classes: Default::default(),
-            named_groups: false,
-            wtf8: true,
-        };
+        let mut translator = Translator::for_unicode_set(input.to_vec(), ignore_case);
         if !translator.class_has_strings()
             && !input
                 .windows(2)
@@ -3120,6 +3209,94 @@ mod tests {
             r#"(a|b)[c]"#,
         ] {
             assert_eq!(unicode_sets_class_error(pattern), None, "{pattern}");
+        }
+    }
+
+    #[test]
+    fn unicode_set_grammar_checks_operands_before_evaluating_strings() {
+        for invalid in [
+            r"[--a]",
+            r"[a--]",
+            r"[a---b]",
+            r"[a--b&&c]",
+            r"[a&&b--c]",
+            r"[a&&bc]",
+            r"[ab--cd]",
+            r"[a-z--[aeiou]]",
+            r"[a&&b-z]",
+            r"[a-\d]",
+            r"[\d-a]",
+            r"[b-a]",
+            r"[a-\q{c}]",
+            r"[[a]-z]",
+            r"[\q{a}--]",
+            r"[\q{a|\d}]",
+            r"[\q{\p{Lu}}]",
+            r"[\q{!!}]",
+            r"[\q{\]}",
+            r"[\q{\a}]",
+            r"[\_]",
+            r"[^\q{}]",
+            r"[^\q{|a}]",
+            r"[^\q{a|}]",
+            r"[^\q{\}|\{a}]",
+            r"[^\q{ab}&&\q{cd}]",
+            r"[^\q{ab}&&[\q{cd}]]",
+            r"[^\q{ab}--\q{ab}]",
+            r"[^\p{RGI_Emoji}--\p{RGI_Emoji}]",
+            r"[[^\q{ab}]&&a]",
+            r"[^\q{\u{d83d}\u{de00}}]",
+            r"[^\q{\uD800\u0000}]",
+        ] {
+            assert!(unicode_sets_class_error(invalid).is_some(), "{invalid}");
+        }
+        for valid in [
+            r"[]",
+            r"[^]",
+            r"[[a-z]--[aeiou]]",
+            r"[a&&\q{aa}]",
+            r"[\q{a\|b|🌍|\u{1f601}}]",
+            r"[\q{\}|\{}]",
+            r"[\q{\\}]",
+            r"[\q{&|a}]",
+            r"[\q{a\u{7d}}]",
+            r"[^\q{\u{1F600}}]",
+            r"[^\q{\uD83D\uDE00}]",
+            r"[^\q{\x61|\n|\|}]",
+            r"[^\q{ab}&&[a]]",
+            r"[^\q{a}--\q{abc}]",
+            r"[^\q{ab}&&\p{Script=Greek}]",
+            r"[^a--\p{RGI_Emoji}]",
+            r"[^\p{RGI_Emoji}&&\p{Emoji}]",
+            r"[^\p{RGI_Emoji}&&a&&\q{a|ef}]",
+            r"[^[^a]--[\q{ab}]]",
+            r"[^[\q{abc}&&[^\d]]]",
+            r"[^\q{\cA|\0|\!}]",
+        ] {
+            assert_eq!(unicode_sets_class_error(valid), None, "{valid}");
+        }
+        let nested = |inner: &str| format!("{}{}{}", "[".repeat(4096), inner, "]".repeat(4096));
+        assert_eq!(unicode_sets_class_error(&nested(r"\q{ab}")), None);
+        assert!(unicode_sets_class_error(&nested(r"[^\q{ab}]")).is_some());
+    }
+
+    #[test]
+    fn unicode_escape_checks_value_independently_of_leading_zeroes() {
+        for (text, expected) in [
+            ("", None),
+            ("00", Some(0)),
+            ("00000001F600", Some(0x1f600)),
+            ("0000010FFFF", Some(0x10ffff)),
+            ("0000110000", None),
+            ("00000000000000000000000000ff", Some(255)),
+            ("000+ff", None),
+        ] {
+            let chars: Vec<_> = text.chars().collect();
+            assert_eq!(super::hex_value(&chars, 0, chars.len()), expected);
+            assert_eq!(
+                unicode_mode_syntax_error(&format!("\\u{{{text}}}"), false).is_none(),
+                expected.is_some()
+            );
         }
     }
 

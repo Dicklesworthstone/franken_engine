@@ -149,6 +149,52 @@ impl InterpreterCore {
         Ok(Some(value))
     }
 
+    /// Public mutation admission still advances the execution seed, even
+    /// when joining Public into an empty label map does not add an entry.
+    #[inline]
+    fn admit_packed_sort_mutation(&mut self) -> Result<(), InterpreterError> {
+        self.json_charge_work()?;
+        self.before_seed_surface_write();
+        Ok(())
+    }
+
+    fn packed_sort_write(
+        &mut self,
+        object: ObjectId,
+        index: u32,
+        value: &Value,
+    ) -> Result<(), InterpreterError> {
+        // The species guard admits the receiver and its property. As in
+        // generic_species_output_write, run its post-check even when [[Set]]
+        // ran out of fuel. In particular a refusal AFTER the write leaves
+        // the written prefix visible.
+        self.admit_packed_sort_mutation()?;
+        self.json_charge_work()?;
+        let write: Result<(), InterpreterError> = (|| {
+            self.json_charge_work()?; // select the receiver's own property
+            // Admitted target, original receiver and resolved receiver.
+            self.admit_packed_sort_mutation()?;
+            self.admit_packed_sort_mutation()?;
+            self.admit_packed_sort_mutation()?;
+            // Every value was captured from this same numeric representation.
+            // Reordering them leaves both storage width and array length
+            // invariant. Use the normal heap mutation for dirtiness and ICs.
+            self.mutate_heap(|heap| {
+                heap[object.0 as usize]
+                    .properties
+                    .insert_index(index, value.clone());
+            });
+            self.gc_write_barrier(object);
+            // maintain_array_index_assignment mutates the heap to check the
+            // cached length even on an in-bounds overwrite.
+            self.before_seed_surface_write();
+            Ok(())
+        })();
+        self.admit_packed_sort_mutation()?;
+        self.json_charge_work()?;
+        write
+    }
+
     pub(super) fn generic_sort_properties(
         &mut self,
         m: Option<&Ir3Module>,
@@ -244,8 +290,18 @@ impl InterpreterCore {
             }
             self.sort_captured_values(m, &mut items, &comparator)?;
             if in_place {
+                // A comparator may have redefined indices or length, raised
+                // the IFC floor, or replaced the entire backing store.
+                let packed_writes = packed.is_some()
+                    && items.len() as u64 == len
+                    && self.pending_lazy_seeds.is_empty()
+                    && self.packed_sort_kind(object, len) == packed;
                 for (index, value) in items.iter().enumerate() {
                     self.charge_native_hole_read()?;
+                    if packed_writes {
+                        self.packed_sort_write(object, index as u32, value)?;
+                        continue;
+                    }
                     let key = Self::generic_index_key(index as u64);
                     // Comparators and setters can expose public aliases. Use
                     // the existing admission/observation machinery on writes.
@@ -1139,8 +1195,8 @@ mod tests {
                             let (mut core, id) = numeric_receiver(config, floating);
                             core.config.instruction_budget = budget;
                             let mut seen = Vec::new();
-                            let outcome: Result<(), InterpreterError> = (|| {
-                                for index in 0..13 {
+                            let outcome: Result<(), InterpreterError> =
+                                (0..13).try_for_each(|index| {
                                     core.charge_native_hole_read()?;
                                     if fast {
                                         seen.push(
@@ -1156,10 +1212,8 @@ mod tests {
                                         seen.push(core.generic_get(None, id, &key)?);
                                         core.observe_scoped_callback_result()?;
                                     }
-                                }
-                                Ok(())
-                            })(
-                            );
+                                    Ok(())
+                                });
                             (outcome, seen, core)
                         };
                         let (result, values, fast) = run(true);
@@ -1178,6 +1232,93 @@ mod tests {
                         assert_eq!(fast.seed_epoch, ordinary.seed_epoch);
                         assert_eq!(fast.estimated_memory_bytes, ordinary.estimated_memory_bytes);
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn packed_sort_writes_preserve_every_partial_commit_and_seed_boundary() {
+        for floating in [false, true] {
+            for cancelled in [false, true] {
+                for budget in 0..=120 {
+                    let run = |fast| {
+                        let (mut core, id) =
+                            numeric_receiver(InterpreterConfig::quickjs_defaults(), floating);
+                        let token = crate::checkpoint::CancellationToken::new();
+                        core.config.cancellation_token = Some(token.clone());
+                        core.config.instruction_budget = budget;
+                        let captured: Vec<_> = (0..13)
+                            .rev()
+                            .map(|idx| {
+                                core.heap[id.0 as usize]
+                                    .properties
+                                    .get_index_value(idx)
+                                    .unwrap()
+                            })
+                            .collect();
+                        let result = captured.iter().enumerate().try_for_each(|(index, value)| {
+                            core.charge_native_hole_read()?;
+                            if cancelled && index == 3 {
+                                token.cancel();
+                            }
+                            if fast {
+                                core.packed_sort_write(id, index as u32, value)
+                            } else {
+                                let key = InterpreterCore::generic_index_key(index as u64);
+                                core.generic_species_output_write(id, &key, |core| {
+                                    core.generic_set(None, id, &key, value.clone())
+                                })
+                            }
+                        });
+                        (result, id, core)
+                    };
+                    let (actual, id, fast) = run(true);
+                    let (expected, oid, ordinary) = run(false);
+                    assert_eq!(id, oid);
+                    assert_eq!(
+                        actual, expected,
+                        "budget={budget} floating={floating} cancelled={cancelled}"
+                    );
+                    if budget == 120 {
+                        if cancelled {
+                            assert_eq!(actual, Err(InterpreterError::Cancelled));
+                        } else {
+                            assert_eq!(actual, Ok(()));
+                            assert_eq!(fast.instructions_executed, 13 * 8);
+                        }
+                    }
+                    let index = id.0 as usize;
+                    for i in 0..13 {
+                        assert_eq!(
+                            fast.heap[index].properties.get_index_value(i),
+                            ordinary.heap[index].properties.get_index_value(i),
+                            "budget={budget}, index={i}"
+                        );
+                    }
+                    assert_eq!(
+                        fast.heap[index].cached_dense_length,
+                        ordinary.heap[index].cached_dense_length
+                    );
+                    assert_eq!(
+                        fast.heap.slot_shape_id(index),
+                        ordinary.heap.slot_shape_id(index)
+                    );
+                    assert_eq!(fast.gc_is_remembered(id), ordinary.gc_is_remembered(id));
+                    assert_eq!(
+                        fast.native_hole_reads.get(),
+                        ordinary.native_hole_reads.get()
+                    );
+                    assert_eq!(fast.instructions_executed, ordinary.instructions_executed);
+                    assert_eq!(fast.seed_epoch, ordinary.seed_epoch, "budget={budget}");
+                    assert_eq!(fast.nondeterminism_trace, ordinary.nondeterminism_trace);
+                    assert_eq!(fast.object_mutation_labels, ordinary.object_mutation_labels);
+                    assert_eq!(fast.estimated_memory_bytes, ordinary.estimated_memory_bytes);
+                    assert_eq!(
+                        fast.estimated_memory_bytes(),
+                        fast.recompute_estimated_memory_bytes()
+                    );
+                    assert_eq!(fast.json_parse_temporary_bytes, 0);
                 }
             }
         }

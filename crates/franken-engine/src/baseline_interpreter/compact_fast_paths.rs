@@ -3952,6 +3952,70 @@ impl InterpreterCore {
                 .is_none_or(|label| matches!(label, Label::Public))
     }
 
+    /// A callback invoked by apply can carry an explicit Public context.
+    /// Property observations in that context have an extra charge. Admit only
+    /// a complete, contiguous register loop with no calls, property or scope
+    /// operations, allocations, or observable coercions. Its scalar values
+    /// stay closed under the admitted operations until a normal side exit.
+    fn public_callback_register_loop(
+        &self,
+        program: &CompactTier1Program,
+        quantum: CompactLoopQuantum,
+    ) -> bool {
+        use FastOpcode as Op;
+        if !matches!(
+            self.active_inline_callback_context_label,
+            Some(Label::Public)
+        ) || !self.pc_label_stack.is_empty()
+            || !matches!(self.active_execution_context_label(), Some(Label::Public))
+            || quantum.header_scc_id == 0
+            || !(3..=32).contains(&quantum.scc_contiguous_len)
+        {
+            return false;
+        }
+        let start = quantum.scc_lo as usize;
+        let end = start.saturating_add(quantum.scc_contiguous_len as usize);
+        let Some((jump, body)) = program
+            .fast_ops_slice()
+            .get(start..end)
+            .and_then(|ops| ops.split_last())
+        else {
+            return false;
+        };
+        let scalar = |reg: u16| {
+            matches!(
+                self.registers
+                    .value
+                    .get(self.register_base.saturating_add(usize::from(reg))),
+                Some(Value::Int(_) | Value::Float(_) | Value::Bool(_) | Value::Undefined)
+            )
+        };
+        matches!(jump.opcode, Op::JumpIf | Op::JumpIfNot)
+            && scalar(jump.lhs)
+            && body.iter().all(|op| match op.opcode {
+                Op::LoadInt | Op::LoadFloat | Op::LoadBool => scalar(op.dst),
+                Op::Inc | Op::Dec | Op::Move | Op::UnaryNeg | Op::UnaryPlus | Op::BitNot => {
+                    scalar(op.dst) && scalar(op.lhs)
+                }
+                Op::Add
+                | Op::Sub
+                | Op::Mul
+                | Op::Div
+                | Op::Mod
+                | Op::Lt
+                | Op::Lte
+                | Op::Gt
+                | Op::Gte
+                | Op::BitAnd
+                | Op::BitOr
+                | Op::BitXor
+                | Op::Shl
+                | Op::Shr
+                | Op::Ushr => scalar(op.dst) && scalar(op.lhs) && scalar(op.rhs),
+                _ => false,
+            })
+    }
+
     /// Receiver of the already-running activation at a loop header. Only an
     /// initialized, public object is stable here. A derived binding may be
     /// shared with an arrow or still be awaiting super(), so dispatch must
@@ -4093,7 +4157,8 @@ impl InterpreterCore {
         // Loop-invariant admission guards (checked ONCE per up to 4096 iterations).
         if !self.all_register_labels_public
             || !self.pending_lazy_seeds.is_empty()
-            || !self.public_quantum_context()
+            || !(self.public_quantum_context()
+                || self.public_callback_register_loop(program, quantum))
             || self.pending_hostcall_result_label.is_some()
             || self.legacy_regexp_read_label.is_some()
             || !self.object_mutation_labels.is_empty()
@@ -14710,6 +14775,45 @@ mod tests {
 
     #[test]
     fn integer_loop_compiled_quantum_commits_exactly_the_admitted_prefix() {
+        assert_integer_loop_prefix(None);
+    }
+
+    #[test]
+    fn public_callback_register_loop_matches_tier_r_and_rejects_observations() {
+        use super::Label;
+
+        assert_integer_loop_prefix(Some(Label::Public));
+        for call in ["sum.apply(null,[1000])", "Reflect.apply(sum,null,[1000])"] {
+            assert_fast_matches_tier_r(
+                &format!("function sum(n){{let s=1;for(let i=0;i<n;++i)s+=i;return s;}} {call};"),
+                Value::Int(499501),
+                100_000,
+            );
+        }
+        let module = lower_script(
+            "function read(n,o){let s=0;for(let i=0;i<n;++i)s+=o.x;return s;}
+             read.apply(null,[256,{x:2}]);",
+        );
+        let program = CompactTier1Program::compile(&module).expect("property loop");
+        let mut core = InterpreterCore::new(InterpreterConfig::quickjs_defaults(), "read");
+        core.active_inline_callback_context_label = Some(Label::Public);
+        let mut observed = false;
+        for ip in 0..module.instructions.len() {
+            if let Some(q) = program.fast_loop_quantum_at(ip) {
+                observed = true;
+                assert!(!core.public_callback_register_loop(&program, q));
+            }
+        }
+        assert!(observed);
+        assert_fast_matches_tier_r(
+            "function read(n,o){let s=0;for(let i=0;i<n;++i)s+=o.x;return s;}
+             read.apply(null,[256,{x:2}]);",
+            Value::Int(512),
+            100_000,
+        );
+    }
+
+    fn assert_integer_loop_prefix(inline_context: Option<super::Label>) {
         use crate::baseline_interpreter::{InterpreterError, integer_loop};
         use crate::checkpoint::{CancellationToken, CheckpointGuard, DensityConfig, LoopSite};
 
@@ -14740,6 +14844,13 @@ mod tests {
         let start = fast.instructions_executed;
         let header = fast.ip;
         let quantum = program.fast_loop_quantum_at(header).unwrap();
+        if inline_context.is_some() {
+            fast.active_inline_callback_context_label = Some(super::Label::Secret);
+            assert!(!fast.public_callback_register_loop(&program, quantum));
+            fast.active_inline_callback_context_label = inline_context.clone();
+            reference.active_inline_callback_context_label = inline_context.clone();
+            assert!(fast.public_callback_register_loop(&program, quantum));
+        }
         let width = quantum.scc_contiguous_len as usize;
         let body = quantum.scc_lo as usize;
         // The for loop jumps to its condition before the first update.
@@ -14781,6 +14892,7 @@ mod tests {
         assert_eq!(guard.virtual_time(), ticks);
         assert_eq!(fast.instructions_executed, start + ticks);
         assert_eq!(fast.ip, header);
+        assert_eq!(fast.active_inline_callback_context_label, inline_context);
         reference.config.instruction_budget = start + ticks;
         assert!(matches!(
             reference.run_loop_labeled_with_compact_tier1(&module, None),

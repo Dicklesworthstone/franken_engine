@@ -6552,27 +6552,45 @@ impl InterpreterCore {
                             break;
                         }
                     } else {
-                        // Value::Str property access: `.length` and `String.prototype` methods.
+                        // Primitive strings own their in-range UTF-16 indices
+                        // and length. Like Tier R, these reads have no heap
+                        // owner and add no prototype-resolution witness.
                         let key_js = if is_static {
                             let Some(s) = module.constant_pool.get(op.payload as usize) else {
                                 break;
                             };
-                            s
+                            Some(s)
+                        } else if let Value::Str(s) = &self.registers.value[base + key_reg] {
+                            Some(s)
                         } else {
-                            let Value::Str(ref s) = self.registers.value[base + key_reg] else {
-                                break;
-                            };
-                            s
+                            None
                         };
-                        if key_js.as_str() == Some("length") {
-                            let Value::Str(ref s) = self.registers.value[base + obj_reg] else {
-                                break;
-                            };
-                            let len = s.utf16_len() as i64;
+                        let Value::Str(string) = &self.registers.value[base + obj_reg] else {
+                            break;
+                        };
+                        let key_text = key_js.and_then(JsString::as_str);
+                        if key_text == Some("length") {
+                            let len = string.utf16_len() as i64;
                             write_int_reg!(dst, len);
                             exec_ticks += 1;
                             ip += 1;
+                        } else if let Some(index) = match key_js {
+                            Some(_) => key_text.and_then(Self::canonical_array_index_key),
+                            None => numeric_array_index(&self.registers.value[base + key_reg]),
+                        } {
+                            // An absent index can invoke an inherited getter.
+                            // Materialize the unit before replacing a key or
+                            // receiver register aliased by the destination.
+                            let Some(unit) = string.code_unit_at(index as usize) else {
+                                break;
+                            };
+                            if !write_str_reg!(dst, JsString::from_code_units(&[unit])) {
+                                break;
+                            }
+                            exec_ticks += 1;
+                            ip += 1;
                         } else {
+                            let Some(key_js) = key_js else { break };
                             let ic_slot = &mut ic_table.slots[ip];
                             let hit_val = match ic_slot {
                                 IpIcSlot::StringProtoMethod(spm) if spm.key == *key_js => {
@@ -12619,10 +12637,16 @@ mod tests {
     fn fast_method_string_codes_stay_in_the_quantum_across_calls() {
         use super::InterpreterError;
 
-        for method in ["charCodeAt", "codePointAt"] {
+        for read in [
+            "text.charCodeAt(i & 3)",
+            "text.codePointAt(i & 3)",
+            "text[i & 3].length",
+            "text['2'].length",
+            "text[-0].length",
+        ] {
             let module = lower_script(&format!(
                 r#"let text = "a\uD83D\uDE00\uD800", s = 0;
-                   for (let i=0; i<2000; ++i) s += text.{method}(i & 3); s;"#
+                   for (let i=0; i<2000; ++i) s += {read}; s;"#
             ));
             let program = CompactTier1Program::compile(&module).unwrap();
             let at_header = || {
@@ -12653,7 +12677,7 @@ mod tests {
             );
             assert!(
                 fast.instructions_executed > start + 128,
-                "{method} broke at the call"
+                "left the string loop on {read}"
             );
             slow.config.instruction_budget = fast.instructions_executed;
             assert!(matches!(
@@ -12682,6 +12706,36 @@ mod tests {
     #[test]
     fn fast_method_string_codes_preserve_callee_and_index_effects() {
         for (src, answer) in [
+            (
+                r#"let n=0,s=0; Object.defineProperty(String.prototype,'1',{get(){++n;return 'X'}});
+                   for(let i=0;i<80;i++)s+='AB'[i&1].charCodeAt(0); n*100000+s;"#,
+                5240,
+            ),
+            (
+                r#"let n=0,s=0; Object.defineProperty(String.prototype,'1',{get(){++n;return 'X'}});
+                   for(let i=0;i<80;i++)s+='A'[i&1].charCodeAt(0); n*100000+s;"#,
+                4006120,
+            ),
+            (
+                r#"let n=0,s=0; Object.defineProperty(String.prototype,'1',{get(){++n;return 'X'}});
+                   for(let i=0;i<80;i++)s+=(i&1?'AB':'A')['1'].charCodeAt(0); n*100000+s;"#,
+                4006160,
+            ),
+            (
+                r#"let s=0; String.prototype['01']='Z';String.prototype['-0']='W';
+                   for(let i=0;i<80;i++){s+='AB'[i&1?'01':'-0'].charCodeAt();
+                   s+='AB'[-0].charCodeAt();} s;"#,
+                12280,
+            ),
+            (
+                r#"let n=0,s=0,k={toString(){++n;return '1'}};
+                   for(let i=0;i<80;i++)s+='AB'[i===37?k:i&1].charCodeAt(0); n*100000+s;"#,
+                105240,
+            ),
+            (
+                r#"let s=0;for(let i=0;i<80;i++)s+='a\uD83D\uDE00\uD800'[i&3].charCodeAt(); s;"#,
+                3351640,
+            ),
             (
                 r#"let s=0; for(let i=0;i<80;i++){
                     if(i===37)String.prototype.charCodeAt=String.prototype.codePointAt;
@@ -14873,7 +14927,7 @@ mod tests {
         // A refused fast read is retried at the same IP by Tier R. Exercise
         // both an empty quantum and a quantum with an already committed read,
         // with cold and populated ICs, so only the refused read is discarded.
-        for kind in ["own", "index", "prototype", "global"] {
+        for kind in ["own", "index", "prototype", "global", "string-index"] {
             for cached in [false, true] {
                 for committed_prefix in [false, true] {
                     let mut module = lower_script("0;");
@@ -14903,7 +14957,11 @@ mod tests {
                     module.instructions.push(Ir3Instruction::Jump { target: 0 });
                     let program = CompactTier1Program::compile(&module).expect("read loop plan");
                     let quantum = program.fast_loop_quantum_at(0).expect("read loop quantum");
-                    let payload = Value::str("payload".repeat(512));
+                    let payload = if kind == "string-index" {
+                        Value::Str(super::JsString::from_code_units(&[0xd83d]))
+                    } else {
+                        Value::str("payload".repeat(512))
+                    };
                     let make_core = || {
                         let mut config = InterpreterConfig::quickjs_defaults();
                         config.instruction_budget = 100_000;
@@ -14922,6 +14980,7 @@ mod tests {
                                 .expect("global payload");
                                 Value::Object(global)
                             }
+                            "string-index" => Value::str("😀"),
                             "index" => Value::Object(
                                 core.alloc_array_from_values(std::slice::from_ref(&payload))
                                     .expect("array payload"),
@@ -14943,7 +15002,7 @@ mod tests {
                         core.set_reg(1, receiver);
                         core.set_reg(
                             2,
-                            if kind == "index" {
+                            if matches!(kind, "index" | "string-index") {
                                 Value::Int(0)
                             } else {
                                 Value::str("payload")

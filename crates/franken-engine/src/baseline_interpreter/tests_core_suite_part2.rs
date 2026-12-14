@@ -3152,6 +3152,67 @@ fn module_snapshot_charge_stays_stable_when_shared_binding_payload_changes() {
 }
 
 #[test]
+fn isolated_callback_reuses_a_grown_window_without_retaining_its_tail() {
+    let mut core = quickjs_test_core();
+    core.write_reg_with_label(0, Value::Int(31), Label::Confidential)
+        .unwrap();
+    let window = core.config.max_registers as usize;
+    let caller_labels = core.register_labels.len();
+    let baseline = core.estimated_memory_bytes();
+    // Keep an unrelated activation in the bounded pool throughout.
+    core.keep_spare_register_files(
+        vec![Value::Undefined; 2 * window],
+        RegisterTaintBitset::new(2 * window),
+    );
+    let mut allocation = None;
+    for wrapper_width in [4, 4, 2, 5] {
+        let snapshot = core.isolate_module_execution().unwrap();
+        assert_eq!(core.registers.len(), window);
+        assert_eq!(core.register_labels.len(), caller_labels);
+        assert_eq!(core.register_dirty_end, 0);
+        assert!(core.registers.iter().all(|v| matches!(v, Value::Undefined)));
+        assert!(core.register_labels.is_all_public());
+        assert_eq!(core.registers_memory_bytes(), 0);
+        assert_eq!(core.register_labels_memory_bytes(), 0);
+        if let Some(address) = allocation {
+            assert_eq!(core.registers.as_ptr(), address);
+        }
+        core.write_reg_with_label(0, Value::str("wrapper payload"), Label::Secret)
+            .unwrap();
+        core.register_base = wrapper_width;
+        core.clear_current_register_frame_width(3);
+        assert_eq!(core.registers.len(), window + wrapper_width);
+        let last = core.config.max_registers - 1;
+        assert_eq!(core.read_reg(last).unwrap(), Value::Undefined);
+        assert_eq!(core.get_register_label(last).unwrap(), &Label::Public);
+        core.write_reg_with_label(
+            last,
+            Value::str("discarded callback tail"),
+            Label::Custom {
+                name: "tail".repeat(12),
+                level: 8,
+            },
+        )
+        .unwrap();
+        let address = core.registers.as_ptr();
+        allocation = Some(address);
+        core.restore_module_execution(snapshot, true);
+        assert_eq!(core.estimated_memory_bytes(), baseline);
+        assert_eq!(core.recompute_estimated_memory_bytes(), baseline);
+        assert_eq!(core.read_reg(0).unwrap(), Value::Int(31));
+        assert_eq!(core.get_register_label(0).unwrap(), &Label::Confidential);
+        assert_eq!(core.spare_register_files.len(), 2);
+        assert_eq!(core.spare_register_files[0].0.len(), 2 * window);
+        let (values, labels) = &core.spare_register_files[1];
+        assert_eq!(values.len(), window);
+        assert_eq!(values.as_ptr(), address);
+        assert!(values.iter().all(|v| matches!(v, Value::Undefined)));
+        assert!(labels.is_all_public());
+        assert!(labels.taint_words().iter().all(|&word| word == 0));
+    }
+}
+
+#[test]
 fn scope_chain_snapshot_respects_memory_budget() {
     let mut config = InterpreterConfig::quickjs_defaults();
     config.max_scope_depth = 4;

@@ -10727,7 +10727,7 @@ impl InterpreterCore {
         let window = self.config.max_registers as usize;
         let cap = window.saturating_mul(SPARE_REGISTER_FILE_WINDOWS);
         if window == 0
-            || self.registers.len() != window
+            || self.registers.len() < window
             || self.registers.value.capacity() > cap
             || self.register_labels.len() > cap
             || self.spare_register_files.len() >= SPARE_REGISTER_FILES
@@ -10736,6 +10736,12 @@ impl InterpreterCore {
         }
         let mut values = std::mem::take(&mut self.registers.value);
         let mut labels = std::mem::take(&mut self.register_labels);
+        // A CallMethod wrapper grows the physical file by its receiver,
+        // callee and argument slots even for a tiny callback. The outgoing
+        // execution is already accounted for. Drop those extra slots here
+        // so the next isolation can take the exact-length spare, retaining
+        // enough capacity to grow the same wrapper without reallocating.
+        values.truncate(window);
         // The untouched tail is Undefined. Label files can be longer than
         // the value file, so clear all their set bits independently.
         for value in values.iter_mut().take(self.register_dirty_end) {

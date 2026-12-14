@@ -7520,6 +7520,44 @@ impl InterpreterCore {
                     {
                         break;
                     }
+                    if let Some(index) = Self::canonical_array_index_key(key_str) {
+                        // Dense elements on an ordinary object do not own an
+                        // Array length. A gap may turn *both* the names and
+                        // indices into a dictionary. Use the same projection
+                        // as store_named_property and invalidate the shape
+                        // through the normal mutable heap borrow.
+                        if obj.rare.is_some()
+                            || obj.prototype.is_some()
+                            || obj.is_null_prototype
+                            || obj.constructor_function.is_some()
+                            || obj.properties.is_dense_sparse()
+                            || Some(oid) == object_proto_id
+                            || Some(oid) == array_proto_id
+                            || self.is_module_namespace(oid)
+                        {
+                            break;
+                        }
+                        let Some(value) =
+                            copy_fast_property_value(&self.registers.value[base + val_reg])
+                        else {
+                            break;
+                        };
+                        let (released, acquired) = obj.properties.insert_delta(key_str, &value);
+                        let next_mem = est_mem.saturating_sub(released).saturating_add(acquired);
+                        if next_mem > max_base_mem {
+                            break;
+                        }
+                        let Some(target) = self.heap.value.get_mut(oid.0 as usize) else {
+                            break;
+                        };
+                        target.properties.insert_index(index, value);
+                        est_mem = next_mem;
+                        note_remembered!(oid);
+                        total_writes += 2;
+                        exec_ticks += 1;
+                        ip += 1;
+                        continue;
+                    }
                     // A second definition of an own default data property
                     // preserves the original key position. No [[Get]] or
                     // inherited setter is involved. Keep all descriptor,
@@ -14977,6 +15015,52 @@ mod tests {
             (
                 "var a=[1,2],i=0;a.length=9;while(i<20){a.push(i);i++;} [a.length,a[0],a[8],a[9],a[28],8 in a].join(',');",
                 Value::str("29,1,,0,19,false"),
+            ),
+        ] {
+            assert_fast_matches_tier_r(src, answer, 100_000);
+        }
+    }
+
+    #[test]
+    fn fast_tarjan_indexed_object_literals_keep_dense_and_sparse_accounting() {
+        let primary = "var i=0,n=0;while(i<1000){var o={0:i,x:i+1};n+=o[0]+o.x;i++;} n;";
+        let packed = "var i=0,n=0;while(i<1000){var o={0:i,1:i+1,2:i+2};n+=o[0]+o[1]+o[2];i++;} n;";
+        assert_literal_quantum_prefix(primary);
+        assert_literal_quantum_prefix(packed);
+        assert_literal_budgets(primary, 1_000_000);
+        for (src, answer) in [
+            (packed, Value::Int(1_501_500)),
+            (
+                "var i=0,n=0;while(i<100){var o={0:'overflow',0:i,1:i+1};n+=o[0]+o[1];i++;} n;",
+                Value::Int(10_000),
+            ),
+            (
+                "var i=0,n=0;while(i<100){var o={a:i,0:i+1,4:i+2};n+=o[0]+o.a+o[4];i++;} n;",
+                Value::Int(15_150),
+            ),
+            (
+                "var i=0,n=0;while(i<100){var o={x:1,0:i+1,1:i+2,x:3};n+=o.x+o[0];i++;} n;",
+                Value::Int(5350),
+            ),
+            (
+                "var i=0,n=0;while(i<100){var o={0:i,length:i+1};n+=o.length;i++;} n;",
+                Value::Int(5050),
+            ),
+            (
+                "var i=0;while(i<100){var o={z:i,0:i,2:i+2,1:i+1,a:i,0:'last'};i++;} Object.keys(o).join(',')+'|'+o[0]+'|'+o[1];",
+                Value::str("0,1,2,z,a|last|100"),
+            ),
+            (
+                "var i=0;while(i<100){var o={4294967295:0,4294967294:i,'01':1,0:i-1};i++;} Object.keys(o).join(',')+'|'+o[4294967294]+'|'+o[0];",
+                Value::str("0,4294967294,4294967295,01|99|98"),
+            ),
+            (
+                "var i=0;while(i<100){var o={0:i,0:-0};i++;} Object.is(o[0],-0);",
+                Value::Bool(true),
+            ),
+            (
+                r#"var n=0,i=0;Object.defineProperty(Object.prototype,"0",{set(){n++;},configurable:true});while(i<30){var o={0:i,a:i};i++;}delete Object.prototype[0];n*100+o[0];"#,
+                Value::Int(29),
             ),
         ] {
             assert_fast_matches_tier_r(src, answer, 100_000);

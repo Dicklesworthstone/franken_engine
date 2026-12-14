@@ -571,8 +571,8 @@ impl Test262Harness {
 
     /// Split Test262 file into frontmatter and source code.
     ///
-    /// Strips any leading UTF-8 BOM (`\u{feff}`), normalizes `\r\n` to `\n`
-    /// inside frontmatter, and validates bounded frontmatter size.
+    /// Strips any leading UTF-8 BOM, bounds the original header size and
+    /// normalizes CRLF and bare CR only inside the YAML frontmatter.
     fn split_frontmatter(&self, content: &str) -> Result<(String, String), Test262HarnessError> {
         const OPEN: &str = "/*---";
         const CLOSE: &str = "---*/";
@@ -596,7 +596,14 @@ impl Test262Harness {
             )));
         }
 
-        let frontmatter = raw_frontmatter.replace("\r\n", "\n");
+        // A CR-only header otherwise collapses to one field and silently
+        // loses includes, flags and negative expectations. Never normalize
+        // the program itself: Function.prototype.toString observes its bytes.
+        let frontmatter = if raw_frontmatter.contains('\r') {
+            raw_frontmatter.replace("\r\n", "\n").replace('\r', "\n")
+        } else {
+            raw_frontmatter.to_owned()
+        };
         // Preserve raw test source verbatim (do not mutate `\r\n` inside `raw` tests).
         let source = after_open[close_offset + CLOSE.len()..].to_string();
 
@@ -2136,6 +2143,43 @@ mod tests {
         // Body between the two markers is empty.
         assert_eq!(front, "");
         assert_eq!(source, "");
+    }
+
+    #[test]
+    fn split_frontmatter_accepts_cr_lines_without_rewriting_source() {
+        let h = harness();
+        let body = "\rfunction\rf()\r{\r\n  return 'x';\u{2028}}\n";
+        for separator in ["\r", "\r\n", "\n"] {
+            let header = [
+                "/*---",
+                "esid: sec-function-definitions-runtime-semantics-instantiatefunctionobject",
+                "description: |-",
+                "  first line",
+                "  second line",
+                "includes: [nativeFunctionMatcher.js]",
+                "flags: [onlyStrict]",
+                "---*/",
+            ]
+            .join(separator);
+            let (front, source) = h.split_frontmatter(&format!("{header}{body}")).unwrap();
+            assert_eq!(source.as_bytes(), body.as_bytes());
+            assert!(!front.contains('\r'));
+            let meta = h.parse_frontmatter(&front).unwrap();
+            assert_eq!(
+                meta["esid"],
+                "sec-function-definitions-runtime-semantics-instantiatefunctionobject"
+            );
+            assert_eq!(meta["description"], "first line\nsecond line");
+            assert_eq!(
+                h.parse_list_field(&meta, "includes"),
+                ["nativeFunctionMatcher.js"]
+            );
+            assert_eq!(h.parse_list_field(&meta, "flags"), ["onlyStrict"]);
+        }
+        let (mixed, _) = h
+            .split_frontmatter("/*---\rflags: [raw]\r\nflags: [async]\n---*/")
+            .unwrap();
+        assert!(h.parse_frontmatter(&mixed).is_err());
     }
 
     #[test]

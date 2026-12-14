@@ -9765,6 +9765,62 @@ fn symbol_allocations_charge_their_own_record_bd_9vouw_332() {
 }
 
 #[test]
+fn iterator_disposal_retains_receiver_and_getter_labels_on_both_completions() {
+    use crate::object_model::JsValue;
+    use crate::promise_model::{PromiseHandle, PromiseState};
+    let module = test_module(vec![Ir3Instruction::Halt]);
+    for (receiver_label, property_label) in [
+        (Label::Public, Label::Secret),
+        (Label::Secret, Label::Public),
+    ] {
+        for value in [Value::Undefined, Value::Int(123)] {
+            let mut core = quickjs_test_core();
+            core.config.node_builtins = NodeBuiltinTarget::Node26;
+            let receiver = core
+                .alloc_object_with_properties(&[("return", value.clone())])
+                .unwrap();
+            let key = RuntimePropertyKey::String("return".into());
+            core.set_own_runtime_property_label(receiver, &key, &property_label)
+                .unwrap();
+            core.write_reg_with_label(0, Value::Object(receiver), receiver_label.clone())
+                .unwrap();
+            let builtin = BuiltinFunction::new_kind(BuiltinFunctionKind::AsyncIteratorDispose);
+            let result = core
+                .dispatch_builtin_function(
+                    &module,
+                    &builtin,
+                    RegRange { start: 1, count: 0 },
+                    Some(Value::Object(receiver)),
+                    Some(0),
+                )
+                .unwrap();
+            let handle = match result {
+                Value::Promise(handle) => Some(handle),
+                _ => None,
+            }
+            .expect("async disposal always returns a promise");
+            let record = core.promise_store.get(PromiseHandle(handle)).unwrap();
+            if value == Value::Undefined {
+                assert_eq!(record.state, PromiseState::Fulfilled(JsValue::Undefined));
+            } else {
+                assert!(matches!(record.state, PromiseState::Rejected(_)));
+            }
+            assert_eq!(record.label, Label::Secret);
+            assert_eq!(
+                core.take_pending_hostcall_result_label(),
+                Some(Label::Secret)
+            );
+            assert!(core.active_inline_callback_context_label.is_none());
+            assert_eq!(core.json_parse_temporary_bytes, 0);
+            assert_eq!(
+                core.estimated_memory_bytes(),
+                core.recompute_estimated_memory_bytes()
+            );
+        }
+    }
+}
+
+#[test]
 fn disposal_symbol_pair_survives_seed_wire_and_registry_collisions() {
     use disposal::Hint;
     for profile in [NodeBuiltinTarget::Node24, NodeBuiltinTarget::Node26] {

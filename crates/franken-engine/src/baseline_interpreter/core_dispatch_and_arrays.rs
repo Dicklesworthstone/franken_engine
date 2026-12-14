@@ -5260,6 +5260,16 @@ impl InterpreterCore {
             BuiltinFunctionKind::IteratorHelperMethod => {
                 self.iterator_helper_method(module, builtin, args, receiver)
             }
+            BuiltinFunctionKind::IteratorDispose | BuiltinFunctionKind::AsyncIteratorDispose => {
+                let hint = if builtin.kind == BuiltinFunctionKind::IteratorDispose {
+                    disposal::Hint::Sync
+                } else {
+                    disposal::Hint::Async
+                };
+                let observation = self.begin_property_observation(receiver_register)?;
+                let result = self.dispose_iterator(module, receiver.unwrap_or(Value::Undefined), hint);
+                self.finish_property_read_observation(observation, result)
+            }
             BuiltinFunctionKind::TemporalMethod => {
                 self.temporal_method(module, builtin, args, receiver, receiver_register)
             }

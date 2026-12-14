@@ -19528,6 +19528,8 @@ impl InterpreterCore {
                     | BuiltinFunctionKind::Uint8ToHex
                     | BuiltinFunctionKind::Uint8SetFromHex
                     | BuiltinFunctionKind::StreamReadableToArray
+                    | BuiltinFunctionKind::IteratorDispose
+                    | BuiltinFunctionKind::AsyncIteratorDispose
                     | BuiltinFunctionKind::TemporalMethod
             )
             && !(builtin.kind == BuiltinFunctionKind::StaticHostcall

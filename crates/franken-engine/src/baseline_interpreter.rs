@@ -4574,6 +4574,8 @@ pub enum BuiltinFunctionKind {
     MathF16round,
     /// Append only. Existing ordinals participate in deterministic state hashes.
     ErrorIsError,
+    IteratorDispose,
+    AsyncIteratorDispose,
 }
 
 /// Annex B B.2.2.2-14: each String HTML method's tag and attribute name.
@@ -6175,6 +6177,8 @@ impl BuiltinFunction {
                 "throw"
             }
             BuiltinFunctionKind::AsyncGeneratorIteratorSelf => "@@asyncIterator",
+            BuiltinFunctionKind::IteratorDispose => "[Symbol.dispose]",
+            BuiltinFunctionKind::AsyncIteratorDispose => "[Symbol.asyncDispose]",
             BuiltinFunctionKind::IteratorSelf => "@@iterator",
             BuiltinFunctionKind::ConsoleLog => "log",
             BuiltinFunctionKind::ConsoleError => "error",
@@ -7143,6 +7147,8 @@ impl BuiltinFunction {
             | K::ObjectProtoSetter => Some(1),
             K::PromiseCapabilityExecutor | K::RequireResolve => Some(2),
             K::IteratorNext
+            | K::IteratorDispose
+            | K::AsyncIteratorDispose
             | K::IteratorSelf
             | K::AsyncGeneratorIteratorSelf
             | K::GeneratorIteratorSelf

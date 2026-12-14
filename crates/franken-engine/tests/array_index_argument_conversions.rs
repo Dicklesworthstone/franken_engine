@@ -11,6 +11,63 @@
 
 use frankenengine_engine::HybridRouter;
 
+#[test]
+fn array_search_observes_coercions_and_only_visits_the_selected_range() {
+    let source = r#"
+let a = [99, 4, 8, 4, 16];
+a.shift();
+console.log(a.indexOf(4, 1), a.lastIndexOf(4, -3), a.includes(4, -1), a.indexOf(99));
+const f = [NaN, -0, 3.25, 0, NaN, Infinity, -Infinity, 9007199254740991];
+console.log(f.indexOf(NaN), f.lastIndexOf(NaN), f.includes(NaN, -4), f.includes(NaN, 5));
+console.log(f.indexOf(+0), f.lastIndexOf(-0), f.indexOf(3.25), f.indexOf(-Infinity), f.lastIndexOf(Infinity), f.includes(9007199254740991));
+console.log(a.indexOf(4.5), a.includes(4n), a.indexOf("4"), a.lastIndexOf(4, undefined));
+const h = [1,,3];
+console.log(h.indexOf(undefined), h.includes(undefined), h.lastIndexOf(undefined));
+const calls = [];
+const b = [1,2,3,4];
+const from = { valueOf() {
+    calls.push("from");
+    Object.defineProperty(b, 1, {get() { calls.push("get"); return 19; }});
+    return 0;
+}};
+console.log(b.indexOf(19, from), calls.join());
+const c = [3,4,5];
+console.log(c.includes(5,{valueOf(){ c.length = 1; return 0; }}));
+const d = [3,4,5];
+console.log(d.lastIndexOf(7,{valueOf(){d.unshift(7); d.push(7); return 99;}}));
+const e = [2,3,4];
+let reads = 0;
+Object.defineProperty(e,2,{get(){reads++;throw new Error("late");}});
+console.log(e.includes(2), e.indexOf(3), e.lastIndexOf(2,1), reads);
+try {e.indexOf(4);} catch(err){ console.log(err.message, reads); }
+let converted = false;
+console.log([].includes(1,{valueOf(){converted=true;return 0;}}),converted);
+"#;
+    let output = HybridRouter::default().eval(source).expect("search arrays");
+    let lines: Vec<_> = output
+        .console_output
+        .iter()
+        .map(|entry| entry.message.as_str())
+        .collect();
+    // Both Node and Bun evaluate this program in this order.
+    assert_eq!(
+        lines,
+        [
+            "2 0 false -1",
+            "-1 -1 true false",
+            "1 3 2 6 5 true",
+            "-1 false -1 0",
+            "-1 true -1",
+            "1 from,get",
+            "false",
+            "0",
+            "true 1 0 0",
+            "late 1",
+            "false false",
+        ]
+    );
+}
+
 /// Expected lines are Node v22.2.0's output, captured programmatically from the
 /// same source.
 #[test]

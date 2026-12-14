@@ -11877,6 +11877,93 @@ fn labeled_array_result_write_releases_staged_labels_after_value_budget_refusal_
 /// does not come back Public through an aggregate read (`[secret].join()`
 /// was Public).
 #[test]
+fn packed_numeric_search_requires_full_coverage_and_preserves_binary64_equality() {
+    use BuiltinFunctionKind::{ArrayIncludes, ArrayIndexOf, ArrayLastIndexOf};
+
+    let mut core = test_interpreter();
+    let ints = core
+        .alloc_array_from_values(&[Value::Int(-3), Value::Int(0), Value::Int(-3)])
+        .unwrap();
+    let floats = core
+        .alloc_array_from_values(&[
+            Value::Float(Float64::new(f64::NAN)),
+            Value::Float(Float64::new(-0.0)),
+            Value::Float(Float64::new(0.25)),
+            Value::Int(0),
+        ])
+        .unwrap();
+    core.clear_pending_hostcall_result_label();
+    let before = core.estimated_memory_bytes();
+    for (id, kind, query, range, expected) in [
+        (ints, ArrayIndexOf, -3.0, 1..3, Value::Int(2)),
+        (ints, ArrayLastIndexOf, -3.0, 0..2, Value::Int(0)),
+        (ints, ArrayIncludes, -0.0, 0..3, Value::Bool(true)),
+        (ints, ArrayIncludes, 0.25, 0..3, Value::Bool(false)),
+        (ints, ArrayIndexOf, f64::NAN, 0..3, Value::Int(-1)),
+        (floats, ArrayIndexOf, 0.0, 0..4, Value::Int(1)),
+        (floats, ArrayLastIndexOf, -0.0, 0..4, Value::Int(3)),
+        (floats, ArrayIndexOf, f64::NAN, 0..4, Value::Int(-1)),
+        (floats, ArrayIncludes, f64::NAN, 0..4, Value::Bool(true)),
+        (floats, ArrayIncludes, f64::NAN, 1..4, Value::Bool(false)),
+        (floats, ArrayIncludes, 0.25, 2..2, Value::Bool(false)),
+    ] {
+        assert_eq!(
+            core.search_public_numeric_array(id, kind, &Value::Float(Float64::new(query)), range),
+            Some(expected),
+            "{kind:?} {query}"
+        );
+    }
+    assert_eq!(
+        core.search_public_numeric_array(ints, ArrayIndexOf, &Value::Int(-3), 0..4),
+        None
+    );
+    assert_eq!(
+        core.search_public_numeric_array(floats, ArrayIncludes, &Value::str("0"), 0..4),
+        None
+    );
+    assert_eq!(core.estimated_memory_bytes(), before);
+}
+
+#[test]
+fn numeric_search_joins_only_labels_observed_before_a_hit() {
+    use crate::baseline_interpreter::tests_builtins_and_modules::active_builtin_regressions::call_builtin_for_test;
+    use BuiltinFunctionKind::{ArrayIncludes, ArrayIndexOf, ArrayLastIndexOf};
+
+    let mut core = test_interpreter();
+    let id = core
+        .alloc_array_from_values(&[Value::Int(7), Value::Int(8), Value::Int(9)])
+        .unwrap();
+    core.set_own_property_label(id, "1", &Label::Secret)
+        .unwrap();
+    for (kind, needle, answer, expected_label) in [
+        (ArrayIndexOf, 7, Value::Int(0), Label::Public),
+        (ArrayIndexOf, 9, Value::Int(2), Label::Secret),
+        (ArrayIncludes, 8, Value::Bool(true), Label::Secret),
+        (ArrayIncludes, 6, Value::Bool(false), Label::Secret),
+        (ArrayLastIndexOf, 9, Value::Int(2), Label::Public),
+        (ArrayLastIndexOf, 7, Value::Int(0), Label::Secret),
+    ] {
+        core.clear_pending_hostcall_result_label();
+        let query = Value::Int(needle);
+        assert_eq!(
+            core.search_public_numeric_array(id, kind, &query, 0..3),
+            None
+        );
+        assert_eq!(
+            call_builtin_for_test(&mut core, BuiltinFunction::new_kind(kind), id, &[query])
+                .expect("search completes"),
+            answer
+        );
+        assert_eq!(
+            core.take_pending_hostcall_result_label()
+                .unwrap_or(Label::Public),
+            expected_label,
+            "{kind:?} {needle}"
+        );
+    }
+}
+
+#[test]
 fn array_aggregate_reads_join_stored_element_labels() {
     use crate::baseline_interpreter::tests_builtins_and_modules::active_builtin_regressions::call_builtin_for_test;
 

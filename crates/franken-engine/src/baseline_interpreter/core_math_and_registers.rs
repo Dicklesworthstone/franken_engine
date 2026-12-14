@@ -2232,7 +2232,7 @@ impl InterpreterCore {
             let element = self
                 .array_index_get(Some(module), current, index)?
                 .unwrap_or(Value::Undefined);
-            self.join_element_stored_label(current, index as u64)?;
+            self.join_element_stored_label(current, index)?;
             self.observe_date_value_label(&element)?;
             if let Some(label) = self.pending_hostcall_result_label.as_ref() {
                 observed_label = observed_label.join(label);
@@ -8493,10 +8493,11 @@ impl InterpreterCore {
     pub(super) fn join_element_stored_label(
         &mut self,
         object_id: ObjectId,
-        index: u64,
+        index: usize,
     ) -> Result<(), InterpreterError> {
-        let key = RuntimePropertyKey::String(JsString::from(index.to_string()));
-        let mut label = self.runtime_property_label(object_id, &key);
+        // Re-select the owner after a getter runs. An own canonical index
+        // can use the numeric label store without formatting a string key.
+        let mut label = self.array_element_label(object_id, index);
         if let Some(storage) = self.binary_storage_label_ref(object_id) {
             label = label.join(storage);
         }

@@ -300,6 +300,93 @@ impl InterpreterCore {
         }
     }
 
+    /// Search only live, own numeric data after converting fromIndex. That
+    /// conversion can run arbitrary guest code, so check the current store
+    /// against the original bounds here. A complete packed span has no
+    /// holes to charge, inherited reads, callbacks or per-slot labels.
+    pub(super) fn search_public_numeric_array(
+        &self,
+        array: ObjectId,
+        kind: BuiltinFunctionKind,
+        search: &Value,
+        range: std::ops::Range<usize>,
+    ) -> Option<Value> {
+        use dense_elems::DenseElems;
+
+        fn scan<T: PartialEq>(
+            values: &[T],
+            needle: T,
+            first: usize,
+            kind: BuiltinFunctionKind,
+        ) -> Value {
+            let offset = match kind {
+                BuiltinFunctionKind::ArrayIncludes => return Value::Bool(values.contains(&needle)),
+                BuiltinFunctionKind::ArrayLastIndexOf => values.iter().rposition(|v| *v == needle),
+                _ => values.iter().position(|v| *v == needle),
+            };
+            // The input range is bounded by the packed array's u32 length.
+            Value::Int(offset.map_or(-1, |i| (first + i) as i64))
+        }
+
+        let object = self.heap.get(array.0 as usize)?;
+        if !object.is_array
+            || object.brand().is_some()
+            || object.typed_array.is_some()
+            || !object.property_labels_exact_empty()
+            || !object.property_attributes_is_empty()
+            || object.properties.has_exact_only_keys()
+            || self.mapped_argument_bindings.contains_key(&array)
+            || self.object_mutation_labels.contains_key(&array)
+            || self.binary_storage_label_ref(array).is_some()
+            || !matches!(
+                self.pending_hostcall_result_label,
+                None | Some(Label::Public)
+            )
+        {
+            return None;
+        }
+        let number = match search {
+            Value::Int(i) => *i as f64,
+            Value::Float(f) => f.inner(),
+            _ => return None,
+        };
+        let first = range.start;
+        let miss = match kind {
+            BuiltinFunctionKind::ArrayIncludes => Value::Bool(false),
+            BuiltinFunctionKind::ArrayIndexOf | BuiltinFunctionKind::ArrayLastIndexOf => {
+                Value::Int(-1)
+            }
+            _ => return None,
+        };
+        // Inspect the representation under the same immutable borrow as
+        // the guards. Skipping the shifted head keeps the result relative
+        // to the current array, even after shift, unshift or splice.
+        match &object.properties.dense_elems {
+            DenseElems::PackedSmi(values, head) => {
+                let values = values.get(*head as usize..)?.get(range)?;
+                let integer = number as i32;
+                if f64::from(integer) != number {
+                    return Some(miss);
+                }
+                Some(scan(values, integer, first, kind))
+            }
+            DenseElems::PackedF64(values, head) => {
+                let values = values.get(*head as usize..)?.get(range)?;
+                // SameValueZero treats NaN as equal to itself. Strict
+                // equality never does. Both agree on the signs of zero.
+                if number.is_nan() {
+                    return Some(if kind == BuiltinFunctionKind::ArrayIncludes {
+                        Value::Bool(values.iter().any(|value| value.is_nan()))
+                    } else {
+                        miss
+                    });
+                }
+                Some(scan(values, number, first, kind))
+            }
+            _ => None,
+        }
+    }
+
     #[inline(never)]
     pub(super) fn dispatch_builtin_function_inner(
         &mut self,
@@ -1601,7 +1688,7 @@ impl InterpreterCore {
                 let element = self
                     .array_index_get(Some(module), arr_id, last)?
                     .unwrap_or(Value::Undefined);
-                self.join_element_stored_label(arr_id, last as u64)?;
+                self.join_element_stored_label(arr_id, last)?;
                 // Sample trust immediately before the destructive mutation.
                 let was_dense = self.array_cache_is_dense(arr_id);
                 let trusted_dense_length = self.array_cache_matches_visible_length(arr_id, len);
@@ -1771,6 +1858,11 @@ impl InterpreterCore {
                     }
                     None => 0,
                 };
+                if let Some(result) =
+                    self.search_public_numeric_array(arr_id, builtin.kind, &search, from..len)
+                {
+                    return Ok(result);
+                }
                 let mut observed_label = self
                     .pending_hostcall_result_label
                     .clone()
@@ -1786,7 +1878,7 @@ impl InterpreterCore {
                         }
                         continue;
                     };
-                    self.join_element_stored_label(arr_id, i as u64)?;
+                    self.join_element_stored_label(arr_id, i)?;
                     if let Some(label) = self.pending_hostcall_result_label.as_ref() {
                         observed_label = observed_label.join(label);
                     }
@@ -1825,6 +1917,11 @@ impl InterpreterCore {
                     }
                     None => 0,
                 };
+                if let Some(result) =
+                    self.search_public_numeric_array(arr_id, builtin.kind, &search, from..len)
+                {
+                    return Ok(result);
+                }
                 let mut observed_label = self
                     .pending_hostcall_result_label
                     .clone()
@@ -1834,7 +1931,7 @@ impl InterpreterCore {
                     let element = self
                         .array_index_get(Some(module), arr_id, i)?
                         .unwrap_or(Value::Undefined);
-                    self.join_element_stored_label(arr_id, i as u64)?;
+                    self.join_element_stored_label(arr_id, i)?;
                     if let Some(label) = self.pending_hostcall_result_label.as_ref() {
                         observed_label = observed_label.join(label);
                     }
@@ -1944,7 +2041,7 @@ impl InterpreterCore {
                 let element = self
                     .array_index_get(Some(module), arr_id, idx as usize)?
                     .unwrap_or(Value::Undefined);
-                self.join_element_stored_label(arr_id, idx as u64)?;
+                self.join_element_stored_label(arr_id, idx as usize)?;
                 Ok(element)
             }
             BuiltinFunctionKind::ArrayFlat => {
@@ -2623,6 +2720,12 @@ impl InterpreterCore {
                     }
                     None => len - 1,
                 };
+                if let Ok(end) = usize::try_from(start.saturating_add(1))
+                    && let Some(result) =
+                        self.search_public_numeric_array(arr_id, builtin.kind, &search, 0..end)
+                {
+                    return Ok(result);
+                }
                 let mut observed_label = self
                     .pending_hostcall_result_label
                     .clone()
@@ -2633,7 +2736,7 @@ impl InterpreterCore {
                     // Holes are skipped, as in indexOf.
                     let element = self.array_index_get(Some(module), arr_id, index as usize)?;
                     if element.is_some() {
-                        self.join_element_stored_label(arr_id, index as u64)?;
+                        self.join_element_stored_label(arr_id, index as usize)?;
                     }
                     if let Some(label) = self.pending_hostcall_result_label.as_ref() {
                         observed_label = observed_label.join(label);

@@ -462,6 +462,8 @@ fn compile_fast_instruction(instruction: &Ir3Instruction) -> Option<FastOp> {
     }
 }
 
+const LITERAL_INLINE_LIMIT: usize = 8;
+
 /// Compiled Tier-I fast-path artifacts for an `Ir3Module`.
 pub(super) struct CompiledFastProgram {
     pub(super) ops: Arc<[FastOp]>,
@@ -482,96 +484,23 @@ pub(super) fn compile_fast_program(
         .iter()
         .map(|instr| compile_fast_instruction(instr).unwrap_or(FastOp::BASELINE))
         .collect();
-    // Pre-size literal `NewObject` allocations with the exact count of
-    // straight-line `CreateDataProperty` ops targeting that register (`0..=8`),
-    // eliminating 0->4 over-allocation on 1–3 property literals (`{ idx, payload }`,
-    // `{ a, b, c }`) and reallocations on 5–8 property literals.
-    let instr_len = module.instructions.len();
-    for i in 0..instr_len {
-        let Ir3Instruction::NewObject { dst } = module.instructions[i] else {
+    // Bound the lookahead for a fresh literal. The executor verifies each
+    // consecutive write against the live key and its learned shape transition.
+    for i in 0..ops.len() {
+        let FastOp {
+            opcode: FastOpcode::NewObject,
+            dst,
+            ..
+        } = ops[i]
+        else {
             continue;
         };
-        if ops[i].opcode != FastOpcode::NewObject {
-            continue;
-        }
-        let mut count = 0u64;
-        let scan_end = (i + 32).min(instr_len);
-        for instr in &module.instructions[i + 1..scan_end] {
-            match instr {
-                Ir3Instruction::CreateDataProperty { obj, .. } if *obj == dst => {
-                    count += 1;
-                    if count == 8 {
-                        break;
-                    }
-                }
-                Ir3Instruction::Jump { .. }
-                | Ir3Instruction::JumpIf { .. }
-                | Ir3Instruction::JumpIfNot { .. }
-                | Ir3Instruction::JumpIfNullish { .. }
-                | Ir3Instruction::Call { .. }
-                | Ir3Instruction::CallMethod { .. }
-                | Ir3Instruction::Construct { .. }
-                | Ir3Instruction::Return { .. }
-                | Ir3Instruction::ReturnUndefined
-                | Ir3Instruction::Throw { .. }
-                | Ir3Instruction::Halt
-                | Ir3Instruction::BeginTry { .. }
-                | Ir3Instruction::EndTry
-                | Ir3Instruction::EnterCatch { .. }
-                | Ir3Instruction::EnterFinally
-                | Ir3Instruction::EndFinally
-                | Ir3Instruction::ForInNext { .. }
-                | Ir3Instruction::ForOfNext { .. } => break,
-                Ir3Instruction::NewObject { dst: d }
-                | Ir3Instruction::NewArray { dst: d }
-                | Ir3Instruction::Move { dst: d, .. }
-                | Ir3Instruction::LoadInt { dst: d, .. }
-                | Ir3Instruction::LoadFloat { dst: d, .. }
-                | Ir3Instruction::LoadBool { dst: d, .. }
-                | Ir3Instruction::LoadNull { dst: d }
-                | Ir3Instruction::LoadUndefined { dst: d }
-                | Ir3Instruction::LoadStr { dst: d, .. }
-                | Ir3Instruction::LoadName { dst: d, .. }
-                | Ir3Instruction::LoadScoped { dst: d, .. }
-                | Ir3Instruction::GetProperty { dst: d, .. }
-                | Ir3Instruction::GetPropertyStatic { dst: d, .. }
-                | Ir3Instruction::Add { dst: d, .. }
-                | Ir3Instruction::Sub { dst: d, .. }
-                | Ir3Instruction::Mul { dst: d, .. }
-                | Ir3Instruction::Div { dst: d, .. }
-                | Ir3Instruction::Mod { dst: d, .. }
-                | Ir3Instruction::Inc { dst: d, .. }
-                | Ir3Instruction::Dec { dst: d, .. }
-                | Ir3Instruction::UnaryNeg { dst: d, .. }
-                | Ir3Instruction::UnaryPlus { dst: d, .. }
-                | Ir3Instruction::LogicalNot { dst: d, .. }
-                | Ir3Instruction::BitNot { dst: d, .. }
-                | Ir3Instruction::Void { dst: d, .. }
-                | Ir3Instruction::Lt { dst: d, .. }
-                | Ir3Instruction::Lte { dst: d, .. }
-                | Ir3Instruction::Gt { dst: d, .. }
-                | Ir3Instruction::Gte { dst: d, .. }
-                | Ir3Instruction::Eq { dst: d, .. }
-                | Ir3Instruction::StrictEq { dst: d, .. }
-                | Ir3Instruction::NotEq { dst: d, .. }
-                | Ir3Instruction::StrictNotEq { dst: d, .. }
-                | Ir3Instruction::BitAnd { dst: d, .. }
-                | Ir3Instruction::BitOr { dst: d, .. }
-                | Ir3Instruction::BitXor { dst: d, .. }
-                | Ir3Instruction::Shl { dst: d, .. }
-                | Ir3Instruction::Shr { dst: d, .. }
-                | Ir3Instruction::Ushr { dst: d, .. }
-                | Ir3Instruction::LoadThis { dst: d }
-                | Ir3Instruction::LoadNewTarget { dst: d }
-                | Ir3Instruction::HostCall { dst: d, .. }
-                    if *d == dst =>
-                {
-                    break;
-                }
-                _ => {}
-            }
-        }
-        ops[i].payload = count;
+        let count = ops[i + 1..]
+            .iter()
+            .take(LITERAL_INLINE_LIMIT)
+            .take_while(|op| op.opcode == FastOpcode::CreateDataProperty && op.dst == dst)
+            .count();
+        ops[i].payload = count as u64;
     }
     let (scc_ids, quanta) = compute_fast_tarjan_loop_quanta(module, &ops);
     let fast_call_fns =
@@ -3951,6 +3880,82 @@ impl InterpreterCore {
         }
     }
 
+    /// A warm CreateProp chain describes the exact insertion order and
+    /// attributes of a fresh plain literal. A miss at *any* slot must leave
+    /// the first CreateDataProperty as the next ordinary instruction.
+    #[inline]
+    fn install_cached_literal(
+        &mut self,
+        receiver: ObjectId,
+        mut from: u32,
+        dst: u16,
+        frame: std::ops::Range<usize>,
+        ops: &[FastOp],
+        caches: &[IpIcSlot],
+    ) -> Option<u64> {
+        if !(2..=LITERAL_INLINE_LIMIT).contains(&ops.len())
+            || caches.len() != ops.len()
+            || from == SHAPE_ID_UNVERIFIED
+        {
+            return None;
+        }
+        let IpIcSlot::CreateProp { to_shape_id, .. } = caches.last()? else {
+            return None;
+        };
+        let shape = self.shape_table.descriptor(*to_shape_id)?;
+        if shape.len() != ops.len()
+            || shape.is_array
+            || shape.is_frozen
+            || shape.is_builtin_prototype
+        {
+            return None;
+        }
+        let values = self.registers.value.get(frame)?;
+        let mut tags = [TaggedVal::UNDEFINED; LITERAL_INLINE_LIMIT];
+        for (index, (op, cache)) in ops.iter().zip(caches).enumerate() {
+            let IpIcSlot::CreateProp {
+                from_shape_id,
+                key,
+                entry_base_bytes: 8,
+                to_shape_id,
+                to_slot,
+            } = cache
+            else {
+                return None;
+            };
+            if op.opcode != FastOpcode::CreateDataProperty
+                || op.dst != dst
+                || *from_shape_id != from
+                || *to_slot != index
+                || shape.key_at(index) != Some(key.as_str())
+                || shape.flags.get(index) != Some(&super::dense_elems::SHAPE_FLAG_DEFAULT_DATA)
+            {
+                return None;
+            }
+            let Value::Str(name) = values.get(usize::from(op.lhs))? else {
+                return None;
+            };
+            if name.as_str()? != key.as_str() {
+                return None;
+            }
+            tags[index] = super::dense_elems::try_encode_lossless_inline_tagged(
+                values.get(usize::from(op.rhs))?,
+            )?;
+            from = *to_shape_id;
+        }
+        let shape = Arc::clone(shape);
+        self.heap
+            .value
+            .extend_plain_shape(
+                receiver.0 as usize,
+                &tags[..ops.len()],
+                ops.len() - 1,
+                shape.id,
+                |properties, slots| properties.init_shaped_inline(shape, slots),
+            )
+            .ok()
+    }
+
     /// Hoisted Tarjan SCC fast loop quantum executor.
     ///
     /// Executes up to 4096 verified single-entry acyclic-body loop iterations
@@ -6764,6 +6769,46 @@ impl InterpreterCore {
                     write_object_reg!(dst, ObjectId(id_u32));
                     exec_ticks += 1;
                     ip += 1;
+                    // This is the only point where the receiver is known
+                    // fresh. No user calls, branches, hooks or witnesses can
+                    // intervene between these public data definitions.
+                    let count = op.payload as usize;
+                    let end = ip.saturating_add(count);
+                    let bytes = op
+                        .payload
+                        .saturating_mul(std::mem::size_of::<TaggedVal>() as u64);
+                    if count >= 2
+                        && !linear
+                        && fast_frames.is_empty()
+                        && exec_ticks.saturating_add(op.payload)
+                            <= budget_limit.min(next_checkpoint_tick)
+                        && est_mem.saturating_add(bytes) <= max_base_mem
+                        && (!gc_safe_at_depth
+                            || (self.heap.value.live_len() < gc_trigger_objects
+                                && est_mem.saturating_add(bytes) < gc_trigger_bytes))
+                        && !(ip..end).contains(&header_ip)
+                        && fast_sccs
+                            .get(ip..end)
+                            .is_some_and(|ids| ids.iter().all(|&id| id == header_scc_id))
+                        && let Some(ops) = fast_ops.get(ip..end)
+                        && let Some(caches) = ic_table.slots.get(ip..end)
+                        && let Some(added) = self.install_cached_literal(
+                            ObjectId(id_u32),
+                            empty_shape_id,
+                            op.dst,
+                            base..base + frame_limit,
+                            ops,
+                            caches,
+                        )
+                    {
+                        debug_assert_eq!(added, bytes);
+                        est_mem = est_mem.saturating_add(added);
+                        note_remembered!(ObjectId(id_u32));
+                        // One label join and one heap write per property.
+                        total_writes += 2 * op.payload;
+                        exec_ticks += op.payload;
+                        ip = end;
+                    }
                 }
                 Op::NewArray => {
                     if allocation_hooks_enabled && unsampled_allocs_remaining == 0 {
@@ -14389,6 +14434,167 @@ mod tests {
             ),
         ] {
             assert_fast_matches_tier_r(src, Value::Int(expected), 100_000);
+        }
+    }
+
+    #[test]
+    fn fast_tarjan_literal_cache_misses_leave_no_partial_fields_or_charges() {
+        use super::{FastOp, FastOpcode, IpIcSlot, ObjectId, TaggedVal};
+        use crate::baseline_interpreter::dense_elems::SHAPE_FLAG_DEFAULT_DATA;
+        use std::sync::Arc;
+
+        let mut core = InterpreterCore::new(InterpreterConfig::quickjs_defaults(), "literal");
+        let empty = core.shape_table.empty_plain_shape_id();
+        let index = core.heap.value.len();
+        let oid = ObjectId(u32::try_from(index).unwrap());
+        core.heap
+            .value
+            .push_plain_empty_with_cap(None, None, false, empty, 3);
+        let before = core.heap.value.estimated_bytes();
+        let mut shape = empty;
+        let mut caches = Vec::new();
+        let mut ops = Vec::new();
+        core.registers.value = vec![Value::Undefined, Value::Object(oid)];
+        for (i, key) in ["x", "y", "z"].into_iter().enumerate() {
+            let (to, _, slot) = core
+                .shape_table
+                .transition_add_property(shape, key, SHAPE_FLAG_DEFAULT_DATA)
+                .unwrap();
+            caches.push(IpIcSlot::CreateProp {
+                from_shape_id: shape,
+                key: Arc::new(key.to_owned()),
+                entry_base_bytes: 8,
+                to_shape_id: to,
+                to_slot: slot,
+            });
+            shape = to;
+            let key_reg = 1 + 2 * i as u32;
+            ops.push(
+                FastOp::with_binary(FastOpcode::CreateDataProperty, 0, key_reg, key_reg + 1)
+                    .unwrap(),
+            );
+            core.registers
+                .value
+                .extend([Value::str(key), Value::Int(i as i64)]);
+        }
+        let attempt = |core: &mut InterpreterCore, end, ops: &[FastOp], caches: &[IpIcSlot]| {
+            core.install_cached_literal(oid, empty, 0, 1..end, ops, caches)
+        };
+        let end = core.registers.value.len();
+        for i in 0..ops.len() {
+            let key_reg = 2 + i * 2;
+            let key = std::mem::replace(&mut core.registers.value[key_reg], Value::str("changed"));
+            assert_eq!(attempt(&mut core, end, &ops, &caches), None);
+            core.registers.value[key_reg] = key;
+            core.registers.value[key_reg + 1] = Value::str("too long to inline");
+            assert_eq!(attempt(&mut core, end, &ops, &caches), None);
+            core.registers.value[key_reg + 1] = Value::Int(i as i64);
+            assert_eq!(core.heap.value.estimated_bytes(), before);
+            let (id, object) = core.heap.value.get_with_shape(index).unwrap();
+            assert_eq!(id, empty);
+            assert!(object.properties.is_plain_empty());
+        }
+        assert_eq!(attempt(&mut core, end - 1, &ops, &caches), None);
+        let mut invalid = ops.clone();
+        invalid[2].dst = 1;
+        assert_eq!(attempt(&mut core, end, &invalid, &caches), None);
+        invalid[2].opcode = FastOpcode::Jump;
+        invalid[2].dst = 0;
+        assert_eq!(attempt(&mut core, end, &invalid, &caches), None);
+        caches.swap(0, 1);
+        assert_eq!(attempt(&mut core, end, &ops, &caches), None);
+        caches.swap(0, 1);
+        let added = std::mem::size_of::<[TaggedVal; 3]>() as u64;
+        assert_eq!(attempt(&mut core, end, &ops, &caches), Some(added));
+        assert_eq!(attempt(&mut core, end, &ops, &caches), None);
+        assert_eq!(core.heap.value.estimated_bytes(), before + added);
+        let (id, object) = core.heap.value.get_with_shape(index).unwrap();
+        assert_eq!(id, shape);
+        assert_eq!(object.properties.get("x"), Some(&Value::Int(0)));
+        assert_eq!(object.properties.get("y"), Some(&Value::Int(1)));
+        assert_eq!(object.properties.get("z"), Some(&Value::Int(2)));
+    }
+
+    #[test]
+    fn fast_tarjan_literal_partial_execution_keeps_heap_hooks_and_witness() {
+        // Sweep across every instruction in a warmed iteration, then let
+        // the loop finish with both inline and overflow values.
+        let module = lower_script(
+            "var n=0,i=0; while(i<132) {
+                var k=i===75?'overflow':'ok';
+                var o={x:i,y:i+2,z:k}; n+=o.x+o.y+o.z.length; i++;
+            } n;",
+        );
+        let program = CompactTier1Program::compile(&module).unwrap();
+        for budget in (1540..1588).chain([100_000]) {
+            let run = |plan| {
+                let mut config = InterpreterConfig::quickjs_defaults();
+                config.granted_capabilities = test_capabilities();
+                config.instruction_budget = budget;
+                let mut core = InterpreterCore::new(config, "literal-prefix");
+                core.jit_hot_threshold = 16;
+                let hook = budgeted_hooks();
+                core.hook = Some(hook.clone());
+                let result = core
+                    .execute_with_trace_handoff(&module, plan, TraceHandoff::RetainInCore)
+                    .map(|result| result.value);
+                (core, hook, result)
+            };
+            let (fast, observed, actual) = run(Some(&program));
+            let (ordinary, reference, expected) = run(None);
+            assert_eq!(actual, expected, "budget {budget}");
+            if budget == 100_000 {
+                assert_eq!(actual, Ok(Value::Int(132 * 135 + 6)));
+            } else {
+                assert!(matches!(
+                    actual,
+                    Err(super::InterpreterError::BudgetExhausted { .. })
+                ));
+            }
+            assert_eq!(fast.instructions_executed, ordinary.instructions_executed);
+            assert_eq!(fast.ip, ordinary.ip);
+            assert_eq!(fast.registers.value, ordinary.registers.value);
+            assert_eq!(fast.register_labels, ordinary.register_labels);
+            assert_eq!(fast.register_dirty_end, ordinary.register_dirty_end);
+            assert!(fast.heap.value == ordinary.heap.value, "heap at {budget}");
+            assert_eq!(
+                fast.heap.value.estimated_bytes(),
+                ordinary.heap.value.estimated_bytes()
+            );
+            assert_eq!(fast.estimated_memory_bytes, ordinary.estimated_memory_bytes);
+            assert_eq!(fast.seed_epoch, ordinary.seed_epoch);
+            assert_eq!(
+                fast.gc_get_remembered_set(),
+                ordinary.gc_get_remembered_set()
+            );
+            assert_eq!(fast.nondeterminism_trace, ordinary.nondeterminism_trace);
+            assert_eq!(fast.events, ordinary.events);
+            assert_eq!(observed.tripwire_stats(), reference.tripwire_stats());
+            assert_eq!(observed.decision_records(), reference.decision_records());
+        }
+    }
+
+    #[test]
+    fn fast_tarjan_literal_transitions_preserve_names_and_distinct_objects() {
+        for (source, expected) in [
+            (
+                "var i=0,n=0;while(i<100){var o={a:i,a:2,b:i};n+=o.a+o.b;i++;} n;",
+                5150,
+            ),
+            (
+                "var i=0,n=0;while(i<100){var o={a:i,0:3,b:i};n+=o[0]+o.a+o.b;i++;} n;",
+                10200,
+            ),
+            (
+                "var i=0,n=0;while(i<100){var o={a:i,b:i+1,c:3,d:4,e:5,f:6,g:7,h:8,j:i};n+=o.h+o.j;i++;} n;",
+                5750,
+            ),
+            (
+                "var i=0,n=0,p={v:2};while(i<100){var o={v:i,prev:p};n+=o.prev.v;p=o;i++;} n;",
+                4853,
+            ),
+        ] {
+            assert_fast_matches_tier_r(source, Value::Int(expected), 100_000);
         }
     }
 

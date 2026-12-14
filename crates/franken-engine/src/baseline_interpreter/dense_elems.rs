@@ -2320,15 +2320,30 @@ impl ObjectProperties {
         shape: Arc<ShapeDescriptor>,
         pair: [TaggedVal; 2],
     ) -> Result<usize, [TaggedVal; 2]> {
-        if !matches!(self.ordinary, OrdinaryProps::Empty) || shape.len() != pair.len() {
-            return Err(pair);
+        self.init_shaped_inline(shape, &pair).map_err(|_| pair)
+    }
+
+    /// Publish all the admitted inline slots of a fresh object at once.
+    /// Failure leaves the empty layout and its materialized view untouched.
+    #[inline]
+    pub(super) fn init_shaped_inline<'a>(
+        &mut self,
+        shape: Arc<ShapeDescriptor>,
+        slots: &'a [TaggedVal],
+    ) -> Result<usize, &'a [TaggedVal]> {
+        if slots.is_empty()
+            || shape.len() != slots.len()
+            || !matches!(self.ordinary, OrdinaryProps::Empty)
+            || !self.dense_elems.is_dense_empty()
+        {
+            return Err(slots);
         }
         self.invalidate_view();
         self.ordinary = OrdinaryProps::ShapedInline {
             shape,
-            slots: Vec::from(pair),
+            slots: Vec::from(slots),
         };
-        Ok(pair.len() - 1)
+        Ok(slots.len() - 1)
     }
 
     /// Initialize `"length"` at slot 0 of an empty array using `next_shape`

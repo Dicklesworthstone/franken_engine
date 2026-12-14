@@ -199,6 +199,60 @@ console.log(delete C.from, typeof C.from, typeof Temporal.PlainDate.from);
 }
 
 #[test]
+fn month_code_and_offset_require_string_primitives() {
+    let field_errors =
+        "TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,RangeError,RangeError";
+    both(
+        r#"
+const D=Temporal.PlainDate, Z=Temporal.ZonedDateTime;
+for(const test of [
+    x=>D.from({year:2024,monthCode:x,day:1}),
+    x=>D.from({calendar:'gregory',era:x,eraYear:2024,month:7,day:1}),
+    x=>Z.from({year:2024,month:7,day:1,offset:x,timeZone:"UTC"},{offset:"ignore"}),
+    x=>Temporal.PlainYearMonth.from({year:2024,monthCode:x}),
+    x=>Temporal.PlainMonthDay.from({monthCode:x,day:1})
+]) {
+    const log=[];
+    for (const x of [0,null,true,1000n,Symbol(),{toString(){return 5;}},{},'bad']) {
+        try { test(x); log.push("ok"); } catch (e) { log.push(e.name) }
+    }
+    console.log(log.join());
+}
+"#,
+        &[
+            field_errors,
+            "RangeError,RangeError,RangeError,RangeError,TypeError,RangeError,RangeError,RangeError",
+            field_errors,
+            field_errors,
+            field_errors,
+        ],
+    );
+    both(
+        r#"
+let log=[];
+const text=s=>({[Symbol.toPrimitive](hint){log.push(hint);return s}});
+let d=Temporal.PlainDate.from({year:2026,monthCode:text("M05"),day:2});
+let z=Temporal.ZonedDateTime.from({year:2026,month:1,day:1,timeZone:"UTC",offset:text("+00:00")});
+console.log(d.toString(),z.offset,log.join());
+const boom={};log=[];
+try {
+    Temporal.PlainDate.from({monthCode:{
+        toString(){log.push('toString');return{}},valueOf(){log.push('valueOf');return 3}
+    },get year(){log.push('year');throw boom},day:1})
+} catch(e) {console.log(e.name,log.join())}
+try{z.with({offset:{toString(){throw boom}}})}catch(e){console.log(e===boom)}
+try{d.add({days:1},{overflow:text(1)})}catch(e){console.log(e.name)}
+"#,
+        &[
+            "2026-05-02 +00:00 string,string",
+            "TypeError toString,valueOf",
+            "true",
+            "RangeError",
+        ],
+    );
+}
+
+#[test]
 fn conversions_precede_new_target_and_reject_invalid_values() {
     both(
         r#"

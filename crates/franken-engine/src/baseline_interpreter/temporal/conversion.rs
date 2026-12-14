@@ -88,6 +88,26 @@ impl InterpreterCore {
         Ok(text.to_string())
     }
 
+    /// Month codes and offsets use ToPrimitive with the string hint, then
+    /// require an actual string. Era names and option values use ToString.
+    fn temporal_string_field<T>(
+        &mut self,
+        module: &Ir3Module,
+        value: Value,
+        parse: impl FnOnce(&[u8]) -> Result<T, TemporalError>,
+    ) -> ResultOf<T> {
+        let primitive = self.coerce_runtime_primitive(Some(module), value, true)?;
+        self.conversion_observe_hooks()?;
+        let Value::Str(text) = primitive else {
+            return Err(type_error("Temporal string field", primitive.type_name()));
+        };
+        self.temporal_text(&text)?;
+        let input = text
+            .as_str()
+            .ok_or_else(|| range("invalid Temporal string field"))?;
+        Ok(parse(input.as_bytes())?)
+    }
+
     pub(super) fn temporal_nanoseconds(
         &mut self,
         module: &Ir3Module,
@@ -457,9 +477,8 @@ impl InterpreterCore {
                 "day" => fields.date.day = Some(self.temporal_positive_field(module, value)?),
                 "month" => fields.date.month = Some(self.temporal_positive_field(module, value)?),
                 "monthCode" => {
-                    fields.date.month_code = Some(MonthCode::try_from_utf8(
-                        self.temporal_string(module, value)?.as_bytes(),
-                    )?)
+                    fields.date.month_code =
+                        Some(self.temporal_string_field(module, value, MonthCode::try_from_utf8)?)
                 }
                 "year" => {
                     fields.date.year = Some(narrow(self.temporal_number(module, value, false)?)?)
@@ -476,9 +495,8 @@ impl InterpreterCore {
                         Some(narrow(self.temporal_number(module, value, false)?)?)
                 }
                 "offset" => {
-                    fields.offset = Some(UtcOffset::from_utf8(
-                        self.temporal_string(module, value)?.as_bytes(),
-                    )?)
+                    fields.offset =
+                        Some(self.temporal_string_field(module, value, UtcOffset::from_utf8)?)
                 }
                 "timeZone" => fields.zone = Some(self.temporal_zone(&value)?),
                 _ => {

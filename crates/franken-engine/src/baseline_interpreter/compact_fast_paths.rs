@@ -3683,6 +3683,59 @@ impl InterpreterCore {
         Some(original)
     }
 
+    /// The property load already witnessed the method. Check the actual
+    /// callee left in the register, including when evaluating the index
+    /// changed the prototype. Objects can reenter JS during ToNumber and
+    /// Symbol/BigInt can throw, so leave those calls entirely to dispatch.
+    fn quantum_string_code(
+        &self,
+        callee: usize,
+        receiver: usize,
+        args: std::ops::Range<usize>,
+    ) -> Option<FastScalar> {
+        let Value::BuiltinFunction(builtin) = &self.registers.value[callee] else {
+            return None;
+        };
+        if builtin.bound_object.is_some()
+            || builtin.iterator_handle.is_some()
+            || !builtin.module_specifier.is_empty()
+            || Self::native_value_host_effect_tag(builtin).is_some()
+        {
+            return None;
+        }
+        let Value::Str(string) = &self.registers.value[receiver] else {
+            return None;
+        };
+        let index = match self.registers.value.get(args)? {
+            [] => 0,
+            [
+                arg @ (Value::Int(_)
+                | Value::Float(_)
+                | Value::Bool(_)
+                | Value::Null
+                | Value::Undefined),
+            ] => Self::value_as_integer(arg),
+            _ => return None,
+        };
+        // A trailing surrogate always addresses its own unit, even if it
+        // also forms a pair with the preceding high surrogate.
+        let index = usize::try_from(index).ok();
+        match builtin.kind {
+            BuiltinFunctionKind::StringCharCodeAt => {
+                Some(index.and_then(|i| string.code_unit_at(i)).map_or_else(
+                    || FastScalar::Float(Float64::new(f64::NAN)),
+                    |u| FastScalar::Int(i64::from(u)),
+                ))
+            }
+            BuiltinFunctionKind::StringCodePointAt => Some(
+                index
+                    .and_then(|i| string.code_point_at(i))
+                    .map_or(FastScalar::Undefined, |p| FastScalar::Int(i64::from(p))),
+            ),
+            _ => None,
+        }
+    }
+
     /// A numeric Math call has no guest effects. The normal dispatcher
     /// handles every retained event, including its argument digest. Once
     /// full, record the identical refusal at the call's completion tick.
@@ -7545,6 +7598,20 @@ impl InterpreterCore {
                                 break;
                             };
                             write_bool_reg!(dst, matched);
+                            exec_ticks += 1;
+                            ip += 1;
+                        }
+                        BuiltinFunctionKind::StringCharCodeAt
+                        | BuiltinFunctionKind::StringCodePointAt => {
+                            let start = base + args_start;
+                            let Some(result) = self.quantum_string_code(
+                                base + callee_reg,
+                                base + recv_reg,
+                                start..start + args_count,
+                            ) else {
+                                break;
+                            };
+                            write_fast_scalar!(dst, result);
                             exec_ticks += 1;
                             ip += 1;
                         }
@@ -12489,6 +12556,179 @@ mod tests {
         assert_eq!(observed.decision_records(), reference.decision_records());
         // The loop must resume after each sample, including the fourth.
         assert!(fast.tier_i_specialized_instructions_executed >= 4099 * 24);
+    }
+
+    #[test]
+    fn fast_method_string_codes_match_the_builtin_at_utf16_boundaries() {
+        use super::{FastScalar, JsString};
+        use crate::baseline_interpreter::BuiltinFunction;
+        use crate::ir_contract::RegRange;
+
+        let module = lower_script("0;");
+        let mut core = InterpreterCore::new(InterpreterConfig::quickjs_defaults(), "codes");
+        let text = JsString::from_code_units(&[65, 0xd83d, 0xde00, 0xd800, 66, 0xdc00]);
+        let float = |x| Value::Float(Float64::new(x));
+        core.seed_register(1, Value::Str(text.clone())).unwrap();
+        for point in [false, true] {
+            let mut builtin = if point {
+                BuiltinFunction::string_code_point_at()
+            } else {
+                BuiltinFunction::string_char_code_at()
+            };
+            core.seed_register(0, Value::BuiltinFunction(builtin.clone()))
+                .unwrap();
+            for arg in (-1..=6).map(Value::Int).map(Some).chain([
+                None,
+                Some(Value::Undefined),
+                Some(Value::Null),
+                Some(Value::Bool(true)),
+                Some(float(f64::NAN)),
+                Some(float(-0.5)),
+                Some(float(1.9)),
+                Some(float(f64::INFINITY)),
+                Some(float(f64::NEG_INFINITY)),
+                Some(Value::Int(i64::MAX)),
+            ]) {
+                let count = u32::from(arg.is_some());
+                if let Some(arg) = arg {
+                    core.seed_register(2, arg).unwrap();
+                }
+                let args = RegRange { start: 2, count };
+                let expected = if point {
+                    core.string_code_point_at_impl(&module, &text, args)
+                } else {
+                    core.string_char_code_at_impl(&module, &text, args)
+                }
+                .unwrap();
+                let got = core
+                    .quantum_string_code(0, 1, 2..2 + count as usize)
+                    .map(FastScalar::into_value);
+                assert_eq!(got, Some(expected));
+            }
+            core.seed_register(2, Value::Str("0x1".into())).unwrap();
+            assert!(core.quantum_string_code(0, 1, 2..3).is_none());
+            assert!(core.quantum_string_code(0, 0, 2..2).is_none());
+            builtin.bound_object = Some(0);
+            core.seed_register(0, Value::BuiltinFunction(builtin))
+                .unwrap();
+            assert!(core.quantum_string_code(0, 1, 2..2).is_none());
+        }
+    }
+
+    #[test]
+    fn fast_method_string_codes_stay_in_the_quantum_across_calls() {
+        use super::InterpreterError;
+
+        for method in ["charCodeAt", "codePointAt"] {
+            let module = lower_script(&format!(
+                r#"let text = "a\uD83D\uDE00\uD800", s = 0;
+                   for (let i=0; i<2000; ++i) s += text.{method}(i & 3); s;"#
+            ));
+            let program = CompactTier1Program::compile(&module).unwrap();
+            let at_header = || {
+                let mut config = InterpreterConfig::quickjs_defaults();
+                config.instruction_budget = 300;
+                config.granted_capabilities = test_capabilities();
+                let mut core = InterpreterCore::new(config, "codes");
+                core.prepare_execution(&module).unwrap();
+                loop {
+                    assert!(matches!(
+                        core.run_loop_labeled_with_compact_tier1(&module, None),
+                        Err(InterpreterError::BudgetExhausted { .. })
+                    ));
+                    if program.fast_loop_quantum_at(core.ip).is_some() {
+                        break core;
+                    }
+                    assert!(core.instructions_executed < 400);
+                    core.config.instruction_budget = core.instructions_executed + 1;
+                }
+            };
+            let mut fast = at_header();
+            let mut slow = at_header();
+            let quantum = program.fast_loop_quantum_at(fast.ip).unwrap();
+            let start = fast.instructions_executed;
+            fast.config.instruction_budget = start + 2048;
+            assert!(
+                fast.execute_hoisted_fast_tarjan_quantum(&module, &program, quantum, &mut None)
+            );
+            assert!(
+                fast.instructions_executed > start + 128,
+                "{method} broke at the call"
+            );
+            slow.config.instruction_budget = fast.instructions_executed;
+            assert!(matches!(
+                slow.run_loop_labeled_with_compact_tier1(&module, None),
+                Err(InterpreterError::BudgetExhausted { .. })
+            ));
+            assert_eq!(fast.instructions_executed, slow.instructions_executed);
+            assert_eq!(fast.ip, slow.ip);
+            assert_eq!(fast.seed_epoch, slow.seed_epoch);
+            assert_eq!(fast.registers.value, slow.registers.value);
+            assert_eq!(fast.register_labels, slow.register_labels);
+            assert_eq!(fast.nondeterminism_trace, slow.nondeterminism_trace);
+            assert_eq!(fast.events, slow.events);
+            assert_eq!(fast.estimated_memory_bytes, slow.estimated_memory_bytes);
+            assert_eq!(
+                fast.hostcall_telemetry().records(),
+                slow.hostcall_telemetry().records()
+            );
+            assert_eq!(
+                fast.hostcall_telemetry().drop_counts(),
+                slow.hostcall_telemetry().drop_counts()
+            );
+        }
+    }
+
+    #[test]
+    fn fast_method_string_codes_preserve_callee_and_index_effects() {
+        for (src, answer) in [
+            (
+                r#"let s=0; for(let i=0;i<80;i++){
+                    if(i===37)String.prototype.charCodeAt=String.prototype.codePointAt;
+                    s+='\uD83D\uDE00'.charCodeAt(0);} s;"#,
+                7574225,
+            ),
+            (
+                "let s=0;for(let i=0;i<80;i++)s+='abc'.charCodeAt(
+                i===37?(String.prototype.charCodeAt=()=>3,1):0);s;",
+                3813,
+            ),
+            (
+                "let n=0,s=0;const idx={valueOf(){n++;return 1;}};
+              for(let i=0;i<80;i++)s+='abc'.charCodeAt(i===37?idx:0);n*100000+s;",
+                107761,
+            ),
+            (
+                "let n=0,s=0;const idx={valueOf(){n++;throw 7;}};
+              for(let i=0;i<80;i++){try{s+='abc'.codePointAt(i===37?idx:0)}
+              catch(e){s+=e;}}n*100000+s;",
+                107670,
+            ),
+            (
+                "let n=0,s=0;for(let i=0;i<80;i++){try{s+='abc'.codePointAt(i===37?1n:0)}
+              catch(e){if(e instanceof TypeError)n++;}}n*100000+s;",
+                107663,
+            ),
+        ] {
+            let module = lower_script(src);
+            let program = CompactTier1Program::compile(&module).unwrap();
+            let run = |plan| {
+                let mut config = InterpreterConfig::quickjs_defaults();
+                config.granted_capabilities = test_capabilities();
+                let mut core = InterpreterCore::new(config, "codes");
+                let result = core
+                    .execute_with_trace_handoff(&module, plan, TraceHandoff::RetainInCore)
+                    .unwrap();
+                assert_eq!(result.value, Value::Int(answer), "{src}");
+                (
+                    result.instructions_executed,
+                    result.completion_label,
+                    core.seed_epoch,
+                    core.nondeterminism_trace.clone(),
+                )
+            };
+            assert_eq!(run(None), run(Some(&program)), "{src}");
+        }
     }
 
     #[test]

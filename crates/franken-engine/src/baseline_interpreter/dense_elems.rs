@@ -200,28 +200,52 @@ impl PackedValElems {
             self.values
                 .shrink_to(self.values.len() + self.values.len() / 2);
         }
-        if self.live_overflow == 0 {
-            self.overflow = Vec::new();
-            self.overflow_bytes = 0;
-            return;
-        }
-        let dead = self.overflow.len() - self.live_overflow;
-        if dead < self.values.len() {
-            return;
-        }
-        let mut compact = Vec::with_capacity(self.live_overflow);
-        for tag in &mut self.values {
-            if let Some(old) = tag.as_side_table() {
-                *tag = TaggedVal::from_side_table(compact.len() as u32);
-                compact.push(std::mem::replace(
-                    &mut self.overflow[old as usize],
-                    Value::Undefined,
-                ));
-            }
-        }
-        self.overflow = compact;
-        self.overflow_bytes = self.overflow_bytes.saturating_sub(32 * dead as u64);
+        compact_overflow(
+            self.values.iter_mut(),
+            &mut self.overflow,
+            &mut self.overflow_bytes,
+            self.live_overflow,
+        );
     }
+}
+
+// Switching a single field between inline and out-of-line values can
+// leave holes even if the array length or the object shape never changes.
+// Charge holes until a scan of all tags can be paid for by dead entries.
+#[inline]
+fn reclaimable_cells(tags: usize, allocated: usize, live: usize) -> usize {
+    let dead = allocated - live;
+    if live == 0 || dead >= tags { dead } else { 0 }
+}
+
+fn compact_overflow<'a>(
+    tags: impl ExactSizeIterator<Item = &'a mut TaggedVal>,
+    values: &mut Vec<Value>,
+    bytes: &mut u64,
+    live: usize,
+) {
+    let dead = reclaimable_cells(tags.len(), values.len(), live);
+    if dead == 0 {
+        return;
+    }
+    if live == 0 {
+        *values = Vec::new();
+        *bytes = 0;
+        return;
+    }
+    let mut compact = Vec::with_capacity(live);
+    for tag in tags {
+        if let Some(old) = tag.as_side_table() {
+            *tag = TaggedVal::from_side_table(compact.len() as u32);
+            compact.push(std::mem::replace(
+                &mut values[old as usize],
+                Value::Undefined,
+            ));
+        }
+    }
+    debug_assert_eq!(compact.len(), live);
+    *values = compact;
+    *bytes = bytes.saturating_sub(32 * dead as u64);
 }
 
 /// Strictly monotone element-kind lattice for dense canonical array indices.
@@ -764,13 +788,25 @@ impl DenseElems {
                     &mut p.live_overflow,
                 )
             }
-            Self::PackedVal(p) => overwrite_tagged_in_overflow(
-                &mut p.values[idx],
-                value,
-                &mut p.overflow,
-                &mut p.overflow_bytes,
-                &mut p.live_overflow,
-            ),
+            Self::PackedVal(p) => {
+                let live = p.live_overflow;
+                let old = overwrite_tagged_in_overflow(
+                    &mut p.values[idx],
+                    value,
+                    &mut p.overflow,
+                    &mut p.overflow_bytes,
+                    &mut p.live_overflow,
+                )?;
+                if p.live_overflow < live {
+                    compact_overflow(
+                        p.values.iter_mut(),
+                        &mut p.overflow,
+                        &mut p.overflow_bytes,
+                        p.live_overflow,
+                    );
+                }
+                Ok(old)
+            }
             Self::Empty | Self::Sparse => Err(value),
         }
     }
@@ -888,7 +924,7 @@ impl DenseElems {
                 false
             }
             Self::PackedVal(p) => {
-                if !p.values[idx].as_side_table().is_some()
+                if p.values[idx].as_side_table().is_none()
                     && let Some(tv) = try_encode_lossless_inline_tagged(value)
                 {
                     p.values[idx] = tv;
@@ -1662,14 +1698,23 @@ impl ObjectProperties {
                 let Some(existing) = ov.slots.get_mut(slot) else {
                     return Err(value);
                 };
+                let live = ov.live_overflow;
                 overwrite_tagged_in_overflow(
                     existing,
                     value,
                     &mut ov.overflow,
                     &mut ov.overflow_bytes,
                     &mut ov.live_overflow,
-                )
-                .map(|_| ())
+                )?;
+                if ov.live_overflow < live {
+                    compact_overflow(
+                        ov.slots.iter_mut(),
+                        &mut ov.overflow,
+                        &mut ov.overflow_bytes,
+                        ov.live_overflow,
+                    );
+                }
+                Ok(())
             }
             OrdinaryProps::Fallback(map) => {
                 let Some(existing) = map.get_ordinary_slot_mut(slot) else {
@@ -2750,6 +2795,53 @@ impl<'de> Deserialize<'de> for ObjectProperties {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dense_elems_and_named_slots_bound_retained_overflow_during_replacement() {
+        let kept = Value::Str("the second slot stays out of line".into());
+        let swapped = Value::Str("temporary payload in the first slot".into());
+        let mut obj = ObjectProperties::new();
+        for (i, value) in [Value::Null, kept.clone()].into_iter().enumerate() {
+            let shape = ShapeDescriptor::new(
+                (i + 1) as u32,
+                (i != 0).then_some(1),
+                false,
+                false,
+                false,
+                true,
+                ["x", "y"][..=i]
+                    .iter()
+                    .map(|k| Arc::new((*k).into()))
+                    .collect(),
+                vec![SHAPE_FLAG_DEFAULT_DATA; i + 1],
+            );
+            assert_eq!(obj.push_shaped_slot(shape, value.clone()), Ok(i));
+            assert_eq!(obj.insert_index(i as u32, value), None);
+        }
+        let bytes = 16 + 32 + InterpreterCore::estimate_value_bytes(&kept);
+        let mut prior = Value::Null;
+        for i in 1..=1024 {
+            obj.overwrite_ordinary_slot_value(0, swapped.clone())
+                .unwrap();
+            assert_eq!(obj.insert_index(0, swapped.clone()), Some(prior));
+            prior = Value::Int(i);
+            obj.overwrite_ordinary_slot_value(0, prior.clone()).unwrap();
+            assert_eq!(obj.insert_index(0, prior.clone()), Some(swapped.clone()));
+            let expected = bytes + 32 * (i as u64 % 2);
+            assert_eq!(obj.ordinary_estimated_bytes(), expected);
+            assert_eq!(obj.dense_elems_estimated_bytes(), expected);
+            for (slot, expected) in [(0, &prior), (1, &kept)] {
+                assert_eq!(obj.get_ordinary_slot_value(slot).as_ref(), Some(expected));
+                assert_eq!(obj.get_index_value(slot as u32).as_ref(), Some(expected));
+            }
+        }
+        assert!(obj.is_shaped());
+        assert!(!obj.is_materialized_view_cached());
+        obj.overwrite_ordinary_slot_value(1, Value::Bool(true))
+            .unwrap();
+        assert_eq!(obj.insert_index(1, Value::Undefined), Some(kept));
+        assert_eq!(obj.estimated_bytes(), 32);
+    }
 
     #[test]
     fn dense_elems_shift_preserves_indices_and_bounds_retained_storage() {

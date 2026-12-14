@@ -365,6 +365,18 @@ fn with_json_scalar(
     overflow: &[Value],
     visit: impl FnOnce(PlainJsonScalar<'_>) -> bool,
 ) -> bool {
+    if let Some(n) = tag.as_smi() {
+        return visit(PlainJsonScalar::Integer(i64::from(n)));
+    }
+    if let Some(b) = tag.as_bool() {
+        return visit(PlainJsonScalar::Literal(if b { b"true" } else { b"false" }));
+    }
+    if tag.is_null() {
+        return visit(PlainJsonScalar::Literal(b"null"));
+    }
+    if tag.is_undefined() {
+        return visit(PlainJsonScalar::Omitted);
+    }
     if let Some(index) = tag.as_side_table() {
         return overflow
             .get(index as usize)
@@ -423,6 +435,42 @@ fn append_json_scalar_prefix<'a>(
         consumed += 1;
     }
     consumed
+}
+
+/// An array of scalars needs no ancestor entry until a child needs a
+/// separate visit. The caller has already checked the array itself.
+#[inline]
+fn append_packed_json_prefix(
+    out: &mut Vec<u8>,
+    emitted: &mut bool,
+    limit: usize,
+    dense: &DenseElems,
+    from: u32,
+    len: u32,
+) -> u32 {
+    if from >= len || dense.dense_len() < len as usize {
+        return from;
+    }
+    let consumed = match dense {
+        DenseElems::PackedVal(data) => {
+            if data.values[from as usize].as_object_id().is_some() {
+                return from;
+            }
+            let entries = data
+                .values
+                .range(from as usize..len as usize)
+                .map(|&tag| (None, tag));
+            append_json_scalar_prefix(out, emitted, limit, entries, &data.overflow)
+        }
+        DenseElems::PackedSmi(..) | DenseElems::PackedF64(..) => {
+            // Use the ordinary live-index conversion, including any shifted
+            // head, integral doubles, negative zero and NaN normalization.
+            let entries = (from..len).map_while(|i| dense.get_tagged(i).map(|tag| (None, tag)));
+            append_json_scalar_prefix(out, emitted, limit, entries, &[])
+        }
+        DenseElems::Empty | DenseElems::Sparse => return from,
+    };
+    from + consumed as u32
 }
 
 fn visit_plain_json_fields(
@@ -1107,6 +1155,10 @@ impl InterpreterCore {
         // host state. Fall back to the full per-object test if any exists.
         let host_tables_empty = self.all_host_property_tables_empty();
 
+        let scalar_limit = |capacity: usize, last: usize| {
+            capacity.min(max_string_size).min(last.saturating_add(255))
+        };
+
         macro_rules! ensure_out_capacity {
             ($extra:expr) => {{
                 if !self.reserve_json_output(&mut out, &mut charged, $extra) {
@@ -1403,13 +1455,32 @@ impl InterpreterCore {
                                     Ok(len) => {
                                         ensure_out_capacity!(1);
                                         out.push(b'[');
-                                        ancestors.push(oid);
-                                        frames.push(FastContainer::Array {
-                                            object: oid,
-                                            next: 0,
+                                        let Some(obj) = self.heap.get(oid.0 as usize) else {
+                                            break;
+                                        };
+                                        let limit = scalar_limit(out.capacity(), last_work_len);
+                                        let mut emitted = false;
+                                        let next = append_packed_json_prefix(
+                                            &mut out,
+                                            &mut emitted,
+                                            limit,
+                                            &obj.properties.dense_elems,
+                                            0,
                                             len,
-                                            emitted: false,
-                                        });
+                                        );
+                                        // A closing delimiter normally skips the poll below.
+                                        // Keep that order at the exact 256-byte boundary.
+                                        if next == len && out.len() < limit {
+                                            out.push(b']');
+                                        } else {
+                                            ancestors.push(oid);
+                                            frames.push(FastContainer::Array {
+                                                object: oid,
+                                                next,
+                                                len,
+                                                emitted,
+                                            });
+                                        }
                                     }
                                     Err(prop_count) => {
                                         // Zero-allocation fast path for plain leaf objects
@@ -1548,10 +1619,7 @@ impl InterpreterCore {
                         completed = true;
                         return Ok(());
                     };
-                    let scalar_limit = out
-                        .capacity()
-                        .min(max_string_size)
-                        .min(last_work_len.saturating_add(255));
+                    let limit = scalar_limit(out.capacity(), last_work_len);
                     match frame {
                         FastContainer::Array {
                             object,
@@ -1562,31 +1630,31 @@ impl InterpreterCore {
                             let Some(obj) = self.heap.get(object.0 as usize) else {
                                 return Ok(());
                             };
-                            if let DenseElems::PackedVal(data) = &obj.properties.dense_elems
-                                && data.values.len() >= *len as usize
-                                && data.values[*next as usize].as_object_id().is_none()
-                            {
-                                let entries = data
-                                    .values
-                                    .range(*next as usize..*len as usize)
-                                    .map(|&tag| (None, tag));
-                                *next += append_json_scalar_prefix(
-                                    &mut out,
-                                    emitted,
-                                    scalar_limit,
-                                    entries,
-                                    &data.overflow,
-                                ) as u32;
-                                if *next == *len {
-                                    continue;
-                                }
+                            *next = append_packed_json_prefix(
+                                &mut out,
+                                emitted,
+                                limit,
+                                &obj.properties.dense_elems,
+                                *next,
+                                *len,
+                            );
+                            if *next == *len {
+                                continue;
                             }
                             let idx = *next;
                             *next += 1;
-                            let Some(elem) = obj.properties.get_index_value(idx) else {
-                                return Ok(());
+                            current_val = if let Some(id) = obj
+                                .properties
+                                .get_index_tagged(idx)
+                                .and_then(TaggedVal::as_object_id)
+                            {
+                                Some(Value::Object(id))
+                            } else {
+                                obj.properties.get_index_value(idx)
                             };
-                            current_val = Some(elem);
+                            if current_val.is_none() {
+                                return Ok(());
+                            }
                             break;
                         }
                         FastContainer::Shaped {
@@ -1606,21 +1674,25 @@ impl InterpreterCore {
                                     .zip(&slots[*next..])
                                     .map(|(key, &tag)| (Some(key.as_str()), tag));
                                 *next += append_json_scalar_prefix(
-                                    &mut out,
-                                    emitted,
-                                    scalar_limit,
-                                    entries,
-                                    overflow,
+                                    &mut out, emitted, limit, entries, overflow,
                                 );
                                 if *next == shape.keys.len() {
                                     continue;
                                 }
                             }
-                            let Some(value) = obj.properties.get_ordinary_slot_value(*next) else {
-                                return Ok(());
+                            current_val = if let Some(id) = obj
+                                .properties
+                                .get_ordinary_slot_tagged(*next)
+                                .and_then(TaggedVal::as_object_id)
+                            {
+                                Some(Value::Object(id))
+                            } else {
+                                obj.properties.get_ordinary_slot_value(*next)
                             };
+                            if current_val.is_none() {
+                                return Ok(());
+                            }
                             *next += 1;
-                            current_val = Some(value);
                             break;
                         }
                         FastContainer::Object { entries, next, .. } if *next < entries.len() => {
@@ -2584,6 +2656,115 @@ mod tests {
             assert!(emitted);
             assert_eq!(out.as_slice(), &[b'x'; 250]);
             assert_eq!(out.capacity(), capacity);
+        }
+    }
+
+    #[test]
+    fn plain_json_packed_children_keep_the_closing_delimiter_poll_boundary() {
+        // ["...",[]] reaches the inner '[' after n + 5 bytes. Neither
+        // closing bracket polls, even when it supplies byte 256.
+        for n in 248..=255 {
+            let mut core = core();
+            let text = "a".repeat(n);
+            let empty = core.alloc_array_from_values(&[]).unwrap();
+            let root = core
+                .alloc_array_from_values(&[Value::str(&text), Value::Object(empty)])
+                .unwrap();
+            let expected = format!(r#"["{text}",[]]"#);
+            let budget = core.instructions_executed + 3 + u64::from(n >= 251);
+            core.config.instruction_budget = budget;
+            core.config.max_string_size = expected.len();
+            assert_eq!(
+                core.try_fast_json_stringify_plain(&Value::Object(root))
+                    .unwrap(),
+                Some(Value::str(expected)),
+                "length {n}"
+            );
+            assert_eq!(core.instructions_executed, budget);
+            assert_accounted(&core);
+            core.config.instruction_budget += 4;
+            core.config.max_string_size -= 1;
+            assert_eq!(
+                core.try_fast_json_stringify_plain(&Value::Object(root))
+                    .unwrap(),
+                None
+            );
+            assert_accounted(&core);
+        }
+    }
+
+    #[test]
+    fn plain_json_packed_children_resume_at_aliases_and_cycles() {
+        let mut core = core();
+        let child = core
+            .alloc_array_from_values(&[
+                Value::str("a\""),
+                Value::Undefined,
+                Value::str("eight\nletters"),
+            ])
+            .unwrap();
+        let input = core
+            .alloc_array_from_values(&[
+                Value::Int(1),
+                Value::Object(child),
+                Value::Bool(false),
+                Value::Object(child),
+                Value::Null,
+            ])
+            .unwrap();
+        let before = core.instructions_executed;
+        assert_eq!(
+            core.try_fast_json_stringify_plain(&Value::Object(input))
+                .unwrap(),
+            Some(Value::str(
+                r#"[1,["a\"",null,"eight\nletters"],false,["a\"",null,"eight\nletters"],null]"#
+            ))
+        );
+        assert_eq!(core.instructions_executed, before + 4);
+        assert_accounted(&core);
+        core.set_object_property(child, "1".to_string(), Value::Object(input))
+            .unwrap();
+        assert_eq!(
+            core.try_fast_json_stringify_plain(&Value::Object(input))
+                .unwrap(),
+            None
+        );
+        assert_accounted(&core);
+    }
+
+    #[test]
+    fn plain_json_packed_numeric_prefix_reads_live_heads_without_rounding() {
+        for (dense, expected) in [
+            (
+                DenseElems::PackedSmi(vec![99, i32::MIN, 0, i32::MAX], 1),
+                "-2147483648,0,2147483647",
+            ),
+            (
+                DenseElems::PackedF64(
+                    vec![
+                        99.0,
+                        -0.0,
+                        1.25,
+                        9007199254740991.0,
+                        f64::NAN,
+                        f64::INFINITY,
+                    ],
+                    1,
+                ),
+                "0,1.25,9007199254740991,null,null",
+            ),
+        ] {
+            let len = dense.dense_len() as u32;
+            let mut out = Vec::with_capacity(255);
+            let mut emitted = false;
+            let next = append_packed_json_prefix(&mut out, &mut emitted, 33, &dense, 0, len);
+            assert_eq!(next, 1);
+            assert!(emitted);
+            assert_eq!(
+                append_packed_json_prefix(&mut out, &mut emitted, 255, &dense, next, len),
+                len
+            );
+            assert_eq!(out, expected.as_bytes());
         }
     }
 

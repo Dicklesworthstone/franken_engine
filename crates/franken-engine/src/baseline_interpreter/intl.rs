@@ -953,8 +953,7 @@ impl InterpreterCore {
                 if let Some(pending) = self.take_pending_hostcall_result_label() {
                     observed = observed.join(&pending);
                 }
-                let parts = self.intl_list_parts(resolved, &items)?;
-                self.intl_parts_result_with_label(method, parts, &observed)
+                self.intl_list_result_with_label(resolved, &items, method, &observed)
             }
             // format and formatToParts (ECMA-402 11.4.3, 11.4.4) lay out
             // the same pieces; formatToParts returns them as { type, value }.
@@ -2744,26 +2743,24 @@ impl InterpreterCore {
         Ok(parts)
     }
 
-    /// ECMA-402 13.5.3 StringListFromIterable over the first argument: a
-    /// non-string element is a TypeError.
+    /// ECMA-402 13.5.3 StringListFromIterable over the first argument.
+    /// Validate each yield before requesting another, then retain the exact
+    /// JS strings from the charged result array without another coercion.
     fn intl_string_list(
         &mut self,
         module: &Ir3Module,
         args: RegRange,
-    ) -> Result<Vec<String>, InterpreterError> {
-        let mut observed = self
-            .take_pending_hostcall_result_label()
-            .unwrap_or(Label::Public);
-        let list = self.iterable_to_array(
-            Some(module),
+    ) -> Result<Vec<JsString>, InterpreterError> {
+        let list = self.iterable_to_string_array(
+            module,
             RegRange {
                 start: args.start,
                 count: 1,
             },
         )?;
-        if let Some(pending) = self.take_pending_hostcall_result_label() {
-            observed = observed.join(&pending);
-        }
+        let mut observed = self
+            .take_pending_hostcall_result_label()
+            .unwrap_or(Label::Public);
         let Value::Object(list) = list else {
             return Err(InterpreterError::TypeError {
                 expected: "an iterable of strings".to_string(),
@@ -2775,33 +2772,45 @@ impl InterpreterCore {
         }
         let length_key = RuntimePropertyKey::String(JsString::from("length"));
         observed = observed.join(&self.runtime_property_label(list, &length_key));
-        let mut items = Vec::new();
-        for (index, value) in self.array_like_values(list)?.into_iter().enumerate() {
-            let elem_key = RuntimePropertyKey::String(JsString::from(index.to_string()));
-            observed = observed.join(&self.runtime_property_label(list, &elem_key));
-            match value {
-                Value::Str(text) => items.push(text.to_string()),
-                other => {
+        let length = self.array_like_length(list)?;
+        let scratch = (length as u64).saturating_mul(
+            (std::mem::size_of::<Value>() + std::mem::size_of::<JsString>()) as u64,
+        );
+        self.json_reserve_temporary(scratch)?;
+        let outcome = (|| {
+            let mut items = Vec::with_capacity(length);
+            for (index, value) in self.array_like_values(list)?.into_iter().enumerate() {
+                let elem_key = RuntimePropertyKey::String(JsString::from(index.to_string()));
+                observed = observed.join(&self.runtime_property_label(list, &elem_key));
+                let Value::Str(text) = value else {
+                    // The array is private and every element was validated
+                    // before insertion; no guest callback can change it here.
                     return Err(InterpreterError::TypeError {
-                        expected: "an iterable of strings for Intl.ListFormat".to_string(),
-                        got: other.type_name().to_string(),
+                        expected: "validated Intl.ListFormat string element".to_string(),
+                        got: value.type_name().to_string(),
                     });
-                }
+                };
+                items.push(text);
             }
-        }
-        if observed != Label::Public {
-            self.replace_pending_hostcall_result_label(Some(observed))?;
-        }
-        Ok(items)
+            if observed != Label::Public {
+                self.replace_pending_hostcall_result_label(Some(observed))?;
+            }
+            Ok(items)
+        })();
+        self.json_release_temporary(scratch);
+        outcome
     }
 
-    /// ECMA-402 13.5.2 CreatePartsFromList: the elements with the pair, or
-    /// the start, middle and end separators, between them.
-    fn intl_list_parts(
-        &self,
+    /// ECMA-402 CreatePartsFromList. Keep guest elements as exact UTF-16;
+    /// only the locale's literal separators are Rust strings. Empty elements
+    /// still select the list pattern but do not create empty output parts.
+    fn intl_list_result_with_label(
+        &mut self,
         resolved: ObjectId,
-        items: &[String],
-    ) -> Result<FormattedParts, InterpreterError> {
+        items: &[JsString],
+        method: &str,
+        label: &Label,
+    ) -> Result<Value, InterpreterError> {
         let locale = self.intl_resolved_string(resolved, "locale");
         let list_type = self.intl_resolved_string(resolved, "type");
         let style = self.intl_resolved_string(resolved, "style");
@@ -2818,20 +2827,136 @@ impl InterpreterCore {
                 format!("{list_type} {style} patterns for {locale:?}"),
             ));
         };
-        let mut parts = Vec::with_capacity(items.len().saturating_mul(2));
-        for (index, item) in items.iter().enumerate() {
-            if index > 0 {
-                let separator = match (items.len(), index) {
-                    (2, _) => pair,
-                    (_, 1) => start,
-                    (count, index) if index == count - 1 => end,
-                    _ => middle,
-                };
-                parts.push(("literal", (*separator).to_string(), None));
+        let separators = items.len().saturating_sub(1) as u64;
+        let separator_bytes = [pair, start, middle, end]
+            .iter()
+            .map(|separator| separator.len() as u64)
+            .max()
+            .unwrap_or(0);
+        let separator_units = [pair, start, middle, end]
+            .iter()
+            .map(|separator| separator.encode_utf16().count() as u64)
+            .max()
+            .unwrap_or(0);
+        let text_bytes = items
+            .iter()
+            .fold(separators.saturating_mul(separator_bytes), |bytes, text| {
+                bytes.saturating_add(text.len() as u64)
+            });
+        let text_units = items
+            .iter()
+            .fold(separators.saturating_mul(separator_units), |units, text| {
+                units.saturating_add(text.utf16_len() as u64)
+            });
+        let parts_capacity = items.len().saturating_mul(2);
+        // Both native vectors, retained source strings, separator strings,
+        // and the final UTF-16/projection copies remain admitted together.
+        // One linear exact-unit join avoids repeatedly copying malformed
+        // strings as each separator is appended.
+        let scratch =
+            items
+                .iter()
+                .fold(0_u64, |bytes, text| {
+                    bytes.saturating_add(Self::estimate_js_string_bytes(text))
+                })
+                .saturating_add(
+                    (items.len() as u64).saturating_mul(std::mem::size_of::<JsString>() as u64),
+                )
+                .saturating_add(
+                    (parts_capacity as u64)
+                        .saturating_mul(std::mem::size_of::<(&str, JsString)>() as u64),
+                )
+                .saturating_add(separators.saturating_mul(
+                    MEMORY_ESTIMATE_STRING_BASE_BYTES.saturating_add(separator_bytes),
+                ))
+                .saturating_add(text_bytes.saturating_mul(2))
+                .saturating_add(text_units.saturating_mul(4))
+                .saturating_add(3 * MEMORY_ESTIMATE_STRING_BASE_BYTES);
+        self.json_reserve_temporary(scratch)?;
+        let outcome = (|| {
+            let mut parts: Vec<(&str, JsString)> = Vec::with_capacity(parts_capacity);
+            let mut literal = String::new();
+            for (index, item) in items.iter().enumerate() {
+                self.json_charge_work()?;
+                if index > 0 {
+                    let separator = match (items.len(), index) {
+                        (2, _) => pair,
+                        (_, 1) => start,
+                        (count, index) if index == count - 1 => end,
+                        _ => middle,
+                    };
+                    literal.push_str(separator);
+                }
+                if !item.is_empty() {
+                    if !literal.is_empty() {
+                        parts.push(("literal", JsString::from(std::mem::take(&mut literal))));
+                    }
+                    parts.push(("element", item.clone()));
+                }
             }
-            parts.push(("element", item.clone(), None));
-        }
-        Ok(parts)
+            if !literal.is_empty() {
+                parts.push(("literal", JsString::from(literal)));
+            }
+            if method == "format" {
+                let bytes = parts
+                    .iter()
+                    .fold(0_usize, |bytes, (_, text)| bytes.saturating_add(text.len()));
+                let text = if parts.iter().all(|(_, text)| text.is_well_formed()) {
+                    self.check_string_limit(bytes)?;
+                    let mut text = String::with_capacity(bytes);
+                    for (_, part) in &parts {
+                        for _ in 0..part.len().div_ceil(256) {
+                            self.json_charge_work()?;
+                        }
+                        text.push_str(part.as_utf8_projection());
+                    }
+                    JsString::from(text)
+                } else {
+                    let units = parts.iter().fold(0_usize, |units, (_, text)| {
+                        units.saturating_add(text.utf16_len())
+                    });
+                    let mut text = Vec::with_capacity(units);
+                    for (_, part) in &parts {
+                        for _ in 0..part.utf16_len().div_ceil(256) {
+                            self.json_charge_work()?;
+                        }
+                        text.extend(part.encode_utf16());
+                    }
+                    let text = JsString::from_code_units(&text);
+                    // Adjacent unpaired elements can heal across an empty
+                    // separator, so check the actual result's UTF-8 size.
+                    self.check_string_limit(text.len())?;
+                    text
+                };
+                if *label != Label::Public {
+                    self.replace_pending_hostcall_result_label(Some(label.clone()))?;
+                }
+                return Ok(Value::Str(text));
+            }
+            let array = self.alloc_array_from_values(&[])?;
+            self.with_gc_nested_request(vec![Value::Object(array)], |core| {
+                let length = parts.len();
+                for (index, (kind, text)) in parts.into_iter().enumerate() {
+                    core.json_charge_work()?;
+                    let part = core.alloc_object_with_properties(&[
+                        ("type", Value::str(kind)),
+                        ("value", Value::Str(text)),
+                    ])?;
+                    if *label != Label::Public {
+                        core.taint_intl_object_properties(part, label)?;
+                    }
+                    core.set_object_property(array, index.to_string(), Value::Object(part))?;
+                }
+                core.set_object_property(array, "length".to_string(), Value::Int(length as i64))?;
+                if *label != Label::Public {
+                    core.taint_intl_object_properties(array, label)?;
+                    core.replace_pending_hostcall_result_label(Some(label.clone()))?;
+                }
+                Ok(Value::Object(array))
+            })
+        })();
+        self.json_release_temporary(scratch);
+        outcome
     }
 
     /// `format` joins the parts; `formatToParts` returns them as
@@ -5569,6 +5694,216 @@ mod intl_prototype_tests {
             core.estimated_memory_bytes(),
             core.recompute_estimated_memory_bytes(),
             "Intl prototype getter and method dispatch must preserve exact memory accounting"
+        );
+    }
+}
+
+#[cfg(test)]
+mod list_format_exact_tests {
+    use super::*;
+
+    fn fixture(locale: &str, list_type: &str, style: &str) -> (InterpreterCore, ObjectId) {
+        let mut config = InterpreterConfig::quickjs_defaults();
+        config.granted_capabilities = [
+            RuntimeCapability::VmDispatch,
+            RuntimeCapability::HeapAllocate,
+            RuntimeCapability::Builtin,
+        ]
+        .into_iter()
+        .collect();
+        let mut core = InterpreterCore::new(config, "intl-list-exact");
+        let resolved = core
+            .alloc_object_with_properties(&[
+                ("locale", Value::str(locale)),
+                ("type", Value::str(list_type)),
+                ("style", Value::str(style)),
+            ])
+            .unwrap();
+        (core, resolved)
+    }
+
+    #[test]
+    fn exact_list_results_preserve_labels_and_survive_collection() {
+        let (mut core, resolved) = fixture("ja", "unit", "narrow");
+        let items = [
+            JsString::from_code_units(&[0xd800]),
+            JsString::from_code_units(&[0xdc00]),
+        ];
+        let Value::Str(formatted) = core
+            .intl_list_result_with_label(resolved, &items, "format", &Label::Secret)
+            .unwrap()
+        else {
+            panic!("expected a formatted JS string");
+        };
+        assert_eq!(formatted.code_units_vec(), [0xd800, 0xdc00]);
+        assert!(formatted.is_well_formed());
+        assert_eq!(
+            core.take_pending_hostcall_result_label(),
+            Some(Label::Secret)
+        );
+        let Value::Object(parts) = core
+            .intl_list_result_with_label(resolved, &items, "formatToParts", &Label::Secret)
+            .unwrap()
+        else {
+            panic!("expected a parts array");
+        };
+        core.seed_register(0, Value::Object(parts)).unwrap();
+        let before = core.gc_stats();
+        core.set_gc_stress_interval(Some(1));
+        core.gc_arm_event_loop(None);
+        core.gc_event_loop_safe_point();
+        core.gc_disarm_event_loop();
+        core.set_gc_stress_interval(None);
+        let after = core.gc_stats();
+        assert_eq!(after.collections, before.collections + 1);
+        assert_eq!(after.skipped_collections, before.skipped_collections);
+        let elements = core.array_like_values(parts).unwrap();
+        assert_eq!(elements.len(), 2);
+        for (element, expected) in elements.into_iter().zip(items) {
+            let Value::Object(part) = element else {
+                panic!("expected a part object");
+            };
+            assert_eq!(
+                core.heap[part.0 as usize].properties.get("value"),
+                Some(&Value::Str(expected))
+            );
+            assert_eq!(core.own_property_label(part, "type"), Label::Secret);
+            assert_eq!(core.own_property_label(part, "value"), Label::Secret);
+        }
+        assert_eq!(core.own_property_label(parts, "length"), Label::Secret);
+        assert_eq!(
+            core.take_pending_hostcall_result_label(),
+            Some(Label::Secret)
+        );
+        assert_eq!(core.json_parse_temporary_bytes, 0);
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+    }
+
+    #[test]
+    fn list_result_admission_and_work_refusals_preserve_outer_scratch() {
+        let items = [
+            JsString::from_code_units(&[0xd800; 128]),
+            JsString::from_code_units(&[0xdc00; 128]),
+        ];
+        for method in ["format", "formatToParts"] {
+            let (mut core, resolved) = fixture("en", "conjunction", "long");
+            core.json_reserve_temporary(37).unwrap();
+            let before_bytes = core.estimated_memory_bytes;
+            let before_heap = core.heap.len();
+            core.config.max_total_memory_bytes = before_bytes + 37 + 128;
+            assert!(matches!(
+                core.intl_list_result_with_label(resolved, &items, method, &Label::Public),
+                Err(InterpreterError::MemoryBudgetExceeded { .. })
+            ));
+            assert_eq!(core.heap.len(), before_heap);
+            assert_eq!(core.estimated_memory_bytes, before_bytes);
+            assert_eq!(core.json_parse_temporary_bytes, 37);
+            core.json_release_temporary(37);
+
+            let (mut core, resolved) = fixture("en", "conjunction", "long");
+            core.json_reserve_temporary(37).unwrap();
+            core.config.instruction_budget = core.instructions_executed + 1;
+            assert!(matches!(
+                core.intl_list_result_with_label(resolved, &items, method, &Label::Public),
+                Err(InterpreterError::BudgetExhausted { .. })
+            ));
+            assert_eq!(core.json_parse_temporary_bytes, 37);
+            core.json_release_temporary(37);
+            assert_eq!(
+                core.estimated_memory_bytes(),
+                core.recompute_estimated_memory_bytes()
+            );
+        }
+    }
+
+    #[test]
+    fn list_string_limit_uses_the_healed_result_and_releases_scratch() {
+        let (mut core, resolved) = fixture("ja", "unit", "narrow");
+        let items = [
+            JsString::from_code_units(&[0xd800]),
+            JsString::from_code_units(&[0xdc00]),
+        ];
+        core.config.max_string_size = 4;
+        core.json_reserve_temporary(37).unwrap();
+        let Value::Str(text) = core
+            .intl_list_result_with_label(resolved, &items, "format", &Label::Public)
+            .unwrap()
+        else {
+            panic!("expected exact concatenation");
+        };
+        assert_eq!(text.code_units_vec(), [0xd800, 0xdc00]);
+        assert_eq!(text.len(), 4);
+        assert_eq!(core.json_parse_temporary_bytes, 37);
+        core.config.max_string_size = 3;
+        assert!(matches!(
+            core.intl_list_result_with_label(resolved, &items, "format", &Label::Public),
+            Err(InterpreterError::StringLimitExceeded { length: 4, max: 3 })
+        ));
+        assert_eq!(core.json_parse_temporary_bytes, 37);
+        core.json_release_temporary(37);
+    }
+
+    #[test]
+    fn invalid_list_element_keeps_provenance_and_original_throw_on_close() {
+        let tree = crate::parser_api_stability::parse_script(
+            r#"
+            const state = { closes: 0, bad: { classified: 'secret' } };
+            state.iterable = {
+                [Symbol.iterator]() { return this; },
+                next() { return { done: false, value: state.bad }; },
+                return() { state.closes++; throw new RangeError('close'); }
+            };
+            state;
+            "#,
+        )
+        .unwrap();
+        let module = lower_ir0_to_ir3(
+            &Ir0Module::from_syntax_tree(tree, "intl-list-provenance.js"),
+            &LoweringContext::new("intl-list", "provenance", "builtin-only"),
+        )
+        .unwrap()
+        .ir3;
+        let (mut core, _) = fixture("en", "conjunction", "long");
+        let Value::Object(state) = core.execute(&module).unwrap().value else {
+            panic!("expected fixture state");
+        };
+        core.seed_register(0, Value::Object(state)).unwrap();
+        let Value::Object(bad) = core.heap[state.0 as usize]
+            .properties
+            .get("bad")
+            .unwrap()
+            .clone()
+        else {
+            panic!("expected invalid object element");
+        };
+        core.join_object_mutation_label(bad, &Label::Secret)
+            .unwrap();
+        let iterable = core.heap[state.0 as usize]
+            .properties
+            .get("iterable")
+            .unwrap()
+            .clone();
+        core.seed_register(1, iterable).unwrap();
+        core.replace_pending_hostcall_result_label(None).unwrap();
+        core.json_reserve_temporary(37).unwrap();
+        assert!(matches!(
+            core.intl_string_list(&module, RegRange { start: 1, count: 1 }),
+            Err(InterpreterError::UncaughtException { .. })
+        ));
+        assert_eq!(
+            core.heap[state.0 as usize].properties.get("closes"),
+            Some(&Value::Int(1))
+        );
+        assert_eq!(core.pending_exception_label, Label::Secret);
+        assert!(core.active_inline_callback_context_label.is_none());
+        assert_eq!(core.json_parse_temporary_bytes, 37);
+        core.json_release_temporary(37);
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
         );
     }
 }

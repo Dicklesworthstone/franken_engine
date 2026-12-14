@@ -22,13 +22,23 @@ struct ArrayFromTarget {
     constructed: bool,
 }
 
+/// Consumers that require GetIterator must not take Array.from's array-like
+/// fallback. StringListFromIterable also validates each yielded value before
+/// advancing again, at the same IteratorClose boundary as a mapper failure.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArrayFromSourceKind {
+    ArrayLikeOrIterable,
+    Iterable,
+    StringIterable,
+}
+
 impl InterpreterCore {
     pub(super) fn array_from_builtin(
         &mut self,
         module: Option<&Ir3Module>,
         args: RegRange,
     ) -> Result<Value, InterpreterError> {
-        self.array_from_impl(module, args, false, None)
+        self.array_from_impl(module, args, ArrayFromSourceKind::ArrayLikeOrIterable, None)
     }
 
     /// `C.from(items, mapfn, thisArg)` for a constructor `C` other than
@@ -45,7 +55,12 @@ impl InterpreterCore {
         args: RegRange,
         constructor: Value,
     ) -> Result<Value, InterpreterError> {
-        self.array_from_impl(Some(module), args, false, Some(constructor))
+        self.array_from_impl(
+            Some(module),
+            args,
+            ArrayFromSourceKind::ArrayLikeOrIterable,
+            Some(constructor),
+        )
     }
 
     /// `C.of(...items)` for a constructor `C` other than %Array%:
@@ -126,7 +141,26 @@ impl InterpreterCore {
                 start: args.start,
                 count: args.count.min(1),
             },
-            true,
+            ArrayFromSourceKind::Iterable,
+            None,
+        )
+    }
+
+    /// ECMA-402 StringListFromIterable, retaining each original JS string.
+    /// The validator runs while consuming, so an invalid element closes the
+    /// iterator immediately and later yields or failures are never observed.
+    pub(super) fn iterable_to_string_array(
+        &mut self,
+        module: &Ir3Module,
+        args: RegRange,
+    ) -> Result<Value, InterpreterError> {
+        self.array_from_impl(
+            Some(module),
+            RegRange {
+                start: args.start,
+                count: args.count.min(1),
+            },
+            ArrayFromSourceKind::StringIterable,
             None,
         )
     }
@@ -135,7 +169,7 @@ impl InterpreterCore {
         &mut self,
         module: Option<&Ir3Module>,
         args: RegRange,
-        iterable_only: bool,
+        source_kind: ArrayFromSourceKind,
         constructor: Option<Value>,
     ) -> Result<Value, InterpreterError> {
         let source = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
@@ -186,7 +220,7 @@ impl InterpreterCore {
                 source,
                 &mapper,
                 &this_arg,
-                iterable_only,
+                source_kind,
                 constructor.as_ref(),
             )
         })();
@@ -239,7 +273,7 @@ impl InterpreterCore {
         source: Value,
         mapper: &Value,
         this_arg: &Value,
-        iterable_only: bool,
+        source_kind: ArrayFromSourceKind,
         constructor: Option<&Value>,
     ) -> Result<Value, InterpreterError> {
         let backing = self.array_from_source_backing(&source)?;
@@ -277,8 +311,14 @@ impl InterpreterCore {
             let init = self.prepare_custom_iterator_result(module, iterator)?;
             self.observe_scoped_callback_result()?;
             let iterator = self.init_iterator_from_state(source, init, IterationKind::ForOf)?;
-            let count =
-                self.array_from_iterator(Some(module), iterator, mapper, this_arg, &target)?;
+            let count = self.array_from_iterator(
+                Some(module),
+                iterator,
+                mapper,
+                this_arg,
+                &target,
+                source_kind,
+            )?;
             (target, count)
         } else if module.is_none() && matches!(source, Value::Iterator(_) | Value::Generator(_)) {
             // Module-free internal callers cannot invoke guest hooks. Every
@@ -286,7 +326,8 @@ impl InterpreterCore {
             // its nullish result must select the array-like branch below.
             let target = self.array_from_target(module, constructor, None)?;
             let iterator = self.init_for_of_iterator(module, source)?;
-            let count = self.array_from_iterator(module, iterator, mapper, this_arg, &target)?;
+            let count =
+                self.array_from_iterator(module, iterator, mapper, this_arg, &target, source_kind)?;
             (target, count)
         } else {
             let explicit_iterator = match backing {
@@ -314,10 +355,22 @@ impl InterpreterCore {
                         expected: "native collection storage".to_string(),
                         got: "missing collection storage".to_string(),
                     })?;
-                let count =
-                    self.array_from_iterator(module, iterator, mapper, this_arg, &target)?;
+                let count = self.array_from_iterator(
+                    module,
+                    iterator,
+                    mapper,
+                    this_arg,
+                    &target,
+                    source_kind,
+                )?;
                 (target, count)
             } else if let Value::Str(text) = source {
+                if explicit_iterator && source_kind == ArrayFromSourceKind::StringIterable {
+                    return Err(InterpreterError::TypeError {
+                        expected: "callable Symbol.iterator method".to_string(),
+                        got: "null or undefined Symbol.iterator".to_string(),
+                    });
+                }
                 // The implicit native string iterator is code-point based.
                 // An explicitly nullish @@iterator instead selects ToObject's
                 // indexed UTF-16 code-unit view, including split surrogates,
@@ -328,7 +381,7 @@ impl InterpreterCore {
                 let count =
                     self.array_from_string(module, &text, mapper, this_arg, &target, code_points)?;
                 (target, count)
-            } else if iterable_only {
+            } else if source_kind != ArrayFromSourceKind::ArrayLikeOrIterable {
                 return Err(InterpreterError::TypeError {
                     expected: "iterable".to_string(),
                     got: source.type_name().to_string(),
@@ -514,6 +567,7 @@ impl InterpreterCore {
         mapper: &Value,
         this_arg: &Value,
         target: &ArrayFromTarget,
+        source_kind: ArrayFromSourceKind,
     ) -> Result<u64, InterpreterError> {
         let mut index = 0_u64;
         loop {
@@ -535,8 +589,26 @@ impl InterpreterCore {
             // The iterator and destination live only in native locals here.
             // Pin them while the mapper executes so a long mapper may collect
             // without reclaiming either side of the ongoing Array.from.
-            if let Err(error) = self
-                .with_gc_nested_request(vec![iterator.clone(), target.value.clone()], |core| {
+            if let Err(error) =
+                self.with_gc_nested_request(vec![iterator.clone(), target.value.clone()], |core| {
+                    if source_kind == ArrayFromSourceKind::StringIterable {
+                        let scratch = Self::estimate_value_bytes(&element);
+                        core.json_reserve_temporary(scratch)?;
+                        let validation = (|| {
+                            core.json_observe_reachable_value(&element)?;
+                            if matches!(element, Value::Str(_)) {
+                                Ok(())
+                            } else {
+                                Err(InterpreterError::TypeError {
+                                    expected: "an iterable of strings for Intl.ListFormat"
+                                        .to_string(),
+                                    got: element.type_name().to_string(),
+                                })
+                            }
+                        })();
+                        core.json_release_temporary(scratch);
+                        validation?;
+                    }
                     core.array_from_append(module, mapper, this_arg, target, index, element)
                 })
             {

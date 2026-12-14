@@ -13531,6 +13531,28 @@ impl InterpreterCore {
         }
     }
 
+    /// Charge the instruction before its effects, including an instruction
+    /// interrupted at the checkpoint itself. The ordinary budget check at
+    /// dispatch entry (or the compact block's cost bound) handles Abort.
+    #[inline]
+    fn charge_dispatch_step(
+        &mut self,
+        checkpoint_guard: &mut Option<CheckpointGuard>,
+    ) -> Result<(), InterpreterError> {
+        self.instructions_executed += 1;
+        if let Some(guard) = checkpoint_guard {
+            guard.tick();
+            if self
+                .instructions_executed
+                .is_multiple_of(self.config.checkpoint_density)
+                && matches!(guard.check(), CheckpointAction::Drain)
+            {
+                return Err(InterpreterError::Cancelled);
+            }
+        }
+        Ok(())
+    }
+
     #[inline(never)]
     pub(super) fn run_loop_dispatch(
         &mut self,
@@ -13624,11 +13646,11 @@ impl InterpreterCore {
             }
 
             // [RC-E1 / g2vrp.15] Tarjan SCC loop-header AARA iteration hoisting:
-            // hoist budget, safepoint, PC-label, and trampoline checks across up to
-            // 2048 verified single-entry acyclic-body Compact Tier-I loop iterations.
+            // hoist the budget and trampoline checks across up to 2048 verified
+            // single-entry acyclic-body iterations. Charge every accepted cell
+            // at the ordinary checkpoint boundary, even partway around a loop.
             if self.all_register_labels_public
                 && self.profiling_data.is_none()
-                && checkpoint_guard.is_none()
                 && self.state_capture_tick.is_none()
                 && self.pc_label_stack.is_empty()
                 && !self.gc_safe_point_due()
@@ -13654,12 +13676,13 @@ impl InterpreterCore {
                             break;
                         }
                         ran_any = true;
-                        self.instructions_executed += 1;
+                        self.charge_dispatch_step(checkpoint_guard)?;
                         self.tier_i_instructions_executed =
                             self.tier_i_instructions_executed.saturating_add(1);
                         self.execute_compact_tier1_instruction(&flow, cell)?;
                         if !self.all_register_labels_public
                             || !self.pc_label_stack.is_empty()
+                            || self.gc_safe_point_due()
                             || !program.ip_in_loop_scc(quantum.header_scc_id, self.ip)
                         {
                             break;
@@ -13667,7 +13690,6 @@ impl InterpreterCore {
                         if self.ip == header_ip {
                             iters_left -= 1;
                             if iters_left == 0
-                                || self.gc_safe_point_due()
                                 || self.instructions_executed.saturating_add(max_iter_cost)
                                     > budget_limit
                             {
@@ -13681,12 +13703,11 @@ impl InterpreterCore {
                 }
             }
 
-            // [RC-E1] Hoist budget, safepoint, PC-label, and trampoline checks
-            // to basic-block entry for straight-line Compact Tier-I runs.
+            // [RC-E1] Hoist budget and trampoline checks to basic-block entry
+            // for straight-line Compact Tier-I runs.
             // Yield at a loop header or the beginning of a global access run.
             // The IC runner can resume here even after an earlier side exit.
             if self.profiling_data.is_none()
-                && checkpoint_guard.is_none()
                 && self.state_capture_tick.is_none()
                 && self.pc_label_stack.is_empty()
                 && !self.gc_safe_point_due()
@@ -13709,11 +13730,14 @@ impl InterpreterCore {
                     }
                     let ip_before = self.ip;
                     ran_any = true;
-                    self.instructions_executed += 1;
+                    self.charge_dispatch_step(checkpoint_guard)?;
                     self.tier_i_instructions_executed =
                         self.tier_i_instructions_executed.saturating_add(1);
                     self.execute_compact_tier1_instruction(&flow, cell)?;
-                    if self.ip != ip_before + 1 || !self.pc_label_stack.is_empty() {
+                    if self.ip != ip_before + 1
+                        || !self.pc_label_stack.is_empty()
+                        || self.gc_safe_point_due()
+                    {
                         break;
                     }
                 }
@@ -13747,32 +13771,7 @@ impl InterpreterCore {
             let mut instr =
                 (compact_instruction.is_none() && !reentrant_only).then(|| instr_ref.clone());
             let mut spread_apply_arguments = None;
-            self.instructions_executed += 1;
-
-            // Checkpoint guard integration: tick on each instruction
-            if let Some(guard) = checkpoint_guard.as_mut() {
-                guard.tick();
-
-                // Check at checkpoint density interval
-                if self
-                    .instructions_executed
-                    .is_multiple_of(self.config.checkpoint_density)
-                {
-                    match guard.check() {
-                        CheckpointAction::Continue => {
-                            // Continue execution normally
-                        }
-                        CheckpointAction::Drain => {
-                            // Cancellation requested, return Cancelled error
-                            return Err(InterpreterError::Cancelled);
-                        }
-                        CheckpointAction::Abort => {
-                            // Budget exhausted via checkpoint, defer to existing budget check
-                            // (This will be caught by the budget check above)
-                        }
-                    }
-                }
-            }
+            self.charge_dispatch_step(checkpoint_guard)?;
 
             // Count dispatch once, before any terminal, throwing or reentrant
             // handoff. Tail-only recording missed Halt, terminal Return and

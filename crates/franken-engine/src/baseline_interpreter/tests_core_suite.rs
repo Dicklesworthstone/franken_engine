@@ -330,6 +330,99 @@ fn compact_tier1_cancellation_density_matches_tier_r_bd_performance_bridge_5_2()
 }
 
 #[test]
+fn compact_dispatch_charges_each_guarded_cell_before_effects() {
+    let module = test_module(vec![
+        Ir3Instruction::LoadInt { dst: 0, value: 17 },
+        Ir3Instruction::LoadInt { dst: 1, value: 2 },
+        Ir3Instruction::Add {
+            dst: 0,
+            lhs: 0,
+            rhs: 1,
+        },
+        Ir3Instruction::Sub {
+            dst: 1,
+            lhs: 1,
+            rhs: 0,
+        },
+        Ir3Instruction::Jump { target: 2 },
+    ]);
+    let plan = CompactTier1Program::compile(&module).expect("compact plan");
+    assert!(plan.block_slice_at(0).is_some());
+    assert!(plan.loop_quantum_at(2).is_some());
+    for config in [test_quickjs_config(), test_v8_config()] {
+        for density in [1, 2, 3, 4, 5, 6, 8, 11] {
+            for cancelled in [false, true] {
+                let run = |program: Option<&CompactTier1Program>| {
+                    let mut cfg = config.clone();
+                    cfg.instruction_budget = 23;
+                    cfg.checkpoint_density = density;
+                    let mut core = InterpreterCore::new(cfg, "guarded-cells");
+                    // This context keeps the separate scalar-loop optimizer
+                    // out of the way. Exercise the compact cells themselves.
+                    core.active_inline_callback_context_label = Some(Label::Public);
+                    let token = CancellationToken::new();
+                    let mut guard = Some(CheckpointGuard::new(
+                        LoopSite::BytecodeDispatch,
+                        "baseline_interpreter",
+                        "guarded-cells",
+                        DensityConfig {
+                            max_iterations: density,
+                            max_total_iterations: 23,
+                        },
+                        token.clone(),
+                    ));
+                    if cancelled {
+                        token.cancel();
+                    }
+                    let error = core
+                        .run_loop_dispatch(&module, program, &[], &mut guard)
+                        .err()
+                        .expect("unbounded loop must stop");
+                    let mut guard = guard.expect("live checkpoint");
+                    let charged = if cancelled { density } else { 23 };
+                    assert_eq!(core.instructions_executed, charged);
+                    assert_eq!(guard.total_iterations(), charged);
+                    assert_eq!(guard.virtual_time(), charged);
+                    assert_eq!(
+                        core.tier_i_instructions_executed,
+                        if program.is_some() {
+                            charged - u64::from(cancelled)
+                        } else {
+                            0
+                        }
+                    );
+                    if cancelled {
+                        assert_eq!(error, InterpreterError::Cancelled);
+                    } else {
+                        assert_eq!(
+                            error,
+                            InterpreterError::BudgetExhausted {
+                                executed: 23,
+                                budget: 23
+                            }
+                        );
+                    }
+                    (core, guard.drain_events())
+                };
+                let (compact, events) = run(Some(&plan));
+                let (baseline, expected) = run(None);
+                assert_eq!(events, expected);
+                assert!(!events.is_empty());
+                assert_eq!(compact.ip, baseline.ip);
+                assert_eq!(compact.registers.value, baseline.registers.value);
+                assert_eq!(compact.register_labels, baseline.register_labels);
+                assert_eq!(compact.seed_epoch, baseline.seed_epoch);
+                assert_eq!(compact.nondeterminism_trace, baseline.nondeterminism_trace);
+                assert_eq!(
+                    compact.estimated_memory_bytes(),
+                    baseline.estimated_memory_bytes()
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn compact_tier1_binary_ifc_join_matches_tier_r_bd_performance_bridge_5_2() {
     let module = test_module(vec![
         Ir3Instruction::Add {

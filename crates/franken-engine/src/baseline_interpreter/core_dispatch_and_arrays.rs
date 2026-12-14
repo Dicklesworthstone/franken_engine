@@ -13636,11 +13636,16 @@ impl InterpreterCore {
                 && self.pc_label_stack.is_empty()
                 && !self.gc_safe_point_due()
                 && let Some(program) = compact_tier1
-                && program
-                    .fast_ops_slice()
-                    .get(self.ip)
-                    .is_some_and(|op| op.opcode == compact_fast_paths::FastOpcode::Call)
-                && self.execute_hoisted_fast_call_quantum(module, program, checkpoint_guard)
+                && let Some(&op) = program.fast_ops_slice().get(self.ip)
+                && match op.opcode {
+                    compact_fast_paths::FastOpcode::Call => {
+                        self.execute_hoisted_fast_call_quantum(module, program, checkpoint_guard)
+                    }
+                    compact_fast_paths::FastOpcode::CallMethod => {
+                        self.execute_fast_method_chain(module, program, op, checkpoint_guard)
+                    }
+                    _ => false,
+                }
             {
                 continue;
             }

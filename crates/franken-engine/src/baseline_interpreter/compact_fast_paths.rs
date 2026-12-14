@@ -50,6 +50,7 @@ pub(super) struct FastCallFnMeta {
     pub(super) uses_scoped_ops: bool,
     pub(super) scope_inert_leaf: bool,
     pub(super) starts_with_sloppy_this: bool,
+    has_method_call: bool,
     pub(super) arity: u16,
     pub(super) frame_size: u16,
     pub(super) entry: u32,
@@ -597,6 +598,7 @@ fn compute_fast_call_fn_meta(
                 return FastCallFnMeta::default();
             }
             let mut uses_scoped_ops = false;
+            let mut has_method_call = false;
             for (op, raw_instr) in window.iter().zip(raw_window.iter()) {
                 match op.opcode {
                     FastOpcode::Halt | FastOpcode::EnterCatch => {
@@ -622,6 +624,7 @@ fn compute_fast_call_fn_meta(
                         }
                     }
                     FastOpcode::LoadScoped | FastOpcode::StoreScoped => uses_scoped_ops = true,
+                    FastOpcode::CallMethod => has_method_call = true,
                     _ => {}
                 }
             }
@@ -630,6 +633,7 @@ fn compute_fast_call_fn_meta(
                 uses_scoped_ops,
                 scope_inert_leaf: scope_inert_leaves.get(fn_idx).copied().unwrap_or(false),
                 starts_with_sloppy_this,
+                has_method_call,
                 arity,
                 frame_size,
                 entry: func.entry,
@@ -8481,6 +8485,60 @@ impl InterpreterCore {
         true
     }
 
+    /// Recursive methods can have no loop header at all. Enter the existing
+    /// property-cache runner for one caller instruction and its verified
+    /// callee frames. The caller resumes at the very next IP. A side exit
+    /// inside a method uses normal FastFrame materialization, including the
+    /// receiver and [[HomeObject]]. Leave builtins and leaf methods on their
+    /// usual paths so that a single cheap call does not pay for IC setup.
+    pub(super) fn execute_fast_method_chain(
+        &mut self,
+        module: &Ir3Module,
+        program: &CompactTier1Program,
+        op: FastOp,
+        checkpoint_guard: &mut Option<crate::checkpoint::CheckpointGuard>,
+    ) -> bool {
+        debug_assert_eq!(op.opcode, FastOpcode::CallMethod);
+        let Some(Value::Closure(id)) = self
+            .registers
+            .value
+            .get(self.register_base.saturating_add(usize::from(op.rhs)))
+        else {
+            return false;
+        };
+        let Some(closure) = self.closures.get(*id as usize) else {
+            return false;
+        };
+        if !program
+            .fast_call_fn(closure.function_index)
+            .is_some_and(|meta| meta.has_method_call)
+            || self.pending_exception.is_some()
+            || self.pending_return.is_some()
+            || self.call_stack.top_derived_this_binding().is_some()
+            || self
+                .config
+                .instruction_budget
+                .saturating_sub(self.instructions_executed)
+                <= 8
+        {
+            return false;
+        }
+        let Ok(start) = u32::try_from(self.ip) else {
+            return false;
+        };
+        self.execute_hoisted_fast_tarjan_quantum(
+            module,
+            program,
+            CompactLoopQuantum {
+                header_scc_id: 0,
+                scc_lo: start,
+                scc_contiguous_len: 1,
+                max_iter_cost: 1,
+            },
+            checkpoint_guard,
+        )
+    }
+
     /// Hoisted fast-call quantum executor over a pre-allocated contiguous
     /// 8-byte `Vec<TaggedVal>` value stack (`RC-1210-4A`,
     /// `bd-rc-2026-12-10-epic-jjbob.7`).
@@ -12420,16 +12478,15 @@ mod tests {
         );
     }
 
-    #[test]
-    fn fast_method_arrow_recursion_materializes_each_lexical_receiver() {
+    fn recursive_call_prefix(source: &str, opcode: super::FastOpcode) {
         use super::{FastOpcode, InterpreterError, Label};
-        let module = lower_script("const go=n=>n<2?n:go(n-1)+go(n-2); go(16);");
+        let module = lower_script(source);
         let program = CompactTier1Program::compile(&module).unwrap();
         let at_call = || {
             let mut cfg = InterpreterConfig::quickjs_defaults();
             cfg.granted_capabilities = test_capabilities();
             cfg.instruction_budget = 1;
-            let mut core = InterpreterCore::new(cfg, "arrow-entry");
+            let mut core = InterpreterCore::new(cfg, "recursive-entry");
             core.prepare_execution(&module).unwrap();
             // Both execution lanes use these verified widths at the public
             // entry point. This test drives the lower-level dispatcher.
@@ -12442,7 +12499,7 @@ mod tests {
                     core.run_loop_labeled_with_compact_tier1(&module, None),
                     Err(InterpreterError::BudgetExhausted { .. })
                 ));
-                if program.fast_ops_slice()[core.ip].opcode == FastOpcode::Call {
+                if program.fast_ops_slice()[core.ip].opcode == opcode {
                     break core;
                 }
                 assert!(core.instructions_executed < 100);
@@ -12451,25 +12508,44 @@ mod tests {
         };
         let mut fast = at_call();
         let mut slow = at_call();
-        let (&id, (original, label)) = fast.arrow_lexical_this.first_key_value().unwrap();
-        assert_eq!(*label, Label::Public);
-        let original = original.clone();
         let start = (fast.ip, fast.instructions_executed, fast.seed_epoch);
         fast.config.instruction_budget = fast.instructions_executed + 1024;
-        fast.arrow_lexical_this
-            .insert(id, (original.clone(), Label::Secret));
-        assert!(!fast.execute_hoisted_fast_call_quantum(&module, &program, &mut None));
-        fast.arrow_lexical_this
-            .insert(id, (Value::Int(7), Label::Public));
-        assert!(!fast.execute_hoisted_fast_call_quantum(&module, &program, &mut None));
-        fast.arrow_lexical_this
-            .insert(id, (original, Label::Public));
-        assert_eq!(
-            start,
-            (fast.ip, fast.instructions_executed, fast.seed_epoch)
-        );
-        assert!(fast.execute_hoisted_fast_call_quantum(&module, &program, &mut None));
+        if opcode == FastOpcode::Call {
+            let (&id, (original, label)) = fast.arrow_lexical_this.first_key_value().unwrap();
+            assert_eq!(*label, Label::Public);
+            let original = original.clone();
+            fast.arrow_lexical_this
+                .insert(id, (original.clone(), Label::Secret));
+            assert!(!fast.execute_hoisted_fast_call_quantum(&module, &program, &mut None));
+            fast.arrow_lexical_this
+                .insert(id, (Value::Int(7), Label::Public));
+            assert!(!fast.execute_hoisted_fast_call_quantum(&module, &program, &mut None));
+            fast.arrow_lexical_this
+                .insert(id, (original, Label::Public));
+            assert_eq!(
+                start,
+                (fast.ip, fast.instructions_executed, fast.seed_epoch)
+            );
+            assert!(fast.execute_hoisted_fast_call_quantum(&module, &program, &mut None));
+        } else {
+            let op = program.fast_ops_slice()[fast.ip];
+            assert!(program.fast_dispatch_quantum_at(fast.ip).is_none());
+            fast.active_inline_callback_context_label = Some(Label::Secret);
+            assert!(!fast.execute_fast_method_chain(&module, &program, op, &mut None));
+            fast.active_inline_callback_context_label = None;
+            assert_eq!(
+                start,
+                (fast.ip, fast.instructions_executed, fast.seed_epoch)
+            );
+            assert!(fast.execute_fast_method_chain(&module, &program, op, &mut None));
+            assert!(
+                fast.call_stack
+                    .iter()
+                    .all(|f| f.super_home_object.is_some())
+            );
+        }
         assert!(fast.instructions_executed > start.1 + 128);
+        assert!(fast.instructions_executed <= fast.config.instruction_budget);
         assert!(fast.call_stack.len() > 1);
         slow.config.instruction_budget = fast.instructions_executed;
         assert!(matches!(
@@ -12487,6 +12563,8 @@ mod tests {
         for (a, b) in fast.call_stack.iter().zip(slow.call_stack.iter()) {
             assert_eq!(a.this_value, b.this_value);
             assert_eq!(a.this_label, b.this_label);
+            assert_eq!(a.super_home_object, b.super_home_object);
+            assert_eq!(a.super_value, b.super_value);
             assert_eq!(a.return_ip, b.return_ip);
             assert_eq!(a.function_index, b.function_index);
             assert_eq!(a.register_base, b.register_base);
@@ -12498,6 +12576,66 @@ mod tests {
             slow.run_loop_labeled(&module).unwrap()
         );
         assert_eq!(fast.instructions_executed, slow.instructions_executed);
+    }
+
+    #[test]
+    fn fast_method_arrow_recursion_materializes_each_lexical_receiver() {
+        recursive_call_prefix(
+            "const go=n=>n<2?n:go(n-1)+go(n-2); go(16);",
+            super::FastOpcode::Call,
+        );
+    }
+
+    #[test]
+    fn fast_method_recursion_keeps_caller_and_home_on_budget_exit() {
+        recursive_call_prefix(
+            "const a={f(n){return n<2?n:this.f(n-1)+this.f(n-2)}}; a.f(16);",
+            super::FastOpcode::CallMethod,
+        );
+    }
+
+    #[test]
+    fn fast_method_chains_handle_method_replacement_and_accessor_exits() {
+        for (src, expected) in [
+            (
+                "const a={v:2,f(n){return n?this.f(n-1)+1:this.v}};const b={v:9,f:a.f};b.f(35);",
+                44,
+            ),
+            (
+                "const a={f(n){if(n===11)this.f=x=>x*2;return this.f(n-1)+1}};a.f(25);",
+                35,
+            ),
+            (
+                "const p={v:5};const o={__proto__:p,f(n){return n?this.f(n-1)+1:super.v}};o.f(33);",
+                38,
+            ),
+            (
+                "let i=0;const o={f(n){return n?this.f(n-1)+1:this.v},get v(){i++;return 7}};o.f(45)+i;",
+                53,
+            ),
+        ] {
+            let module = lower_script(src);
+            let plan = CompactTier1Program::compile(&module).unwrap();
+            let run = |program| {
+                let mut cfg = InterpreterConfig::quickjs_defaults();
+                cfg.granted_capabilities = test_capabilities();
+                let mut core = InterpreterCore::new(cfg, "method-chain");
+                let result = core
+                    .execute_with_trace_handoff(&module, program, TraceHandoff::RetainInCore)
+                    .unwrap();
+                assert_eq!(result.value, Value::Int(expected), "{src}");
+                assert_eq!(
+                    core.estimated_memory_bytes(),
+                    core.recompute_estimated_memory_bytes()
+                );
+                (
+                    core.instructions_executed,
+                    core.seed_epoch,
+                    core.nondeterminism_trace.clone(),
+                )
+            };
+            assert_eq!(run(Some(&plan)), run(None), "{src}");
+        }
     }
 
     #[test]

@@ -8943,6 +8943,96 @@ impl InterpreterCore {
         }
     }
 
+    /// The presence test distinguishes a stored undefined from a miss.
+    /// Keep a computed insertion separate from an ordinary set until after
+    /// the callback, since a hit has no mutation and a throw leaves only
+    /// the callback's own effects. No guest has/get/set property participates.
+    pub(super) fn get_or_insert_builtin(
+        &mut self,
+        module: &Ir3Module,
+        builtin: &BuiltinFunction,
+        receiver: Value,
+        args: RegRange,
+    ) -> Result<Value, InterpreterError> {
+        use BuiltinFunctionKind as Kind;
+        let weak = matches!(
+            builtin.kind,
+            Kind::WeakMapGetOrInsert | Kind::WeakMapGetOrInsertComputed
+        );
+        let computed = matches!(
+            builtin.kind,
+            Kind::MapGetOrInsertComputed | Kind::WeakMapGetOrInsertComputed
+        );
+        let id = if weak {
+            self.validate_weak_collection_receiver(&receiver, "WeakMap")?
+        } else {
+            self.collection_receiver(&receiver, "Map", builtin.display_name())?
+        };
+        let key = Self::collection_canonical_member(self.arg_or_undefined(args, 0)?);
+        let initializer = self.arg_or_undefined(args, 1)?;
+        if computed && !initializer.is_callable() {
+            return Err(InterpreterError::TypeError {
+                expected: "callable getOrInsertComputed initializer".into(),
+                got: initializer.type_name().into(),
+            });
+        }
+        self.observe_collection_state_label(id)?;
+        let existing = if weak {
+            if !self.can_be_held_weakly(&key) {
+                return Err(InterpreterError::TypeError {
+                    expected: "object or non-registered symbol WeakMap key".into(),
+                    got: key.type_name().into(),
+                });
+            }
+            // A failed callback must not create backing objects for an
+            // unseen function, promise or iterator key.
+            self.weak_collection_key(Some(module), &key, false)?
+                .and_then(|identity| self.weakmap_storage.get(&id)?.get_key(identity).cloned())
+        } else {
+            self.collection_lookup(id, "Map", &key)
+        };
+        if let Some(value) = existing {
+            return Ok(value);
+        }
+        let value = if computed {
+            let context = self.json_parse_context_label()?;
+            let (value, label) =
+                self.with_gc_nested_request(vec![receiver, key.clone()], |core| {
+                    core.invoke_inline_method_call_with_argument_label(
+                        Some(module),
+                        initializer,
+                        Value::Undefined,
+                        [key.clone()],
+                        Some(context),
+                    )
+                })?;
+            self.json_observe_label(label)?;
+            // A reentrant mutation can strengthen the owner label and
+            // change the insertion position. Never retain a slot or an
+            // entry borrow from before the call.
+            self.observe_collection_state_label(id)?;
+            value
+        } else {
+            initializer
+        };
+        let label = self.json_parse_context_label()?;
+        if label != Label::Public {
+            self.join_object_mutation_label(id, &label)?;
+        }
+        if weak {
+            let identity = self
+                .weak_collection_key(Some(module), &key, true)?
+                .ok_or_else(|| InterpreterError::TypeError {
+                    expected: "weak key identity".into(),
+                    got: key.type_name().into(),
+                })?;
+            self.set_weakmap_entry(id, identity, value.clone())?;
+        } else {
+            self.map_collection_set(id, key, value.clone())?;
+        }
+        Ok(value)
+    }
+
     pub(super) fn map_collection_set(
         &mut self,
         map_id: ObjectId,
@@ -9162,16 +9252,17 @@ impl InterpreterCore {
         Ok(Value::Object(set_id))
     }
 
+    fn collection_lookup(&self, obj_id: ObjectId, type_tag: &str, key: &Value) -> Option<Value> {
+        let storage_id = self.collection_storage_id(obj_id, type_tag)?;
+        let storage = self.heap.get(storage_id.0 as usize)?;
+        storage
+            .properties
+            .get_value(&Self::collection_key_repr(key))
+    }
+
     pub(super) fn collection_get(&self, obj_id: ObjectId, type_tag: &str, key: &Value) -> Value {
-        if let Some(storage_id) = self.collection_storage_id(obj_id, type_tag)
-            && let Some(storage) = self.heap.get(storage_id.0 as usize)
-            && let Some(v) = storage
-                .properties
-                .get_value(&Self::collection_key_repr(key))
-        {
-            return v;
-        }
-        Value::Undefined
+        self.collection_lookup(obj_id, type_tag, key)
+            .unwrap_or(Value::Undefined)
     }
 
     /// A public reference or cached method cannot erase the provenance of a

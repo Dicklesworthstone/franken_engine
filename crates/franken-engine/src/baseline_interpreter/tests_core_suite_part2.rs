@@ -40,6 +40,101 @@ fn exact_active_empty_array_length_growth_is_memory_exact_bd_b12xs_5() {
 }
 
 #[test]
+fn private_collection_conditional_insertion_preserves_labels_and_weak_liveness() {
+    let module = test_module(Vec::new());
+    for weak in [false, true] {
+        let mut core = quickjs_test_core();
+        core.config.node_builtins = NodeBuiltinTarget::Node26;
+        let (owner, kind) = if weak {
+            (
+                core.alloc_weak_collection("WeakMap").unwrap(),
+                BuiltinFunctionKind::WeakMapGetOrInsert,
+            )
+        } else {
+            (
+                core.alloc_empty_map().unwrap().0,
+                BuiltinFunctionKind::MapGetOrInsert,
+            )
+        };
+        let key = core.alloc_object_with_prototype(None).unwrap();
+        let child = core.alloc_object_with_prototype(None).unwrap();
+        let method = BuiltinFunction::new_kind(kind);
+        core.write_reg(0, Value::Object(owner)).unwrap();
+        core.write_reg(1, Value::Object(key)).unwrap();
+        core.write_reg(2, Value::Object(child)).unwrap();
+        core.write_reg_with_label(3, Value::BuiltinFunction(method.clone()), Label::Secret)
+            .unwrap();
+        let invoke = |core: &mut InterpreterCore| {
+            core.dispatch_builtin_function_with_callee_register(
+                &module,
+                &method,
+                RegRange { start: 1, count: 2 },
+                Some(Value::Object(owner)),
+                Some(0),
+                3,
+            )
+        };
+        assert_eq!(invoke(&mut core).unwrap(), Value::Object(child));
+        assert_eq!(
+            core.object_mutation_labels.get(&owner),
+            Some(&Label::Secret)
+        );
+        assert_eq!(core.pending_hostcall_result_label, Some(Label::Secret));
+        core.clear_pending_hostcall_result_label();
+        core.set_register_label(3, Label::Public).unwrap();
+        core.write_reg(2, Value::Undefined).unwrap();
+        core.gc_safe_point();
+        assert!(core.heap.get(child.0 as usize).is_some());
+        assert_eq!(invoke(&mut core).unwrap(), Value::Object(child));
+        assert_eq!(core.pending_hostcall_result_label, Some(Label::Secret));
+        assert!(core.active_inline_callback_context_label.is_none());
+        core.clear_pending_hostcall_result_label();
+        core.write_reg(1, Value::Undefined).unwrap();
+        core.gc_safe_point();
+        assert_eq!(core.heap.is_reclaimed(key.0 as usize), weak);
+        assert_eq!(core.heap.is_reclaimed(child.0 as usize), weak);
+        if weak {
+            assert!(!core.weakmap_storage[&owner].has(key.0));
+        }
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+    }
+}
+
+#[test]
+fn private_collection_conditional_hit_does_not_publish_a_write() {
+    let mut core = quickjs_test_core();
+    core.config.node_builtins = NodeBuiltinTarget::Node26;
+    let (owner, storage) = core.alloc_empty_map().unwrap();
+    core.map_collection_set(owner, Value::Int(5), Value::Undefined)
+        .unwrap();
+    core.gc_clear_remembered_set();
+    core.write_reg(1, Value::Int(5)).unwrap();
+    core.write_reg_with_label(2, Value::str("unused"), Label::Secret)
+        .unwrap();
+    let method = BuiltinFunction::new_kind(BuiltinFunctionKind::MapGetOrInsert);
+    let result = core
+        .dispatch_builtin_function(
+            &test_module(Vec::new()),
+            &method,
+            RegRange { start: 1, count: 2 },
+            Some(Value::Object(owner)),
+            None,
+        )
+        .unwrap();
+    assert_eq!(result, Value::Undefined);
+    assert!(!core.gc_is_remembered(storage));
+    assert!(!core.object_mutation_labels.contains_key(&owner));
+    assert_eq!(core.collection_size(owner, "Map"), Some(1));
+    assert_eq!(
+        core.estimated_memory_bytes(),
+        core.recompute_estimated_memory_bytes()
+    );
+}
+
+#[test]
 fn private_collection_keys_use_ordered_storage_across_growth_clear_and_reuse() {
     let mut core = quickjs_test_core();
     let (map, entries) = core.alloc_empty_map().unwrap();

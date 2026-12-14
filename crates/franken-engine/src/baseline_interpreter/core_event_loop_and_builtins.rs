@@ -13867,27 +13867,11 @@ impl InterpreterCore {
         receiver: Value,
         args: RegRange,
     ) -> Result<Value, InterpreterError> {
-        let weakmap_id = self.validate_weakmap_receiver(receiver.clone())?;
+        let weakmap_id = self.validate_weak_collection_receiver(&receiver, "WeakMap")?;
         self.observe_collection_state_label(weakmap_id)?;
         let key = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
-        // Any object is a valid key: immer and memoizers key WeakMaps by
-        // function, delay by promise (bd-9vouw.220). Its identity is its
-        // own-property holder (a function, promise, generator or iterator
-        // uses its backing object), created for `set` and only looked up
-        // otherwise.
-        let key_id = if key.is_object_like() {
-            self.own_property_holder(Some(module), &key, method == "set")?
-                .map(|id| id.0)
-        } else {
-            None
-        };
-        // A symbol outside the global registry is a key too (ES2023
-        // CanBeHeldWeakly); `Symbol.for` symbols are refused like primitives.
-        let symbol_key = match &key {
-            Value::Symbol(symbol) if self.can_be_held_weakly(&key) => Some(symbol.0),
-            _ => None,
-        };
-        if method == "delete" || (method == "set" && (symbol_key.is_some() || key_id.is_some())) {
+        let identity = self.weak_collection_key(Some(module), &key, method == "set")?;
+        if method == "delete" || (method == "set" && identity.is_some()) {
             self.record_collection_mutation_label(weakmap_id, None, args)?;
         }
         if matches!(method, "get" | "has" | "delete" | "set") {
@@ -13899,65 +13883,27 @@ impl InterpreterCore {
                 got: "missing storage".to_string(),
             });
         };
-        let entry_bytes = |value: &Value| {
-            MEMORY_ESTIMATE_MAP_ENTRY_BYTES
-                .saturating_mul(2)
-                .saturating_add(Self::estimate_value_bytes(value))
-        };
-        if let Some(symbol) = symbol_key {
-            return match method {
-                "get" => Ok(storage
-                    .get_symbol(symbol)
-                    .cloned()
-                    .unwrap_or(Value::Undefined)),
-                "has" => Ok(Value::Bool(storage.get_symbol(symbol).is_some())),
-                "delete" => {
-                    let released = storage.get_symbol(symbol).map(entry_bytes).unwrap_or(0);
-                    self.before_seed_surface_write();
-                    let deleted = self
-                        .weakmap_storage
-                        .get_mut(&weakmap_id)
-                        .expect("WeakMap storage was checked above")
-                        .delete_symbol(symbol);
-                    if deleted {
-                        self.estimated_memory_bytes =
-                            self.estimated_memory_bytes.saturating_sub(released);
-                    }
-                    Ok(Value::Bool(deleted))
-                }
-                "set" => {
-                    let value = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
-                    let previous = storage.get_symbol(symbol).map(entry_bytes).unwrap_or(0);
-                    self.apply_memory_component_delta(previous, entry_bytes(&value))?;
-                    self.before_seed_surface_write();
-                    self.weakmap_storage
-                        .get_mut(&weakmap_id)
-                        .expect("WeakMap storage was checked above")
-                        .set_symbol(symbol, value);
-                    Ok(receiver)
-                }
-                _ => Err(InterpreterError::TypeError {
-                    expected: "WeakMap method".to_string(),
-                    got: method.to_string(),
-                }),
-            };
-        }
         match method {
-            "get" => Ok(key_id
-                .and_then(|key| storage.get(key).cloned())
+            "get" => Ok(identity
+                .and_then(|key| storage.get_key(key).cloned())
                 .unwrap_or(Value::Undefined)),
-            "has" => Ok(Value::Bool(key_id.is_some_and(|key| storage.has(key)))),
+            "has" => Ok(Value::Bool(
+                identity.is_some_and(|key| storage.get_key(key).is_some()),
+            )),
             "delete" => {
-                let Some(key) = key_id else {
+                let Some(key) = identity else {
                     return Ok(Value::Bool(false));
                 };
-                let released = storage.get(key).map(entry_bytes).unwrap_or(0);
+                let released = storage.get_key(key).map_or(0, WeakMapStorage::entry_bytes);
                 self.before_seed_surface_write();
                 let storage = self
                     .weakmap_storage
                     .get_mut(&weakmap_id)
                     .expect("WeakMap storage was checked above");
-                let deleted = storage.delete(key);
+                let deleted = match key {
+                    WeakMapKey::Symbol(symbol) => storage.delete_symbol(symbol),
+                    WeakMapKey::Object(id) => storage.delete(id),
+                };
                 if deleted {
                     self.estimated_memory_bytes =
                         self.estimated_memory_bytes.saturating_sub(released);
@@ -13965,20 +13911,14 @@ impl InterpreterCore {
                 Ok(Value::Bool(deleted))
             }
             "set" => {
-                let Some(key) = key_id else {
+                let Some(key) = identity else {
                     return Err(InterpreterError::TypeError {
                         expected: "object WeakMap key".to_string(),
                         got: key.type_name().to_string(),
                     });
                 };
                 let value = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
-                let previous = storage.get(key).map(entry_bytes).unwrap_or(0);
-                self.apply_memory_component_delta(previous, entry_bytes(&value))?;
-                self.before_seed_surface_write();
-                self.weakmap_storage
-                    .get_mut(&weakmap_id)
-                    .expect("WeakMap storage was checked above")
-                    .set(key, value);
+                self.set_weakmap_entry(weakmap_id, key, value)?;
                 Ok(receiver)
             }
             _ => Err(InterpreterError::TypeError {

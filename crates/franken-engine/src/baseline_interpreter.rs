@@ -275,6 +275,19 @@ impl WeakMapStorage {
         self.entries.get(&key_object_id)
     }
 
+    fn get_key(&self, key: WeakMapKey) -> Option<&Value> {
+        match key {
+            WeakMapKey::Object(id) => self.get(id),
+            WeakMapKey::Symbol(symbol) => self.get_symbol(symbol),
+        }
+    }
+
+    fn entry_bytes(value: &Value) -> u64 {
+        MEMORY_ESTIMATE_MAP_ENTRY_BYTES
+            .saturating_mul(2)
+            .saturating_add(InterpreterCore::estimate_value_bytes(value))
+    }
+
     pub fn has(&self, key_object_id: u32) -> bool {
         self.entries.contains_key(&key_object_id)
     }
@@ -4541,6 +4554,12 @@ pub enum BuiltinFunctionKind {
     /// Temporal static methods, accessors, instance methods and Now.
     /// Append only. Existing ordinals participate in deterministic state hashes.
     TemporalMethod,
+    /// Node 26 conditional insertion methods. Append to preserve existing
+    /// builtin discriminants in replay state.
+    MapGetOrInsert,
+    MapGetOrInsertComputed,
+    WeakMapGetOrInsert,
+    WeakMapGetOrInsertComputed,
 }
 
 /// Annex B B.2.2.2-14: each String HTML method's tag and attribute name.
@@ -6411,6 +6430,11 @@ impl BuiltinFunction {
             BuiltinFunctionKind::ArrayValues => "values",
             BuiltinFunctionKind::MapSet => "set",
             BuiltinFunctionKind::MapGet => "get",
+            BuiltinFunctionKind::MapGetOrInsert | BuiltinFunctionKind::WeakMapGetOrInsert => {
+                "getOrInsert"
+            }
+            BuiltinFunctionKind::MapGetOrInsertComputed
+            | BuiltinFunctionKind::WeakMapGetOrInsertComputed => "getOrInsertComputed",
             BuiltinFunctionKind::MapHas => "has",
             BuiltinFunctionKind::MapDelete => "delete",
             BuiltinFunctionKind::SetAdd => "add",
@@ -6857,6 +6881,8 @@ impl BuiltinFunction {
             | K::MapEntries
             | K::MapForEach
             | K::MapGet
+            | K::MapGetOrInsert
+            | K::MapGetOrInsertComputed
             | K::MapHas
             | K::MapKeys
             | K::MapSet
@@ -6868,7 +6894,9 @@ impl BuiltinFunction {
             | K::SetForEach
             | K::SetHas
             | K::SetValues => "Set.prototype",
-            K::WeakMapMethod => "WeakMap.prototype",
+            K::WeakMapMethod | K::WeakMapGetOrInsert | K::WeakMapGetOrInsertComputed => {
+                "WeakMap.prototype"
+            }
             K::WeakSetMethod => "WeakSet.prototype",
             K::TextCodecMethod => {
                 if self.module_specifier.0.as_deref() == Some("decode") {
@@ -7049,6 +7077,10 @@ impl BuiltinFunction {
                 .map(|(_, _, length)| length);
         }
         let fixed = match self.kind {
+            K::MapGetOrInsert
+            | K::MapGetOrInsertComputed
+            | K::WeakMapGetOrInsert
+            | K::WeakMapGetOrInsertComputed => Some(2),
             K::GeneratorNext
             | K::GeneratorReturn
             | K::GeneratorThrow

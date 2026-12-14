@@ -1198,42 +1198,44 @@ impl InterpreterCore {
             };
             self.observe_collection_seed_label(&mut label);
             self.persist_collection_seed_label(weakmap_id)?;
-            let Some(storage) = self.weakmap_storage.get(&weakmap_id) else {
-                return Ok(());
-            };
-            let previous_bytes = match key {
-                WeakMapKey::Object(id) => storage.get(id),
-                WeakMapKey::Symbol(symbol) => storage.get_symbol(symbol),
-            }
-            .map(|previous| {
-                MEMORY_ESTIMATE_MAP_ENTRY_BYTES
-                    .saturating_mul(2)
-                    .saturating_add(Self::estimate_value_bytes(previous))
-            })
-            .unwrap_or(0);
-            let next_bytes = MEMORY_ESTIMATE_MAP_ENTRY_BYTES
-                .saturating_mul(2)
-                .saturating_add(Self::estimate_value_bytes(&value));
-            if let Err(error) = self.apply_memory_component_delta(previous_bytes, next_bytes) {
-                return self.close_collection_seed(module, source, error);
-            }
             // AddEntriesFromIterable applies each adder before requesting the
             // next entry. An adder getter can expose the collection, so later
             // callbacks must observe previous inserts even if seeding throws.
-            // Charge each insert before allocating its retained storage instead
-            // of accumulating an unmetered temporary map until completion.
-            self.before_seed_surface_write();
-            let storage = self
-                .weakmap_storage
-                .get_mut(&weakmap_id)
-                .expect("WeakMap storage was validated before entry preflight");
-            match key {
-                WeakMapKey::Object(id) => storage.set(id, value),
-                WeakMapKey::Symbol(symbol) => storage.set_symbol(symbol, value),
+            if let Err(error) = self.set_weakmap_entry(weakmap_id, key, value) {
+                return self.close_collection_seed(module, source, error);
             }
         }
 
         self.finish_collection_seed(label)
+    }
+
+    /// Resolve the previous value at commit time. A computed initializer
+    /// may have populated the same key while executing guest code.
+    pub(super) fn set_weakmap_entry(
+        &mut self,
+        weakmap_id: ObjectId,
+        key: WeakMapKey,
+        value: Value,
+    ) -> Result<(), InterpreterError> {
+        let storage =
+            self.weakmap_storage
+                .get(&weakmap_id)
+                .ok_or_else(|| InterpreterError::TypeError {
+                    expected: "live WeakMap storage".into(),
+                    got: "missing storage".into(),
+                })?;
+        let previous = storage.get_key(key).map_or(0, WeakMapStorage::entry_bytes);
+        self.apply_memory_component_delta(previous, WeakMapStorage::entry_bytes(&value))?;
+        self.before_seed_surface_write();
+        let storage = self
+            .weakmap_storage
+            .get_mut(&weakmap_id)
+            .expect("WeakMap storage was validated before entry preflight");
+        match key {
+            WeakMapKey::Object(id) => storage.set(id, value),
+            WeakMapKey::Symbol(symbol) => storage.set_symbol(symbol, value),
+        }
+        Ok(())
     }
 
     pub(super) fn validate_weakmap_receiver(
@@ -11524,6 +11526,26 @@ impl InterpreterCore {
             _ => None,
         };
         let prototype = self.alloc_object_with_prototype(parent)?;
+        if self.config.node_builtins == NodeBuiltinTarget::Node26
+            && matches!(canonical, "Map" | "WeakMap")
+        {
+            use BuiltinFunctionKind as Kind;
+            let methods = if canonical == "Map" {
+                [Kind::MapGetOrInsert, Kind::MapGetOrInsertComputed]
+            } else {
+                [Kind::WeakMapGetOrInsert, Kind::WeakMapGetOrInsertComputed]
+            };
+            for kind in methods {
+                let method = BuiltinFunction::new_kind(kind);
+                let key = RuntimePropertyKey::String(method.display_name().into());
+                self.set_object_runtime_property(
+                    prototype,
+                    key.clone(),
+                    Value::BuiltinFunction(method),
+                )?;
+                self.set_own_property_attributes(prototype, &key, NON_ENUMERABLE_DATA_ATTRIBUTES)?;
+            }
+        }
         if canonical == "Date" && temporal::available(self.config.node_builtins) {
             let key = RuntimePropertyKey::String("toTemporalInstant".into());
             self.set_object_runtime_property(

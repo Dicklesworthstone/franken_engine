@@ -19371,6 +19371,10 @@ impl InterpreterCore {
             && !matches!(
                 builtin.kind,
                 BuiltinFunctionKind::WeakSetMethod
+                    | BuiltinFunctionKind::MapGetOrInsert
+                    | BuiltinFunctionKind::MapGetOrInsertComputed
+                    | BuiltinFunctionKind::WeakMapGetOrInsert
+                    | BuiltinFunctionKind::WeakMapGetOrInsertComputed
                     | BuiltinFunctionKind::StreamReadableToArray
                     | BuiltinFunctionKind::TemporalMethod
             )

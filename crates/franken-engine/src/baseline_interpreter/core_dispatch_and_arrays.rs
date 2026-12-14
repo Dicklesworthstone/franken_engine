@@ -646,16 +646,10 @@ impl InterpreterCore {
                 Ok(Value::str(format!("/{}/{}", parts[0], parts[1])))
             }
             BuiltinFunctionKind::WeakMapMethod => {
-                let method = builtin
-                    .module_specifier
-                    .0
-                    .as_deref()
-                    .unwrap_or_default()
-                    .to_string();
                 let observation = self.begin_property_observation(receiver_register)?;
                 let outcome = self.weakmap_method(
                     module,
-                    &method,
+                    &builtin.module_specifier,
                     receiver.unwrap_or(Value::Undefined),
                     args,
                 );
@@ -2994,6 +2988,27 @@ impl InterpreterCore {
             // operations publish that provenance into
             // `pending_hostcall_result_label` so `.get/.has/.delete/.size`
             // cannot declassify Secret entries stored in a Public collection.
+            BuiltinFunctionKind::MapGetOrInsert
+            | BuiltinFunctionKind::MapGetOrInsertComputed
+            | BuiltinFunctionKind::WeakMapGetOrInsert
+            | BuiltinFunctionKind::WeakMapGetOrInsertComputed => {
+                let end = args.start.checked_add(args.count).ok_or(
+                    InterpreterError::RegisterOutOfBounds {
+                        register: args.start,
+                        max: self.config.max_registers,
+                    },
+                )?;
+                let observation = self.begin_property_observation(
+                    receiver_register.into_iter().chain(args.start..end),
+                )?;
+                let outcome = self.get_or_insert_builtin(
+                    module,
+                    builtin,
+                    receiver.unwrap_or(Value::Undefined),
+                    args,
+                );
+                self.finish_property_read_observation(observation, outcome)
+            }
             BuiltinFunctionKind::MapSet => {
                 let receiver = receiver.unwrap_or(Value::Undefined);
                 let map_id = self.collection_receiver(&receiver, "Map", "set")?;

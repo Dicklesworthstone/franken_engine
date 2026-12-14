@@ -8642,6 +8642,11 @@ impl InterpreterCore {
                 .construct_prepared_data_view(prepared)
                 .map(Value::Object),
             None => match cap {
+                // $DONE is a callable installed only on an opted-in Test262
+                // realm. A hostcall string never conveys that authority.
+                "builtin:Test262Done" => Err(InterpreterError::CapabilityDenied {
+                    capability: cap.to_owned(),
+                }),
                 "builtin:ObjectDefineProperty"
                 | "builtin:ObjectDefineProperties"
                 | "builtin:ReflectDefineProperty"

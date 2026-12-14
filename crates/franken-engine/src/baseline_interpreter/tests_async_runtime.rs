@@ -15766,6 +15766,62 @@ fn test262_setup_failure_precedes_guest_and_cannot_complete_its_async_callback()
 }
 
 #[test]
+fn test262_reference_token_retains_its_binding_exactly_once_and_rolls_back() {
+    let mut core = test_interpreter();
+    let binding = ScopeBinding::with_state(BindingKind::Let, Value::str("original"), true);
+    let before = core.scope_chain_memory_bytes();
+    core.scope_chain
+        .current_mut()
+        .unwrap()
+        .insert_binding("item".into(), binding.clone());
+    core.apply_scope_chain_memory_delta(before).unwrap();
+    let base = core.estimated_memory_bytes();
+    assert_eq!(base, core.recompute_estimated_memory_bytes());
+    let slot = std::mem::size_of::<RuntimeNameReference>() as u64;
+    core.config.max_total_memory_bytes = base + slot - 1;
+    assert!(matches!(
+        core.capture_runtime_name_reference("item"),
+        Err(InterpreterError::MemoryBudgetExceeded { .. })
+    ));
+    assert!(!core.closures.cold_cells.contains(&binding.state));
+    assert!(core.runtime_name_references.is_empty());
+    assert_eq!(core.estimated_memory_bytes(), base);
+    core.config.max_total_memory_bytes = base + slot;
+    let token = core.capture_runtime_name_reference("item").unwrap();
+    assert_eq!(token, core.capture_runtime_name_reference("item").unwrap());
+    assert_eq!(core.estimated_memory_bytes(), base + slot);
+    let before = core.scope_chain_memory_bytes();
+    core.scope_chain
+        .current_mut()
+        .unwrap()
+        .remove_binding("item");
+    core.apply_scope_chain_memory_delta(before).unwrap();
+    assert!(core.closures.cold_cells.contains(&binding.state));
+    assert_eq!(
+        core.estimated_memory_bytes(),
+        core.recompute_estimated_memory_bytes()
+    );
+    core.put_runtime_name_with_status_labeled(
+        None,
+        "item",
+        Value::Int(7),
+        Label::Public,
+        true,
+        token,
+    )
+    .unwrap();
+    assert_eq!(binding.state().unwrap().value, Value::Int(7));
+    assert_eq!(
+        core.estimated_memory_bytes(),
+        core.recompute_estimated_memory_bytes()
+    );
+    core.config.max_total_memory_bytes = u64::MAX;
+    core.reset_repeat_execution_state().unwrap();
+    assert!(!core.closures.cold_cells.contains(&binding.state));
+    assert!(core.runtime_name_references.is_empty());
+}
+
+#[test]
 fn test262_script_realm_lexicals_keep_exact_memory_accounting_across_writes_and_reset() {
     let setup = [
         test262_script(
@@ -15854,6 +15910,10 @@ fn test262_async_completion_requires_an_opted_in_realm_and_a_callable() {
         .granted_capabilities
         .insert(RuntimeCapability::Builtin);
     core.enable_test262_async_completion();
+    assert!(matches!(
+        core.dispatch_builtin_hostcall("builtin:Test262Done", args, Some(&forged_ir)),
+        Err(InterpreterError::CapabilityDenied { .. })
+    ));
     assert!(matches!(
         core.execute(&forged_ir),
         Err(InterpreterError::CapabilityDenied { .. })

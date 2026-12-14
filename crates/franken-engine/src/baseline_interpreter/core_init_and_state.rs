@@ -326,11 +326,23 @@ impl InterpreterCore {
                 max_heap_objects: self.config.max_heap_objects,
             }
         })?;
-        let previous_bytes = self.runtime_name_references_memory_bytes();
+        // A resolved Reference retains an alias to the same mutable cell,
+        // including while a nested RHS call changes its payload. Let the
+        // shared ledger track that cell even after its scope has returned.
+        let previous_bytes = self.scope_chain_memory_bytes();
+        if let RuntimeNameReference::Resolved(binding) = &reference {
+            self.closures.cold_cells.register_cell(&binding.state);
+        }
         self.runtime_name_references.push(reference);
-        let next_bytes = self.runtime_name_references_memory_bytes();
+        let next_bytes = self
+            .scope_chain_memory_bytes()
+            .saturating_add(std::mem::size_of::<RuntimeNameReference>() as u64);
         if let Err(error) = self.apply_memory_component_delta(previous_bytes, next_bytes) {
-            self.runtime_name_references.pop();
+            if let Some(RuntimeNameReference::Resolved(binding)) =
+                self.runtime_name_references.pop()
+            {
+                self.closures.cold_cells.release_cell(&binding.state);
+            }
             return Err(error);
         }
         Ok(token)

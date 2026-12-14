@@ -5116,6 +5116,14 @@ impl InterpreterCore {
                     total.saturating_add(Self::estimate_binding_cell_payload_bytes(&binding.state));
             }
         }
+        for reference in &self.runtime_name_references {
+            if let RuntimeNameReference::Resolved(binding) = reference
+                && seen_cells.insert(ColdBindingCells::key(&binding.state))
+            {
+                total =
+                    total.saturating_add(Self::estimate_binding_cell_payload_bytes(&binding.state));
+            }
+        }
         total
     }
 
@@ -6124,18 +6132,8 @@ impl InterpreterCore {
     }
 
     pub(super) fn runtime_name_references_memory_bytes(&self) -> u64 {
-        Self::saturating_sum(self.runtime_name_references.iter().map(|reference| {
-            let retained_value_bytes = match reference {
-                RuntimeNameReference::Resolved(binding) => binding
-                    .state
-                    .try_borrow()
-                    .map(|state| Self::estimate_value_bytes(&state.value))
-                    .unwrap_or(u64::MAX),
-                RuntimeNameReference::Unresolvable | RuntimeNameReference::RealmGlobal => 0,
-            };
-            (std::mem::size_of::<RuntimeNameReference>() as u64)
-                .saturating_add(retained_value_bytes)
-        }))
+        // Cell payloads belong to scope_chain_memory_bytes, once per Rc.
+        std::mem::size_of_val(self.runtime_name_references.as_slice()) as u64
     }
 
     /// Closure-table component from the running totals kept by

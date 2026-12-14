@@ -1640,7 +1640,7 @@ struct EvidenceWorker<'a>(&'a AtomicUsize);
 impl<'a> EvidenceWorker<'a> {
     fn try_acquire(active: &'a AtomicUsize) -> Option<Self> {
         active
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
                 (n < MAX_EVIDENCE_HELPERS).then_some(n + 1)
             })
             .ok()

@@ -623,7 +623,25 @@ mod tests {
     fn core() -> InterpreterCore {
         let mut config = InterpreterConfig::quickjs_defaults();
         config.node_builtins = NodeBuiltinTarget::Node26;
+        config
+            .granted_capabilities
+            .insert(RuntimeCapability::HeapAllocate);
         InterpreterCore::new(config, "byte-codec")
+    }
+
+    #[test]
+    fn static_decoding_without_heap_authority_never_publishes_storage() {
+        let mut core = core();
+        core.config
+            .granted_capabilities
+            .remove(&RuntimeCapability::HeapAllocate);
+        let before = (core.heap.len(), core.estimated_memory_bytes());
+        assert!(matches!(
+            core.uint8_decode(Decoder::Hex, &JsString::from("00ff"), None),
+            Err(InterpreterError::CapabilityDenied { .. })
+        ));
+        assert_eq!((core.heap.len(), core.estimated_memory_bytes()), before);
+        assert_eq!(core.json_parse_temporary_bytes, 0);
     }
 
     #[test]

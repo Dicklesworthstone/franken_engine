@@ -10061,7 +10061,11 @@ impl InterpreterCore {
         }
         self.shape_table.clear();
         self.ic_store.clear();
-        self.runtime_name_references.clear();
+        for reference in self.runtime_name_references.drain(..) {
+            if let RuntimeNameReference::Resolved(binding) = reference {
+                self.closures.cold_cells.release_cell(&binding.state);
+            }
+        }
         self.module_reentrant_call_depth = 0;
         self.active_foreign_module_call_depth = 0;
         self.isolated_async_entry_pending = false;

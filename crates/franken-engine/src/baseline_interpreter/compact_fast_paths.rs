@@ -3687,12 +3687,12 @@ impl InterpreterCore {
     /// callee left in the register, including when evaluating the index
     /// changed the prototype. Objects can reenter JS during ToNumber and
     /// Symbol/BigInt can throw, so leave those calls entirely to dispatch.
-    fn quantum_string_code(
+    fn quantum_string_position(
         &self,
         callee: usize,
         receiver: usize,
         args: std::ops::Range<usize>,
-    ) -> Option<FastScalar> {
+    ) -> Option<(BuiltinFunctionKind, &JsString, i64)> {
         let Value::BuiltinFunction(builtin) = &self.registers.value[callee] else {
             return None;
         };
@@ -3717,10 +3717,20 @@ impl InterpreterCore {
             ] => Self::value_as_integer(arg),
             _ => return None,
         };
+        Some((builtin.kind, string, index))
+    }
+
+    fn quantum_string_code(
+        &self,
+        callee: usize,
+        receiver: usize,
+        args: std::ops::Range<usize>,
+    ) -> Option<FastScalar> {
+        let (kind, string, index) = self.quantum_string_position(callee, receiver, args)?;
         // A trailing surrogate always addresses its own unit, even if it
         // also forms a pair with the preceding high surrogate.
         let index = usize::try_from(index).ok();
-        match builtin.kind {
+        match kind {
             BuiltinFunctionKind::StringCharCodeAt => {
                 Some(index.and_then(|i| string.code_unit_at(i)).map_or_else(
                     || FastScalar::Float(Float64::new(f64::NAN)),
@@ -7616,6 +7626,26 @@ impl InterpreterCore {
                                 break;
                             };
                             write_bool_reg!(dst, matched);
+                            exec_ticks += 1;
+                            ip += 1;
+                        }
+                        BuiltinFunctionKind::StringCharAt | BuiltinFunctionKind::StringAt => {
+                            let start = base + args_start;
+                            let Some((kind, text, index)) = self.quantum_string_position(
+                                base + callee_reg,
+                                base + recv_reg,
+                                start..start + args_count,
+                            ) else {
+                                break;
+                            };
+                            let result = if kind == BuiltinFunctionKind::StringAt {
+                                Self::string_at_position(text, index)
+                            } else {
+                                Self::string_char_at_position(text, index)
+                            };
+                            if !write_any_reg!(dst, result) {
+                                break;
+                            }
                             exec_ticks += 1;
                             ip += 1;
                         }
@@ -12640,6 +12670,8 @@ mod tests {
         for read in [
             "text.charCodeAt(i & 3)",
             "text.codePointAt(i & 3)",
+            "text.charAt(i & 3).length",
+            "text.at((i & 3) - 4).length",
             "text[i & 3].length",
             "text['2'].length",
             "text[-0].length",
@@ -12706,6 +12738,22 @@ mod tests {
     #[test]
     fn fast_method_string_codes_preserve_callee_and_index_effects() {
         for (src, answer) in [
+            (
+                r#"let s=0,t='a\uD83D\uDE00\uD800'; for(let i=0;i<80;i++){
+                    s+=t.at((i&3)-4).charCodeAt(); s+=t.charAt((i&3)+0.4).charCodeAt();
+                } s;"#,
+                6703280,
+            ),
+            (
+                r#"let s=0,t='abc';for(let i=0;i<80;i++){s+=t.at(-4)===undefined?1:0;
+                   s+=t.charAt(-1)===''?1:0;s+=t.at()==='a'?1:0;} s;"#,
+                240,
+            ),
+            (
+                r#"let n=0,s=0,t='ab'; const k={valueOf(){n++;String.prototype.charAt=()=>'$';return 1;}};
+                   for(let i=0;i<80;i++)s+=t.charAt(i===37?k:0).charCodeAt(); n*100000+s;"#,
+                105199,
+            ),
             (
                 r#"let n=0,s=0; Object.defineProperty(String.prototype,'1',{get(){++n;return 'X'}});
                    for(let i=0;i<80;i++)s+='AB'[i&1].charCodeAt(0); n*100000+s;"#,
@@ -14927,7 +14975,15 @@ mod tests {
         // A refused fast read is retried at the same IP by Tier R. Exercise
         // both an empty quantum and a quantum with an already committed read,
         // with cold and populated ICs, so only the refused read is discarded.
-        for kind in ["own", "index", "prototype", "global", "string-index"] {
+        for kind in [
+            "own",
+            "index",
+            "prototype",
+            "global",
+            "string-index",
+            "char-at",
+            "relative-at",
+        ] {
             for cached in [false, true] {
                 for committed_prefix in [false, true] {
                     let mut module = lower_script("0;");
@@ -14947,6 +15003,13 @@ mod tests {
                             name_pool_index: 0,
                             allow_missing: false,
                         }
+                    } else if matches!(kind, "char-at" | "relative-at") {
+                        Ir3Instruction::CallMethod {
+                            receiver: 1,
+                            callee: 6,
+                            args: crate::ir_contract::RegRange { start: 2, count: 1 },
+                            dst: 0,
+                        }
                     } else {
                         Ir3Instruction::GetProperty {
                             obj: 1,
@@ -14957,7 +15020,7 @@ mod tests {
                     module.instructions.push(Ir3Instruction::Jump { target: 0 });
                     let program = CompactTier1Program::compile(&module).expect("read loop plan");
                     let quantum = program.fast_loop_quantum_at(0).expect("read loop quantum");
-                    let payload = if kind == "string-index" {
+                    let payload = if matches!(kind, "string-index" | "char-at" | "relative-at") {
                         Value::Str(super::JsString::from_code_units(&[0xd83d]))
                     } else {
                         Value::str("payload".repeat(512))
@@ -14980,7 +15043,7 @@ mod tests {
                                 .expect("global payload");
                                 Value::Object(global)
                             }
-                            "string-index" => Value::str("😀"),
+                            "string-index" | "char-at" | "relative-at" => Value::str("😀"),
                             "index" => Value::Object(
                                 core.alloc_array_from_values(std::slice::from_ref(&payload))
                                     .expect("array payload"),
@@ -15002,12 +15065,21 @@ mod tests {
                         core.set_reg(1, receiver);
                         core.set_reg(
                             2,
-                            if matches!(kind, "index" | "string-index") {
-                                Value::Int(0)
-                            } else {
-                                Value::str("payload")
+                            match kind {
+                                "index" | "string-index" | "char-at" => Value::Int(0),
+                                "relative-at" => Value::Int(-2),
+                                _ => Value::str("payload"),
                             },
                         );
+                        if matches!(kind, "char-at" | "relative-at") {
+                            use crate::baseline_interpreter::BuiltinFunction;
+                            let method = if kind == "relative-at" {
+                                BuiltinFunction::string_at()
+                            } else {
+                                BuiltinFunction::string_char_at()
+                            };
+                            core.set_reg(6, Value::BuiltinFunction(method));
+                        }
                         let prefix = core
                             .alloc_object_with_properties(&[("value", Value::Int(7))])
                             .expect("committed-prefix object");

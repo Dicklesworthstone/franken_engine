@@ -8665,16 +8665,18 @@ impl InterpreterCore {
     ) -> Result<Value, InterpreterError> {
         let string_val = Self::require_object_coercible_to_js_string(&receiver)?;
         let index = index.as_ref().map(Self::value_as_integer).unwrap_or(0);
-        if index < 0 {
-            return Ok(Value::str(""));
-        }
+        Ok(Self::string_char_at_position(&string_val, index))
+    }
 
-        let Some(unit) = string_val.code_unit_at(index as usize) else {
-            return Ok(Value::str(""));
-        };
-        // A surrogate half stays a real lone-surrogate string value
-        // (bd-neika); a BMP unit normalizes to the well-formed fast path.
-        Ok(Value::Str(JsString::from_code_units(&[unit])))
+    /// String indexing returns one UTF-16 unit, including a lone surrogate.
+    /// The caller decides how a missing or negative position is treated.
+    fn string_unit_at_position(text: &JsString, index: i64) -> Option<JsString> {
+        let unit = text.code_unit_at(usize::try_from(index).ok()?)?;
+        Some(JsString::from_code_units(&[unit]))
+    }
+
+    pub(super) fn string_char_at_position(text: &JsString, index: i64) -> Value {
+        Value::Str(Self::string_unit_at_position(text, index).unwrap_or_else(JsString::empty))
     }
 
     pub(super) fn string_prototype_char_code_at_value(
@@ -8698,17 +8700,17 @@ impl InterpreterCore {
         index: Option<Value>,
     ) -> Result<Value, InterpreterError> {
         let string_val = Self::require_object_coercible_to_js_string(&receiver)?;
-        let len = string_val.utf16_len() as i64;
         let raw = index.as_ref().map(Self::value_as_integer).unwrap_or(0);
-        let idx = if raw < 0 { raw + len } else { raw };
-        if idx < 0 || idx >= len {
-            return Ok(Value::Undefined);
-        }
-        Ok(string_val
-            .code_unit_at(idx as usize)
-            .map_or(Value::Undefined, |unit| {
-                Value::Str(JsString::from_code_units(&[unit]))
-            }))
+        Ok(Self::string_at_position(&string_val, raw))
+    }
+
+    pub(super) fn string_at_position(text: &JsString, raw: i64) -> Value {
+        let idx = if raw < 0 {
+            raw + text.utf16_len() as i64
+        } else {
+            raw
+        };
+        Self::string_unit_at_position(text, idx).map_or(Value::Undefined, Value::Str)
     }
 
     /// Validates Array method callback arguments for fail-closed implementations.

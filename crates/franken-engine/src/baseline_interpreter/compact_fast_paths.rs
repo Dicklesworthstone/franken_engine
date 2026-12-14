@@ -11025,8 +11025,21 @@ mod tests {
         let b = &reference.generators[0];
         assert_eq!(a.phase, b.phase);
         assert_eq!(a.resume_dst, b.resume_dst);
+        for ip in 0..a.owner_module.instructions.len() {
+            assert_eq!(
+                actual.jit_get_loop_iteration_count(ip),
+                reference.jit_get_loop_iteration_count(ip),
+                "backedge at ip {ip}",
+            );
+        }
         let x = a.execution.as_ref().unwrap();
         let y = b.execution.as_ref().unwrap();
+        assert_eq!(x.pending_exception, y.pending_exception);
+        assert_eq!(x.pending_exception_label, y.pending_exception_label);
+        assert_eq!(x.pending_captures, y.pending_captures);
+        assert_eq!(x.catch_frames.len(), y.catch_frames.len());
+        assert_eq!(x.finally_frames.len(), y.finally_frames.len());
+        assert_eq!(x.pc_label_stack.len(), y.pc_label_stack.len());
         assert_eq!(
             (
                 x.ip,
@@ -11076,6 +11089,8 @@ mod tests {
             "function* f(){let i=0;while(true)yield i++;} let it=f();it.next();it",
             "function* f(n){for(let i=0;i<n;++i)yield i%11;} let it=f(200);it.next();it",
             "function* f(n){for(let i=0;i<n;++i)yield i/7;} let it=f(200);it.next();it",
+            "function* f(n){for(let i=0;i<n;++i)yield -(i%2);} let it=f(200);it.next();it",
+            "function* f(n){for(let i=0;i<n;++i)yield 1/(i%2);} let it=f(200);it.next();it",
             "function* f(n){while(n>0){yield n;--n;}} let it=f(200);it.next();it",
         ] {
             let module = lower_script(source);
@@ -11140,6 +11155,37 @@ mod tests {
                 .is_none()
         );
         fast.config.cancellation_token = None;
+        let cancelled = crate::checkpoint::CancellationToken::new();
+        cancelled.cancel();
+        fast.config.checkpoint_density = 1_000_000;
+        fast.config.cancellation_token = Some(cancelled);
+        assert!(
+            fast.try_parked_generator_yield(0, &Value::Undefined)
+                .is_none()
+        );
+        fast.config.cancellation_token = None;
+        let frame = fast.generators[0].execution.as_mut().unwrap();
+        frame.register_labels[0] = Label::Secret;
+        assert!(
+            fast.try_parked_generator_yield(0, &Value::Undefined)
+                .is_none()
+        );
+        fast.generators[0]
+            .execution
+            .as_mut()
+            .unwrap()
+            .register_labels[0] = Label::Public;
+        // The next loop iteration must emit a promotion. Only ordinary
+        // dispatch can do that at the right instruction boundary.
+        let ip = (0..module.instructions.len())
+            .find(|&ip| fast.jit_get_loop_iteration_count(ip) > 0)
+            .expect("the first true loop condition reached its body");
+        fast.jit_set_hot_threshold(fast.jit_get_loop_iteration_count(ip) + 1);
+        assert!(
+            fast.try_parked_generator_yield(0, &Value::Undefined)
+                .is_none()
+        );
+        fast.jit_set_hot_threshold(u64::MAX);
         assert!(
             fast.try_parked_generator_yield(0, &Value::str("sent"))
                 .is_none()

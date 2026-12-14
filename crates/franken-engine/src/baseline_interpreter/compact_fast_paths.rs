@@ -2261,6 +2261,32 @@ fn fast_js_number_to_scalar(value: f64) -> FastScalar {
 }
 
 #[inline(always)]
+fn bitwise_float(value: f64) -> i32 {
+    // Inside this interval truncation to i64 cannot saturate. Narrowing
+    // then takes exactly the low 32 bits, including for negative values.
+    // ±2^63, larger magnitudes, infinities and NaNs use ToInt32 directly.
+    if value.abs() < (1u64 << 63) as f64 {
+        value as i64 as i32
+    } else {
+        InterpreterCore::js_to_int32(value)
+    }
+}
+
+#[inline(always)]
+fn bitwise_operand(value: &Value) -> Option<i32> {
+    match value {
+        Value::Int(n) => Some(*n as i32),
+        Value::Float(f) => Some(bitwise_float(f.inner())),
+        _ => None,
+    }
+}
+
+#[inline(always)]
+fn tagged_bitwise_operand(value: TaggedVal) -> Option<i32> {
+    value.as_smi().or_else(|| value.as_f64().map(bitwise_float))
+}
+
+#[inline(always)]
 fn fast_js_int_add(x: i64, y: i64) -> FastScalar {
     match x.checked_add(y) {
         Some(sum) if (MIN_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(&sum) => FastScalar::Int(sum),
@@ -7933,10 +7959,10 @@ impl InterpreterCore {
                     if dst >= frame_limit || src >= frame_limit {
                         break;
                     }
-                    let Value::Int(n) = self.registers.value[base + src] else {
+                    let Some(n) = bitwise_operand(&self.registers.value[base + src]) else {
                         break;
                     };
-                    write_int_reg!(dst, !(n as i32) as i64);
+                    write_int_reg!(dst, i64::from(!n));
                     exec_ticks += 1;
                     ip += 1;
                 }
@@ -8021,14 +8047,12 @@ impl InterpreterCore {
                     if dst >= frame_limit || lhs >= frame_limit || rhs >= frame_limit {
                         break;
                     }
-                    let (Value::Int(a), Value::Int(b)) = (
-                        &self.registers.value[base + lhs],
-                        &self.registers.value[base + rhs],
+                    let (Some(l), Some(r)) = (
+                        bitwise_operand(&self.registers.value[base + lhs]),
+                        bitwise_operand(&self.registers.value[base + rhs]),
                     ) else {
                         break;
                     };
-                    let l = *a as i32;
-                    let r = *b as i32;
                     let shift = (r as u32) & 31;
                     let out = match op.opcode {
                         Op::BitAnd => (l & r) as i64,
@@ -8756,7 +8780,7 @@ impl InterpreterCore {
                     if dst >= cur_width || src >= cur_width {
                         break;
                     }
-                    let Some(a) = stack[sp + src].as_smi() else {
+                    let Some(a) = tagged_bitwise_operand(stack[sp + src]) else {
                         break;
                     };
                     stack[sp + dst] = TaggedVal::from_smi(!a);
@@ -8883,8 +8907,10 @@ impl InterpreterCore {
                     if dst >= cur_width || lhs >= cur_width || rhs >= cur_width {
                         break;
                     }
-                    let (Some(a), Some(b)) = (stack[sp + lhs].as_smi(), stack[sp + rhs].as_smi())
-                    else {
+                    let (Some(a), Some(b)) = (
+                        tagged_bitwise_operand(stack[sp + lhs]),
+                        tagged_bitwise_operand(stack[sp + rhs]),
+                    ) else {
                         break;
                     };
                     let res = match op.opcode {
@@ -14574,6 +14600,70 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn fast_tarjan_bitwise_numbers_match_to_int32_across_binary64_exponents() {
+        use super::{TaggedVal, bitwise_operand, tagged_bitwise_operand};
+        for exponent in 0..=0x7ffu64 {
+            for mantissa in [0, 1, 0x5_5555_5555_5555, (1 << 52) - 1] {
+                for sign in [0, 1 << 63] {
+                    let bits = sign | (exponent << 52) | mantissa;
+                    let x = f64::from_bits(bits);
+                    let expected = Some(InterpreterCore::js_to_int32(x));
+                    assert_eq!(
+                        bitwise_operand(&Value::Float(Float64::new(x))),
+                        expected,
+                        "{bits:x}"
+                    );
+                    assert_eq!(
+                        tagged_bitwise_operand(TaggedVal::from_f64(x)),
+                        expected,
+                        "{bits:x}"
+                    );
+                }
+            }
+        }
+        assert_eq!(bitwise_operand(&Value::Int(i64::MAX)), Some(-1));
+        assert_eq!(bitwise_operand(&Value::str("7")), None);
+        assert_eq!(bitwise_operand(&Value::Bool(true)), None);
+        assert_eq!(tagged_bitwise_operand(TaggedVal::UNDEFINED), None);
+        assert_eq!(tagged_bitwise_operand(TaggedVal::from_bool(true)), None);
+    }
+
+    #[test]
+    fn fast_tarjan_bitwise_numbers_keep_operand_order_shift_masking_and_aliases() {
+        for (expr, expected) in [
+            ("(i+0.125)|0", 1023),
+            ("(i/3.5)^(c+0.5)", 3),
+            ("~(i/3.5)", -293),
+            ("(i*1.5)&(c-1)", 1078),
+            ("(i+2.5)<<(i/3)", -2145386496),
+            ("(-i+0.75)>>(i/3)", -1),
+            ("(-i+0.75)>>>2.5", 1073741568),
+            ("((i+0.5)*4398046511103) | 1", -1023),
+            ("((i+0.5)*1e19) ^ (i/7.25)", 1526726797),
+            ("(i/0) | 1", 1),
+            ("c | (c + 1.25)", -1),
+        ] {
+            assert_fast_matches_tier_r(
+                &format!("var i=0,c=1;while(i<1024){{c={expr};i=i+1;}}c;"),
+                Value::Int(expected),
+                100_000,
+            );
+        }
+        assert_fast_matches_tier_r(
+            "function word(x){return (x<<3.5)^x;}
+             var i=0,c=1;while(i<1024){c=word(i/7.5);i++;}c;",
+            Value::Int(1224),
+            100_000,
+        );
+        assert_fast_matches_tier_r(
+            "var n=0,v={valueOf(){n++; return -1.5;}};
+             for(var i=0;i<32;i++){n+=v^i;}n;",
+            Value::Int(-528),
+            100_000,
+        );
     }
 
     #[test]

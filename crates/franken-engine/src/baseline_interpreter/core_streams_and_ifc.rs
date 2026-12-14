@@ -11194,6 +11194,15 @@ impl InterpreterCore {
                 ),
             ],
         )?;
+        if self.config.node_builtins.has_binary16() {
+            self.set_object_property(
+                math,
+                "f16round".to_string(),
+                Value::BuiltinFunction(BuiltinFunction::new_kind(
+                    BuiltinFunctionKind::MathF16round,
+                )),
+            )?;
+        }
         self.mark_builtin_members_non_enumerable(math)?;
         // ES2020 20.2.1 value properties.
         const MATH_VALUE_CONSTANTS: [(&str, f64); 8] = [
@@ -11389,14 +11398,18 @@ impl InterpreterCore {
     /// The stateless global values the generated Function realm binds
     /// (bd-9vouw.133): all but `Function` itself, so generated code gets no
     /// recursive code generation through a bare name (bd-fw7zd.8.3).
-    pub(super) fn generated_realm_stateless_values() -> Vec<(&'static str, Value)> {
-        Self::stateless_global_values()
+    pub(super) fn generated_realm_stateless_values(
+        target: NodeBuiltinTarget,
+    ) -> Vec<(&'static str, Value)> {
+        Self::stateless_global_values(target)
             .into_iter()
             .filter(|(name, _)| *name != "Function")
             .collect()
     }
 
-    pub(super) fn projected_generated_function_realm_registry_bytes() -> u64 {
+    pub(super) fn projected_generated_function_realm_registry_bytes(
+        target: NodeBuiltinTarget,
+    ) -> u64 {
         // Every `ScopeBindingState` retains a public IFC label even when the
         // label has no dynamic payload.  Keep this projection in lockstep with
         // `estimate_scope_bindings_bytes`: omitting the fixed `Label` storage
@@ -11424,7 +11437,7 @@ impl InterpreterCore {
                 .map(|name| binding_bytes(name, empty_builtin_bytes)),
         );
         let stateless_bytes = Self::saturating_sum(
-            Self::generated_realm_stateless_values()
+            Self::generated_realm_stateless_values(target)
                 .iter()
                 .map(|(name, value)| binding_bytes(name, Self::estimate_value_bytes(value))),
         );
@@ -11477,7 +11490,9 @@ impl InterpreterCore {
                 ("Atomics", Value::Object(atomics)),
                 ("crypto", Value::Object(crypto)),
             ];
-            entries.extend(Self::generated_realm_stateless_values());
+            entries.extend(Self::generated_realm_stateless_values(
+                self.config.node_builtins,
+            ));
             let global = self.alloc_object_with_properties(&entries)?;
             for name in ["globalThis", "global"] {
                 self.set_object_property(global, name.to_string(), Value::Object(global))?;
@@ -11497,7 +11512,8 @@ impl InterpreterCore {
             self.seed_generated_web_crypto_global(global, crypto)?;
             entries.push(("globalThis", Value::Object(global)));
             entries.push(("global", Value::Object(global)));
-            let registry_bytes = Self::projected_generated_function_realm_registry_bytes();
+            let registry_bytes =
+                Self::projected_generated_function_realm_registry_bytes(self.config.node_builtins);
             // No map/key allocation occurs until its complete retained charge
             // fits alongside every newly allocated canonical heap object.
             self.check_temporary_memory_budget(registry_bytes)?;
@@ -11806,7 +11822,7 @@ impl InterpreterCore {
         let atomics = self.realm_namespace_global("Atomics", |this| {
             this.alloc_atomics_global().map(Value::Object)
         })?;
-        let stateless = Self::stateless_global_values();
+        let stateless = Self::stateless_global_values(self.config.node_builtins);
         let mut batched_globals = Vec::with_capacity(stateless.len() + 6);
         batched_globals.push(("process", process));
         batched_globals.push(("console", console));
@@ -11829,6 +11845,11 @@ impl InterpreterCore {
         for name in GLOBAL_FUNCTION_VALUES {
             frame.remove_binding(name);
         }
+        // This constructor resolves through the ordinary global object,
+        // including reassignment or deletion after the realm is seeded.
+        if self.config.node_builtins.has_binary16() {
+            frame.remove_binding("Float16Array");
+        }
         self.apply_scope_chain_memory_delta(previous_scope_bytes)?;
         Ok(())
     }
@@ -11845,7 +11866,7 @@ impl InterpreterCore {
     /// reads and calls resolve the values seeded on the realm's global object;
     /// these bindings also support references such as `typeof TypeError`,
     /// `assert.throws(TypeError, f)`, `[1, 2].map(String)`, and `new Array(n)`.
-    pub(super) fn stateless_global_values() -> Vec<(&'static str, Value)> {
+    pub(super) fn stateless_global_values(target: NodeBuiltinTarget) -> Vec<(&'static str, Value)> {
         let mut values = vec![(
             "Function",
             Value::BuiltinFunction(BuiltinFunction::function_constructor()),
@@ -11857,6 +11878,9 @@ impl InterpreterCore {
             ));
         }
         for name in STANDARD_CONSTRUCTOR_GLOBALS {
+            if name == "Float16Array" && !target.has_binary16() {
+                continue;
+            }
             values.push((
                 name,
                 Value::BuiltinFunction(BuiltinFunction::standard_constructor(name)),
@@ -15610,6 +15634,19 @@ impl InterpreterCore {
         }
     }
 
+    /// Lowering recognizes the union of exports across targets. Linking and
+    /// publication must agree on the exact names available in this realm.
+    pub(super) fn native_exports_for_target(
+        &self,
+        native: NativeBuiltinModule,
+    ) -> Vec<&'static str> {
+        let mut names = Self::native_builtin_export_names(native);
+        if native == NativeBuiltinModule::UtilTypes && !self.config.node_builtins.has_binary16() {
+            names.retain(|name| *name != "isFloat16Array");
+        }
+        names
+    }
+
     /// Keep named exports tied to the engine's supported provider surface.
     /// CommonJS mutations change the values read on first ESM initialization,
     /// but adding an arbitrary property cannot add a module export. Reuse the
@@ -15870,6 +15907,7 @@ impl InterpreterCore {
                 "isUint16Array",
                 "isInt32Array",
                 "isUint32Array",
+                "isFloat16Array",
                 "isFloat32Array",
                 "isFloat64Array",
                 "isBigInt64Array",
@@ -16924,7 +16962,7 @@ impl InterpreterCore {
                 if let (Some(exports), Some(bound)) = (fs_exports, import_bound) {
                     self.check_fs_stream_snapshot_inputs(module, exports, bound)?;
                 }
-                for name in Self::native_builtin_export_names(native) {
+                for name in self.native_exports_for_target(native) {
                     let key = RuntimePropertyKey::String(JsString::from(name));
                     let member =
                         self.iterator_protocol_property(Some(module), object, &key, value.clone())?;
@@ -18321,6 +18359,7 @@ impl InterpreterCore {
             | BuiltinFunctionKind::MathLog2
             | BuiltinFunctionKind::MathCbrt
             | BuiltinFunctionKind::MathClz32
+            | BuiltinFunctionKind::MathF16round
             | BuiltinFunctionKind::MathFround
             | BuiltinFunctionKind::MathAcosh
             | BuiltinFunctionKind::MathAsinh

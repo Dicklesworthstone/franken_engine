@@ -218,7 +218,7 @@
     if ((tag === 'ArrayBuffer' || tag === 'DataView') && !looseBytes(a, b, tag === 'DataView')) {
       return false;
     }
-    if (tag === 'Float32Array' || tag === 'Float64Array') {
+    if (tag === 'Float16Array' || tag === 'Float32Array' || tag === 'Float64Array') {
       if (a.length !== b.length) { return false; }
       for (var index = 0; index < a.length; index++) {
         if (a[index] !== b[index]) { return false; }

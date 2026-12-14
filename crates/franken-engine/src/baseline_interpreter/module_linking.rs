@@ -800,7 +800,7 @@ impl InterpreterCore {
             native.record(specifier).canonical_hash(),
         )?;
         self.declare_module_export_binding(specifier, &JsString::from("default"), None)?;
-        for name in Self::native_builtin_export_names(native) {
+        for name in self.native_exports_for_target(native) {
             self.json_charge_work()?;
             self.declare_module_export_binding(specifier, &JsString::from(name), None)?;
         }

@@ -87,9 +87,9 @@ pub enum NodeBuiltinTarget {
     /// Coalescing byte reads and the original Atomics namespace.
     #[default]
     Node22,
-    /// Coalescing byte reads and Atomics.pause.
+    /// Coalescing byte reads, Atomics.pause, RegExp.escape and binary16.
     Node24,
-    /// Chunk-preserving byte reads, Atomics.pause and Iterator.concat.
+    /// Chunk-preserving byte reads, Temporal, Iterator.concat and byte codecs.
     Node26,
 }
 
@@ -103,6 +103,10 @@ impl NodeBuiltinTarget {
     }
 
     pub(crate) fn has_atomics_pause(self) -> bool {
+        matches!(self, Self::Node24 | Self::Node26)
+    }
+
+    pub(crate) fn has_binary16(self) -> bool {
         matches!(self, Self::Node24 | Self::Node26)
     }
 

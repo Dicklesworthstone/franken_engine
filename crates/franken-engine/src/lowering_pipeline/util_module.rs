@@ -401,10 +401,11 @@ const BUILTIN_REQUIRE_SEARCH: Search = Search {
 /// The standard globals UTIL_SOURCE reads by name. A program that declares
 /// one at its top level would capture the module's reference, so the
 /// module reads those through `globalThis` instead.
-const MODULE_GLOBALS: [&str; 17] = [
+const MODULE_GLOBALS: [&str; 18] = [
     "Array",
     "Buffer",
     "Error",
+    "Float16Array",
     "Function",
     "JSON",
     "Map",
@@ -514,7 +515,7 @@ const STREAM_CONSUMERS_GLOBALS: [&str; 8] = [
     "TextDecoder",
 ];
 
-const WEB_STREAMS_GLOBALS: [&str; 26] = [
+const WEB_STREAMS_GLOBALS: [&str; 27] = [
     "AbortController",
     "AbortSignal",
     "ArrayBuffer",
@@ -522,6 +523,7 @@ const WEB_STREAMS_GLOBALS: [&str; 26] = [
     "BigUint64Array",
     "DataView",
     "EventTarget",
+    "Float16Array",
     "Float32Array",
     "Float64Array",
     "Int8Array",

@@ -1,8 +1,9 @@
 //! `length` of built-in functions by owner and property key (bd-9vouw.17).
 //! Recorded from Node v22.2.0: every function-valued own property of the
 //! ES2020 constructors, their prototypes, `Math`, `JSON`, `Reflect`,
-//! `console` and the global object. The table may list built-ins the engine
-//! does not expose; lookups only happen for ones it does. Sorted by
+//! `console` and the global object. Target-specific entries include the
+//! binary16 functions from Node 24 and 26. Only exposed functions use
+//! these lengths. Sorted by
 //! (owner, key) for binary search.
 
 pub(super) const BUILTIN_FUNCTION_LENGTHS: &[(&str, &str, u8)] = &[
@@ -99,6 +100,7 @@ pub(super) const BUILTIN_FUNCTION_LENGTHS: &[(&str, &str, u8)] = &[
     ("Crypto.prototype", "randomUUID", 0),
     ("DataView.prototype", "getBigInt64", 1),
     ("DataView.prototype", "getBigUint64", 1),
+    ("DataView.prototype", "getFloat16", 1),
     ("DataView.prototype", "getFloat32", 1),
     ("DataView.prototype", "getFloat64", 1),
     ("DataView.prototype", "getInt16", 1),
@@ -109,6 +111,7 @@ pub(super) const BUILTIN_FUNCTION_LENGTHS: &[(&str, &str, u8)] = &[
     ("DataView.prototype", "getUint8", 1),
     ("DataView.prototype", "setBigInt64", 2),
     ("DataView.prototype", "setBigUint64", 2),
+    ("DataView.prototype", "setFloat16", 2),
     ("DataView.prototype", "setFloat32", 2),
     ("DataView.prototype", "setFloat64", 2),
     ("DataView.prototype", "setInt16", 2),
@@ -278,6 +281,7 @@ pub(super) const BUILTIN_FUNCTION_LENGTHS: &[(&str, &str, u8)] = &[
     ("Math", "cosh", 1),
     ("Math", "exp", 1),
     ("Math", "expm1", 1),
+    ("Math", "f16round", 1),
     ("Math", "floor", 1),
     ("Math", "fround", 1),
     ("Math", "hypot", 2),
@@ -585,6 +589,7 @@ pub(super) const BUILTIN_FUNCTION_LENGTHS: &[(&str, &str, u8)] = &[
     ("globalThis", "Event", 1),
     ("globalThis", "EventTarget", 0),
     ("globalThis", "FinalizationRegistry", 1),
+    ("globalThis", "Float16Array", 3),
     ("globalThis", "Float32Array", 3),
     ("globalThis", "Float64Array", 3),
     ("globalThis", "Function", 1),

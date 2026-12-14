@@ -3418,13 +3418,14 @@ impl InterpreterCore {
             BuiltinFunctionKind::MathAtanh => {
                 self.dispatch_builtin_hostcall("builtin:MathAtanh", args, Some(module))
             }
-            BuiltinFunctionKind::MathSinh
+            BuiltinFunctionKind::MathF16round
+            | BuiltinFunctionKind::MathSinh
             | BuiltinFunctionKind::MathCosh
             | BuiltinFunctionKind::MathTanh
             | BuiltinFunctionKind::MathExpm1
             | BuiltinFunctionKind::MathLog1p => {
-                // ToNumber of the argument (ToPrimitive first), then the
-                // correctly rounded libm function, as the other Math ones.
+                // ToNumber of the first argument, including an observable
+                // ToPrimitive. Extra arguments are never converted.
                 let x = if args.count == 0 {
                     f64::NAN
                 } else {
@@ -3432,6 +3433,7 @@ impl InterpreterCore {
                     Self::coerce_to_float(&number).unwrap_or(f64::NAN)
                 };
                 let result = match builtin.kind {
+                    BuiltinFunctionKind::MathF16round => binary16::decode(binary16::encode(x)),
                     BuiltinFunctionKind::MathSinh => x.sinh(),
                     BuiltinFunctionKind::MathCosh => x.cosh(),
                     BuiltinFunctionKind::MathTanh => x.tanh(),

@@ -3244,7 +3244,9 @@ mod function_prototype_call_apply_tests_current {
         // 14 global functions (including capability-gated fetch).
         assert_eq!(globals.len(), 88);
         assert_eq!(
-            InterpreterCore::projected_generated_function_realm_registry_bytes(),
+            InterpreterCore::projected_generated_function_realm_registry_bytes(
+                probe.config.node_builtins
+            ),
             InterpreterCore::estimate_generated_function_realm_globals_bytes(globals),
             "generated realm preflight must include every retained binding byte"
         );

@@ -3534,6 +3534,11 @@ impl InterpreterCore {
             TypedArrayKind::Uint16 => Ok(Value::Int(i64::from(u16::from_le_bytes([
                 slot[0], slot[1],
             ])))),
+            TypedArrayKind::Float16 => {
+                Ok(js_number_to_value(binary16::decode(u16::from_le_bytes([
+                    slot[0], slot[1],
+                ]))))
+            }
             TypedArrayKind::Float32 => {
                 let mut raw = [0u8; 4];
                 raw.copy_from_slice(slot);
@@ -3592,6 +3597,11 @@ impl InterpreterCore {
             TypedArrayKind::Int16 | TypedArrayKind::Uint16 => {
                 let bits = Self::typed_array_unsigned_mod(value, 1 << 16) as u16;
                 slot.copy_from_slice(&bits.to_le_bytes());
+            }
+            TypedArrayKind::Float16 => {
+                slot.copy_from_slice(
+                    &binary16::encode(Self::typed_array_number(value)).to_le_bytes(),
+                );
             }
             TypedArrayKind::Float32 => {
                 let number = Self::typed_array_number(value) as f32;
@@ -8159,6 +8169,10 @@ impl InterpreterCore {
                         bytes[0], bytes[1], bytes[2], bytes[3],
                     ])))
                 }
+                DataViewIntegerKind::Float16 => {
+                    let bytes = ordered(2);
+                    js_number_to_value(binary16::decode(u16::from_le_bytes([bytes[0], bytes[1]])))
+                }
                 DataViewIntegerKind::Float32 => {
                     let bytes = ordered(4);
                     js_number_to_value(f64::from(f32::from_le_bytes([
@@ -8228,6 +8242,9 @@ impl InterpreterCore {
             }
             DataViewIntegerKind::Uint32 => {
                 u64::from(Self::typed_array_u32_value(&value)).to_le_bytes()
+            }
+            DataViewIntegerKind::Float16 => {
+                u64::from(binary16::encode(Self::typed_array_number(&value))).to_le_bytes()
             }
             DataViewIntegerKind::Float32 => {
                 u64::from((Self::typed_array_number(&value) as f32).to_bits()).to_le_bytes()

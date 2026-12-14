@@ -11573,6 +11573,23 @@ impl InterpreterCore {
                 self.set_own_property_attributes(prototype, &key, NON_ENUMERABLE_DATA_ATTRIBUTES)?;
             }
         }
+        if canonical == "DataView" && self.config.node_builtins.has_binary16() {
+            for name in DATA_VIEW_BINARY16_METHODS {
+                let key = RuntimePropertyKey::String(name.into());
+                let method = BuiltinFunction {
+                    kind: BuiltinFunctionKind::DataViewMethod,
+                    module_specifier: BuiltinModuleSpecifier::from_nonempty(name),
+                    iterator_handle: None,
+                    bound_object: None,
+                };
+                self.set_object_runtime_property(
+                    prototype,
+                    key.clone(),
+                    Value::BuiltinFunction(method),
+                )?;
+                self.set_own_property_attributes(prototype, &key, NON_ENUMERABLE_DATA_ATTRIBUTES)?;
+            }
+        }
         if canonical == "Date" && temporal::available(self.config.node_builtins) {
             let key = RuntimePropertyKey::String("toTemporalInstant".into());
             self.set_object_runtime_property(

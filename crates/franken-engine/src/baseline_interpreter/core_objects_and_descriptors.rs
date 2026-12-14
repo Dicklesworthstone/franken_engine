@@ -13095,6 +13095,7 @@ impl InterpreterCore {
             | "builtin:Uint8ClampedArray"
             | "builtin:Int16Array"
             | "builtin:Uint16Array"
+            | "builtin:Float16Array"
             | "builtin:Float32Array"
             | "builtin:Float64Array"
             | "builtin:BigInt64Array"
@@ -13102,6 +13103,12 @@ impl InterpreterCore {
                 let kind = TypedArrayKind::from_builtin_capability(cap).expect(
                     "typed-array constructor branch must use a known typed-array capability",
                 );
+                if kind == TypedArrayKind::Float16 && !self.config.node_builtins.has_binary16() {
+                    return Err(self.throw_js_error(
+                        "ReferenceError",
+                        "Float16Array is not defined".to_string(),
+                    ));
+                }
                 let view_id = self.construct_typed_array(module, kind, args)?;
                 Ok(Value::Object(view_id))
             }

@@ -447,10 +447,7 @@ impl InterpreterCore {
         let allowed = if waitable {
             matches!(view.kind, TypedArrayKind::Int32 | TypedArrayKind::BigInt64)
         } else {
-            !matches!(
-                view.kind,
-                TypedArrayKind::Float32 | TypedArrayKind::Float64 | TypedArrayKind::Uint8Clamped
-            )
+            !view.kind.is_float() && view.kind != TypedArrayKind::Uint8Clamped
         };
         if !allowed {
             return Err(InterpreterError::TypeError {

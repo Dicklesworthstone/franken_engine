@@ -82,6 +82,7 @@ mod array_reduce;
 mod async_generator;
 mod atomics;
 mod bigint_ops;
+mod binary16;
 mod blob;
 mod builtin_function_lengths;
 mod collation;
@@ -1572,6 +1573,7 @@ fn canonical_builtin_prototype_name(name: &str) -> Option<&'static str> {
         "Uint16Array" => Some("Uint16Array"),
         "Int32Array" => Some("Int32Array"),
         "Uint32Array" => Some("Uint32Array"),
+        "Float16Array" => Some("Float16Array"),
         "Float32Array" => Some("Float32Array"),
         "Float64Array" => Some("Float64Array"),
         "BigInt64Array" => Some("BigInt64Array"),
@@ -4568,6 +4570,7 @@ pub enum BuiltinFunctionKind {
     Uint8SetFromBase64,
     Uint8ToHex,
     Uint8SetFromHex,
+    MathF16round,
 }
 
 /// Annex B B.2.2.2-14: each String HTML method's tag and attribute name.
@@ -6601,6 +6604,7 @@ impl BuiltinFunction {
             BuiltinFunctionKind::MathCbrt => "cbrt",
             BuiltinFunctionKind::MathClz32 => "clz32",
             BuiltinFunctionKind::MathFround => "fround",
+            BuiltinFunctionKind::MathF16round => "f16round",
             BuiltinFunctionKind::MathAcosh => "acosh",
             BuiltinFunctionKind::MathSinh => "sinh",
             BuiltinFunctionKind::MathCosh => "cosh",
@@ -6692,6 +6696,7 @@ impl BuiltinFunction {
                 .unwrap_or("typedArrayMethod"),
             BuiltinFunctionKind::DataViewMethod => DATA_VIEW_METHODS
                 .iter()
+                .chain(DATA_VIEW_BINARY16_METHODS.iter())
                 .copied()
                 .find(|name| self.module_specifier.0.as_deref() == Some(*name))
                 .unwrap_or("dataViewMethod"),
@@ -6876,6 +6881,7 @@ impl BuiltinFunction {
             | K::MathCos
             | K::MathExp
             | K::MathFloor
+            | K::MathF16round
             | K::MathFround
             | K::MathHypot
             | K::MathImul
@@ -7365,7 +7371,7 @@ impl DynamicFunctionKind {
 /// Every name has a canonical builtin prototype (`ensure_builtin_prototype`),
 /// which is also the prototype engine-created instances use, so `instanceof`,
 /// `x.constructor === X` and `class E extends X` agree with the instances.
-pub(crate) const STANDARD_CONSTRUCTOR_GLOBALS: [&str; 56] = [
+pub(crate) const STANDARD_CONSTRUCTOR_GLOBALS: [&str; 57] = [
     "Object",
     "Array",
     "Number",
@@ -7401,6 +7407,7 @@ pub(crate) const STANDARD_CONSTRUCTOR_GLOBALS: [&str; 56] = [
     "Uint16Array",
     "Int32Array",
     "Uint32Array",
+    "Float16Array",
     "Float32Array",
     "Float64Array",
     "BigInt64Array",
@@ -8620,6 +8627,7 @@ pub enum TypedArrayKind {
     /// ES2020 22.2: 64-bit integer elements read as BigInt values.
     BigInt64,
     BigUint64,
+    Float16,
 }
 
 impl TypedArrayKind {
@@ -8632,6 +8640,7 @@ impl TypedArrayKind {
             "builtin:Uint8ClampedArray" => Some(Self::Uint8Clamped),
             "builtin:Int16Array" => Some(Self::Int16),
             "builtin:Uint16Array" => Some(Self::Uint16),
+            "builtin:Float16Array" => Some(Self::Float16),
             "builtin:Float32Array" => Some(Self::Float32),
             "builtin:Float64Array" => Some(Self::Float64),
             "builtin:BigInt64Array" => Some(Self::BigInt64),
@@ -8649,6 +8658,7 @@ impl TypedArrayKind {
             "Uint8ClampedArray" => Some(Self::Uint8Clamped),
             "Int16Array" => Some(Self::Int16),
             "Uint16Array" => Some(Self::Uint16),
+            "Float16Array" => Some(Self::Float16),
             "Float32Array" => Some(Self::Float32),
             "Float64Array" => Some(Self::Float64),
             "BigInt64Array" => Some(Self::BigInt64),
@@ -8666,6 +8676,7 @@ impl TypedArrayKind {
             Self::Uint8Clamped => "Uint8ClampedArray",
             Self::Int16 => "Int16Array",
             Self::Uint16 => "Uint16Array",
+            Self::Float16 => "Float16Array",
             Self::Float32 => "Float32Array",
             Self::Float64 => "Float64Array",
             Self::BigInt64 => "BigInt64Array",
@@ -8676,10 +8687,14 @@ impl TypedArrayKind {
     fn element_size(self) -> usize {
         match self {
             Self::Uint8 | Self::Int8 | Self::Uint8Clamped => 1,
-            Self::Int16 | Self::Uint16 => 2,
+            Self::Int16 | Self::Uint16 | Self::Float16 => 2,
             Self::Int32 | Self::Uint32 | Self::Float32 => 4,
             Self::Float64 | Self::BigInt64 | Self::BigUint64 => 8,
         }
+    }
+
+    fn is_float(self) -> bool {
+        matches!(self, Self::Float16 | Self::Float32 | Self::Float64)
     }
 
     /// ES2020 22.2 [[ContentType]] BigInt: elements are BigInts, and a
@@ -8763,6 +8778,7 @@ enum DataViewIntegerKind {
     Int8,
     Int16,
     Uint16,
+    Float16,
     Float32,
     Float64,
     BigInt64,
@@ -8787,6 +8803,9 @@ const TYPED_ARRAY_METHODS: [&str; 7] = [
 ];
 
 /// DataView accessors served by [`BuiltinFunctionKind::DataViewMethod`].
+/// These two are installed as own properties only on binary16 targets.
+const DATA_VIEW_BINARY16_METHODS: [&str; 2] = ["getFloat16", "setFloat16"];
+
 const DATA_VIEW_METHODS: [&str; 14] = [
     "getInt8",
     "setInt8",
@@ -9015,7 +9034,7 @@ impl DataViewIntegerKind {
     fn byte_width(self) -> usize {
         match self {
             Self::Uint8 | Self::Int8 => 1,
-            Self::Int16 | Self::Uint16 => 2,
+            Self::Int16 | Self::Uint16 | Self::Float16 => 2,
             Self::Int32 | Self::Uint32 | Self::Float32 => 4,
             Self::Float64 | Self::BigInt64 | Self::BigUint64 => 8,
         }
@@ -9035,6 +9054,8 @@ impl DataViewIntegerKind {
             (Self::Int16, true) => "setInt16",
             (Self::Uint16, false) => "getUint16",
             (Self::Uint16, true) => "setUint16",
+            (Self::Float16, false) => "getFloat16",
+            (Self::Float16, true) => "setFloat16",
             (Self::Float32, false) => "getFloat32",
             (Self::Float32, true) => "setFloat32",
             (Self::Float64, false) => "getFloat64",
@@ -9052,6 +9073,7 @@ impl DataViewIntegerKind {
             Self::Int8,
             Self::Int16,
             Self::Uint16,
+            Self::Float16,
             Self::Float32,
             Self::Float64,
             Self::BigInt64,

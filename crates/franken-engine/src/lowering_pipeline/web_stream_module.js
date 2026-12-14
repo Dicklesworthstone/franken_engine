@@ -64,6 +64,9 @@
   viewKinds.Uint16Array = { ctor: Uint16Array, element: 2 };
   viewKinds.Int32Array = { ctor: Int32Array, element: 4 };
   viewKinds.Uint32Array = { ctor: Uint32Array, element: 4 };
+  if (typeof Float16Array === 'function') {
+    viewKinds.Float16Array = { ctor: Float16Array, element: 2 };
+  }
   viewKinds.Float32Array = { ctor: Float32Array, element: 4 };
   viewKinds.Float64Array = { ctor: Float64Array, element: 8 };
   viewKinds.BigInt64Array = { ctor: BigInt64Array, element: 8 };

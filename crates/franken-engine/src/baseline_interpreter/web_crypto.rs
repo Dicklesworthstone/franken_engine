@@ -486,9 +486,7 @@ impl InterpreterCore {
             Value::Object(id) => self.typed_array_view_for_object(*id)?,
             _ => None,
         };
-        let Some(view) = view
-            .filter(|view| !matches!(view.kind, TypedArrayKind::Float32 | TypedArrayKind::Float64))
-        else {
+        let Some(view) = view.filter(|view| !view.kind.is_float()) else {
             return Err(self.web_crypto_dom_error(
                 "TypeMismatchError",
                 "The data argument must be an integer-type TypedArray",
@@ -1289,6 +1287,29 @@ mod resource_tests {
         let first = core.ensure_web_crypto().unwrap();
         assert_eq!(core.ensure_web_crypto().unwrap(), first);
         assert!(core.builtin_prototypes.contains_key("Crypto"));
+    }
+
+    #[test]
+    fn floating_views_are_rejected_before_random_bytes_are_requested() {
+        for kind in [
+            TypedArrayKind::Float16,
+            TypedArrayKind::Float32,
+            TypedArrayKind::Float64,
+        ] {
+            let (mut core, _) = runtime();
+            core.config.node_builtins = NodeBuiltinTarget::Node24;
+            let view = core.alloc_typed_array_with_fresh_buffer(kind, 4).unwrap();
+            core.seed_register(0, Value::Object(view)).unwrap();
+            let provider = Arc::new(CountingEntropy::default());
+            core.host_io = Some(provider.clone());
+            let error = core
+                .web_crypto_get_random_values(RegRange { start: 0, count: 1 })
+                .expect_err("floating-point views are invalid entropy destinations");
+            assert!(matches!(error, InterpreterError::UncaughtException { .. }));
+            assert!(core.pending_exception.is_some());
+            assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+            assert_eq!(core.binary_storage_label(view), Label::Public);
+        }
     }
 
     #[test]

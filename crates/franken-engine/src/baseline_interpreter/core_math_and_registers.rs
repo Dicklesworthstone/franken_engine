@@ -8903,6 +8903,7 @@ impl InterpreterCore {
             && mapped_accessor_key.is_none()
             && array_length_assignment.is_none()
             && !object.properties.contains_key(&key)
+            && !object.properties.is_ordinary_fallback()
             && (object.properties.is_plain_empty() || object.properties.is_shaped())
             && object
                 .property_attributes()
@@ -9003,91 +9004,20 @@ impl InterpreterCore {
 
         let value = array_length_assignment.map_or(value, Value::Int);
 
-        // Pre-check memory budget without materializing `DenseElems`/`ShapeSlots`.
-        let predicted_delta = if dense_truncation_fast {
-            if object.properties.contains_key("length") {
-                0u64
-            } else {
-                8u64
-            }
-        } else if !matches!(value, Value::Accessor { .. })
-            && let Some(idx) = Self::canonical_array_index_key(&key)
-            && !object.properties.is_dense_sparse()
-        {
-            if idx == object.properties.dense_elems_len() {
+        // Decide before publishing the write. A same-width overwrite
+        // needs no extra storage. A hole can change the representation
+        // of every index and every named slot, including length.
+        let (previous, next) = object.properties.insert_delta(&key, &value);
+        let released = array_length_assignment
+            .and_then(|len| u32::try_from(len).ok())
+            .map_or(0, |len| {
                 object
                     .properties
-                    .predict_dense_push_delta(&value, false)
-                    .unwrap_or_else(|| Self::estimate_property_entry_bytes(&key, &value))
-            } else if idx < object.properties.dense_elems_len() {
-                // Overwriting an existing dense index can at most widen the
-                // lattice (PackedSmi -> PackedF64: +4 B/elem; -> PackedVal:
-                // +4 B/elem + value bytes).
-                let len = u64::from(object.properties.dense_elems_len());
-                len.saturating_mul(4)
-                    .saturating_add(Self::estimate_value_bytes(&value))
-            } else {
-                // Out-of-bounds index triggers sparse downgrade of all dense elements.
-                let dense_len = u64::from(object.properties.dense_elems_len());
-                dense_len
-                    .saturating_mul(MEMORY_ESTIMATE_MAP_ENTRY_BYTES.saturating_add(48))
-                    .saturating_add(Self::estimate_property_entry_bytes(&key, &value))
-            }
-        } else if !matches!(value, Value::Accessor { .. })
-            && object.properties.ordinary_slot_of(&key).is_some()
-        {
-            if TaggedVal::try_from_scalar_value(&value).is_some() {
-                0u64
-            } else {
-                Self::estimate_value_bytes(&value)
-            }
-        } else if key == "length"
-            && object.properties.is_plain_empty()
-            && matches!(value, Value::Int(n) if u32::try_from(n).ok().and_then(|u| i32::try_from(u).ok()).is_some())
-        {
-            8u64
-        } else {
-            Self::estimate_property_entry_bytes(&key, &value)
-        };
-
-        let precheck_bytes = self.estimated_memory_bytes.saturating_add(predicted_delta);
-        if predicted_delta > 0
-            && self
-                .memory_request_exceeds_budget(precheck_bytes, self.config.max_total_memory_bytes)
-        {
-            // When overwriting an existing fallback key, account for released
-            // previous entry bytes so tight budget tests remain exact.
-            let previous_bytes = if object.properties.is_ordinary_fallback() {
-                object.properties.get(&key).map_or(0, |previous| {
-                    Self::estimate_property_entry_bytes(&key, previous)
-                })
-            } else {
-                0
-            };
-            let deleted_index_bytes = deleted_index_keys
-                .iter()
-                .filter_map(|deleted_key| {
-                    object
-                        .properties
-                        .get(deleted_key)
-                        .map(|val| Self::estimate_property_entry_bytes(deleted_key, val))
-                })
-                .sum::<u64>();
-            let adjusted = self
-                .estimated_memory_bytes
-                .saturating_sub(previous_bytes)
-                .saturating_add(predicted_delta)
-                .saturating_sub(deleted_index_bytes);
-            if self.memory_request_exceeds_budget(adjusted, self.config.max_total_memory_bytes) {
-                return Err(self.memory_budget_error(adjusted, self.heap_object_count_u32()));
-            }
-        }
-
-        let mut before_property_bytes = 0u64;
-        let mut after_property_bytes = 0u64;
+                    .truncation_release(len, &deleted_index_keys)
+            });
+        self.apply_memory_component_delta(previous.saturating_add(released), next)?;
         self.mutate_heap(|heap| {
             if let Some(object) = heap.get_mut(heap_index) {
-                before_property_bytes = object.properties.estimated_bytes();
                 // Check if setting this property would make array sparse.
                 if object.is_array && key != "length" && object.cached_dense_length.is_some() {
                     if let Some(index) = Self::canonical_array_index_key(&key) {
@@ -9114,10 +9044,8 @@ impl InterpreterCore {
                 }
 
                 object.properties.insert(key, value);
-                after_property_bytes = object.properties.estimated_bytes();
             }
         });
-        self.apply_memory_component_delta(before_property_bytes, after_property_bytes)?;
         if let Some(key) = mapped_accessor_key {
             self.disconnect_mapped_argument(object_id, &key);
         }
@@ -9184,31 +9112,22 @@ impl InterpreterCore {
             return Err(InterpreterError::ObjectNotFound { id: object_id.0 });
         }
 
-        let before_property_bytes = self.heap[heap_index].properties.estimated_bytes();
-        let mut after_property_bytes = before_property_bytes;
-        let mut removed = None;
+        let Some((previous, next)) = self.heap[heap_index].properties.remove_delta(key) else {
+            return Ok(false);
+        };
+        self.apply_memory_component_delta(previous, next)?;
         self.mutate_heap(|heap| {
-            if let Some(object) = heap.get_mut(heap_index) {
-                // Removing properties from arrays makes them sparse
-                if object.is_array && key != "length" && object.cached_dense_length.is_some() {
-                    if key.parse::<u32>().is_ok() {
-                        // Removing a numeric index makes array sparse
-                        object.cached_dense_length = None;
-                    }
-                }
-
-                removed = object.properties.remove(key);
-                after_property_bytes = object.properties.estimated_bytes();
+            let object = &mut heap[heap_index];
+            if object.is_array && Self::canonical_array_index_key(key).is_some() {
+                object.cached_dense_length = None;
             }
+            object.properties.remove(key);
         });
-        if removed.is_some() {
-            self.apply_memory_component_delta(before_property_bytes, after_property_bytes)?;
-            self.disconnect_mapped_argument(object_id, key);
-            let removed_key = RuntimePropertyKey::String(JsString::from(key));
-            self.set_own_runtime_property_label(object_id, &removed_key, &Label::Public)?;
-            self.set_own_property_attributes(object_id, &removed_key, PropertyAttributes::DEFAULT)?;
-        }
-        Ok(removed.is_some())
+        self.disconnect_mapped_argument(object_id, key);
+        let removed_key = RuntimePropertyKey::String(JsString::from(key));
+        self.set_own_runtime_property_label(object_id, &removed_key, &Label::Public)?;
+        self.set_own_property_attributes(object_id, &removed_key, PropertyAttributes::DEFAULT)?;
+        Ok(true)
     }
 
     pub(super) fn remove_object_runtime_property(

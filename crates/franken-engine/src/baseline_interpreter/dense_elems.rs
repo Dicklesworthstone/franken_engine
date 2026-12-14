@@ -925,6 +925,57 @@ impl DenseElems {
         Some(overflow.saturating_add(widened + added))
     }
 
+    /// Project a write to an already present data element. The only
+    /// change in tag width is the first widening of an i32 vector.
+    #[inline]
+    fn overwrite_delta(&self, index: u32, value: &Value) -> (u64, u64) {
+        debug_assert!((index as usize) < self.dense_len());
+        match self {
+            Self::PackedVal(p) => tagged_overwrite_delta(
+                p.values[index as usize],
+                p.values.len(),
+                &p.overflow,
+                p.live_overflow,
+                value,
+            ),
+            Self::PackedSmi(..) if matches!(value, Value::Int(n) if i32::try_from(*n).is_ok()) => {
+                (0, 0)
+            }
+            Self::PackedSmi(..) => (
+                0,
+                (self.dense_len() as u64 * 4).saturating_add(overflow_charge(value)),
+            ),
+            Self::PackedF64(..) => (0, overflow_charge(value)),
+            Self::Empty | Self::Sparse => unreachable!(),
+        }
+    }
+
+    fn truncation_release(&self, new_len: usize) -> u64 {
+        let removed = self.dense_len().saturating_sub(new_len) as u64;
+        if removed == 0 {
+            return 0;
+        }
+        match self {
+            Self::PackedSmi(..) => 4 * removed,
+            Self::PackedF64(..) => 8 * removed,
+            Self::PackedVal(p) => {
+                let mut live = p.live_overflow;
+                let mut released = 8 * removed;
+                for tag in p.values.range(new_len..) {
+                    if let Some(idx) = tag.as_side_table() {
+                        live -= 1;
+                        released = released.saturating_add(InterpreterCore::estimate_value_bytes(
+                            &p.overflow[idx as usize],
+                        ));
+                    }
+                }
+                let dead = reclaimable_cells(new_len, p.overflow.len(), live);
+                released.saturating_add(32 * dead as u64)
+            }
+            Self::Empty | Self::Sparse => 0,
+        }
+    }
+
     /// Overwrite an existing dense element from a borrowed `&Value` WITHOUT
     /// allocating or dropping `Value` when it fits in the current variant.
     #[inline]
@@ -1398,6 +1449,137 @@ impl ObjectProperties {
                 InterpreterCore::estimate_raw_ordered_string_map_bytes(map)
             }
         }
+    }
+
+    fn ordinary_map_bytes(&self) -> u64 {
+        if self.is_ordinary_fallback() {
+            return self.ordinary_estimated_bytes();
+        }
+        let mut bytes = 0u64;
+        self.try_for_each_ordinary_entry(|key, value| {
+            bytes =
+                bytes.saturating_add(InterpreterCore::estimate_property_entry_bytes(key, &value));
+        });
+        bytes
+    }
+
+    /// Account for converting both compact carriers to one ordered map.
+    /// Walk only when the operation will itself convert the whole store.
+    pub(super) fn fallback_bytes(&self) -> u64 {
+        let mut bytes = self.ordinary_map_bytes();
+        for index in 0..self.dense_elems_len() {
+            let payload = match &self.dense_elems {
+                DenseElems::PackedVal(p) => {
+                    let tag = p.values[index as usize];
+                    if let Some(cell) = tag.as_side_table() {
+                        InterpreterCore::estimate_value_bytes(&p.overflow[cell as usize])
+                    } else if tag.is_inline_str() {
+                        tag.try_to_scalar_value()
+                            .as_ref()
+                            .map_or(0, InterpreterCore::estimate_value_bytes)
+                    } else {
+                        0
+                    }
+                }
+                _ => 0,
+            };
+            bytes =
+                bytes.saturating_add(super::estimate_index_property_entry_bytes(index, payload));
+        }
+        bytes
+    }
+
+    /// The caller has already routed exact-only keys to the separate
+    /// projection which accounts for their additional ordering sidecars.
+    /// Return the bytes to release and acquire before any heap mutation.
+    pub(super) fn insert_delta(&self, key: &str, value: &Value) -> (u64, u64) {
+        debug_assert!(!self.has_exact_only_keys());
+        let index = canonical_array_index(key);
+        let data = !matches!(value, Value::Accessor { .. });
+        if data {
+            if let Some(i) = index {
+                let len = self.dense_elems_len();
+                if i < len {
+                    return self.dense_elems.overwrite_delta(i, value);
+                }
+                if i == len
+                    && let Some(bytes) = self.dense_elems.predict_push_delta(value)
+                {
+                    return (0, bytes);
+                }
+            } else if let Some(slot) = self.ordinary_slot_of(key)
+                && let Some(change) = self.ordinary_overwrite_delta(slot, value)
+            {
+                return change;
+            } else if key == "length"
+                && matches!(self.ordinary, OrdinaryProps::Empty)
+                && matches!(value, Value::Int(n) if (0..=i64::from(i32::MAX)).contains(n))
+            {
+                return (0, 8);
+            }
+        }
+
+        let entry = InterpreterCore::estimate_property_entry_bytes(key, value);
+        let previous = self.get_value(key).as_ref().map_or(0, |old| {
+            InterpreterCore::estimate_property_entry_bytes(key, old)
+        });
+        if data && index.is_none() {
+            // A new name materializes just the ordinary keys. A packed
+            // index vector, if any, stays packed.
+            if self.is_shaped() {
+                return (
+                    self.ordinary_estimated_bytes(),
+                    self.ordinary_map_bytes().saturating_add(entry),
+                );
+            }
+            return (previous, entry);
+        }
+        // A gap, an accessor, or an append at the dense limit forces
+        // both sets of keys into the ordered map.
+        if self.is_fallback_only() {
+            return (previous, entry);
+        }
+        (
+            self.estimated_bytes(),
+            self.fallback_bytes()
+                .saturating_sub(previous)
+                .saturating_add(entry),
+        )
+    }
+
+    pub(super) fn truncation_release(&self, new_len: u32, deleted: &[String]) -> u64 {
+        if !self.is_dense_sparse() {
+            return self.dense_elems.truncation_release(new_len as usize);
+        }
+        InterpreterCore::saturating_sum(deleted.iter().filter_map(|key| {
+            self.get(key)
+                .map(|v| InterpreterCore::estimate_property_entry_bytes(key, v))
+        }))
+    }
+
+    /// Removing the last packed element is a pop. An interior hole
+    /// converts all remaining indices. A name converts only the shape.
+    pub(super) fn remove_delta(&self, key: &str) -> Option<(u64, u64)> {
+        debug_assert!(!self.has_exact_only_keys());
+        let value = self.get_value(key)?;
+        let removed = InterpreterCore::estimate_property_entry_bytes(key, &value);
+        if let Some(index) = canonical_array_index(key) {
+            if !self.is_dense_sparse() {
+                if index + 1 == self.dense_elems_len() {
+                    return Some((self.dense_elems.truncation_release(index as usize), 0));
+                }
+                return Some((
+                    self.estimated_bytes(),
+                    self.fallback_bytes().saturating_sub(removed),
+                ));
+            }
+        } else if self.is_shaped() {
+            return Some((
+                self.ordinary_estimated_bytes(),
+                self.ordinary_map_bytes().saturating_sub(removed),
+            ));
+        }
+        Some((removed, 0))
     }
 
     /// Exact memory estimate of `dense_elems` only.
@@ -2865,6 +3047,95 @@ impl<'de> Deserialize<'de> for ObjectProperties {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dense_elems_preflight_matches_materialized_writes_and_deletes() {
+        let inputs = [
+            Value::Int(17),
+            Value::Float(Float64::new(-0.0)),
+            Value::Float(Float64::new(0.5)),
+            Value::Int(i64::MAX),
+            Value::Str("short".into()),
+            Value::Str("not an inline string".into()),
+            Value::Accessor {
+                get: None,
+                set: None,
+            },
+        ];
+        let mut fixtures = vec![ObjectProperties::new()];
+        for value in &inputs {
+            let mut props = ObjectProperties::new();
+            props.insert("length".into(), Value::Int(101));
+            for i in 0..101 {
+                props.insert_index(
+                    i,
+                    if i % 3 == 0 {
+                        value.clone()
+                    } else {
+                        Value::Int(13)
+                    },
+                );
+            }
+            fixtures.push(props.clone());
+            props.insert("extra".into(), Value::Str("named payload".into()));
+            fixtures.push(props);
+        }
+        for props in fixtures {
+            let start = props.estimated_bytes();
+            let raw = props.to_ordered_string_map();
+            assert_eq!(
+                props.fallback_bytes(),
+                InterpreterCore::estimate_raw_ordered_string_map_bytes(&raw)
+            );
+            for key in [
+                "0",
+                "1",
+                "99",
+                "100",
+                "101",
+                "104",
+                "4294967295",
+                "01",
+                "length",
+                "extra",
+            ] {
+                for value in &inputs {
+                    let mut actual = props.clone();
+                    let (released, acquired) = props.insert_delta(key, value);
+                    actual.insert(key.to_string(), value.clone());
+                    assert_eq!(
+                        start - released + acquired,
+                        actual.estimated_bytes(),
+                        "insert {key} {value:?} in {:?}",
+                        props.dense_kind()
+                    );
+                }
+                let mut actual = props.clone();
+                let delta = props.remove_delta(key);
+                assert_eq!(actual.remove(key).is_some(), delta.is_some());
+                let (released, acquired) = delta.unwrap_or_default();
+                assert_eq!(
+                    start - released + acquired,
+                    actual.estimated_bytes(),
+                    "delete {key} from {:?}",
+                    props.dense_kind()
+                );
+            }
+            for keep in [0, 1, 21, 64, 101, 110] {
+                let mut actual = props.clone();
+                let deleted: Vec<_> = (keep..101).map(|i| i.to_string()).collect();
+                let released = props.truncation_release(keep, &deleted);
+                actual.truncate_dense_indices(keep);
+                assert_eq!(
+                    start - released,
+                    actual.estimated_bytes(),
+                    "truncate {:?} to {keep}",
+                    props.dense_kind()
+                );
+            }
+            assert!(!props.is_materialized_view_cached());
+        }
+    }
 
     #[test]
     fn dense_elems_and_named_slots_bound_retained_overflow_during_replacement() {

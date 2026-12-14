@@ -1542,6 +1542,69 @@ mod tests {
     }
 
     #[test]
+    fn packed_storage_checks_exact_width_and_downgrade_before_mutation() {
+        let fixture = vec![Value::Int(42); 37];
+        for (key, value) in [
+            ("11", Some(Value::Int(-1))),
+            ("11", Some(Value::Float(Float64::new(-0.0)))),
+            ("11", Some(Value::Str("wide value".into()))),
+            (
+                "11",
+                Some(Value::Accessor {
+                    get: None,
+                    set: None,
+                }),
+            ),
+            ("42", Some(Value::Int(22))),
+            ("tail", Some(Value::Int(55))),
+            ("11", None),
+            ("36", None),
+        ] {
+            let (_, mut core) = bd_ojvo1_test_core();
+            let id = core.alloc_array_from_values(&fixture).unwrap();
+            let slot = id.0 as usize;
+            let start = core.estimated_memory_bytes();
+            let epoch = core.seed_epoch;
+            let before = core.heap[slot].properties.clone();
+            let initial_length = core.heap[slot].cached_dense_length;
+            let mut expected = before.clone();
+            if let Some(value) = &value {
+                expected.insert(key.into(), value.clone());
+            } else {
+                assert!(expected.remove(key).is_some());
+            }
+            let target = start - before.estimated_bytes() + expected.estimated_bytes();
+            let apply = |core: &mut InterpreterCore| {
+                if let Some(value) = &value {
+                    core.set_object_property(id, key.into(), value.clone())
+                } else {
+                    core.remove_object_property(id, key)
+                        .map(|removed| assert!(removed))
+                }
+            };
+            core.gc_clear_remembered_set();
+            if target > start {
+                core.config.max_total_memory_bytes = target - 1;
+                assert!(matches!(
+                    apply(&mut core),
+                    Err(InterpreterError::MemoryBudgetExceeded { .. })
+                ));
+                assert_eq!(core.estimated_memory_bytes(), start);
+                assert_eq!(core.seed_epoch, epoch);
+                assert!(!core.gc_is_remembered(id));
+                assert_eq!(core.heap[slot].cached_dense_length, initial_length);
+                assert_eq!(core.heap[slot].properties.dense_kind(), before.dense_kind());
+                assert_eq!(core.heap[slot].properties, before);
+            }
+            core.config.max_total_memory_bytes = target.max(start);
+            apply(&mut core).unwrap();
+            assert_eq!(core.estimated_memory_bytes(), target);
+            assert_eq!(core.recompute_estimated_memory_bytes(), target);
+            assert_eq!(core.heap[slot].properties, expected);
+        }
+    }
+
+    #[test]
     fn shaped_data_stores_charge_lossless_tags_before_publishing() {
         let wide = Value::Str("a payload longer than an inline tag".into());
         let extra = 32 + InterpreterCore::estimate_value_bytes(&wide);

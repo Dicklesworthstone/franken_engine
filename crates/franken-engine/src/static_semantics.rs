@@ -3463,6 +3463,9 @@ mod tests {
             StaticErrorKind::EvalArgumentsBinding,
             StaticErrorKind::ForInInitializer,
             StaticErrorKind::DuplicateDestructuringBinding,
+            StaticErrorKind::DuplicateLabel,
+            StaticErrorKind::UndefinedLabel,
+            StaticErrorKind::InvalidContinueTarget,
         ];
         for kind in kinds {
             let json = serde_json::to_string(&kind).expect("serialize derived Serialize");
@@ -3653,6 +3656,9 @@ mod tests {
             StaticErrorKind::EvalArgumentsBinding,
             StaticErrorKind::ForInInitializer,
             StaticErrorKind::DuplicateDestructuringBinding,
+            StaticErrorKind::DuplicateLabel,
+            StaticErrorKind::UndefinedLabel,
+            StaticErrorKind::InvalidContinueTarget,
         ];
         let codes: BTreeSet<&str> = kinds.iter().map(|k| k.diagnostic_code()).collect();
         assert_eq!(codes.len(), kinds.len(), "diagnostic codes must be unique");
@@ -4709,6 +4715,9 @@ mod tests {
             StaticErrorKind::EvalArgumentsBinding,
             StaticErrorKind::ForInInitializer,
             StaticErrorKind::DuplicateDestructuringBinding,
+            StaticErrorKind::DuplicateLabel,
+            StaticErrorKind::UndefinedLabel,
+            StaticErrorKind::InvalidContinueTarget,
         ];
         for kind in new_kinds {
             assert!(!kind.diagnostic_code().is_empty());
@@ -5123,9 +5132,13 @@ mod tests {
             StaticErrorKind::EvalArgumentsBinding,
             StaticErrorKind::ForInInitializer,
             StaticErrorKind::DuplicateDestructuringBinding,
+            StaticErrorKind::DuplicateLabel,
+            StaticErrorKind::UndefinedLabel,
+            StaticErrorKind::InvalidContinueTarget,
         ];
         let strs: BTreeSet<String> = kinds.iter().map(|k| k.to_string()).collect();
-        assert_eq!(strs.len(), 20, "all 20 Display outputs must be distinct");
+        assert_eq!(kinds.len(), 23);
+        assert_eq!(strs.len(), kinds.len(), "Display outputs must be distinct");
     }
 
     #[test]
@@ -5151,6 +5164,9 @@ mod tests {
             StaticErrorKind::EvalArgumentsBinding,
             StaticErrorKind::ForInInitializer,
             StaticErrorKind::DuplicateDestructuringBinding,
+            StaticErrorKind::DuplicateLabel,
+            StaticErrorKind::UndefinedLabel,
+            StaticErrorKind::InvalidContinueTarget,
         ];
         for kind in kinds {
             assert_eq!(kind.to_string(), kind.as_str());
@@ -5222,6 +5238,9 @@ mod tests {
             StaticErrorKind::EvalArgumentsBinding,
             StaticErrorKind::ForInInitializer,
             StaticErrorKind::DuplicateDestructuringBinding,
+            StaticErrorKind::DuplicateLabel,
+            StaticErrorKind::UndefinedLabel,
+            StaticErrorKind::InvalidContinueTarget,
         ];
         for kind in kinds {
             assert!(
@@ -6721,6 +6740,9 @@ mod tests {
             StaticErrorKind::EvalArgumentsBinding,
             StaticErrorKind::ForInInitializer,
             StaticErrorKind::DuplicateDestructuringBinding,
+            StaticErrorKind::DuplicateLabel,
+            StaticErrorKind::UndefinedLabel,
+            StaticErrorKind::InvalidContinueTarget,
         ];
         for kind in &all_kinds {
             let s = kind.as_str();
@@ -6930,6 +6952,54 @@ mod tests {
                     "expected {expected:?} on `{src}`, got {:?}",
                     res.errors
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn named_jumps_respect_iteration_chains_and_function_boundaries() {
+        use crate::parser::{CanonicalEs2020Parser, Es2020Parser};
+        use StaticErrorKind::{DuplicateLabel, InvalidContinueTarget, UndefinedLabel};
+
+        for goal in [ParseGoal::Script, ParseGoal::Module] {
+            for source in [
+                "a:b:{break a;}",
+                "a:b:c:while(false){continue a;break b;}",
+                "a:b:for(;;){try{continue a;}finally{break b;}}",
+                "a:b:for(let x of []){continue a;}",
+                "a:b:for(let x in {}){continue a;}",
+                "a:b:do {continue a;}while(false);",
+                "a:switch(0){case 0:break a;}",
+                "a:{break a;}a:{break a;}",
+                "a:{function f(){a:{break a;}}break a;}",
+                "a:{let f=()=>{a:{break a;}};break a;}",
+                "a:{class X {static {a:{break a;}}}break a;}",
+                r"\u0061:{break a;}",
+            ] {
+                let tree = CanonicalEs2020Parser.parse(source, goal).expect(source);
+                let result = analyze(&tree);
+                assert!(result.errors.is_empty(), "{source}: {:?}", result.errors);
+            }
+            for (source, kind) in [
+                ("while(false){break undef;}", UndefinedLabel),
+                ("while(false){continue undef;}", UndefinedLabel),
+                ("a:{}break a;", UndefinedLabel),
+                ("a:{a:{break a;}}", DuplicateLabel),
+                ("a:b:a:for(;;){break a;}", DuplicateLabel),
+                (r"a:{\u0061:{break a;}}", DuplicateLabel),
+                ("a:{while(false){continue a;}}", InvalidContinueTarget),
+                ("a:switch(0){case 0:continue a;}", InvalidContinueTarget),
+                ("a:{function f(){break a;}}", UndefinedLabel),
+                ("a:while(false){function f(){continue a;}}", UndefinedLabel),
+                ("a:{let f=()=>{break a;};}", UndefinedLabel),
+                ("a:{class X {m(){break a;}}}", UndefinedLabel),
+                ("a:{class X {static {break a;}}}", UndefinedLabel),
+                ("a:{let o={get x(){break a;}};}", UndefinedLabel),
+            ] {
+                let tree = CanonicalEs2020Parser.parse(source, goal).expect(source);
+                let result = analyze(&tree);
+                assert_eq!(result.errors.len(), 1, "{source}: {:?}", result.errors);
+                assert_eq!(result.errors[0].kind, kind, "{source}");
             }
         }
     }

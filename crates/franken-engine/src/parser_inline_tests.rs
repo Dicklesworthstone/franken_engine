@@ -6419,7 +6419,10 @@ fn nested_module_declarations_are_syntax_errors_even_inside_script_subgrammars()
         }
     }
     parser
-        .parse("function f() { return import('./dep.js'); }", ParseGoal::Module)
+        .parse(
+            "function f() { return import('./dep.js'); }",
+            ParseGoal::Module,
+        )
         .unwrap();
 }
 

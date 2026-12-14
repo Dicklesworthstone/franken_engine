@@ -20310,6 +20310,7 @@ mod core_objects_and_descriptors;
 mod core_streams_and_ifc;
 mod crypto_signatures;
 mod dense_elems;
+mod integer_loop;
 mod lane_router;
 mod shape_ic;
 mod tagged_val;
@@ -20330,6 +20331,8 @@ pub const COMBINED_PRODUCTION_SOURCE: &str = concat!(
     include_str!("baseline_interpreter.rs"),
     "\n",
     include_str!("baseline_interpreter/compact_fast_paths.rs"),
+    "\n",
+    include_str!("baseline_interpreter/integer_loop.rs"),
     "\n",
     include_str!("baseline_interpreter/shape_ic.rs"),
     "\n",

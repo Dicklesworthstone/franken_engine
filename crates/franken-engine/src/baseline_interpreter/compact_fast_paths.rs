@@ -3467,6 +3467,54 @@ impl InterpreterCore {
         let mut tracked_backedge_base = 0u64;
         let mut tracked_backedge_delta = 0u64;
 
+        // A straight-line, register-only SCC can advance without dispatching
+        // every opcode. Keep the final trip at a promotion threshold in the
+        // regular loop so the event observes its exact instruction tick.
+        if scc_lo == header_ip
+            && (3..=11).contains(&scc_contiguous_len)
+            && scc_contiguous_len as u64 <= max_iter_cost
+            && iters_left >= 8
+            && (!gc_safe_at_depth
+                || (self.heap.value.live_len() < gc_trigger_objects && est_mem < gc_trigger_bytes))
+            && let Some(ops) = fast_ops.get(header_ip..header_ip + scc_contiguous_len)
+            && matches!(
+                ops[scc_contiguous_len - 1].opcode,
+                FastOpcode::JumpIf | FastOpcode::JumpIfNot
+            )
+        {
+            let backedge = header_ip + scc_contiguous_len - 1;
+            let previous = self.jit_loop_iteration_counts.get(backedge);
+            let before_promotion = jit_hot_threshold.wrapping_sub(previous).wrapping_sub(1);
+            if let Some(batch) = super::integer_loop::attempt(
+                &mut self.registers.value[base..base + frame_limit],
+                ops,
+                header_ip,
+                iters_left.min(before_promotion),
+                next_checkpoint_tick.saturating_sub(exec_ticks),
+                checkpoint_density,
+                || {
+                    checkpoint_guard
+                        .as_ref()
+                        .is_some_and(|guard| guard.is_cancel_pending())
+                },
+            ) {
+                let width = scc_contiguous_len as u64;
+                exec_ticks += batch.iterations * width;
+                total_writes = batch.iterations * (width - 1);
+                max_reg_written_end = max_reg_written_end.max(base + batch.dirty_end);
+                tracked_backedge_ip = backedge;
+                tracked_backedge_base = previous;
+                tracked_backedge_delta = batch.iterations - u64::from(batch.exited);
+                if batch.exited {
+                    ip = backedge + 1;
+                } else {
+                    // The loop below accounts for the last completed jump
+                    // and handles a pending checkpoint before any next trip.
+                    iters_left -= batch.iterations - 1;
+                }
+            }
+        }
+
         // Batched function-call counter (single primary callee in 99% of call loops).
         let mut tracked_call_fn_idx = u32::MAX;
         let mut tracked_call_base = 0u64;
@@ -12181,6 +12229,144 @@ mod tests {
                     assert_eq!(
                         fast.nondeterminism_trace, reference.nondeterminism_trace,
                         "a refused read must be witnessed only by Tier R: {kind}, cached={cached}, prefix={committed_prefix}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn integer_loop_compiled_quantum_commits_exactly_the_admitted_prefix() {
+        use crate::baseline_interpreter::{InterpreterError, integer_loop};
+        use crate::checkpoint::{CancellationToken, CheckpointGuard, DensityConfig, LoopSite};
+
+        let module = lower_script("let s=4; for(let i=1;i<20000;++i) s=(s+i*i)%777037; s;");
+        let program = CompactTier1Program::compile(&module).unwrap();
+        let at_header = || {
+            let mut cfg = InterpreterConfig::quickjs_defaults();
+            cfg.granted_capabilities = test_capabilities();
+            cfg.instruction_budget = 300;
+            cfg.checkpoint_density = 37;
+            let mut core = InterpreterCore::new(cfg, "integer-loop");
+            core.prepare_execution(&module).unwrap();
+            loop {
+                assert!(matches!(
+                    core.run_loop_labeled_with_compact_tier1(&module, None),
+                    Err(InterpreterError::BudgetExhausted { .. })
+                ));
+                if program.fast_loop_quantum_at(core.ip).is_some() {
+                    break;
+                }
+                assert!(core.config.instruction_budget < 340);
+                core.config.instruction_budget = core.instructions_executed + 1;
+            }
+            core
+        };
+        let mut fast = at_header();
+        let mut reference = at_header();
+        let start = fast.instructions_executed;
+        let header = fast.ip;
+        let quantum = program.fast_loop_quantum_at(header).unwrap();
+        let width = quantum.scc_contiguous_len as usize;
+        assert_eq!(quantum.scc_lo as usize, header);
+        let trips = 137;
+        let mut snapshot = fast.registers.value.clone();
+        let ops = &program.fast_ops_slice()[header..header + width];
+        let batch = integer_loop::attempt(
+            &mut snapshot[fast.register_base..],
+            ops,
+            header,
+            trips,
+            37 - start % 37,
+            37,
+            || false,
+        )
+        .expect("actual lowered loop admits a batch");
+        assert_eq!(batch.iterations, trips);
+        assert!(!batch.exited);
+        let ticks = trips * width as u64;
+        let token = CancellationToken::new();
+        let mut guard = Some(CheckpointGuard::new(
+            LoopSite::BytecodeDispatch,
+            "integer-loop",
+            "integer-loop",
+            DensityConfig {
+                max_iterations: 37,
+                max_total_iterations: 500_000,
+            },
+            token,
+        ));
+        fast.config.instruction_budget = start + trips * u64::from(quantum.max_iter_cost);
+        assert!(fast.execute_hoisted_fast_tarjan_quantum(&module, &program, quantum, &mut guard));
+        let guard = guard.unwrap();
+        assert_eq!(guard.total_iterations(), ticks);
+        assert_eq!(guard.virtual_time(), ticks);
+        assert_eq!(fast.instructions_executed, start + ticks);
+        assert_eq!(fast.ip, header);
+        reference.config.instruction_budget = start + ticks;
+        assert!(matches!(
+            reference.run_loop_labeled_with_compact_tier1(&module, None),
+            Err(InterpreterError::BudgetExhausted { .. })
+        ));
+        assert_eq!(reference.ip, header);
+        assert_eq!(snapshot, reference.registers.value);
+        assert_eq!(fast.registers.value, reference.registers.value);
+        assert_eq!(fast.register_labels, reference.register_labels);
+        assert_eq!(fast.register_dirty_end, reference.register_dirty_end);
+        assert_eq!(fast.seed_epoch, reference.seed_epoch);
+        assert_eq!(
+            fast.estimated_memory_bytes,
+            reference.estimated_memory_bytes
+        );
+        assert_eq!(fast.nondeterminism_trace, reference.nondeterminism_trace);
+        assert_eq!(fast.events, reference.events);
+        assert_eq!(
+            fast.jit_loop_iteration_counts.get(header + width - 1),
+            reference.jit_loop_iteration_counts.get(header + width - 1)
+        );
+    }
+
+    #[test]
+    fn integer_loop_partial_budgets_and_promotions_match_scalar_execution() {
+        for source in [
+            "let n=5; for(let i=5000;i>=0;--i) n+=i*3; n;",
+            "let n=7; for(let i=0;i<5021;++i) n=(n*83+i)%777037; n;",
+            "let n=9007199254740899; for(let i=2;i<800;++i) n+=i; n;",
+            "let n=1; for(let i=384;i>=-10;--i) n=((i-1)*0)%8; Object.is(n,-0);",
+        ] {
+            let module = lower_script(source);
+            let program = CompactTier1Program::compile(&module).unwrap();
+            for budget in (316..331).chain([4096, 20_001, 100_000]) {
+                let run = |plan| {
+                    let mut cfg = InterpreterConfig::quickjs_defaults();
+                    cfg.instruction_budget = budget;
+                    cfg.granted_capabilities = test_capabilities();
+                    let mut core = InterpreterCore::new(cfg, "integer-parity");
+                    core.jit_hot_threshold = 64;
+                    let result = core
+                        .execute_with_trace_handoff(&module, plan, TraceHandoff::RetainInCore)
+                        .map(|out| out.value);
+                    (core, result)
+                };
+                let (fast, actual) = run(Some(&program));
+                let (scalar, expected) = run(None);
+                assert_eq!(actual, expected, "{source} at {budget}");
+                if budget == 100_000 {
+                    assert!(actual.is_ok(), "{source}");
+                }
+                assert_eq!(fast.ip, scalar.ip);
+                assert_eq!(fast.instructions_executed, scalar.instructions_executed);
+                assert_eq!(fast.registers.value, scalar.registers.value);
+                assert_eq!(fast.register_labels, scalar.register_labels);
+                assert_eq!(fast.register_dirty_end, scalar.register_dirty_end);
+                assert_eq!(fast.seed_epoch, scalar.seed_epoch);
+                assert_eq!(fast.estimated_memory_bytes, scalar.estimated_memory_bytes);
+                assert_eq!(fast.nondeterminism_trace, scalar.nondeterminism_trace);
+                assert_eq!(fast.events, scalar.events);
+                for ip in 0..module.instructions.len() {
+                    assert_eq!(
+                        fast.jit_loop_iteration_counts.get(ip),
+                        scalar.jit_loop_iteration_counts.get(ip)
                     );
                 }
             }

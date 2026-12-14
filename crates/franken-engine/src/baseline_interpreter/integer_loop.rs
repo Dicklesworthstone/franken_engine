@@ -2,8 +2,8 @@
 //!
 //! The induction variable moves by one, the bound is invariant, and the
 //! straight-line body has no observable effects except register writes. The
-//! arithmetic still runs in source order. Only the repeated control transfers
-//! and the boxing of intermediate values are eliminated. Until publication
+//! arithmetic runs in source order unless every intermediate of an additive
+//! integer recurrence has an exact range and degree proof. Until publication
 //! every change lives on the stack, so a failed guard resumes at the original
 //! header with the original registers and accounting.
 
@@ -142,6 +142,177 @@ fn binary(op: Op, a: i64, b: i64) -> Option<i64> {
         .then_some(value)
 }
 
+#[inline]
+fn execute_body(body: &[FastOp], values: &mut [i64; WINDOW]) -> Option<()> {
+    for op in body {
+        values[slot(op.dst)] = binary(op.opcode, values[slot(op.lhs)], values[slot(op.rhs)])?;
+    }
+    Some(())
+}
+
+// Abstract value C + P(k) or P(k), where C is the incoming accumulator
+// and k starts at zero at this header. Bound the polynomial part separately
+// so the proof can check every partial sum, including overwritten registers.
+#[derive(Clone, Copy)]
+struct Term {
+    carry: bool,
+    degree: u8,
+    low: i64,
+    high: i64,
+}
+
+impl Term {
+    fn constant(value: i64) -> Self {
+        Self {
+            carry: false,
+            degree: 0,
+            low: value,
+            high: value,
+        }
+    }
+
+    fn combine(self, op: Op, rhs: Self) -> Option<Self> {
+        let degree = self.degree.max(rhs.degree);
+        let (low, high, degree) = match op {
+            Op::Add if !(self.carry && rhs.carry) => {
+                (self.low + rhs.low, self.high + rhs.high, degree)
+            }
+            Op::Sub if !rhs.carry => (self.low - rhs.high, self.high - rhs.low, degree),
+            Op::Mul if !self.carry && !rhs.carry && self.degree + rhs.degree <= 2 => {
+                let contains_zero = |x: Self| x.low <= 0 && x.high >= 0;
+                if (contains_zero(self) && rhs.low < 0) || (contains_zero(rhs) && self.low < 0) {
+                    return None; // A possible -0 is observable even if later discarded.
+                }
+                let products = [
+                    self.low.checked_mul(rhs.low)?,
+                    self.low.checked_mul(rhs.high)?,
+                    self.high.checked_mul(rhs.low)?,
+                    self.high.checked_mul(rhs.high)?,
+                ];
+                (
+                    *products.iter().min()?,
+                    *products.iter().max()?,
+                    self.degree + rhs.degree,
+                )
+            }
+            _ => return None,
+        };
+        (low >= MIN_SAFE_INTEGER && high <= MAX_SAFE_INTEGER).then_some(Self {
+            carry: self.carry || rhs.carry,
+            degree,
+            low,
+            high,
+        })
+    }
+}
+
+struct Reduction {
+    accumulator: usize,
+    samples: [i64; 3],
+    modulus: Option<i64>,
+}
+
+impl Reduction {
+    #[inline(never)]
+    fn prove(
+        body: &[FastOp],
+        induction: Induction,
+        values: &[i64; WINDOW],
+        carried: u32,
+        count: u64,
+    ) -> Option<Self> {
+        let (last, prefix) = body.split_last()?;
+        let accumulator = slot(last.dst);
+        // All other destinations must be defined before their first read.
+        if carried != 1 << accumulator {
+            return None;
+        }
+        let counter = slot(induction.counter);
+        let end = induction.start + (count as i64 - 1) * induction.stride;
+        let mut terms = values.map(Term::constant);
+        terms[counter] = Term {
+            carry: false,
+            degree: 1,
+            low: induction.start.min(end),
+            high: induction.start.max(end),
+        };
+        terms[accumulator] = Term {
+            carry: true,
+            ..Term::constant(0)
+        };
+        let (arithmetic, result) = if last.opcode == Op::Mod {
+            (prefix, slot(last.lhs))
+        } else {
+            (body, accumulator)
+        };
+        let (mut least, mut most) = (0, 0);
+        for op in arithmetic {
+            let term = terms[slot(op.lhs)].combine(op.opcode, terms[slot(op.rhs)])?;
+            if term.carry {
+                least = least.min(term.low);
+                most = most.max(term.high);
+            }
+            terms[slot(op.dst)] = term;
+        }
+        let delta = terms[result];
+        if !delta.carry {
+            return None;
+        }
+        let initial = values[accumulator];
+        let (min_carry, max_carry, modulus) = if last.opcode == Op::Mod {
+            let divisor = terms[slot(last.rhs)];
+            if initial < 0
+                || delta.low < 0
+                || divisor.carry
+                || divisor.low <= 0
+                || divisor.low != divisor.high
+            {
+                return None;
+            }
+            (0, initial.max(divisor.high - 1), Some(divisor.high))
+        } else {
+            let steps = count as i64 - 1;
+            (
+                initial.checked_add(steps.checked_mul(delta.low.min(0))?)?,
+                initial.checked_add(steps.checked_mul(delta.high.max(0))?)?,
+                None,
+            )
+        };
+        if min_carry < MIN_SAFE_INTEGER - least || max_carry > MAX_SAFE_INTEGER - most {
+            return None;
+        }
+        // Evaluate the proven degree <= 2 increment at k = 0, 1, 2.
+        let mut samples = [0; 3];
+        for (k, sample) in samples.iter_mut().enumerate() {
+            let mut work = *values;
+            work[accumulator] = 0;
+            work[counter] = induction.start + k as i64 * induction.stride;
+            execute_body(arithmetic, &mut work)?;
+            *sample = work[result];
+        }
+        Some(Self {
+            accumulator,
+            samples,
+            modulus,
+        })
+    }
+
+    fn after(&self, seed: i64, steps: u64) -> Option<i64> {
+        if steps == 0 {
+            return Some(seed);
+        }
+        // Sum the Newton forward differences. Three safe-integer samples
+        // and at most 4096 iterations leave ample headroom in i128.
+        let n = i128::from(steps);
+        let [a, b, c] = self.samples.map(i128::from);
+        let sum = i128::from(seed)
+            + a * n
+            + (b - a) * n * (n - 1) / 2
+            + (c - 2 * b + a) * n * (n - 1) * (n - 2) / 6;
+        i64::try_from(self.modulus.map_or(sum, |m| sum % i128::from(m))).ok()
+    }
+}
+
 /// `limit` is bounded by the quantum budget and the distance to the next
 /// promotion event. Poll only at the same completed backedges as Tier I.
 #[inline(never)]
@@ -171,6 +342,8 @@ pub(super) fn attempt(
     }
     let mut values = [0i64; WINDOW];
     let mut defined = 0u32;
+    let mut inputs = 0u32;
+    let mut writes = 0u32;
     let mut low = induction.counter;
     let mut high = low;
     let mut dirty = induction.counter.max(induction.condition);
@@ -195,10 +368,12 @@ pub(super) fn attempt(
                     return None;
                 }
                 values[index] = integer(registers, src)?;
+                inputs |= 1 << index;
                 defined |= 1 << index;
             }
         }
         defined |= 1 << slot(op.dst);
+        writes |= 1 << slot(op.dst);
         dirty = dirty.max(op.dst);
     }
 
@@ -206,23 +381,40 @@ pub(super) fn attempt(
     let mut next = first_checkpoint;
     let mut iterations = 0;
     values[slot(induction.counter)] = induction.start;
+    let reduction = if count >= 64 {
+        Reduction::prove(body, induction, &values, inputs & writes, count)
+    } else {
+        None
+    };
     while iterations < count {
         let stop = count.min(next.div_ceil(width));
         if stop <= iterations {
             return None;
         }
-        for _ in iterations..stop {
-            for op in body {
-                values[slot(op.dst)] =
-                    binary(op.opcode, values[slot(op.lhs)], values[slot(op.rhs)])?;
+        if reduction.is_none() {
+            for _ in iterations..stop {
+                execute_body(body, &mut values)?;
+                values[slot(induction.counter)] += induction.stride;
             }
-            values[slot(induction.counter)] += induction.stride;
         }
         iterations = stop;
         if iterations == count || cancelled() {
             break;
         }
-        next = next.saturating_add(density);
+        // The scalar poll advances from the completed backedge, even
+        // when a single iteration crosses multiple checkpoint intervals.
+        let ticks = iterations * width;
+        let elapsed = (ticks - first_checkpoint).checked_rem(density)?;
+        next = ticks.saturating_add(density - elapsed);
+    }
+    if let Some(reduction) = reduction {
+        // Run the final body normally to reconstruct all live temporaries.
+        let acc = reduction.accumulator;
+        values[acc] = reduction.after(values[acc], iterations - 1)?;
+        values[slot(induction.counter)] =
+            induction.start + (iterations as i64 - 1) * induction.stride;
+        execute_body(body, &mut values)?;
+        values[slot(induction.counter)] += induction.stride;
     }
     let exited = iterations == induction.until_exit;
     for op in body {
@@ -310,6 +502,123 @@ mod tests {
         assert_eq!((batch.iterations, batch.exited), (10, true));
         assert_eq!(regs[1], Value::Int(-17));
         assert_eq!(regs[3], Value::Bool(true));
+    }
+
+    #[test]
+    fn integer_loop_exact_reduction_matches_each_prefix_and_rebuilds_scratch() {
+        for (start, stride, count, seed, modulus) in [
+            (0, 1, 64_u64, 13, 1),
+            (100, -1, 99, 12345, 37),
+            (173, 1, 211, 0, 97),
+            (89237, -1, 4096, 4893, 1048583),
+            (45000000, 1, 4096, 0, 900719925),
+        ] {
+            let end = start + stride * count as i64;
+            let mut regs = [
+                Value::Int(seed),
+                Value::Int(start),
+                Value::Int(end),
+                Value::Bool(true),
+                Value::Int(11),
+                Value::Undefined,
+                Value::Undefined,
+                Value::Int(modulus),
+            ];
+            let (step, test) = if stride > 0 {
+                (Op::Inc, Op::Lt)
+            } else {
+                (Op::Dec, Op::Gt)
+            };
+            let ops = [
+                instruction(Op::Mul, 5, 1, 1),
+                instruction(Op::Add, 5, 5, 4),
+                instruction(Op::Add, 6, 5, 0),
+                instruction(Op::Mod, 0, 6, 7),
+                instruction(step, 1, 1, 0),
+                instruction(test, 3, 1, 2),
+                instruction(Op::JumpIf, 0, 3, 0),
+            ];
+            let induction = Induction::recognize(&regs, ops[4], ops[5], ops[6], 0).unwrap();
+            let mut values = [0; WINDOW];
+            values[..8].copy_from_slice(&[seed, start, end, 0, 11, 0, 0, modulus]);
+            let proof = Reduction::prove(&ops[..4], induction, &values, 1, count).unwrap();
+            let mut expected = seed;
+            let (mut delta, mut total) = (0, 0);
+            assert_eq!(proof.after(seed, 0), Some(seed));
+            for k in 0..count {
+                let i = start + stride * k as i64;
+                delta = i * i + 11;
+                total = expected + delta;
+                expected = total % modulus;
+                assert_eq!(proof.after(seed, k + 1), Some(expected), "k={k}");
+            }
+            let batch = advance(&mut regs, &ops, count).unwrap();
+            assert_eq!(
+                (batch.iterations, batch.exited, batch.dirty_end),
+                (count, true, 7)
+            );
+            assert_eq!(regs[0], Value::Int(expected));
+            assert_eq!(regs[1], Value::Int(end));
+            assert_eq!(regs[3], Value::Bool(false));
+            assert_eq!(regs[5], Value::Int(delta));
+            assert_eq!(regs[6], Value::Int(total));
+            assert_eq!(regs[7], Value::Int(modulus));
+        }
+    }
+
+    #[test]
+    fn integer_loop_polls_only_at_completed_backedges_even_at_high_density() {
+        for (first, density) in [(1, 1), (2, 3), (3, 7), (4, 4), (12, 17), (300, 11)] {
+            for cancel_at in [1, 2, 11, 30, 95] {
+                let mut regs = registers();
+                let mut polls = 0;
+                let batch = attempt(&mut regs, &sum(), 0, 4096, first, density, || {
+                    polls += 1;
+                    polls == cancel_at
+                })
+                .unwrap();
+                let (mut i, mut total, mut expected_polls, mut next) = (8, 3, 0, first);
+                while i < 100 {
+                    total += i;
+                    i += 1;
+                    let ticks = 4 * (i - 8) as u64;
+                    if i < 100 && ticks >= next {
+                        expected_polls += 1;
+                        if expected_polls == cancel_at {
+                            break;
+                        }
+                        while next <= ticks {
+                            next += density;
+                        }
+                    }
+                }
+                assert_eq!(polls, expected_polls);
+                assert_eq!(batch.iterations, (i - 8) as u64);
+                assert_eq!(batch.exited, i == 100);
+                assert_eq!(regs[0], Value::Int(total));
+                assert_eq!(regs[1], Value::Int(i));
+                assert_eq!(regs[3], Value::Bool(i != 100));
+            }
+        }
+    }
+
+    #[test]
+    fn integer_loop_rejects_transient_overflow_even_when_the_final_sum_fits() {
+        let ops = [
+            instruction(Op::Add, 3, 0, 1),
+            instruction(Op::Sub, 0, 3, 1),
+            instruction(Op::Inc, 1, 1, 0),
+            instruction(Op::Lt, 3, 1, 2),
+            instruction(Op::JumpIf, 0, 3, 0),
+        ];
+        let mut regs = registers();
+        regs[0] = Value::Int(MAX_SAFE_INTEGER - 98);
+        let before = regs.clone();
+        assert!(advance(&mut regs, &ops, 4096).is_none());
+        assert_eq!(regs, before);
+        regs[0] = Value::Int(MAX_SAFE_INTEGER - 99);
+        assert!(advance(&mut regs, &ops, 4096).unwrap().exited);
+        assert_eq!(regs[0], Value::Int(MAX_SAFE_INTEGER - 99));
     }
 
     #[test]

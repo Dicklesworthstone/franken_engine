@@ -2530,6 +2530,39 @@ impl InterpreterCore {
                     .is_some_and(|origin| origin != &module.header.source_label))
     }
 
+    /// Bare calls bind undefined, except for an arrow's lexical receiver.
+    /// A fast frame can restore exactly a public object or undefined, even
+    /// if a checkpoint or a cold opcode interrupts the callee. Derived this,
+    /// super, foreign code and constructors retain the ordinary checks.
+    #[inline]
+    fn fast_bare_closure_this(
+        &self,
+        module: &Ir3Module,
+        id: u32,
+        mask: u8,
+    ) -> Option<Option<ObjectId>> {
+        let other = mask & !SPECIAL_CLOSURE_ARROW_THIS;
+        if other != 0 && self.closure_has_special_call_meta(module, id, other) {
+            return None;
+        }
+        if mask & SPECIAL_CLOSURE_ARROW_THIS == 0 {
+            return Some(None);
+        }
+        match self.arrow_lexical_this.get(&id) {
+            None | Some((Value::Undefined, Label::Public)) => Some(None),
+            Some((Value::Object(receiver), Label::Public))
+                if self.heap.value.get(receiver.0 as usize).is_some()
+                    && self.binary_storage_label_ref(*receiver).is_none()
+                    && self.stream_state_label_ref(*receiver).is_none()
+                    && self.url_state_label_ref(*receiver).is_none()
+                    && self.cluster_state_label_ref(*receiver).is_none() =>
+            {
+                Some(Some(*receiver))
+            }
+            _ => None,
+        }
+    }
+
     /// Cold resolver for `Op::CallMethod` closure metadata: returns `None` when
     /// the call must bail to Tier-R, `Some(home_object)` when Tier-I may call.
     #[cold]
@@ -5424,6 +5457,7 @@ impl InterpreterCore {
                     if exec_ticks >= budget_limit {
                         break;
                     }
+                    let mut call_this = None;
                     let (func_idx, callee_closure_id, callee_base_scope_depth, captured_env_len) =
                         match &self.registers.value[base + callee_reg] {
                             Value::BuiltinFunction(_) => {
@@ -5447,15 +5481,14 @@ impl InterpreterCore {
                             _ if call_hooks_enabled && unsampled_calls_remaining == 0 => break,
                             Value::Function(idx) => (*idx, None, cur_scope_depth, 0),
                             Value::Closure(cid) => {
-                                if special_closure_meta_mask != 0
-                                    && self.closure_has_special_call_meta(
-                                        module,
-                                        *cid,
-                                        special_closure_meta_mask,
-                                    )
-                                {
+                                let Some(receiver) = self.fast_bare_closure_this(
+                                    module,
+                                    *cid,
+                                    special_closure_meta_mask,
+                                ) else {
                                     break;
-                                }
+                                };
+                                call_this = receiver;
                                 let Some(closure) = self.closures.get(*cid as usize) else {
                                     break;
                                 };
@@ -5608,7 +5641,7 @@ impl InterpreterCore {
                         func_idx,
                         closure_id: callee_closure_id,
                         scope_inert_leaf: meta.scope_inert_leaf,
-                        this_object: None,
+                        this_object: call_this,
                         new_target: None,
                         construct_this: None,
                         super_home_object: None,
@@ -8548,6 +8581,7 @@ impl InterpreterCore {
 
         let special_closure_meta_mask = self.special_closure_meta_mask(module);
 
+        let mut entry_this = None;
         let (entry_func_idx, entry_closure_id, entry_base_scope_depth, entry_captured_env_len) =
             match &self.registers.value[root_base + entry_callee_reg] {
                 Value::Function(idx) => {
@@ -8559,15 +8593,12 @@ impl InterpreterCore {
                     (*idx, None, base_scope_depth, 0)
                 }
                 Value::Closure(cid) => {
-                    if special_closure_meta_mask != 0
-                        && self.closure_has_special_call_meta(
-                            module,
-                            *cid,
-                            special_closure_meta_mask,
-                        )
-                    {
+                    let Some(receiver) =
+                        self.fast_bare_closure_this(module, *cid, special_closure_meta_mask)
+                    else {
                         return false;
-                    }
+                    };
+                    entry_this = receiver;
                     let Some(closure) = self.closures.get(*cid as usize) else {
                         return false;
                     };
@@ -8692,7 +8723,7 @@ impl InterpreterCore {
             func_idx: entry_func_idx,
             closure_id: entry_closure_id,
             scope_inert_leaf: entry_meta.scope_inert_leaf,
-            this_object: None,
+            this_object: entry_this,
             new_target: None,
             construct_this: None,
             super_home_object: None,
@@ -8779,6 +8810,19 @@ impl InterpreterCore {
                         break;
                     }
                     stack[sp + dst] = TaggedVal::NULL;
+                    total_writes += 1;
+                    exec_ticks += 1;
+                    ip += 1;
+                }
+                Op::LoadThis => {
+                    let dst = usize::from(op.dst);
+                    if dst >= cur_width {
+                        break;
+                    }
+                    let Some(frame) = frames.last() else { break };
+                    stack[sp + dst] = frame
+                        .this_object
+                        .map_or(TaggedVal::UNDEFINED, TaggedVal::from_object_id);
                     total_writes += 1;
                     exec_ticks += 1;
                     ip += 1;
@@ -9430,17 +9474,15 @@ impl InterpreterCore {
                         break;
                     }
                     let callee_tv = stack[sp + callee_reg];
+                    let mut call_this = None;
                     let (func_idx, callee_closure_id, callee_base_scope_depth, captured_env_len) =
                         if let Some(cid) = callee_tv.as_closure() {
-                            if special_closure_meta_mask != 0
-                                && self.closure_has_special_call_meta(
-                                    module,
-                                    cid,
-                                    special_closure_meta_mask,
-                                )
-                            {
+                            let Some(receiver) =
+                                self.fast_bare_closure_this(module, cid, special_closure_meta_mask)
+                            else {
                                 break;
-                            }
+                            };
+                            call_this = receiver;
                             let Some(closure) = self.closures.get(cid as usize) else {
                                 break;
                             };
@@ -9547,7 +9589,7 @@ impl InterpreterCore {
                         func_idx,
                         closure_id: callee_closure_id,
                         scope_inert_leaf: meta.scope_inert_leaf,
-                        this_object: None,
+                        this_object: call_this,
                         new_target: None,
                         construct_this: None,
                         super_home_object: None,
@@ -12197,6 +12239,147 @@ mod tests {
                 .unwrap_or(0)
                 + batch.calls
         );
+    }
+
+    #[test]
+    fn fast_method_arrow_recursion_materializes_each_lexical_receiver() {
+        use super::{FastOpcode, InterpreterError, Label};
+        let module = lower_script("const go=n=>n<2?n:go(n-1)+go(n-2); go(16);");
+        let program = CompactTier1Program::compile(&module).unwrap();
+        let at_call = || {
+            let mut cfg = InterpreterConfig::quickjs_defaults();
+            cfg.granted_capabilities = test_capabilities();
+            cfg.instruction_budget = 1;
+            let mut core = InterpreterCore::new(cfg, "arrow-entry");
+            core.prepare_execution(&module).unwrap();
+            loop {
+                assert!(matches!(
+                    core.run_loop_labeled_with_compact_tier1(&module, None),
+                    Err(InterpreterError::BudgetExhausted { .. })
+                ));
+                if program.fast_ops_slice()[core.ip].opcode == FastOpcode::Call {
+                    break core;
+                }
+                assert!(core.instructions_executed < 100);
+                core.config.instruction_budget = core.instructions_executed + 1;
+            }
+        };
+        let mut fast = at_call();
+        let mut slow = at_call();
+        let (&id, (original, label)) = fast.arrow_lexical_this.first_key_value().unwrap();
+        assert_eq!(*label, Label::Public);
+        let original = original.clone();
+        let start = (fast.ip, fast.instructions_executed, fast.seed_epoch);
+        fast.config.instruction_budget = fast.instructions_executed + 1024;
+        fast.arrow_lexical_this
+            .insert(id, (original.clone(), Label::Secret));
+        assert!(!fast.execute_hoisted_fast_call_quantum(&module, &program, &mut None));
+        fast.arrow_lexical_this
+            .insert(id, (Value::Int(7), Label::Public));
+        assert!(!fast.execute_hoisted_fast_call_quantum(&module, &program, &mut None));
+        fast.arrow_lexical_this
+            .insert(id, (original, Label::Public));
+        assert_eq!(
+            start,
+            (fast.ip, fast.instructions_executed, fast.seed_epoch)
+        );
+        assert!(fast.execute_hoisted_fast_call_quantum(&module, &program, &mut None));
+        assert!(fast.instructions_executed > start.1 + 128);
+        assert!(fast.call_stack.len() > 1);
+        slow.config.instruction_budget = fast.instructions_executed;
+        assert!(matches!(
+            slow.run_loop_labeled_with_compact_tier1(&module, None),
+            Err(InterpreterError::BudgetExhausted { .. })
+        ));
+        assert_eq!(fast.instructions_executed, slow.instructions_executed);
+        assert_eq!(fast.ip, slow.ip);
+        assert_eq!(fast.seed_epoch, slow.seed_epoch);
+        assert_eq!(fast.registers.value, slow.registers.value);
+        assert_eq!(fast.register_labels, slow.register_labels);
+        assert_eq!(fast.estimated_memory_bytes, slow.estimated_memory_bytes);
+        assert_eq!(fast.nondeterminism_trace, slow.nondeterminism_trace);
+        assert_eq!(fast.call_stack.len(), slow.call_stack.len());
+        for (a, b) in fast.call_stack.iter().zip(slow.call_stack.iter()) {
+            assert_eq!(a.this_value, b.this_value);
+            assert_eq!(a.this_label, b.this_label);
+            assert_eq!(a.return_ip, b.return_ip);
+            assert_eq!(a.function_index, b.function_index);
+            assert_eq!(a.register_base, b.register_base);
+        }
+        fast.config.instruction_budget = 100_000;
+        slow.config.instruction_budget = 100_000;
+        assert_eq!(
+            fast.run_loop_labeled(&module).unwrap(),
+            slow.run_loop_labeled(&module).unwrap()
+        );
+        assert_eq!(fast.instructions_executed, slow.instructions_executed);
+    }
+
+    #[test]
+    fn fast_method_arrow_calls_keep_the_outer_receiver_and_constructor_rules() {
+        for (source, expected) in [
+            (
+                "const scope={x:7,make(){return v=>this.x+v}};let f=scope.make(),s=0;
+              for(let i=0;i<80;i++)s+=f(i);s;",
+                3720,
+            ),
+            (
+                "const scope={x:7,make(){return v=>this.x+v}};let o={x:10,f:scope.make()},s=0;
+              for(let i=0;i<80;i++)s+=o.f(i);s;",
+                3720,
+            ),
+            (
+                "function make(){'use strict';return n=>this===undefined?n+3:9}
+              let f=make(),s=0;for(let i=0;i<80;i++)s+=f(i);s;",
+                3400,
+            ),
+            (
+                "function make(){'use strict';return n=>this+n}
+              let f=make.call(7),s=0;for(let i=0;i<80;i++)s+=f(i);s;",
+                3720,
+            ),
+            (
+                "const p={f(){return this.x}},o={__proto__:p,x:7,make(){return ()=>super.f()}};
+              let f=o.make(),s=0;for(let i=0;i<80;i++)s+=f();s;",
+                560,
+            ),
+        ] {
+            assert_fast_matches_tier_r(source, Value::Int(expected), 100_000);
+        }
+        for (source, expected) in [
+            (
+                "let n=0;const f=()=>{n++;};for(let i=0;i<80;i++)try{new f()}
+              catch(e){if(e instanceof TypeError)n+=3}n;",
+                Value::Int(240),
+            ),
+            (
+                "let f;let o={x:7,make(){f=n=>n<1?this.x:f(n-1)+1;}};o.make();f(30);",
+                Value::Int(37),
+            ),
+            (
+                "let f;let o={x:7,make(){f=n=>n<1?this:f(n-1);}};o.make();f(30)===o;",
+                Value::Bool(true),
+            ),
+        ] {
+            let module = lower_script(source);
+            let program = CompactTier1Program::compile(&module).unwrap();
+            let run = |plan| {
+                let mut config = InterpreterConfig::quickjs_defaults();
+                config.granted_capabilities = test_capabilities();
+                let mut core = InterpreterCore::new(config, "arrow-this");
+                let result = core
+                    .execute_with_trace_handoff(&module, plan, TraceHandoff::RetainInCore)
+                    .unwrap();
+                assert_eq!(result.value, expected, "{source}");
+                (
+                    result.instructions_executed,
+                    result.completion_label,
+                    core.seed_epoch,
+                    core.nondeterminism_trace.clone(),
+                )
+            };
+            assert_eq!(run(None), run(Some(&program)), "{source}");
+        }
     }
 
     #[test]

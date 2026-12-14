@@ -11421,6 +11421,8 @@ mod tests {
     #[test]
     fn fast_tarjan_leaf_batch_keeps_the_complete_last_frame() {
         use super::{InterpreterError, leaf_loop};
+        use crate::baseline_interpreter::EntryModuleIdentity;
+
         let module = lower_script(
             "function run(n) {
                 function add(x,y) { return x+y; }
@@ -11429,12 +11431,19 @@ mod tests {
              } run(20000);",
         );
         let program = CompactTier1Program::compile(&module).unwrap();
-        let at_header = || {
+        let at_header = |verified: bool| {
             let mut cfg = InterpreterConfig::quickjs_defaults();
             cfg.granted_capabilities = test_capabilities();
             cfg.instruction_budget = 300;
             let mut core = InterpreterCore::new(cfg, "leaf-batch");
             core.prepare_execution(&module).unwrap();
+            // This test stops scalar dispatch mid-loop, below the entry point
+            // that normally binds the verified widths to the running module.
+            if verified {
+                let widths = CompactTier1Program::verified_frame_widths(&module).unwrap();
+                assert_eq!(widths, program.verified_function_frame_clear_widths);
+                core.entry_frame_widths = Some((EntryModuleIdentity::new(&module, None), widths));
+            }
             loop {
                 assert!(matches!(
                     core.run_loop_labeled_with_compact_tier1(&module, None),
@@ -11448,10 +11457,37 @@ mod tests {
             }
             core
         };
-        let mut fast = at_header();
-        let mut reference = at_header();
+        let mut fast = at_header(true);
+        let mut reference = at_header(true);
         let header = fast.ip;
         let quantum = program.fast_loop_quantum_at(header).unwrap();
+        // Without verification the ordinary call opens a full-width frame.
+        // A shorter batch cannot account for this larger dirty tail.
+        let mut wide = at_header(false);
+        assert_eq!(wide.ip, header);
+        assert!(wide.register_dirty_end > fast.register_dirty_end);
+        let wide_registers = wide.registers.value.clone();
+        let wide_labels = wide.register_labels.clone();
+        let wide_end = wide.register_dirty_end;
+        assert!(
+            leaf_loop::attempt(
+                &mut wide,
+                &module,
+                &program,
+                quantum,
+                leaf_loop::Limits {
+                    iterations: 113,
+                    ticks: u64::MAX,
+                    bytes: u64::MAX,
+                    checkpoint: None,
+                    special_closures: u8::MAX,
+                },
+            )
+            .is_none()
+        );
+        assert_eq!(wide.registers.value, wide_registers);
+        assert_eq!(wide.register_labels, wide_labels);
+        assert_eq!(wide.register_dirty_end, wide_end);
         let start = fast.instructions_executed;
         let epoch = fast.seed_epoch;
         let original = fast.registers.value.clone();
@@ -11540,7 +11576,7 @@ mod tests {
         assert_eq!(fast.seed_epoch, epoch);
         // The real quantum should reuse one plan over many polls and
         // advance the guard for exactly the committed opcodes, once.
-        let mut guarded = at_header();
+        let mut guarded = at_header(true);
         guarded.config.checkpoint_density = 37;
         guarded.config.instruction_budget =
             start + batch.ticks + u64::from(quantum.max_iter_cost).max(8);

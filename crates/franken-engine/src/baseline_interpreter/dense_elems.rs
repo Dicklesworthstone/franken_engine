@@ -386,10 +386,11 @@ pub(crate) fn try_encode_lossless_inline_tagged(value: &Value) -> Option<TaggedV
                 Some(TaggedVal::from_f64(raw))
             }
         }
-        Value::Str(s) => {
-            let text = s.as_str()?;
-            TaggedVal::from_inline_str(text)
-        }
+        // The tag holds at most six bytes. JsString::len reads the cached
+        // byte length, while asking for a str joins every piece of a rope.
+        // Even a speculative memory estimate must leave long values intact.
+        Value::Str(s) if s.len() <= 6 => TaggedVal::from_inline_str(s.as_str()?),
+        Value::Str(_) => None,
         Value::Bool(b) => Some(TaggedVal::from_bool(*b)),
         Value::Null => Some(TaggedVal::NULL),
         Value::Undefined => Some(TaggedVal::UNDEFINED),
@@ -3469,6 +3470,46 @@ mod tests {
             );
             assert_eq!(props.estimated_bytes(), bytes);
             assert_eq!(props.dense_elems_len(), len);
+        }
+    }
+
+    #[test]
+    fn dense_elems_inline_text_charge_does_not_join_overflow_strings() {
+        for (text, inline) in [
+            ("", true),
+            ("abc\0ef", true),
+            ("1234567", false),
+            ("é", false),
+            ("🚀", false),
+        ] {
+            let value = Value::str(text);
+            assert_eq!(try_encode_lossless_inline_tagged(&value).is_some(), inline);
+        }
+        let lone = Value::Str(JsString::from_code_units(&[0xd800]));
+        assert!(try_encode_lossless_inline_tagged(&lone).is_none());
+        for piece in ["a".repeat(1024), "é😀".repeat(300)] {
+            let part = JsString::from(piece.as_str());
+            let text = part.concat(&part);
+            let value = Value::Str(text.clone());
+            assert!(text.unjoined_concat_children().is_some());
+            let bytes = InterpreterCore::estimate_value_bytes(&value);
+            assert_eq!(shaped_entry_bytes(&value), 8 + 32 + bytes);
+            assert!(try_encode_lossless_inline_tagged(&value).is_none());
+            assert!(text.unjoined_concat_children().is_some());
+
+            let mut props = ObjectProperties::new();
+            let before = props.estimated_bytes();
+            let expected = props.predict_dense_push_delta(&value, false).unwrap();
+            props.insert_index(0, value);
+            let after = props.estimated_bytes();
+            assert_eq!(after, before + expected);
+            let Some(Value::Str(stored)) = props.get_index(0) else {
+                panic!("expected an overflow string");
+            };
+            assert!(stored.unjoined_concat_children().is_some());
+            assert!(text.unjoined_concat_children().is_some());
+            assert_eq!(stored.as_str().unwrap(), piece.repeat(2));
+            assert_eq!(props.estimated_bytes(), after);
         }
     }
 

@@ -441,6 +441,108 @@ impl Reduction {
     }
 }
 
+/// Try the same reduction on a validated, inlined integer call trace.
+/// The trace uses a 64-slot caller/callee scratch file. Project its reads
+/// to the smaller proof window without treating two uses of a callee slot
+/// as the same value. Only a proved prefix changes the private scratch.
+/// The caller still executes the final trip and owns every backedge poll.
+#[inline(never)]
+pub(super) fn reduce_inlined_prefix(
+    registers: &[Value],
+    steps: &[FastOp],
+    [compare, jump]: [FastOp; 2],
+    entry: Entry,
+    limit: u64,
+    scratch: &mut [i64; u64::BITS as usize],
+) -> Option<u64> {
+    let (update, body) = steps.split_last()?;
+    if limit < 64 || entry.header == entry.body {
+        return None;
+    }
+    let induction = Induction::recognize(registers, body, *update, compare, jump, entry)?;
+    let count = limit.min(induction.until_exit);
+    if !(64..=4096).contains(&count) {
+        return None;
+    }
+    let counter = usize::from(induction.counter);
+    let mut inputs = 0_u64;
+    let mut written = 0_u64;
+    for op in body {
+        inputs |= op.integer_inputs()? & !written;
+        written |= 1_u64 << op.dst;
+    }
+    let carried = inputs & written;
+    if carried.count_ones() != 1 || written & ((1_u64 << counter) | (1_u64 << induction.bound)) != 0
+    {
+        return None;
+    }
+    let accumulator = carried.trailing_zeros() as usize;
+    // Slot zero is the induction, slot one the initial accumulator. Each
+    // remaining input, literal and arithmetic result gets a fresh slot.
+    // A move copies the slot number, preserving aliases across overwrites.
+    let mut aliases = [0_u16; u64::BITS as usize];
+    let mut values = [0_i64; WINDOW];
+    values[0] = induction.start;
+    values[1] = scratch[accumulator];
+    aliases[accumulator] = 1;
+    let mut next = 2;
+    inputs &= !(carried | (1_u64 << counter));
+    while inputs != 0 {
+        let index = inputs.trailing_zeros() as usize;
+        inputs &= inputs - 1;
+        *values.get_mut(next)? = scratch[index];
+        aliases[index] = next as u16;
+        next += 1;
+    }
+    let mut trace = [*update; MAX_BODY];
+    let mut length = 0;
+    for op in body {
+        let dst = usize::from(op.dst);
+        let lhs = aliases[usize::from(op.lhs)];
+        if op.opcode == Op::Move {
+            aliases[dst] = lhs;
+            continue;
+        }
+        let slot = values.get_mut(next)?;
+        match op.opcode {
+            Op::LoadInt => *slot = op.payload as i64,
+            Op::Add | Op::Sub | Op::Mul | Op::Mod => {
+                let emitted = trace.get_mut(length)?;
+                *emitted = *op;
+                emitted.lhs = lhs;
+                emitted.rhs = aliases[usize::from(op.rhs)];
+                emitted.dst = next as u16;
+                length += 1;
+            }
+            _ => return None,
+        }
+        aliases[dst] = next as u16;
+        next += 1;
+    }
+    // Preserve all intermediate arithmetic, even if its value is dead.
+    // Only the very last result may become the next trip's accumulator.
+    let trace = &mut trace[..length];
+    let last = trace.last_mut()?;
+    if last.dst != aliases[accumulator] {
+        return None;
+    }
+    last.dst = 1;
+    let proof = Reduction::prove(
+        trace,
+        Induction {
+            counter: 0,
+            ..induction
+        },
+        &values,
+        1 << 1,
+        count,
+    )?;
+    let skip = count - 1;
+    scratch[accumulator] = proof.after(values[1], skip)?;
+    scratch[counter] = induction.start + skip as i64 * induction.stride;
+    Some(skip)
+}
+
 /// `limit` is bounded by the quantum budget and the distance to the next
 /// promotion event. Poll only at the same completed backedges as Tier I.
 #[inline(never)]
@@ -646,6 +748,114 @@ mod tests {
         attempt(regs, ops, BODY_FIRST, cap, u64::MAX, 0, || {
             panic!("unexpected poll")
         })
+    }
+
+    #[test]
+    fn integer_loop_inlined_prefix_preserves_each_version_of_the_callee_slots() {
+        let literal = FastOp {
+            payload: 2,
+            ..instruction(Op::LoadInt, 49, 0, 0)
+        };
+        for descending in [false, true] {
+            let (start, bound, stride, comparison, update) = if descending {
+                (4096, 0, -1, Op::Gt, Op::Dec)
+            } else {
+                (0, 4096, 1, Op::Lt, Op::Inc)
+            };
+            let steps = [
+                instruction(Op::Move, 48, 1, 0),
+                instruction(Op::Move, 49, 1, 0),
+                instruction(Op::Mul, 50, 48, 49),
+                instruction(Op::Move, 7, 50, 0),
+                instruction(Op::Move, 48, 1, 0),
+                literal,
+                instruction(Op::Add, 50, 48, 49),
+                instruction(Op::Move, 8, 50, 0),
+                instruction(Op::Mul, 9, 0, 4),
+                instruction(Op::Add, 9, 9, 7),
+                instruction(Op::Add, 9, 9, 8),
+                instruction(Op::Mod, 0, 9, 5),
+                instruction(update, 1, 1, 0),
+            ];
+            let test = [
+                instruction(comparison, 3, 1, 2),
+                instruction(Op::JumpIf, 0, 3, 0),
+            ];
+            let entry = Entry {
+                body: 0,
+                header: steps.len(),
+            };
+            let registers = [
+                Value::Int(4),
+                Value::Int(start),
+                Value::Int(bound),
+                Value::Bool(true),
+                Value::Int(19),
+                Value::Int(65519),
+            ];
+            let mut initial = [0_i64; 64];
+            initial[..6].copy_from_slice(&[4, start, bound, 0, 19, 65519]);
+            let mut expected = 4;
+            let mut i = start;
+            for cap in 1..=4096 {
+                let mut scratch = initial;
+                let result =
+                    reduce_inlined_prefix(&registers, &steps, test, entry, cap, &mut scratch);
+                if cap < 64 {
+                    assert_eq!(result, None);
+                    assert_eq!(scratch, initial);
+                } else {
+                    assert_eq!(result, Some(cap - 1));
+                    assert_eq!(
+                        (scratch[0], scratch[1]),
+                        (expected, i),
+                        "{cap} {descending}"
+                    );
+                    assert_eq!(scratch[2..], initial[2..]);
+                }
+                expected = (expected * 19 + i * i + (i + 2)) % 65519;
+                i += stride;
+            }
+        }
+    }
+
+    #[test]
+    fn integer_loop_inlined_prefix_declines_unproved_work_without_a_partial_write() {
+        let test = [
+            instruction(Op::Lt, 3, 1, 2),
+            instruction(Op::JumpIf, 0, 3, 0),
+        ];
+        let entry = Entry { body: 0, header: 3 };
+        let registers = [
+            Value::Int(4),
+            Value::Int(0),
+            Value::Int(4096),
+            Value::Bool(true),
+            Value::Int(-1),
+            Value::Int(MAX_SAFE_INTEGER),
+        ];
+        let mut initial = [0_i64; 64];
+        initial[..6].copy_from_slice(&[4, 0, 4096, 0, -1, MAX_SAFE_INTEGER]);
+        for first in [
+            instruction(Op::Mul, 48, 1, 4), // Would create negative zero.
+            instruction(Op::Add, 48, 1, 5), // Dead overflow after the first trip.
+            instruction(Op::Move, 2, 1, 0), // Changes the loop bound.
+            instruction(Op::Move, 1, 4, 0), // Second induction write.
+            instruction(Op::Add, 4, 4, 1),  // Second recurrence.
+            instruction(Op::BitXor, 48, 0, 1),
+        ] {
+            let steps = [
+                first,
+                instruction(Op::Add, 0, 0, 1),
+                instruction(Op::Inc, 1, 1, 0),
+            ];
+            let mut scratch = initial;
+            assert_eq!(
+                reduce_inlined_prefix(&registers, &steps, test, entry, 4096, &mut scratch),
+                None
+            );
+            assert_eq!(scratch, initial);
+        }
     }
 
     #[test]

@@ -2227,7 +2227,7 @@ fn fast_js_number_to_non_nan_scalar(value: f64) -> Option<FastScalar> {
 impl FastOp {
     /// Both register-only integer plans validate their windows before forming
     /// a bit mask. No branch or call can reuse a previous non-integer value.
-    fn integer_inputs(self) -> Option<u64> {
+    pub(super) fn integer_inputs(self) -> Option<u64> {
         use FastOpcode as Op;
         Some(match self.opcode {
             Op::LoadInt
@@ -4710,7 +4710,8 @@ impl InterpreterCore {
                         program,
                         quantum,
                         leaf_loop::Limits {
-                            iterations: initial_iters_left.min(unsampled_calls_remaining),
+                            iterations: initial_iters_left,
+                            calls: unsampled_calls_remaining,
                             // The plan polls in scratch. Leave the budget
                             // boundary and last partial trip to dispatch.
                             checkpoint: checkpoint_guard.as_ref(),
@@ -4733,9 +4734,9 @@ impl InterpreterCore {
                     tracked_backedge_ip = header_ip + 1;
                     tracked_backedge_delta = batch.iterations;
                     tracked_call_fn_idx = batch.function;
-                    tracked_call_delta = batch.iterations;
+                    tracked_call_delta = batch.calls;
                     if call_hooks_enabled {
-                        unsampled_calls_consumed = batch.iterations;
+                        unsampled_calls_consumed = batch.calls;
                     }
                     total_writes = batch.writes;
                     max_reg_written_end = batch.dirty_end;
@@ -11826,16 +11827,41 @@ mod tests {
 
     #[test]
     fn fast_tarjan_leaf_batch_keeps_the_complete_last_frame() {
-        use super::{InterpreterError, leaf_loop};
-        use crate::baseline_interpreter::EntryModuleIdentity;
-
-        let module = lower_script(
+        assert_leaf_batch(
             "function run(n) {
                 function add(x,y) { return x+y; }
                 let sum=4; for(let i=0;i<n;++i) sum+=add(i,1);
                 return sum;
              } run(20000);",
+            1,
         );
+    }
+
+    #[test]
+    fn fast_tarjan_leaf_batch_counts_calls_separately_from_backedges() {
+        assert_leaf_batch(
+            "function run(n) {
+                function add(x,y) { return x+y; }
+                let sum=4; for(let i=0;i<n;++i) sum+=add(i,1)+add(i,2);
+                return sum;
+             } run(20000);",
+            2,
+        );
+        assert_leaf_batch(
+            "function run(n) {
+                function add(x,y) { return x+y; }
+                let sum=4; for(let i=0;i<n;++i) sum+=add(add(i,3),add(i,7));
+                return sum;
+             } run(20000);",
+            3,
+        );
+    }
+
+    fn assert_leaf_batch(source: &str, calls_per_trip: u64) {
+        use super::{InterpreterError, leaf_loop};
+        use crate::baseline_interpreter::EntryModuleIdentity;
+
+        let module = lower_script(source);
         let program = CompactTier1Program::compile(&module).unwrap();
         let at_header = |verified: bool| {
             let mut cfg = InterpreterConfig::quickjs_defaults();
@@ -11883,6 +11909,7 @@ mod tests {
                 quantum,
                 leaf_loop::Limits {
                     iterations: 113,
+                    calls: u64::MAX,
                     ticks: u64::MAX,
                     bytes: u64::MAX,
                     checkpoint: None,
@@ -11897,10 +11924,11 @@ mod tests {
         let start = fast.instructions_executed;
         let epoch = fast.seed_epoch;
         let original = fast.registers.value.clone();
-        for (iters, ticks, bytes) in [
-            (7, u64::MAX, u64::MAX),
-            (128, 7, u64::MAX),
-            (128, u64::MAX, fast.estimated_memory_bytes),
+        for (iters, calls, ticks, bytes) in [
+            (7, u64::MAX, u64::MAX, u64::MAX),
+            (128, 8 * calls_per_trip - 1, u64::MAX, u64::MAX),
+            (128, u64::MAX, 7, u64::MAX),
+            (128, u64::MAX, u64::MAX, fast.estimated_memory_bytes),
         ] {
             assert!(
                 leaf_loop::attempt(
@@ -11910,6 +11938,7 @@ mod tests {
                     quantum,
                     leaf_loop::Limits {
                         iterations: iters,
+                        calls,
                         ticks,
                         bytes,
                         checkpoint: None,
@@ -11947,6 +11976,7 @@ mod tests {
                 quantum,
                 leaf_loop::Limits {
                     iterations: 113,
+                    calls: u64::MAX,
                     ticks: u64::MAX,
                     bytes: u64::MAX,
                     special_closures: u8::MAX,
@@ -11966,7 +11996,8 @@ mod tests {
             &program,
             quantum,
             leaf_loop::Limits {
-                iterations: 113,
+                iterations: 128,
+                calls: 114 * calls_per_trip - 1,
                 ticks: u64::MAX,
                 bytes: u64::MAX,
                 special_closures: u8::MAX,
@@ -11977,6 +12008,7 @@ mod tests {
         assert!(batch.ticks > 20 * fast.config.checkpoint_density);
         assert_eq!(live.total_iterations(), 0);
         assert_eq!(batch.iterations, 113);
+        assert_eq!(batch.calls, 113 * calls_per_trip);
         assert_eq!(fast.ip, header);
         assert_eq!(fast.instructions_executed, start);
         assert_eq!(fast.seed_epoch, epoch);
@@ -12009,6 +12041,14 @@ mod tests {
         assert_eq!(reference.instructions_executed, start + batch.ticks);
         assert_eq!(reference.seed_epoch, epoch + batch.writes);
         assert_eq!(reference.register_dirty_end, batch.dirty_end);
+        assert_eq!(
+            guarded.jit_function_call_counts.get(&batch.function),
+            reference.jit_function_call_counts.get(&batch.function)
+        );
+        assert_eq!(
+            guarded.jit_loop_iteration_counts.get(header + 1),
+            reference.jit_loop_iteration_counts.get(header + 1)
+        );
         assert_eq!(reference.registers.value, fast.registers.value);
         assert_eq!(reference.register_labels, fast.register_labels);
         assert_eq!(
@@ -12026,19 +12066,36 @@ mod tests {
                 .get(&batch.function)
                 .copied()
                 .unwrap_or(0)
-                + batch.iterations
+                + batch.calls
         );
     }
 
     #[test]
     fn fast_tarjan_leaf_loop_matches_hook_budgets_and_promotions() {
-        let module = lower_script(
+        assert_leaf_accounting(
             "function run(n) {
                 function fold(x,i) { return ((x+i)*73)%10000001; }
                 let sum=4; for(let i=0;i<n;++i) sum=fold(sum,i);
                 return sum;
              } run(2051);",
+            2052,
+            (0_i64..2051).fold(4, |a, b| ((a + b) * 73) % 10000001),
         );
+        // A tripwire or promotion can fall between any two calls. A
+        // partial trip must resume at the exact call that triggered it.
+        assert_leaf_accounting(
+            "function run(n) {
+                function add(x,y) { return x+y; }
+                let sum=4; for(let i=0;i<n;++i) sum+=add(add(i,3),add(i,7));
+                return sum;
+             } run(2051);",
+            6154,
+            4 + 2051 * (2050 + 10),
+        );
+    }
+
+    fn assert_leaf_accounting(source: &str, calls: u64, reference_sum: i64) {
+        let module = lower_script(source);
         let program = CompactTier1Program::compile(&module).unwrap();
         for budget in [
             250, 251, 252, 253, 254, 255, 256, 257, 258, 259, 260, 261, 262, 263, 264, 265, 266,
@@ -12079,9 +12136,8 @@ mod tests {
             assert_eq!(observed.tripwire_stats(), reference.tripwire_stats());
             assert_eq!(observed.decision_records(), reference.decision_records());
             if budget == 100000 {
-                let reference_sum = (0_i64..2051).fold(4, |a, b| ((a + b) * 73) % 10000001);
                 assert_eq!(actual, Ok(Value::Int(reference_sum)));
-                assert_eq!(observed.tripwire_stats().unwrap().calls, 2052);
+                assert_eq!(observed.tripwire_stats().unwrap().calls, calls);
             } else {
                 assert!(matches!(
                     actual,

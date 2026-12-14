@@ -1,5 +1,5 @@
-//! Inline one invariant, scope-inert arithmetic function into a straight-line
-//! loop in an already admitted Tier-I quantum. Validate every read in source
+//! Inline calls of one invariant, scope-inert arithmetic function into a
+//! straight-line loop in an admitted Tier-I quantum. Validate every read in source
 //! order, including overlapping argument and result registers. A failed
 //! operation discards the entire scratch window. No VM state is touched until
 //! both the caller and the last callee can be published together.
@@ -14,12 +14,14 @@ use super::{
 // One mask covers both windows. The frame sizes and register operands are
 // verified independently. Larger frames continue through the usual executor.
 const CALLER: usize = 48;
+const CALLER_MASK: u64 = (1_u64 << CALLER) - 1;
 const SLOTS: usize = u64::BITS as usize;
 const MAX_STEPS: usize = 32;
 const MIN_TRIPS: u64 = 8;
 
 pub(super) struct Limits<'a> {
     pub iterations: u64,
+    pub calls: u64,
     pub ticks: u64,
     pub bytes: u64,
     pub special_closures: u8,
@@ -29,6 +31,7 @@ pub(super) struct Limits<'a> {
 pub(super) struct Batch {
     pub function: u32,
     pub iterations: u64,
+    pub calls: u64,
     pub ticks: u64,
     pub writes: u64,
     pub dirty_end: usize,
@@ -122,6 +125,11 @@ impl Body {
         {
             return None;
         }
+        // Every call starts a fresh window, even if a previous site used
+        // exactly the same physical registers. Earlier operations still run
+        // in order, but only the last invocation publishes callee slots.
+        self.defined &= CALLER_MASK;
+        self.written &= CALLER_MASK;
         for arg in 0..arity {
             self.emit(
                 Op::Move,
@@ -191,6 +199,7 @@ pub(super) fn attempt(
     if !(3..=MAX_STEPS).contains(&length)
         || lo.checked_add(length)? != header.checked_add(2)?
         || limits.iterations < MIN_TRIPS
+        || limits.calls < MIN_TRIPS
         || !core.inline_callback_start_probes.is_empty()
     {
         return None;
@@ -206,8 +215,9 @@ pub(super) fn attempt(
         return None;
     }
     let body = ops.get(lo..header)?;
-    let site = body.iter().position(|op| op.opcode == Op::Call)?;
-    let call = body[site];
+    let mut sites = body.iter().filter(|op| op.opcode == Op::Call);
+    let call = *sites.next()?;
+    let calls_per_trip = 1 + sites.count() as u64;
     let base = core.register_base;
     let width = core.register_width;
     let max_regs = core.config.max_registers as usize;
@@ -274,7 +284,9 @@ pub(super) fn attempt(
     if leaf.is_empty() || leaf.len() > MAX_STEPS {
         return None;
     }
-    let per_trip = (length + leaf.len()) as u64;
+    // Both instruction spans are bounded by MAX_STEPS. Calls are
+    // sequential, so they share the peak frame charge but never the fuel.
+    let per_trip = length as u64 + calls_per_trip * leaf.len() as u64;
     let calls = core
         .jit_function_call_counts
         .get(&function)
@@ -284,7 +296,12 @@ pub(super) fn attempt(
     let cap = limits
         .iterations
         .min(limits.ticks / per_trip)
-        .min(before_promotion(calls, core.jit_hot_threshold))
+        .min(
+            limits
+                .calls
+                .min(before_promotion(calls, core.jit_hot_threshold))
+                / calls_per_trip,
+        )
         .min(before_promotion(backedges, core.jit_hot_threshold));
     if cap < MIN_TRIPS {
         return None;
@@ -297,10 +314,22 @@ pub(super) fn attempt(
     if plan.defined & sources != sources {
         return None;
     }
-    plan.block(&body[..site], caller)?;
-    plan.inline(caller, callee, call, usize::from(meta.arity), leaf)?;
-    plan.block(&body[site + 1..], caller)?;
-    let mut outputs = (plan.written | (1 << condition)) & ((1_u64 << CALLER) - 1);
+    let mut start = 0;
+    for (site, &op) in body.iter().enumerate() {
+        if op.opcode != Op::Call {
+            continue;
+        }
+        // The common target must also survive every write in the body,
+        // including intermediate assignments and the loop test below.
+        if op.lhs != call.lhs {
+            return None;
+        }
+        plan.block(&body[start..site], caller)?;
+        plan.inline(caller, callee, op, usize::from(meta.arity), leaf)?;
+        start = site + 1;
+    }
+    plan.block(&body[start..], caller)?;
+    let mut outputs = (plan.written | (1 << condition)) & CALLER_MASK;
     if outputs & (1 << function_reg) != 0 {
         return None;
     }
@@ -323,10 +352,27 @@ pub(super) fn attempt(
     if interval == 0 {
         return None;
     }
+    let skip = if cap >= 64 {
+        super::super::integer_loop::reduce_inlined_prefix(
+            registers,
+            &plan.steps[..plan.count],
+            [comparison, branch],
+            super::super::integer_loop::Entry { body: lo, header },
+            cap,
+            &mut plan.values,
+        )
+        .unwrap_or(0)
+    } else {
+        0
+    };
     let mut iterations = 0;
     while iterations < cap {
         let wanted = interval.min(cap - iterations);
-        let completed = plan.run(wanted, comparison, jump_on_true)?;
+        // Even a closed-form prefix crosses the original poll boundaries.
+        // Run the last taken trip with all Moves and Loads to recover the
+        // complete caller and callee registers before publication.
+        let proved = wanted.min(skip.saturating_sub(iterations));
+        let completed = proved + plan.run(wanted - proved, comparison, jump_on_true)?;
         if limits
             .checkpoint
             .is_some_and(crate::checkpoint::CheckpointGuard::is_cancel_pending)
@@ -360,13 +406,15 @@ pub(super) fn attempt(
             Value::Int(plan.values[CALLER + i])
         };
     }
-    // Every op writes except the branch and Call. The call adds one frame
-    // clear and one write per argument. Return writes the caller result.
+    // Each Call replaces one opcode write with one frame clear, plus one
+    // write per parameter. Each Return writes a caller result. Only the
+    // conditional jump has no corresponding write.
     Some(Batch {
         function,
         iterations,
+        calls: iterations * calls_per_trip,
         ticks: iterations * per_trip,
-        writes: iterations * (per_trip - 1 + u64::from(meta.arity)),
+        writes: iterations * (per_trip - 1 + calls_per_trip * u64::from(meta.arity)),
         dirty_end: end,
     })
 }

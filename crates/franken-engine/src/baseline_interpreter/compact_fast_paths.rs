@@ -7443,10 +7443,6 @@ impl InterpreterCore {
                     if key_str == "__proto__" {
                         break;
                     }
-                    let Some(val) = copy_fast_property_value(&self.registers.value[base + val_reg])
-                    else {
-                        break;
-                    };
                     let Some(obj) = self.heap.value.get(oid.0 as usize) else {
                         break;
                     };
@@ -7460,10 +7456,47 @@ impl InterpreterCore {
                         || obj.data_view.is_some()
                         || obj.brand() == Some(super::PROXY_TYPE_TAG)
                         || obj.properties.has_exact_only_keys()
-                        || obj.properties.contains_key(key_str)
                     {
                         break;
                     }
+                    // A second definition of an own default data property
+                    // preserves the original key position. No [[Get]] or
+                    // inherited setter is involved. Keep all descriptor,
+                    // label, exotic and overflow changes on the general path.
+                    if obj.properties.contains_key(key_str) {
+                        let Some(shape) = obj.properties.shape_descriptor() else {
+                            break;
+                        };
+                        let Some(slot) = shape.slot_of(key_str) else {
+                            break;
+                        };
+                        if from_shape_id == SHAPE_ID_UNVERIFIED
+                            || shape.id != from_shape_id
+                            || shape.is_builtin_prototype
+                            || obj.rare.is_some()
+                            || shape.flags.get(slot)
+                                != Some(&super::dense_elems::SHAPE_FLAG_DEFAULT_DATA)
+                            || self.heap.value.overwrite_plain_ordinary_slot_with_shape(
+                                oid.0 as usize,
+                                from_shape_id,
+                                slot,
+                                &self.registers.value[base + val_reg],
+                            ) != Some(true)
+                        {
+                            break;
+                        }
+                        note_remembered!(oid);
+                        // CreateDataProperty performs one label join and one
+                        // heap mutation. It has no SetProperty observation ticks.
+                        total_writes += 2;
+                        exec_ticks += 1;
+                        ip += 1;
+                        continue;
+                    }
+                    let Some(val) = copy_fast_property_value(&self.registers.value[base + val_reg])
+                    else {
+                        break;
+                    };
                     let obj_shape_eligible = (obj.properties.is_plain_empty()
                         || obj.properties.is_shaped())
                         && obj.property_attributes_is_empty()
@@ -14572,6 +14605,103 @@ mod tests {
             assert_eq!(observed.tripwire_stats(), reference.tripwire_stats());
             assert_eq!(observed.decision_records(), reference.decision_records());
         }
+    }
+
+    #[test]
+    fn fast_tarjan_repeated_own_keys_keep_order_and_replace_data_only() {
+        assert_literal_quantum_prefix(
+            "var i=0, sum=0; while(i<1000) { var o={x:i,y:i+2,x:i+1}; sum+=o.x+o.y; i++; } sum;",
+        );
+        for (src, expected) in [
+            (
+                "var i=0,n=0;while(i<90){var o={x:1,y:i,x:i+1,x:i};n+=o.x+o.y;i++;} n;",
+                8010,
+            ),
+            (
+                "var i=0,n=0;while(i<90){var o={x:i,y:2,x:'id'};n+=o.x.length;i++;} n;",
+                180,
+            ),
+            (
+                "var i=0,n=0;while(i<90){var o={x:'overflow',y:i,x:i};n+=o.x;i++;} n;",
+                4005,
+            ),
+            (
+                "var i=0,n=0;while(i<90){var o={x:i,y:i,x:'overflow'};n+=o.x.length;i++;} n;",
+                720,
+            ),
+            (
+                "var i=0,h={v:2},n=0;while(i<90){var o={x:i,y:2,x:h};n+=o.x.v;i++;} n;",
+                180,
+            ),
+        ] {
+            assert_fast_matches_tier_r(src, Value::Int(expected), 100_000);
+        }
+        assert_fast_matches_tier_r(
+            "var i=0;while(i<90){var o={z:i,y:i,z:-0,x:i};i++;}
+             Object.keys(o).join(',')==='z,y,x' && Object.is(o.z,-0);",
+            Value::Bool(true),
+            100_000,
+        );
+    }
+
+    // Execute a real lowered loop from a warm header. Requiring several
+    // allocations in a single quantum catches an early exit even if ordinary
+    // dispatch would produce identical final output.
+    fn assert_literal_quantum_prefix(source: &str) {
+        let module = lower_script(source);
+        let program = CompactTier1Program::compile(&module).unwrap();
+        let at_header = || {
+            let mut cfg = InterpreterConfig::quickjs_defaults();
+            cfg.granted_capabilities = test_capabilities();
+            // Restart each probe. A one-tick extension in the middle of
+            // a multi-tick name read could keep retrying the same opcode.
+            for budget in 256..400 {
+                cfg.instruction_budget = budget;
+                let mut core = InterpreterCore::new(cfg.clone(), "literal-quantum");
+                core.prepare_execution(&module).unwrap();
+                assert!(matches!(
+                    core.run_loop_labeled_with_compact_tier1(&module, None),
+                    Err(super::InterpreterError::BudgetExhausted { .. })
+                ));
+                if program.fast_loop_quantum_at(core.ip).is_some() {
+                    return core;
+                }
+            }
+            panic!("literal loop never reached a warm header: {source}");
+        };
+        let mut fast = at_header();
+        let mut ordinary = at_header();
+        let header = fast.ip;
+        let quantum = program.fast_loop_quantum_at(header).unwrap();
+        let live = fast.heap.value.live_len();
+        fast.config.instruction_budget =
+            fast.instructions_executed + 7 * u64::from(quantum.max_iter_cost);
+        assert!(fast.execute_hoisted_fast_tarjan_quantum(&module, &program, quantum, &mut None));
+        assert_eq!(fast.ip, header);
+        assert!(fast.heap.value.live_len() >= live + 3);
+        ordinary.config.instruction_budget = fast.instructions_executed;
+        assert!(matches!(
+            ordinary.run_loop_labeled_with_compact_tier1(&module, None),
+            Err(super::InterpreterError::BudgetExhausted { .. })
+        ));
+        assert_eq!(fast.ip, ordinary.ip);
+        assert_eq!(fast.instructions_executed, ordinary.instructions_executed);
+        assert_eq!(fast.registers.value, ordinary.registers.value);
+        assert_eq!(fast.register_labels, ordinary.register_labels);
+        assert_eq!(fast.register_dirty_end, ordinary.register_dirty_end);
+        assert_eq!(fast.seed_epoch, ordinary.seed_epoch);
+        assert!(fast.heap.value == ordinary.heap.value);
+        assert_eq!(
+            fast.heap.value.estimated_bytes(),
+            ordinary.heap.value.estimated_bytes()
+        );
+        assert_eq!(fast.estimated_memory_bytes, ordinary.estimated_memory_bytes);
+        assert_eq!(
+            fast.gc_get_remembered_set(),
+            ordinary.gc_get_remembered_set()
+        );
+        assert_eq!(fast.nondeterminism_trace, ordinary.nondeterminism_trace);
+        assert_eq!(fast.events, ordinary.events);
     }
 
     #[test]

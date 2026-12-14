@@ -222,7 +222,10 @@ fn dense_array_edge_cases_holes_accessors_neg_zero_length_and_gc_parity() {
     assert_eq!(fast.execution_value, expected);
     assert_eq!(safe.execution_value, expected);
     assert_eq!(fast.instructions_executed, safe.instructions_executed);
-    assert_eq!(fast.ir4_witness_hash, safe.ir4_witness_hash);
+    assert_eq!(
+        fast.ir4_witness.content_hash(),
+        safe.ir4_witness.content_hash()
+    );
 }
 
 #[test]
@@ -271,5 +274,8 @@ fn disc013_own_key_order_polymorphic_shapes_and_json_roundtrip_parity() {
     assert_eq!(fast.execution_value, expected);
     assert_eq!(safe.execution_value, expected);
     assert_eq!(fast.instructions_executed, safe.instructions_executed);
-    assert_eq!(fast.ir4_witness_hash, safe.ir4_witness_hash);
+    assert_eq!(
+        fast.ir4_witness.content_hash(),
+        safe.ir4_witness.content_hash()
+    );
 }

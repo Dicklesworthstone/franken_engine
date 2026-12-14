@@ -1745,6 +1745,12 @@ enum CallbackPlacement {
     Isolated,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CallbackUse {
+    General,
+    ReadOnlyComparison,
+}
+
 /// Private to this module so no guest operation can invalidate the proof
 /// between admission and the staged evaluation.
 #[derive(Clone, Copy)]
@@ -9964,7 +9970,7 @@ impl InterpreterCore {
         arguments: &[Value],
     ) -> Option<Value> {
         let window = self.public_callback_window(module, callee, receiver, arguments)?;
-        self.run_public_callback(module, callee, arguments, window)
+        self.run_public_callback(module, callee, arguments, window, CallbackUse::General)
     }
 
     fn public_callback_window(
@@ -10006,7 +10012,7 @@ impl InterpreterCore {
             arguments,
             CallbackPlacement::Isolated,
         )?;
-        self.run_public_callback(module, callee, arguments, window)
+        self.run_public_callback(module, callee, arguments, window, CallbackUse::General)
     }
 
     fn admit_callback_window(
@@ -10165,6 +10171,7 @@ impl InterpreterCore {
         callee: &Value,
         arguments: &[Value],
         window: CallbackWindow,
+        usage: CallbackUse,
     ) -> Option<Value> {
         use FastOpcode as Op;
         const MAX_STEPS: usize = 32;
@@ -10253,6 +10260,10 @@ impl InterpreterCore {
                 {
                     return None;
                 }
+                // A comparison reuses the physical window only. Read current
+                // cells on every call, and let the ordinary comparator handle
+                // writes and any result whose ToNumber can call guest code.
+                Op::StoreScoped if usage == CallbackUse::ReadOnlyComparison => return None,
                 Op::GetPropertyStatic => {
                     let key = module.constant_pool.get(op.payload as usize)?;
                     let value = self.callback_own_field(lhs(), key, &mut witness)?;
@@ -10311,6 +10322,9 @@ impl InterpreterCore {
             locals[usize::from(op.dst)] = value;
         }
         let (value, body_steps) = result?;
+        if usage == CallbackUse::ReadOnlyComparison && value.is_object_like() {
+            return None;
+        }
         let steps = body_steps + 2; // The same CallMethod and Halt as the trampoline.
         let next = self
             .instructions_executed
@@ -10478,7 +10492,13 @@ impl InterpreterCore {
         if self.estimated_memory_bytes > limit {
             return None;
         }
-        let outcome = self.run_public_callback(module, visits.callback, &arguments, window)?;
+        let outcome = self.run_public_callback(
+            module,
+            visits.callback,
+            &arguments,
+            window,
+            CallbackUse::General,
+        )?;
         visits.admitted = Some((window, limit));
         let [element, _, _] = arguments;
         Some((element, outcome))
@@ -10751,9 +10771,6 @@ impl InterpreterCore {
                         &Value::Undefined,
                         &arguments,
                     )?;
-                    if !records && !window.meta.scope_inert_leaf {
-                        return None;
-                    }
                     callbacks
                         .core
                         .preflight_inline_method_call_with_argument_label(
@@ -10776,17 +10793,20 @@ impl InterpreterCore {
                 }
                 if !records
                     && let Some(window) = window
-                    && let Some(result) = callbacks
-                        .core
-                        .run_public_callback(module, comparator, &arguments, window)
+                    && let Some(result) = callbacks.core.run_public_callback(
+                        module,
+                        comparator,
+                        &arguments,
+                        window,
+                        CallbackUse::ReadOnlyComparison,
+                    )
                 {
-                    // A scope-inert leaf over these inputs can only return
-                    // a primitive. Its Public observations are already
-                    // dominated by the inherited Public context.
+                    // A staged comparison has only Public observations and a
+                    // primitive result. All effects are committed at Return.
                     debug_assert!(scalar(&result) || matches!(result, Value::Undefined));
                     let number = Self::coerce_to_float(&result).ok_or_else(|| {
                         InterpreterError::InternalError {
-                            details: "scope-inert scalar comparator returned a non-scalar".into(),
+                            details: "read-only scalar comparator returned a non-scalar".into(),
                         }
                     })?;
                     admitted = Some(window);
@@ -15261,13 +15281,31 @@ mod tests {
 
     #[test]
     fn public_callback_comparisons_recheck_samples_and_exact_budget_after_misses() {
+        assert_comparison_budget_parity("function diff(a,b) { return b - a; } diff;", false);
+    }
+
+    #[test]
+    fn public_callback_comparisons_preserve_captured_arithmetic_at_every_exit() {
+        assert_comparison_budget_parity("let dir=-1; const diff=(a,b)=>(a-b)*dir; diff;", true);
+    }
+
+    fn assert_comparison_budget_parity(source: &str, captured: bool) {
+        use crate::baseline_interpreter::{BindingKind, ScopeBinding};
         use crate::ifc_artifacts::Label;
 
-        let module = lower_script("function diff(a,b) { return b - a; } diff;");
-        let comparator = Value::Function(1);
+        let module = lower_script(source);
+        let comparator = if captured {
+            Value::Closure(0)
+        } else {
+            Value::Function(1)
+        };
         for budget in (1..=42).chain([5118, 5119, 5120, 5121, 5122, 20_000]) {
             let make_core = || {
                 let mut core = callback_with_capture(&module, Default::default());
+                if captured {
+                    let cell = ScopeBinding::with_state(BindingKind::Let, Value::Int(-1), true);
+                    capture_binding(&mut core, &module, "dir", cell);
+                }
                 core.config.instruction_budget = budget;
                 core.active_inline_callback_context_label = Some(Label::Public);
                 let hook = budgeted_hooks();
@@ -15321,8 +15359,68 @@ mod tests {
             assert_eq!(observed.decision_records(), reference.decision_records());
             if budget == 20_000 {
                 assert_eq!(observed.tripwire_stats().unwrap().calls, 2050);
-                assert!(fast.tier_i_specialized_instructions_executed >= 2000 * 4);
+                let steps = if captured { 6 } else { 4 };
+                assert!(fast.tier_i_specialized_instructions_executed >= 2000 * steps);
             }
+        }
+    }
+
+    #[test]
+    fn public_callback_comparisons_reload_cells_and_decline_observable_effects() {
+        use crate::baseline_interpreter::{BindingKind, ScopeBinding};
+        use crate::ifc_artifacts::Label;
+        use std::cmp::Ordering;
+
+        for expression in ["(a-b)*dir", "dir=a", "dir"] {
+            let module = lower_script(&format!("let dir=1; const cmp=(a,b)=>({expression}); cmp;"));
+            let mut core = callback_with_capture(&module, Default::default());
+            core.active_inline_callback_context_label = Some(Label::Public);
+            let cell = ScopeBinding::with_state(BindingKind::Let, Value::Int(1), true);
+            capture_binding(&mut core, &module, "dir", cell.clone());
+            let comparator = Value::Closure(0);
+            let args = [Value::Int(5), Value::Int(2)];
+            core.invoke_inline_method_call_with_argument_label(
+                Some(&module),
+                comparator.clone(),
+                Value::Undefined,
+                args.to_vec(),
+                None,
+            )
+            .unwrap();
+            let window = core
+                .public_callback_window(&module, &comparator, &Value::Undefined, &args)
+                .unwrap();
+            assert!(!window.meta.scope_inert_leaf);
+            match expression {
+                "(a-b)*dir" => {
+                    let mut compare = core.sort_comparisons(Some(&module), &comparator);
+                    assert_eq!(compare(&args[0], &args[1]), Ok(Ordering::Greater));
+                    cell.state_mut().unwrap().value = Value::Int(-1);
+                    assert_eq!(compare(&args[0], &args[1]), Ok(Ordering::Less));
+                    cell.state_mut().unwrap().label = Label::Secret;
+                }
+                "dir=a" => cell.state_mut().unwrap().value = Value::Int(0),
+                _ => {
+                    let object = core.alloc_object_with_prototype(None).unwrap();
+                    cell.state_mut().unwrap().value = Value::Object(object);
+                }
+            }
+            let before = cell.snapshot_state().unwrap();
+            let steps = core.instructions_executed;
+            let epoch = core.seed_epoch;
+            assert_eq!(
+                core.run_public_callback(
+                    &module,
+                    &comparator,
+                    &args,
+                    window,
+                    super::CallbackUse::ReadOnlyComparison,
+                ),
+                None
+            );
+            assert_eq!(cell.snapshot_state().unwrap(), before);
+            assert_eq!(core.instructions_executed, steps);
+            assert_eq!(core.seed_epoch, epoch);
         }
     }
 

@@ -611,6 +611,17 @@ fn analyze_statement(
                     lexical_names.insert(binding_name.clone(), import.span);
                 }
 
+                if let Some(prev_span) = var_names.get(binding_name.as_str()) {
+                    state.push_error(
+                        StaticErrorKind::LexicalVarCollision,
+                        format!(
+                            "import '{}' collides with var declaration at line {}",
+                            binding_name, prev_span.start_line
+                        ),
+                        import.span,
+                    );
+                }
+
                 let bid = state.alloc_binding_id();
                 bindings.push(ResolvedBinding {
                     name: binding_name,
@@ -655,8 +666,14 @@ fn analyze_statement(
                         .strip_prefix("* as ")
                         .unwrap_or(canonical_head);
                     let specifier_names = extract_export_specifier_names(canonical_head);
-                    if canonical_head == "*" {
-                        // Nothing to check before linking.
+                    if canonical_head == "*"
+                        || canonical_head
+                            .strip_prefix('{')
+                            .and_then(|head| head.strip_suffix('}'))
+                            .is_some_and(|inner| inner.trim().is_empty())
+                    {
+                        // Bare stars defer names to linking. Empty lists name
+                        // no bindings, even when they request a dependency.
                     } else if specifier_names.is_empty() {
                         // Entire clause as single name (legacy or single-specifier).
                         if !state
@@ -1140,7 +1157,8 @@ fn analyze_statement(
                     );
                 }
 
-                if scope_id.depth == 0
+                if !state.in_function
+                    && scope_id.depth == 0
                     && let Some(prev_span) = state.import_bindings.get(name)
                 {
                     state.push_error(
@@ -1449,7 +1467,7 @@ fn analyze_function_like(
     let enclosing_labels = std::mem::take(&mut state.labels);
     let prev_in_block = state.in_block_scope;
     let prev_catch_param = state.catch_simple_param.take();
-    let prev_const_bindings = state.const_bindings.clone();
+    let prev_const_bindings = std::mem::take(&mut state.const_bindings);
     let prev_await_allowed = state.await_allowed;
     let prev_concise = state.in_concise_method_fn;
 
@@ -1459,7 +1477,6 @@ fn analyze_function_like(
     state.in_switch = false;
     state.in_block_scope = false;
     state.in_concise_method_fn = false;
-    state.const_bindings = BTreeSet::new();
 
     if let Some(name) = self_expr_name {
         check_reserved(state, name, span);
@@ -1674,7 +1691,10 @@ fn analyze_variable_declaration(
                 // Check collision with module-level import bindings only in the
                 // module root scope; nested functions/blocks/loops may shadow
                 // imported names with lexical declarations (ES2020 §15.2.1.1).
-                if scope_id.depth == 0
+                // Function expressions and block arrows have their own
+                // depth-zero root, including functions inside a for-await loop.
+                if !state.in_function
+                    && scope_id.depth == 0
                     && let Some(prev_span) = state.import_bindings.get(*name)
                 {
                     state.push_error(
@@ -1949,8 +1969,7 @@ fn walk_expression(state: &mut AnalyzerState, expr: &Expression, span: &SourceSp
                 }
                 crate::ast::ArrowBody::Block(block) => {
                     // Arrow block body creates a function scope context
-                    let prev_const = state.const_bindings.clone();
-                    state.const_bindings = BTreeSet::new();
+                    let prev_const = std::mem::take(&mut state.const_bindings);
                     let arrow_scope_id = state.alloc_scope_id(0);
                     let mut arrow_bindings: Vec<ResolvedBinding> = Vec::new();
                     let mut arrow_lex: BTreeMap<String, SourceSpan> = BTreeMap::new();
@@ -6954,6 +6973,79 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn module_scope_imports_do_not_leak_into_function_expressions() {
+        use crate::parser::{CanonicalEs2020Parser, Es2020Parser};
+        let prefix = "import {value, done} from './values.mjs';";
+        for statement in [
+            "(function() { const value = 2; let done = value; })();",
+            "const fn = () => { class value {} return value; };",
+            "const box = { run() { let {value, done} = {}; } };",
+            "(function*() { class done {} yield done; })();",
+            "async function run() { for await (const item of [value]) {} }",
+            "for await (const item of [value]) { if (done) break; }",
+            "export {}; export { }; export {} from './values.mjs';",
+        ] {
+            let source = format!("{prefix} {statement}");
+            let tree = CanonicalEs2020Parser
+                .parse(source.as_str(), ParseGoal::Module)
+                .unwrap();
+            let result = analyze(&tree);
+            assert!(result.passed(), "{source}: {:?}", result.errors);
+        }
+        for source in [
+            "import value from './v'; const value = 0;",
+            "class value {} import value from './v';",
+            "import value from './v'; var value;",
+            "var value; import value from './v';",
+            "import value from './v'; (() => { const value=1; let value; })();",
+            "import value from './v'; export {}; export {value}; export {value};",
+        ] {
+            let tree = CanonicalEs2020Parser
+                .parse(source, ParseGoal::Module)
+                .unwrap();
+            let result = analyze(&tree);
+            assert!(
+                result.errors.iter().any(|error| matches!(
+                    error.kind,
+                    StaticErrorKind::DuplicateBinding
+                        | StaticErrorKind::LexicalVarCollision
+                        | StaticErrorKind::DuplicateExport
+                )),
+                "{source}: {:?}",
+                result.errors
+            );
+        }
+    }
+
+    #[test]
+    fn module_scope_const_sets_are_restored_after_nested_functions() {
+        use crate::parser::{CanonicalEs2020Parser, Es2020Parser};
+        let tree = CanonicalEs2020Parser
+            .parse(
+                r#"const outer = 1;
+                   const f = function() {
+                       let outer = 0; outer = 2;
+                       const inner = 3;
+                       const g = () => { let inner = 0; inner = 4; };
+                       inner = 5;
+                   };
+                   let inner = 0; inner = 6;
+                   outer = 7;"#,
+                ParseGoal::Module,
+            )
+            .unwrap();
+        let result = analyze(&tree);
+        let assignments: Vec<_> = result
+            .errors
+            .iter()
+            .filter(|error| error.kind == StaticErrorKind::AssignmentToConst)
+            .collect();
+        assert_eq!(assignments.len(), 2, "{:?}", result.errors);
+        assert!(assignments[0].message.contains("'inner'"));
+        assert!(assignments[1].message.contains("'outer'"));
     }
 
     #[test]

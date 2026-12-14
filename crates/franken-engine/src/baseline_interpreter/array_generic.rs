@@ -509,7 +509,7 @@ impl InterpreterCore {
         item: &Value,
     ) -> Result<bool, InterpreterError> {
         let Value::Object(object_id) = item else {
-            return Ok(false);
+            return Ok(item.is_callable() || Self::has_exotic_backing_object(item));
         };
         if self
             .sparse_array_iteration_requires_generic(*object_id, BuiltinFunctionKind::ArrayConcat)
@@ -1617,30 +1617,40 @@ impl InterpreterCore {
         for (item, item_label) in items {
             let spreadable = match &item {
                 Value::Object(id) => self.generic_is_concat_spreadable(m, *id)?,
+                other if other.is_callable() || Self::has_exotic_backing_object(other) => {
+                    let key = RuntimePropertyKey::Symbol(WellKnownSymbol::IsConcatSpreadable.id());
+                    match self.get_v(module, other, &key)? {
+                        Value::Undefined => false,
+                        val => val.is_truthy(),
+                    }
+                }
                 _ => false,
             };
             self.observe_scoped_callback_result()?;
-            let Value::Object(source) = item else {
+            if !spreadable {
                 let end = Self::concat_result_end(n, 1)?;
                 self.generic_create_labeled_data_property(m, result, n, item, &item_label)?;
                 n = end;
                 continue;
-            };
-            if !spreadable {
-                let end = Self::concat_result_end(n, 1)?;
-                self.generic_create_labeled_data_property(
-                    m,
-                    result,
-                    n,
-                    Value::Object(source),
-                    &item_label,
-                )?;
-                n = end;
-                continue;
             }
-            let len = self.generic_length(m, source)?;
-            self.observe_scoped_callback_result()?;
-            n = self.generic_concat_spread_tail(module, source, result, n, 0, len, &item_label)?;
+            match item {
+                Value::Object(source) => {
+                    let len = self.generic_length(m, source)?;
+                    self.observe_scoped_callback_result()?;
+                    n = self.generic_concat_spread_tail(
+                        module,
+                        source,
+                        result,
+                        n,
+                        0,
+                        len,
+                        &item_label,
+                    )?;
+                }
+                other => {
+                    n = self.generic_concat_spread_value(module, &other, result, n, &item_label)?;
+                }
+            }
         }
         self.generic_species_set_length(m, result, n)?;
         Ok(Value::Object(result))
@@ -1682,6 +1692,67 @@ impl InterpreterCore {
                     element,
                     &combined,
                 )?;
+            }
+        }
+        Ok(end)
+    }
+
+    /// Spread a callable or exotic object-like value whose `@@isConcatSpreadable`
+    /// evaluated truthy (ES2020 22.1.3.1 step 5.c).
+    fn generic_concat_spread_value(
+        &mut self,
+        module: &Ir3Module,
+        source: &Value,
+        result: ObjectId,
+        n: u64,
+        item_label: &Label,
+    ) -> Result<u64, InterpreterError> {
+        let m = Some(module);
+        if item_label != &Label::Public {
+            let joined = self
+                .pending_hostcall_result_label
+                .as_ref()
+                .unwrap_or(&Label::Public)
+                .join(item_label);
+            self.replace_pending_hostcall_result_label(Some(joined))?;
+        }
+        let len_val = self.get_v(module, source, &Self::generic_length_key())?;
+        self.observe_scoped_callback_result()?;
+        let len = self
+            .generic_to_integer(m, len_val)?
+            .clamp(0.0, MAX_SAFE_LENGTH as f64) as u64;
+        self.observe_scoped_callback_result()?;
+        let end = Self::concat_result_end(n, len)?;
+        for k in 0..len {
+            self.json_charge_work()?;
+            let key = Self::generic_index_key(k);
+            let present = if source.is_callable() {
+                self.function_has_property(module, source, &key)?
+            } else {
+                self.exotic_has_property(module, source, &key)?
+            };
+            self.observe_scoped_callback_result()?;
+            if present {
+                let prior_pending = self.take_pending_hostcall_result_label();
+                let element = self.get_v(module, source, &key)?;
+                let observed = self
+                    .pending_hostcall_result_label
+                    .as_ref()
+                    .cloned()
+                    .unwrap_or(Label::Public);
+                if observed != Label::Public {
+                    self.json_observe_label(observed.clone())?;
+                }
+                let context = self.json_parse_context_label()?;
+                let combined = observed.join(&context).join(item_label);
+                let merged_pending = match prior_pending {
+                    Some(prev) => prev.join(&combined),
+                    None => combined.clone(),
+                };
+                if merged_pending != Label::Public {
+                    self.replace_pending_hostcall_result_label(Some(merged_pending))?;
+                }
+                self.generic_create_labeled_data_property(m, result, n + k, element, &combined)?;
             }
         }
         Ok(end)

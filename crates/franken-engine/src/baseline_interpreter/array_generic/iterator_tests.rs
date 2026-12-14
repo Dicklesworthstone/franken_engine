@@ -277,3 +277,48 @@ fn iterator_memory_admission_is_not_bypassed_by_lazy_creation() {
         "refused state must not be published"
     );
 }
+
+#[test]
+fn concat_spreads_functions_with_is_concat_spreadable() {
+    let source = r#"
+        var fn = function(a, b, c) {};
+        var c0 = [].concat(fn).length === 1 && [].concat(fn)[0] === fn;
+        fn[Symbol.isConcatSpreadable] = true;
+        fn[0] = 1; fn[1] = 2; fn[2] = 3;
+        var c1 = [].concat(fn).join(',');
+        Function.prototype[Symbol.isConcatSpreadable] = true;
+        var c2Arr = [].concat(function(a, b, c) {});
+        var c2 = c2Arr.length + ':' + (0 in c2Arr) + ':' + (2 in c2Arr);
+        Function.prototype[0] = 10;
+        Function.prototype[1] = 20;
+        Function.prototype[2] = 30;
+        var c3 = [].concat(function(a, b, c) {}).join(',');
+        delete Function.prototype[Symbol.isConcatSpreadable];
+        delete Function.prototype[0];
+        delete Function.prototype[1];
+        delete Function.prototype[2];
+        [c0, c1, c2, c3].join('|');
+    "#;
+    let tree = CanonicalEs2020Parser
+        .parse_with_options(
+            ParserSource {
+                label: "concat-spreadable-fn.js".into(),
+                text: source.into(),
+            },
+            ParseGoal::Script,
+            &ParserOptions::default(),
+        )
+        .expect("parse");
+    let module = lower_ir0_to_ir3(
+        &Ir0Module::from_syntax_tree(tree, "concat-spreadable-fn.js"),
+        &LoweringContext::new("concat-trace", "concat-decision", "concat-policy"),
+    )
+    .expect("lower")
+    .ir3;
+    let mut interp = core(false);
+    let result = interp.execute(&module).expect("execute");
+    assert_eq!(
+        result.value,
+        Value::str("true|1,2,3|3:false:false|10,20,30")
+    );
+}

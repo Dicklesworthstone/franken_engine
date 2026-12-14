@@ -886,7 +886,7 @@ impl InterpreterCore {
                 max: MAX_PROTOTYPE_CHAIN_DEPTH as usize,
             });
         }
-        let key = RuntimePropertyKey::String(name.clone());
+        let key = RuntimePropertyKey::String(name);
         if matches!(value, Value::Undefined) {
             // InternalizeJSONProperty ignores a false [[Delete]] result.
             self.proxy_aware_delete_runtime_property(module, object, &key, 0)?;
@@ -894,50 +894,30 @@ impl InterpreterCore {
             self.json_observe_label(observed)?;
             return Ok(());
         }
-        if let Some((target, handler)) = self.active_proxy_record(object)? {
-            // CreateDataProperty is [[DefineOwnProperty]], not [[Set]]. Never
-            // invoke an inherited setter when replacing a revived value.
-            let trap = self.proxy_trap_value(module, &handler, "defineProperty")?;
-            let observed = self.json_parse_context_label()?;
-            self.json_observe_label(observed)?;
-            if let Some(trap) = trap {
-                let descriptor = self.alloc_object_with_properties(&[
-                    ("value", value),
-                    ("writable", Value::Bool(true)),
-                    ("enumerable", Value::Bool(true)),
-                    ("configurable", Value::Bool(true)),
-                ])?;
-                let context = self.json_parse_context_label()?;
-                let (_, label) = self.invoke_inline_method_call_with_argument_label(
-                    module,
-                    trap,
-                    handler,
-                    vec![
-                        self.proxy_trap_target(object, target),
-                        key.value(),
-                        Value::Object(descriptor),
-                    ],
-                    Some(context),
-                )?;
-                self.json_observe_label(label)?;
-                return Ok(());
-            }
-            return self.json_apply_revived_property(module, target, name, value, depth + 1);
-        }
-        if self.heap[object.0 as usize].is_frozen
-            || (!self.heap[object.0 as usize].extensible()
-                && !self.heap[object.0 as usize]
-                    .properties
-                    .contains_exact_key(&name))
-        {
-            // Likewise, a refused CreateDataProperty must not become a throw.
-            return Ok(());
-        }
-        let index = name.as_str().and_then(Self::canonical_array_index_key);
-        self.json_store_parsed_property(object, name, value)?;
-        if let Some(index) = index {
-            self.maintain_array_index_assignment(object, index)?;
-        }
+        // ES2020 24.5.1.1 InternalizeJSONProperty -> CreateDataProperty(val, P, newElement):
+        // validate and apply [[DefineOwnProperty]] with { value, writable: true,
+        // enumerable: true, configurable: true }, silently ignoring a false result
+        // (e.g. non-configurable or non-extensible own properties) while propagating
+        // Proxy trap/invariant TypeErrors and resource failures.
+        let context = self.json_parse_context_label()?;
+        let label_bytes = Self::estimate_label_bytes(&context);
+        self.json_reserve_temporary(label_bytes)?;
+        let fields = PropertyDescriptorFields {
+            value: Some(value),
+            writable: Some(true),
+            enumerable: Some(true),
+            configurable: Some(true),
+            get: None,
+            set: None,
+        };
+        let outcome = self.proxy_aware_define_own_property_with_label(
+            module, object, key, fields, &context, depth,
+        );
+        drop(context);
+        self.json_release_temporary(label_bytes);
+        let _defined = outcome?;
+        let observed = self.json_parse_context_label()?;
+        self.json_observe_label(observed)?;
         Ok(())
     }
 }
@@ -1812,6 +1792,66 @@ mod tests {
         assert_eq!(
             core.estimated_memory_bytes(),
             core.recompute_estimated_memory_bytes()
+        );
+    }
+
+    #[test]
+    fn reviver_create_data_property_respects_non_configurable_and_accessor_descriptors() {
+        assert_eq!(
+            execute_reviver_source(
+                r#"
+                var arr = JSON.parse('[1, 2]', function(key, value) {
+                  if (key === '0') Object.defineProperty(this, '1', { configurable: false });
+                  if (key === '1') return 22;
+                  return value;
+                });
+                var obj = JSON.parse('{"a": 1, "b": 2, "c": 3, "d": 4}', function(key, value) {
+                  if (key === 'a') {
+                    Object.defineProperty(this, 'b', { configurable: false });
+                    Object.defineProperty(this, 'c', {
+                      get: function() { return 30; },
+                      enumerable: true,
+                      configurable: true
+                    });
+                    Object.defineProperty(this, 'd', {
+                      get: function() { return 40; },
+                      enumerable: true,
+                      configurable: false
+                    });
+                  }
+                  if (key === 'b') return 22;
+                  if (key === 'c') return 33;
+                  if (key === 'd') return 44;
+                  return value;
+                });
+                var dC = Object.getOwnPropertyDescriptor(obj, 'c');
+                var dD = Object.getOwnPropertyDescriptor(obj, 'd');
+                var proxyErr = 'none';
+                try {
+                  JSON.parse('{"a": 1, "b": 2}', function(key, value) {
+                    if (key === 'a') {
+                      var target = {};
+                      Object.defineProperty(target, 'p', { value: 7, enumerable: true, configurable: false });
+                      this.b = new Proxy(target, {
+                        defineProperty: function() { return true; }
+                      });
+                    }
+                    if (key === 'p') return 99;
+                    return value;
+                  });
+                } catch (e) {
+                  proxyErr = e.name;
+                }
+                [
+                  arr[0], arr[1],
+                  obj.a, obj.b,
+                  obj.c, dC.writable, dC.enumerable, dC.configurable, typeof dC.get,
+                  obj.d, typeof dD.get, dD.configurable,
+                  proxyErr
+                ].join('|');
+                "#,
+            ),
+            Value::str("1|2|1|2|33|true|true|true|undefined|40|function|false|TypeError")
         );
     }
 }

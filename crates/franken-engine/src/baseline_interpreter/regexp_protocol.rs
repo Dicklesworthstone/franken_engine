@@ -771,8 +771,10 @@ impl InterpreterCore {
                 self.protocol_to_string_observed(module, value, observed)?
                     .code_units_vec()
             } else {
-                // ToObject(namedCaptures): null is a TypeError; a primitive
-                // reads its prototype's properties, as its wrapper would.
+                // ES2020 21.2.5.8 step 14.l.i.1: ToObject(namedCaptures):
+                // null is a TypeError; primitives box into their wrapper object
+                // so string own properties (`length`, indices) and strict-mode
+                // prototype getters observe an object receiver.
                 let named = match named_captures {
                     Value::Undefined => None,
                     Value::Null => {
@@ -780,6 +782,9 @@ impl InterpreterCore {
                             expected: "object or undefined exec result groups".to_string(),
                             got: "null".to_string(),
                         });
+                    }
+                    other if !other.is_object_like() => {
+                        Some(Value::Object(self.alloc_primitive_wrapper(other)?))
                     }
                     other => Some(other),
                 };
@@ -1250,5 +1255,62 @@ impl InterpreterCore {
         Ok(Value::Object(
             self.alloc_protocol_array_with_label(&parts, observed)?,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast::ParseGoal;
+    use crate::capability::RuntimeCapability;
+    use crate::ir_contract::Ir0Module;
+    use crate::lowering_pipeline::{LoweringContext, lower_ir0_to_ir3};
+    use crate::parser::{CanonicalEs2020Parser, ParserOptions, ParserSource};
+
+    #[test]
+    fn symbol_replace_boxes_primitive_groups_via_to_object() {
+        let source = r#"
+            var r = /./;
+            r.exec = function() { return { length: 1, 0: 'b', index: 1, groups: '123' }; };
+            var t1 = r[Symbol.replace]('ab', '[$<length>]');
+            Object.defineProperty(Number.prototype, 'kind', {
+                configurable: true,
+                get: function() { 'use strict'; return typeof this; }
+            });
+            r.exec = function() { return { length: 1, 0: 'b', index: 1, groups: 42 }; };
+            var t2 = r[Symbol.replace]('ab', '[$<kind>]');
+            delete Number.prototype.kind;
+            var t3 = 'no-throw';
+            r.exec = function() { return { length: 1, 0: 'b', index: 1, groups: null }; };
+            try { r[Symbol.replace]('ab', '[$<x>]'); } catch (e) { t3 = e.name; }
+            [t1, t2, t3].join('|');
+        "#;
+        let tree = CanonicalEs2020Parser
+            .parse_with_options(
+                ParserSource {
+                    label: "regexp-replace-groups.js".into(),
+                    text: source.into(),
+                },
+                ParseGoal::Script,
+                &ParserOptions::default(),
+            )
+            .expect("parse");
+        let module = lower_ir0_to_ir3(
+            &Ir0Module::from_syntax_tree(tree, "regexp-replace-groups.js"),
+            &LoweringContext::new("regexp-trace", "regexp-decision", "regexp-policy"),
+        )
+        .expect("lower")
+        .ir3;
+        let mut config = InterpreterConfig::quickjs_defaults();
+        config.granted_capabilities = [
+            RuntimeCapability::VmDispatch,
+            RuntimeCapability::HeapAllocate,
+            RuntimeCapability::Builtin,
+        ]
+        .into_iter()
+        .collect();
+        let mut interp = InterpreterCore::new(config, "regexp-replace-groups");
+        let result = interp.execute(&module).expect("execute");
+        assert_eq!(result.value, Value::str("a[3]|a[object]|TypeError"));
     }
 }

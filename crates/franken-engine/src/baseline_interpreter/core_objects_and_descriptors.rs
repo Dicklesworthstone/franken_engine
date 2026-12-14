@@ -1080,6 +1080,34 @@ impl InterpreterCore {
         }
         // A canonical prototype's virtual property is the current one.
         self.materialize_virtual_own_property(obj_id, &key)?;
+        // ES2020 9.4.3.2 String Exotic Object [[DefineOwnProperty]]:
+        // Code-unit indices (< utf16_len) and `length` are non-configurable,
+        // non-writable own data properties. Validate compatibility against the
+        // exotic descriptor without writing over the string wrapper.
+        if let Some(string_desc) = self
+            .heap
+            .get(obj_id.0 as usize)
+            .and_then(|object| match object.primitive_value() {
+                Some(Value::Str(text)) => Self::string_own_property_descriptor_fields(text, &key),
+                _ => None,
+            })
+        {
+            // SameValue against the boxed string's code-unit or length reveals
+            // the wrapper's contents through the boolean result (or TypeError).
+            self.reflect_observe_selected_property(obj_id, &key)?;
+            let current_value = string_desc.value.as_ref().unwrap_or(&Value::Undefined);
+            let current_enumerable = string_desc.enumerable.unwrap_or(false);
+            return Ok(descriptor.configurable != Some(true)
+                && descriptor
+                    .enumerable
+                    .is_none_or(|enumerable| enumerable == current_enumerable)
+                && !descriptor.is_accessor()
+                && descriptor.writable != Some(true)
+                && descriptor
+                    .value
+                    .as_ref()
+                    .is_none_or(|value| Self::same_value(value, current_value)));
+        }
         let object = self
             .heap
             .get(obj_id.0 as usize)

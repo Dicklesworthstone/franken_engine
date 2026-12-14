@@ -1044,3 +1044,44 @@ fn descriptor_entry_points_preserve_omitted_keys_and_conversion_order() {
         "7|7|TypeError|TypeError|TypeError|TypeError|key"
     );
 }
+
+/// ES2020 9.4.3.2 String exotic object [[DefineOwnProperty]] — directly and
+/// forwarded through chained trapless Proxies (matches Test262
+/// `built-ins/Proxy/defineProperty/trap-is-missing-target-is-proxy.js` and
+/// Node v26.3.0).
+#[test]
+fn string_exotic_define_own_property_direct_and_through_nested_proxies() {
+    let source = r#"
+        function attempt(f) { try { return String(f()); } catch (e) { return e.name; } }
+        const s = new String('str');
+        const p1 = new Proxy(s, {});
+        const p2 = new Proxy(p1, {});
+        const out = [
+            // Out-of-bounds index still defines an ordinary property.
+            Reflect.defineProperty(p2, '4', { value: 4 }),
+            s[4],
+            // In-bounds index is non-writable, enumerable, non-configurable.
+            attempt(() => Object.defineProperty(p2, '0', { value: 'x' })),
+            attempt(() => Object.defineProperty(s, '0', { value: 'x' })),
+            Reflect.defineProperty(p2, '0', { value: 's', writable: false, enumerable: true, configurable: false }),
+            Reflect.defineProperty(p2, '0', {}),
+            Reflect.defineProperty(p2, '0', { enumerable: false }),
+            Reflect.defineProperty(p2, '0', { configurable: true }),
+            Reflect.defineProperty(p2, '0', { writable: true }),
+            Reflect.defineProperty(p2, '0', { get() { return 's'; } }),
+            // `length` is non-writable, non-enumerable, non-configurable.
+            attempt(() => Object.defineProperty(p2, 'length', { value: 5 })),
+            Reflect.defineProperty(p2, 'length', { value: 3, writable: false, enumerable: false, configurable: false }),
+            Reflect.defineProperty(p2, 'length', { enumerable: true }),
+            // Non-extensible target rejects new keys while still accepting compatible index redefinitions.
+            (Object.preventExtensions(s), Reflect.defineProperty(p2, 'foo', { value: 5 })),
+            Reflect.defineProperty(p2, '1', { value: 't' }),
+            s[0] + s[1] + s[2],
+        ];
+        out.join('|');
+    "#;
+    assert_eq!(
+        eval(source),
+        "true|4|TypeError|TypeError|true|true|false|false|false|false|TypeError|true|false|false|true|str"
+    );
+}

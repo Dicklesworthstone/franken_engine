@@ -9537,6 +9537,24 @@ impl InterpreterCore {
         value: Value,
         label: &Label,
     ) -> Result<bool, InterpreterError> {
+        if let Some(value) = self.try_append_packed_data_property(id, index, value, label)? {
+            self.create_labeled_data_property_or_throw(id, index.to_string(), value, label)?;
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// Append one ordinary data property without formatting an index. The
+    /// caller owns the length update, any iteration effects and the register
+    /// label. Return the original value untouched for the caller's slow path.
+    #[inline]
+    pub(super) fn try_append_packed_data_property(
+        &mut self,
+        id: ObjectId,
+        index: usize,
+        value: Value,
+        label: &Label,
+    ) -> Result<Option<Value>, InterpreterError> {
         let slot = id.0 as usize;
         if label == &Label::Public
             && Self::static_register_value(&value)
@@ -9569,10 +9587,9 @@ impl InterpreterCore {
                 debug_assert!(previous.is_none());
             });
             self.gc_write_barrier(id);
-            return Ok(true);
+            return Ok(None);
         }
-        self.create_labeled_data_property_or_throw(id, index.to_string(), value, label)?;
-        Ok(false)
+        Ok(Some(value))
     }
 
     /// Borrow the first owning string property's label with the same shadowing

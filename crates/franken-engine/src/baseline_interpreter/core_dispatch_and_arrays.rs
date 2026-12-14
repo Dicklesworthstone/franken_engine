@@ -17064,20 +17064,30 @@ impl InterpreterCore {
                             && self.array_cache_matches_visible_length(arr_id, next_idx as usize)
                             && !matches!(elem_val, Value::Accessor { .. })
                             && element_label == Label::Public;
-                        let element_key =
-                            RuntimePropertyKey::String(JsString::from(next_idx.to_string()));
-                        let previous_label =
-                            self.own_stored_runtime_property_label(arr_id, &element_key);
-                        self.set_own_runtime_property_label(arr_id, &element_key, &element_label)?;
-                        if let Err(error) =
-                            self.set_object_property(arr_id, next_idx.to_string(), elem_val)
-                        {
+                        if let Some(elem_val) = self.try_append_packed_data_property(
+                            arr_id,
+                            next_idx as usize,
+                            elem_val,
+                            &element_label,
+                        )? {
+                            let name = next_idx.to_string();
+                            let element_key =
+                                RuntimePropertyKey::String(JsString::from(name.as_str()));
+                            let previous_label =
+                                self.own_stored_runtime_property_label(arr_id, &element_key);
                             self.set_own_runtime_property_label(
                                 arr_id,
                                 &element_key,
-                                &previous_label,
+                                &element_label,
                             )?;
-                            return Err(error);
+                            if let Err(error) = self.set_object_property(arr_id, name, elem_val) {
+                                self.set_own_runtime_property_label(
+                                    arr_id,
+                                    &element_key,
+                                    &previous_label,
+                                )?;
+                                return Err(error);
+                            }
                         }
                         self.set_object_property(
                             arr_id,

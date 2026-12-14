@@ -7727,7 +7727,16 @@ impl InterpreterCore {
             });
         }
         self.instructions_executed += 1;
-        self.set_object_property(array_id, next_index.to_string(), value)?;
+        // The enclosing transaction accumulates source and iterator labels
+        // on the target register. Only the element payload is written here.
+        if let Some(value) = self.try_append_packed_data_property(
+            array_id,
+            *next_index as usize,
+            value,
+            &Label::Public,
+        )? {
+            self.set_object_property(array_id, next_index.to_string(), value)?;
+        }
         *next_index += 1;
         Ok(())
     }

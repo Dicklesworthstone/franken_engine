@@ -14502,6 +14502,100 @@ fn ordinary_ir_label_commits_are_exact_and_atomic_bd_8hv4e() {
 }
 
 #[test]
+fn spread_packed_appends_match_named_writes_at_each_memory_boundary() {
+    let make = || {
+        let mut core = test_interpreter();
+        let id = core.alloc_array_from_values(&[Value::Int(42)]).unwrap();
+        core.gc_clear_remembered_set();
+        (core, id)
+    };
+    for (value, delta) in [(Value::Int(7), 4), (Value::Float((-0.0).into()), 12)] {
+        for spare in [delta - 1, delta] {
+            let (mut fast, id) = make();
+            let (mut ordinary, other) = make();
+            assert_eq!(id, other);
+            let before = fast.estimated_memory_bytes();
+            fast.config.max_total_memory_bytes = before + spare;
+            ordinary.config.max_total_memory_bytes = before + spare;
+            let mut next = 1;
+            let result = fast.append_spread_array_element(id, &mut next, value.clone());
+            assert_eq!(
+                result,
+                ordinary.set_object_property(other, "1".into(), value.clone())
+            );
+            let accepted = spare == delta;
+            assert_eq!(result.is_ok(), accepted);
+            assert_eq!(next, if accepted { 2 } else { 1 });
+            assert_eq!(fast.instructions_executed, 1);
+            assert_eq!(fast.gc_is_remembered(id), accepted);
+            assert_eq!(fast.seed_epoch, ordinary.seed_epoch);
+            assert_eq!(fast.heap[id.0 as usize], ordinary.heap[other.0 as usize]);
+            assert_eq!(fast.array_like_length(id), Ok(1));
+            assert_eq!(
+                fast.estimated_memory_bytes(),
+                before + if accepted { delta } else { 0 }
+            );
+            assert_eq!(
+                fast.estimated_memory_bytes(),
+                fast.recompute_estimated_memory_bytes()
+            );
+        }
+    }
+
+    let (mut core, id) = make();
+    core.config.instruction_budget = 0;
+    let mut next = 1;
+    let before = core.estimated_memory_bytes();
+    assert!(matches!(
+        core.append_spread_array_element(id, &mut next, Value::Int(2)),
+        Err(InterpreterError::BudgetExhausted { .. })
+    ));
+    assert_eq!(next, 1);
+    assert_eq!(core.instructions_executed, 0);
+    assert_eq!(core.estimated_memory_bytes(), before);
+    assert!(!core.gc_is_remembered(id));
+}
+
+#[test]
+fn array_push_keeps_secret_labels_and_distinguishes_holes_from_undefined() {
+    let module = test_module_with_functions(
+        vec![
+            Ir3Instruction::ArrayPush {
+                array: 0,
+                element: 1,
+            },
+            Ir3Instruction::Halt,
+        ],
+        Vec::new(),
+    );
+    for length in [0usize, 3] {
+        for label in [Label::Public, Label::Secret] {
+            let mut core = test_interpreter();
+            let id = core.alloc_array_with_length(length as u64).unwrap();
+            core.write_reg_with_label(0, Value::Object(id), Label::Public)
+                .unwrap();
+            core.write_reg_with_label(1, Value::Undefined, label.clone())
+                .unwrap();
+            assert_eq!(core.run_loop(&module), Err(InterpreterError::Halted));
+            assert_eq!(core.array_like_length(id), Ok(length + 1));
+            let properties = &core.heap[id.0 as usize].properties;
+            for index in 0..length {
+                assert!(!properties.contains_key(&index.to_string()));
+            }
+            assert_eq!(
+                properties.get_index_value(length as u32),
+                Some(Value::Undefined)
+            );
+            assert_eq!(core.own_property_label(id, &length.to_string()), label);
+            assert_eq!(
+                core.estimated_memory_bytes(),
+                core.recompute_estimated_memory_bytes()
+            );
+        }
+    }
+}
+
+#[test]
 fn spread_direct_sources_are_failure_atomic_at_exact_ceiling_bd_kvq09() {
     #[derive(Clone, Copy, Debug)]
     enum SourceKind {

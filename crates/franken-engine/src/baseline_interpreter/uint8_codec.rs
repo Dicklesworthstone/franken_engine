@@ -25,9 +25,816 @@ pub(super) fn lower_hex(bytes: &[u8]) -> Result<JsString, InterpreterError> {
     Ok(JsString::from_well_formed_ascii(text))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FinalChunk {
+    Loose,
+    Strict,
+    StopBeforePartial,
+}
+
+#[derive(Clone, Copy)]
+enum Decoder {
+    Hex,
+    Base64 { url: bool, last: FinalChunk },
+}
+
+/// Only complete chunks count towards the progress returned to JavaScript.
+/// A syntax error retains its valid prefix for the in-place methods.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Prefix {
+    read: usize,
+    written: usize,
+    invalid: bool,
+}
+
+impl Prefix {
+    fn invalid(self) -> Self {
+        Self {
+            invalid: true,
+            ..self
+        }
+    }
+}
+
+const BAD: u8 = 255;
+const fn alphabet(digits: &[u8]) -> [u8; 256] {
+    let mut table = [BAD; 256];
+    let mut i = 0;
+    while i < digits.len() {
+        table[digits[i] as usize] = i as u8;
+        i += 1;
+    }
+    table
+}
+
+const STANDARD: [u8; 256] =
+    alphabet(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/");
+const URL_SAFE: [u8; 256] =
+    alphabet(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_");
+const HEX: [u8; 256] = {
+    let mut table = alphabet(b"0123456789abcdef");
+    let mut i = 0;
+    while i < 6 {
+        table[b'A' as usize + i] = 10 + i as u8;
+        i += 1;
+    }
+    table
+};
+
+/// All valid input is ASCII. Use a single invalid marker for a non-ASCII
+/// code unit, including an unpaired surrogate, without flattening ropes.
+fn units(text: &JsString) -> impl Iterator<Item = u8> + '_ {
+    text.encode_utf16().map(|u| u8::try_from(u).unwrap_or(BAD))
+}
+
+impl Decoder {
+    fn table(self) -> &'static [u8; 256] {
+        match self {
+            Self::Hex => &HEX,
+            Self::Base64 { url: true, .. } => &URL_SAFE,
+            Self::Base64 { url: false, .. } => &STANDARD,
+        }
+    }
+
+    fn prefix(
+        self,
+        core: &mut InterpreterCore,
+        text: &JsString,
+        limit: usize,
+    ) -> Result<Prefix, InterpreterError> {
+        let length = text.utf16_len();
+        if matches!(self, Self::Hex) && !length.is_multiple_of(2) {
+            return Ok(Prefix::default().invalid());
+        }
+        if limit == 0 {
+            return Ok(Prefix::default());
+        }
+        if text.is_ascii() && text.concat_parts().nodes == 0 {
+            self.scan(core, text.bytes(), length, limit)
+        } else {
+            self.scan(core, units(text), length, limit)
+        }
+    }
+
+    /// Validate and measure exactly the prefix that can be consumed. No
+    /// allocation depends on a skipped suffix or on the amount of whitespace.
+    fn scan(
+        self,
+        core: &mut InterpreterCore,
+        input: impl Iterator<Item = u8>,
+        length: usize,
+        limit: usize,
+    ) -> Result<Prefix, InterpreterError> {
+        let mut result = Prefix::default();
+        let Self::Base64 { last, .. } = self else {
+            for (i, b) in input.take(limit.saturating_mul(2)).enumerate() {
+                if i.is_multiple_of(64) {
+                    core.json_charge_work()?;
+                }
+                if HEX[usize::from(b)] == BAD {
+                    return Ok(result.invalid());
+                }
+                if i % 2 == 1 {
+                    result.read = i + 1;
+                    result.written += 1;
+                }
+            }
+            return Ok(result);
+        };
+        let table = self.table();
+        let mut count = 0;
+        let mut padding = 0;
+        let mut tail = 0;
+        for (i, b) in input.enumerate() {
+            if i.is_multiple_of(64) {
+                core.json_charge_work()?;
+            }
+            if b.is_ascii_whitespace() {
+                continue;
+            }
+            if b == b'=' {
+                if count < 2 || count + padding >= 4 {
+                    return Ok(result.invalid());
+                }
+                padding += 1;
+                continue;
+            }
+            tail = table[usize::from(b)];
+            if padding != 0 || tail == BAD {
+                return Ok(result.invalid());
+            }
+            // Validate this digit before deciding that a short destination
+            // cannot fit the chunk. A full destination already returned.
+            if count >= 2 && limit - result.written == count - 1 {
+                return Ok(result);
+            }
+            count += 1;
+            if count == 4 {
+                result.read = i + 1;
+                result.written += 3;
+                if result.written == limit {
+                    return Ok(result);
+                }
+                count = 0;
+            }
+        }
+        if count > 0 {
+            if count + padding < 4 {
+                if last == FinalChunk::StopBeforePartial {
+                    return Ok(result);
+                }
+                if last == FinalChunk::Strict || count == 1 || padding != 0 {
+                    return Ok(result.invalid());
+                }
+            }
+            if last == FinalChunk::Strict && tail & (if count == 2 { 15 } else { 3 }) != 0 {
+                return Ok(result.invalid());
+            }
+            result.written += count - 1;
+        }
+        result.read = length;
+        Ok(result)
+    }
+
+    /// Between validation and publication the immutable input cannot
+    /// change, and there is no further callback. Common full base64 chunks
+    /// can go straight to the library decoder in one borrowed slice.
+    fn write(
+        self,
+        text: &JsString,
+        read: usize,
+        output: &mut [u8],
+    ) -> Result<(), InterpreterError> {
+        if text.is_ascii() && text.concat_parts().nodes == 0 {
+            let prefix = &text.as_bytes()[..read];
+            if let Self::Base64 { url, .. } = self
+                && read.is_multiple_of(4)
+                && read / 4 * 3 == output.len()
+            {
+                use base64::{Engine as _, engine::general_purpose};
+                let engine = if url {
+                    &general_purpose::URL_SAFE
+                } else {
+                    &general_purpose::STANDARD
+                };
+                return match engine.decode_slice(prefix, output) {
+                    Ok(written) if written == output.len() => Ok(()),
+                    _ => Err(invalid_prefix()),
+                };
+            }
+            self.write_units(prefix.iter().copied(), output)
+        } else {
+            self.write_units(units(text).take(read), output)
+        }
+    }
+
+    fn write_units(
+        self,
+        input: impl Iterator<Item = u8>,
+        output: &mut [u8],
+    ) -> Result<(), InterpreterError> {
+        let mut dest = output.iter_mut();
+        match self {
+            Self::Hex => {
+                let mut src = input.map(|b| HEX[usize::from(b)]);
+                for byte in dest {
+                    let high = src.next().ok_or_else(invalid_prefix)?;
+                    let low = src.next().ok_or_else(invalid_prefix)?;
+                    *byte = (high << 4) | low;
+                }
+            }
+            Self::Base64 { .. } => {
+                let table = self.table();
+                let mut carry = 0u16;
+                let mut bits = 0;
+                for b in input {
+                    let value = table[usize::from(b)];
+                    if value == BAD {
+                        // Only whitespace and padding survive validation.
+                        continue;
+                    }
+                    carry = (carry << 6) | u16::from(value);
+                    bits += 6;
+                    if bits >= 8 {
+                        bits -= 8;
+                        *dest.next().ok_or_else(invalid_prefix)? = (carry >> bits) as u8;
+                    }
+                }
+                if dest.next().is_some() {
+                    return Err(invalid_prefix());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn invalid_prefix() -> InterpreterError {
+    InterpreterError::InternalError {
+        details: "inconsistent validated Uint8Array prefix".to_string(),
+    }
+}
+
+fn wrong_type(expected: &str, value: &Value) -> InterpreterError {
+    InterpreterError::TypeError {
+        expected: expected.to_string(),
+        got: value.type_name().to_string(),
+    }
+}
+
+impl InterpreterCore {
+    pub(super) fn uint8_codec(
+        &mut self,
+        module: &Ir3Module,
+        builtin: &BuiltinFunction,
+        args: RegRange,
+        receiver: Option<Value>,
+        receiver_register: Option<u32>,
+    ) -> Result<Value, InterpreterError> {
+        let end =
+            args.start
+                .checked_add(args.count)
+                .ok_or(InterpreterError::RegisterOutOfBounds {
+                    register: args.start,
+                    max: self.config.max_registers,
+                })?;
+        let observation =
+            self.begin_property_observation(receiver_register.into_iter().chain(args.start..end))?;
+        let result =
+            self.uint8_codec_inner(module, builtin, args, receiver.unwrap_or(Value::Undefined));
+        self.finish_property_read_observation(observation, result)
+    }
+
+    fn uint8_option(
+        &mut self,
+        module: &Ir3Module,
+        options: &Value,
+        key: &str,
+    ) -> Result<Value, InterpreterError> {
+        if matches!(options, Value::Undefined) {
+            return Ok(Value::Undefined);
+        }
+        self.json_charge_work()?;
+        let value = self.get_v(module, options, &RuntimePropertyKey::String(key.into()))?;
+        self.observe_scoped_callback_result()?;
+        Ok(value)
+    }
+
+    fn uint8_codec_inner(
+        &mut self,
+        module: &Ir3Module,
+        builtin: &BuiltinFunction,
+        args: RegRange,
+        receiver: Value,
+    ) -> Result<Value, InterpreterError> {
+        use BuiltinFunctionKind as K;
+        self.json_charge_work()?;
+        let encode = matches!(builtin.kind, K::Uint8ToBase64 | K::Uint8ToHex);
+        let fresh = matches!(builtin.kind, K::Uint8FromBase64 | K::Uint8FromHex);
+        // Validate the brand before observing the input or options. The
+        // view's bounds, on the other hand, are checked after all getters.
+        if !fresh {
+            let Value::Object(id) = receiver else {
+                return Err(wrong_type("a Uint8Array receiver", &receiver));
+            };
+            if !self
+                .typed_array_view_for_object(id)?
+                .is_some_and(|view| view.kind == TypedArrayKind::Uint8)
+            {
+                return Err(wrong_type("a Uint8Array receiver", &receiver));
+            }
+            self.observe_binary_source_object(id)?;
+        }
+        let text = if encode {
+            None
+        } else {
+            let value = self.arg_or_undefined(args, 0)?;
+            let Value::Str(input) = value else {
+                return Err(wrong_type("a string to decode", &value));
+            };
+            Some(input)
+        };
+        let mut omit_padding = false;
+        let codec = if matches!(
+            builtin.kind,
+            K::Uint8FromHex | K::Uint8ToHex | K::Uint8SetFromHex
+        ) {
+            Decoder::Hex
+        } else {
+            let options = self.arg_or_undefined(args, u32::from(!encode))?;
+            if !matches!(options, Value::Undefined) && !options.is_object_like() {
+                return Err(wrong_type("a base64 options object", &options));
+            }
+            let url = match self.uint8_option(module, &options, "alphabet")? {
+                Value::Undefined => false,
+                Value::Str(value) if value == "base64" => false,
+                Value::Str(value) if value == "base64url" => true,
+                other => return Err(wrong_type("alphabet base64 or base64url", &other)),
+            };
+            let last = if encode {
+                omit_padding = self
+                    .uint8_option(module, &options, "omitPadding")?
+                    .is_truthy();
+                FinalChunk::Loose
+            } else {
+                match self.uint8_option(module, &options, "lastChunkHandling")? {
+                    Value::Undefined => FinalChunk::Loose,
+                    Value::Str(value) if value == "loose" => FinalChunk::Loose,
+                    Value::Str(value) if value == "strict" => FinalChunk::Strict,
+                    Value::Str(value) if value == "stop-before-partial" => {
+                        FinalChunk::StopBeforePartial
+                    }
+                    other => return Err(wrong_type("a base64 lastChunkHandling mode", &other)),
+                }
+            };
+            Decoder::Base64 { url, last }
+        };
+
+        let target = if fresh {
+            None
+        } else {
+            let (id, view) = self.typed_array_receiver_view(receiver, builtin.display_name())?;
+            self.observe_binary_source_object(id)?;
+            Some((id, view))
+        };
+        if let Some(text) = text {
+            self.uint8_decode(codec, &text, target)
+        } else {
+            let (_, view) = target.ok_or_else(invalid_prefix)?;
+            self.uint8_encode(codec, &view, omit_padding)
+        }
+    }
+
+    fn uint8_encode(
+        &mut self,
+        codec: Decoder,
+        view: &TypedArrayView,
+        omit_padding: bool,
+    ) -> Result<Value, InterpreterError> {
+        let size = match codec {
+            Decoder::Hex => view.byte_length.checked_mul(2),
+            Decoder::Base64 { .. } => base64::encoded_len(view.byte_length, !omit_padding),
+        }
+        .ok_or_else(|| InterpreterError::RangeError {
+            message: "Encoded byte string is too long".to_string(),
+        })?;
+        self.check_string_limit(size)?;
+        self.check_temporary_memory_budget(
+            MEMORY_ESTIMATE_STRING_BASE_BYTES.saturating_add((size as u64).saturating_mul(2)),
+        )?;
+        for _ in 0..view.byte_length.div_ceil(64) {
+            self.json_charge_work()?;
+        }
+        let bytes = self.typed_array_view_bytes(view)?;
+        match codec {
+            Decoder::Hex => lower_hex(bytes).map(Value::Str),
+            Decoder::Base64 { url, .. } => {
+                use base64::{Engine as _, engine::general_purpose as b64};
+                let engine = match (url, omit_padding) {
+                    (false, false) => &b64::STANDARD,
+                    (false, true) => &b64::STANDARD_NO_PAD,
+                    (true, false) => &b64::URL_SAFE,
+                    (true, true) => &b64::URL_SAFE_NO_PAD,
+                };
+                Ok(Value::Str(engine.encode(bytes).into()))
+            }
+        }
+    }
+
+    fn uint8_decode(
+        &mut self,
+        codec: Decoder,
+        text: &JsString,
+        target: Option<(ObjectId, TypedArrayView)>,
+    ) -> Result<Value, InterpreterError> {
+        let limit = target
+            .as_ref()
+            .map_or(usize::MAX, |(_, view)| view.byte_length);
+        let prefix = codec.prefix(self, text, limit)?;
+        let syntax_error = |core: &mut Self| {
+            let format = match codec {
+                Decoder::Hex => "hex",
+                Decoder::Base64 { .. } => "base64",
+            };
+            core.throw_js_error("SyntaxError", format!("Invalid {format} input"))
+        };
+        if target.is_none() && prefix.invalid {
+            return Err(syntax_error(self));
+        }
+        // Charge the second traversal before touching any existing bytes.
+        // A syntax error, unlike a budget refusal, commits completed chunks.
+        for _ in 0..prefix.read.div_ceil(64) {
+            self.json_charge_work()?;
+        }
+        let label = self.json_parse_context_label()?;
+        let label_bytes = Self::estimate_label_bytes(&label);
+        self.json_reserve_temporary(label_bytes)?;
+        let result = (|| {
+            let fresh = target.is_none();
+            let (id, view) = match target {
+                Some(target) => target,
+                None => {
+                    let id = self.alloc_fresh_byte_view(prefix.written, None, 0, false)?;
+                    (
+                        id,
+                        self.typed_array_view_for_object(id)?
+                            .ok_or_else(invalid_prefix)?,
+                    )
+                }
+            };
+            if label != Label::Public {
+                if fresh {
+                    self.label_fresh_byte_view(id, &label)?;
+                } else if prefix.written != 0 {
+                    self.join_binary_storage_label(id, &label)?;
+                    self.join_object_mutation_label(id, &label)?;
+                }
+            }
+            if prefix.written != 0 {
+                self.with_array_buffer_bytes_mut(view.buffer, |bytes| {
+                    let end = view.byte_offset.saturating_add(prefix.written);
+                    let out = bytes
+                        .get_mut(view.byte_offset..end)
+                        .ok_or_else(invalid_prefix)?;
+                    codec.write(text, prefix.read, out)
+                })??;
+            }
+            if prefix.invalid {
+                return Err(syntax_error(self));
+            }
+            if fresh {
+                return Ok(Value::Object(id));
+            }
+            let progress = self.alloc_object_with_prototype(None)?;
+            for (key, value) in [("read", prefix.read), ("written", prefix.written)] {
+                self.create_labeled_data_property_or_throw(
+                    progress,
+                    key.to_string(),
+                    Value::Int(value as i64),
+                    &label,
+                )?;
+            }
+            Ok(Value::Object(progress))
+        })();
+        drop(label);
+        self.json_release_temporary(label_bytes);
+        result
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn core() -> InterpreterCore {
+        let mut config = InterpreterConfig::quickjs_defaults();
+        config.node_builtins = NodeBuiltinTarget::Node26;
+        InterpreterCore::new(config, "byte-codec")
+    }
+
+    #[test]
+    fn aligned_and_unaligned_decodes_cover_every_tail_and_both_alphabets() {
+        use base64::{Engine as _, engine::general_purpose as b64};
+        let mut core = core();
+        let data: Vec<u8> = (0..=u8::MAX).map(|v| v.wrapping_mul(127)).collect();
+        for n in 0..=data.len() {
+            let bytes = &data[..n];
+            for (url, engine) in [(false, &b64::STANDARD), (true, &b64::URL_SAFE)] {
+                let full = engine.encode(bytes);
+                let spaced = full
+                    .chars()
+                    .flat_map(|c| ['\t', c, '\u{c}'])
+                    .collect::<String>();
+                let loose = full.trim_end_matches('=');
+                let hex = hex::encode_upper(bytes);
+                for (codec, encoded) in [
+                    (
+                        Decoder::Base64 {
+                            url,
+                            last: FinalChunk::Strict,
+                        },
+                        full.as_str(),
+                    ),
+                    (
+                        Decoder::Base64 {
+                            url,
+                            last: FinalChunk::Strict,
+                        },
+                        spaced.as_str(),
+                    ),
+                    (
+                        Decoder::Base64 {
+                            url,
+                            last: FinalChunk::Loose,
+                        },
+                        loose,
+                    ),
+                    (Decoder::Hex, hex.as_str()),
+                ] {
+                    let middle = encoded.len() / 2;
+                    let text = JsString::from(&encoded[..middle])
+                        .concat(&JsString::from(&encoded[middle..]));
+                    let prefix = codec.prefix(&mut core, &text, n + 1).unwrap();
+                    assert_eq!(
+                        prefix,
+                        Prefix {
+                            read: encoded.len(),
+                            written: n,
+                            invalid: false
+                        }
+                    );
+                    let mut out = vec![0x5a; n + 2];
+                    codec.write(&text, prefix.read, &mut out[1..n + 1]).unwrap();
+                    assert_eq!(&out[1..n + 1], bytes);
+                    assert_eq!([out[0], out[n + 1]], [0x5a; 2]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn short_destinations_validate_only_the_required_input_prefix() {
+        let mut core = core();
+        let base64 = Decoder::Base64 {
+            url: false,
+            last: FinalChunk::Loose,
+        };
+        for (codec, text, limit, read, written, invalid) in [
+            (base64, "!", 0, 0, 0, false),
+            (base64, "YWJj!\n", 3, 4, 3, false),
+            (base64, "YWJj!\n", 4, 4, 3, true),
+            (base64, "YWJj\nZg== ", 4, 10, 4, false),
+            (base64, "YWJj\nZg=", 4, 4, 3, true),
+            (base64, "YWJj\nZg!", 4, 4, 3, true),
+            (base64, "YWJj\nZgA!", 4, 4, 3, false),
+            (base64, "YWJj\nZgA!", 5, 4, 3, true),
+            (base64, "YWJj\nZgAA!", 5, 4, 3, false),
+            (Decoder::Hex, "a", 0, 0, 0, true),
+            (Decoder::Hex, "aabbc", 1, 0, 0, true),
+            (Decoder::Hex, "aabbZb", 2, 4, 2, false),
+            (Decoder::Hex, "aaabZb", 3, 4, 2, true),
+        ] {
+            assert_eq!(
+                codec.prefix(&mut core, &text.into(), limit).unwrap(),
+                Prefix {
+                    read,
+                    written,
+                    invalid
+                },
+                "{text:?} {limit}"
+            );
+        }
+        for unit in [0x0141, 0xd800, 0xdc00, 0x2003, 0xfeff] {
+            let text = JsString::from_code_units(&[65, unit, 61, 61]);
+            assert!(base64.prefix(&mut core, &text, 3).unwrap().invalid);
+            assert!(Decoder::Hex.prefix(&mut core, &text, 2).unwrap().invalid);
+        }
+    }
+
+    #[test]
+    fn metering_and_cancellation_precede_writes_and_zero_capacity_skips_the_suffix() {
+        let text = JsString::from("12".repeat(65));
+        for budget in 0..=6 {
+            let mut core = core();
+            let id = core.alloc_uint8_array_from_bytes(&[0x5a; 65]).unwrap();
+            let view = core.typed_array_view_for_object(id).unwrap().unwrap();
+            core.config.instruction_budget = core.instructions_executed + budget;
+            let result = core.uint8_decode(Decoder::Hex, &text, Some((id, view.clone())));
+            let bytes = core.typed_array_view_bytes(&view).unwrap();
+            if budget < 6 {
+                assert!(matches!(
+                    result,
+                    Err(InterpreterError::BudgetExhausted { .. })
+                ));
+                assert_eq!(bytes, &[0x5a; 65]);
+            } else {
+                assert!(result.is_ok(), "{result:?}");
+                assert_eq!(bytes, &[0x12; 65]);
+            }
+            assert_eq!(core.json_parse_temporary_bytes, 0);
+        }
+        let mut core = core();
+        let token = CancellationToken::new();
+        token.cancel();
+        core.config.cancellation_token = Some(token);
+        let before = core.heap.len();
+        assert!(matches!(
+            core.uint8_decode(Decoder::Hex, &text, None),
+            Err(InterpreterError::Cancelled)
+        ));
+        assert_eq!(core.heap.len(), before);
+        let before = core.instructions_executed;
+        assert_eq!(
+            Decoder::Hex.prefix(&mut core, &text, 0).unwrap(),
+            Prefix::default()
+        );
+        assert_eq!(core.instructions_executed, before);
+    }
+
+    #[test]
+    fn static_decoding_admits_the_pair_atomically_and_bounds_the_encoded_string() {
+        let text = JsString::from("00ff".repeat(8192));
+        let mut reference = core();
+        let id = reference
+            .alloc_typed_array_with_fresh_buffer(TypedArrayKind::Uint8, 16384)
+            .unwrap();
+        let expected = reference.estimated_memory_bytes();
+        let transient = InterpreterCore::estimate_label_bytes(&Label::Public);
+        for offset in [0, 1] {
+            let mut core = core();
+            let before = (
+                core.heap.len(),
+                core.estimated_memory_bytes(),
+                core.builtin_prototypes.clone(),
+            );
+            core.config.max_total_memory_bytes = expected + transient - offset;
+            let result = core.uint8_decode(Decoder::Hex, &text, None);
+            assert_eq!(core.json_parse_temporary_bytes, 0);
+            if offset == 1 {
+                assert!(matches!(
+                    result,
+                    Err(InterpreterError::MemoryBudgetExceeded { .. })
+                ));
+                assert_eq!(
+                    (
+                        core.heap.len(),
+                        core.estimated_memory_bytes(),
+                        core.builtin_prototypes.clone()
+                    ),
+                    before
+                );
+            } else {
+                let Value::Object(view_id) = result.unwrap() else {
+                    panic!("expected a byte view");
+                };
+                let view = core.typed_array_view_for_object(view_id).unwrap().unwrap();
+                assert!(!view.is_buffer);
+                assert_eq!(core.estimated_memory_bytes(), expected);
+                assert_eq!(
+                    core.estimated_memory_bytes(),
+                    core.recompute_estimated_memory_bytes()
+                );
+                assert_eq!(
+                    core.typed_array_view_bytes(&view).unwrap(),
+                    &[0, 255].repeat(8192)
+                );
+            }
+        }
+        let view = reference.typed_array_view_for_object(id).unwrap().unwrap();
+        reference.config.max_string_size = 32767;
+        assert!(matches!(
+            reference.uint8_encode(Decoder::Hex, &view, false),
+            Err(InterpreterError::StringLimitExceeded { length: 32768, .. })
+        ));
+        reference.config.max_string_size = 32768;
+        reference.config.max_total_memory_bytes =
+            expected + MEMORY_ESTIMATE_STRING_BASE_BYTES + 65535;
+        assert!(matches!(
+            reference.uint8_encode(Decoder::Hex, &view, false),
+            Err(InterpreterError::MemoryBudgetExceeded { .. })
+        ));
+        reference.config.max_total_memory_bytes += 1;
+        assert_eq!(
+            reference.uint8_encode(Decoder::Hex, &view, false).unwrap(),
+            Value::Str("00".repeat(16384).into())
+        );
+    }
+
+    #[test]
+    fn decoded_bytes_bounds_and_progress_keep_input_and_callee_labels() {
+        use BuiltinFunctionKind as K;
+        let module = Ir3Module::new(ContentHash::compute(b"codec"), "codec");
+        let mut core = core();
+        let decode = BuiltinFunction::new_kind(K::Uint8FromHex);
+        core.write_reg_with_label(1, Value::str("0102"), Label::Secret)
+            .unwrap();
+        let Value::Object(id) = core
+            .dispatch_builtin_function(
+                &module,
+                &decode,
+                RegRange { start: 1, count: 1 },
+                None,
+                None,
+            )
+            .unwrap()
+        else {
+            panic!("expected a decoded view");
+        };
+        let buffer = core.array_buffer_id_for_object(id).unwrap();
+        assert_eq!(core.pending_hostcall_result_label, Some(Label::Secret));
+        assert_eq!(core.binary_storage_label(id), Label::Secret);
+        for (object, key) in [
+            (buffer, "byteLength"),
+            (id, "length"),
+            (id, "byteLength"),
+            (id, "byteOffset"),
+        ] {
+            assert_eq!(
+                core.object_mutation_labels.get(&object),
+                Some(&Label::Secret)
+            );
+            assert_eq!(
+                core.heap[object.0 as usize]
+                    .property_labels()
+                    .unwrap()
+                    .get(key),
+                Some(&Label::Secret)
+            );
+        }
+        core.clear_pending_hostcall_result_label();
+        let dest = core.alloc_uint8_array_from_bytes(&[99; 4]).unwrap();
+        let buffer = core.array_buffer_id_for_object(dest).unwrap();
+        let alias = core.alloc_buffer_view_object(buffer, 1, 2).unwrap();
+        let set = BuiltinFunction::new_kind(K::Uint8SetFromBase64);
+        core.write_reg(0, Value::Object(alias)).unwrap();
+        core.write_reg_with_label(1, Value::str("AQI="), Label::Public)
+            .unwrap();
+        core.write_reg_with_label(2, Value::BuiltinFunction(set.clone()), Label::Secret)
+            .unwrap();
+        let Value::Object(result) = core
+            .dispatch_builtin_function_with_callee_register(
+                &module,
+                &set,
+                RegRange { start: 1, count: 1 },
+                Some(Value::Object(alias)),
+                Some(0),
+                2,
+            )
+            .unwrap()
+        else {
+            panic!("expected a progress object");
+        };
+        assert_eq!(core.pending_hostcall_result_label, Some(Label::Secret));
+        assert_eq!(core.binary_storage_label(dest), Label::Secret);
+        for key in ["read", "written"] {
+            assert_eq!(
+                core.heap[result.0 as usize]
+                    .property_labels()
+                    .unwrap()
+                    .get(key),
+                Some(&Label::Secret)
+            );
+        }
+        core.clear_pending_hostcall_result_label();
+        let encode = BuiltinFunction::new_kind(K::Uint8ToHex);
+        let text = core
+            .dispatch_builtin_function(
+                &module,
+                &encode,
+                RegRange { start: 0, count: 0 },
+                Some(Value::Object(dest)),
+                None,
+            )
+            .unwrap();
+        assert_eq!(text, Value::str("63010263"));
+        assert_eq!(core.pending_hostcall_result_label, Some(Label::Secret));
+        assert!(core.active_inline_callback_context_label.is_none());
+        assert_eq!(core.json_parse_temporary_bytes, 0);
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+    }
 
     #[test]
     fn buffer_hex_uses_only_the_requested_bytes_and_preserves_budget_checks() {

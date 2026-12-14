@@ -570,6 +570,14 @@ impl InterpreterCore {
                 let text = self.builtin_arg_text(Some(module), args, 0)?;
                 Ok(js_number_to_value(Self::parse_date_string(&text)))
             }
+            BuiltinFunctionKind::Uint8FromBase64
+            | BuiltinFunctionKind::Uint8FromHex
+            | BuiltinFunctionKind::Uint8ToBase64
+            | BuiltinFunctionKind::Uint8SetFromBase64
+            | BuiltinFunctionKind::Uint8ToHex
+            | BuiltinFunctionKind::Uint8SetFromHex => {
+                self.uint8_codec(module, builtin, args, receiver, receiver_register)
+            }
             BuiltinFunctionKind::RegExpEscape => {
                 let argument = self.arg_or_undefined(args, 0)?;
                 let Value::Str(input) = argument else {

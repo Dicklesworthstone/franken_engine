@@ -4562,6 +4562,12 @@ pub enum BuiltinFunctionKind {
     WeakMapGetOrInsert,
     WeakMapGetOrInsertComputed,
     RegExpEscape,
+    Uint8FromBase64,
+    Uint8FromHex,
+    Uint8ToBase64,
+    Uint8SetFromBase64,
+    Uint8ToHex,
+    Uint8SetFromHex,
 }
 
 /// Annex B B.2.2.2-14: each String HTML method's tag and attribute name.
@@ -6509,6 +6515,12 @@ impl BuiltinFunction {
             | BuiltinFunctionKind::PromiseAnyRejectElement => "",
             BuiltinFunctionKind::RegExpTest => "test",
             BuiltinFunctionKind::RegExpEscape => "escape",
+            BuiltinFunctionKind::Uint8FromBase64 => "fromBase64",
+            BuiltinFunctionKind::Uint8FromHex => "fromHex",
+            BuiltinFunctionKind::Uint8ToBase64 => "toBase64",
+            BuiltinFunctionKind::Uint8SetFromBase64 => "setFromBase64",
+            BuiltinFunctionKind::Uint8ToHex => "toHex",
+            BuiltinFunctionKind::Uint8SetFromHex => "setFromHex",
             BuiltinFunctionKind::ObjectHasOwnProperty => "hasOwnProperty",
             BuiltinFunctionKind::ObjectPrototypePropertyIsEnumerable => "propertyIsEnumerable",
             BuiltinFunctionKind::ObjectPrototypeValueOf => "valueOf",
@@ -6956,6 +6968,10 @@ impl BuiltinFunction {
             | K::RegExpPrototypeToString
             | K::RegExpPrototypeCompile => "RegExp.prototype",
             K::RegExpEscape => "RegExp",
+            K::Uint8FromBase64 | K::Uint8FromHex => "Uint8Array",
+            K::Uint8ToBase64 | K::Uint8SetFromBase64 | K::Uint8ToHex | K::Uint8SetFromHex => {
+                "Uint8Array.prototype"
+            }
             K::DateNow | K::DateParse | K::DateUtc => "Date",
             K::DateGetTime | K::DatePrototypeMethod | K::DatePrototypeToPrimitive => {
                 "Date.prototype"
@@ -7082,7 +7098,12 @@ impl BuiltinFunction {
                 .map(|(_, _, length)| length);
         }
         let fixed = match self.kind {
-            K::RegExpEscape => Some(1),
+            K::Uint8ToBase64 | K::Uint8ToHex => Some(0),
+            K::RegExpEscape
+            | K::Uint8FromBase64
+            | K::Uint8FromHex
+            | K::Uint8SetFromBase64
+            | K::Uint8SetFromHex => Some(1),
             K::MapGetOrInsert
             | K::MapGetOrInsertComputed
             | K::WeakMapGetOrInsert

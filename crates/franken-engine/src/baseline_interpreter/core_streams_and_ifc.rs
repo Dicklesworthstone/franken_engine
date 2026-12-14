@@ -19439,6 +19439,12 @@ impl InterpreterCore {
                     | BuiltinFunctionKind::MapGetOrInsertComputed
                     | BuiltinFunctionKind::WeakMapGetOrInsert
                     | BuiltinFunctionKind::WeakMapGetOrInsertComputed
+                    | BuiltinFunctionKind::Uint8FromBase64
+                    | BuiltinFunctionKind::Uint8FromHex
+                    | BuiltinFunctionKind::Uint8ToBase64
+                    | BuiltinFunctionKind::Uint8SetFromBase64
+                    | BuiltinFunctionKind::Uint8ToHex
+                    | BuiltinFunctionKind::Uint8SetFromHex
                     | BuiltinFunctionKind::StreamReadableToArray
                     | BuiltinFunctionKind::TemporalMethod
             )

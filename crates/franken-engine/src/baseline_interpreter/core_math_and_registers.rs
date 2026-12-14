@@ -7441,6 +7441,18 @@ impl InterpreterCore {
         contents: Option<&[u8]>,
         temporary_bytes: usize,
     ) -> Result<ObjectId, InterpreterError> {
+        self.alloc_fresh_byte_view(byte_length, contents, temporary_bytes, true)
+    }
+
+    /// Admit the backing and its only view together. Decoders can fill an
+    /// ordinary Uint8Array directly without building a second byte vector.
+    pub(super) fn alloc_fresh_byte_view(
+        &mut self,
+        byte_length: usize,
+        contents: Option<&[u8]>,
+        temporary_bytes: usize,
+        is_buffer: bool,
+    ) -> Result<ObjectId, InterpreterError> {
         self.checked_typed_array_byte_length(TypedArrayKind::Uint8, byte_length)?;
         if contents.is_some_and(|bytes| bytes.len() != byte_length) {
             return Err(InterpreterError::RangeError {
@@ -7453,7 +7465,7 @@ impl InterpreterCore {
         // takes them back with the pair.
         let checkpoint = (self.heap.len(), self.estimated_memory_bytes);
         let prototypes = self
-            .ensure_builtin_prototype("Buffer")
+            .ensure_builtin_prototype(if is_buffer { "Buffer" } else { "Uint8Array" })
             .and_then(|view| Ok((view, self.ensure_builtin_prototype("ArrayBuffer")?)));
         let (view_prototype, buffer_prototype) = match prototypes {
             Ok(prototypes) => prototypes,
@@ -7532,7 +7544,7 @@ impl InterpreterCore {
             byte_offset: 0,
             byte_length,
             length: byte_length,
-            is_buffer: true,
+            is_buffer,
             bounds: None,
         }));
 
@@ -11570,6 +11582,40 @@ impl InterpreterCore {
             )?;
             self.set_own_property_attributes(prototype, &key, NON_ENUMERABLE_DATA_ATTRIBUTES)?;
         }
+        // Install the concrete typed array's own properties before publishing
+        // it. A budget refusal must never expose only part of the method set.
+        if let Some(kind) = TypedArrayKind::from_type_name(canonical) {
+            let key = RuntimePropertyKey::String(JsString::from("BYTES_PER_ELEMENT"));
+            let size = i64::try_from(kind.element_size()).unwrap_or(i64::MAX);
+            self.set_object_runtime_property(prototype, key.clone(), Value::Int(size))?;
+            self.set_own_property_attributes(
+                prototype,
+                &key,
+                PropertyAttributes {
+                    writable: false,
+                    enumerable: false,
+                    configurable: false,
+                },
+            )?;
+        }
+        if canonical == "Uint8Array" && self.config.node_builtins == NodeBuiltinTarget::Node26 {
+            use BuiltinFunctionKind as Kind;
+            for kind in [
+                Kind::Uint8ToBase64,
+                Kind::Uint8SetFromBase64,
+                Kind::Uint8ToHex,
+                Kind::Uint8SetFromHex,
+            ] {
+                let method = BuiltinFunction::new_kind(kind);
+                let key = RuntimePropertyKey::String(method.display_name().into());
+                self.set_object_runtime_property(
+                    prototype,
+                    key.clone(),
+                    Value::BuiltinFunction(method),
+                )?;
+                self.set_own_property_attributes(prototype, &key, NON_ENUMERABLE_DATA_ATTRIBUTES)?;
+            }
+        }
         self.mutate_builtin_prototypes(|bp| {
             bp.insert(canonical.to_string(), prototype);
         });
@@ -11725,24 +11771,6 @@ impl InterpreterCore {
                     writable: false,
                     enumerable: false,
                     configurable: true,
-                },
-            )?;
-        }
-        // Each concrete TypedArray.prototype has an own BYTES_PER_ELEMENT
-        // (ES2020 22.2.6.1; not writable, enumerable or configurable), as its
-        // constructor does: `Int16Array.prototype.BYTES_PER_ELEMENT` was
-        // undefined.
-        if let Some(kind) = TypedArrayKind::from_type_name(canonical) {
-            let key = RuntimePropertyKey::String(JsString::from("BYTES_PER_ELEMENT"));
-            let size = i64::try_from(kind.element_size()).unwrap_or(i64::MAX);
-            self.set_object_runtime_property(prototype, key.clone(), Value::Int(size))?;
-            self.set_own_property_attributes(
-                prototype,
-                &key,
-                PropertyAttributes {
-                    writable: false,
-                    enumerable: false,
-                    configurable: false,
                 },
             )?;
         }
@@ -14141,6 +14169,7 @@ impl InterpreterCore {
             }
             "Error" => keys.push("stackTraceLimit"),
             "RegExp" => keys.push("escape"),
+            "Uint8Array" => keys.extend(["BYTES_PER_ELEMENT", "fromBase64", "fromHex"]),
             _ if TypedArrayKind::from_type_name(name).is_some() => keys.push("BYTES_PER_ELEMENT"),
             _ => {}
         }
@@ -14288,6 +14317,16 @@ impl InterpreterCore {
             "BYTES_PER_ELEMENT" if TypedArrayKind::from_type_name(name).is_some() => {
                 let kind = TypedArrayKind::from_type_name(name).expect("guarded above");
                 Value::Int(i64::try_from(kind.element_size()).unwrap_or(i64::MAX))
+            }
+            "fromBase64" | "fromHex"
+                if name == "Uint8Array"
+                    && self.config.node_builtins == NodeBuiltinTarget::Node26 =>
+            {
+                Value::BuiltinFunction(BuiltinFunction::new_kind(if key == "fromBase64" {
+                    BuiltinFunctionKind::Uint8FromBase64
+                } else {
+                    BuiltinFunctionKind::Uint8FromHex
+                }))
             }
             // Inherited from %TypedArray% (ES2020 22.2.2).
             method @ ("from" | "of")

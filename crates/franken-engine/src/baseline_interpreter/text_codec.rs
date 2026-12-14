@@ -195,33 +195,7 @@ impl InterpreterCore {
                 let bytes = text.as_utf8_projection().as_bytes();
                 let view = self.alloc_uint8_array_from_bytes(bytes)?;
                 if label != Label::Public {
-                    self.join_binary_storage_label(view, &label)?;
-                    self.join_object_mutation_label(view, &label)?;
-                    for prop_name in ["length", "byteLength", "byteOffset"] {
-                        let key = RuntimePropertyKey::String(JsString::from(prop_name));
-                        if self
-                            .heap
-                            .get(view.0 as usize)
-                            .is_some_and(|object| object.contains_own_runtime_property(&key))
-                        {
-                            self.set_own_runtime_property_label(view, &key, &label)?;
-                        }
-                    }
-                    if let Some(backing) = self
-                        .heap
-                        .get(view.0 as usize)
-                        .and_then(|object| object.typed_array.as_deref())
-                        .map(|typed_array| typed_array.buffer)
-                    {
-                        self.join_object_mutation_label(backing, &label)?;
-                        let byte_length_key =
-                            RuntimePropertyKey::String(JsString::from("byteLength"));
-                        if self.heap.get(backing.0 as usize).is_some_and(|object| {
-                            object.contains_own_runtime_property(&byte_length_key)
-                        }) {
-                            self.set_own_runtime_property_label(backing, &byte_length_key, &label)?;
-                        }
-                    }
+                    self.label_fresh_byte_view(view, &label)?;
                     self.join_into_pending_hostcall_result_label(Some(label))?;
                 }
                 Ok(Value::Object(view))
@@ -484,6 +458,44 @@ impl InterpreterCore {
                 .unwrap_or_default();
             read(viewed)
         })
+    }
+
+    /// Propagate the input label to the fresh view, the backing and all
+    /// projected bounds. Reading the output length also observes the input.
+    pub(super) fn label_fresh_byte_view(
+        &mut self,
+        view: ObjectId,
+        label: &Label,
+    ) -> Result<(), InterpreterError> {
+        self.join_binary_storage_label(view, label)?;
+        self.join_object_mutation_label(view, label)?;
+        for prop_name in ["length", "byteLength", "byteOffset"] {
+            let key = RuntimePropertyKey::String(JsString::from(prop_name));
+            if self
+                .heap
+                .get(view.0 as usize)
+                .is_some_and(|object| object.contains_own_runtime_property(&key))
+            {
+                self.set_own_runtime_property_label(view, &key, label)?;
+            }
+        }
+        if let Some(backing) = self
+            .heap
+            .get(view.0 as usize)
+            .and_then(|object| object.typed_array.as_deref())
+            .map(|typed_array| typed_array.buffer)
+        {
+            self.join_object_mutation_label(backing, label)?;
+            let key = RuntimePropertyKey::String(JsString::from("byteLength"));
+            if self
+                .heap
+                .get(backing.0 as usize)
+                .is_some_and(|object| object.contains_own_runtime_property(&key))
+            {
+                self.set_own_runtime_property_label(backing, &key, label)?;
+            }
+        }
+        Ok(())
     }
 
     /// A fresh Uint8Array holding `bytes`, allocated as `new Uint8Array(n)`.

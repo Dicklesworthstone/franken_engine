@@ -4371,6 +4371,73 @@ mod tests {
     }
 
     #[test]
+    fn test262_cached_helpers_do_not_reuse_async_completion_or_errors() {
+        use baseline_interpreter::Test262AsyncCompletion::{Complete, Duplicate, Failed, Pending};
+        let router = HybridRouter::default();
+        let mut cache = Test262HelperCache::default();
+        let goal = Some(ParseGoal::Script);
+        for lane in [None, Some(LaneChoice::QuickJs), Some(LaneChoice::V8)] {
+            for (guest, expected) in [
+                ("Promise.resolve().then(() => finish());", Some(Complete)),
+                ("finish('rejected');", Some(Failed)),
+                ("finish(); finish();", Some(Duplicate)),
+                ("void 0;", Some(Pending)),
+                ("finish(); throw new RangeError();", None),
+                ("finish();", Some(Complete)),
+            ] {
+                let scripts = test262_harness::Test262ExecutionSources {
+                    setup: vec![("finish.js", "function finish(value) { $DONE(value); }")],
+                    test: guest.into(),
+                };
+                let ordinary = router.eval_test262_with_setup(&scripts, goal, lane, true);
+                let observed = router.eval_test262_with_setup_cache(
+                    &scripts,
+                    goal,
+                    lane,
+                    true,
+                    Some(&mut cache),
+                );
+                assert_eq!(observed, ordinary, "{lane:?} {guest}");
+                if let Some(state) = expected {
+                    assert_eq!(observed.unwrap().1, Some(state), "{lane:?} {guest}");
+                } else {
+                    let failure = observed.unwrap_err();
+                    assert_eq!(failure.exception_name, Some("RangeError"));
+                    assert_eq!(failure.test262_async_completion, Some(Complete));
+                }
+            }
+            let early = test262_harness::Test262ExecutionSources {
+                setup: vec![("finish.js", "$DONE();")],
+                test: "throw new TypeError();".into(),
+            };
+            for _ in 0..2 {
+                let error = router
+                    .eval_test262_with_setup_cache(&early, goal, lane, true, Some(&mut cache))
+                    .unwrap_err();
+                assert!(
+                    error
+                        .error
+                        .stack_frames
+                        .iter()
+                        .any(|frame| frame.stage == "test262_setup")
+                );
+                assert_eq!(error.exception_name, None);
+                assert_eq!(error.test262_async_completion, None);
+            }
+            let sync = test262_harness::Test262ExecutionSources {
+                setup: vec![("finish.js", "function finish(value) { $DONE(value); }")],
+                test: "typeof globalThis.$DONE;".into(),
+            };
+            let (outcome, completion) = router
+                .eval_test262_with_setup_cache(&sync, goal, lane, false, Some(&mut cache))
+                .unwrap();
+            assert_eq!(outcome.value, "undefined");
+            assert_eq!(completion, None);
+        }
+        assert_eq!(cache.entries.len(), 6);
+    }
+
+    #[test]
     fn test262_helper_cache_is_bounded_and_never_admits_failed_lowering() {
         let router = HybridRouter::default();
         let mut cache = Test262HelperCache::default();

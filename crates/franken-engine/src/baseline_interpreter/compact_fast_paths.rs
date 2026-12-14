@@ -7557,8 +7557,59 @@ impl InterpreterCore {
                     let Some(obj) = self.heap.value.get(oid.0 as usize) else {
                         break;
                     };
-                    if obj.is_array
-                        || obj.is_frozen
+                    if obj.is_array {
+                        // Literal elements use CreateDataProperty. They
+                        // neither invoke inherited setters nor perform the
+                        // observation walk of an indexed assignment.
+                        let Some(index) = Self::canonical_array_index_key(key_str) else {
+                            break;
+                        };
+                        let initial = from_shape_id == empty_array_shape_id;
+                        if from_shape_id == SHAPE_ID_UNVERIFIED
+                            || (!initial && from_shape_id != dense_array_shape_id)
+                            || obj.cached_dense_length != Some(index)
+                            || obj.properties.dense_elems_len() != index
+                            || obj.properties.is_dense_sparse()
+                            || obj.rare.is_some()
+                            || obj.prototype.is_some()
+                            || obj.is_null_prototype
+                            || obj.constructor_function.is_some()
+                            || Some(oid) == array_proto_id
+                        {
+                            break;
+                        }
+                        let Some(value) =
+                            copy_fast_property_value(&self.registers.value[base + val_reg])
+                        else {
+                            break;
+                        };
+                        // If both writes do not fit, Tier R can still
+                        // publish exactly the prefix admitted by the budget.
+                        let desc = if initial {
+                            self.shape_table.descriptor(dense_array_shape_id).cloned()
+                        } else {
+                            None
+                        };
+                        let Ok(added) = self.heap.value.append_plain_dense_index_or_init(
+                            oid.0 as usize,
+                            index,
+                            value,
+                            max_base_mem.saturating_sub(est_mem),
+                            desc,
+                            (empty_array_shape_id, dense_array_shape_id),
+                        ) else {
+                            break;
+                        };
+                        est_mem = est_mem.saturating_add(added);
+                        note_remembered!(oid);
+                        // One label join, one element, the grown length,
+                        // restoring the dense cursor and advancing it.
+                        total_writes += 5;
+                        exec_ticks += 1;
+                        ip += 1;
+                        continue;
+                    }
+                    if obj.is_frozen
                         || !obj.extensible()
                         || obj.is_import_meta
                         || obj.primitive_value().is_some()
@@ -15153,6 +15204,128 @@ mod tests {
             ),
         ] {
             assert_fast_matches_tier_r(src, answer, 100_000);
+        }
+    }
+
+    #[test]
+    fn fast_tarjan_array_literals_keep_element_order_lengths_and_widening() {
+        let packed = "var i=0,n=0;while(i<1000){var a=[i,i+1,i+2];n+=a[0]+a[2]+a.length;i++;} n;";
+        assert_literal_quantum_prefix(packed);
+        assert_literal_budgets(packed, 1_004_000);
+        for (src, answer) in [
+            (
+                "var i=0,n=0;while(i<100){var a=[i,i+0.5,i+1,null,'ab'];n+=a[1]*2+a[2]+a.length;i++;} n;",
+                Value::Int(15_550),
+            ),
+            (
+                "var i=0,n=0;while(i<100){var a=[i,'overflow',i+2];n+=a[0]+a[1].length+a[2];i++;} n;",
+                Value::Int(10_900),
+            ),
+            (
+                "var i=0,n=0,h={id:1};while(i<100){var a=[i,h,h];n+=a[1].id+a[2].id;i++;} n;",
+                Value::Int(200),
+            ),
+            (
+                "var i=0,n=0,k=Symbol('x');while(i<100){var a=[i,k];if(a[1]===k)n+=a[0];i++;} n;",
+                Value::Int(4950),
+            ),
+            (
+                "var i=0;while(i<100){var a=[i,-0,NaN];i++;} Object.is(a[1],-0)&&Number.isNaN(a[2]);",
+                Value::Bool(true),
+            ),
+            (
+                "var i=0,n=0;Object.defineProperty(Array.prototype,'0',{set(){n++;},configurable:true});while(i<90){var a=[i,2,3];i++;}delete Array.prototype[0];n*100+a[0]+a.length;",
+                Value::Int(92),
+            ),
+        ] {
+            assert_fast_matches_tier_r(src, answer, 100_000);
+        }
+    }
+
+    #[test]
+    fn fast_tarjan_array_literal_oom_preserves_the_partially_written_prefix() {
+        use super::{InterpreterError, MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES};
+        let mut module = lower_script("0;");
+        module.instructions = vec![
+            Ir3Instruction::NewArray { dst: 0 },
+            Ir3Instruction::CreateDataProperty {
+                obj: 0,
+                key: 1,
+                val: 2,
+            },
+            Ir3Instruction::Jump { target: 0 },
+        ];
+        let program = CompactTier1Program::compile(&module).unwrap();
+        let quantum = program.fast_loop_quantum_at(0).unwrap();
+        let element = std::mem::size_of::<i32>() as u64;
+        let total = element + std::mem::size_of::<super::TaggedVal>() as u64;
+        for headroom in [0, element - 1, element, total - 1, total] {
+            let make_core = || {
+                let mut config = InterpreterConfig::quickjs_defaults();
+                config.granted_capabilities = test_capabilities();
+                config.instruction_budget = u64::from(quantum.max_iter_cost);
+                let mut core = InterpreterCore::new(config, "literal-oom");
+                core.set_reg(1, Value::str("0"));
+                core.set_reg(2, Value::Int(7));
+                core.sync_estimated_memory_bytes().unwrap();
+                core.config.max_total_memory_bytes = core.estimated_memory_bytes()
+                    + MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES
+                    + headroom;
+                core
+            };
+            let mut fast = make_core();
+            let mut ordinary = make_core();
+            assert!(
+                fast.execute_hoisted_fast_tarjan_quantum(&module, &program, quantum, &mut None,)
+            );
+            if headroom < total {
+                assert_eq!(fast.ip, 1);
+                let Value::Object(id) = fast.registers.value[0] else {
+                    panic!("array allocation must precede the element");
+                };
+                assert!(
+                    fast.heap
+                        .value
+                        .get(id.0 as usize)
+                        .unwrap()
+                        .properties
+                        .is_empty()
+                );
+            } else {
+                assert_eq!(fast.ip, 0);
+            }
+            let actual = fast.run_loop_labeled(&module).unwrap_err();
+            let expected = ordinary.run_loop_labeled(&module).unwrap_err();
+            assert_eq!(actual, expected);
+            if headroom < total {
+                assert!(matches!(
+                    expected,
+                    InterpreterError::MemoryBudgetExceeded { .. }
+                ));
+                let Value::Object(id) = fast.registers.value[0] else {
+                    panic!("array must survive a refused write");
+                };
+                let props = &fast.heap.value.get(id.0 as usize).unwrap().properties;
+                assert_eq!(
+                    props.get_index_value(0),
+                    (headroom >= element).then_some(Value::Int(7))
+                );
+                assert!(!props.contains_key("length"));
+            } else {
+                assert!(matches!(expected, InterpreterError::BudgetExhausted { .. }));
+            }
+            assert_eq!(fast.ip, ordinary.ip);
+            assert!(fast.heap.value == ordinary.heap.value);
+            assert_eq!(fast.seed_epoch, ordinary.seed_epoch);
+            assert_eq!(
+                fast.estimated_memory_bytes(),
+                ordinary.estimated_memory_bytes()
+            );
+            assert_eq!(
+                fast.gc_get_remembered_set(),
+                ordinary.gc_get_remembered_set()
+            );
+            assert_eq!(fast.nondeterminism_trace, ordinary.nondeterminism_trace);
         }
     }
 

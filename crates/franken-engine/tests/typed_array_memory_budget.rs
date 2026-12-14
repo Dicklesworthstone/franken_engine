@@ -323,6 +323,93 @@ fn live_reads_and_replacement_conversion_order_are_preserved() {
 }
 
 #[test]
+fn typed_array_constructor_preserves_callable_receiver_and_gets_the_method_once() {
+    check(
+        r#"
+        function source(a, b) {}
+        source[0] = 42;
+        source[1] = 7;
+        console.log(new Uint8Array(source).join(','));
+        let calls = 0;
+        Object.defineProperty(source, Symbol.iterator, {
+          configurable: true,
+          get() {
+            calls++;
+            return function() { return [this === source ? 5 : 0, 8].values(); };
+          }
+        });
+        const copy = new Uint8Array(source);
+        console.log(calls, copy.join(','));
+        Object.defineProperty(source, Symbol.iterator, {value: 2, configurable: true});
+        try { new Int32Array(source); } catch (e) { console.log(e instanceof TypeError); }
+        Object.defineProperty(source, Symbol.iterator, {get() { calls++; throw 7; }});
+        try { new BigInt64Array(source); } catch (e) { console.log(e === 7, calls); }
+        "#,
+        &["42,7", "1 5,8", "true", "true 2"],
+        1_048_576,
+        false,
+    );
+}
+
+#[test]
+fn typed_array_constructor_distinguishes_iteration_from_array_like_conversion() {
+    check(
+        r#"
+        function make() {
+          const a = [{valueOf() { a[1] = 8; return 5; }}, 2];
+          return a;
+        }
+        let reads = 0;
+        const indexed = make();
+        Object.defineProperty(indexed, Symbol.iterator, {get() { reads++; return null; }});
+        console.log(new Uint8Array(indexed).join(','), reads);
+        console.log(new Uint8Array(make()).join(','));
+        const grows = [2];
+        Object.defineProperty(grows, 0, {get() { grows.push(9); return 1; }});
+        console.log(new Uint8Array(grows).join(','));
+        let count = 0;
+        const proto = Object.getPrototypeOf([].values());
+        const saved = proto.next;
+        proto.next = function() { count++; return {done: count > 2, value: count + 3}; };
+        const copy = new Uint8Array([0]);
+        proto.next = saved;
+        console.log(count, copy.join(','));
+        "#,
+        &["5,8 1", "5,2", "1,9", "3 4,5"],
+        1_048_576,
+        false,
+    );
+}
+
+#[test]
+fn typed_array_constructor_copies_internal_slots_and_preserves_nan_payloads() {
+    check(
+        r#"
+        const bits = new Uint32Array([0, 0, 37, 2146959360, 0, 2147483648]);
+        const values = new Float64Array(bits.buffer, 8, 2);
+        Object.defineProperty(values, Symbol.iterator, {get() { throw 7; }});
+        Object.defineProperty(values, 'length', {get() { throw 8; }});
+        const copy = new Float64Array(values);
+        const narrowed = new Float32Array(values);
+        bits[2] = 0;
+        console.log(new Uint32Array(copy.buffer).join(','));
+        console.log(copy.buffer === bits.buffer, Number.isNaN(narrowed[0]), 1 / narrowed[1]);
+        try { new BigInt64Array(values); } catch (e) { console.log(e instanceof TypeError); }
+        const signed = new BigInt64Array([-1n]);
+        console.log(new BigUint64Array(signed)[0] === 18446744073709551615n);
+        "#,
+        &[
+            "37,2146959360,0,2147483648",
+            "false true -Infinity",
+            "true",
+            "true",
+        ],
+        1_048_576,
+        false,
+    );
+}
+
+#[test]
 fn iterable_constructor_finishes_iteration_before_converting_values() {
     check(
         r#"

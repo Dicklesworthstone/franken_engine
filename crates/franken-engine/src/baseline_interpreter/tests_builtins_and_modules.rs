@@ -2911,6 +2911,15 @@ pub(in crate::baseline_interpreter) mod active_builtin_regressions {
 
     #[test]
     fn typed_array_slice_admits_only_the_real_result_and_preserves_binary_labels() {
+        assert_typed_array_copy_ceiling(false);
+    }
+
+    #[test]
+    fn typed_array_constructor_admits_only_the_real_result_and_preserves_binary_labels() {
+        assert_typed_array_copy_ceiling(true);
+    }
+
+    fn assert_typed_array_copy_ceiling(constructor: bool) {
         const LEN: usize = 65_536;
         const KIND: TypedArrayKind = TypedArrayKind::Uint8;
         let prepare = || {
@@ -2923,7 +2932,7 @@ pub(in crate::baseline_interpreter) mod active_builtin_regressions {
                 .unwrap();
             (core, source, buffer)
         };
-        // Compute the limit independently of slice. A carrier with one
+        // Compute the limit independently of either operation. A carrier with one
         // Value per byte would exceed this by several megabytes.
         let (mut reference, _, _) = prepare();
         reference
@@ -2933,8 +2942,13 @@ pub(in crate::baseline_interpreter) mod active_builtin_regressions {
         for limit in [exact, exact - 1] {
             let (mut core, source, original) = prepare();
             core.config.max_total_memory_bytes = limit;
-            let result =
-                call_builtin_for_test(&mut core, BuiltinFunction::typed_array_slice(), source, &[]);
+            let result = if constructor {
+                core.write_reg(0, Value::Object(source)).unwrap();
+                core.construct_typed_array(None, KIND, RegRange { start: 0, count: 1 })
+                    .map(Value::Object)
+            } else {
+                call_builtin_for_test(&mut core, BuiltinFunction::typed_array_slice(), source, &[])
+            };
             if limit == exact {
                 let id = expect_object_id(result.unwrap());
                 let buffer = core.array_buffer_id_for_object(id).unwrap();

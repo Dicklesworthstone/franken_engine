@@ -7677,13 +7677,7 @@ impl InterpreterCore {
         Ok(view)
     }
 
-    /// ES2020 22.2.4.4 TypedArray(object) step 6: a source with an
-    /// @@iterator is read through the iteration protocol (IterableToList):
-    /// a generator or iterator, a Map or Set, an object with its own
-    /// @@iterator. Arrays with the builtin iterator and typed arrays yield
-    /// the same values as their indexed read, and an array-like has no
-    /// iterator, so those return `None` for the indexed path. (A Set gave an
-    /// empty typed array and a generator was taken for a length.)
+    /// Native dispatch without a guest module can inspect data descriptors.
     /// Whether the first `@@iterator` on `object`'s chain is a data property
     /// holding undefined or null, which GetMethod (ES2020 7.3.10) answers as
     /// no method: TypedArray(object) then reads it as an array-like
@@ -7716,16 +7710,42 @@ impl InterpreterCore {
         source: &Value,
         retained: &mut u64,
     ) -> Result<Option<Vec<Value>>, InterpreterError> {
+        if let Some(module) = module {
+            if !source.is_object_like() {
+                return Ok(None);
+            }
+            // GetMethod can call a getter even when it returns nullish.
+            // Capture its result once, preserving callable receiver identity.
+            self.gc_nested_request = None;
+            let method = self.iterator_protocol_method(
+                module,
+                source.clone(),
+                &RuntimePropertyKey::Symbol(WellKnownSymbol::Iterator.id()),
+            )?;
+            self.observe_scoped_callback_result()?;
+            let Some(method) = method else {
+                return Ok(None);
+            };
+            let mut label = self.json_parse_context_label()?;
+            let values = self.typed_array_from_collect_iterable(
+                module,
+                source.clone(),
+                method,
+                &mut label,
+                retained,
+            )?;
+            self.join_into_pending_hostcall_result_label(Some(label))?;
+            self.observe_scoped_callback_result()?;
+            return Ok(Some(values));
+        }
         let iterate = match source {
             Value::Iterator(_) | Value::Generator(_) => true,
             Value::Object(id) => {
-                let (is_array, is_view) = self
+                let is_array = self
                     .heap
                     .get(id.0 as usize)
-                    .map_or((false, false), |object| {
-                        (object.is_array, object.typed_array.is_some())
-                    });
-                if is_view || is_array {
+                    .is_some_and(|object| object.is_array);
+                if is_array {
                     self.array_from_has_explicit_iterator(*id)?
                         && !self.iterator_method_is_nullish_data(*id)
                 } else {
@@ -7848,6 +7868,20 @@ impl InterpreterCore {
                 self.register_buffer_view(view, bounds)?;
                 return Ok(view);
             }
+            // InitializeTypedArrayFromTypedArray precedes GetMethod. Neither
+            // an own @@iterator nor a shadowing length participates. There
+            // is no guest code between validation and copying the live bytes.
+            if let Some(source) = self.typed_array_view_for_object(object_id)? {
+                Self::reject_out_of_bounds_typed_array(&source, "constructor")?;
+                self.typed_array_content_type_check(kind, &first_arg)?;
+                let label = self.json_parse_context_label()?;
+                let result = self.alloc_typed_array_with_fresh_buffer(kind, source.length)?;
+                let (_, target) =
+                    self.typed_array_receiver_view(Value::Object(result), "constructor")?;
+                self.join_binary_storage_label(result, &label)?;
+                self.copy_typed_array_slice(&source, 0, &target, source.length, false)?;
+                return Ok(result);
+            }
         }
 
         // ES2024 23.2.5.1.3-5: the values of an iterable are collected
@@ -7869,17 +7903,17 @@ impl InterpreterCore {
             return Ok(view);
         }
 
-        if let Value::Object(object_id) = first_arg {
-            self.typed_array_content_type_check(kind, &first_arg)?;
-            let (is_array, is_view) = self
-                .heap
-                .get(object_id.0 as usize)
-                .map_or((false, false), |object| {
-                    (object.is_array, object.typed_array.is_some())
-                });
-            if is_array || is_view {
-                // An Array with the built-in iterator (iterated: its values
-                // are read before any conversion) or a typed array.
+        if first_arg.is_object_like() {
+            if module.is_none()
+                && let Value::Object(object_id) = first_arg
+                && self
+                    .heap
+                    .get(object_id.0 as usize)
+                    .is_some_and(|object| object.is_array)
+                && !self.iterator_method_is_nullish_data(object_id)
+            {
+                // Native callers can supply a plain Array without a guest
+                // module to dispatch its intrinsic iterator.
                 let values = self.observable_array_like_values(module, object_id)?;
                 self.observe_scoped_callback_result()?;
                 let mut retained = Self::estimate_value_vec_bytes(&values).saturating_add(
@@ -7895,20 +7929,24 @@ impl InterpreterCore {
             // InitializeTypedArrayFromArrayLike (23.2.5.1.5): its length,
             // the allocation (a RangeError for an impossible length, before
             // any element is read), then Get and Set per index in order.
-            let length = self.generic_length(module, object_id)?;
+            let length = self.typed_array_source_length(module, &first_arg)?;
             self.observe_scoped_callback_result()?;
-            let length = usize::try_from(length).map_err(|_| InterpreterError::RangeError {
-                message: format!("{} length {length} is out of range", kind.type_name()),
-            })?;
             let view = self.alloc_typed_array_with_fresh_buffer(kind, length)?;
             // Guest code runs while native locals hold values: no
             // collection until this returns.
             self.gc_nested_request = None;
             for index in 0..length {
-                let value =
-                    self.generic_get(module, object_id, &Self::generic_index_key(index as u64))?;
+                let value = self.iterator_protocol_value_property(
+                    module,
+                    first_arg.clone(),
+                    &Self::generic_index_key(index as u64),
+                )?;
                 self.observe_scoped_callback_result()?;
-                let converted = self.typed_array_element_value(module, kind, value)?;
+                let bytes = Self::estimate_value_bytes(&value);
+                self.json_reserve_temporary(bytes)?;
+                let converted = self.typed_array_element_value(module, kind, value);
+                self.json_release_temporary(bytes);
+                let converted = converted?;
                 self.observe_scoped_callback_result()?;
                 self.typed_array_indexed_set_property(view, &index.to_string(), &converted)?;
             }

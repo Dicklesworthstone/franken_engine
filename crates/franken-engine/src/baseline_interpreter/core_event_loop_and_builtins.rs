@@ -4846,7 +4846,7 @@ impl InterpreterCore {
         })
     }
 
-    fn copy_typed_array_slice(
+    pub(super) fn copy_typed_array_slice(
         &mut self,
         source: &TypedArrayView,
         start: usize,
@@ -4885,7 +4885,7 @@ impl InterpreterCore {
             // from the live source immediately before each conversion.
             self.mutate_heap(|heap| {
                 let missing = || InterpreterError::TypeError {
-                    expected: "live backing stores for TypedArray.prototype.slice".to_string(),
+                    expected: "live backing stores for a typed array copy".to_string(),
                     got: "missing backing store".to_string(),
                 };
                 let (read, write) = if source.buffer == target.buffer {
@@ -12616,29 +12616,10 @@ impl InterpreterCore {
                     } else {
                         Value::Object(self.alloc_primitive_wrapper(source)?)
                     };
-                    let length = self.iterator_protocol_value_property(
-                        Some(module),
-                        source.clone(),
-                        &Self::generic_length_key(),
-                    )?;
-                    self.observe_scoped_callback_result()?;
-                    let number = self.scoped_conversion(|core| {
-                        core.conversion_to_number(Some(module), length, false)
-                    })?;
-                    let length = if number.is_nan() || number <= 0.0 {
-                        0
-                    } else {
-                        number.min(9_007_199_254_740_991.0).trunc() as u64
-                    };
+                    let length = self.typed_array_source_length(Some(module), &source)?;
                     if let Some(pending) = self.pending_hostcall_result_label.as_ref() {
                         label = label.join(pending);
                     }
-                    let length =
-                        usize::try_from(length).map_err(|_| InterpreterError::RangeError {
-                            message: format!(
-                                "array-like length {length} exceeds host addressable size"
-                            ),
-                        })?;
                     Input::ArrayLike {
                         receiver: source,
                         length,
@@ -12765,11 +12746,36 @@ impl InterpreterCore {
         outcome
     }
 
-    /// IterableToList for %TypedArray%.from. The method and `next` are each
+    /// LengthOfArrayLike with the original receiver, including a callable
+    /// that has a virtual length and no backing object yet.
+    pub(super) fn typed_array_source_length(
+        &mut self,
+        module: Option<&Ir3Module>,
+        source: &Value,
+    ) -> Result<usize, InterpreterError> {
+        let length = self.iterator_protocol_value_property(
+            module,
+            source.clone(),
+            &Self::generic_length_key(),
+        )?;
+        self.observe_scoped_callback_result()?;
+        let number =
+            self.scoped_conversion(|core| core.conversion_to_number(module, length, false))?;
+        let length = if number.is_nan() || number <= 0.0 {
+            0
+        } else {
+            number.min(9_007_199_254_740_991.0).trunc() as u64
+        };
+        usize::try_from(length).map_err(|_| InterpreterError::RangeError {
+            message: format!("array-like length {length} exceeds host addressable size"),
+        })
+    }
+
+    /// IterableToList for typed array construction and from. The method and `next` are each
     /// acquired once, and iteration finishes before construction or mapping.
     /// An intrinsic next on a native iterator can step its canonical state
     /// directly: no intermediate iterator-result object is visible to guests.
-    fn typed_array_from_collect_iterable(
+    pub(super) fn typed_array_from_collect_iterable(
         &mut self,
         module: &Ir3Module,
         source: Value,

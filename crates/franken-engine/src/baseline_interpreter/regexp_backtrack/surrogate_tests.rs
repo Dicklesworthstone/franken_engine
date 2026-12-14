@@ -211,6 +211,7 @@ fn byte_automaton_failures_are_errors_instead_of_lossy_matches() {
     );
     assert!(
         automaton
+            .alternate
             .wtf8
             .set(Err(Wtf8CompileError::SizeLimit(1)))
             .is_ok()

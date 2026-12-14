@@ -106,8 +106,8 @@ fn refresh_view_object(
 
 #[derive(Debug, Clone)]
 pub(super) struct PreparedArrayBuffer {
-    byte_length: usize,
-    max_byte_length: Option<usize>,
+    byte_length: u64,
+    max_byte_length: Option<u64>,
     label: Label,
 }
 
@@ -125,7 +125,7 @@ impl InterpreterCore {
         if let Some(exec_ctx) = self.active_execution_context_label() {
             label = label.join(exec_ctx);
         }
-        let outcome: Result<(usize, Option<usize>), InterpreterError> = (|| {
+        let outcome: Result<(u64, Option<u64>), InterpreterError> = (|| {
             self.clear_pending_hostcall_result_label();
             let byte_length = self.array_buffer_byte_length_from_args(module, args)?;
             if let Some(len_label) = self.take_pending_hostcall_result_label() {
@@ -174,6 +174,20 @@ impl InterpreterCore {
             label,
         } = prepared;
         let outcome: Result<ObjectId, InterpreterError> = (|| {
+            // Both indices and their relative order have already been
+            // validated. An abrupt prototype read wins over an allocation
+            // failure, including a reservation beyond the host limit.
+            let byte_length = self.array_buffer_allocation_length(byte_length)?;
+            let max_byte_length = max_byte_length
+                .map(|max| {
+                    usize::try_from(max)
+                        .ok()
+                        .filter(|_| max <= MAX_RESIZABLE_BYTE_LENGTH)
+                        .ok_or_else(|| InterpreterError::RangeError {
+                            message: format!("Array buffer allocation failed: maxByteLength {max}"),
+                        })
+                })
+                .transpose()?;
             let buffer = self.alloc_buffer_object(byte_length, shared)?;
             if max_byte_length.is_some() {
                 self.mutate_heap(|heap| {
@@ -264,7 +278,7 @@ impl InterpreterCore {
         &mut self,
         module: Option<&Ir3Module>,
         args: RegRange,
-    ) -> Result<Option<usize>, InterpreterError> {
+    ) -> Result<Option<u64>, InterpreterError> {
         let Some(options) = self.builtin_arg(args, 1)? else {
             return Ok(None);
         };
@@ -277,7 +291,7 @@ impl InterpreterCore {
         if let Value::Object(options_id) = options {
             opt_label = opt_label.join(&self.runtime_property_label(options_id, &key));
         }
-        let outcome: Result<Option<usize>, InterpreterError> = (|| {
+        let outcome: Result<Option<u64>, InterpreterError> = (|| {
             self.clear_pending_hostcall_result_label();
             let value = match (module, &options) {
                 (Some(module), _) => self.get_v(module, &options, &key)?,
@@ -296,14 +310,9 @@ impl InterpreterCore {
             if matches!(value, Value::Undefined) {
                 return Ok(None);
             }
-            let max = self.buffer_byte_index(module, value, "maxByteLength")?;
+            let max = self.buffer_byte_count(module, value, "maxByteLength")?;
             if let Some(coerce_label) = self.take_pending_hostcall_result_label() {
                 opt_label = opt_label.join(&coerce_label);
-            }
-            if max as u64 > MAX_RESIZABLE_BYTE_LENGTH {
-                return Err(InterpreterError::RangeError {
-                    message: format!("Array buffer allocation failed: maxByteLength {max}"),
-                });
             }
             Ok(Some(max))
         })();
@@ -321,21 +330,31 @@ impl InterpreterCore {
     }
 
     /// ES2020 7.1.22 ToIndex of a buffer length argument.
+    fn buffer_byte_count(
+        &mut self,
+        module: Option<&Ir3Module>,
+        value: Value,
+        what: &str,
+    ) -> Result<u64, InterpreterError> {
+        let number = self.object_to_number_primitive(module, value)?;
+        Self::to_index_value(&number)?.ok_or_else(|| InterpreterError::RangeError {
+            message: format!(
+                "invalid {what} {}; it must be an integer from 0 to 2^53 - 1",
+                self.value_to_string(&number)
+            ),
+        })
+    }
+
     fn buffer_byte_index(
         &mut self,
         module: Option<&Ir3Module>,
         value: Value,
         what: &str,
     ) -> Result<usize, InterpreterError> {
-        let number = self.object_to_number_primitive(module, value)?;
-        Self::to_index_value(&number)?
-            .and_then(|index| usize::try_from(index).ok())
-            .ok_or_else(|| InterpreterError::RangeError {
-                message: format!(
-                    "invalid {what} {}; it must be an integer from 0 to 2^53 - 1",
-                    self.value_to_string(&number)
-                ),
-            })
+        let count = self.buffer_byte_count(module, value, what)?;
+        usize::try_from(count).map_err(|_| InterpreterError::RangeError {
+            message: format!("{what} {count} exceeds host addressable size"),
+        })
     }
 
     /// The buffer's backing store.
@@ -869,6 +888,46 @@ mod tests {
     use crate::parser::{CanonicalEs2020Parser, ParserOptions, ParserSource};
 
     #[test]
+    fn array_buffer_allocation_limits_follow_prototype_and_options() {
+        run_buffer_order_script(
+            r#"
+            const huge = 7 * 1125899906842624;
+            function check(C) {
+                let log = '';
+                const target = Object.defineProperty(function() {}.bind(null), 'prototype', {
+                    get() { log += 'p'; throw new Error('prototype'); }
+                });
+                function attempt(n, options) {
+                    log = '';
+                    const length = { valueOf() { log += 'l'; return n; } };
+                    try { Reflect.construct(C, [length, options], target); }
+                    catch (e) { return log + ':' + e.name; }
+                    return 'unexpected success';
+                }
+                const large = { get maxByteLength() {
+                    log += 'm';
+                    return { valueOf() { log += 'c'; return huge; } };
+                }};
+                const fail = { get maxByteLength() { log += 'm'; throw new TypeError('max'); } };
+                const small = { get maxByteLength() { log += 'm'; return 1; } };
+                if (attempt(huge) !== 'lp:Error' ||
+                    attempt(huge, large) !== 'lmcp:Error' ||
+                    attempt(0, large) !== 'lmcp:Error' ||
+                    attempt(huge, fail) !== 'lm:TypeError' ||
+                    attempt(huge, small) !== 'lm:RangeError' ||
+                    attempt(-1, large) !== 'l:RangeError' ||
+                    attempt(1, { maxByteLength: -1 }) !== 'l:RangeError') return false;
+                try { new C(huge); return false; }
+                catch (e) { if (e.name !== 'RangeError') return false; }
+                try { new C(0, { maxByteLength: huge }); return false; }
+                catch (e) { return e.name === 'RangeError'; }
+            }
+            check(ArrayBuffer) && check(SharedArrayBuffer);
+            "#,
+        );
+    }
+
+    #[test]
     fn get_function_realm_revoked_proxy_and_array_buffer_validation_order() {
         let source = r#"
             // 1. Proxy get trap revokes and returns undefined -> GetFunctionRealm throws TypeError.
@@ -922,6 +981,10 @@ mod tests {
                 ab.byteLength === 8 && ab.maxByteLength === 16 &&
                 getterCalls === 1 && lenCalls === 1 && maxCalls === 1;
         "#;
+        run_buffer_order_script(source);
+    }
+
+    fn run_buffer_order_script(source: &str) {
         let tree = CanonicalEs2020Parser
             .parse_with_options(
                 ParserSource {

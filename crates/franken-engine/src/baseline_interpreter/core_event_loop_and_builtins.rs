@@ -3259,7 +3259,7 @@ impl InterpreterCore {
         &mut self,
         module: Option<&Ir3Module>,
         args: RegRange,
-    ) -> Result<usize, InterpreterError> {
+    ) -> Result<u64, InterpreterError> {
         let raw_length = if args.count == 0 {
             Value::Undefined
         } else {
@@ -3283,6 +3283,15 @@ impl InterpreterCore {
             });
         };
 
+        Ok(length)
+    }
+
+    /// Host limits apply at CreateByteDataBlock, after the observable
+    /// options and newTarget.prototype reads, even on a 32-bit host.
+    pub(super) fn array_buffer_allocation_length(
+        &self,
+        length: u64,
+    ) -> Result<usize, InterpreterError> {
         if length > MAX_ARRAY_BUFFER_BYTE_LENGTH {
             return Err(InterpreterError::RangeError {
                 message: format!(

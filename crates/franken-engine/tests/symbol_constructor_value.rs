@@ -94,6 +94,53 @@ fn console_output(source: &str) -> Result<String, String> {
 }
 
 #[test]
+fn disposal_symbols_follow_the_selected_target_across_prepared_runs() {
+    use frankenengine_engine::HybridRouter;
+    use frankenengine_engine::runtime_config::NodeBuiltinTarget::{Node22, Node24, Node26};
+    let prepared = HybridRouter::prepare_eval(r#"
+const S=Symbol;const d=S.dispose, ad=S.asyncDispose;
+for(const k of ["dispose","asyncDispose"]){const v=S[k], p=Object.getOwnPropertyDescriptor(S,k);console.log(k,typeof v,v.description,S.keyFor(v),v===S.for("nodejs."+k),v===S(v.description),p.value===v,p.enumerable,p.writable,p.configurable);}
+Object.freeze(S);
+console.log(Reflect.set(S,"dispose",S()),Reflect.deleteProperty(S,"asyncDispose"),S.dispose===d,ad===S.asyncDispose,ad!==d);
+console.log(Object.getOwnPropertySymbols({[d]:1,[ad]:2}).map(s=>s.description).join());
+for(const v of [ad,d]){try{const m=new WeakMap([[v,1]]);console.log(m.get(v))}catch(e){console.log(e.name)}}
+console.log((function(){const s=Symbol;return s.dispose===d && s.asyncDispose===ad;})());
+"#).unwrap();
+    for target in [Node22, Node24, Node26, Node22] {
+        let output = HybridRouter::with_node_builtins(target)
+            .eval_prepared(&prepared)
+            .unwrap();
+        let lines: Vec<_> = output
+            .console_output
+            .iter()
+            .map(|line| line.message.as_str())
+            .collect();
+        let expected = if target == Node22 {
+            [
+                "dispose symbol nodejs.dispose nodejs.dispose true false true false false false",
+                "asyncDispose symbol nodejs.asyncDispose nodejs.asyncDispose true false true false false false",
+                "false false true true true",
+                "nodejs.dispose,nodejs.asyncDispose",
+                "TypeError",
+                "TypeError",
+                "true",
+            ]
+        } else {
+            [
+                "dispose symbol Symbol.dispose undefined false false true false false false",
+                "asyncDispose symbol Symbol.asyncDispose undefined false false true false false false",
+                "false false true true true",
+                "Symbol.dispose,Symbol.asyncDispose",
+                "1",
+                "1",
+                "true",
+            ]
+        };
+        assert_eq!(lines, expected, "{target:?}");
+    }
+}
+
+#[test]
 fn symbol_constructor_value_matches_node() {
     let mut mismatches = Vec::new();
     for (name, source, node) in CASES {

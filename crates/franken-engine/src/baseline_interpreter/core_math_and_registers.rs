@@ -14404,14 +14404,11 @@ impl InterpreterCore {
             "asIntN" if name == "BigInt" => {
                 Value::BuiltinFunction(BuiltinFunction::new_kind(BuiltinFunctionKind::BigIntAsIntN))
             }
-            // The pinned Node 22 surface uses registered symbols, unlike
-            // later ECMAScript well-known disposal symbols. Reuse the charged,
-            // replayed registry without changing the thirteen ES2020 IDs.
             "dispose" if name == "Symbol" => {
-                Value::Symbol(self.intern_global_symbol(JsString::from("nodejs.dispose"))?)
+                Value::Symbol(self.disposal_symbol(disposal::Hint::Sync)?)
             }
             "asyncDispose" if name == "Symbol" => {
-                Value::Symbol(self.intern_global_symbol(JsString::from("nodejs.asyncDispose"))?)
+                Value::Symbol(self.disposal_symbol(disposal::Hint::Async)?)
             }
             // Symbol.iterator, Symbol.toStringTag, ... (ES2020 19.4.2).
             key if name == "Symbol"

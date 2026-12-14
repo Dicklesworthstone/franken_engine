@@ -89,6 +89,7 @@ mod collation;
 mod collector;
 mod commonjs_exports;
 mod date_locale;
+mod disposal;
 mod event_target;
 mod fetch;
 mod form_data_intrinsics;

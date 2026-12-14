@@ -9765,6 +9765,97 @@ fn symbol_allocations_charge_their_own_record_bd_9vouw_332() {
 }
 
 #[test]
+fn disposal_symbol_pair_survives_seed_wire_and_registry_collisions() {
+    use disposal::Hint;
+    for profile in [NodeBuiltinTarget::Node24, NodeBuiltinTarget::Node26] {
+        let mut core = quickjs_test_core();
+        core.config.node_builtins = profile;
+        let ordinary = core
+            .allocate_private_symbol(Some("Symbol.dispose".into()))
+            .unwrap();
+        let registered = core.intern_global_symbol("nodejs.dispose".into()).unwrap();
+        let before = core.capture_execution_seed().unwrap();
+        let async_id = core.disposal_symbol(Hint::Async).unwrap();
+        let sync_id = core.disposal_symbol(Hint::Sync).unwrap();
+        assert_ne!(sync_id, ordinary);
+        assert_ne!(sync_id, registered);
+        assert_ne!(sync_id, async_id);
+        assert_eq!(core.symbol_state.key_for(sync_id), None);
+        assert_eq!(core.symbol_state.key_for(async_id), None);
+        assert_eq!(
+            core.symbol_description(async_id),
+            Some("Symbol.asyncDispose".into())
+        );
+        assert_eq!(
+            core.symbol_description(sync_id),
+            Some("Symbol.dispose".into())
+        );
+        let state = core.symbol_state.value.clone();
+        let wire = serde_json::to_string(&state).unwrap();
+        assert_eq!(
+            serde_json::from_str::<RuntimeSymbolState>(&wire).unwrap(),
+            state
+        );
+        let saved = core.capture_execution_seed().unwrap();
+        core.allocate_private_symbol(None).unwrap();
+        core.reset_execution_state_from_seed(&saved).unwrap();
+        assert_eq!(core.disposal_symbol(Hint::Sync).unwrap(), sync_id);
+        assert_eq!(core.disposal_symbol(Hint::Async).unwrap(), async_id);
+        assert_eq!(core.symbol_state.value, state);
+        core.reset_execution_state_from_seed(&before).unwrap();
+        assert_eq!(core.disposal_symbol(Hint::Sync).unwrap(), sync_id);
+        assert_eq!(core.disposal_symbol(Hint::Async).unwrap(), async_id);
+        assert_eq!(core.symbol_state.value, state);
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+    }
+}
+
+#[test]
+fn disposal_symbol_pair_admission_is_atomic_at_both_identity_and_memory_limits() {
+    use disposal::Hint;
+    let make = || {
+        let mut core = quickjs_test_core();
+        core.config.node_builtins = NodeBuiltinTarget::Node24;
+        core
+    };
+    let mut reference = make();
+    let initial = reference.estimated_memory_bytes();
+    let id = reference.disposal_symbol(Hint::Sync).unwrap();
+    let needed = reference.estimated_memory_bytes();
+    let first = InterpreterCore::estimate_symbol_record_bytes(Some(&"Symbol.dispose".into()), None);
+    for limit in [initial, initial + first, needed - 1] {
+        let mut core = make();
+        let state = core.symbol_state.value.clone();
+        let len = core.heap.len();
+        core.config.max_total_memory_bytes = limit;
+        assert!(matches!(
+            core.disposal_symbol(Hint::Async),
+            Err(InterpreterError::MemoryBudgetExceeded { .. })
+        ));
+        assert_eq!(core.symbol_state.value, state);
+        assert_eq!(core.estimated_memory_bytes(), initial);
+        assert_eq!(core.recompute_estimated_memory_bytes(), initial);
+        assert_eq!(core.heap.len(), len);
+        core.config.max_total_memory_bytes = needed;
+        assert_eq!(core.disposal_symbol(Hint::Sync).unwrap(), id);
+        assert_eq!(core.estimated_memory_bytes(), needed);
+        assert_eq!(core.recompute_estimated_memory_bytes(), needed);
+    }
+    let mut core = make();
+    core.symbol_state.value.next_symbol_id = u32::MAX - 1;
+    let state = core.symbol_state.value.clone();
+    assert!(matches!(
+        core.disposal_symbol(Hint::Sync),
+        Err(InterpreterError::TypeError { .. })
+    ));
+    assert_eq!(core.symbol_state.value, state);
+    assert_eq!(core.estimated_memory_bytes(), initial);
+}
+
+#[test]
 fn symbol_registry_index_restores_exact_keys_without_changing_wire() {
     let mut state = RuntimeSymbolState::default();
     let keys = [

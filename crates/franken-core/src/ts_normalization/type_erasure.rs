@@ -40,12 +40,38 @@ pub fn erase(source: &str) -> String {
 /// are lowered. Reuse the annotation parser's exact type spans, so an omitted
 /// semicolon cannot make a declaration consume the next executable statement.
 pub fn erase_type_space_declarations(source: &str) -> String {
-    let Some(tokens) = tokenize(source) else {
+    let Some(eraser) = analyze_type_declarations(source) else {
         return source.to_owned();
     };
-    let Some(pairs) = delimiter_pairs(&tokens) else {
+    eraser.finish()
+}
+
+/// The two passes surround lowering of runtime TypeScript constructs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ErasurePass {
+    Declarations,
+    Annotations,
+}
+
+/// A CommonJS file already has a fixed format. Erasing an exported type
+/// must not insert the synthetic ESM marker used for format detection.
+/// Only the marker recorded by the eraser is suppressed. An explicit
+/// runtime export, or the same text inside a literal, is untouched.
+pub fn erase_commonjs(source: &str, pass: ErasurePass) -> String {
+    let analysis = match pass {
+        ErasurePass::Declarations => analyze_type_declarations(source),
+        ErasurePass::Annotations => analyze(source, 0),
+    };
+    let Some(mut eraser) = analysis else {
         return source.to_owned();
     };
+    eraser.module_marker = None;
+    eraser.finish()
+}
+
+fn analyze_type_declarations(source: &str) -> Option<Eraser<'_>> {
+    let tokens = tokenize(source)?;
+    let pairs = delimiter_pairs(&tokens)?;
     let mut eraser = Eraser {
         source,
         removed: vec![false; tokens.len()],
@@ -56,7 +82,7 @@ pub fn erase_type_space_declarations(source: &str) -> String {
         empty_statements: Vec::new(),
     };
     eraser.erase_type_space_declarations(true);
-    eraser.finish()
+    Some(eraser)
 }
 
 /// Erase TypeScript's prefix type assertions (`<T>value`), syntax only a
@@ -1037,4 +1063,30 @@ fn interpolation_end(source: &str, mut cursor: usize, depth: usize) -> Option<us
         previous_end = Some(token.end);
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commonjs_erasure_suppresses_only_generated_module_markers() {
+        let declaration = "export type Name = string;";
+        let value = "const text = 'export{};'; module.exports = text;";
+        let source = format!("{declaration}\r\n{value}");
+        let expected = format!("{}\r\n{value}", " ".repeat(declaration.len()));
+        for pass in [ErasurePass::Declarations, ErasurePass::Annotations] {
+            assert_eq!(erase_commonjs(&source, pass), expected);
+            for unchanged in [
+                "export{};",
+                "export const x = 1;",
+                "const broken = (",
+                "const type = 123;",
+                "",
+            ] {
+                assert_eq!(erase_commonjs(unchanged, pass), unchanged);
+            }
+        }
+        assert!(erase_type_space_declarations(&source).starts_with("export{};"));
+    }
 }

@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+use frankenengine_core::ts_normalization::type_erasure::{ErasurePass, erase_commonjs};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -480,12 +481,13 @@ pub fn prepare_source_entry_for_public_entrypoints(
             } else {
                 hashbang_prepared_source
             };
-            let normalization_output = normalize_typescript_to_es2020(
+            let normalization_output = normalize_typescript_source(
                 &assertion_free_source,
                 &TsNormalizationConfig::default(),
                 trace_id,
                 decision_id,
                 policy_id,
+                TypeScriptInput::from_label(source_label),
             )?;
             let source_ingestion = SourceIngestionSummary {
                 source_language,
@@ -541,12 +543,57 @@ pub fn normalize_typescript_to_es2020(
     decision_id: &str,
     policy_id: &str,
 ) -> Result<TsNormalizationOutput, TsNormalizationError> {
+    normalize_typescript_source(
+        source,
+        config,
+        trace_id,
+        decision_id,
+        policy_id,
+        TypeScriptInput::Snippet,
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TypeScriptInput {
+    Snippet,
+    File,
+    CommonJsFile,
+}
+
+impl TypeScriptInput {
+    fn from_label(label: &str) -> Self {
+        let label = label.to_ascii_lowercase();
+        if [".d.ts", ".d.mts", ".d.cts"]
+            .iter()
+            .any(|suffix| label.ends_with(suffix))
+        {
+            Self::Snippet
+        } else if label.ends_with(".cts") {
+            Self::CommonJsFile
+        } else if label.ends_with(".ts") || label.ends_with(".mts") {
+            Self::File
+        } else {
+            Self::Snippet
+        }
+    }
+}
+
+fn normalize_typescript_source(
+    source: &str,
+    config: &TsNormalizationConfig,
+    trace_id: &str,
+    decision_id: &str,
+    policy_id: &str,
+    input: TypeScriptInput,
+) -> Result<TsNormalizationOutput, TsNormalizationError> {
     let mut events = Vec::<NormalizationEvent>::new();
     let mut decisions = Vec::<NormalizationDecision>::new();
 
     let normalized_newlines = normalize_newlines(source);
     let mut current = normalized_newlines.trim().to_string();
-    if current.is_empty() {
+    let blank_file =
+        current.is_empty() && input != TypeScriptInput::Snippet && !source.contains('\u{85}');
+    if current.is_empty() && !blank_file {
         events.push(failure_event(
             trace_id,
             decision_id,
@@ -615,7 +662,11 @@ pub fn normalize_typescript_to_es2020(
     ));
     current = no_type_imports;
 
-    let type_space_declarations_stripped = strip_type_space_declarations(&current);
+    let type_space_declarations_stripped = if input == TypeScriptInput::CommonJsFile {
+        erase_commonjs(&current, ErasurePass::Declarations)
+    } else {
+        strip_type_space_declarations(&current)
+    };
     decisions.push(build_decision(
         "type_space_declaration_elision",
         type_space_declarations_stripped != current,
@@ -681,7 +732,11 @@ pub fn normalize_typescript_to_es2020(
     ));
     current = const_assertion_removed;
 
-    let type_annotations_stripped = strip_type_annotations(&current);
+    let type_annotations_stripped = if input == TypeScriptInput::CommonJsFile {
+        erase_commonjs(&current, ErasurePass::Annotations)
+    } else {
+        strip_type_annotations(&current)
+    };
     decisions.push(build_decision(
         "type_annotation_stripping",
         type_annotations_stripped != current,
@@ -743,7 +798,7 @@ pub fn normalize_typescript_to_es2020(
     current = jsx_lowered;
 
     let normalized_source = current;
-    if normalized_source.trim().is_empty() {
+    if input == TypeScriptInput::Snippet && normalized_source.trim().is_empty() {
         events.push(failure_event(
             trace_id,
             decision_id,
@@ -797,8 +852,39 @@ pub fn normalize_typescript_to_es2020(
         hostcall_stripped != normalized_source,
         "Hostcall generic type parameters stripped for ES2020 parser compatibility.",
     ));
-    let normalized_source = hostcall_stripped;
-    if normalized_source.trim().is_empty() {
+    let mut normalized_source = hostcall_stripped;
+    if blank_file {
+        // Keep the exact hashbang-prepared bytes, including CRLF. A verifier
+        // can bind these without needing a TypeScript compiler.
+        normalized_source = source.to_owned();
+    } else if normalized_source.trim().is_empty()
+        && input != TypeScriptInput::Snippet
+        && !normalized_source.contains('\u{85}')
+        && decisions.iter().any(|decision| {
+            decision.changed
+                && matches!(
+                    decision.step.as_str(),
+                    "type_only_import_elision"
+                        | "type_space_declaration_elision"
+                        | "type_annotation_stripping"
+                )
+        })
+    {
+        // An erased declaration has no runtime value. Preserve its statement
+        // boundary and the line map, including a file of only type imports
+        // where the elision pass left no padding to reuse.
+        if let Some(offset) = normalized_source.find(' ') {
+            normalized_source.replace_range(offset..offset + 1, ";");
+        } else {
+            normalized_source.push(';');
+        }
+        decisions.push(build_decision(
+            "type_only_file",
+            true,
+            "Emitted an empty statement for the erased declarations.",
+        ));
+    }
+    if !blank_file && normalized_source.trim().is_empty() {
         events.push(failure_event(
             trace_id,
             decision_id,
@@ -3399,6 +3485,95 @@ namespace Demo {
         .expect_err("empty source should fail");
 
         assert_eq!(error, TsNormalizationError::EmptySource);
+    }
+
+    #[test]
+    fn typescript_files_preserve_exact_empty_source_after_hashbang_preparation() {
+        for file in ["main.ts", "main.mts", "main.cts"] {
+            for (raw, expected) in [
+                ("", ""),
+                (" \t\r\n\u{2028}", " \t\r\n\u{2028}"),
+                ("#!ts\r\n ", "    \r\n "),
+                ("\u{feff}#!t", "      "),
+            ] {
+                let prepared =
+                    prepare_source_entry_for_public_entrypoints(raw, file, "t", "d", "p").unwrap();
+                assert_eq!(prepared.prepared_source, expected);
+                let info = &prepared.source_ingestion;
+                assert_eq!(info.source_language, SourceLanguage::TypeScript);
+                assert_eq!(info.original_source_hash, sha256_hex(raw));
+                assert_eq!(info.normalized_source_hash, sha256_hex(expected));
+                let output = prepared.normalization_output.unwrap();
+                assert!(output.capability_intents.is_empty());
+                assert!(output.typed_hostcall_annotations.is_empty());
+                assert_eq!(output.witness.normalized_hash, info.normalized_source_hash);
+            }
+            assert_eq!(
+                prepare_source_entry_for_public_entrypoints("\u{85}", file, "t", "d", "p"),
+                Err(TsNormalizationError::EmptySource)
+            );
+        }
+        for name in ["types.d.ts", "types.d.mts", "types.d.cts"] {
+            assert_eq!(
+                prepare_source_entry_for_public_entrypoints("", name, "t", "d", "p"),
+                Err(TsNormalizationError::EmptySource)
+            );
+        }
+    }
+
+    #[test]
+    fn typescript_files_retain_erasures_without_inventing_runtime_dependencies() {
+        for source in [
+            "type T = { value: number };",
+            "interface Result { ok: boolean }",
+            "declare const value: number;",
+            "import type { Foo } from './absent';",
+            "import type { Foo } from './absent';\ninterface T { foo: Foo }",
+        ] {
+            let prepared =
+                prepare_source_entry_for_public_entrypoints(source, "types.ts", "t", "d", "p")
+                    .unwrap();
+            let output = prepared.normalization_output.unwrap();
+            assert_eq!(prepared.prepared_source.trim(), ";", "{source}");
+            assert_eq!(output.normalized_source, prepared.prepared_source);
+            assert_eq!(
+                output.witness.normalized_hash,
+                sha256_hex(&prepared.prepared_source)
+            );
+            assert!(
+                output
+                    .witness
+                    .decisions
+                    .iter()
+                    .any(|d| d.changed && d.step == "type_only_file")
+            );
+            assert!(output.capability_intents.is_empty());
+        }
+
+        for (file, marker) in [("entry.mts", "export{};"), ("entry.cts", ";")] {
+            let prepared = prepare_source_entry_for_public_entrypoints(
+                "export type T = number;",
+                file,
+                "t",
+                "d",
+                "p",
+            )
+            .unwrap();
+            assert_eq!(prepared.prepared_source.trim(), marker);
+        }
+
+        let mixed = prepare_source_entry_for_public_entrypoints(
+            "export type Name = string;\nmodule.exports = 'export{};';",
+            "values.cts",
+            "t",
+            "d",
+            "p",
+        )
+        .unwrap();
+        assert_eq!(
+            mixed.prepared_source.trim(),
+            "module.exports = 'export{};';"
+        );
     }
 
     #[test]

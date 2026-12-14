@@ -2,6 +2,83 @@
 use super::*;
 
 #[test]
+fn uri_decode_percent_octets_match_strict_utf8_without_reinterpreting_results() {
+    use std::fmt::Write as _;
+    let check = |bytes: &[u8]| {
+        let mut encoded = String::new();
+        for byte in bytes {
+            write!(encoded, "%{byte:02X}").unwrap();
+        }
+        let expected = std::str::from_utf8(bytes).ok().map(JsString::from);
+        assert_eq!(
+            percent_decode_js_string(&JsString::from(&encoded), ""),
+            expected,
+            "{encoded}"
+        );
+    };
+    for first in 0..=u8::MAX {
+        check(&[first]);
+        for second in 0..=u8::MAX {
+            check(&[first, second]);
+        }
+    }
+    for first in 0xe0..=0xf5 {
+        for second in [0x00, 0x7f, 0x80, 0x8f, 0x90, 0x9f, 0xa0, 0xbf, 0xc0, 0xff] {
+            for tail in [0x00, 0x7f, 0x80, 0xbf, 0xc0, 0xff] {
+                check(&[first, second, tail]);
+                check(&[first, second, tail, 0x80]);
+                check(&[first, second, 0xbf, tail]);
+            }
+        }
+    }
+    let reserved = ";/?:@&=+$,#";
+    let encoded = JsString::from("π%2F%2f%3f%23%252F%F0%9F%9a%80+%00!");
+    assert_eq!(
+        percent_decode_js_string(&encoded, reserved),
+        Some(JsString::from("π%2F%2f%3f%23%2F🚀+\0!"))
+    );
+    assert_eq!(
+        percent_decode_js_string(&encoded, ""),
+        Some(JsString::from("π//?#%2F🚀+\0!"))
+    );
+}
+
+#[test]
+fn uri_decode_percent_preserves_lone_units_and_flat_storage_costs() {
+    let high = JsString::from_code_units(&[0xD800]);
+    let low = JsString::from_code_units(&[0xDC00]);
+    let encoded = high
+        .concat(&JsString::from("%41%2f%F0%9f%9a%80"))
+        .concat(&low);
+    for (reserved, expected) in [("/", "A%2f🚀"), ("", "A/🚀")] {
+        let result = percent_decode_js_string(&encoded, reserved).unwrap();
+        let mut units = vec![0xD800];
+        units.extend(expected.encode_utf16());
+        units.push(0xDC00);
+        assert_eq!(result.code_units_vec(), units);
+    }
+    for invalid in ["%", "%0", "%+1", "%cG", "%１a", "%\u{0131}A", "%\u{00ff}5"] {
+        let escaped = JsString::from(invalid);
+        assert!(percent_decode_js_string(&escaped, "").is_none());
+        assert!(percent_decode_js_string(&high.concat(&escaped), "").is_none());
+    }
+    let split = JsString::from("%E2")
+        .concat(&high)
+        .concat(&JsString::from("%82%AC"));
+    assert!(percent_decode_js_string(&split, "").is_none());
+    for part in ["z", "π", "📚a"] {
+        let text = part.repeat(2048);
+        let half = JsString::from(&text);
+        let rope = half.concat(&half);
+        let result = percent_decode_js_string(&rope, "").unwrap();
+        let flat = JsString::from(text.repeat(2));
+        assert_eq!(result, flat);
+        assert_eq!(result.concat_parts().nodes, 0);
+        assert_eq!(result.retained_bytes(31), flat.retained_bytes(31));
+    }
+}
+
+#[test]
 fn builtin_function_own_property_keys_are_canonical_and_realm_independent() {
     let key = |function: &BuiltinFunction| {
         InterpreterCore::builtin_function_own_property_key(function).expect("structural identity")

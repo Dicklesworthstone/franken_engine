@@ -3710,97 +3710,107 @@ where
     result
 }
 
-/// Percent-decode a URI-encoded string, handling UTF-8 sequences properly.
-/// Decode (ES2020 18.2.6.1.2): each `%XX` escape of an ASCII character is
-/// that character unless it is in `reserved` (decodeURI keeps `%2F` and
-/// its kin as written), and a multi-byte sequence must be complete,
-/// well-formed UTF-8 (no overlong forms or surrogates). `None` is the
-/// URIError case.
-pub(super) fn percent_decode_utf8(encoded: &str, reserved: &str) -> Option<String> {
-    pub(super) fn escaped_byte(bytes: &[u8], at: usize) -> Option<u8> {
-        if bytes.get(at) != Some(&b'%') {
-            return None;
+/// Decode one scalar from adjacent %XX triplets. The spelling is ASCII
+/// even when the caller has to preserve unpaired UTF-16 code units.
+#[inline]
+fn uri_escape<T: Copy + TryInto<u8>>(suffix: &[T]) -> Option<(char, usize)> {
+    fn hex(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            _ => None,
         }
-        let hex = bytes.get(at + 1..at + 3)?;
-        if !hex.iter().all(u8::is_ascii_hexdigit) {
-            return None;
-        }
-        u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()
     }
 
-    let bytes = encoded.as_bytes();
-    let mut out = String::with_capacity(encoded.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] != b'%' {
-            let ch = encoded[index..].chars().next()?;
-            out.push(ch);
-            index += ch.len_utf8();
-            continue;
+    let mut triplets = suffix.chunks_exact(3);
+    let mut next = || {
+        let digits = triplets.next()?;
+        if digits[0].try_into().ok()? != b'%' {
+            return None;
         }
-        let lead = escaped_byte(bytes, index)?;
-        if lead < 0x80 {
-            let ch = char::from(lead);
-            if reserved.contains(ch) {
-                out.push_str(&encoded[index..index + 3]);
+        let high = hex(digits[1].try_into().ok()?)?;
+        let low = hex(digits[2].try_into().ok()?)?;
+        Some((high << 4) | low)
+    };
+    let first = next()?;
+    let (mut scalar, width, minimum) = match first {
+        0..=0x7f => return Some((char::from(first), 3)),
+        0xc2..=0xdf => (u32::from(first & 0x1f), 2, 0x80),
+        0xe0..=0xef => (u32::from(first & 0x0f), 3, 0x800),
+        0xf0..=0xf4 => (u32::from(first & 0x07), 4, 0x10000),
+        _ => return None,
+    };
+    for _ in 1..width {
+        let byte = next()?;
+        if byte & 0xc0 != 0x80 {
+            return None;
+        }
+        scalar = (scalar << 6) | u32::from(byte & 0x3f);
+    }
+    // Reject overlong forms, surrogate encodings and values above U+10FFFF.
+    if scalar < minimum {
+        return None;
+    }
+    Some((char::from_u32(scalar)?, width * 3))
+}
+
+/// ES2020 Decode. Copy literal spans verbatim and preserve the original
+/// hex case of reserved escapes. Only the original input is scanned.
+/// A malformed escape returns `None` for the caller's URIError path.
+pub(super) fn percent_decode_js_string(encoded: &JsString, reserved: &str) -> Option<JsString> {
+    if let Some(text) = encoded.as_str() {
+        let Some(first) = text.find('%') else {
+            // Rebuilding a rope as a flat result affects retained byte
+            // accounting. Share only plain, already-flat ASCII storage.
+            if encoded.is_ascii() && encoded.concat_parts().nodes == 0 {
+                return Some(encoded.clone());
+            }
+            return Some(JsString::from(text));
+        };
+        let mut out = String::with_capacity(text.len());
+        out.push_str(&text[..first]);
+        let mut rest = &text[first..];
+        while !rest.is_empty() {
+            if !rest.starts_with('%') {
+                let len = rest.find('%').unwrap_or(rest.len());
+                out.push_str(&rest[..len]);
+                rest = &rest[len..];
+                continue;
+            }
+            let (ch, consumed) = uri_escape(rest.as_bytes())?;
+            if consumed == 3 && reserved.contains(ch) {
+                out.push_str(&rest[..3]);
             } else {
                 out.push(ch);
             }
-            index += 3;
-            continue;
+            rest = &rest[consumed..];
         }
-        let length = match lead.leading_ones() {
-            2 => 2,
-            3 => 3,
-            4 => 4,
-            _ => return None,
-        };
-        let mut sequence = Vec::with_capacity(length);
-        for position in 0..length {
-            sequence.push(escaped_byte(bytes, index + position * 3)?);
-        }
-        out.push_str(std::str::from_utf8(&sequence).ok()?);
-        index += length * 3;
+        return Some(JsString::from(out));
     }
-    Some(out)
-}
 
-/// [`percent_decode_utf8`] over a string's exact UTF-16 content: a lone
-/// surrogate, which no escape can contain, is kept as written (ES2020
-/// 18.2.6.1.2: a code unit other than `%` is appended unchanged), and the
-/// well-formed runs between them decode as before. A sequence of escapes
-/// that a surrogate interrupts is malformed either way.
-pub(super) fn percent_decode_js_string(encoded: &JsString, reserved: &str) -> Option<JsString> {
-    if let Some(text) = encoded.as_str() {
-        return percent_decode_utf8(text, reserved).map(JsString::from);
-    }
-    let units = encoded.code_units_vec();
-    let mut out: Vec<u16> = Vec::with_capacity(units.len());
-    let decode_run = |run: &[u16], out: &mut Vec<u16>| -> Option<()> {
-        let text = String::from_utf16(run).ok()?;
-        out.extend(percent_decode_utf8(&text, reserved)?.encode_utf16());
-        Some(())
-    };
-    let mut run_start = 0;
-    let mut index = 0;
-    while index < units.len() {
-        let unit = units[index];
-        let pair_follows = units
-            .get(index + 1)
-            .is_some_and(|next| (0xDC00..0xE000).contains(next));
-        if (0xD800..0xDC00).contains(&unit) && pair_follows {
-            index += 2;
+    // Keep literal surrogates intact. Decoding consumes at least three
+    // units for at most two outputs, so writes cannot overtake the reader.
+    let mut units = encoded.code_units_vec();
+    let mut read = 0;
+    let mut written = 0;
+    while read < units.len() {
+        if units[read] != u16::from(b'%') {
+            units[written] = units[read];
+            read += 1;
+            written += 1;
             continue;
         }
-        if (0xD800..0xE000).contains(&unit) {
-            decode_run(&units[run_start..index], &mut out)?;
-            out.push(unit);
-            run_start = index + 1;
+        let (ch, consumed) = uri_escape(&units[read..])?;
+        if consumed == 3 && reserved.contains(ch) {
+            units.copy_within(read..read + 3, written);
+            written += 3;
+        } else {
+            written += ch.encode_utf16(&mut units[written..]).len();
         }
-        index += 1;
+        read += consumed;
     }
-    decode_run(&units[run_start..], &mut out)?;
-    Some(JsString::from_code_units(&out))
+    Some(JsString::from_code_units(&units[..written]))
 }
 
 // ---------------------------------------------------------------------------

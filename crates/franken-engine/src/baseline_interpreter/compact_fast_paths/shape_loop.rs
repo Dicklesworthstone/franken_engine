@@ -1,20 +1,27 @@
-//! General counted integer + shaped-object `ShapeSlots` loop executor
-//! inside an already-admitted Compact Tier-I quantum (`RC-1210-4B`,
-//! `bd-rc-2026-12-10-epic-jjbob.16`).
+//! General counted integer + shaped-object `ShapeSlots` + dense `PackedSmi`
+//! array loop executor inside an already-admitted Compact Tier-I quantum
+//! (`RC-1210-4B`, `bd-rc-2026-12-10-epic-jjbob.16`).
 //!
-//! Runs any straight-line post-test loop whose body performs exact safe-integer
-//! register operations and/or monomorphic (or per-call-invariant polymorphic)
-//! reads and SMI writes to shaped `ShapeSlots` (`ShapedInline` or
-//! `ShapedOverflow`) on loop-invariant receiver objects.
+//! Runs any straight-line post-test loop (with a 2-op `Cmp+Branch` header or a
+//! 3-op `GetProperty+Cmp+Branch` header such as `for (i < arr.length)`) whose
+//! body performs exact safe-integer register operations, monomorphic (or
+//! per-call-invariant polymorphic) reads and SMI writes to shaped `ShapeSlots`
+//! (`ShapedInline` or `ShapedOverflow`), and/or zero-copy bounds-checked reads
+//! from verified `DenseElems::PackedSmi` arrays on loop-invariant receivers.
 //!
 //! Soundness & rollback contract (`#![forbid(unsafe_code)]`):
 //! - All execution runs on private stack arrays (`[i64; 64]` registers and
-//!   `[i32; 16]` deduplicated `(ObjectId, slot)` shadows). Aliasing between
-//!   receivers is exact because shadows are keyed by `(ObjectId, slot)`.
-//! - Any overflow past JS safe integers, `-0.0` mul/mod edge case, or `SetProp`
-//!   value outside `i32` SMI bounds stops cleanly before the failing iteration
-//!   and rolls back scratch via exact replay of the completed trip count so the
-//!   ordinary interpreter executes the failing iteration from `header_ip`.
+//!   `[i32; 16]` deduplicated `(ObjectId, slot)` shadows) plus read-only
+//!   `&[i32]` slices borrowed from verified `DenseElems::PackedSmi` arrays
+//!   (whose receivers are forbidden from `SetProp` mutation in the same loop).
+//!   Aliasing between shaped receivers is exact because shadows are keyed by
+//!   `(ObjectId, slot)`.
+//! - Any overflow past JS safe integers, `-0.0` mul/mod edge case, `SetProp`
+//!   value outside `i32` SMI bounds, or negative/out-of-bounds `GetDenseSmi`
+//!   index stops cleanly before the failing iteration and rolls back scratch
+//!   (including any per-iteration witness state) via exact replay of the
+//!   completed trip count so ordinary dispatch executes the failing iteration
+//!   from `header_ip`.
 //! - Cancellation checkpoints are polled in scratch at least as frequently as
 //!   `checkpoint_density`; a pending cancellation discards all scratch work.
 //! - `DeterministicEventWitness` (across `CanonicalPropertyResolution`,
@@ -27,7 +34,8 @@ use crate::checkpoint::CheckpointGuard;
 use crate::deterministic_replay::{DeterministicEventWitness, WitnessMode};
 
 use super::super::shape_ic::{
-    IpIcSlot, ModuleIcTable, PropertyWitnessWords, fold_witness_words_repeated,
+    IpIcSlot, ModuleIcTable, PropertyWitnessWords, SHAPE_ID_UNVERIFIED,
+    fold_own_index_property_found_mode, fold_witness_words_repeated,
 };
 use super::{
     CompactLoopQuantum, CompactTier1Program, FastOpcode as Op, FastScalar, InterpreterCore,
@@ -38,6 +46,7 @@ use super::{
 const SLOTS: usize = u64::BITS as usize;
 const MAX_STEPS: usize = 32;
 const MAX_PROP_SLOTS: usize = 16;
+const MAX_ARR_SLOTS: usize = 8;
 const MAX_WITNESS_WORDS: usize = 128;
 const MIN_TRIPS: u64 = 8;
 
@@ -94,6 +103,7 @@ enum Step {
     Ushr { dst: u8, lhs: u8, rhs: u8 },
     GetProp { dst: u8, prop_idx: u8 },
     SetProp { prop_idx: u8, val_reg: u8 },
+    GetDenseSmi { dst: u8, arr_idx: u8, idx_reg: u8 },
 }
 
 #[derive(Clone, Copy)]
@@ -109,6 +119,17 @@ struct LoopCond {
     lhs: usize,
     rhs: usize,
     jump_on_true: bool,
+    /// Optional 3-op header shaped-property load `(dst_reg, prop_idx)` executed
+    /// before the comparison (e.g. `r_len = arr.length; cmp = i < r_len; jump`).
+    header_prop: Option<(u8, u8)>,
+}
+
+struct WitnessPlan<'a> {
+    mode: WitnessMode,
+    words: &'a [u64],
+    header_word_len: usize,
+    step_word_ranges: &'a [(u8, u8)],
+    arr_oids: &'a [ObjectId],
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -127,7 +148,12 @@ fn integer(scalar: FastScalar) -> Option<i64> {
 }
 
 #[inline(always)]
-fn exec_step(step: Step, regs: &mut [i64; SLOTS], slots: &mut [i32; MAX_PROP_SLOTS]) -> bool {
+fn exec_step(
+    step: Step,
+    regs: &mut [i64; SLOTS],
+    slots: &mut [i32; MAX_PROP_SLOTS],
+    arr_slices: &[&[i32]; MAX_ARR_SLOTS],
+) -> bool {
     match step {
         Step::LoadInt { dst, val } => {
             regs[usize::from(dst)] = val;
@@ -235,7 +261,54 @@ fn exec_step(step: Step, regs: &mut [i64; SLOTS], slots: &mut [i32; MAX_PROP_SLO
             slots[usize::from(prop_idx)] = smi;
             true
         }
+        Step::GetDenseSmi {
+            dst,
+            arr_idx,
+            idx_reg,
+        } => {
+            let raw_idx = regs[usize::from(idx_reg)];
+            let Ok(idx) = usize::try_from(raw_idx) else {
+                return false;
+            };
+            let Some(&smi) = arr_slices[usize::from(arr_idx)].get(idx) else {
+                return false;
+            };
+            regs[usize::from(dst)] = i64::from(smi);
+            true
+        }
     }
+}
+
+#[inline(always)]
+fn eval_header_cond(
+    regs: &[i64; SLOTS],
+    slots: &[i32; MAX_PROP_SLOTS],
+    cond_spec: LoopCond,
+) -> Option<bool> {
+    let (a, b) = if let Some((dst, pidx)) = cond_spec.header_prop {
+        let v = i64::from(slots[usize::from(pidx)]);
+        let a = if cond_spec.lhs == usize::from(dst) {
+            v
+        } else {
+            regs[cond_spec.lhs]
+        };
+        let b = if cond_spec.rhs == usize::from(dst) {
+            v
+        } else {
+            regs[cond_spec.rhs]
+        };
+        (a, b)
+    } else {
+        (regs[cond_spec.lhs], regs[cond_spec.rhs])
+    };
+    let cond = match cond_spec.op {
+        Op::Lt => a < b,
+        Op::Lte => a <= b,
+        Op::Gt => a > b,
+        Op::Gte => a >= b,
+        _ => return None,
+    };
+    Some(cond == cond_spec.jump_on_true)
 }
 
 #[inline]
@@ -243,27 +316,93 @@ fn run_chunk(
     steps: &[Step],
     regs: &mut [i64; SLOTS],
     slots: &mut [i32; MAX_PROP_SLOTS],
+    arr_slices: &[&[i32]; MAX_ARR_SLOTS],
     cap: u64,
     cond_spec: LoopCond,
 ) -> (u64, ChunkExit) {
     let mut trips = 0u64;
     while trips < cap {
-        let a = regs[cond_spec.lhs];
-        let b = regs[cond_spec.rhs];
-        let cond = match cond_spec.op {
-            Op::Lt => a < b,
-            Op::Lte => a <= b,
-            Op::Gt => a > b,
-            Op::Gte => a >= b,
-            _ => return (trips, ChunkExit::Bailed),
+        let Some(continue_loop) = eval_header_cond(regs, slots, cond_spec) else {
+            return (trips, ChunkExit::Bailed);
         };
-        // Leave the final failing test to ordinary dispatch at the header.
-        if cond != cond_spec.jump_on_true {
+        // Leave the final failing test (and any 3-op header load) to ordinary dispatch.
+        if !continue_loop {
             return (trips, ChunkExit::LoopConditionFalse);
         }
+        if let Some((dst, pidx)) = cond_spec.header_prop {
+            regs[usize::from(dst)] = i64::from(slots[usize::from(pidx)]);
+        }
         for &step in steps {
-            if !exec_step(step, regs, slots) {
+            if !exec_step(step, regs, slots, arr_slices) {
                 return (trips, ChunkExit::Bailed);
+            }
+        }
+        trips += 1;
+    }
+    (trips, ChunkExit::Completed)
+}
+
+#[inline]
+fn run_chunk_witnessed(
+    steps: &[Step],
+    regs: &mut [i64; SLOTS],
+    slots: &mut [i32; MAX_PROP_SLOTS],
+    arr_slices: &[&[i32]; MAX_ARR_SLOTS],
+    witness: &mut DeterministicEventWitness,
+    plan: &WitnessPlan<'_>,
+    cap_and_cond: (u64, LoopCond),
+) -> (u64, ChunkExit) {
+    let (cap, cond_spec) = cap_and_cond;
+    let mut trips = 0u64;
+    while trips < cap {
+        let Some(continue_loop) = eval_header_cond(regs, slots, cond_spec) else {
+            return (trips, ChunkExit::Bailed);
+        };
+        if !continue_loop {
+            return (trips, ChunkExit::LoopConditionFalse);
+        }
+        if let Some((dst, pidx)) = cond_spec.header_prop {
+            regs[usize::from(dst)] = i64::from(slots[usize::from(pidx)]);
+            if plan.header_word_len > 0 {
+                fold_witness_words_repeated(witness, &plan.words[..plan.header_word_len], 1, 1);
+            }
+        }
+        for (step_idx, &step) in steps.iter().enumerate() {
+            if let Step::GetDenseSmi {
+                dst,
+                arr_idx,
+                idx_reg,
+            } = step
+            {
+                let raw_idx = regs[usize::from(idx_reg)];
+                let Ok(idx) = usize::try_from(raw_idx) else {
+                    return (trips, ChunkExit::Bailed);
+                };
+                let Some(&smi) = arr_slices[usize::from(arr_idx)].get(idx) else {
+                    return (trips, ChunkExit::Bailed);
+                };
+                regs[usize::from(dst)] = i64::from(smi);
+                fold_own_index_property_found_mode(
+                    plan.mode,
+                    witness,
+                    idx as u32,
+                    plan.arr_oids[usize::from(arr_idx)],
+                );
+            } else {
+                if !exec_step(step, regs, slots, arr_slices) {
+                    return (trips, ChunkExit::Bailed);
+                }
+                if matches!(step, Step::GetProp { .. }) {
+                    let (start, end) = plan.step_word_ranges[step_idx];
+                    if end > start {
+                        fold_witness_words_repeated(
+                            witness,
+                            &plan.words[usize::from(start)..usize::from(end)],
+                            1,
+                            1,
+                        );
+                    }
+                }
             }
         }
         trips += 1;
@@ -279,14 +418,69 @@ fn replay_exact(
     init_slots: &[i32; MAX_PROP_SLOTS],
     regs: &mut [i64; SLOTS],
     slots: &mut [i32; MAX_PROP_SLOTS],
-    trips: u64,
+    arr_slices: &[&[i32]; MAX_ARR_SLOTS],
+    replay_spec: (
+        u64,
+        LoopCond,
+        Option<(
+            DeterministicEventWitness,
+            &mut DeterministicEventWitness,
+            &WitnessPlan<'_>,
+        )>,
+    ),
 ) {
+    let (trips, cond_spec, mut witness_replay) = replay_spec;
     *regs = *init_regs;
     *slots = *init_slots;
+    if let Some((init_witness, ref mut target, _)) = witness_replay {
+        **target = init_witness;
+    }
     for _ in 0..trips {
-        for &step in steps {
-            let ok = exec_step(step, regs, slots);
-            debug_assert!(ok, "replaying already-completed trips must succeed");
+        if let Some((dst, pidx)) = cond_spec.header_prop {
+            regs[usize::from(dst)] = i64::from(slots[usize::from(pidx)]);
+            if let Some((_, ref mut witness, plan)) = witness_replay
+                && plan.header_word_len > 0
+            {
+                fold_witness_words_repeated(witness, &plan.words[..plan.header_word_len], 1, 1);
+            }
+        }
+        for (step_idx, &step) in steps.iter().enumerate() {
+            if let Some((_, ref mut witness, plan)) = witness_replay {
+                if let Step::GetDenseSmi {
+                    dst,
+                    arr_idx,
+                    idx_reg,
+                } = step
+                {
+                    let idx = usize::try_from(regs[usize::from(idx_reg)])
+                        .expect("replaying completed GetDenseSmi index");
+                    let smi = arr_slices[usize::from(arr_idx)][idx];
+                    regs[usize::from(dst)] = i64::from(smi);
+                    fold_own_index_property_found_mode(
+                        plan.mode,
+                        witness,
+                        idx as u32,
+                        plan.arr_oids[usize::from(arr_idx)],
+                    );
+                } else {
+                    let ok = exec_step(step, regs, slots, arr_slices);
+                    debug_assert!(ok, "replaying already-completed trips must succeed");
+                    if matches!(step, Step::GetProp { .. }) {
+                        let (start, end) = plan.step_word_ranges[step_idx];
+                        if end > start {
+                            fold_witness_words_repeated(
+                                witness,
+                                &plan.words[usize::from(start)..usize::from(end)],
+                                1,
+                                1,
+                            );
+                        }
+                    }
+                }
+            } else {
+                let ok = exec_step(step, regs, slots, arr_slices);
+                debug_assert!(ok, "replaying already-completed trips must succeed");
+            }
         }
     }
 }
@@ -312,11 +506,32 @@ pub(super) fn attempt(
     let lo = quantum.scc_lo as usize;
     let header = core.ip;
     let length = quantum.scc_contiguous_len as usize;
-    if !(3..=MAX_STEPS).contains(&length) || lo.checked_add(length) != header.checked_add(2) {
+    if !(3..=MAX_STEPS).contains(&length) {
         return AttemptOutcome::Ineligible;
     }
+    let Some(scc_end) = lo.checked_add(length) else {
+        return AttemptOutcome::Ineligible;
+    };
+    let has_header_prop = if header.checked_add(2) == Some(scc_end) {
+        false
+    } else if header.checked_add(3) == Some(scc_end) {
+        true
+    } else {
+        return AttemptOutcome::Ineligible;
+    };
     let ops = program.fast_ops_slice();
-    let (Some(&comparison), Some(&branch)) = (ops.get(header), ops.get(header + 1)) else {
+    let (header_prop_op, cmp_ip, branch_ip) = if has_header_prop {
+        let Some(&hp) = ops.get(header) else {
+            return AttemptOutcome::Ineligible;
+        };
+        if !matches!(hp.opcode, Op::GetProperty | Op::GetPropertyStatic) {
+            return AttemptOutcome::Ineligible;
+        }
+        (Some(hp), header + 1, header + 2)
+    } else {
+        (None, header, header + 1)
+    };
+    let (Some(&comparison), Some(&branch)) = (ops.get(cmp_ip), ops.get(branch_ip)) else {
         return AttemptOutcome::Ineligible;
     };
     if branch.lhs != comparison.dst
@@ -348,16 +563,12 @@ pub(super) fn attempt(
     let Some(registers) = core.registers.value.get(base..reg_end) else {
         return AttemptOutcome::Ineligible;
     };
+    let heap = &core.heap.value;
 
     let cmp_dst = usize::from(comparison.dst);
     let cmp_lhs = usize::from(comparison.lhs);
     let cmp_rhs = usize::from(comparison.rhs);
-    if cmp_dst >= frame_limit
-        || cmp_lhs >= frame_limit
-        || cmp_rhs >= frame_limit
-        || cmp_lhs == cmp_dst
-        || cmp_rhs == cmp_dst
-    {
+    if cmp_dst >= frame_limit || cmp_lhs >= frame_limit || cmp_rhs >= frame_limit {
         return AttemptOutcome::Ineligible;
     }
 
@@ -371,10 +582,6 @@ pub(super) fn attempt(
             regs[i] = *n;
             defined |= 1u64 << i;
         }
-    }
-    let cmp_sources = (1u64 << cmp_lhs) | (1u64 << cmp_rhs);
-    if defined & cmp_sources != cmp_sources {
-        return AttemptOutcome::Ineligible;
     }
 
     let mut steps = [Step::LoadInt { dst: 0, val: 0 }; MAX_STEPS];
@@ -392,8 +599,12 @@ pub(super) fn attempt(
     let mut prop_reads_per_iter = 0u64;
     let mut prop_writes_per_iter = 0u64;
     let mut reg_writes_per_iter = 0u64;
+    let mut arr_oids = [ObjectId(0); MAX_ARR_SLOTS];
+    let mut arr_slices: [&[i32]; MAX_ARR_SLOTS] = [&[]; MAX_ARR_SLOTS];
+    let mut arr_len = 0usize;
     let mut witness_words = [0u64; MAX_WITNESS_WORDS];
     let mut witness_word_len = 0usize;
+    let mut step_word_ranges = [(0u8, 0u8); MAX_STEPS];
 
     let intern_prop = |oid: ObjectId,
                        shape_id: u32,
@@ -421,6 +632,139 @@ pub(super) fn attempt(
         *len += 1;
         Some(idx as u8)
     };
+
+    // Resolve optional 3-op header property read (e.g. `arr.length` in `for (i < arr.length)`).
+    let mut header_prop: Option<(u8, u8)> = None;
+    let mut header_witness_len = 0usize;
+    if let Some(hp) = header_prop_op {
+        let is_static = hp.opcode == Op::GetPropertyStatic;
+        let h_dst = usize::from(hp.dst);
+        let h_obj_reg = usize::from(hp.lhs);
+        let h_key_reg = usize::from(hp.rhs);
+        if h_dst >= frame_limit
+            || h_obj_reg >= frame_limit
+            || (!is_static && h_key_reg >= frame_limit)
+        {
+            return AttemptOutcome::Ineligible;
+        }
+        let Value::Object(oid) = registers[h_obj_reg] else {
+            return AttemptOutcome::Ineligible;
+        };
+        invariant_regs |= 1u64 << h_obj_reg;
+        let expected_key = if is_static {
+            let Some(k) = module.constant_pool.get(hp.payload as usize) else {
+                return AttemptOutcome::Ineligible;
+            };
+            k
+        } else {
+            invariant_regs |= 1u64 << h_key_reg;
+            let Value::Str(k) = &registers[h_key_reg] else {
+                return AttemptOutcome::Ineligible;
+            };
+            k
+        };
+        let Some(ic_slot) = ic_table.slots.get(header) else {
+            return AttemptOutcome::Ineligible;
+        };
+        let Some((cur_shape, obj)) = heap.get_with_shape(oid.0 as usize) else {
+            return AttemptOutcome::Ineligible;
+        };
+        if !obj.properties.is_shaped() {
+            return AttemptOutcome::Ineligible;
+        }
+        let (matched_shape, matched_slot, matched_key, cached_witness) = match ic_slot {
+            IpIcSlot::PropRead {
+                shape_id,
+                key,
+                slot,
+                last_obj_id,
+                witness,
+            } => {
+                if key != expected_key || cur_shape != *shape_id {
+                    return AttemptOutcome::Ineligible;
+                }
+                (
+                    *shape_id,
+                    *slot as usize,
+                    key,
+                    (*last_obj_id == oid).then_some(witness),
+                )
+            }
+            IpIcSlot::PolyPropRead(entries) => {
+                let Some(entry) = entries
+                    .iter()
+                    .find(|e| e.shape_id == cur_shape && &e.key == expected_key)
+                else {
+                    return AttemptOutcome::Ineligible;
+                };
+                (entry.shape_id, entry.slot, &entry.key, None)
+            }
+            IpIcSlot::Empty => return AttemptOutcome::Defer,
+            _ => return AttemptOutcome::Ineligible,
+        };
+        let Some(smi) = obj
+            .properties
+            .get_ordinary_slot_tagged(matched_slot)
+            .and_then(|tv| tv.as_smi())
+        else {
+            return AttemptOutcome::Ineligible;
+        };
+        let Some(prop_idx) = intern_prop(
+            oid,
+            matched_shape,
+            matched_slot,
+            smi,
+            &mut prop_bindings,
+            &mut prop_slots,
+            &mut prop_len,
+        ) else {
+            return AttemptOutcome::Ineligible;
+        };
+        if limits.witness_mode != WitnessMode::BoundaryOnly {
+            if let Some(witness) = cached_witness {
+                if !witness.append_mix_words_into(
+                    limits.witness_mode,
+                    &mut witness_words,
+                    &mut witness_word_len,
+                ) {
+                    return AttemptOutcome::Ineligible;
+                }
+            } else if let Some(k) = matched_key.as_str() {
+                let computed =
+                    PropertyWitnessWords::for_own_string_mode(limits.witness_mode, k, oid);
+                if !computed.append_mix_words_into(
+                    limits.witness_mode,
+                    &mut witness_words,
+                    &mut witness_word_len,
+                ) {
+                    return AttemptOutcome::Ineligible;
+                }
+            } else {
+                return AttemptOutcome::Ineligible;
+            }
+            header_witness_len = witness_word_len;
+        }
+        prop_reads_per_iter += 1;
+        header_prop = Some((h_dst as u8, prop_idx));
+    }
+
+    let cmp_sources = (1u64 << cmp_lhs) | (1u64 << cmp_rhs);
+    if let Some((h_dst, _)) = header_prop {
+        let h_dst_u = usize::from(h_dst);
+        if (cmp_lhs == cmp_dst && h_dst_u != cmp_lhs) || (cmp_rhs == cmp_dst && h_dst_u != cmp_rhs)
+        {
+            return AttemptOutcome::Ineligible;
+        }
+        let cmp_defined = defined | (1u64 << h_dst_u);
+        if cmp_defined & cmp_sources != cmp_sources {
+            return AttemptOutcome::Ineligible;
+        }
+        if h_dst_u != cmp_dst {
+            defined |= 1u64 << h_dst_u;
+        }
+    } else if cmp_lhs == cmp_dst || cmp_rhs == cmp_dst || (defined & cmp_sources) != cmp_sources {
+        return AttemptOutcome::Ineligible;
+    }
 
     for (offset, &op) in body.iter().enumerate() {
         let op_ip = lo + offset;
@@ -560,6 +904,44 @@ pub(super) fn attempt(
                     return AttemptOutcome::Ineligible;
                 };
                 invariant_regs |= 1u64 << obj_reg;
+                if !is_static && (defined & (1u64 << key_reg)) != 0 {
+                    // Indexed read on a verified `DenseElems::PackedSmi` receiver.
+                    let Some((cur_shape, obj)) = heap.get_with_shape(oid.0 as usize) else {
+                        return AttemptOutcome::Ineligible;
+                    };
+                    if cur_shape == SHAPE_ID_UNVERIFIED {
+                        return AttemptOutcome::Ineligible;
+                    }
+                    let Some(slice) = obj.properties.packed_smi_slice() else {
+                        return AttemptOutcome::Ineligible;
+                    };
+                    if slice.is_empty() {
+                        return AttemptOutcome::Ineligible;
+                    }
+                    let arr_idx =
+                        if let Some(pos) = arr_oids[..arr_len].iter().position(|&id| id == oid) {
+                            pos as u8
+                        } else {
+                            if arr_len >= MAX_ARR_SLOTS {
+                                return AttemptOutcome::Ineligible;
+                            }
+                            let idx = arr_len;
+                            arr_oids[idx] = oid;
+                            arr_slices[idx] = slice;
+                            arr_len += 1;
+                            idx as u8
+                        };
+                    steps[step_len] = Step::GetDenseSmi {
+                        dst: dst as u8,
+                        arr_idx,
+                        idx_reg: key_reg as u8,
+                    };
+                    step_len += 1;
+                    defined |= 1u64 << dst;
+                    written |= 1u64 << dst;
+                    reg_writes_per_iter += 1;
+                    continue;
+                }
                 let expected_key = if is_static {
                     let Some(k) = module.constant_pool.get(op.payload as usize) else {
                         return AttemptOutcome::Ineligible;
@@ -575,7 +957,7 @@ pub(super) fn attempt(
                 let Some(ic_slot) = ic_table.slots.get(op_ip) else {
                     return AttemptOutcome::Ineligible;
                 };
-                let Some((cur_shape, obj)) = core.heap.value.get_with_shape(oid.0 as usize) else {
+                let Some((cur_shape, obj)) = heap.get_with_shape(oid.0 as usize) else {
                     return AttemptOutcome::Ineligible;
                 };
                 if !obj.properties.is_shaped() {
@@ -630,6 +1012,7 @@ pub(super) fn attempt(
                     return AttemptOutcome::Ineligible;
                 };
                 if limits.witness_mode != WitnessMode::BoundaryOnly {
+                    let word_start = witness_word_len;
                     if let Some(witness) = cached_witness {
                         if !witness.append_mix_words_into(
                             limits.witness_mode,
@@ -651,6 +1034,7 @@ pub(super) fn attempt(
                     } else {
                         return AttemptOutcome::Ineligible;
                     }
+                    step_word_ranges[step_len] = (word_start as u8, witness_word_len as u8);
                 }
                 steps[step_len] = Step::GetProp {
                     dst: dst as u8,
@@ -713,7 +1097,7 @@ pub(super) fn attempt(
                 if key != expected_key {
                     return AttemptOutcome::Ineligible;
                 }
-                let Some((cur_shape, obj)) = core.heap.value.get_with_shape(oid.0 as usize) else {
+                let Some((cur_shape, obj)) = heap.get_with_shape(oid.0 as usize) else {
                     return AttemptOutcome::Ineligible;
                 };
                 if cur_shape != *shape_id || !obj.properties.is_shaped() {
@@ -749,7 +1133,18 @@ pub(super) fn attempt(
         }
     }
 
-    let outputs = written | (1u64 << cmp_dst);
+    // Never allow `SetProp` to mutate any receiver whose `PackedSmi` elements
+    // are read in the same loop (e.g. writing `arr.length` mid-loop).
+    if arr_len > 0 && prop_dirty_mask != 0 {
+        for (k, binding) in prop_bindings[..prop_len].iter().enumerate() {
+            if (prop_dirty_mask & (1u16 << k)) != 0 && arr_oids[..arr_len].contains(&binding.oid) {
+                return AttemptOutcome::Ineligible;
+            }
+        }
+    }
+
+    let header_prop_dst_bit = header_prop.map_or(0u64, |(dst, _)| 1u64 << usize::from(dst));
+    let outputs = written | (1u64 << cmp_dst) | header_prop_dst_bit;
     if outputs & invariant_regs != 0 {
         return AttemptOutcome::Ineligible;
     }
@@ -762,8 +1157,9 @@ pub(super) fn attempt(
     // Exact per-iteration tick & write weights matching `execute_hoisted_fast_tarjan_quantum`.
     let extra_ticks_per_trip = 4u64.saturating_mul(prop_writes_per_iter);
     let ticks_per_trip = (length as u64).saturating_add(extra_ticks_per_trip);
+    let header_reg_writes = if header_prop.is_some() { 2u64 } else { 1u64 };
     let writes_per_trip = reg_writes_per_iter
-        .saturating_add(1) // comparison dst
+        .saturating_add(header_reg_writes)
         .saturating_add(2u64.saturating_mul(prop_writes_per_iter));
 
     // Leave at least one full trip before `budget_limit` so ordinary dispatch
@@ -807,10 +1203,20 @@ pub(super) fn attempt(
         lhs: cmp_lhs,
         rhs: cmp_rhs,
         jump_on_true,
+        header_prop,
     };
     let init_regs = regs;
     let init_slots = prop_slots;
     let active_steps = &steps[..step_len];
+    let use_witnessed_chunk = arr_len > 0 && limits.witness_mode != WitnessMode::BoundaryOnly;
+    let witness_plan = WitnessPlan {
+        mode: limits.witness_mode,
+        words: &witness_words[..witness_word_len],
+        header_word_len: header_witness_len,
+        step_word_ranges: &step_word_ranges[..step_len],
+        arr_oids: &arr_oids[..arr_len],
+    };
+    let mut trial_witness = det_witness;
     let mut iterations = 0u64;
     let mut bailed = false;
     let mut exited_loop = false;
@@ -822,8 +1228,26 @@ pub(super) fn attempt(
             interval
         };
         let wanted = chunk_limit.min(cap - iterations);
-        let (completed, exit) =
-            run_chunk(active_steps, &mut regs, &mut prop_slots, wanted, cond_spec);
+        let (completed, exit) = if use_witnessed_chunk {
+            run_chunk_witnessed(
+                active_steps,
+                &mut regs,
+                &mut prop_slots,
+                &arr_slices,
+                &mut trial_witness,
+                &witness_plan,
+                (wanted, cond_spec),
+            )
+        } else {
+            run_chunk(
+                active_steps,
+                &mut regs,
+                &mut prop_slots,
+                &arr_slices,
+                wanted,
+                cond_spec,
+            )
+        };
         if limits
             .checkpoint
             .is_some_and(CheckpointGuard::is_cancel_pending)
@@ -859,7 +1283,12 @@ pub(super) fn attempt(
             &init_slots,
             &mut regs,
             &mut prop_slots,
-            iterations,
+            &arr_slices,
+            (
+                iterations,
+                cond_spec,
+                use_witnessed_chunk.then_some((det_witness, &mut trial_witness, &witness_plan)),
+            ),
         );
     }
 
@@ -870,7 +1299,9 @@ pub(super) fn attempt(
         let i = mask.trailing_zeros() as usize;
         mask &= mask - 1;
         max_written_rel = max_written_rel.max(i + 1);
-        core.registers.value[base + i] = if (written & (1u64 << i)) == 0 {
+        core.registers.value[base + i] = if (written & (1u64 << i)) != 0 {
+            Value::Int(regs[i])
+        } else if i == cmp_dst {
             Value::Bool(jump_on_true)
         } else {
             Value::Int(regs[i])
@@ -899,15 +1330,20 @@ pub(super) fn attempt(
     }
 
     // Commit exact property-resolution witness digest once.
-    let mut next_witness = det_witness;
-    if prop_reads_per_iter > 0 && limits.witness_mode != WitnessMode::BoundaryOnly {
-        fold_witness_words_repeated(
-            &mut next_witness,
-            &witness_words[..witness_word_len],
-            prop_reads_per_iter,
-            iterations,
-        );
-    }
+    let next_witness = if use_witnessed_chunk {
+        trial_witness
+    } else {
+        let mut w = det_witness;
+        if prop_reads_per_iter > 0 && limits.witness_mode != WitnessMode::BoundaryOnly {
+            fold_witness_words_repeated(
+                &mut w,
+                &witness_words[..witness_word_len],
+                prop_reads_per_iter,
+                iterations,
+            );
+        }
+        w
+    };
 
     AttemptOutcome::Ran(Batch {
         iterations,

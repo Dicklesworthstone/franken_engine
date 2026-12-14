@@ -685,6 +685,16 @@ impl DenseElems {
         }
     }
 
+    /// Borrow the contiguous live `i32` slice when elements are stored as
+    /// `DenseElems::PackedSmi` (zero-copy hot-loop read path).
+    #[inline(always)]
+    pub fn packed_smi_slice(&self) -> Option<&[i32]> {
+        match self {
+            Self::PackedSmi(v, head) => Some(&v[*head as usize..]),
+            _ => None,
+        }
+    }
+
     /// Monotonically widen `PackedSmi` -> `PackedF64`.
     fn widen_smi_to_f64(&mut self) {
         let Self::PackedSmi(smis, head) = std::mem::take(self) else {
@@ -1852,6 +1862,14 @@ impl ObjectProperties {
             return self.dense_elems.get_tagged(index);
         }
         None
+    }
+
+    /// Borrow the contiguous dense `i32` element slice when elements are
+    /// `DenseElems::PackedSmi`. Callers must verify `shape_id != SHAPE_ID_UNVERIFIED`
+    /// before reading elements directly.
+    #[inline(always)]
+    pub fn packed_smi_slice(&self) -> Option<&[i32]> {
+        self.dense_elems.packed_smi_slice()
     }
 
     #[inline]

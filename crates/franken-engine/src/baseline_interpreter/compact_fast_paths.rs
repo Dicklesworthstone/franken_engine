@@ -4002,11 +4002,14 @@ impl InterpreterCore {
                 }
                 if ip == header_ip
                     && !shape_loop_ineligible
+                    && quantum.scc_contiguous_len >= 3
                     && (!gc_safe_at_depth
                         || (self.heap.value.live_len() < gc_trigger_objects
                             && est_mem < gc_trigger_bytes))
                 {
-                    let backedge_ip = header_ip + 1;
+                    let backedge_ip = (quantum.scc_lo as usize)
+                        .saturating_add(quantum.scc_contiguous_len as usize)
+                        .saturating_sub(1);
                     let current_backedges = if tracked_backedge_ip == backedge_ip {
                         tracked_backedge_base.wrapping_add(tracked_backedge_delta)
                     } else {
@@ -15787,6 +15790,176 @@ mod tests {
                     > 0,
                 "reuse {mode:?} must fold non-zero events"
             );
+        }
+    }
+
+    #[test]
+    fn shape_loop_dense_packed_smi_and_array_length_header_match_tier_r() {
+        use crate::deterministic_replay::WitnessMode;
+
+        let cases: &[(&str, &str)] = &[
+            (
+                "dense_masked_read_2op_header",
+                r#"
+                    const arr = [];
+                    for (let i = 0; i < 64; i++) arr.push((i * 7 + 3) | 0);
+                    let sum = 0;
+                    for (let i = 0; i < 600; i++) {
+                        sum += arr[i & 63];
+                    }
+                    sum
+                "#,
+            ),
+            (
+                "dense_array_length_3op_header",
+                r#"
+                    const arr = [];
+                    for (let i = 0; i < 400; i++) arr.push(i * 3 - 50);
+                    let sum = 0;
+                    for (let i = 0; i < arr.length; i++) {
+                        sum += arr[i];
+                    }
+                    sum
+                "#,
+            ),
+            (
+                "dense_array_length_plus_shaped_prop",
+                r#"
+                    const arr = [];
+                    for (let i = 0; i < 300; i++) arr.push(i + 1);
+                    const cfg = { bias: 11, scale: 2 };
+                    let sum = 0;
+                    for (let i = 0; i < arr.length; i++) {
+                        sum += arr[i] * cfg.scale + cfg.bias;
+                    }
+                    sum
+                "#,
+            ),
+            (
+                "dense_oob_positive_bail",
+                r#"
+                    const arr = [];
+                    for (let i = 0; i < 40; i++) arr.push(i + 1);
+                    let sum = 0;
+                    for (let i = 0; i <= arr.length; i++) {
+                        sum += arr[i];
+                    }
+                    String(sum)
+                "#,
+            ),
+            (
+                "dense_negative_index_bail",
+                r#"
+                    const arr = [];
+                    for (let i = 0; i < 40; i++) arr.push(i + 1);
+                    let sum = 0;
+                    for (let i = 30; i >= -5; i--) {
+                        sum += arr[i];
+                    }
+                    String(sum)
+                "#,
+            ),
+            (
+                "self_mutating_3op_header_bound",
+                r#"
+                    const o = { n: 200 };
+                    let sum = 0;
+                    for (let i = 0; i < o.n; i++) {
+                        o.n = o.n - 1;
+                        sum += i;
+                    }
+                    sum * 1000 + o.n
+                "#,
+            ),
+            (
+                "dense_overflow_rollback_with_witness",
+                r#"
+                    const arr = [];
+                    for (let i = 0; i < 64; i++) arr.push(1000000);
+                    let sum = 9007199234740991;
+                    for (let i = 0; i < 50; i++) {
+                        sum += arr[i & 63];
+                    }
+                    sum
+                "#,
+            ),
+        ];
+
+        for &(name, src) in cases {
+            let module = lower_script(src);
+            let program = CompactTier1Program::compile(&module).expect("compile compact");
+            for mode in [
+                WitnessMode::CanonicalPropertyResolution,
+                WitnessMode::CompactDiagnosticTuple,
+                WitnessMode::BoundaryOnly,
+            ] {
+                let mut cfg = InterpreterConfig::quickjs_defaults();
+                cfg.instruction_budget = 2_000_000;
+                cfg.granted_capabilities = test_capabilities();
+                cfg.witness_mode = mode;
+
+                let mut tier_r = InterpreterCore::new(cfg.clone(), "shape-loop-dense");
+                let r_res = tier_r
+                    .execute_with_trace_handoff(&module, None, TraceHandoff::RetainInCore)
+                    .expect("Tier-R execution");
+
+                let mut tier_i = InterpreterCore::new(cfg, "shape-loop-dense");
+                let i_res = tier_i
+                    .execute_with_trace_handoff(&module, Some(&program), TraceHandoff::RetainInCore)
+                    .expect("Tier-I execution");
+
+                assert_eq!(i_res.value, r_res.value, "{name} mode={mode:?} value");
+                assert_eq!(
+                    i_res.instructions_executed, r_res.instructions_executed,
+                    "{name} mode={mode:?} ticks"
+                );
+                assert_eq!(
+                    tier_i.estimated_memory_bytes(),
+                    tier_r.estimated_memory_bytes(),
+                    "{name} mode={mode:?} est_mem"
+                );
+                assert_eq!(
+                    tier_i.seed_epoch, tier_r.seed_epoch,
+                    "{name} mode={mode:?} seed_epoch"
+                );
+                assert_eq!(
+                    tier_i.nondeterminism_trace, tier_r.nondeterminism_trace,
+                    "{name} mode={mode:?} witness"
+                );
+                assert_eq!(tier_i.events, tier_r.events, "{name} mode={mode:?} events");
+            }
+        }
+
+        // Tight instruction budget sweep on `for (let i = 0; i < arr.length; i++)`.
+        let budget_mod = lower_script(cases[1].1);
+        let budget_prog = CompactTier1Program::compile(&budget_mod).expect("compile dense budget");
+        for budget in [4500u64, 5200, 5800, 6500, 7500] {
+            let mut bcfg = InterpreterConfig::quickjs_defaults();
+            bcfg.instruction_budget = budget;
+            bcfg.granted_capabilities = test_capabilities();
+            let mut br = InterpreterCore::new(bcfg.clone(), "shape-loop-dense-budget");
+            let r_out =
+                br.execute_with_trace_handoff(&budget_mod, None, TraceHandoff::RetainInCore);
+            let mut bi = InterpreterCore::new(bcfg, "shape-loop-dense-budget");
+            let i_out = bi.execute_with_trace_handoff(
+                &budget_mod,
+                Some(&budget_prog),
+                TraceHandoff::RetainInCore,
+            );
+            assert_eq!(i_out.is_ok(), r_out.is_ok(), "dense budget={budget}");
+            assert_eq!(
+                bi.instructions_executed, br.instructions_executed,
+                "dense budget={budget} ticks"
+            );
+            assert_eq!(
+                bi.seed_epoch, br.seed_epoch,
+                "dense budget={budget} seed_epoch"
+            );
+            assert_eq!(
+                bi.nondeterminism_trace, br.nondeterminism_trace,
+                "dense budget={budget} witness"
+            );
+            assert_eq!(bi.events, br.events, "dense budget={budget} events");
         }
     }
 }

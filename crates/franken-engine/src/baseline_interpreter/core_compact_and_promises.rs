@@ -3749,13 +3749,11 @@ impl InterpreterCore {
         value_label: &Label,
         done_label: &Label,
     ) -> Result<Value, InterpreterError> {
-        let result_id = self.alloc_object_with_prototype(None)?;
         let (value, done) = match next_value {
             Some(value) => (value, false),
             None => (Value::Undefined, true),
         };
-        self.set_object_property(result_id, "value".to_string(), value)?;
-        self.set_object_property(result_id, "done".to_string(), Value::Bool(done))?;
+        let result_id = self.create_iterator_result_object(value, &Label::Public, done)?;
         let combined_value_label = value_label.join(done_label);
         if combined_value_label != Label::Public {
             self.set_own_runtime_property_label(

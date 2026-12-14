@@ -3456,6 +3456,107 @@ fn generator_start_budget_failure_preserves_suspended_start_phase() {
 }
 
 #[test]
+fn iterator_result_pair_matches_individual_writes_including_partial_allocations() {
+    let run = |fast, value: &Value, label: &Label, done, bytes| {
+        let mut core = quickjs_test_core();
+        let index = core.heap.len();
+        core.config.max_total_memory_bytes = core.estimated_memory_bytes() + bytes;
+        let result = if fast {
+            core.generator_result_object_labeled(value.clone(), label, done)
+        } else {
+            (|| -> Result<Value, InterpreterError> {
+                let id = core.alloc_object_with_prototype(None)?;
+                core.set_object_property(id, "value".into(), value.clone())?;
+                if label != &Label::Public {
+                    core.set_own_property_label(id, "value", label)?;
+                }
+                core.set_object_property(id, "done".into(), Value::Bool(done))?;
+                Ok(Value::Object(id))
+            })()
+        };
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+        (
+            result,
+            core.heap.get(index).cloned(),
+            core.heap.slot_shape_id(index),
+            core.gc_is_remembered(ObjectId(index as u32)),
+            core.estimated_memory_bytes(),
+            core.heap.estimated_bytes(),
+            core.seed_epoch,
+        )
+    };
+    let base = MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES;
+    for (value, label) in [
+        (Value::Undefined, Label::Public),
+        (Value::Int(123), Label::Public),
+        (Value::Float(Float64(-0.0)), Label::Public),
+        (Value::str("inline"), Label::Public),
+        (Value::str("multi-byte λ"), Label::Public),
+        (Value::Symbol(WellKnownSymbol::Iterator.id()), Label::Public),
+        (Value::Int(99), Label::Secret),
+    ] {
+        for done in [false, true] {
+            for bytes in [
+                base - 1,
+                base,
+                base + 7,
+                base + 8,
+                base + 15,
+                base + 16,
+                base + 512,
+            ] {
+                let fast = run(true, &value, &label, done, bytes);
+                assert_eq!(fast, run(false, &value, &label, done, bytes));
+                if bytes >= base + 512 {
+                    assert!(fast.0.is_ok());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn iterator_result_instances_share_only_the_layout_and_keep_yielded_objects_alive() {
+    let mut core = quickjs_test_core();
+    let child = core.alloc_object_with_prototype(None).unwrap();
+    let result = core
+        .alloc_iterator_result_object(Some(Value::Object(child)))
+        .unwrap();
+    let other = core.generator_result_object(Value::Int(12), true).unwrap();
+    let (Value::Object(first), Value::Object(second)) = (result.clone(), other.clone()) else {
+        unreachable!()
+    };
+    assert_ne!(first, second);
+    let shape = core.heap.slot_shape_id(first.0 as usize).unwrap();
+    assert_ne!(shape, shape_ic::SHAPE_ID_UNVERIFIED);
+    assert_eq!(core.heap.slot_shape_id(second.0 as usize), Some(shape));
+    let descriptor = core.shape_table.descriptor(shape).unwrap();
+    assert_eq!(descriptor.key_at(0), Some("value"));
+    assert_eq!(descriptor.key_at(1), Some("done"));
+    core.set_object_property(second, "value".into(), Value::Int(123))
+        .unwrap();
+    core.write_reg(0, result).unwrap();
+    core.write_reg(1, other).unwrap();
+    core.gc_safe_point();
+    assert!(core.heap.get(child.0 as usize).is_some());
+    assert_eq!(
+        core.heap[first.0 as usize].properties.get_value("value"),
+        Some(Value::Object(child))
+    );
+    assert_eq!(
+        core.heap[second.0 as usize].properties.get_value("value"),
+        Some(Value::Int(123))
+    );
+    assert_eq!(
+        core.estimated_memory_bytes(),
+        core.recompute_estimated_memory_bytes()
+    );
+}
+
+#[test]
 fn iterator_result_reads_match_generic_get_at_each_observation_boundary() {
     use crate::deterministic_replay::WitnessMode;
 

@@ -9894,6 +9894,22 @@ impl Heap {
         expected_slot: usize,
         to_shape_id: u32,
     ) -> Result<u64, Value> {
+        self.extend_plain_shape(index, value, expected_slot, to_shape_id, |props, value| {
+            props.push_shaped_slot(next_shape, value)
+        })
+    }
+
+    /// Install one or more slots and publish the resulting shape together
+    /// with the measured heap delta. The writer returns the last slot.
+    #[inline]
+    fn extend_plain_shape<T>(
+        &mut self,
+        index: usize,
+        value: T,
+        expected_slot: usize,
+        to_shape_id: u32,
+        write: impl FnOnce(&mut ObjectProperties, T) -> Result<usize, T>,
+    ) -> Result<u64, T> {
         let Some(slot) = self
             .chunks
             .get_mut(index / HEAP_CHUNK_SLOTS)
@@ -9904,7 +9920,7 @@ impl Heap {
             return Err(value);
         };
         let before = slot.object.properties.estimated_bytes();
-        let inserted_slot = slot.object.properties.push_shaped_slot(next_shape, value)?;
+        let inserted_slot = write(&mut slot.object.properties, value)?;
         let after = slot.object.properties.estimated_bytes();
         let delta = after.saturating_sub(before);
         if before != after && !slot.dirty.get() {

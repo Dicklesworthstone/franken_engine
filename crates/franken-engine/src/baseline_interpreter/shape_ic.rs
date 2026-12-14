@@ -764,6 +764,7 @@ pub(super) struct ShapeTable {
     empty_plain_shape_id: u32,
     empty_array_shape_id: u32,
     dense_array_with_length_shape_id: u32,
+    iterator_result_shape_id: u32,
 }
 
 const MAX_SHAPES: usize = 4096;
@@ -784,6 +785,7 @@ impl ShapeTable {
         self.empty_plain_shape_id = SHAPE_ID_UNVERIFIED;
         self.empty_array_shape_id = SHAPE_ID_UNVERIFIED;
         self.dense_array_with_length_shape_id = SHAPE_ID_UNVERIFIED;
+        self.iterator_result_shape_id = SHAPE_ID_UNVERIFIED;
     }
 
     /// Cached deterministic `ShapeId` for a freshly allocated empty plain
@@ -833,6 +835,22 @@ impl ShapeTable {
     pub(super) fn dense_array_with_length_descriptor(&mut self) -> Option<Arc<ShapeDescriptor>> {
         let id = self.dense_array_with_length_shape_id();
         self.descriptor(id).cloned()
+    }
+
+    /// Follow exactly the two ordinary transitions used by CreateIterResultObject.
+    /// Reuse the final descriptor until the table is cleared.
+    #[inline]
+    pub(super) fn iterator_result_descriptor(&mut self) -> Option<Arc<ShapeDescriptor>> {
+        if self.iterator_result_shape_id == SHAPE_ID_UNVERIFIED {
+            let root = self.empty_plain_shape_id();
+            let (value, _, _) =
+                self.transition_add_property(root, "value", SHAPE_FLAG_DEFAULT_DATA)?;
+            let (done, desc, _) =
+                self.transition_add_property(value, "done", SHAPE_FLAG_DEFAULT_DATA)?;
+            self.iterator_result_shape_id = done;
+            return Some(desc);
+        }
+        self.descriptor(self.iterator_result_shape_id).cloned()
     }
 
     #[inline]
@@ -2334,6 +2352,26 @@ mod tests {
             SHAPE_ID_UNVERIFIED
         );
         assert_eq!(table.metas.len(), count);
+    }
+
+    #[test]
+    fn iterator_result_descriptor_obeys_reset_and_attribute_conflicts() {
+        let mut table = ShapeTable::default();
+        let first = table.iterator_result_descriptor().unwrap();
+        assert!(Arc::ptr_eq(
+            &first,
+            &table.iterator_result_descriptor().unwrap()
+        ));
+        table.clear();
+        let root = table.empty_plain_shape_id();
+        table
+            .transition_add_property(root, "value", SHAPE_FLAG_WRITABLE)
+            .unwrap();
+        assert!(table.iterator_result_descriptor().is_none());
+        table.clear();
+        let fresh = table.iterator_result_descriptor().unwrap();
+        assert_eq!(first, fresh);
+        assert!(!Arc::ptr_eq(&first, &fresh));
     }
 
     #[test]

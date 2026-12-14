@@ -2227,6 +2227,25 @@ impl ObjectProperties {
         }
     }
 
+    /// Install the complete inline layout of a fresh object. The caller has
+    /// already encoded both values losslessly and admitted the two slots.
+    #[inline]
+    pub(super) fn init_shaped_pair(
+        &mut self,
+        shape: Arc<ShapeDescriptor>,
+        pair: [TaggedVal; 2],
+    ) -> Result<usize, [TaggedVal; 2]> {
+        if !matches!(self.ordinary, OrdinaryProps::Empty) || shape.len() != pair.len() {
+            return Err(pair);
+        }
+        self.invalidate_view();
+        self.ordinary = OrdinaryProps::ShapedInline {
+            shape,
+            slots: Vec::from(pair),
+        };
+        Ok(pair.len() - 1)
+    }
+
     /// Initialize `"length"` at slot 0 of an empty array using `next_shape`
     /// (or `static_array_length_descriptor()` if `None`).
     #[inline]

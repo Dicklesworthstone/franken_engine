@@ -10226,7 +10226,53 @@ impl InterpreterCore {
         value_label: &Label,
         done: bool,
     ) -> Result<Value, InterpreterError> {
+        self.create_iterator_result_object(value, value_label, done)
+            .map(Value::Object)
+    }
+
+    /// Create a distinct, mutable { value, done } with the ordinary Object
+    /// prototype. A generator publishes a non-public value label before the
+    /// second write. Other iterators apply both labels after construction.
+    pub(super) fn create_iterator_result_object(
+        &mut self,
+        value: Value,
+        value_label: &Label,
+        done: bool,
+    ) -> Result<ObjectId, InterpreterError> {
         let result_id = self.alloc_object_with_prototype(None)?;
+        // Only combine two guaranteed successes. A short budget must still
+        // leave the same prefix on the heap. Symbols need validation and
+        // accessors need ordinary storage, so neither has an inline tag.
+        let pair_bytes = std::mem::size_of::<[TaggedVal; 2]>() as u64;
+        if *value_label == Label::Public
+            && let Some(tag) = dense_elems::try_encode_lossless_inline_tagged(&value)
+            && !self.memory_request_exceeds_budget(
+                self.estimated_memory_bytes.saturating_add(pair_bytes),
+                self.config.max_total_memory_bytes,
+            )
+            && let Some(shape) = self.shape_table.iterator_result_descriptor()
+        {
+            let added = self
+                .mutate_heap(|heap| {
+                    heap.extend_plain_shape(
+                        result_id.0 as usize,
+                        [tag, TaggedVal::from_bool(done)],
+                        1,
+                        shape.id,
+                        |props, pair| props.init_shaped_pair(shape, pair),
+                    )
+                })
+                .map_err(|_| InterpreterError::InternalError {
+                    details: "fresh iterator result rejected its two-slot layout".into(),
+                })?;
+            debug_assert_eq!(added, pair_bytes);
+            self.estimated_memory_bytes = self.estimated_memory_bytes.saturating_add(added);
+            // Allocation materialized any outstanding seed. Preserve the two
+            // ordinary write epochs and the one remembered-set membership.
+            self.before_seed_surface_write();
+            self.gc_write_barrier(result_id);
+            return Ok(result_id);
+        }
         self.set_object_property(result_id, "value".to_string(), value)?;
         if *value_label != Label::Public {
             self.set_own_runtime_property_label(
@@ -10236,7 +10282,7 @@ impl InterpreterCore {
             )?;
         }
         self.set_object_property(result_id, "done".to_string(), Value::Bool(done))?;
-        Ok(Value::Object(result_id))
+        Ok(result_id)
     }
 
     pub(super) fn capture_generator_arguments(
@@ -18581,22 +18627,8 @@ impl InterpreterCore {
                             &artifact_label,
                         )?;
                     }
-                    let result_id = self.alloc_object_with_prototype(None)?;
-                    {
-                        self.set_object_property(result_id, "value".to_string(), yielded)?;
-                        if yielded_label != Label::Public {
-                            self.set_own_runtime_property_label(
-                                result_id,
-                                &RuntimePropertyKey::String(JsString::from("value")),
-                                &yielded_label,
-                            )?;
-                        }
-                        self.set_object_property(
-                            result_id,
-                            "done".to_string(),
-                            Value::Bool(false),
-                        )?;
-                    }
+                    let result_id =
+                        self.create_iterator_result_object(yielded, &yielded_label, false)?;
                     self.ip += 1;
                     self.write_reg(resume_dst, Value::Undefined)?;
                     // bd-hoplz: mark this `run_loop` exit as a yield-suspension so

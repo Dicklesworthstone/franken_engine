@@ -14502,6 +14502,112 @@ fn ordinary_ir_label_commits_are_exact_and_atomic_bd_8hv4e() {
 }
 
 #[test]
+fn spread_shape_snapshot_charges_the_full_key_list_even_for_excluded_names() {
+    let mut core = test_interpreter();
+    let source = core
+        .alloc_object_with_properties(&[("z", Value::Int(1)), ("é🙂", Value::Int(2))])
+        .unwrap();
+    let target = core.alloc_object_with_prototype(None).unwrap();
+    let keys = core.ordinary_own_property_key_values(source).unwrap();
+    let (shape, reserved) = core.copy_key_shape(source).expect("shaped source");
+    assert_eq!(keys, [Value::str("z"), Value::str("é🙂")]);
+    assert_eq!(shape.key_at(0), Some("z"));
+    assert_eq!(shape.key_at(1), Some("é🙂"));
+    assert_eq!(reserved, InterpreterCore::estimate_value_vec_bytes(&keys));
+    let excluded: BTreeSet<_> = keys
+        .iter()
+        .map(|key| core.executable_property_key_from_value(key))
+        .collect();
+    let before = core.estimated_memory_bytes();
+    let steps = core.instructions_executed;
+    core.config.max_total_memory_bytes = before + reserved - 1;
+    let copy = |core: &mut InterpreterCore| {
+        core.copy_data_properties(None, target, Value::Object(source), &excluded, false)
+    };
+    assert!(matches!(
+        copy(&mut core),
+        Err(InterpreterError::MemoryBudgetExceeded { .. })
+    ));
+    assert_eq!(core.instructions_executed, steps);
+    assert_eq!(core.estimated_memory_bytes(), before);
+    core.config.max_total_memory_bytes += 1;
+    copy(&mut core).unwrap();
+    assert_eq!(core.instructions_executed, steps + 2);
+    assert!(core.heap[target.0 as usize].properties.is_empty());
+    assert_eq!(core.estimated_memory_bytes(), before);
+    assert_eq!(core.recompute_estimated_memory_bytes(), before);
+}
+
+#[test]
+fn spread_shape_snapshot_keeps_live_reads_and_copy_provenance() {
+    let mut core = test_interpreter();
+    let source = core
+        .alloc_object_with_properties(&[("a", Value::Int(7))])
+        .unwrap();
+    let target = core.alloc_object_with_prototype(None).unwrap();
+    assert!(core.copy_key_shape(source).is_some());
+    core.copy_data_properties_with_label(
+        None,
+        target,
+        Value::Object(source),
+        &BTreeSet::new(),
+        false,
+        &Label::Secret,
+    )
+    .unwrap();
+    assert_eq!(core.own_property_label(target, "a"), Label::Secret);
+    assert_eq!(
+        core.heap[target.0 as usize].properties.get("a"),
+        Some(&Value::Int(7))
+    );
+    assert_eq!(
+        core.estimated_memory_bytes(),
+        core.recompute_estimated_memory_bytes()
+    );
+    let array = core.alloc_array_from_values(&[Value::Int(1)]).unwrap();
+    assert!(core.copy_key_shape(array).is_none());
+}
+
+#[test]
+fn spread_shape_snapshot_observes_setters_getters_and_exotic_keys() {
+    // The setter mutates a shaped source. The deleted key is skipped, the
+    // replacement value is read and the newly added key is outside the snapshot.
+    for (source, expected) in [
+        (
+            r#"let s={a:1,b:2,c:3}; let t={set a(v){delete s.b;s.c=v+8;s.d=10;}};Object.assign(t,s);t.c+("b" in t?100:0)+("d" in t?1000:0);"#,
+            Value::Int(9),
+        ),
+        (
+            r#"let s={a:1,b:2};let k=Symbol("s");s[k]=8;let t={...s};t.a+t.b+t[k];"#,
+            Value::Int(11),
+        ),
+        (
+            r#"let i=0;let p=new Proxy({x:1},{ownKeys(t){i++;return ["x"]},get(t,k){i++;return 7}}); let t={...p};t.x+i*10;"#,
+            Value::Int(27),
+        ),
+        (
+            r#"let s={a:1,b:2,c:3};let {a,...rest}=s;rest.b*10+rest.c+("a" in rest ? 100:0);"#,
+            Value::Int(23),
+        ),
+        (
+            r#"let s={get a(){delete this.b;this.c=17;this.x=1;return 3},b:2,c:0};let t={...s};t.a+t.c+("b" in t?100:0)+("x" in t?1000:0);"#,
+            Value::Int(20),
+        ),
+        (
+            r#"let s={z:1,"2":3,a:4,"1":6};let t={...s};Object.keys(t).join();"#,
+            Value::str("1,2,z,a"),
+        ),
+        (
+            r#"let s={a:1,b:2};Object.defineProperty(s,"b",{enumerable:false});let t={...s}; t.a+("b" in t ? 9 : 0);"#,
+            Value::Int(1),
+        ),
+    ] {
+        let (actual, _) = execute_exception_source_with_core_bd_bvgmr(source, true);
+        assert_eq!(actual, expected, "{source}");
+    }
+}
+
+#[test]
 fn spread_packed_appends_match_named_writes_at_each_memory_boundary() {
     let make = || {
         let mut core = test_interpreter();

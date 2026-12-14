@@ -11585,6 +11585,39 @@ impl InterpreterCore {
         )
     }
 
+    /// A shaped record already owns an immutable snapshot in enumeration
+    /// order. Retain the descriptor across getters and setters, never the
+    /// values. Only use it when the public keys are exactly the stored names.
+    pub(super) fn copy_key_shape(&self, id: ObjectId) -> Option<(Arc<ShapeDescriptor>, u64)> {
+        let object = self.heap.get(id.0 as usize)?;
+        let shape = object.properties.shape_descriptor()?;
+        if object.is_array
+            || object.brand() == Some(PROXY_TYPE_TAG)
+            || object.primitive_value().is_some()
+            || object.typed_array.is_some()
+            || object.data_view.is_some()
+            || object.array_buffer.is_some()
+            || shape.len() != object.properties.exact_len()
+            || !object.properties.baseline_symbol_key_order().is_empty()
+            || self.writable_streams.contains_key(&id)
+            || self.writable_terminal_states.contains_key(&id)
+            || self.linked_namespace(id).is_some()
+            || self
+                .builtin_prototypes
+                .values()
+                .any(|&prototype| prototype == id)
+        {
+            return None;
+        }
+        // Shaped names are valid UTF-8. Match estimate_value_vec_bytes on
+        // the equivalent flat JS strings, including the Value slots, even
+        // though no temporary vector needs to be allocated.
+        let bytes = Self::saturating_sum(shape.keys.iter().map(|name| {
+            (std::mem::size_of::<Value>() as u64).saturating_add(Self::estimate_string_bytes(name))
+        }));
+        Some((Arc::clone(shape), bytes))
+    }
+
     pub(super) fn copy_data_properties_with_label(
         &mut self,
         module: Option<&Ir3Module>,
@@ -11647,19 +11680,38 @@ impl InterpreterCore {
         let mut accumulated_label = structural_label.clone();
         let mut key_bytes = 0u64;
         let result: Result<(), InterpreterError> = (|| {
-            let keys = self.proxy_aware_own_property_keys(module, source_id, 0)?;
+            enum CopyKeys {
+                Shaped(Arc<ShapeDescriptor>),
+                General(Vec<Value>),
+            }
+            let (keys, count, reserved) =
+                if let Some((shape, bytes)) = self.copy_key_shape(source_id) {
+                    let count = shape.len();
+                    (CopyKeys::Shaped(shape), count, bytes)
+                } else {
+                    let keys = self.proxy_aware_own_property_keys(module, source_id, 0)?;
+                    let bytes = Self::estimate_value_vec_bytes(&keys);
+                    let count = keys.len();
+                    (CopyKeys::General(keys), count, bytes)
+                };
             if let Some(keys_label) = self.take_pending_hostcall_result_label() {
                 structural_label = structural_label.join(&keys_label);
                 accumulated_label = accumulated_label.join(&keys_label);
             }
             // Retain the key snapshot under the shared memory budget throughout
             // nested getters/traps, not just during the initial allocation check.
-            let reserved = Self::estimate_value_vec_bytes(&keys);
             self.apply_memory_component_delta(0, reserved)?;
             key_bytes = reserved;
-            for key_value in &keys {
+            for index in 0..count {
                 self.charge_property_copy_work()?;
-                let key = self.executable_property_key_from_value(key_value);
+                let key = match &keys {
+                    CopyKeys::Shaped(shape) => {
+                        RuntimePropertyKey::String(JsString::from(shape.keys[index].as_str()))
+                    }
+                    CopyKeys::General(keys) => {
+                        self.executable_property_key_from_value(&keys[index])
+                    }
+                };
                 if excluded.contains(&key) {
                     continue;
                 }

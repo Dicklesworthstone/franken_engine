@@ -40,6 +40,61 @@ fn exact_active_empty_array_length_growth_is_memory_exact_bd_b12xs_5() {
 }
 
 #[test]
+fn shaped_data_stores_distinguish_ordinary_indices_from_array_appends() {
+    let mut core = quickjs_test_core();
+    let object = core
+        .alloc_object_with_properties(&[("0", Value::Int(1)), ("length", Value::Int(1))])
+        .unwrap();
+    let array = core.alloc_array_from_values(&[Value::Int(1)]).unwrap();
+    for (receiver, is_array) in [(object, false), (array, true)] {
+        let shape = core.ensure_plain_object_shape_id(receiver);
+        assert_ne!(shape, shape_ic::SHAPE_ID_UNVERIFIED);
+        let index = receiver.0 as usize;
+        let put = |core: &mut InterpreterCore, position| {
+            core.heap.value.overwrite_plain_dense_index_ref_if_shape(
+                index,
+                position,
+                &Value::Int(81),
+                |id| id == shape,
+            )
+        };
+        assert!(matches!(
+            put(&mut core, 0),
+            DenseIndexOverwrite::Written { is_array: actual } if actual == is_array
+        ));
+        if is_array {
+            assert!(matches!(
+                put(&mut core, 1),
+                DenseIndexOverwrite::NeedsFallback {
+                    cached_dense_length: Some(1)
+                }
+            ));
+        } else {
+            assert!(matches!(put(&mut core, 1), DenseIndexOverwrite::Rejected));
+        }
+        assert_eq!(
+            core.heap[index].properties.get_index_value(0),
+            Some(Value::Int(81))
+        );
+        assert_eq!(core.heap[index].properties.get_index_value(1), None);
+        assert_eq!(
+            core.heap[index].properties.get_ordinary_int("length"),
+            Some(1)
+        );
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+        core.set_own_property_label(receiver, "0", &Label::Secret)
+            .unwrap();
+        assert!(!matches!(
+            put(&mut core, 0),
+            DenseIndexOverwrite::Written { .. }
+        ));
+    }
+}
+
+#[test]
 fn private_descriptor_reads_do_not_project_packed_or_shaped_storage() {
     let mut core = quickjs_test_core();
     let named = core

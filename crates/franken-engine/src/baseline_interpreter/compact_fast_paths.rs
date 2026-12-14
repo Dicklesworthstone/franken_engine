@@ -12566,6 +12566,8 @@ mod tests {
             "let n=9007199254740220; for(let i=0;i<517;++i) {if (i>=60) n+=i;} n;",
             "let n=3; for(let i=0;i<400;++i){if (i===275) n='a'; else n+=1;} n;",
             "let n=0; for(let i=0;i<380;++i){if(i===350)n=-3*0;else if(i<350)n=i;} Object.is(n,-0);",
+            "let a={0:1,1:2,2:3,z:'ok'},n=0;for(let i=0;i<200;++i){let k=i%3;a[k]=i;n+=a[k];}n;",
+            "let a={5:1,50000:2};for(let i=0;i<200;++i){let k=(i&1)?5:50000;a[k]=i;}a[5]+a[50000];",
         ] {
             let module = lower_script(source);
             let program = CompactTier1Program::compile(&module).unwrap();
@@ -12670,6 +12672,34 @@ mod tests {
             sum;
         "#;
         assert_fast_matches_tier_r(src, Value::Int(3_500), 100_000);
+    }
+
+    #[test]
+    fn fast_tarjan_indexed_data_stores_respect_prototypes_and_descriptors() {
+        for (src, expected) in [
+            (
+                "let o={0:1,1:2,2:3,3:4,x:7},s=0;
+                 for(let i=0;i<200;i++){let k=i&3; o[k]=i; s+=o[k];} s+o.x;",
+                19_907,
+            ),
+            (
+                "let o=Object.seal({5:0,50000:1}),s=0;
+                 for(let i=0;i<200;i++){let k=(i&1)?5:50000; o[k]=i; s+=o[k];} s;",
+                19_900,
+            ),
+            (
+                "let o={0:1,1:2};Object.defineProperty(o,'1',{writable:false});
+                 for(let i=0;i<200;i++){let k=i&1; o[k]=i;} o[0]+o[1];",
+                200,
+            ),
+            (
+                "let s=0; let o=Object.create({set 1(v){s+=v;}});o[0]=1;
+                 for(let i=0;i<200;i++){let k=i&1; o[k]=i;} s+o[0];",
+                10_198,
+            ),
+        ] {
+            assert_fast_matches_tier_r(src, Value::Int(expected), 100_000);
+        }
     }
 
     #[test]

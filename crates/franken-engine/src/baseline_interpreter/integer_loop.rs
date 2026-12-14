@@ -9,7 +9,7 @@
 //! every change lives on the stack, so a failed guard resumes at the original
 //! header with the original registers and accounting.
 
-use super::compact_fast_paths::{FastOp, FastOpcode as Op};
+use super::compact_fast_paths::{FastOp, FastOpcode as Op, bitwise_float};
 use super::{InterpreterCore, MAX_SAFE_INTEGER, MIN_SAFE_INTEGER, Value, js_number_to_value};
 
 const WINDOW: usize = 32;
@@ -200,6 +200,15 @@ fn execute_number_body(body: &[FastOp], values: &mut [f64; WINDOW]) -> Option<()
             Op::Mul => lhs * rhs,
             Op::Div => lhs / rhs,
             Op::Mod => lhs % rhs,
+            Op::BitAnd | Op::BitOr | Op::BitXor | Op::Shl | Op::Shr | Op::Ushr => {
+                // Every result fits exactly in a Number, including the
+                // unsigned right shift's full 0..=u32::MAX range.
+                binary(
+                    op.opcode,
+                    i64::from(bitwise_float(lhs)),
+                    i64::from(bitwise_float(rhs)),
+                )? as f64
+            }
             _ => return None,
         };
         if value.is_nan() {
@@ -1413,8 +1422,78 @@ mod tests {
         let mut mixed = ops;
         mixed[2].opcode = Op::BitXor;
         let mut regs = initial.clone();
+        // The zero divisor occurs on trip 62. A shorter prefix can now
+        // execute through XOR, but even an overwritten NaN must decline.
+        assert!(advance(&mut regs, &mixed, 64).is_none());
+        assert_eq!(regs, initial);
+        assert_eq!(advance(&mut regs, &mixed, 32).unwrap().iterations, 32);
+        assert_eq!(regs[0], Value::Int(39 ^ 69));
+        assert_eq!(regs[1], Value::Int(40));
+        assert_eq!(regs[5], Value::Int(-30));
+        // An unsupported result type still refuses the original prefix.
+        mixed[2].opcode = Op::StrictEq;
+        let mut regs = initial.clone();
         assert!(advance(&mut regs, &mixed, 32).is_none());
         assert_eq!(regs, initial);
+    }
+
+    #[test]
+    fn integer_loop_number_body_matches_js_bitwise_at_every_prefix() {
+        for opcode in [
+            Op::BitAnd,
+            Op::BitOr,
+            Op::BitXor,
+            Op::Shl,
+            Op::Shr,
+            Op::Ushr,
+        ] {
+            let ops = [
+                instruction(Op::Add, 5, 1, 4),
+                instruction(Op::Div, 6, 1, 7),
+                instruction(opcode, 0, 5, 6),
+                instruction(Op::Inc, 1, 1, 0),
+                instruction(Op::Lt, 3, 1, 2),
+                instruction(Op::JumpIf, 0, 3, 0),
+            ];
+            for offset in [
+                -0.75,
+                -4_294_967_296.5,
+                3_000_000_000.25,
+                1e22,
+                f64::INFINITY,
+            ] {
+                for n in MIN_BATCH..=92 {
+                    let mut regs = registers().to_vec();
+                    regs.extend([
+                        js_number_to_value(offset),
+                        Value::Undefined,
+                        Value::Undefined,
+                        Value::Int(-2),
+                    ]);
+                    let batch = advance(&mut regs, &ops, n).unwrap();
+                    let last = (7 + n) as f64;
+                    let a = InterpreterCore::js_to_int32(last + offset);
+                    let b = InterpreterCore::js_to_int32(last / -2.0);
+                    let shift = (b as u32) & 31;
+                    let expected = match opcode {
+                        Op::BitAnd => i64::from(a & b),
+                        Op::BitOr => i64::from(a | b),
+                        Op::BitXor => i64::from(a ^ b),
+                        Op::Shl => i64::from(a << shift),
+                        Op::Shr => i64::from(a >> shift),
+                        Op::Ushr => i64::from((a as u32) >> shift),
+                        _ => unreachable!(),
+                    };
+                    assert_eq!(batch.iterations, n);
+                    assert_eq!(batch.exited, n == 92);
+                    assert_eq!(regs[0], Value::Int(expected));
+                    assert_eq!(regs[1], Value::Int(8 + n as i64));
+                    assert_eq!(regs[3], Value::Bool(n < 92));
+                    assert_eq!(regs[5], js_number_to_value(last + offset));
+                    assert_eq!(regs[6], js_number_to_value(last / -2.0));
+                }
+            }
+        }
     }
 
     #[test]

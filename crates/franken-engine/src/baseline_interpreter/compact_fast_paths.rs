@@ -2288,7 +2288,7 @@ fn fast_js_number_to_scalar(value: f64) -> FastScalar {
 }
 
 #[inline(always)]
-fn bitwise_float(value: f64) -> i32 {
+pub(super) fn bitwise_float(value: f64) -> i32 {
     // Inside this interval truncation to i64 cannot saturate. Narrowing
     // then takes exactly the low 32 bits, including for negative values.
     // ±2^63, larger magnitudes, infinities and NaNs use ToInt32 directly.

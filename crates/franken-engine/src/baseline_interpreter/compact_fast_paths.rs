@@ -1389,10 +1389,11 @@ struct CallbackWindow {
 }
 
 // Between two comparisons the merge touches only its private permutation.
-// For a binary operation followed immediately by Return, neither the next
-// invocation nor the merge can read the previous callback's physical frames.
-// Keep the final operands and result. Flush before any observable operation
-// and on all exits, including a refusal by the native comparison meter.
+// For a binary operation on the arguments or their ordinary numeric fields,
+// neither the next invocation nor the merge can read the previous callback's
+// physical frames. Read the fields and fold their witnesses at every pair.
+// Flush the last frames before any observable operation and on all exits,
+// including a refusal by the native comparison meter.
 struct SortCallbacks<'a> {
     core: &'a mut InterpreterCore,
     comparator: &'a Value,
@@ -1402,11 +1403,18 @@ struct SortCallbacks<'a> {
 struct BinaryComparisons {
     window: CallbackWindow,
     op: FastOp,
+    fields: Option<ComparisonFields>,
+    ticks: u64,
     remaining: u64,
     completed: u64,
     counted: bool,
     args: [FastScalar; 2],
     value: FastScalar,
+}
+
+struct ComparisonFields {
+    reads: [FastOp; 2],
+    last: [FastScalar; 2],
 }
 
 impl BinaryComparisons {
@@ -1417,22 +1425,35 @@ impl BinaryComparisons {
         let CallbackWindow {
             meta, body_limit, ..
         } = window;
-        if !meta.scope_inert_leaf || meta.arity != 2 || meta.frame_size < 2 {
+        if meta.arity != 2 || meta.frame_size < 2 {
             return None;
         }
         let (_, program) = core.top_level_compact_tier1.as_ref()?;
-        let [op, ret] = program
+        let body = program
             .fast_ops_slice()
-            .get(meta.entry as usize..body_limit)?
-        else {
-            return None;
+            .get(meta.entry as usize..body_limit)?;
+        let field = |read: &FastOp| {
+            read.opcode == FastOpcode::GetPropertyStatic
+                && read.lhs < 2
+                && (2..meta.frame_size).contains(&read.dst)
         };
-        if op.lhs >= 2
-            || op.rhs >= 2
-            || op.dst >= meta.frame_size
-            || ret.opcode != FastOpcode::Return
-            || ret.lhs != op.dst
-        {
+        let (op, ret, fields) = match body {
+            [op, ret] if meta.scope_inert_leaf && op.lhs < 2 && op.rhs < 2 => (op, ret, None),
+            [x, y, op, ret]
+                if field(x) && field(y) && x.dst != y.dst && op.lhs == x.dst && op.rhs == y.dst =>
+            {
+                (
+                    op,
+                    ret,
+                    Some(ComparisonFields {
+                        reads: [*x, *y],
+                        last: [FastScalar::Undefined; 2],
+                    }),
+                )
+            }
+            _ => return None,
+        };
+        if op.dst >= meta.frame_size || ret.opcode != FastOpcode::Return || ret.lhs != op.dst {
             return None;
         }
         let start = core.instructions_executed;
@@ -1443,7 +1464,13 @@ impl BinaryComparisons {
             let elapsed = start.checked_rem(density)?;
             ticks = ticks.min(density - 1 - elapsed);
         }
-        let mut remaining = ticks / Self::STEPS;
+        // The extra provenance charge consumes fuel but isn't a guest opcode.
+        let ticks_per_call = if fields.is_some() {
+            Self::STEPS + 2 + 2 * u64::from(core.active_inline_callback_context_label.is_some())
+        } else {
+            Self::STEPS
+        };
+        let mut remaining = ticks / ticks_per_call;
         let mut counted = false;
         if let Some(hook) = &core.hook {
             if hook.instruction_hooks_enabled() {
@@ -1457,6 +1484,8 @@ impl BinaryComparisons {
         (remaining > 0).then_some(Self {
             window,
             op: *op,
+            fields,
+            ticks: ticks_per_call,
             remaining,
             completed: 0,
             counted,
@@ -1468,7 +1497,12 @@ impl BinaryComparisons {
 
 impl SortCallbacks<'_> {
     #[inline]
-    fn compare_binary(&mut self, a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
+    fn compare_binary(
+        &mut self,
+        module: Option<&Ir3Module>,
+        a: &Value,
+        b: &Value,
+    ) -> Option<std::cmp::Ordering> {
         let pending = self.pending.as_mut()?;
         if pending.remaining == 0
             || self
@@ -1477,29 +1511,56 @@ impl SortCallbacks<'_> {
                 .cancellation_token
                 .as_ref()
                 .is_some_and(|token| token.is_cancelled())
-            || !matches!(a, Value::Int(_) | Value::Float(_))
-            || !matches!(b, Value::Int(_) | Value::Float(_))
         {
             return None;
         }
-        let args = [FastScalar::from_value(a)?, FastScalar::from_value(b)?];
         let op = pending.op;
+        let args = [FastScalar::from_value(a)?, FastScalar::from_value(b)?];
+        let numeric = |v| matches!(v, FastScalar::Int(_) | FastScalar::Float(_));
+        let mut witness = self.core.nondeterminism_trace.deterministic_witness;
+        let (left, right) = if let Some(fields) = &pending.fields {
+            // Even a comparator that ignores one argument must never be
+            // called for an undefined element.
+            if !matches!(args, [FastScalar::Object(_), FastScalar::Object(_)]) {
+                return None;
+            }
+            let pool = &module?.constant_pool;
+            let mut read = |load: FastOp| {
+                let key = pool.get(load.payload as usize)?;
+                self.core
+                    .callback_own_field(args[usize::from(load.lhs)], key, &mut witness)
+            };
+            let x = read(fields.reads[0])?;
+            let y = read(fields.reads[1])?;
+            if !numeric(x) || !numeric(y) {
+                return None;
+            }
+            (x, y)
+        } else {
+            if !args.into_iter().all(numeric) {
+                return None;
+            }
+            (args[usize::from(op.lhs)], args[usize::from(op.rhs)])
+        };
         // Use the ordinary scalar path for signed zero, numeric promotion
         // and NaN fallback. The destination may alias either operand.
-        let value =
-            args[usize::from(op.lhs)].callback_binary(op.opcode, args[usize::from(op.rhs)])?;
+        let value = left.callback_binary(op.opcode, right)?;
         let order = match value {
             FastScalar::Int(n) => n.cmp(&0),
             FastScalar::Float(f) => f.inner().partial_cmp(&0.0)?,
             FastScalar::Bool(b) => b.cmp(&false),
             _ => return None,
         };
+        if let Some(fields) = &mut pending.fields {
+            fields.last = [left, right];
+            self.core.nondeterminism_trace.deterministic_witness = witness;
+        }
         pending.args = args;
         pending.value = value;
         pending.remaining -= 1;
         pending.completed += 1;
         // The hole meter observes the exact guest count at the next pair.
-        self.core.instructions_executed += BinaryComparisons::STEPS;
+        self.core.instructions_executed += pending.ticks;
         Some(order)
     }
 
@@ -1517,12 +1578,19 @@ impl SortCallbacks<'_> {
         }
         let mut locals = [FastScalar::Undefined; CALLBACK_REGISTERS];
         locals[..2].copy_from_slice(&run.args);
+        let mut steps = BinaryComparisons::STEPS;
+        if let Some(fields) = run.fields {
+            for (load, value) in fields.reads.into_iter().zip(fields.last) {
+                locals[usize::from(load.dst)] = value;
+            }
+            steps += 2;
+        }
         locals[usize::from(run.op.dst)] = run.value;
         let args = run.args.map(FastScalar::into_value);
         self.core
             .publish_callback_frames(run.window, self.comparator, &args, run.value, &locals);
         self.core
-            .advance_public_callbacks(run.window, BinaryComparisons::STEPS, 2, run.completed);
+            .advance_public_callbacks(run.window, steps, steps - 2, run.completed);
     }
 }
 
@@ -9542,18 +9610,18 @@ impl InterpreterCore {
         move |a, b| {
             callbacks.core.charge_native_hole_read()?;
             if callbacks.pending.is_some() {
-                if let Some(order) = callbacks.compare_binary(a, b) {
+                if let Some(order) = callbacks.compare_binary(module, a, b) {
                     return Ok(order);
                 }
                 callbacks.flush();
             }
             // Clear before any possible guest operation, including a
             // comparator's return-value conversion or a sampled call.
-            let previous = admitted.take();
+            let records = matches!((a, b), (Value::Object(_), Value::Object(_)));
+            let previous = admitted.take().filter(|_| !records);
             if let Some(module) = module
                 && matches!(comparator, Value::Closure(_) | Value::Function(_))
-                && scalar(a)
-                && scalar(b)
+                && (records || (scalar(a) && scalar(b)))
             {
                 let arguments = [a.clone(), b.clone()];
                 let window = previous.or_else(|| {
@@ -9563,7 +9631,7 @@ impl InterpreterCore {
                         &Value::Undefined,
                         &arguments,
                     )?;
-                    if !window.meta.scope_inert_leaf {
+                    if !records && !window.meta.scope_inert_leaf {
                         return None;
                     }
                     callbacks
@@ -9581,12 +9649,13 @@ impl InterpreterCore {
                     && previous.is_none()
                 {
                     callbacks.pending = BinaryComparisons::admit(callbacks.core, window);
-                    if let Some(order) = callbacks.compare_binary(a, b) {
+                    if let Some(order) = callbacks.compare_binary(Some(module), a, b) {
                         return Ok(order);
                     }
                     callbacks.pending = None;
                 }
-                if let Some(window) = window
+                if !records
+                    && let Some(window) = window
                     && let Some(result) = callbacks
                         .core
                         .run_public_callback(module, comparator, &arguments, window)
@@ -12101,6 +12170,141 @@ mod tests {
             Value::Int(3775),
             100_000,
         );
+    }
+
+    #[test]
+    fn public_callback_field_comparisons_match_observations_and_exit_frames() {
+        use crate::checkpoint::CancellationToken;
+        use crate::deterministic_replay::WitnessMode;
+        use crate::ifc_artifacts::Label;
+
+        for expression in ["a.k-b.k", "b.k-a.x", "a.k-a.x"] {
+            let module = lower_script(&format!(
+                "function cmp(a,b) {{ return {expression}; }} cmp;"
+            ));
+            let callee = Value::Function(1);
+            for mode in [
+                WitnessMode::BoundaryOnly,
+                WitnessMode::CompactDiagnosticTuple,
+                WitnessMode::CanonicalPropertyResolution,
+            ] {
+                for (budget, cancel) in [
+                    (19, None),
+                    (21, None),
+                    (27, None),
+                    (50_000, Some(11)),
+                    (50_000, Some(1030)),
+                    (50_000, None),
+                ] {
+                    let token = CancellationToken::new();
+                    let make = |optimized: bool| {
+                        let mut core = callback_with_capture(&module, mode);
+                        if !optimized {
+                            core.top_level_compact_tier1 = None;
+                        }
+                        let record = |core: &mut InterpreterCore, k, x| {
+                            core.alloc_object_with_properties(&[("k", k), ("x", x)])
+                                .unwrap()
+                        };
+                        let a = record(&mut core, Value::Int(7), Value::Int(3));
+                        let b = record(&mut core, Value::Float(1.25.into()), Value::Int(-9));
+                        let text = record(&mut core, Value::str("13"), Value::Int(1));
+                        let secret = record(&mut core, Value::Int(8), Value::Int(9));
+                        core.set_own_property_label(secret, "k", &Label::Secret)
+                            .unwrap();
+                        core.set_own_property_label(secret, "x", &Label::Secret)
+                            .unwrap();
+                        let values = [a, b, text, secret].map(Value::Object);
+                        core.config.instruction_budget = 50_000;
+                        core.config.cancellation_token = Some(token.clone());
+                        core.config.checkpoint_density = 113;
+                        core.active_inline_callback_context_label = Some(Label::Public);
+                        let hook = budgeted_hooks();
+                        core.set_hook(hook.clone());
+                        core.invoke_inline_method_call_with_argument_label(
+                            Some(&module),
+                            callee.clone(),
+                            Value::Undefined,
+                            [values[0].clone(), values[1].clone()],
+                            None,
+                        )
+                        .unwrap();
+                        core.config.instruction_budget = core.instructions_executed + budget;
+                        (core, values, hook)
+                    };
+                    let (mut fast, values, observed) = make(true);
+                    let (mut slow, reference_values, reference) = make(false);
+                    assert_eq!(values, reference_values);
+                    let window = fast
+                        .public_callback_window(&module, &callee, &Value::Undefined, &values[..2])
+                        .expect("warm field comparison");
+                    let plan = super::BinaryComparisons::admit(&fast, window).unwrap();
+                    assert!(plan.fields.is_some());
+                    assert_eq!(plan.ticks, 8);
+                    let start = fast.tier_i_specialized_instructions_executed;
+                    {
+                        let mut compare = fast.sort_comparisons(Some(&module), &callee);
+                        for i in 0..1037 {
+                            if cancel == Some(i) {
+                                token.cancel();
+                            }
+                            let left = match i {
+                                31 => &values[2],
+                                1033 => &values[3],
+                                _ => &values[i % 2],
+                            };
+                            let right = match i {
+                                7 => &Value::Undefined,
+                                53 => &values[2],
+                                _ => &values[1 - i % 2],
+                            };
+                            let actual = compare(left, right);
+                            let expected = slow.charge_native_hole_read().and_then(|()| {
+                                let order = slow.generic_sort_compare(
+                                    Some(&module),
+                                    left.clone(),
+                                    right.clone(),
+                                    &callee,
+                                )?;
+                                slow.observe_scoped_callback_result()?;
+                                Ok(order)
+                            });
+                            assert_eq!(actual, expected, "{expression} at {i} budget {budget}");
+                            if actual.is_err() {
+                                assert!(cancel.is_some() || budget < 50_000);
+                                break;
+                            }
+                        }
+                    }
+                    assert!(fast.tier_i_specialized_instructions_executed >= start + 12);
+                    assert_eq!(fast.instructions_executed, slow.instructions_executed);
+                    assert_eq!(fast.native_hole_reads.get(), slow.native_hole_reads.get());
+                    assert_eq!(fast.seed_epoch, slow.seed_epoch);
+                    assert_eq!(fast.register_dirty_end, slow.register_dirty_end);
+                    assert_eq!(fast.registers.value, slow.registers.value);
+                    assert_eq!(fast.register_labels, slow.register_labels);
+                    assert_eq!(fast.estimated_memory_bytes, slow.estimated_memory_bytes);
+                    assert_eq!(fast.nondeterminism_trace, slow.nondeterminism_trace);
+                    assert_eq!(
+                        fast.active_inline_callback_context_label,
+                        slow.active_inline_callback_context_label
+                    );
+                    assert_eq!(
+                        fast.pending_hostcall_result_label,
+                        slow.pending_hostcall_result_label
+                    );
+                    assert_eq!(observed.tripwire_stats(), reference.tripwire_stats());
+                    assert_eq!(observed.decision_records(), reference.decision_records());
+                    if cancel.is_none() && budget == 50_000 {
+                        assert_eq!(
+                            fast.active_inline_callback_context_label,
+                            Some(Label::Secret)
+                        );
+                        assert_eq!(observed.tripwire_stats().unwrap().calls, 1037);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

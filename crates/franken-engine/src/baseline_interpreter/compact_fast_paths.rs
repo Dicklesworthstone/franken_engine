@@ -140,6 +140,7 @@ pub(super) enum FastOpcode {
     JumpIfNot,
     JumpIfNullish,
     Halt,
+    ToPropertyKey,
 }
 
 #[repr(C, align(8))]
@@ -218,7 +219,9 @@ impl FastOp {
 #[inline]
 const fn fast_op_budget_weight(opcode: FastOpcode) -> u32 {
     match opcode {
-        FastOpcode::LoadName => 3,
+        // A short string key costs one dispatch, one conversion work
+        // tick and at most one 64-byte chunk.
+        FastOpcode::LoadName | FastOpcode::ToPropertyKey => 3,
         // Plain own-property store = 5; dense array append walks <= 3 prototypes + 3 admits + 1 = 7.
         FastOpcode::SetProperty
         | FastOpcode::SetPropertySloppy
@@ -372,6 +375,25 @@ fn compile_fast_instruction(instruction: &Ir3Instruction) -> Option<FastOp> {
             && args.count == 0 =>
         {
             FastOp::with_dst(Op::SloppyThisPrologue, *dst, 0)
+        }
+        Ir3Instruction::HostCall {
+            capability,
+            args,
+            dst,
+        } if capability.0 == "builtin:ToPropertyKey"
+            && args.count == 1
+            && crate::capability::is_language_operation_tag(&capability.0)
+            && matches!(
+                crate::capability::hostcall_registry_row(&capability.0),
+                Some(crate::capability::HostcallRegistryRow {
+                    authority: None,
+                    dispatch: crate::capability::HostcallDispatchBinding::Builtin,
+                    result_contract: crate::capability::HostcallResultContract::JoinInputs,
+                    ..
+                })
+            ) =>
+        {
+            FastOp::with_unary(Op::ToPropertyKey, *dst, args.start)
         }
         Ir3Instruction::LoadNewTarget { dst } => FastOp::with_dst(Op::LoadNewTarget, *dst, 0),
         Ir3Instruction::Return { value } => Some(FastOp::new(
@@ -4836,6 +4858,38 @@ impl InterpreterCore {
                         }
                     }
                     exec_ticks += 1;
+                    ip += 1;
+                }
+                Op::ToPropertyKey => {
+                    // This exact language operation introduces no host
+                    // decision. A public string is already its own key and
+                    // has no reachable edges or observable conversion hooks.
+                    // Let Tier R poll the token at each native work tick
+                    // when cancellation is enabled.
+                    let dst = usize::from(op.dst);
+                    let src = usize::from(op.lhs);
+                    if dst >= frame_limit
+                        || src >= frame_limit
+                        || self.config.cancellation_token.is_some()
+                    {
+                        break;
+                    }
+                    let Value::Str(name) = &self.registers.value[base + src] else {
+                        break;
+                    };
+                    let ticks = 2 + u64::from(!name.is_empty());
+                    if name.len() > 64
+                        || self.check_string_limit(name.len()).is_err()
+                        || exec_ticks.saturating_add(ticks) > budget_limit.min(next_checkpoint_tick)
+                    {
+                        break;
+                    }
+                    let key = name.clone();
+                    if !write_str_reg!(dst, key) {
+                        break;
+                    }
+                    exec_ticks += ticks;
+                    extra_exec_ticks += ticks - 1;
                     ip += 1;
                 }
                 Op::LoadName => {
@@ -14550,14 +14604,18 @@ mod tests {
 
     #[test]
     fn fast_tarjan_literal_partial_execution_keeps_heap_hooks_and_witness() {
-        // Sweep across every instruction in a warmed iteration, then let
-        // the loop finish with both inline and overflow values.
-        let module = lower_script(
+        assert_literal_budgets(
             "var n=0,i=0; while(i<132) {
                 var k=i===75?'overflow':'ok';
                 var o={x:i,y:i+2,z:k}; n+=o.x+o.y+o.z.length; i++;
             } n;",
+            132 * 135 + 6,
         );
+    }
+
+    fn assert_literal_budgets(source: &str, answer: i64) {
+        // Sweep through a warmed iteration, then let the loop finish.
+        let module = lower_script(source);
         let program = CompactTier1Program::compile(&module).unwrap();
         for budget in (1540..1588).chain([100_000]) {
             let run = |plan| {
@@ -14577,7 +14635,7 @@ mod tests {
             let (ordinary, reference, expected) = run(None);
             assert_eq!(actual, expected, "budget {budget}");
             if budget == 100_000 {
-                assert_eq!(actual, Ok(Value::Int(132 * 135 + 6)));
+                assert_eq!(actual, Ok(Value::Int(answer)));
             } else {
                 assert!(matches!(
                     actual,
@@ -14590,6 +14648,14 @@ mod tests {
             assert_eq!(fast.register_labels, ordinary.register_labels);
             assert_eq!(fast.register_dirty_end, ordinary.register_dirty_end);
             assert!(fast.heap.value == ordinary.heap.value, "heap at {budget}");
+            assert_eq!(
+                fast.pending_hostcall_result_label,
+                ordinary.pending_hostcall_result_label
+            );
+            assert_eq!(
+                fast.active_inline_callback_context_label,
+                ordinary.active_inline_callback_context_label
+            );
             assert_eq!(
                 fast.heap.value.estimated_bytes(),
                 ordinary.heap.value.estimated_bytes()
@@ -14702,6 +14768,87 @@ mod tests {
         );
         assert_eq!(fast.nondeterminism_trace, ordinary.nondeterminism_trace);
         assert_eq!(fast.events, ordinary.events);
+    }
+
+    #[test]
+    fn fast_tarjan_computed_keys_preserve_work_ticks_and_property_identity() {
+        let short = "var k='p',i=0,n=0;while(i<1000){var o={[k]:i,v:i+1};n+=o.p+o.v;i++;} n;";
+        assert_literal_quantum_prefix(short);
+        assert_literal_quantum_prefix(
+            "var k='',i=0,n=0;while(i<1000){var o={[k]:i,v:i+1};n+=o.v;i++;} n;",
+        );
+        assert_literal_budgets(short, 1_000_000);
+        for width in [0, 1, 63, 64, 65, 128, 129] {
+            let source = short
+                .replace("'p'", &format!("'{}'", "x".repeat(width)))
+                .replace("o.p", "o[k]");
+            assert_fast_matches_tier_r(&source, Value::Int(1_000_000), 100_000);
+            if width <= 64 {
+                assert_literal_quantum_prefix(&source);
+            }
+        }
+        for (src, answer) in [
+            (
+                "var i=0,n=0;while(i<100){var k=i%2?'x':'y';var o={a:i,[k]:i+1,b:i};n+=o[k];i++;} n;",
+                5050,
+            ),
+            (
+                "var i=0,n=0;while(i<100){var k=i%2?'x':'y';var o={x:2,[k]:i,y:i+2};n+=o.x+o.y;i++;} n;",
+                7750,
+            ),
+            (
+                "var k=Symbol('x'),i=0,n=0;while(i<50){var o={[k]:i,v:1};n+=o[k]+o.v;i++;} n;",
+                1275,
+            ),
+            (
+                "var k='__proto__',i=0,n=0;while(i<50){var o={[k]:i,v:1};n+=o[k]+o.v;i++;} n;",
+                1275,
+            ),
+            (
+                r"var k='\ud800',i=0,n=0;while(i<50){var o={[k]:i,v:1};n+=o[k]+o.v;i++;} n;",
+                1275,
+            ),
+            (
+                "var i=0,n=0;while(i<50){var o={[i]:i,v:1};n+=o[i]+o.v;i++;} n;",
+                1275,
+            ),
+        ] {
+            assert_fast_matches_tier_r(src, Value::Int(answer), 100_000);
+        }
+    }
+
+    #[test]
+    fn fast_tarjan_computed_keys_execute_observable_conversions_once_before_values() {
+        for (source, answer) in [
+            (
+                "var t='',k={toString(){t+='K';return 'x'}};var i=0;while(i<20){var o={[k]:(t+='V',i)};i++;} t;",
+                "KV".repeat(20),
+            ),
+            (
+                "var t='',k={toString(){t+='K';throw 1}},i=0;while(i<5){try{var o={[k]:(t+='V',i)}}catch(e){t+='E'}i++;}t;",
+                "KE".repeat(5),
+            ),
+        ] {
+            let module = lower_script(source);
+            let program = CompactTier1Program::compile(&module).unwrap();
+            let run = |plan| {
+                let mut config = InterpreterConfig::quickjs_defaults();
+                config.granted_capabilities = test_capabilities();
+                let mut core = InterpreterCore::new(config, "literal-conversion");
+                let result = core
+                    .execute_with_trace_handoff(&module, plan, TraceHandoff::RetainInCore)
+                    .unwrap();
+                assert_eq!(result.value, Value::str(answer.as_str()));
+                (
+                    result.instructions_executed,
+                    core.seed_epoch,
+                    core.estimated_memory_bytes,
+                    core.nondeterminism_trace.clone(),
+                    core.gc_get_remembered_set(),
+                )
+            };
+            assert_eq!(run(Some(&program)), run(None));
+        }
     }
 
     #[test]

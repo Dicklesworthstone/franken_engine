@@ -5,7 +5,7 @@
 //! Work charges are unchanged; reuse never grants a fresh search allowance.
 
 use super::{BacktrackError, BacktrackRegExp, Captures, CodePoint, Inst, PreparedInput};
-use super::{is_line_terminator, is_word_char};
+use super::{ScopedAtom, is_line_terminator, is_word_char};
 
 mod captured;
 mod classes;
@@ -183,6 +183,11 @@ impl Run<'_> {
             }
             self.steps_left -= 1;
             let advanced = match &regexp.program[pc] {
+                Inst::Scoped {
+                    atom,
+                    enabled,
+                    backward,
+                } => self.scoped_step(*atom, *enabled, *backward, position),
                 Inst::Char { c, backward } => {
                     #[cfg(test)]
                     {
@@ -228,9 +233,7 @@ impl Run<'_> {
                     || (regexp.multiline && is_line_terminator(chars[position])))
                 .then_some(position),
                 Inst::WordBoundary { negated } => {
-                    let before = position > 0 && is_word_char(chars[position - 1]);
-                    let after = position < chars.len() && is_word_char(chars[position]);
-                    ((before != after) != *negated).then_some(position)
+                    self.word_boundary(position, *negated, regexp.ignore_case)
                 }
                 Inst::Split { first, second } => {
                     let repeat = GreedyRepeat::at(regexp, pc);
@@ -457,7 +460,11 @@ impl Run<'_> {
                         Some(position)
                     }
                 }
-                Inst::BackRef { group, backward } => {
+                Inst::BackRef {
+                    group,
+                    backward,
+                    ignore_case,
+                } => {
                     // Comparing the captured text costs its length.
                     let captured = match (
                         self.slots.get(group * 2).copied().flatten(),
@@ -467,7 +474,12 @@ impl Run<'_> {
                         _ => 0,
                     };
                     self.charge(captured)?;
-                    self.backreference(*group, position, *backward)
+                    self.backreference(
+                        *group,
+                        position,
+                        *backward,
+                        ignore_case.unwrap_or(regexp.ignore_case),
+                    )
                 }
                 Inst::Look {
                     negated,
@@ -671,7 +683,51 @@ impl Run<'_> {
         }
     }
 
-    fn backreference(&self, group: usize, position: usize, backward: bool) -> Option<usize> {
+    fn word_boundary(&self, position: usize, negated: bool, ignore_case: bool) -> Option<usize> {
+        let chars = &self.input.chars;
+        let fold = self.regexp.unicode && ignore_case;
+        let before = position > 0 && is_word_char(chars[position - 1], fold);
+        let after = position < chars.len() && is_word_char(chars[position], fold);
+        ((before != after) != negated).then_some(position)
+    }
+
+    fn scoped_step(
+        &self,
+        atom: ScopedAtom,
+        enabled: bool,
+        backward: bool,
+        position: usize,
+    ) -> Option<usize> {
+        let regexp = self.regexp;
+        let chars = &self.input.chars;
+        match atom {
+            ScopedAtom::Char(c) => self.step(position, backward, |input| {
+                input == c
+                    || (enabled && regexp.canonicalize_input(input) == regexp.canonicalize(c))
+            }),
+            ScopedAtom::Class(index) => self.step(position, backward, |input| {
+                regexp.class_matches_mode(&regexp.classes[index], input, enabled)
+            }),
+            ScopedAtom::Any => self.step(position, backward, |input| {
+                enabled || !is_line_terminator(input)
+            }),
+            ScopedAtom::LineStart => (position == 0
+                || (enabled && is_line_terminator(chars[position - 1])))
+            .then_some(position),
+            ScopedAtom::LineEnd => (position == chars.len()
+                || (enabled && is_line_terminator(chars[position])))
+            .then_some(position),
+            ScopedAtom::WordBoundary(negated) => self.word_boundary(position, negated, enabled),
+        }
+    }
+
+    fn backreference(
+        &self,
+        group: usize,
+        position: usize,
+        backward: bool,
+        ignore_case: bool,
+    ) -> Option<usize> {
         let (Some(from), Some(to)) = (
             self.slots.get(group * 2).copied().flatten(),
             self.slots.get(group * 2 + 1).copied().flatten(),
@@ -695,7 +751,7 @@ impl Run<'_> {
                 self.input.chars[start + offset],
             );
             expected == actual
-                || (regexp.ignore_case
+                || (ignore_case
                     && regexp.canonicalize_input(expected) == regexp.canonicalize_input(actual))
         });
         same.then_some(if backward { start } else { position + length })

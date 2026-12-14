@@ -77,7 +77,8 @@ fn js_pattern_to_rust_with_mode<'a>(pattern: &'a str, flags: &str, wtf8: bool) -
         matches!(byte, b'\\' | b'[' | b'{')
             || (byte == b'.' && (!dot_all || wtf8))
             || (byte >= 0xF0 && !unicode)
-    }) {
+    }) && !pattern.contains("(?")
+    {
         return Cow::Borrowed(pattern);
     }
     let chars: Vec<char> = pattern.chars().collect();
@@ -305,10 +306,25 @@ impl Translator {
     }
 
     fn pattern(&mut self) {
+        let mut outer_dot_all = Vec::new();
         while let Some(c) = self.peek(0) {
             match c {
                 '\\' if self.peek(1).is_some() => self.atom_escape(),
                 '[' => self.class(),
+                '(' if self.peek(1) == Some('?')
+                    && matches!(self.peek(2), Some('i' | 's' | 'm' | '-'))
+                    && let Ok((modifiers, end)) =
+                        parse_group_modifiers(&self.chars, self.index + 2) =>
+                {
+                    outer_dot_all.push(self.dot_all);
+                    self.dot_all = modifiers.dot_all.unwrap_or(self.dot_all);
+                    // JS permits an empty list after the minus. Rust's
+                    // flag syntax requires that redundant minus omitted.
+                    let stop = end - 1 - usize::from(self.chars[end - 2] == '-');
+                    self.out.extend(&self.chars[self.index..stop]);
+                    self.out.push(':');
+                    self.index = end;
+                }
                 '(' if self.peek(1) == Some('?')
                     && self.peek(2) == Some('<')
                     && self.peek(3).is_some_and(|c| !matches!(c, '=' | '!')) =>
@@ -317,7 +333,20 @@ impl Translator {
                     // Do not encode a supplementary letter in a name as
                     // two pattern atoms. Escaped names remain for the
                     // backtracking parser when `regex` does not admit them.
+                    outer_dot_all.push(self.dot_all);
                     self.copy_group_name();
+                }
+                '(' => {
+                    outer_dot_all.push(self.dot_all);
+                    self.out.push('(');
+                    self.index += 1;
+                }
+                ')' => {
+                    if let Some(outer) = outer_dot_all.pop() {
+                        self.dot_all = outer;
+                    }
+                    self.out.push(')');
+                    self.index += 1;
                 }
                 '{' if !self.is_braced_quantifier() => {
                     self.out.push_str(r"\{");
@@ -2410,6 +2439,44 @@ pub(super) fn unicode_sets_class_error(pattern: &str) -> Option<&'static str> {
     None
 }
 
+/// An omitted flag inherits the enclosing mode. A flag after the minus
+/// explicitly disables it, even when enabled at the top level.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct GroupModifiers {
+    pub ignore_case: Option<bool>,
+    pub multiline: Option<bool>,
+    pub dot_all: Option<bool>,
+}
+
+/// Read from just after `(?` to just after the colon. The early-error
+/// checker and native compiler must accept exactly the same flag grammar.
+pub(super) fn parse_group_modifiers(
+    chars: &[char],
+    mut cursor: usize,
+) -> Result<(GroupModifiers, usize), &'static str> {
+    let mut flags = GroupModifiers::default();
+    let mut enable = true;
+    loop {
+        let slot = match chars.get(cursor) {
+            Some('i') => &mut flags.ignore_case,
+            Some('m') => &mut flags.multiline,
+            Some('s') => &mut flags.dot_all,
+            Some('-') if enable => {
+                enable = false;
+                cursor += 1;
+                continue;
+            }
+            // `(?i-:...)` is valid. `(?-:...)` is not.
+            Some(':') if flags != GroupModifiers::default() => return Ok((flags, cursor + 1)),
+            _ => return Err("Invalid group"),
+        };
+        if slot.replace(enable).is_some() {
+            return Err("Repeated flag in modifiers");
+        }
+        cursor += 1;
+    }
+}
+
 /// The early error of a group that opens with `(?` (ES2025 22.2.1): after
 /// `(?` comes `:`, `=`, `!`, `<=`, `<!` or a `<name>`, or modifiers
 /// `(?ims-ims:` whose letters are only `i`, `m` and `s`, none twice, with a
@@ -2417,7 +2484,6 @@ pub(super) fn unicode_sets_class_error(pattern: &str) -> Option<&'static str> {
 /// `(?-s)` and `(?u:a)` as its own flag groups, so those compiled. `None`
 /// when every such group is well formed.
 pub(super) fn group_modifier_error(pattern: &str, unicode_sets: bool) -> Option<&'static str> {
-    const INVALID_GROUP: &str = "Invalid group";
     let chars: Vec<char> = pattern.chars().collect();
     let mut index = 0;
     while let Some(&c) = chars.get(index) {
@@ -2425,33 +2491,15 @@ pub(super) fn group_modifier_error(pattern: &str, unicode_sets: bool) -> Option<
             '\\' => index += 2,
             '[' => index += class_len(&chars, index, unicode_sets),
             '(' if chars.get(index + 1) == Some(&'?') => {
-                let mut cursor = index + 2;
+                let cursor = index + 2;
                 if matches!(chars.get(cursor), Some(':' | '=' | '!' | '<')) {
                     index = cursor + 1;
                     continue;
                 }
-                let mut seen = [false; 3];
-                let mut letters = [0usize; 2];
-                let mut side = 0;
-                loop {
-                    match chars.get(cursor) {
-                        Some('-') if side == 0 => side = 1,
-                        Some(&flag @ ('i' | 'm' | 's')) => {
-                            let slot = "ims".find(flag).unwrap_or(0);
-                            if std::mem::replace(&mut seen[slot], true) {
-                                return Some("Repeated flag in modifiers");
-                            }
-                            letters[side] += 1;
-                        }
-                        Some(':') => break,
-                        _ => return Some(INVALID_GROUP),
-                    }
-                    cursor += 1;
-                }
-                if side == 1 && letters == [0, 0] {
-                    return Some(INVALID_GROUP);
-                }
-                index = cursor + 1;
+                index = match parse_group_modifiers(&chars, cursor) {
+                    Ok((_, end)) => end,
+                    Err(message) => return Some(message),
+                };
             }
             _ => index += 1,
         }

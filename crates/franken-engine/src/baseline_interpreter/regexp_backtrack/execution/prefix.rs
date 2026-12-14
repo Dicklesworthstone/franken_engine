@@ -57,8 +57,9 @@ impl Predicate {
                 position == chars.len() || (regexp.multiline && is_line_terminator(chars[position]))
             }
             Self::WordBoundary(negated) => {
-                let before = position > 0 && is_word_char(chars[position - 1]);
-                let after = position < chars.len() && is_word_char(chars[position]);
+                let fold = regexp.ignore_case && regexp.unicode;
+                let before = position > 0 && is_word_char(chars[position - 1], fold);
+                let after = position < chars.len() && is_word_char(chars[position], fold);
                 (before != after) != negated
             }
         }

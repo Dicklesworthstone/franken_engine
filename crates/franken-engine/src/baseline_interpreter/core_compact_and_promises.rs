@@ -5192,7 +5192,7 @@ impl InterpreterCore {
             return Ok(regex);
         }
         let mut builder = Self::regexp_builder(pattern, flags)?;
-        let built = match Self::es_repetition_matcher(pattern, flags) {
+        let built = match Self::preferred_backtracking_matcher(pattern, flags) {
             Some(regexp) => Ok(regexp),
             None => builder
                 .size_limit(REGEXP_CACHE_MAX_PROGRAM_BYTES)
@@ -5292,16 +5292,10 @@ impl InterpreterCore {
         Ok(builder)
     }
 
-    /// The backtracking matcher for a pattern whose repetitions the `regex`
-    /// crate would answer differently from ES2020 (captures nested in a
-    /// repeated atom, or a repeated atom that can match empty), when this
-    /// module's parser accepts it (bd-9vouw.367).
-    pub(super) fn es_repetition_matcher(pattern: &str, flags: &str) -> Option<CompiledRegExp> {
-        if !BacktrackRegExp::needs_es_repetition_semantics(pattern, flags) {
-            return None;
-        }
-        BacktrackRegExp::new(pattern, flags)
-            .ok()
+    /// Local modifiers and some repetitions need ECMAScript matching even
+    /// when the automaton accepts the pattern's spelling.
+    fn preferred_backtracking_matcher(pattern: &str, flags: &str) -> Option<CompiledRegExp> {
+        BacktrackRegExp::preferred(pattern, flags)
             .map(|regexp| CompiledRegExp::Backtracking(Rc::new(regexp)))
     }
 
@@ -5314,7 +5308,7 @@ impl InterpreterCore {
         flags: &str,
     ) -> Result<CompiledRegExp, InterpreterError> {
         let builder = Self::regexp_builder(pattern, flags)?;
-        if let Some(regexp) = Self::es_repetition_matcher(pattern, flags) {
+        if let Some(regexp) = Self::preferred_backtracking_matcher(pattern, flags) {
             return Ok(regexp);
         }
         if let Ok(regex) = builder.build() {

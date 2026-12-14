@@ -48,6 +48,7 @@ use super::JsString;
 use super::regexp_input::{
     RegExpInput, decode_wtf8_code_point, encode_code_unit, next_code_point_byte_offset,
 };
+use super::regexp_syntax::{GroupModifiers, parse_group_modifiers};
 
 mod execution;
 use execution::Run;
@@ -396,15 +397,19 @@ impl BacktrackRegExp {
         if pattern.len() > MAX_PATTERN_LEN {
             return Err(PATTERN_TOO_LARGE.to_string());
         }
-        let unicode = flags.contains('u') || flags.contains('v');
-        let mut parser = Parser::new(pattern, unicode);
+        let mut parser = Parser::new(pattern, flags);
         let root = parser.pattern()?;
+        Self::compile(&root, parser, flags)
+    }
+
+    fn compile(root: &Node, parser: Parser, flags: &str) -> Result<Self, String> {
         let mut compiler = Compiler {
             program: Vec::new(),
             registers: 0,
+            modifiers: GroupModifiers::default(),
         };
         compiler.push(Inst::Save(0));
-        compiler.emit(&root, false)?;
+        compiler.emit(root, false)?;
         compiler.push(Inst::Save(1));
         compiler.push(Inst::Match);
         Ok(Self {
@@ -416,7 +421,7 @@ impl BacktrackRegExp {
             ignore_case: flags.contains('i'),
             multiline: flags.contains('m'),
             dot_all: flags.contains('s'),
-            unicode,
+            unicode: parser.unicode,
         })
     }
 
@@ -428,13 +433,13 @@ impl BacktrackRegExp {
         if pattern.len() > MAX_PATTERN_LEN {
             return Some(PATTERN_TOO_LARGE.to_string());
         }
-        let unicode = flags.contains('u') || flags.contains('v');
-        Parser::new(pattern, unicode).pattern().err()
+        Parser::new(pattern, flags).pattern().err()
     }
 
-    /// Whether `pattern` has a repetition whose ES2020 result the `regex`
-    /// crate does not reproduce, so it must run here even though the
-    /// automaton could compile it (bd-9vouw.367):
+    /// When a pattern needs the ECMAScript matcher even if the automaton
+    /// accepts its syntax (bd-9vouw.367, bd-9vouw.524).
+    /// - local modifiers change JS dot, word, anchor and case-folding rules
+    ///   within just one disjunction, including in lookbehind and backreferences;
     /// - a quantified atom that may iterate more than once and holds a
     ///   capturing group of its own: RepeatMatcher clears those captures at
     ///   every iteration (ES2020 21.2.2.5.1 step 4), the automaton keeps an
@@ -445,14 +450,18 @@ impl BacktrackRegExp {
     ///   other alternatives (`/(a?b??)*/.exec("ab")` matches "ab", not "a").
     ///
     /// A pattern this parser rejects is left to the automaton.
-    pub(super) fn needs_es_repetition_semantics(pattern: &str, flags: &str) -> bool {
+    pub(super) fn preferred(pattern: &str, flags: &str) -> Option<Self> {
         if pattern.len() > MAX_PATTERN_LEN {
-            return false;
+            return None;
         }
-        let unicode = flags.contains('u') || flags.contains('v');
-        Parser::new(pattern, unicode)
-            .pattern()
-            .is_ok_and(|root| repetition_diverges(&root))
+        let mut parser = Parser::new(pattern, flags);
+        let root = parser.pattern().ok()?;
+        if !automaton_diverges(&root) {
+            return None;
+        }
+        // Reuse the parse, including the potentially expensive Unicode
+        // property sets. This also keeps cacheable and uncached paths equal.
+        Self::compile(&root, parser, flags).ok()
     }
 
     /// Compiled instructions, a measure of the pattern's memory.
@@ -550,9 +559,12 @@ impl BacktrackRegExp {
     }
 
     fn class_matches(&self, class: &CharClass, c: impl Into<CodePoint>) -> bool {
-        let c = c.into();
+        self.class_matches_mode(class, c.into(), self.ignore_case)
+    }
+
+    fn class_matches_mode(&self, class: &CharClass, c: CodePoint, ignore_case: bool) -> bool {
         let found = class.contains(c)
-            || (self.ignore_case
+            || (ignore_case
                 && char::from_u32(c.0).is_some_and(|scalar| {
                     case_equivalents(scalar, self.unicode)
                         .iter()
@@ -674,8 +686,9 @@ fn is_line_terminator(c: CodePoint) -> bool {
     matches!(c.0, 0x0A | 0x0D | 0x2028 | 0x2029)
 }
 
-fn is_word_char(c: CodePoint) -> bool {
+fn is_word_char(c: CodePoint, unicode_ignore_case: bool) -> bool {
     matches!(c.0, 0x30..=0x39 | 0x41..=0x5A | 0x5F | 0x61..=0x7A)
+        || (unicode_ignore_case && matches!(c.0, 0x017F | 0x212A))
 }
 
 /// `ID_Start` and `ID_Continue` (Unicode derived properties), as one-character
@@ -805,6 +818,17 @@ impl RangeSet {
 
 const DIGIT_RANGES: [(u32, u32); 1] = [(0x30, 0x39)];
 const WORD_RANGES: [(u32, u32); 4] = [(0x30, 0x39), (0x41, 0x5A), (0x5F, 0x5F), (0x61, 0x7A)];
+// Long s and Kelvin sign are the only non-ASCII scalars whose simple
+// Unicode case fold is an ASCII word character. Include both BEFORE
+// complementing `\W`, including when the escape is inside another class.
+const FOLDED_WORD_RANGES: [(u32, u32); 6] = [
+    WORD_RANGES[0],
+    WORD_RANGES[1],
+    WORD_RANGES[2],
+    WORD_RANGES[3],
+    (0x017F, 0x017F),
+    (0x212A, 0x212A),
+];
 /// ECMAScript WhiteSpace and LineTerminator (ES2020 11.2, 11.3), sorted.
 const SPACE_RANGES: [(u32, u32); 10] = [
     (0x09, 0x0D),
@@ -820,9 +844,13 @@ const SPACE_RANGES: [(u32, u32); 10] = [
 ];
 
 /// Ranges of `\d`, `\w`, `\s`, and whether the escape is negated.
-fn class_escape_ranges(escaped: char) -> Option<(&'static [(u32, u32)], bool)> {
+fn class_escape_ranges(
+    escaped: char,
+    unicode_ignore_case: bool,
+) -> Option<(&'static [(u32, u32)], bool)> {
     let ranges: &'static [(u32, u32)] = match escaped.to_ascii_lowercase() {
         'd' => &DIGIT_RANGES,
+        'w' if unicode_ignore_case => &FOLDED_WORD_RANGES,
         'w' => &WORD_RANGES,
         's' => &SPACE_RANGES,
         _ => return None,
@@ -859,6 +887,7 @@ enum Node {
     /// A group; `index` is the capture number of a capturing group.
     Group {
         index: Option<usize>,
+        modifiers: GroupModifiers,
         body: Box<Node>,
     },
     Look {
@@ -880,11 +909,9 @@ enum Node {
     },
 }
 
-/// Whether some repetition in `node` may iterate more than once over an
-/// atom that holds a capturing group of its own or can match the empty
-/// string (see [`BacktrackRegExp::needs_es_repetition_semantics`]). The
-/// parser bounds the tree's depth by [`MAX_GROUP_NESTING`].
-fn repetition_diverges(node: &Node) -> bool {
+/// See [`BacktrackRegExp::preferred`]. The parser bounds
+/// the tree's depth by [`MAX_GROUP_NESTING`].
+fn automaton_diverges(node: &Node) -> bool {
     match node {
         Node::Repeat {
             body,
@@ -899,10 +926,13 @@ fn repetition_diverges(node: &Node) -> bool {
             let nested_groups = to
                 .saturating_sub(*from)
                 .saturating_sub(usize::from(own_group));
-            (repeats && (nested_groups > 0 || node_is_nullable(body))) || repetition_diverges(body)
+            (repeats && (nested_groups > 0 || node_is_nullable(body))) || automaton_diverges(body)
         }
-        Node::Group { body, .. } | Node::Look { body, .. } => repetition_diverges(body),
-        Node::Concat(nodes) | Node::Alt(nodes) => nodes.iter().any(repetition_diverges),
+        Node::Group {
+            modifiers, body, ..
+        } => *modifiers != GroupModifiers::default() || automaton_diverges(body),
+        Node::Look { body, .. } => automaton_diverges(body),
+        Node::Concat(nodes) | Node::Alt(nodes) => nodes.iter().any(automaton_diverges),
         Node::Empty
         | Node::Char(_)
         | Node::Any
@@ -944,6 +974,9 @@ struct Parser {
     chars: Vec<char>,
     index: usize,
     unicode: bool,
+    unicode_sets: bool,
+    /// Needed while assembling complemented word-character sets.
+    ignore_case: bool,
     /// Capturing groups in the whole pattern (backreferences may point
     /// forward).
     group_total: usize,
@@ -958,20 +991,22 @@ struct Parser {
     depth: usize,
     /// Property-escape sets compiled so far, by escape text: a repeated
     /// `\p{L}` reuses one compiled set (franken_engine#2).
-    property_sets: std::collections::HashMap<String, Regex>,
+    property_sets: std::collections::HashMap<(String, bool), Regex>,
     /// Property escapes parsed so far (bounded by
     /// `regexp_syntax::MAX_PROPERTY_ESCAPES`).
     property_escapes: usize,
 }
 
 impl Parser {
-    fn new(pattern: &str, unicode: bool) -> Self {
+    fn new(pattern: &str, flags: &str) -> Self {
         let chars: Vec<char> = pattern.chars().collect();
         let (group_total, named_groups) = count_groups(&chars);
         Self {
             chars,
             index: 0,
-            unicode,
+            unicode: flags.contains('u') || flags.contains('v'),
+            unicode_sets: flags.contains('v'),
+            ignore_case: flags.contains('i'),
             group_total,
             group_count: 0,
             named_groups,
@@ -1221,6 +1256,7 @@ impl Parser {
                 quantifiable,
             ));
         }
+        let mut modifiers = GroupModifiers::default();
         let index = match (self.peek(1), self.peek(2)) {
             (Some('?'), Some(':')) => {
                 self.index += 3;
@@ -1242,18 +1278,25 @@ impl Parser {
                 }
                 Some(self.group_count)
             }
-            (Some('?'), _) => return Err("Invalid group".to_string()),
+            (Some('?'), _) => {
+                (modifiers, self.index) = parse_group_modifiers(&self.chars, self.index + 2)?;
+                None
+            }
             _ => {
                 self.index += 1;
                 self.group_count += 1;
                 Some(self.group_count)
             }
         };
+        let outer = self.ignore_case;
+        self.ignore_case = modifiers.ignore_case.unwrap_or(outer);
         let body = self.nested_disjunction()?;
+        self.ignore_case = outer;
         self.close_group()?;
         Ok((
             Node::Group {
                 index,
+                modifiers,
                 body: Box::new(body),
             },
             true,
@@ -1325,7 +1368,9 @@ impl Parser {
     /// An escape outside a class; the cursor is on the backslash.
     fn atom_escape(&mut self) -> Result<Node, String> {
         let escaped = self.chars[self.index + 1];
-        if let Some((ranges, negated)) = class_escape_ranges(escaped) {
+        if let Some((ranges, negated)) =
+            class_escape_ranges(escaped, self.unicode && self.ignore_case)
+        {
             self.index += 2;
             let mut set = RangeSet::default();
             if negated {
@@ -1467,14 +1512,21 @@ impl Parser {
             return Err(super::regexp_syntax::TOO_MANY_PROPERTY_ESCAPES.to_string());
         }
         let surrogate = super::regexp_syntax::property_escape_matches_surrogates(&text);
-        let set = match self.property_sets.get(&text) {
+        // In v mode folding precedes complementation. In u mode the
+        // matcher folds candidates against the already complemented set.
+        // Include the effective mode in the intra-pattern property cache.
+        let fold = self.unicode_sets && self.ignore_case;
+        let cache_key = (text, fold);
+        let set = match self.property_sets.get(&cache_key) {
             Some(set) => set.clone(),
             None => {
-                let class =
-                    super::regexp_syntax::surrogate_property_class(&text).unwrap_or(text.as_str());
-                let set = Regex::new(&format!("^[{class}]$"))
+                let class = super::regexp_syntax::surrogate_property_class(&cache_key.0)
+                    .unwrap_or(cache_key.0.as_str());
+                let set = regex::RegexBuilder::new(&format!("^[{class}]$"))
+                    .case_insensitive(fold)
+                    .build()
                     .map_err(|_| "Invalid property name".to_string())?;
-                self.property_sets.insert(text, set.clone());
+                self.property_sets.insert(cache_key, set.clone());
                 set
             }
         };
@@ -1549,6 +1601,16 @@ impl Parser {
         loop {
             let c = self.peek(0).ok_or("Unterminated character class")?;
             match c {
+                // The Unicode-set translator handles set algebra and
+                // strings. Never interpret their operators as a union of
+                // literal characters just because a group has modifiers.
+                '[' if self.unicode_sets => return Err("Nested Unicode set".into()),
+                '-' | '&' if self.unicode_sets && self.peek(1) == Some(c) => {
+                    return Err("Unicode set operation".into());
+                }
+                '\\' if self.unicode_sets && self.peek(1) == Some('q') => {
+                    return Err("Unicode string set".into());
+                }
                 ']' => {
                     self.index += 1;
                     break;
@@ -1623,7 +1685,9 @@ impl Parser {
     /// An escape inside a class; the cursor is on the backslash.
     fn class_escape(&mut self) -> Result<ClassAtom, String> {
         let escaped = self.chars[self.index + 1];
-        if let Some((ranges, negated)) = class_escape_ranges(escaped) {
+        if let Some((ranges, negated)) =
+            class_escape_ranges(escaped, self.unicode && self.ignore_case)
+        {
             self.index += 2;
             let mut set = RangeSet::default();
             if negated {
@@ -1753,7 +1817,25 @@ fn resolve_named_backrefs(node: &mut Node, resolved: &[usize]) {
 // ---------------------------------------------------------------------------
 // Compiler
 
+/// Bind a flag to the instruction that consults it. A backtrack, a jump
+/// into the middle of a group or a reversed lookbehind then always recovers
+/// the same mode without pushing or undoing flag changes on the VM stack.
+#[derive(Clone, Copy)]
+enum ScopedAtom {
+    Char(char),
+    Class(usize),
+    Any,
+    LineStart,
+    LineEnd,
+    WordBoundary(bool),
+}
+
 enum Inst {
+    Scoped {
+        atom: ScopedAtom,
+        enabled: bool,
+        backward: bool,
+    },
     /// One character equal to `c` (canonicalized under `i`).
     Char {
         c: char,
@@ -1811,6 +1893,7 @@ enum Inst {
     BackRef {
         group: usize,
         backward: bool,
+        ignore_case: Option<bool>,
     },
     /// Run the assertion at `body` (compiled in its direction) atomically,
     /// then continue at `next`.
@@ -1825,6 +1908,7 @@ enum Inst {
 struct Compiler {
     program: Vec<Inst>,
     registers: usize,
+    modifiers: GroupModifiers,
 }
 
 impl Compiler {
@@ -1833,46 +1917,73 @@ impl Compiler {
         self.program.len() - 1
     }
 
+    fn atom(&mut self, atom: ScopedAtom, backward: bool) {
+        use ScopedAtom as A;
+        let mode = match atom {
+            A::Char(_) | A::Class(_) | A::WordBoundary(_) => self.modifiers.ignore_case,
+            A::Any => self.modifiers.dot_all,
+            A::LineStart | A::LineEnd => self.modifiers.multiline,
+        };
+        // Keep ordinary programs on the existing literal, prefix and
+        // repetition paths. Their guards stop at a locally modified atom.
+        let inst = match (mode, atom) {
+            (Some(enabled), _) => Inst::Scoped {
+                atom,
+                enabled,
+                backward,
+            },
+            (_, A::Char(c)) => Inst::Char { c, backward },
+            (_, A::Class(class)) => Inst::Class { class, backward },
+            (_, A::Any) => Inst::Any { backward },
+            (_, A::LineStart) => Inst::LineStart,
+            (_, A::LineEnd) => Inst::LineEnd,
+            (_, A::WordBoundary(negated)) => Inst::WordBoundary { negated },
+        };
+        self.push(inst);
+    }
+
     fn emit(&mut self, node: &Node, backward: bool) -> Result<(), String> {
         if self.program.len() > MAX_PROGRAM_LEN {
             return Err("Regular expression too large".to_string());
         }
         match node {
             Node::Empty => {}
-            Node::Char(c) => {
-                self.push(Inst::Char { c: *c, backward });
-            }
-            Node::Any => {
-                self.push(Inst::Any { backward });
-            }
-            Node::Class(class) => {
-                self.push(Inst::Class {
-                    class: *class,
-                    backward,
-                });
-            }
-            Node::LineStart => {
-                self.push(Inst::LineStart);
-            }
-            Node::LineEnd => {
-                self.push(Inst::LineEnd);
-            }
+            Node::Char(c) => self.atom(ScopedAtom::Char(*c), backward),
+            Node::Any => self.atom(ScopedAtom::Any, backward),
+            Node::Class(class) => self.atom(ScopedAtom::Class(*class), backward),
+            Node::LineStart => self.atom(ScopedAtom::LineStart, backward),
+            Node::LineEnd => self.atom(ScopedAtom::LineEnd, backward),
             Node::WordBoundary { negated } => {
-                self.push(Inst::WordBoundary { negated: *negated });
+                self.atom(ScopedAtom::WordBoundary(*negated), backward);
             }
-            Node::Group { index, body } => match index {
-                Some(index) => {
-                    let (open, close) = if backward {
-                        (index * 2 + 1, index * 2)
-                    } else {
-                        (index * 2, index * 2 + 1)
-                    };
-                    self.push(Inst::Save(open));
-                    self.emit(body, backward)?;
-                    self.push(Inst::Save(close));
-                }
-                None => self.emit(body, backward)?,
-            },
+            Node::Group {
+                index: Some(index),
+                body,
+                ..
+            } => {
+                let (open, close) = if backward {
+                    (index * 2 + 1, index * 2)
+                } else {
+                    (index * 2, index * 2 + 1)
+                };
+                self.push(Inst::Save(open));
+                self.emit(body, backward)?;
+                self.push(Inst::Save(close));
+            }
+            Node::Group {
+                index: None,
+                body,
+                modifiers,
+            } => {
+                let outer = self.modifiers;
+                self.modifiers = GroupModifiers {
+                    ignore_case: modifiers.ignore_case.or(outer.ignore_case),
+                    multiline: modifiers.multiline.or(outer.multiline),
+                    dot_all: modifiers.dot_all.or(outer.dot_all),
+                };
+                self.emit(body, backward)?;
+                self.modifiers = outer;
+            }
             Node::Look {
                 ahead,
                 negated,
@@ -1893,6 +2004,7 @@ impl Compiler {
                 self.push(Inst::BackRef {
                     group: *group,
                     backward,
+                    ignore_case: self.modifiers.ignore_case,
                 });
             }
             Node::Concat(nodes) => {
@@ -2608,6 +2720,51 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn scoped_flags_follow_the_atom_through_backtracking_and_reversed_assertions() {
+        assert_eq!(
+            exec(r"(?<=((?i:ab)))(?<mid>c)(?i:\1)\k<mid>", "d", "AbcaBc"),
+            Some((2, groups(&[Some("caBc"), Some("Ab"), Some("c")]))),
+        );
+        assert_eq!(
+            exec(r"(?i:(a|ab)+)(?-i:\1)$", "", "ABAB"),
+            Some((0, groups(&[Some("ABAB"), Some("AB")]))),
+        );
+        for (pattern, flags, text, expected) in [
+            ("^(?is:A.(?-is:b.)(?i:c))D$", "", "a\nbxCD", true),
+            ("^(?is:A.(?-is:b.)(?i:c))D$", "", "a\nb\nCD", false),
+            ("^(?is:A.(?-is:b.)(?i:c))D$", "", "a\nbxCd", false),
+            ("(?m-:^Ab$)", "", "\u{2028}Ab\r", true),
+            ("(?-m:^Ab$)", "m", "\nAb\n", false),
+            (r"(?i:\b\w\b)", "u", "ſ", true),
+            (r"(?i:\B\W\B)", "u", "K", false),
+            (r"(?i:[\W])", "u", "K", false),
+            (r"(?-i:\W)", "iu", "ſ", true),
+            (r"\b(?-i:ſ)\b", "iu", "ſ", true),
+            (r"(?i-:\W)", "", "K", true),
+            (r"(?i:\P{Lu})", "u", "Z", true),
+            (r"(?i:\P{Lu})", "v", "Z", false),
+            (r"(?i:\p{Lu})(?-i:\p{Lu})", "v", "zz", false),
+            (r"(a)(?-i:\1)", "i", "aA", false),
+            (r"(a)(?i-:\1)", "", "aA", true),
+            (r"^(?i:\u{10400})$", "u", "\u{10428}", true),
+            (r"^(?s:.)$", "u", "😀", true),
+            (r"^(?s:.)$", "", "😀", false),
+        ] {
+            assert_eq!(
+                exec(pattern, flags, text).is_some(),
+                expected,
+                "/{pattern}/{flags} on {text:?}"
+            );
+        }
+        for invalid in ["(?i-i:.)", "(?m--s:.)", "(?-:.)", "(?is-i:.)", "(?s:"] {
+            assert!(
+                BacktrackRegExp::syntax_error(invalid, "").is_some(),
+                "{invalid}"
+            );
+        }
+    }
+
     // Expected values are Node v22.2.0's exec results.
 
     /// bd-9vouw.367: the repetitions that must run here (captures nested in
@@ -2626,7 +2783,7 @@ mod tests {
             "x(?:y|z(w))+",
         ] {
             assert!(
-                BacktrackRegExp::needs_es_repetition_semantics(pattern, ""),
+                BacktrackRegExp::preferred(pattern, "").is_some(),
                 "{pattern}"
             );
         }
@@ -2642,7 +2799,7 @@ mod tests {
             r"^(?:\d{1,3}\.){3}\d{1,3}$",
         ] {
             assert!(
-                !BacktrackRegExp::needs_es_repetition_semantics(pattern, ""),
+                BacktrackRegExp::preferred(pattern, "").is_none(),
                 "{pattern}"
             );
         }

@@ -29,6 +29,11 @@ impl Run<'_> {
             }
             self.steps_left -= 1;
             let advanced = match &regexp.program[pc] {
+                Inst::Scoped {
+                    atom,
+                    enabled,
+                    backward,
+                } => self.scoped_step(*atom, *enabled, *backward, position),
                 Inst::Char { c, backward } => self.step(position, *backward, |input| {
                     if regexp.ignore_case {
                         regexp.canonicalize_input(input) == regexp.canonicalize(*c)
@@ -52,8 +57,9 @@ impl Run<'_> {
                     || (regexp.multiline && is_line_terminator(chars[position])))
                 .then_some(position),
                 Inst::WordBoundary { negated } => {
-                    let before = position > 0 && is_word_char(chars[position - 1]);
-                    let after = position < chars.len() && is_word_char(chars[position]);
+                    let fold = regexp.ignore_case && regexp.unicode;
+                    let before = position > 0 && is_word_char(chars[position - 1], fold);
+                    let after = position < chars.len() && is_word_char(chars[position], fold);
                     ((before != after) != *negated).then_some(position)
                 }
                 Inst::Split { first, second } => {
@@ -147,7 +153,11 @@ impl Run<'_> {
                         Some(position)
                     }
                 }
-                Inst::BackRef { group, backward } => {
+                Inst::BackRef {
+                    group,
+                    backward,
+                    ignore_case,
+                } => {
                     // Comparing the captured text costs its length.
                     let captured = match (
                         self.slots.get(group * 2).copied().flatten(),
@@ -157,7 +167,12 @@ impl Run<'_> {
                         _ => 0,
                     };
                     self.charge(captured)?;
-                    self.backreference(*group, position, *backward)
+                    self.backreference(
+                        *group,
+                        position,
+                        *backward,
+                        ignore_case.unwrap_or(regexp.ignore_case),
+                    )
                 }
                 Inst::Look {
                     negated,
@@ -267,6 +282,9 @@ fn shared_stack_matches_reference_captures_and_every_budget_boundary() {
         r"(?!(?=(a))a)b|a",
         r"(?:(a)|b){0,20}?c",
         r"(?<=(a){1,20})(b)?",
+        r"(?i:(A|ab))(?-i:\1)|(?s:.)b",
+        r"(?im:(?<=^A)(B)\1)|(?-m:^b$)",
+        r"(?i:\b[A-Z]+(?-i:a))(?s:.)",
     ];
     let mut texts = vec![String::new(), "aababc".to_string(), "éab😀c".to_string()];
     for length in 1..=5 {

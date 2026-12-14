@@ -6787,9 +6787,17 @@ mod tests {
             "export {x} from './dep.mjs'; export {x as price};",
         ] {
             let tree = parse(source);
-            let Some(Statement::Export(export)) = tree.body.last() else {
-                panic!("{source}");
-            };
+            // A declaration can follow the invalid export. In the two-export
+            // case the first clause is a valid re-export from the dependency.
+            let export = tree
+                .body
+                .iter()
+                .rev()
+                .find_map(|statement| match statement {
+                    Statement::Export(export) => Some(export),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{source}"));
             let result = analyze(&tree);
             let [failure] = result.errors.as_slice() else {
                 panic!("{source}: {:?}", result.errors);

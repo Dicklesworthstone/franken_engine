@@ -8251,14 +8251,6 @@ impl InterpreterCore {
         program: &CompactTier1Program,
         checkpoint_guard: &mut Option<crate::checkpoint::CheckpointGuard>,
     ) -> bool {
-        #[derive(Clone, Copy)]
-        struct TaggedFastFrame {
-            fast_frame: FastFrame,
-            caller_sp: usize,
-            phys_base: usize,
-            width: usize,
-        }
-
         let (gc_no_stress, _gc_safe_at_depth, _gc_trigger_objects, _gc_trigger_bytes) =
             self.fast_quantum_gc_params();
         let checkpoint_density = self.config.checkpoint_density;
@@ -8506,27 +8498,22 @@ impl InterpreterCore {
         };
         let mut effective_stop_tick = budget_stop_tick.min(next_checkpoint_tick);
 
-        let mut frames: Vec<TaggedFastFrame> = Vec::with_capacity(64);
-        frames.push(TaggedFastFrame {
-            fast_frame: FastFrame {
-                return_ip: entry_ip + 1,
-                return_reg: entry_dst,
-                caller_base: root_base,
-                caller_width: root_width,
-                caller_frame_limit: root_frame_limit,
-                caller_closure_id: None,
-                caller_scope_depth: base_scope_depth,
-                func_idx: entry_func_idx,
-                closure_id: entry_closure_id,
-                scope_inert_leaf: entry_meta.scope_inert_leaf,
-                this_object: None,
-                new_target: None,
-                construct_this: None,
-                super_home_object: None,
-            },
-            caller_sp: usize::MAX,
-            phys_base: first_phys_base,
-            width: first_width,
+        let mut frames = Vec::with_capacity(64);
+        frames.push(FastFrame {
+            return_ip: entry_ip + 1,
+            return_reg: entry_dst,
+            caller_base: root_base,
+            caller_width: root_width,
+            caller_frame_limit: root_frame_limit,
+            caller_closure_id: None,
+            caller_scope_depth: base_scope_depth,
+            func_idx: entry_func_idx,
+            closure_id: entry_closure_id,
+            scope_inert_leaf: entry_meta.scope_inert_leaf,
+            this_object: None,
+            new_target: None,
+            construct_this: None,
+            super_home_object: None,
         });
 
         let mut sp = 0usize;
@@ -9351,11 +9338,11 @@ impl InterpreterCore {
                     }
                     let next_sp = sp + cur_width;
                     let next_end = next_sp + callee_width;
-                    if next_end > stack.len() {
-                        stack.resize(next_end, TaggedVal::UNDEFINED);
-                    }
-                    // Clear callee window and copy 8-byte TaggedVal args directly.
-                    stack[next_sp..next_end].fill(TaggedVal::UNDEFINED);
+                    // A call clears the entire dirty tail, including registers
+                    // left by a wider or deeper sibling. A return only moves
+                    // the cursor. Keep stack.len() at the last clear boundary.
+                    stack.truncate(next_sp);
+                    stack.resize(next_end, TaggedVal::UNDEFINED);
                     for i in 0..copy_count {
                         stack[next_sp + i] = stack[sp + args_start + i];
                     }
@@ -9367,26 +9354,21 @@ impl InterpreterCore {
                         unsampled_calls_consumed += 1;
                     }
 
-                    frames.push(TaggedFastFrame {
-                        fast_frame: FastFrame {
-                            return_ip: ip + 1,
-                            return_reg: dst,
-                            caller_base: phys_base,
-                            caller_width: cur_width,
-                            caller_frame_limit: cur_width,
-                            caller_closure_id: active_closure_id,
-                            caller_scope_depth: cur_scope_depth,
-                            func_idx,
-                            closure_id: callee_closure_id,
-                            scope_inert_leaf: meta.scope_inert_leaf,
-                            this_object: None,
-                            new_target: None,
-                            construct_this: None,
-                            super_home_object: None,
-                        },
-                        caller_sp: sp,
-                        phys_base: next_phys_base,
-                        width: callee_width,
+                    frames.push(FastFrame {
+                        return_ip: ip + 1,
+                        return_reg: dst,
+                        caller_base: phys_base,
+                        caller_width: cur_width,
+                        caller_frame_limit: cur_width,
+                        caller_closure_id: active_closure_id,
+                        caller_scope_depth: cur_scope_depth,
+                        func_idx,
+                        closure_id: callee_closure_id,
+                        scope_inert_leaf: meta.scope_inert_leaf,
+                        this_object: None,
+                        new_target: None,
+                        construct_this: None,
+                        super_home_object: None,
                     });
                     sp = next_sp;
                     phys_base = next_phys_base;
@@ -9416,17 +9398,17 @@ impl InterpreterCore {
                     };
                     exec_ticks += 1;
                     total_writes += 1;
-                    ip = tframe.fast_frame.return_ip;
+                    ip = tframe.return_ip;
                     if frames.is_empty() {
-                        root_return = Some((tframe.fast_frame.return_reg, ret_tv));
+                        root_return = Some((tframe.return_reg, ret_tv));
                         break;
                     }
-                    sp = tframe.caller_sp;
-                    phys_base = tframe.fast_frame.caller_base;
-                    cur_width = tframe.fast_frame.caller_width;
-                    active_closure_id = tframe.fast_frame.caller_closure_id;
-                    cur_scope_depth = tframe.fast_frame.caller_scope_depth;
-                    stack[sp + usize::from(tframe.fast_frame.return_reg)] = ret_tv;
+                    phys_base = tframe.caller_base;
+                    sp = phys_base - first_phys_base;
+                    cur_width = tframe.caller_width;
+                    active_closure_id = tframe.caller_closure_id;
+                    cur_scope_depth = tframe.caller_scope_depth;
+                    stack[sp + usize::from(tframe.return_reg)] = ret_tv;
                 }
                 _ => break,
             }
@@ -9477,81 +9459,43 @@ impl InterpreterCore {
             self.register_labels.resize_public(peak_physical_frame_end);
         }
 
+        // The register file outlives the control stack. Even after a clean
+        // return, a budget stop can expose the most recent callee's registers.
+        // Publish the contiguous image through the last call's window and
+        // clear only the part of the previous dirty tail beyond that window.
         let mut reg_bytes_released = 0u64;
-        if let Some((ret_reg, ret_tv)) = root_return {
-            // Root call returned cleanly: scrub any pre-existing dirty tail above
-            // the caller's window so `register_dirty_end` stays exact, then write
-            // the returned scalar into the caller's destination slot.
-            let root_window_end = root_base.saturating_add(root_width);
-            let old_dirty = self.register_dirty_end.min(self.registers.value.len());
-            if old_dirty > root_window_end {
-                for slot in &mut self.registers.value[root_window_end..old_dirty] {
-                    if !matches!(slot, Value::Undefined) {
-                        if Self::static_register_value(slot) {
-                            std::mem::forget(std::mem::replace(slot, Value::Undefined));
-                        } else {
-                            let old_bytes = Self::estimate_value_bytes(slot);
-                            reg_bytes_released = reg_bytes_released.saturating_add(old_bytes);
-                            *slot = Value::Undefined;
-                        }
-                    }
-                }
-            }
-            let dst_phys = root_base + usize::from(ret_reg);
-            let ret_val = ret_tv
+        let mut publish = |slot: &mut Value, tv: TaggedVal| {
+            let value = tv
                 .try_to_scalar_value()
                 .expect("fast-call stack holds only scalar TaggedVals");
-            let slot = &mut self.registers.value[dst_phys];
             if Self::static_register_value(slot) {
-                std::mem::forget(std::mem::replace(slot, ret_val));
+                std::mem::forget(std::mem::replace(slot, value));
             } else {
                 let old_bytes = Self::estimate_value_bytes(slot);
                 reg_bytes_released = reg_bytes_released.saturating_add(old_bytes);
-                *slot = ret_val;
+                *slot = value;
             }
-            self.register_dirty_end = (dst_phys + 1).max(old_dirty.min(root_window_end));
+        };
+        let end = first_phys_base + stack.len();
+        let image = &mut self.registers.value[first_phys_base..end];
+        for (slot, &tv) in image.iter_mut().zip(&stack) {
+            publish(slot, tv);
+        }
+        let old_dirty = self.register_dirty_end.min(self.registers.value.len());
+        if old_dirty > end {
+            for slot in &mut self.registers.value[end..old_dirty] {
+                if !matches!(slot, Value::Undefined) {
+                    publish(slot, TaggedVal::UNDEFINED);
+                }
+            }
+        }
+        self.register_dirty_end = end;
+        if let Some((ret_reg, ret_tv)) = root_return {
+            let dst_phys = root_base + usize::from(ret_reg);
+            publish(&mut self.registers.value[dst_phys], ret_tv);
         } else {
-            // Mid-recursion bailout: materialize every live TaggedVal frame back
-            // into its exact physical register slice and push CallFrames so Tier-R
-            // resumes seamlessly at exact IP.
-            let mut max_live_end = root_base.saturating_add(root_width);
-            let mut cur_stack_offset = 0usize;
-            for tframe in &frames {
-                let dst_slice =
-                    &mut self.registers.value[tframe.phys_base..tframe.phys_base + tframe.width];
-                let src_slice = &stack[cur_stack_offset..cur_stack_offset + tframe.width];
-                for (dst_slot, &tv) in dst_slice.iter_mut().zip(src_slice.iter()) {
-                    let val = tv
-                        .try_to_scalar_value()
-                        .expect("fast-call stack holds only scalar TaggedVals");
-                    if Self::static_register_value(dst_slot) {
-                        std::mem::forget(std::mem::replace(dst_slot, val));
-                    } else {
-                        let old_bytes = Self::estimate_value_bytes(dst_slot);
-                        reg_bytes_released = reg_bytes_released.saturating_add(old_bytes);
-                        *dst_slot = val;
-                    }
-                }
-                cur_stack_offset += tframe.width;
-                max_live_end = max_live_end.max(tframe.phys_base + tframe.width);
-            }
-            let old_dirty = self.register_dirty_end.min(self.registers.value.len());
-            if old_dirty > max_live_end {
-                for slot in &mut self.registers.value[max_live_end..old_dirty] {
-                    if !matches!(slot, Value::Undefined) {
-                        if Self::static_register_value(slot) {
-                            std::mem::forget(std::mem::replace(slot, Value::Undefined));
-                        } else {
-                            let old_bytes = Self::estimate_value_bytes(slot);
-                            reg_bytes_released = reg_bytes_released.saturating_add(old_bytes);
-                            *slot = Value::Undefined;
-                        }
-                    }
-                }
-            }
-            self.register_dirty_end = max_live_end;
-            let fast_frames: Vec<FastFrame> = frames.iter().map(|f| f.fast_frame).collect();
-            self.materialize_fast_frames(&fast_frames, phys_base, cur_width);
+            // Only active frames resume at the saved instruction pointer.
+            self.materialize_fast_frames(&frames, phys_base, cur_width);
         }
 
         if reg_bytes_released != 0 {
@@ -12071,6 +12015,64 @@ mod tests {
                 .unwrap_or(0)
                 + batch.calls
         );
+    }
+
+    #[test]
+    fn fast_call_windows_keep_returned_children_until_the_next_call() {
+        for (body, expected) in [
+            ("let a = hop(wide, x); return short(a);", 16),
+            ("let a = short(x); return hop(wide, a);", 19),
+        ] {
+            let module = lower_script(&format!(
+                "function wide(x) {{ let a=x+1; let b=x*3; return a+b; }}
+                 function short(x) {{ return x+1; }}
+                 function hop(f,x) {{ return f(x)+2; }}
+                 function run(hop,wide,short,x) {{ {body} }}
+                 run(hop,wide,short,3);"
+            ));
+            let program = CompactTier1Program::compile(&module).unwrap();
+            let mut used_compact = false;
+            for budget in 1..=96 {
+                let run = |plan| {
+                    let mut config = InterpreterConfig::quickjs_defaults();
+                    config.granted_capabilities = test_capabilities();
+                    config.instruction_budget = budget;
+                    let mut core = InterpreterCore::new(config, "call-window");
+                    let result = core
+                        .execute_with_trace_handoff(&module, plan, TraceHandoff::RetainInCore)
+                        .map(|result| result.value);
+                    (core, result)
+                };
+                let (fast, actual) = run(Some(&program));
+                let (ordinary, reference) = run(None);
+                let case = format!("{body} at budget {budget}");
+                assert_eq!(actual, reference, "{case}");
+                assert_eq!(
+                    fast.instructions_executed, ordinary.instructions_executed,
+                    "{case}"
+                );
+                assert_eq!(fast.seed_epoch, ordinary.seed_epoch, "{case}");
+                assert_eq!(
+                    fast.register_dirty_end, ordinary.register_dirty_end,
+                    "{case}"
+                );
+                assert_eq!(fast.registers.value, ordinary.registers.value, "{case}");
+                assert_eq!(fast.register_labels, ordinary.register_labels, "{case}");
+                assert_eq!(
+                    fast.estimated_memory_bytes, ordinary.estimated_memory_bytes,
+                    "{case}"
+                );
+                assert_eq!(
+                    fast.nondeterminism_trace, ordinary.nondeterminism_trace,
+                    "{case}"
+                );
+                used_compact |= fast.tier_i_specialized_instructions_executed != 0;
+                if budget == 96 {
+                    assert_eq!(actual, Ok(Value::Int(expected)), "{case}");
+                }
+            }
+            assert!(used_compact, "{body}");
+        }
     }
 
     #[test]

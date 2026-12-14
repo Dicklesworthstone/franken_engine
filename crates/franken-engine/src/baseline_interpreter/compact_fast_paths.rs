@@ -6519,6 +6519,56 @@ impl InterpreterCore {
                         },
                     };
                     if let Some(key_str) = key_str_opt {
+                        // NewArray owns length immediately. Its first zero
+                        // store materializes one slot. The ordinary receiver
+                        // path charges selection, three mutation admissions,
+                        // descriptor integrity and a post-conversion admission.
+                        // No truncation, conversion hook or ancestor is visible.
+                        if is_static
+                            && key_str.as_str() == Some("length")
+                            && matches!(self.registers.value[base + val_reg], Value::Int(0))
+                            && empty_array_shape_id != SHAPE_ID_UNVERIFIED
+                            && dense_array_shape_id != SHAPE_ID_UNVERIFIED
+                            && Some(oid) != array_proto_id
+                            && let Some((id, obj)) = self.heap.value.get_with_shape(oid.0 as usize)
+                            && id == empty_array_shape_id
+                            && obj.is_array
+                            && obj.cached_dense_length == Some(0)
+                            && obj.properties.is_plain_empty()
+                            && obj.rare.is_none()
+                            && obj.extensible()
+                            && !obj.is_frozen
+                            && obj.prototype.is_none()
+                            && !obj.is_null_prototype
+                            && obj.constructor_function.is_none()
+                        {
+                            let bytes = std::mem::size_of::<TaggedVal>() as u64;
+                            if self.native_work_cancelled(6)
+                                || exec_ticks.saturating_add(7)
+                                    > budget_limit.min(next_checkpoint_tick)
+                                || est_mem.saturating_add(bytes) > max_base_mem
+                            {
+                                break;
+                            }
+                            let Some(added) = self.heap.value.json_finalize_plain_array_len(
+                                oid.0 as usize,
+                                0,
+                                self.shape_table.descriptor(dense_array_shape_id).cloned(),
+                                dense_array_shape_id,
+                            ) else {
+                                break;
+                            };
+                            debug_assert_eq!(added, bytes);
+                            est_mem = est_mem.saturating_add(added);
+                            note_remembered!(oid);
+                            // Direct mutation label, four admissions, one
+                            // physical heap write. Only one guest dispatch.
+                            total_writes += 6;
+                            exec_ticks += 7;
+                            extra_exec_ticks += 6;
+                            ip += 1;
+                            continue;
+                        }
                         let ic_slot = &mut ic_table.slots[ip];
                         enum PropStoreFastHit {
                             Write(usize),
@@ -15061,6 +15111,45 @@ mod tests {
             (
                 r#"var n=0,i=0;Object.defineProperty(Object.prototype,"0",{set(){n++;},configurable:true});while(i<30){var o={0:i,a:i};i++;}delete Object.prototype[0];n*100+o[0];"#,
                 Value::Int(29),
+            ),
+        ] {
+            assert_fast_matches_tier_r(src, answer, 100_000);
+        }
+    }
+
+    #[test]
+    fn fast_tarjan_empty_array_length_stores_keep_epochs_and_observation_ticks() {
+        let empty = "var i=0,n=0;while(i<1000){var a=[];n+=a.length+i;i++;} n;";
+        let nested =
+            "var i=0,n=0;while(i<1000){var o={id:i,edges:[]};n+=o.id+o.edges.length;i++;} n;";
+        assert_literal_quantum_prefix(empty);
+        assert_literal_quantum_prefix(nested);
+        assert_literal_budgets(empty, 499_500);
+        for (src, answer) in [
+            (nested, Value::Int(499_500)),
+            (
+                "var i=0,n=0;while(i<100){var a=[];a.push(i);n+=a[0]+a.length;i++;} n;",
+                Value::Int(5050),
+            ),
+            (
+                "var i=0,n=0;while(i<100){var a=[];a.length=0;n+=a.length;i++;} n;",
+                Value::Int(0),
+            ),
+            (
+                "var i=0,n=0;while(i<100){var a=[i];a.length=0;n+=a.length;i++;} n;",
+                Value::Int(0),
+            ),
+            (
+                "var i=0,n=0;while(i<100){var a={length:i};a.length=0;n+=a.length;i++;} n;",
+                Value::Int(0),
+            ),
+            (
+                "var i=0;while(i<100){var a=[];i++;}var d=Object.getOwnPropertyDescriptor(a,'length');d.writable&&!d.configurable&&!d.enumerable&&d.value===0;",
+                Value::Bool(true),
+            ),
+            (
+                "var seen=0,i=0;Object.defineProperty(Object.prototype,'length',{set(){seen++;},configurable:true});while(i<100){var a=[];i++;}delete Object.prototype.length; seen+a.length;",
+                Value::Int(0),
             ),
         ] {
             assert_fast_matches_tier_r(src, answer, 100_000);

@@ -14369,6 +14369,7 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                 let any_input_opaque = inputs.iter().any(|value| value.opaque_external);
                 if is_opaque_loader
                     || any_input_opaque
+                    || crate::capability::is_disposal_operation(target)
                     || matches!(
                         target,
                         "builtin:Eval"
@@ -19197,18 +19198,16 @@ pub(super) fn try_lower_arrow_expression_to_ir1(
             // Function declarations are hoisted (ES2020 14.1.22
             // FunctionDeclarationInstantiation), as in function bodies: a
             // helper declared after the arrow's `return` was undefined.
-            for stmt in hoisted_statement_order(&block.body) {
-                lower_statement_to_ir1(
-                    stmt,
-                    &mut body_ops,
-                    &mut body_bindings,
-                    &mut body_lookup,
-                    &mut body_binding_index,
-                    body_scope,
-                    &mut body_label_counter,
-                    &mut body_spans,
-                )?;
+            BranchLowerCtx {
+                ops: &mut body_ops,
+                bindings: &mut body_bindings,
+                binding_lookup: &mut body_lookup,
+                binding_index: &mut body_binding_index,
+                scope_id: body_scope,
+                label_counter: &mut body_label_counter,
+                span_table: &mut body_spans,
             }
+            .lower_function_body(&block.body)?;
         }
     }
     if !matches!(body_ops.last(), Some(Ir1Op::Return)) {

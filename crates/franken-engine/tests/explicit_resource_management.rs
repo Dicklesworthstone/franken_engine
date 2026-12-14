@@ -20,6 +20,372 @@ fn modern(source: &str, expected: &[&str]) {
 }
 
 #[test]
+fn lexical_disposal_module_evaluation_and_contextual_identifiers() {
+    use frankenengine_engine::parser::{CanonicalEs2020Parser, Es2020Parser, ParseGoal};
+    use frankenengine_engine::static_semantics::analyze;
+    for (source, asynchronous) in [
+        ("using x = null;", false),
+        ("await /* gap */ using x = undefined;", true),
+        ("for (await using x of []) {}", true),
+        ("for (await using of of []) {}", true),
+        ("for (await using x = null;false;) {}", true),
+        ("async function f(){await using x = null;}", false),
+        ("switch(1){case 1:{using x=null;}}", false),
+        ("let using; for (using of []) {}", false),
+        ("let using; using instanceof Object; using in {};", false),
+        ("let using=[]; using[0]=1;", false),
+    ] {
+        let tree = CanonicalEs2020Parser
+            .parse(source, ParseGoal::Module)
+            .unwrap();
+        assert_eq!(tree.has_top_level_await(), asynchronous, "{source}");
+        let analysis = analyze(&tree);
+        assert!(analysis.passed(), "{source}: {:?}", analysis.errors);
+        assert_eq!(analysis.has_top_level_await, asynchronous, "{source}");
+    }
+    for source in [
+        "using x=null;",
+        "await using x=null;",
+        "{await using x=null;}",
+        "{using x;}",
+        "{using x=null,y;}",
+        "{using a=null,{x}=obj;}",
+        "{using x=null,x=null;}",
+        "{using let=null;}",
+        "if (true) using a=null;",
+        "label: using t = null;",
+        "for(using x in {}){}",
+        "for(using x=null of []){}",
+        "for(;;) using a=null;",
+        "switch(1){case 1: using x=null;}",
+        "switch(1){default: using x=null;}",
+        "function f(){await using a=null;}",
+        "async function f(){for await (using x of []) using y=null;}",
+        "async function f(){for await (const x of []) await using y=null;}",
+        "async function f(){for await (await using of []){}}",
+    ] {
+        let error = CanonicalEs2020Parser
+            .parse(source, ParseGoal::Script)
+            .unwrap_err();
+        assert_eq!(
+            error.code,
+            frankenengine_engine::parser::ParseErrorCode::InvalidSyntax,
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn lexical_disposal_binding_and_capture() {
+    modern(
+        r#"
+const events=[];
+const make = n => ({
+    n,
+    get [Symbol.dispose]() {
+        events.push("get"+n);
+        return function(){ events.push("end"+this.n+":"+arguments.length); };
+    },
+});
+let see;
+{
+    using a=make(1), b=make(2);
+    const copy=a;
+    Object.defineProperty(a,Symbol.dispose,{value(){events.push("late");}});
+    try { b=3; } catch(e) { events.push(e.name); }
+    see=()=>copy===a;
+    events.push(a.n+b.n);
+}
+console.log(events.join(), see(), typeof a);
+"#,
+        &["get1,get2,TypeError,3,end2:0,end1:0 true undefined"],
+    );
+}
+
+#[test]
+fn lexical_disposal_acquisition_failures_and_suppressed_chain() {
+    modern(
+        r#"
+const events=[], first={}, second={};
+function fail(n,reason){ return { [Symbol.dispose](){ events.push(n); throw reason; } }; }
+try {
+    using a=fail(1,first), b=fail(2,second);
+    throw undefined;
+} catch(e) {
+    console.log(e instanceof SuppressedError,e.error===first,e.suppressed instanceof SuppressedError,
+        e.suppressed.error===second,e.suppressed.suppressed===undefined,events.join());
+}
+try {
+    using x=fail(3,first), y={get [Symbol.dispose](){throw second;}};
+} catch(e){ console.log(e.error===first,e.suppressed===second,events.join()); }
+try { using bad=7; } catch(e) { console.log(e.name); }
+try { using empty={}; } catch(e) { console.log(e.name); }
+"#,
+        &[
+            "true true true true true 2,1",
+            "true true 2,1,3",
+            "TypeError",
+            "TypeError",
+        ],
+    );
+}
+
+#[test]
+fn lexical_disposal_initialization_order_and_tdz() {
+    modern(
+        r#"
+let events = [];
+{
+    try { void x; } catch(e) { events.push(e.name); }
+    using x = {get [Symbol.dispose](){
+        try { void x; } catch(e) { events.push(e.name); }
+        return () => events.push(x===this);
+    }};
+    using y=null,z=undefined;
+    events.push(y===null,z===undefined);
+}
+console.log(events.join());
+"#,
+        &["ReferenceError,ReferenceError,true,true,true"],
+    );
+}
+
+#[test]
+fn lexical_disposal_exit_order_and_return_replacement() {
+    modern(
+        r#"
+const events=[];
+function make(tag,fail){ return {[Symbol.dispose](){events.push(tag); if(fail)throw tag;}}; }
+function run(fail){
+    using outer=make("outer");
+    try {
+        using inner=make("inner",fail);
+        events.push("return");
+        return 42;
+    } finally { events.push("finally"); }
+}
+console.log(run(false),events.join());
+events.length=0;
+try { run(true); } catch(e) { console.log(e,events.join()); }
+"#,
+        &[
+            "42 return,inner,finally,outer",
+            "inner return,inner,finally,outer",
+        ],
+    );
+}
+
+#[test]
+fn lexical_disposal_avoids_public_constructors_and_methods() {
+    modern(
+        r#"
+const C=SuppressedError;
+globalThis.DisposableStack = null;
+globalThis.SuppressedError = class {constructor(){throw "counterfeit";}};
+try {
+    using r={ [Symbol.dispose](){throw 11;} };
+    throw 12;
+} catch(e) { console.log(e instanceof C,e.error,e.suppressed); }
+let using = [8]; using[0]++; console.log(using[0]);
+"#,
+        &["true 11 12", "9"],
+    );
+}
+
+#[test]
+fn lexical_disposal_named_evaluation() {
+    modern(
+        r#"
+Function.prototype[Symbol.dispose]=function(){};
+{
+    using f=function(){}, g=()=>0, c=class {}, given=function explicit(){}, seq=(0,function(){});
+    console.log(f.name,g.name,c.name,given.name,seq.name==="");
+}
+"#,
+        &["f g c explicit true"],
+    );
+}
+
+#[test]
+fn lexical_disposal_loop_exits_and_captures() {
+    modern(
+        r#"
+const events=[], saved=[];
+const make=id=>({id,[Symbol.dispose](){events.push("close"+id);}});
+outer: for (using x of [make(1),make(2),make(3)]) {
+    saved.push(()=>x.id);
+    using inner=make("i"+x.id);
+    if(x.id===1)continue outer;
+    break outer;
+}
+console.log(events.join(),saved[0](),saved[1]());
+let i=0;
+for (using r=make("head");i<2;i++) {events.push(r.id);continue;}
+console.log(events.join());
+"#,
+        &[
+            "closei1,close1,closei2,close2 1 2",
+            "closei1,close1,closei2,close2,head,head,closehead",
+        ],
+    );
+}
+
+#[test]
+fn lexical_disposal_for_await_head_shadowing_and_per_iteration_close() {
+    modern(
+        r#"
+async function test(){
+    const log=[], saved=[], item=[1];
+    try {for await (using item of item) {log.push("bad");}}
+    catch(e){log.push(e.name);}
+    const make = id => ({id, [Symbol.dispose](){log.push("s"+id);},
+        async [Symbol.asyncDispose](){log.push("a"+id); await 0; log.push("b"+id);}});
+    for await (using x of [make(1),make(2)]) {
+        saved.push(()=>x.id);
+        log.push(x.id);
+        continue;
+    }
+    for await (await using of of [make(3),make(4)]) {
+        log.push(of.id);
+        break;
+    }
+    let using;
+    for await (using of [5]) {log.push(using);}
+    console.log(log.join(),saved[0](),saved[1]());
+}
+test().catch(e=>console.log("unexpected",e.name));
+"#,
+        &["ReferenceError,1,s1,2,s2,3,a3,b3,5 1 2"],
+    );
+}
+
+#[test]
+fn lexical_disposal_for_await_closes_resource_before_iterator() {
+    modern(
+        r#"
+const log = [];
+const iterable = {
+    [Symbol.asyncIterator](){return this;},
+    next(){log.push("next");return {value:{
+        async [Symbol.asyncDispose](){log.push("dispose"); await 0; throw "cleanup";}
+    },done:false};},
+    return(){log.push("return");throw "iterator";}
+};
+async function test(){
+    try {for await (await using x of iterable) {log.push("body");throw "body";}}
+    catch(e){console.log(e.name,e.error,e.suppressed,log.join());}
+}
+test().catch(e=>console.log("unexpected",e.name));
+"#,
+        &["SuppressedError cleanup body next,body,dispose,return"],
+    );
+}
+
+#[test]
+fn lexical_disposal_generator_return_and_throw() {
+    modern(
+        r#"
+const log=[];
+function* items(){
+    try {
+        using s={ [Symbol.dispose](){log.push("dispose");} };
+        yield 1;
+    } finally { log.push("finally"); }
+}
+const a=items(); console.log(a.next().value,log.length);
+const r=a.return(7); console.log(r.done,r.value,log.join());
+const b=items(); b.next(); try { b.throw(9); } catch(e) { console.log(e,log.join()); }
+"#,
+        &[
+            "1 0",
+            "true 7 dispose,finally",
+            "9 dispose,finally,dispose,finally",
+        ],
+    );
+}
+
+#[test]
+fn lexical_disposal_async_turns_and_fallback() {
+    modern(
+        r#"
+const log=[];
+async function run(){
+    using a={ [Symbol.dispose](){log.push("a");} };
+    await using b={ [Symbol.dispose](){
+        log.push("b");
+        return {get then(){log.push("ignored");throw 9;}};
+    }};
+    await using c={ [Symbol.asyncDispose](){log.push("c");return false;} };
+    log.push("body");
+    return "value";
+}
+const result=run(); log.push("after");
+Promise.resolve().then(()=>log.push("tick"));
+result.then(v=>console.log(v,log.join()));
+"#,
+        &["value body,c,after,b,tick,a"],
+    );
+}
+
+#[test]
+fn lexical_disposal_async_null_and_skipped_initializers() {
+    modern(
+        r#"
+const log=[];
+async function skipped(){if(false){await using r=null;}log.push("skipped");}
+async function marked(){
+    using a={ [Symbol.dispose](){log.push("closed");} };
+    await using b=null;
+    log.push("marked");
+}
+skipped().then(()=>log.push("one"));
+marked().then(()=>log.push("two"));
+log.push("start");
+Promise.resolve().then(()=>log.push("tick")).then(()=>console.log(log.join()));
+"#,
+        &["skipped,marked,start,one,closed,tick,two"],
+    );
+}
+
+#[test]
+fn lexical_disposal_async_rejection_preserves_throw() {
+    modern(
+        r#"
+const trace=[];
+async function run(){
+    using a={ [Symbol.dispose](){trace.push("a");throw "A";} };
+    await using b={ [Symbol.asyncDispose](){
+        trace.push("b");return Promise.reject("B");
+    } };
+    throw 19;
+}
+run().catch(e=>console.log(e instanceof SuppressedError,e.error,e.suppressed.error,e.suppressed.suppressed,trace.join()));
+"#,
+        &["true A B 19 b,a"],
+    );
+}
+
+#[test]
+fn lexical_disposal_async_loop() {
+    modern(
+        r#"
+const events=[];
+const make=n=>({ n,async [Symbol.asyncDispose](){await 0;events.push("d"+this.n);} });
+async function work(){
+    for(await using item of [make(1),make(2)]) {
+        events.push(item.n);
+        if(item.n===1)continue;
+        break;
+    }
+    events.push("end");
+}
+work().then(()=>console.log(events.join()));
+"#,
+        &["1,d1,2,d2,end"],
+    );
+}
+
+#[test]
 fn suppressed_error_checks_its_target_and_preserves_opaque_operands() {
     let old = HybridRouter::with_node_builtins(Node22)
         .eval("console.log(typeof SuppressedError, 'SuppressedError' in globalThis)")

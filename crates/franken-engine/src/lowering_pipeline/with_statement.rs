@@ -1521,11 +1521,10 @@ impl Walk for Rewriter<'_> {
                     .into_iter()
                     .map(str::to_string)
                     .collect();
-                if !matches!(
-                    for_in.binding_kind,
-                    Some(VariableDeclarationKind::Let | VariableDeclarationKind::Const)
-                ) && names.iter().any(|name| self.is_free(name))
-                {
+                let lexical = for_in
+                    .binding_kind
+                    .is_some_and(VariableDeclarationKind::is_lexical);
+                if !lexical && names.iter().any(|name| self.is_free(name)) {
                     self.expression(&mut for_in.object)?;
                     return self.rebind_loop_head(
                         &mut for_in.binding,
@@ -1534,10 +1533,6 @@ impl Walk for Rewriter<'_> {
                         for_in.span,
                     );
                 }
-                let lexical = matches!(
-                    for_in.binding_kind,
-                    Some(VariableDeclarationKind::Let | VariableDeclarationKind::Const)
-                );
                 self.scoped(if lexical { names } else { BTreeSet::new() }, |rewriter| {
                     walk_statement(rewriter, statement)
                 })
@@ -1549,11 +1544,10 @@ impl Walk for Rewriter<'_> {
                     .into_iter()
                     .map(str::to_string)
                     .collect();
-                if !matches!(
-                    for_of.binding_kind,
-                    Some(VariableDeclarationKind::Let | VariableDeclarationKind::Const)
-                ) && names.iter().any(|name| self.is_free(name))
-                {
+                let lexical = for_of
+                    .binding_kind
+                    .is_some_and(VariableDeclarationKind::is_lexical);
+                if !lexical && names.iter().any(|name| self.is_free(name)) {
                     self.expression(&mut for_of.iterable)?;
                     return self.rebind_loop_head(
                         &mut for_of.binding,
@@ -1562,10 +1556,6 @@ impl Walk for Rewriter<'_> {
                         for_of.span,
                     );
                 }
-                let lexical = matches!(
-                    for_of.binding_kind,
-                    Some(VariableDeclarationKind::Let | VariableDeclarationKind::Const)
-                );
                 self.scoped(if lexical { names } else { BTreeSet::new() }, |rewriter| {
                     walk_statement(rewriter, statement)
                 })

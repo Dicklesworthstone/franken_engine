@@ -9937,6 +9937,94 @@ fn async_disposable_stack_validates_await_identity_and_retires_both_handlers() {
 }
 
 #[test]
+fn lexical_disposal_scope_retains_error_and_await_value_as_separate_roots() {
+    let mut core = quickjs_test_core();
+    let module = test_module(vec![Ir3Instruction::Halt]);
+    let op = |core: &mut InterpreterCore, name: &str, start, count| {
+        core.disposal_scope_operation(name, RegRange { start, count }, Some(&module))
+    };
+    let value = op(&mut core, "builtin:OpenDisposableScope", 0, 0).unwrap();
+    let Value::Object(id) = value else {
+        panic!("private scope must have an identity")
+    };
+    core.write_reg_with_label(1, value, Label::Public).unwrap();
+    core.write_reg_with_label(0, Value::Null, Label::Secret)
+        .unwrap();
+    core.take_pending_hostcall_result_label();
+    let before = core.estimated_memory_bytes();
+    let budget = core.config.max_total_memory_bytes;
+    core.config.max_total_memory_bytes = before;
+    let original = core.heap[id.0 as usize].clone();
+    assert!(matches!(
+        op(&mut core, "builtin:AddAsyncDisposableResource", 0, 2),
+        Err(InterpreterError::MemoryBudgetExceeded { .. })
+    ));
+    assert_eq!(core.heap[id.0 as usize], original);
+    core.config.max_total_memory_bytes = budget;
+    assert_eq!(
+        op(&mut core, "builtin:AddAsyncDisposableResource", 0, 2).unwrap(),
+        Value::Null
+    );
+    assert_eq!(
+        core.take_pending_hostcall_result_label(),
+        Some(Label::Secret)
+    );
+    core.write_reg_with_label(0, Value::Undefined, Label::Public)
+        .unwrap();
+    op(&mut core, "builtin:DisposalThrow", 0, 2).unwrap();
+    core.take_pending_hostcall_result_label();
+    assert_eq!(
+        op(&mut core, "builtin:DisposeResources", 1, 1).unwrap(),
+        Value::Bool(true)
+    );
+    assert_eq!(
+        core.take_pending_hostcall_result_label(),
+        Some(Label::Secret)
+    );
+    let object = &core.heap[id.0 as usize];
+    let Some(HostObjectSlots::DisposableStack(stack)) = object.host_slots() else {
+        panic!("lost stack while awaiting a null resource");
+    };
+    assert_eq!(stack.values().count(), 4);
+    assert_eq!(
+        core.estimated_memory_bytes(),
+        core.recompute_estimated_memory_bytes()
+    );
+    let mut wire = serde_json::to_value(object).unwrap();
+    assert_eq!(
+        serde_json::from_value::<HeapObject>(wire.clone()).unwrap(),
+        *object
+    );
+    wire["host_slots"]["DisposableStack"]["scope"]["remaining"] = serde_json::json!(2);
+    assert!(serde_json::from_value::<HeapObject>(wire).is_err());
+    assert!(matches!(
+        op(&mut core, "builtin:DisposeResources", 1, 1),
+        Err(InterpreterError::InternalError { .. })
+    ));
+    assert_eq!(
+        op(&mut core, "builtin:TakeDisposalAwaitable", 1, 1).unwrap(),
+        Value::Undefined
+    );
+    assert_eq!(
+        core.take_pending_hostcall_result_label(),
+        Some(Label::Secret)
+    );
+    assert!(matches!(
+        op(&mut core, "builtin:DisposeResources", 1, 1),
+        Err(InterpreterError::UncaughtException { .. })
+    ));
+    assert_eq!(
+        core.take_pending_exception_slot(),
+        Some((Value::Undefined, Label::Secret))
+    );
+    assert!(core.active_inline_callback_context_label.is_none());
+    assert_eq!(
+        core.estimated_memory_bytes(),
+        core.recompute_estimated_memory_bytes()
+    );
+}
+
+#[test]
 fn disposable_stack_memory_limits_commit_only_complete_records_and_keep_labels() {
     let mut core = quickjs_test_core();
     core.config.node_builtins = NodeBuiltinTarget::Node26;

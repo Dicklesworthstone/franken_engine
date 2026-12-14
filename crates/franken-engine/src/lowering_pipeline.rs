@@ -89,6 +89,7 @@ mod esm_core_imports;
 mod native_module_authority;
 mod native_module_source;
 pub(crate) mod path_module;
+mod resource_management;
 mod util_module;
 pub(crate) use util_module::has_ambient_fs_require;
 pub(crate) use util_module::{
@@ -1372,8 +1373,7 @@ pub fn validate_ir0_static_semantics(ir0: &Ir0Module) -> SemanticValidationResul
 
                 for declarator in &variable_declaration.declarations {
                     // Check const without initializer.
-                    if variable_declaration.kind == VariableDeclarationKind::Const
-                        && declarator.initializer.is_none()
+                    if variable_declaration.kind.is_immutable() && declarator.initializer.is_none()
                     {
                         let primary_name = declarator
                             .pattern
@@ -2105,6 +2105,7 @@ fn lower_ir0_to_ir1_on_current_stack(
     // and `ir1.diagnostic_locations` below.
     let mut op_spans = Ir1SpanCollector::default();
 
+    let mut module_resources = None;
     for statement in module_statement_order(&ir0.tree.body) {
         let statement_op_start = ir1.ops.len();
         let statement_fallback_site = (!matches!(
@@ -2755,7 +2756,29 @@ fn lower_ir0_to_ir1_on_current_stack(
                     }
                 }
             },
-            Statement::VariableDeclaration(_variable_declaration) => {
+            Statement::VariableDeclaration(decl) => {
+                if decl.kind.is_resource() {
+                    if ir0.tree.goal == ParseGoal::Script {
+                        return Err(LoweringPipelineError::InvariantViolation {
+                            detail: "script cannot own a resource declaration",
+                        });
+                    }
+                    BranchLowerCtx {
+                        ops: &mut ir1.ops,
+                        bindings: &mut bindings,
+                        binding_lookup: &mut binding_lookup,
+                        binding_index: &mut binding_index,
+                        scope_id: root_scope_id,
+                        label_counter: &mut label_counter,
+                        span_table: &mut op_spans,
+                    }
+                    .start_resources(
+                        &mut module_resources,
+                        decl.kind,
+                        ControlFlowTargets::default(),
+                        &LabelContext::default(),
+                    )?;
+                }
                 lower_statement_to_ir1(
                     statement,
                     &mut ir1.ops,
@@ -2987,6 +3010,11 @@ fn lower_ir0_to_ir1_on_current_stack(
         if let Some(site) = statement_fallback_site {
             op_spans.record_diagnostic_site(statement_op_start, ir1.ops.len(), site);
         }
+    }
+
+    // A module disposer can still mutate a live local export.
+    if let Some(resources) = module_resources {
+        resources.finish(&mut ir1.ops, &mut bindings, &mut label_counter);
     }
 
     // bd-9vouw.222: an export is a binding, not the value it had where the
@@ -3497,12 +3525,7 @@ fn emit_fresh_block_bindings(
     };
     for statement in statements {
         match statement {
-            Statement::VariableDeclaration(declaration)
-                if matches!(
-                    declaration.kind,
-                    VariableDeclarationKind::Let | VariableDeclarationKind::Const
-                ) =>
-            {
+            Statement::VariableDeclaration(declaration) if declaration.kind.is_lexical() => {
                 let kind = binding_kind_for_variable_declaration(declaration.kind);
                 for declarator in &declaration.declarations {
                     for name in declarator.pattern.binding_names() {
@@ -3524,12 +3547,7 @@ fn direct_lexical_binding_names(statements: &[Statement]) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
     for statement in statements {
         match statement_without_labels(statement) {
-            Statement::VariableDeclaration(declaration)
-                if matches!(
-                    declaration.kind,
-                    VariableDeclarationKind::Let | VariableDeclarationKind::Const
-                ) =>
-            {
+            Statement::VariableDeclaration(declaration) if declaration.kind.is_lexical() => {
                 for declarator in &declaration.declarations {
                     names.extend(
                         declarator
@@ -5923,12 +5941,7 @@ fn collect_finalizer_lexical_names(body: &[Statement], out: &mut BTreeSet<String
 }
 
 fn collect_lexical_names_in_statement(stmt: &Statement, out: &mut BTreeSet<String>) {
-    let is_lexical = |kind: VariableDeclarationKind| {
-        matches!(
-            kind,
-            VariableDeclarationKind::Let | VariableDeclarationKind::Const
-        )
-    };
+    let is_lexical = VariableDeclarationKind::is_lexical;
     match stmt {
         Statement::VariableDeclaration(decl) if is_lexical(decl.kind) => {
             for declarator in &decl.declarations {
@@ -6044,20 +6057,16 @@ fn lower_finalizer_body_isolated(
     );
     emit_fresh_block_bindings(&finalizer.body, ops, binding_lookup, control_flow);
     let inner_scope = nested_statement_scope(scope_id);
-    for inner in hoisted_statement_order(&finalizer.body) {
-        lower_statement_to_ir1_with_flow(
-            inner,
-            ops,
-            bindings,
-            binding_lookup,
-            binding_index,
-            inner_scope,
-            label_counter,
-            span_table,
-            control_flow,
-            label_ctx,
-        )?;
+    BranchLowerCtx {
+        ops,
+        bindings,
+        binding_lookup,
+        binding_index,
+        scope_id: inner_scope,
+        label_counter,
+        span_table,
     }
+    .lower_scoped_body(&finalizer.body, control_flow, label_ctx)?;
     restore_binding_entries(binding_lookup, saved);
     bindings.leave_source_scope(binding_lookup);
     Ok(())
@@ -6123,8 +6132,14 @@ fn lower_statement_to_ir1_with_flow(
         }
         Statement::VariableDeclaration(vd) => {
             let binding_kind = binding_kind_for_variable_declaration(vd.kind);
-            if vd.kind == VariableDeclarationKind::Const {
+            if vd.kind.is_immutable() {
                 for d in &vd.declarations {
+                    if vd.kind.is_resource() && !matches!(d.pattern, BindingPattern::Identifier(_))
+                    {
+                        return Err(LoweringPipelineError::InvariantViolation {
+                            detail: "resource declaration has a binding pattern",
+                        });
+                    }
                     if d.initializer.is_none() {
                         let primary_name =
                             d.pattern.binding_names().first().map(|s| (*s).to_string());
@@ -6296,10 +6311,8 @@ fn lower_statement_to_ir1_with_flow(
                                 binding_lookup,
                             )?;
                         }
-                    } else if matches!(
-                        vd.kind,
-                        VariableDeclarationKind::Let | VariableDeclarationKind::Const
-                    ) && let BindingPattern::Identifier(alias) = &d.pattern
+                    } else if vd.kind.is_lexical()
+                        && let BindingPattern::Identifier(alias) = &d.pattern
                     {
                         bindings.remove_scope_marker(
                             binding_lookup,
@@ -6512,6 +6525,15 @@ fn lower_statement_to_ir1_with_flow(
                     .map_err(LoweringPipelineError::SemanticViolation)?
                 };
 
+                if vd.kind.is_resource() {
+                    let stack = bindings.resource_scope.ok_or(
+                        LoweringPipelineError::InvariantViolation {
+                            detail: "resource declaration outside a disposal scope",
+                        },
+                    )?;
+                    resource_management::register(ops, stack, vd.kind);
+                }
+
                 // Store the initializer value to the source binding.
                 ops.push(Ir1Op::StoreBinding {
                     binding_id: source_binding_id,
@@ -6561,20 +6583,16 @@ fn lower_statement_to_ir1_with_flow(
             // function objects on entry, so a call that precedes the
             // declaration in the block works (bd-9vouw.242).
             let inner_scope = nested_statement_scope(scope_id);
-            for inner in hoisted_statement_order(&block.body) {
-                lower_statement_to_ir1_with_flow(
-                    inner,
-                    ops,
-                    bindings,
-                    binding_lookup,
-                    binding_index,
-                    inner_scope,
-                    label_counter,
-                    span_table,
-                    control_flow,
-                    label_ctx,
-                )?;
+            BranchLowerCtx {
+                ops,
+                bindings,
+                binding_lookup,
+                binding_index,
+                scope_id: inner_scope,
+                label_counter,
+                span_table,
             }
+            .lower_scoped_body(&block.body, control_flow, label_ctx)?;
             restore_binding_entries(binding_lookup, lexical_binding_snapshot);
             bindings.leave_source_scope(binding_lookup);
         }
@@ -6650,6 +6668,29 @@ fn lower_statement_to_ir1_with_flow(
                 );
             }
             let loop_scope = nested_statement_scope(scope_id);
+            let mut loop_resources = None;
+            if let Some(Statement::VariableDeclaration(decl)) = for_stmt.init.as_deref()
+                && decl.kind.is_resource()
+            {
+                BranchLowerCtx {
+                    ops,
+                    bindings,
+                    binding_lookup,
+                    binding_index,
+                    scope_id: loop_scope,
+                    label_counter,
+                    span_table,
+                }
+                .start_resources(
+                    &mut loop_resources,
+                    decl.kind,
+                    control_flow,
+                    label_ctx,
+                )?;
+            }
+            let label_ctx = loop_resources
+                .as_ref()
+                .map_or(label_ctx, |region| &region.labels);
             if let Some(init) = &for_stmt.init {
                 let init_scope = if lexical_names.is_empty() {
                     scope_id
@@ -6769,10 +6810,21 @@ fn lower_statement_to_ir1_with_flow(
                 });
             }
             ops.push(Ir1Op::Label { id: end_label });
+            if let Some(resources) = loop_resources {
+                resources.finish(ops, bindings, label_counter);
+            }
             restore_binding_entries(binding_lookup, lexical_binding_snapshot);
             bindings.leave_source_scope(binding_lookup);
         }
         Statement::ForIn(for_in_stmt) => {
+            if for_in_stmt
+                .binding_kind
+                .is_some_and(VariableDeclarationKind::is_resource)
+            {
+                return Err(LoweringPipelineError::InvariantViolation {
+                    detail: "for-in cannot bind a disposable resource",
+                });
+            }
             // Lowering: for (let k in obj) { body }
             //   1. Evaluate object expression → push on stack
             //   2. ForInInit → pop object, push enumerator
@@ -6895,11 +6947,11 @@ fn lower_statement_to_ir1_with_flow(
                 )
             };
 
-            if let Some(kind) = match for_in_stmt.binding_kind {
-                Some(VariableDeclarationKind::Let) => Some(BindingKind::Let),
-                Some(VariableDeclarationKind::Const) => Some(BindingKind::Const),
-                Some(VariableDeclarationKind::Var) | None => None,
-            } {
+            if let Some(kind) = for_in_stmt
+                .binding_kind
+                .filter(|kind| kind.is_lexical())
+                .map(binding_kind_for_variable_declaration)
+            {
                 for name in for_in_stmt.binding.binding_names() {
                     if let Some(&binding_id) = binding_lookup.get(name) {
                         ops.push(Ir1Op::CreatePerIterationBinding {
@@ -6928,7 +6980,12 @@ fn lower_statement_to_ir1_with_flow(
                         strict: assignment_strictness_is_strict(for_in_stmt.assignment_strictness)?,
                     },
                     (
-                        Some(VariableDeclarationKind::Let | VariableDeclarationKind::Const),
+                        Some(
+                            VariableDeclarationKind::Let
+                            | VariableDeclarationKind::Const
+                            | VariableDeclarationKind::Using
+                            | VariableDeclarationKind::AwaitUsing,
+                        ),
                         binding_id,
                     ) => Ir1Op::InitializeBinding {
                         binding_id: binding_id.ok_or(
@@ -6966,10 +7023,8 @@ fn lower_statement_to_ir1_with_flow(
                         None => DestructuringTargetStore::ReferenceAssign {
                             assignment_strictness: for_in_stmt.assignment_strictness,
                         },
-                        Some(VariableDeclarationKind::Let | VariableDeclarationKind::Const) => {
-                            DestructuringTargetStore::Initialize
-                        }
                         Some(VariableDeclarationKind::Var) => DestructuringTargetStore::Assign,
+                        Some(_) => DestructuringTargetStore::Initialize,
                     },
                     None,
                 )?;
@@ -7010,10 +7065,10 @@ fn lower_statement_to_ir1_with_flow(
             //   8. Jump → loop_label
             //   9. end_label:
             bindings.enter_source_scope();
-            let lexical_names = if matches!(
-                for_of_stmt.binding_kind,
-                Some(VariableDeclarationKind::Let | VariableDeclarationKind::Const)
-            ) {
+            let lexical_names = if for_of_stmt
+                .binding_kind
+                .is_some_and(VariableDeclarationKind::is_lexical)
+            {
                 for_of_stmt
                     .binding
                     .binding_names()
@@ -7099,10 +7154,10 @@ fn lower_statement_to_ir1_with_flow(
             }
 
             // Bind the yielded value to the loop variable.
-            let loop_binding_scope = if matches!(
-                for_of_stmt.binding_kind,
-                Some(VariableDeclarationKind::Let | VariableDeclarationKind::Const)
-            ) {
+            let loop_binding_scope = if for_of_stmt
+                .binding_kind
+                .is_some_and(VariableDeclarationKind::is_lexical)
+            {
                 nested_statement_scope(scope_id)
             } else {
                 scope_id
@@ -7155,11 +7210,11 @@ fn lower_statement_to_ir1_with_flow(
                 )
             };
 
-            if let Some(kind) = match for_of_stmt.binding_kind {
-                Some(VariableDeclarationKind::Let) => Some(BindingKind::Let),
-                Some(VariableDeclarationKind::Const) => Some(BindingKind::Const),
-                Some(VariableDeclarationKind::Var) | None => None,
-            } {
+            if let Some(kind) = for_of_stmt
+                .binding_kind
+                .filter(|kind| kind.is_lexical())
+                .map(binding_kind_for_variable_declaration)
+            {
                 for name in for_of_stmt.binding.binding_names() {
                     if let Some(&binding_id) = binding_lookup.get(name) {
                         ops.push(Ir1Op::CreatePerIterationBinding {
@@ -7170,6 +7225,32 @@ fn lower_statement_to_ir1_with_flow(
                     }
                 }
             }
+
+            // Acquisition belongs to the iterator head's protected region.
+            // A failing getter closes the iterator without disposing the
+            // unregistered resource. Successful iterations each own a stack.
+            let resource_head =
+                if let Some(kind) = for_of_stmt.binding_kind.filter(|kind| kind.is_resource()) {
+                    if !matches!(for_of_stmt.binding, BindingPattern::Identifier(_)) {
+                        return Err(LoweringPipelineError::InvariantViolation {
+                            detail: "resource loop head has a binding pattern",
+                        });
+                    }
+                    let stack = BranchLowerCtx {
+                        ops,
+                        bindings,
+                        binding_lookup,
+                        binding_index,
+                        scope_id: loop_binding_scope,
+                        label_counter,
+                        span_table,
+                    }
+                    .open_disposal_scope()?;
+                    resource_management::register(ops, stack, kind);
+                    Some((stack, kind))
+                } else {
+                    None
+                };
 
             if matches!(for_of_stmt.binding, BindingPattern::Identifier(_)) {
                 let BindingPattern::Identifier(name) = &for_of_stmt.binding else {
@@ -7188,7 +7269,12 @@ fn lower_statement_to_ir1_with_flow(
                         strict: assignment_strictness_is_strict(for_of_stmt.assignment_strictness)?,
                     },
                     (
-                        Some(VariableDeclarationKind::Let | VariableDeclarationKind::Const),
+                        Some(
+                            VariableDeclarationKind::Let
+                            | VariableDeclarationKind::Const
+                            | VariableDeclarationKind::Using
+                            | VariableDeclarationKind::AwaitUsing,
+                        ),
                         binding_id,
                     ) => Ir1Op::InitializeBinding {
                         binding_id: binding_id.ok_or(
@@ -7226,10 +7312,8 @@ fn lower_statement_to_ir1_with_flow(
                         None => DestructuringTargetStore::ReferenceAssign {
                             assignment_strictness: for_of_stmt.assignment_strictness,
                         },
-                        Some(VariableDeclarationKind::Let | VariableDeclarationKind::Const) => {
-                            DestructuringTargetStore::Initialize
-                        }
                         Some(VariableDeclarationKind::Var) => DestructuringTargetStore::Assign,
+                        Some(_) => DestructuringTargetStore::Initialize,
                     },
                     None,
                 )?;
@@ -7269,6 +7353,27 @@ fn lower_statement_to_ir1_with_flow(
                 finally_label: Some(return_close_label),
             });
 
+            // Dispose before IteratorClose on break, throw and return.
+            // Continue disposes just this iteration and advances normally.
+            let flow = ControlFlowTargets {
+                break_label: Some(close_label),
+                continue_label: Some(continue_label),
+            };
+            let resources = resource_head.map(|(stack, kind)| {
+                BranchLowerCtx {
+                    ops,
+                    bindings,
+                    binding_lookup,
+                    binding_index,
+                    scope_id: loop_binding_scope,
+                    label_counter,
+                    span_table,
+                }
+                .protect_resources(stack, kind, flow, &body_label_ctx)
+            });
+            let (inner, labels) = resources
+                .as_ref()
+                .map_or((flow, &body_label_ctx), |r| (r.flow, &r.labels));
             lower_statement_to_ir1_with_flow(
                 &for_of_stmt.body,
                 ops,
@@ -7278,12 +7383,12 @@ fn lower_statement_to_ir1_with_flow(
                 nested_statement_scope(scope_id),
                 label_counter,
                 span_table,
-                ControlFlowTargets {
-                    break_label: Some(close_label),
-                    continue_label: Some(continue_label),
-                },
-                &body_label_ctx,
+                inner,
+                labels,
             )?;
+            if let Some(resources) = resources {
+                resources.finish(ops, bindings, label_counter);
+            }
             ops.push(Ir1Op::EndTry);
             ops.push(Ir1Op::Jump {
                 label_id: loop_label,
@@ -7621,20 +7726,16 @@ fn lower_statement_to_ir1_with_flow(
             });
             emit_fresh_block_bindings(&tc.block.body, ops, binding_lookup, control_flow);
             let try_scope = nested_statement_scope(scope_id);
-            for inner in hoisted_statement_order(&tc.block.body) {
-                lower_statement_to_ir1_with_flow(
-                    inner,
-                    ops,
-                    bindings,
-                    binding_lookup,
-                    binding_index,
-                    try_scope,
-                    label_counter,
-                    span_table,
-                    try_control_flow,
-                    &try_label_ctx,
-                )?;
+            BranchLowerCtx {
+                ops,
+                bindings,
+                binding_lookup,
+                binding_index,
+                scope_id: try_scope,
+                label_counter,
+                span_table,
             }
+            .lower_scoped_body(&tc.block.body, try_control_flow, &try_label_ctx)?;
             restore_binding_entries(binding_lookup, try_binding_snapshot);
             bindings.leave_source_scope(binding_lookup);
             let has_try_abrupt_exit_forwarders = !try_break_finally_forwarders.is_empty()
@@ -7786,20 +7887,20 @@ fn lower_statement_to_ir1_with_flow(
                         ops.push(Ir1Op::Pop);
                     }
                     let catch_scope = nested_statement_scope(scope_id);
-                    for inner in hoisted_statement_order(&handler.body.body) {
-                        lower_statement_to_ir1_with_flow(
-                            inner,
-                            ops,
-                            bindings,
-                            binding_lookup,
-                            binding_index,
-                            catch_scope,
-                            label_counter,
-                            span_table,
-                            catch_control_flow,
-                            &catch_label_ctx,
-                        )?;
+                    BranchLowerCtx {
+                        ops,
+                        bindings,
+                        binding_lookup,
+                        binding_index,
+                        scope_id: catch_scope,
+                        label_counter,
+                        span_table,
                     }
+                    .lower_scoped_body(
+                        &handler.body.body,
+                        catch_control_flow,
+                        &catch_label_ctx,
+                    )?;
                     restore_binding_entries(binding_lookup, catch_binding_snapshot);
                     bindings.leave_source_scope(binding_lookup);
                 }
@@ -8219,18 +8320,16 @@ fn lower_statement_to_ir1_with_flow(
             if func.is_generator {
                 push_generator_prologue_end(&mut body_ops);
             }
-            for stmt in hoisted_statement_order(&func.body.body) {
-                lower_statement_to_ir1(
-                    stmt,
-                    &mut body_ops,
-                    &mut body_bindings,
-                    &mut body_lookup,
-                    &mut body_binding_index,
-                    body_scope,
-                    &mut body_label_counter,
-                    &mut body_spans,
-                )?;
+            BranchLowerCtx {
+                ops: &mut body_ops,
+                bindings: &mut body_bindings,
+                binding_lookup: &mut body_lookup,
+                binding_index: &mut body_binding_index,
+                scope_id: body_scope,
+                label_counter: &mut body_label_counter,
+                span_table: &mut body_spans,
             }
+            .lower_function_body(&func.body.body)?;
             // Ensure body ends with a return.
             if !matches!(body_ops.last(), Some(Ir1Op::Return)) {
                 body_ops.push(Ir1Op::LoadLiteral {
@@ -8414,18 +8513,16 @@ fn lower_statement_to_ir1_with_flow(
             );
             merge_parameter_prologue_state(&parameter_prologue, &mut body_lookup, &mut body_ops);
             if let Some(ctor) = constructor {
-                for stmt in hoisted_statement_order(&ctor.body.body) {
-                    lower_statement_to_ir1(
-                        stmt,
-                        &mut body_ops,
-                        &mut body_bindings,
-                        &mut body_lookup,
-                        &mut body_binding_index,
-                        body_scope,
-                        &mut body_label_counter,
-                        &mut body_spans,
-                    )?;
+                BranchLowerCtx {
+                    ops: &mut body_ops,
+                    bindings: &mut body_bindings,
+                    binding_lookup: &mut body_lookup,
+                    binding_index: &mut body_binding_index,
+                    scope_id: body_scope,
+                    label_counter: &mut body_label_counter,
+                    span_table: &mut body_spans,
                 }
+                .lower_function_body(&ctor.body.body)?;
             }
             if !matches!(body_ops.last(), Some(Ir1Op::Return)) {
                 body_ops.push(Ir1Op::LoadLiteral {
@@ -8690,18 +8787,16 @@ fn lower_statement_to_ir1_with_flow(
                 if method.is_generator {
                     push_generator_prologue_end(&mut m_body_ops);
                 }
-                for stmt in hoisted_statement_order(&method.body.body) {
-                    lower_statement_to_ir1(
-                        stmt,
-                        &mut m_body_ops,
-                        &mut m_bindings,
-                        &mut m_lookup,
-                        &mut m_binding_index,
-                        m_scope,
-                        &mut m_label_counter,
-                        &mut m_spans,
-                    )?;
+                BranchLowerCtx {
+                    ops: &mut m_body_ops,
+                    bindings: &mut m_bindings,
+                    binding_lookup: &mut m_lookup,
+                    binding_index: &mut m_binding_index,
+                    scope_id: m_scope,
+                    label_counter: &mut m_label_counter,
+                    span_table: &mut m_spans,
                 }
+                .lower_function_body(&method.body.body)?;
                 name_class_field_initializer(method, &mut m_body_ops, &method_name);
                 if !matches!(m_body_ops.last(), Some(Ir1Op::Return)) {
                     m_body_ops.push(Ir1Op::LoadLiteral {
@@ -9031,11 +9126,13 @@ fn lower_switch_to_ir1(
     Ok(())
 }
 
-fn binding_kind_for_variable_declaration(kind: VariableDeclarationKind) -> BindingKind {
+pub(crate) fn binding_kind_for_variable_declaration(kind: VariableDeclarationKind) -> BindingKind {
     match kind {
         VariableDeclarationKind::Var => BindingKind::Var,
         VariableDeclarationKind::Let => BindingKind::Let,
-        VariableDeclarationKind::Const => BindingKind::Const,
+        VariableDeclarationKind::Const
+        | VariableDeclarationKind::Using
+        | VariableDeclarationKind::AwaitUsing => BindingKind::Const,
     }
 }
 
@@ -15789,6 +15886,9 @@ fn check_binding_conflict(existing_kind: BindingKind, new_kind: BindingKind) -> 
 #[derive(Default)]
 struct LoweringBindings {
     ordered: Vec<ResolvedBinding>,
+    // The innermost active lexical disposal list. New function bodies
+    // get independent binding sets, including for generator resumption.
+    resource_scope: Option<BindingId>,
     // In the usual case the ID is already the vector index. Only out-of-order
     // declarations or removed forward references need a separate index.
     by_id: Option<BTreeMap<BindingId, BindingKind>>,
@@ -23391,18 +23491,16 @@ fn lower_expression_to_ir1_inner(
             if *is_generator {
                 push_generator_prologue_end(&mut body_ops);
             }
-            for stmt in hoisted_statement_order(&body.body) {
-                lower_statement_to_ir1(
-                    stmt,
-                    &mut body_ops,
-                    &mut body_bindings,
-                    &mut body_lookup,
-                    &mut body_binding_index,
-                    body_scope,
-                    &mut body_label_counter,
-                    &mut body_spans,
-                )?;
+            BranchLowerCtx {
+                ops: &mut body_ops,
+                bindings: &mut body_bindings,
+                binding_lookup: &mut body_lookup,
+                binding_index: &mut body_binding_index,
+                scope_id: body_scope,
+                label_counter: &mut body_label_counter,
+                span_table: &mut body_spans,
             }
+            .lower_function_body(&body.body)?;
             if !matches!(body_ops.last(), Some(Ir1Op::Return)) {
                 body_ops.push(Ir1Op::LoadLiteral {
                     value: Ir1Literal::Undefined,
@@ -24005,18 +24103,16 @@ fn lower_expression_to_ir1_inner(
             );
             merge_parameter_prologue_state(&parameter_prologue, &mut body_lookup, &mut body_ops);
             if let Some(ctor) = constructor {
-                for stmt in hoisted_statement_order(&ctor.body.body) {
-                    lower_statement_to_ir1(
-                        stmt,
-                        &mut body_ops,
-                        &mut body_bindings,
-                        &mut body_lookup,
-                        &mut body_binding_index,
-                        body_scope,
-                        &mut body_label_counter,
-                        &mut body_spans,
-                    )?;
+                BranchLowerCtx {
+                    ops: &mut body_ops,
+                    bindings: &mut body_bindings,
+                    binding_lookup: &mut body_lookup,
+                    binding_index: &mut body_binding_index,
+                    scope_id: body_scope,
+                    label_counter: &mut body_label_counter,
+                    span_table: &mut body_spans,
                 }
+                .lower_function_body(&ctor.body.body)?;
             }
             if !matches!(body_ops.last(), Some(Ir1Op::Return)) {
                 body_ops.push(Ir1Op::LoadLiteral {
@@ -24288,18 +24384,16 @@ fn lower_expression_to_ir1_inner(
                 if method.is_generator {
                     push_generator_prologue_end(&mut m_body_ops);
                 }
-                for stmt in hoisted_statement_order(&method.body.body) {
-                    lower_statement_to_ir1(
-                        stmt,
-                        &mut m_body_ops,
-                        &mut m_bindings,
-                        &mut m_lookup,
-                        &mut m_binding_index,
-                        m_scope,
-                        &mut m_label_counter,
-                        &mut m_spans,
-                    )?;
+                BranchLowerCtx {
+                    ops: &mut m_body_ops,
+                    bindings: &mut m_bindings,
+                    binding_lookup: &mut m_lookup,
+                    binding_index: &mut m_binding_index,
+                    scope_id: m_scope,
+                    label_counter: &mut m_label_counter,
+                    span_table: &mut m_spans,
                 }
+                .lower_function_body(&method.body.body)?;
                 name_class_field_initializer(method, &mut m_body_ops, &method_name);
                 if !matches!(m_body_ops.last(), Some(Ir1Op::Return)) {
                     m_body_ops.push(Ir1Op::LoadLiteral {

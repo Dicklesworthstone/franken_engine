@@ -8655,6 +8655,9 @@ impl InterpreterCore {
                 "builtin:ReflectApply" => self.reflect_invocation_builtin(module, args, false),
                 "builtin:ReflectConstruct" => self.reflect_invocation_builtin(module, args, true),
                 "builtin:ArrayPrototypeToSorted" => self.array_to_sorted_hostcall(module, args),
+                tag if crate::capability::is_disposal_operation(tag) => {
+                    self.disposal_scope_operation(tag, args, module)
+                }
                 // Input provenance must be active before getters, setters,
                 // Proxy traps or iterator/adder callbacks, including on an abrupt exit.
                 "builtin:Map"

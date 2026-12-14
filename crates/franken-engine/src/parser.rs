@@ -5521,6 +5521,18 @@ fn parse_statement_inner(
         return parse_export(statement, span, context).map(Statement::Export);
     }
 
+    if let Some((kind, _)) = resource_declaration_head(statement) {
+        if goal == ParseGoal::Script && context.statement_depth == 1 {
+            return Err(invalid_syntax_error(
+                "a resource declaration at top level requires a module",
+                &span,
+                context,
+            ));
+        }
+        return parse_variable_declaration(statement, kind, span, context)
+            .map(Statement::VariableDeclaration);
+    }
+
     if let Some(kind) = parse_variable_declaration_kind(statement)
         && (kind != VariableDeclarationKind::Let
             || context.strict_mode
@@ -7142,6 +7154,55 @@ fn split_pattern_elements(source: &str) -> Vec<&str> {
     out
 }
 
+/// Unlike let, using admits only BindingIdentifier. Leave member access,
+/// calls, assignments and the operators in / instanceof to the expression
+/// parser. Whitespace can include stripped comments, but neither gap in
+/// the contextual head may include a line terminator.
+fn resource_declaration_head(statement: &str) -> Option<(VariableDeclarationKind, &str)> {
+    fn after<'a>(input: &'a str, keyword: &str) -> Option<&'a str> {
+        let rest = input.strip_prefix(keyword)?;
+        let body = rest.trim_start();
+        let gap = &rest[..rest.len() - body.len()];
+        (!gap.is_empty() && !gap.contains(is_ecmascript_line_terminator)).then_some(body)
+    }
+    let (kind, head) = if let Some(head) = after(statement, "await") {
+        (VariableDeclarationKind::AwaitUsing, head)
+    } else {
+        (VariableDeclarationKind::Using, statement)
+    };
+    let body = after(head, "using")?;
+    // Include a leading brace to diagnose a forbidden object pattern.
+    // A bracket instead belongs to a computed property of "using".
+    (body.starts_with(['\\', '{'])
+        || (body.starts_with(is_identifier_start)
+            && !starts_with_keyword(body, "in")
+            && !starts_with_keyword(body, "instanceof")))
+    .then_some((kind, body))
+}
+
+fn check_resource_binding(
+    kind: VariableDeclarationKind,
+    binding: &BindingPattern,
+    span: &SourceSpan,
+    context: &ParseExecutionContext<'_>,
+) -> ParseResult<()> {
+    if kind == VariableDeclarationKind::AwaitUsing && !context.await_context {
+        return Err(invalid_syntax_error(
+            "await using requires an async function or module",
+            span,
+            context,
+        ));
+    }
+    if kind.is_resource() && !matches!(binding, BindingPattern::Identifier(_)) {
+        return Err(invalid_syntax_error(
+            "a resource declaration requires a binding identifier",
+            span,
+            context,
+        ));
+    }
+    Ok(())
+}
+
 fn parse_variable_declaration_kind(statement: &str) -> Option<VariableDeclarationKind> {
     for kind in [
         VariableDeclarationKind::Var,
@@ -7182,11 +7243,12 @@ fn parse_variable_declaration(
     context: &mut ParseExecutionContext<'_>,
 ) -> ParseResult<VariableDeclaration> {
     let keyword = kind.as_str();
-    // SAFETY: strip_prefix cannot fail as caller validated keyword match
-    let body = statement
-        .strip_prefix(keyword)
-        .map(str::trim_start)
-        .expect("serde serialization should succeed");
+    let body = if kind.is_resource() {
+        resource_declaration_head(statement).map(|(_, body)| body)
+    } else {
+        statement.strip_prefix(keyword).map(str::trim_start)
+    }
+    .ok_or_else(|| invalid_syntax_error("invalid declaration head", &span, context))?;
     if body.is_empty() {
         return Err(ParseError::new(
             ParseErrorCode::InvalidSyntax,
@@ -7210,6 +7272,7 @@ fn parse_variable_declaration(
         }
         let pattern = parse_binding_pattern(name, &span, context)?;
         reject_let_lexical_binding(&pattern, kind, &span, context)?;
+        check_resource_binding(kind, &pattern, &span, context)?;
 
         let initializer = match initializer_raw {
             Some(initializer_source) => {
@@ -7224,10 +7287,10 @@ fn parse_variable_declaration(
                 }
                 Some(parse_expression(initializer_source, &span, context, 1)?)
             }
-            None if kind == VariableDeclarationKind::Const => {
+            None if kind.is_immutable() => {
                 return Err(ParseError::new(
                     ParseErrorCode::InvalidSyntax,
-                    "const declarations must include an initializer",
+                    format!("{keyword} declarations must include an initializer"),
                     context.source_label.to_string(),
                     Some(span.clone()),
                 ));
@@ -14484,7 +14547,7 @@ fn annex_b_visit_statement(
             ..
         }) => {
             let names = match binding_kind {
-                Some(VariableDeclarationKind::Let | VariableDeclarationKind::Const) => binding
+                Some(kind) if kind.is_lexical() => binding
                     .binding_names()
                     .into_iter()
                     .map(str::to_string)
@@ -14760,7 +14823,10 @@ fn reject_declaration_in_statement_position(
     });
     let declaration = if starts_with_keyword(rest, "class") {
         Some("a class declaration")
-    } else if starts_with_keyword(rest, "const") || is_let_declaration {
+    } else if starts_with_keyword(rest, "const")
+        || is_let_declaration
+        || resource_declaration_head(rest).is_some()
+    {
         Some("a lexical declaration")
     } else if starts_with_keyword(rest, "async")
         && starts_with_keyword(
@@ -15726,7 +15792,9 @@ fn parse_for_statement(
     }
     let init = if init_src.is_empty() {
         None
-    } else if let Some(kind) = parse_variable_declaration_kind(init_src) {
+    } else if let Some(kind) = parse_variable_declaration_kind(init_src)
+        .or_else(|| resource_declaration_head(init_src).map(|(kind, _)| kind))
+    {
         Some(Box::new(Statement::VariableDeclaration(
             parse_variable_declaration(init_src, kind, span.clone(), context)?,
         )))
@@ -15826,6 +15894,15 @@ fn try_parse_for_in_of(
         (Some(VariableDeclarationKind::Const), after)
     } else if let Some(after) = declaration("var") {
         (Some(VariableDeclarationKind::Var), after)
+    } else if let Some((kind, binding)) = resource_declaration_head(lhs) {
+        if keyword != "of" {
+            return Err(invalid_syntax_error(
+                "a resource binding cannot be the head of a for-in loop",
+                span,
+                context,
+            ));
+        }
+        (Some(kind), binding)
     } else {
         (None, lhs)
     };
@@ -15932,6 +16009,7 @@ fn try_parse_for_in_of(
     }
     if let Some(kind) = binding_kind {
         reject_let_lexical_binding(&binding, kind, span, context)?;
+        check_resource_binding(kind, &binding, span, context)?;
         // ES2020 13.7.5.1: a for-in/of declaration has no initializer, save
         // Annex B.3.6's sloppy `for (var x = e in o)`.
         if let BindingPattern::AssignmentPattern { left, .. } = &binding
@@ -16159,7 +16237,16 @@ fn find_for_in_of_keyword(header: &str) -> Option<(&'static str, usize)> {
                 let lhs = header[..i].trim();
                 let declaration_keyword = match keyword {
                     "in" => matches!(lhs, "const" | "var"),
-                    _ => matches!(lhs, "let" | "const" | "var"),
+                    // "using of xs" assigns an identifier named using.
+                    // In "await using of of xs" the first of is the name.
+                    _ => {
+                        matches!(lhs, "let" | "const" | "var")
+                            || lhs.strip_prefix("await").is_some_and(|tail| {
+                                tail.starts_with(char::is_whitespace)
+                                    && !tail.contains(is_ecmascript_line_terminator)
+                                    && tail.trim_start() == "using"
+                            })
+                    }
                 };
                 if !lhs.is_empty() && !declaration_keyword {
                     return Some((keyword, i));
@@ -16835,6 +16922,17 @@ fn parse_switch_statement(
         }
     }
 
+    if cases
+        .iter()
+        .flat_map(|case| &case.consequent)
+        .any(|s| matches!(s, Statement::VariableDeclaration(d) if d.kind.is_resource()))
+    {
+        return Err(invalid_syntax_error(
+            "a resource declaration in a switch clause requires its own block",
+            &span,
+            context,
+        ));
+    }
     if let Some(name) = block_lexical_redeclaration(
         cases.iter().flat_map(|case| case.consequent.iter()),
         context.strict_mode,

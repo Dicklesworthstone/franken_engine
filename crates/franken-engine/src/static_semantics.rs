@@ -29,6 +29,7 @@ use crate::ast::{
 };
 use crate::deterministic_serde::CanonicalValue;
 use crate::ir_contract::{BindingId, BindingKind, ResolvedBinding, ScopeId, ScopeKind, ScopeNode};
+use crate::lowering_pipeline::binding_kind_for_variable_declaration;
 
 // ---------------------------------------------------------------------------
 // Contract constants
@@ -707,6 +708,9 @@ fn analyze_statement(
         }
 
         Statement::VariableDeclaration(decl) => {
+            if decl.kind == VariableDeclarationKind::AwaitUsing {
+                check_await_context(state, &decl.span);
+            }
             analyze_variable_declaration(state, decl, scope_id, bindings, lexical_names, var_names);
         }
 
@@ -1217,10 +1221,10 @@ fn analyze_statement(
             // Lexical declaration patterns reject duplicate bound names. Bare
             // assignment and `var` patterns may repeat a target and update it
             // from left to right.
-            if matches!(
-                for_in_stmt.binding_kind,
-                Some(VariableDeclarationKind::Let | VariableDeclarationKind::Const)
-            ) {
+            if for_in_stmt
+                .binding_kind
+                .is_some_and(VariableDeclarationKind::is_lexical)
+            {
                 check_destructuring_duplicates(state, &for_in_stmt.binding, &for_in_stmt.span);
             }
             // Create scope for for-in binding if let/const
@@ -1228,12 +1232,8 @@ fn analyze_statement(
             let mut for_in_bindings: Vec<ResolvedBinding> = Vec::new();
             let mut for_in_lex: BTreeMap<String, SourceSpan> = BTreeMap::new();
             let mut for_in_var: BTreeMap<String, SourceSpan> = BTreeMap::new();
-            if let Some(ref kind) = for_in_stmt.binding_kind {
-                let bk = match kind {
-                    VariableDeclarationKind::Var => BindingKind::Var,
-                    VariableDeclarationKind::Let => BindingKind::Let,
-                    VariableDeclarationKind::Const => BindingKind::Const,
-                };
+            if let Some(kind) = for_in_stmt.binding_kind {
+                let bk = binding_kind_for_variable_declaration(kind);
                 let mut declared_var_names = BTreeSet::new();
                 for bound_name in for_in_stmt.binding.binding_names() {
                     if bk == BindingKind::Var {
@@ -1281,6 +1281,9 @@ fn analyze_statement(
         }
 
         Statement::ForOf(for_of_stmt) => {
+            if for_of_stmt.binding_kind == Some(VariableDeclarationKind::AwaitUsing) {
+                check_await_context(state, &for_of_stmt.span);
+            }
             check_await_in_expression(state, &for_of_stmt.iterable, &for_of_stmt.span);
             // ES2020 §13.7.5.1: for-of bindings may NEVER have an initializer
             // (Annex B.3.6 applies exclusively to sloppy-mode `for-in`).
@@ -1301,10 +1304,10 @@ fn analyze_statement(
             // Lexical declaration patterns reject duplicate bound names. Bare
             // assignment and `var` patterns may repeat a target and update it
             // from left to right.
-            if matches!(
-                for_of_stmt.binding_kind,
-                Some(VariableDeclarationKind::Let | VariableDeclarationKind::Const)
-            ) {
+            if for_of_stmt
+                .binding_kind
+                .is_some_and(VariableDeclarationKind::is_lexical)
+            {
                 check_destructuring_duplicates(state, &for_of_stmt.binding, &for_of_stmt.span);
             }
             // Create scope for for-of binding if let/const
@@ -1312,12 +1315,8 @@ fn analyze_statement(
             let mut for_of_bindings: Vec<ResolvedBinding> = Vec::new();
             let mut for_of_lex: BTreeMap<String, SourceSpan> = BTreeMap::new();
             let mut for_of_var: BTreeMap<String, SourceSpan> = BTreeMap::new();
-            if let Some(ref kind) = for_of_stmt.binding_kind {
-                let bk = match kind {
-                    VariableDeclarationKind::Var => BindingKind::Var,
-                    VariableDeclarationKind::Let => BindingKind::Let,
-                    VariableDeclarationKind::Const => BindingKind::Const,
-                };
+            if let Some(kind) = for_of_stmt.binding_kind {
+                let bk = binding_kind_for_variable_declaration(kind);
                 let mut declared_var_names = BTreeSet::new();
                 for bound_name in for_of_stmt.binding.binding_names() {
                     if bk == BindingKind::Var {
@@ -1601,16 +1600,8 @@ fn analyze_variable_declaration(
         return;
     }
 
-    let binding_kind = match decl.kind {
-        VariableDeclarationKind::Var => BindingKind::Var,
-        VariableDeclarationKind::Let => BindingKind::Let,
-        VariableDeclarationKind::Const => BindingKind::Const,
-    };
-
-    let is_lexical = matches!(
-        decl.kind,
-        VariableDeclarationKind::Let | VariableDeclarationKind::Const
-    );
+    let binding_kind = binding_kind_for_variable_declaration(decl.kind);
+    let is_lexical = decl.kind.is_lexical();
 
     for declarator in &decl.declarations {
         let names = declarator.pattern.binding_names();
@@ -1628,11 +1619,12 @@ fn analyze_variable_declaration(
         }
 
         // const without initializer
-        if decl.kind == VariableDeclarationKind::Const && declarator.initializer.is_none() {
+        if decl.kind.is_immutable() && declarator.initializer.is_none() {
             state.push_error(
                 StaticErrorKind::ConstWithoutInitializer,
                 format!(
-                    "const declaration '{}' must have an initializer",
+                    "{} declaration '{}' must have an initializer",
+                    decl.kind.as_str(),
                     primary_name
                 ),
                 declarator.span,
@@ -1724,7 +1716,7 @@ fn analyze_variable_declaration(
             }
 
             // Track const bindings for assignment-to-const detection
-            if decl.kind == VariableDeclarationKind::Const {
+            if decl.kind.is_immutable() {
                 state.const_bindings.insert((*name).to_string());
             }
 
@@ -1788,6 +1780,18 @@ fn check_destructuring_duplicates(
     }
 }
 
+fn check_await_context(state: &mut AnalyzerState, span: &SourceSpan) {
+    if !state.await_allowed {
+        state.push_error(
+            StaticErrorKind::AwaitOutsideAsync,
+            "await is only valid in async functions or module top-level",
+            *span,
+        );
+    } else if state.is_module && !state.in_function {
+        state.has_top_level_await = true;
+    }
+}
+
 /// Recursively walk an expression tree, checking for:
 /// - `await` outside async/module context
 /// - `delete` of a bare identifier in strict mode
@@ -1795,16 +1799,7 @@ fn check_destructuring_duplicates(
 fn walk_expression(state: &mut AnalyzerState, expr: &Expression, span: &SourceSpan) {
     match expr {
         Expression::Await(inner) => {
-            if !state.await_allowed {
-                state.push_error(
-                    StaticErrorKind::AwaitOutsideAsync,
-                    "await is only valid in async functions or module top-level",
-                    span.clone(),
-                );
-            } else if state.is_module && !state.in_function {
-                // In module context, mark that this module uses top-level await
-                state.has_top_level_await = true;
-            }
+            check_await_context(state, span);
             walk_expression(state, inner, span);
         }
         Expression::Yield { argument, .. } => {
@@ -2350,10 +2345,7 @@ fn detect_tdz_violations(
     let mut decl_positions: BTreeMap<String, usize> = BTreeMap::new();
     for (idx, stmt) in body.iter().enumerate() {
         if let Statement::VariableDeclaration(decl) = stmt
-            && matches!(
-                decl.kind,
-                VariableDeclarationKind::Let | VariableDeclarationKind::Const
-            )
+            && decl.kind.is_lexical()
         {
             for declarator in &decl.declarations {
                 for bound_name in declarator.pattern.binding_names() {

@@ -71,9 +71,30 @@ fn top_level_tokens(lexed: &Lexed) -> Vec<usize> {
     result
 }
 
+// Only an identifier can follow a using declaration. In particular
+// `using[index]` is an assignment, just like `using of values`. Preserve
+// the no-line-terminator restriction even across block comments.
+fn resource_head(input: &str, lexed: &Lexed) -> Option<usize> {
+    let tokens = &lexed.tokens;
+    let start = usize::from(tokens.first()?.text == "await");
+    let keyword = tokens.get(start)?;
+    let binding = tokens.get(start + 1)?;
+    if keyword.text != "using"
+        || binding.kind != TokenKind::Word
+        || matches!(binding.text.as_str(), "in" | "instanceof")
+        || tokens[..=start + 1].windows(2).any(|pair| {
+            input[pair[0].end..pair[1].start].contains(['\n', '\r', '\u{2028}', '\u{2029}'])
+        })
+    {
+        return None;
+    }
+    Some(start + 2)
+}
+
 fn split_header(header: &str) -> Result<(&str, &str, bool), &'static str> {
     let lexed = lex(header)?;
     let top = top_level_tokens(&lexed);
+    let resource = resource_head(header, &lexed);
     for (position, &index) in top.iter().enumerate() {
         let token = &lexed.tokens[index];
         if token.kind != TokenKind::Word || token.text != "of" || position == 0 {
@@ -82,6 +103,7 @@ fn split_header(header: &str) -> Result<(&str, &str, bool), &'static str> {
         // `of` itself may be the name in `const of of values`, and an
         // assignment target may contain an ordinary `.of` member.
         if matches!(lexed.tokens[top[position - 1]].text.as_str(), "." | "?.")
+            || (position == 2 && resource == Some(3))
             || (position == 1
                 && matches!(lexed.tokens[top[0]].text.as_str(), "let" | "const" | "var"))
         {
@@ -136,7 +158,8 @@ fn split_header(header: &str) -> Result<(&str, &str, bool), &'static str> {
         {
             return Err(INVALID_HEADER);
         }
-        let lexical = matches!(lexed.tokens[top[0]].text.as_str(), "let" | "const");
+        let lexical = matches!(lexed.tokens[top[0]].text.as_str(), "let" | "const")
+            || resource == Some(position);
         return Ok((target, iterable, lexical));
     }
     Err(INVALID_HEADER)
@@ -169,18 +192,20 @@ pub fn lower(header: &str, body: &str, labels: &[&str]) -> Result<LoweredLoop, &
         return Err("for await requires a loop body");
     }
     let body_tokens = lex(body)?;
-    if body_tokens.tokens.first().is_some_and(|first| {
-        matches!(first.text.as_str(), "const" | "class" | "function")
-            || (first.text == "async"
-                && body_tokens
-                    .tokens
-                    .get(1)
-                    .is_some_and(|next| next.text == "function"))
-            || (first.text == "let"
-                && body_tokens.tokens.get(1).is_some_and(|next| {
-                    next.kind == TokenKind::Word || matches!(next.text.as_str(), "[" | "{")
-                }))
-    }) {
+    if resource_head(body, &body_tokens).is_some()
+        || body_tokens.tokens.first().is_some_and(|first| {
+            matches!(first.text.as_str(), "const" | "class" | "function")
+                || (first.text == "async"
+                    && body_tokens
+                        .tokens
+                        .get(1)
+                        .is_some_and(|next| next.text == "function"))
+                || (first.text == "let"
+                    && body_tokens.tokens.get(1).is_some_and(|next| {
+                        next.kind == TokenKind::Word || matches!(next.text.as_str(), "[" | "{")
+                    }))
+        })
+    {
         return Err("a declaration cannot be the unbraced body of a for-await loop");
     }
     let p = fresh_prefix(header, body, labels)?;
@@ -285,6 +310,30 @@ mod tests {
     }
 
     #[test]
+    fn for_await_resource_bindings_preserve_lexical_heads_and_contextual_identifiers() {
+        for (target, lexical) in [
+            ("using item", true),
+            ("await using item", true),
+            ("await /* gap */ using of", true),
+            ("using", false),
+            ("using[0]", false),
+            ("using.of", false),
+        ] {
+            let header = format!("{target} of values");
+            assert_eq!(split_header(&header).unwrap(), (target, "values", lexical));
+            let rendered = lower(&header, "{}", &[]).unwrap();
+            assert_eq!(
+                rendered.source.contains(&format!("{target} = void 0;")),
+                lexical
+            );
+        }
+        for head in ["using\nx", "await /*\n*/ using x", "await using\u{2028}x"] {
+            assert_eq!(resource_head(head, &lex(head).unwrap()), None);
+        }
+        assert!(split_header("await using of values").is_err());
+    }
+
+    #[test]
     fn invalid_for_await_heads_do_not_fall_back_to_synchronous_iteration() {
         for header in [
             "const x in values",
@@ -310,10 +359,21 @@ mod tests {
             "function f() {}",
             "class C {}",
             "async function f() {}",
+            "using x=null;",
+            "await using x=null;",
         ] {
             assert!(lower("const value of source", body, &[]).is_err(), "{body}");
         }
-        for body in [";", "{}", "let();", "let.value();", "var x;"] {
+        for body in [
+            ";",
+            "{}",
+            "let();",
+            "let.value();",
+            "var x;",
+            "using();",
+            "using instanceof Object;",
+            "using in obj;",
+        ] {
             assert!(lower("const value of source", body, &[]).is_ok(), "{body}");
         }
     }

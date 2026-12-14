@@ -68,6 +68,9 @@ pub(super) fn method_name(name: &str) -> &'static str {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum Action {
     Method,
+    /// Only a lexical scope can mix sync and async methods. A public
+    /// stack instead takes its disposal hint from its constructor.
+    AsyncMethod,
     FromSync,
     Adopt,
     Defer,
@@ -117,6 +120,31 @@ impl Continuation {
     }
 }
 
+/// A lexical resource list suspends in the *enclosing* async frame. The
+/// next Await instruction takes the actual return value, including falsy
+/// primitives. An absent value means there is no await at this point.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Scope {
+    remaining: usize,
+    has_awaited: bool,
+    needs_await: bool,
+    failure: Option<Value>,
+    awaitable: Option<Value>,
+}
+
+impl Scope {
+    fn values(&self) -> impl Iterator<Item = &Value> {
+        self.failure.iter().chain(self.awaitable.iter())
+    }
+
+    fn estimated_bytes(&self) -> u64 {
+        self.values()
+            .fold(std::mem::size_of::<Self>() as u64, |size, value| {
+                size.saturating_add(InterpreterCore::estimate_execution_seed_value_bytes(value))
+            })
+    }
+}
+
 /// Keep all roots live while any callback can still run. The disposal
 /// cursor moves in reverse and the final completion drops the vector.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -125,6 +153,8 @@ pub(super) struct Stack {
     disposed: bool,
     resources: Vec<Resource>,
     waiting: Option<Box<Continuation>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scope: Option<Box<Scope>>,
     pub(super) label: Label,
 }
 
@@ -158,20 +188,36 @@ impl Stack {
                     .iter()
                     .all(|id| *id >= PROMISE_REACTION_CALLABLE_BASE)
         });
+        let valid_scope = self.scope.as_deref().is_none_or(|scope| {
+            self.hint == Hint::Async
+                && self.waiting.is_none()
+                && scope.remaining <= self.resources.len()
+                && (self.disposed
+                    || (scope.remaining == 0
+                        && !scope.has_awaited
+                        && !scope.needs_await
+                        && scope.awaitable.is_none()))
+        });
         valid_wait
+            && valid_scope
             && self.resources.iter().all(|record| match record.action {
                 Action::AwaitNull => {
                     self.hint == Hint::Async
                         && record.value == Value::Undefined
                         && record.method == Value::Undefined
                 }
-                Action::FromSync | Action::Method => {
+                Action::FromSync | Action::Method | Action::AsyncMethod => {
                     (record.action == Action::Method || self.hint == Hint::Async)
+                        && (record.action != Action::AsyncMethod || self.scope.is_some())
                         && record.value.is_object_like()
                         && record.method.is_callable()
                 }
-                Action::Adopt => record.method.is_callable(),
-                Action::Defer => record.value == Value::Undefined && record.method.is_callable(),
+                Action::Adopt => self.scope.is_none() && record.method.is_callable(),
+                Action::Defer => {
+                    self.scope.is_none()
+                        && record.value == Value::Undefined
+                        && record.method.is_callable()
+                }
             })
     }
 
@@ -179,6 +225,7 @@ impl Stack {
         self.resources
             .iter()
             .flat_map(|resource| [&resource.value, &resource.method])
+            .chain(self.scope.iter().flat_map(|scope| scope.values()))
             .chain(self.waiting.iter().flat_map(|next| {
                 [&next.output, &next.carrier]
                     .into_iter()
@@ -190,6 +237,7 @@ impl Stack {
         let bytes = (std::mem::size_of::<Self>() as u64)
             .saturating_add(InterpreterCore::estimate_label_bytes(&self.label))
             .saturating_add(Self::spare_bytes(self.resources.len()))
+            .saturating_add(self.scope.as_deref().map_or(0, Scope::estimated_bytes))
             .saturating_add(
                 self.waiting
                     .as_deref()
@@ -262,6 +310,7 @@ impl InterpreterCore {
                 disposed: false,
                 resources: Vec::new(),
                 waiting: None,
+                scope: None,
                 label,
             }),
         )?;
@@ -290,6 +339,7 @@ impl InterpreterCore {
                 .get(id.0 as usize)
                 .and_then(HeapObject::host_slots)
             && stack.hint == hint
+            && stack.scope.is_none()
         {
             self.json_observe_label(stack.label.clone())?;
             return Ok(*id);
@@ -298,6 +348,189 @@ impl InterpreterCore {
             expected: format!("{} receiver", hint.name()),
             got: receiver.type_name().into(),
         })
+    }
+}
+
+impl InterpreterCore {
+    /// These tags are emitted by the compiler only. In particular neither
+    /// the constructor nor a property on a public stack participates in
+    /// BindingInitialization, even if a program replaces all those methods.
+    pub(super) fn disposal_scope_operation(
+        &mut self,
+        cap: &str,
+        args: RegRange,
+        module: Option<&Ir3Module>,
+    ) -> Result<Value, InterpreterError> {
+        let module = module.ok_or_else(invalid_state)?;
+        let end = args
+            .start
+            .checked_add(args.count)
+            .ok_or_else(invalid_state)?;
+        let observation = self.begin_property_observation(args.start..end)?;
+        let outcome = self.disposal_scope_inner(cap, args, module);
+        self.finish_property_read_observation(observation, outcome)
+    }
+
+    fn disposal_scope_inner(
+        &mut self,
+        cap: &str,
+        args: RegRange,
+        module: &Ir3Module,
+    ) -> Result<Value, InterpreterError> {
+        if cap == "builtin:OpenDisposableScope" && args.count == 0 {
+            let id = self.alloc_object_with_prototype(None)?;
+            let stack = Stack {
+                // Async-capable. Each record retains its own hint.
+                hint: Hint::Async,
+                disposed: false,
+                resources: Vec::new(),
+                waiting: None,
+                scope: Some(Box::default()),
+                label: self.json_parse_context_label()?,
+            };
+            self.set_host_slots(id, HostObjectSlots::DisposableStack(stack))?;
+            return Ok(Value::Object(id));
+        }
+        let last = args.count.checked_sub(1).ok_or_else(invalid_state)?;
+        let Some(Value::Object(id)) = self.builtin_arg(args, last)? else {
+            return Err(invalid_state());
+        };
+        let stack = self.stack_slots(id)?;
+        let scope = stack.scope.as_deref().ok_or_else(invalid_state)?;
+        let disposed = stack.disposed;
+        let has_pending = scope.awaitable.is_some();
+        let label = stack.label.clone();
+        let observed = self.join_arg_range_with_object_mutation_label(args)?;
+        self.json_observe_label(label.join(&observed))?;
+        match (cap, args.count) {
+            ("builtin:AddDisposableResource" | "builtin:AddAsyncDisposableResource", 2)
+                if !disposed =>
+            {
+                let value = self.builtin_arg(args, 0)?.ok_or_else(invalid_state)?;
+                let hint = if cap == "builtin:AddDisposableResource" {
+                    Hint::Sync
+                } else {
+                    Hint::Async
+                };
+                self.add_disposable_resource(module, id, value, hint)
+            }
+            ("builtin:DisposalThrow", 2) if !has_pending => {
+                let reason = self.builtin_arg(args, 0)?.ok_or_else(invalid_state)?;
+                self.record_scope_failure(id, reason)?;
+                Ok(Value::Undefined)
+            }
+            ("builtin:DisposeResources", 1) if !has_pending => {
+                self.advance_disposal_scope(module, id).map(Value::Bool)
+            }
+            ("builtin:TakeDisposalAwaitable", 1) if disposed && has_pending => {
+                let mut scope = self.disposal_state(id)?.clone();
+                let value = scope.awaitable.take().ok_or_else(invalid_state)?;
+                self.store_disposal_state(id, scope)?;
+                Ok(value)
+            }
+            _ => Err(invalid_state()),
+        }
+    }
+
+    fn disposal_state(&self, id: ObjectId) -> Result<&Scope, InterpreterError> {
+        self.stack_slots(id)?
+            .scope
+            .as_deref()
+            .ok_or_else(invalid_state)
+    }
+
+    // Only the cursor and completion change at a suspension. Replacing the
+    // whole host slot here would copy the resource list on every await.
+    fn store_disposal_state(&mut self, id: ObjectId, state: Scope) -> Result<(), InterpreterError> {
+        let stack = self.stack_slots(id)?;
+        let label = stack.label.join(&self.json_parse_context_label()?);
+        let before = self
+            .disposal_state(id)?
+            .estimated_bytes()
+            .saturating_add(Self::estimate_label_bytes(&stack.label));
+        let after = state
+            .estimated_bytes()
+            .saturating_add(Self::estimate_label_bytes(&label));
+        self.apply_memory_component_delta(before, after)?;
+        self.mutate_heap(|heap| {
+            let stack = Self::stack_mut(heap, id)?;
+            *stack.scope.as_deref_mut().ok_or_else(invalid_state)? = state;
+            stack.label = label;
+            Ok::<_, InterpreterError>(())
+        })?;
+        self.gc_write_barrier(id);
+        Ok(())
+    }
+
+    fn record_scope_failure(
+        &mut self,
+        id: ObjectId,
+        reason: Value,
+    ) -> Result<(), InterpreterError> {
+        let mut state = self.disposal_state(id)?.clone();
+        state.failure = Some(self.suppress_disposal_failure(state.failure, reason)?);
+        self.store_disposal_state(id, state)
+    }
+
+    /// DisposeResources. Reach the next required Await or finish. A
+    /// nullish async declaration before a sync method in reverse order
+    /// inserts an await *before* that method. This implicit await clears
+    /// needsAwait without counting as an awaited async disposal method.
+    fn advance_disposal_scope(
+        &mut self,
+        module: &Ir3Module,
+        id: ObjectId,
+    ) -> Result<bool, InterpreterError> {
+        let mut state = self.disposal_state(id)?.clone();
+        if !self.stack_slots(id)?.disposed {
+            self.seal_stack(id)?;
+            state.remaining = self.stack_slots(id)?.resources.len();
+        }
+        while state.remaining > 0 {
+            self.json_charge_work()?;
+            let next = state.remaining - 1;
+            let record = self
+                .stack_slots(id)?
+                .resources
+                .get(next)
+                .ok_or_else(invalid_state)?;
+            if record.action == Action::Method && state.needs_await && !state.has_awaited {
+                state.needs_await = false;
+                state.awaitable = Some(Value::Undefined);
+                self.store_disposal_state(id, state)?;
+                return Ok(true);
+            }
+            state.remaining = next;
+            if record.action == Action::AwaitNull {
+                state.needs_await = true;
+                continue;
+            }
+            self.check_temporary_memory_budget(record.estimated_bytes())?;
+            let asynchronous = matches!(record.action, Action::AsyncMethod | Action::FromSync);
+            let record = record.clone();
+            match self.invoke_disposer(module, record) {
+                Err(error) => {
+                    let reason = self.disposal_failure(error)?;
+                    self.record_scope_failure(id, reason)?;
+                    state.failure = self.disposal_state(id)?.failure.clone();
+                }
+                Ok(value) if asynchronous => {
+                    state.has_awaited = true;
+                    state.awaitable = Some(value);
+                    self.store_disposal_state(id, state)?;
+                    return Ok(true);
+                }
+                Ok(_) => {}
+            }
+        }
+        if state.needs_await && !state.has_awaited {
+            state.needs_await = false;
+            state.awaitable = Some(Value::Undefined);
+            self.store_disposal_state(id, state)?;
+            return Ok(true);
+        }
+        self.finish_stack_disposal(id, None, state.failure)?;
+        Ok(false)
     }
 }
 
@@ -418,25 +651,7 @@ impl InterpreterCore {
         self.json_observe_label(observed)?;
         let first = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
         let record = match method {
-            "use" => {
-                if matches!(first, Value::Undefined | Value::Null) {
-                    if hint == Hint::Sync {
-                        return Ok(first);
-                    }
-                    Resource {
-                        action: Action::AwaitNull,
-                        value: Value::Undefined,
-                        method: Value::Undefined,
-                    }
-                } else {
-                    let (action, method) = self.resource_disposer(module, &first, hint)?;
-                    Resource {
-                        action,
-                        value: first.clone(),
-                        method,
-                    }
-                }
-            }
+            "use" => return self.add_disposable_resource(module, id, first, hint),
             "adopt" | "defer" => {
                 let (action, value, method) = if method == "adopt" {
                     (
@@ -461,16 +676,50 @@ impl InterpreterCore {
             }
             _ => return Err(invalid_state()),
         };
-        // A symbol getter can move or dispose this stack. Never append
-        // into the transferred list or resurrect a drained stack.
-        if !self.stack_slots(id)?.disposed {
-            self.append_resource(id, record)?;
-        }
+        self.append_resource(id, record)?;
         Ok(if method == "defer" {
             Value::Undefined
         } else {
             first
         })
+    }
+
+    fn add_disposable_resource(
+        &mut self,
+        module: &Ir3Module,
+        id: ObjectId,
+        value: Value,
+        hint: Hint,
+    ) -> Result<Value, InterpreterError> {
+        let record = if matches!(value, Value::Undefined | Value::Null) {
+            if hint == Hint::Sync {
+                return Ok(value);
+            }
+            Resource {
+                action: Action::AwaitNull,
+                value: Value::Undefined,
+                method: Value::Undefined,
+            }
+        } else {
+            let (mut action, method) = self.resource_disposer(module, &value, hint)?;
+            if hint == Hint::Async
+                && action == Action::Method
+                && self.stack_slots(id)?.scope.is_some()
+            {
+                action = Action::AsyncMethod;
+            }
+            Resource {
+                action,
+                value: value.clone(),
+                method,
+            }
+        };
+        // A symbol getter can move or dispose a public stack. Never append
+        // into the transferred list or resurrect a drained stack.
+        if !self.stack_slots(id)?.disposed {
+            self.append_resource(id, record)?;
+        }
+        Ok(value)
     }
 
     fn resource_disposer(
@@ -604,7 +853,7 @@ impl InterpreterCore {
         record: Resource,
     ) -> Result<Value, InterpreterError> {
         let receiver = match record.action {
-            Action::Method | Action::FromSync => record.value.clone(),
+            Action::Method | Action::AsyncMethod | Action::FromSync => record.value.clone(),
             _ => Value::Undefined,
         };
         let arguments = if record.action == Action::Adopt {
@@ -740,6 +989,7 @@ impl InterpreterCore {
             disposed: true,
             resources: Vec::new(),
             waiting: None,
+            scope: None,
             label: stack.label.clone(),
         };
         self.set_host_slots(id, HostObjectSlots::DisposableStack(empty))?;

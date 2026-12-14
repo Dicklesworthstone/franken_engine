@@ -342,13 +342,16 @@ fn statement_has_top_level_await(statement: &Statement) -> bool {
             ExportKind::Default(expr) => expression_has_top_level_await(expr),
             ExportKind::NamedClause(_) => false,
         },
-        Statement::VariableDeclaration(decl) => decl.declarations.iter().any(|declarator| {
-            binding_pattern_has_top_level_await(&declarator.pattern)
-                || declarator
-                    .initializer
-                    .as_ref()
-                    .is_some_and(expression_has_top_level_await)
-        }),
+        Statement::VariableDeclaration(decl) => {
+            decl.kind == VariableDeclarationKind::AwaitUsing
+                || decl.declarations.iter().any(|declarator| {
+                    binding_pattern_has_top_level_await(&declarator.pattern)
+                        || declarator
+                            .initializer
+                            .as_ref()
+                            .is_some_and(expression_has_top_level_await)
+                })
+        }
         Statement::Expression(stmt) => expression_has_top_level_await(&stmt.expression),
         Statement::Block(block) => block.body.iter().any(statement_has_top_level_await),
         Statement::If(stmt) => {
@@ -425,7 +428,8 @@ fn statement_has_top_level_await(statement: &Statement) -> bool {
                 || statement_has_top_level_await(&stmt.body)
         }
         Statement::ForOf(stmt) => {
-            binding_pattern_has_top_level_await(&stmt.binding)
+            stmt.binding_kind == Some(VariableDeclarationKind::AwaitUsing)
+                || binding_pattern_has_top_level_await(&stmt.binding)
                 || expression_has_top_level_await(&stmt.iterable)
                 || statement_has_top_level_await(&stmt.body)
         }
@@ -1242,6 +1246,8 @@ pub enum VariableDeclarationKind {
     Var,
     Let,
     Const,
+    Using,
+    AwaitUsing,
 }
 
 impl VariableDeclarationKind {
@@ -1250,7 +1256,21 @@ impl VariableDeclarationKind {
             Self::Var => "var",
             Self::Let => "let",
             Self::Const => "const",
+            Self::Using => "using",
+            Self::AwaitUsing => "await using",
         }
+    }
+
+    pub(crate) fn is_resource(self) -> bool {
+        matches!(self, Self::Using | Self::AwaitUsing)
+    }
+
+    pub(crate) fn is_lexical(self) -> bool {
+        self != Self::Var
+    }
+
+    pub(crate) fn is_immutable(self) -> bool {
+        self == Self::Const || self.is_resource()
     }
 }
 
@@ -3206,6 +3226,8 @@ mod tests {
         assert_eq!(VariableDeclarationKind::Var.as_str(), "var");
         assert_eq!(VariableDeclarationKind::Let.as_str(), "let");
         assert_eq!(VariableDeclarationKind::Const.as_str(), "const");
+        assert_eq!(VariableDeclarationKind::Using.as_str(), "using");
+        assert_eq!(VariableDeclarationKind::AwaitUsing.as_str(), "await using");
     }
 
     #[test]
@@ -5449,6 +5471,8 @@ mod tests {
             VariableDeclarationKind::Var,
             VariableDeclarationKind::Let,
             VariableDeclarationKind::Const,
+            VariableDeclarationKind::Using,
+            VariableDeclarationKind::AwaitUsing,
         ] {
             let json = serde_json::to_string(&kind).expect("serialize derived Serialize");
             let restored: VariableDeclarationKind =

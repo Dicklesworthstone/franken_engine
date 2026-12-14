@@ -271,6 +271,7 @@ fn internal_builtin_meta_tag(tag: &str) -> bool {
 /// not record one per call (bd-9vouw.76).
 pub fn is_language_operation_tag(tag: &str) -> bool {
     internal_builtin_meta_tag(tag)
+        || is_disposal_operation(tag)
         || matches!(
             tag,
             "builtin:RequireObjectCoercible"
@@ -301,6 +302,20 @@ pub fn is_language_operation_tag(tag: &str) -> bool {
                 | "builtin:WithReceiver"
                 | "builtin:TemplateObject"
         )
+}
+
+/// Compiler-only lexical operations. Calling a user disposer continues
+/// through normal guest dispatch, including all its own authority checks.
+pub(crate) fn is_disposal_operation(tag: &str) -> bool {
+    matches!(
+        tag,
+        "builtin:OpenDisposableScope"
+            | "builtin:AddDisposableResource"
+            | "builtin:AddAsyncDisposableResource"
+            | "builtin:DisposalThrow"
+            | "builtin:DisposeResources"
+            | "builtin:TakeDisposalAwaitable"
+    )
 }
 
 /// HostCall tag the lowering places after a generator's parameter prologue

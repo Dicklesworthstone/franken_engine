@@ -4,11 +4,99 @@
 //! ignored and yields the assigned value; strict code's throws; a
 //! declaration's name and a shadowing var or parameter stay writable. The
 //! sloppy forms threw a TypeError (the run-once idiom `var init = function
-//! init() { init = null; ... }` crashed). Assignments from a nested arrow
-//! are not covered here. The line is Node v22.2.0's output for the same
-//! program.
+//! init() { init = null; ... }` crashed). The first test uses Node
+//! v22.2.0's output for the same program.
 
 use frankenengine_engine::HybridRouter;
+
+/// Node 26 and Bun 1.4.5 in Script mode agree on each line. Keep the
+/// writers alive beyond the call that created their enclosing cells.
+#[test]
+fn nested_function_name_writes_follow_the_writer_and_preserve_local_shadowing() {
+    for (source, expected) in [
+        (
+            r#"
+"use strict";
+var f = "outside";
+var first, second, before, after;
+const fn = function f(arg = (before = () => f, first = () => f = 41)) {
+    after = () => f;
+    second = () => f = 42;
+};
+fn();
+function assign(write) {
+    try { write(); return "wrote"; } catch (e) { return e.name; }
+}
+console.log(f, before() === fn, assign(first), after() === fn, assign(second), before() === fn);
+"#,
+            "outside true TypeError true TypeError true",
+        ),
+        (
+            r#"
+let effects = 0;
+const fn = function f() {
+    function outer() {
+        return function () {
+            const result = (f = ++effects);
+            f += ++effects;
+            f++;
+            [f] = [++effects];
+            return [result, f === fn, effects].join(",");
+        };
+    }
+    function strict() {
+        "use strict";
+        try { f = ++effects; return false; } catch (e) { return e instanceof TypeError; }
+    }
+    return [outer(), strict, () => f];
+};
+const [write, strict, read] = fn();
+console.log(write(), strict(), read() === fn, effects);
+"#,
+            "1,true,3 true true 4",
+        ),
+        (
+            r#"
+"use strict";
+let peek, set;
+const fn = function f(arg = (peek = () => f)) {
+    var f = 1;
+    set = x => f = x;
+    return () => f;
+};
+const read = fn();
+console.log(peek() === fn, read(), set(41), read(), peek() === fn);
+"#,
+            "true 1 41 41 true",
+        ),
+        (
+            r#"
+let f = 0;
+const fn = function f() {
+    let own = () => f;
+    let inner;
+    {
+        let f = 1;
+        inner = function () { f += 2; return f; };
+    }
+    return [inner(), own() === fn, inner()];
+};
+console.log(fn().join(","), f);
+"#,
+            "3,true,5 0",
+        ),
+    ] {
+        let outcome = HybridRouter::default()
+            .eval(source)
+            .unwrap_or_else(|error| panic!("evaluation failed: {error}\n{source}"));
+        let lines: Vec<&str> = outcome
+            .console_output
+            .iter()
+            .map(|entry| entry.message.as_str())
+            .collect();
+        assert_eq!(lines, [expected], "{source}");
+    }
+}
 
 #[test]
 fn sloppy_assignment_to_a_function_expression_name_is_ignored() {

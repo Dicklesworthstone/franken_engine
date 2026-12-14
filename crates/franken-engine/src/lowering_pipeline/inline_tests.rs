@@ -17245,6 +17245,32 @@ fn binding_flow_shape_sweeps_match_full_sweeps_bd_9vouw_227() {
 }
 
 #[test]
+fn nested_capture_plan_preserves_order_identity_and_the_inner_self_name() {
+    let names = [
+        "missing",
+        "outer",
+        "self",
+        "local",
+        "arguments",
+        "missing-again",
+    ]
+    .map(String::from);
+    let ids = [73, 71, 72, 0, 3, 5];
+    let available = BTreeMap::from([
+        ("self", true),
+        ("outer", true),
+        ("local", false),
+        ("arguments", false),
+    ]);
+    let (fresh, inherited) = nested_capture_plan(&available, &names, &ids, Some(&names[2]));
+    assert_eq!(fresh, [&names[0], &names[2], &names[5]]);
+    assert_eq!(inherited, BTreeSet::from([71]));
+    let (fresh, inherited) = nested_capture_plan(&available, &names, &ids, None);
+    assert_eq!(fresh, [&names[0], &names[5]]);
+    assert_eq!(inherited, BTreeSet::from([71, 72]));
+}
+
+#[test]
 fn sloppy_self_captured_named_fn_expr_and_nested_deferred_body_lower_cleanly() {
     use crate::parser::Es2020Parser;
     let source = r#"

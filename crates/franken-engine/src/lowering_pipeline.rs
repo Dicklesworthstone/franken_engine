@@ -12586,6 +12586,10 @@ fn lower_ir2_to_ir3_with_input_hash_and_fixpoint(
     // and appended after the main Halt.  Use index-based iteration so
     // that nested DeclareFunction / CreateFunction discovered inside a
     // body can push new entries without conflicting with the borrow.
+    // Only nested functions that capture an enclosing named expression
+    // need extra information. Index the deferred bodies by queue position
+    // and use the exact binding IDs in each body's own namespace.
+    let mut inherited_self_cells = BTreeMap::<usize, BTreeSet<BindingId>>::new();
     let mut deferred_idx = 0;
     while deferred_idx < deferred_functions.len() {
         let DeferredFunction {
@@ -12608,6 +12612,7 @@ fn lower_ir2_to_ir3_with_input_hash_and_fixpoint(
         // The queue entry is Copy because it contains only immutable views and
         // scalar metadata. Releasing the vector borrow here lets nested bodies
         // append more views without ever copying an IR1 body.
+        let inherited_self_ids = inherited_self_cells.remove(&deferred_idx);
         deferred_idx += 1;
         let entry = ir3.instructions.len() as u32;
         let arity = param_names.len() as u32;
@@ -12811,6 +12816,31 @@ fn lower_ir2_to_ir3_with_input_hash_and_fixpoint(
             .map(|(name, id)| (*id, name.clone()))
             .collect();
 
+        let is_function_self = |id: &BindingId| {
+            (fn_self_capture
+                && fv_id_to_name
+                    .get(id)
+                    .is_some_and(|name| fn_name == Some(name)))
+                || inherited_self_ids
+                    .as_ref()
+                    .is_some_and(|ids| ids.contains(id))
+        };
+        // All siblings see the same enclosing cells. Build this index at
+        // most once, even when thousands of closures share one parent.
+        // The inner frame takes precedence when a local shadows a free name.
+        let available_capture_names = std::cell::LazyCell::new(|| {
+            let mut cells = BTreeMap::new();
+            for name in runtime_global_id_to_name.values() {
+                if name == "arguments" {
+                    cells.insert(name.as_str(), false);
+                }
+            }
+            for (id, name) in fv_id_to_name.iter().chain(&child_capture_id_to_name) {
+                cells.insert(name.as_str(), is_function_self(id));
+            }
+            cells
+        });
+
         let local_lexical_binding_by_id: BTreeMap<BindingId, ResolvedBinding> =
             fn_local_lexical_bindings
                 .iter()
@@ -12992,17 +13022,21 @@ fn lower_ir2_to_ir3_with_input_hash_and_fixpoint(
         // every exact local capture, const-assignment, and TDZ cell in one
         // function-entry frame before lowering any child. Parameters initialize
         // immediately; lexical declarations remain uninitialized until their
-        // StoreBinding/InitializeBinding op executes. Free-variable bridges
-        // retain their inherited value and var-kind compatibility seam.
+        // StoreBinding/InitializeBinding op executes. A child's alias of a
+        // named function expression must be just as immutable as its source.
         if !runtime_local_id_to_name.is_empty() {
             ir3.instructions.push(Ir3Instruction::PushScope);
             for (binding_id, name) in &runtime_local_id_to_name {
                 let pool_idx = push_constant_optimized(&mut constant_pool, name);
                 ir3.instructions.push(Ir3Instruction::DeclareBinding {
                     name_pool_index: pool_idx,
-                    kind: local_lexical_binding_by_id
-                        .get(binding_id)
-                        .map_or(0, |binding| runtime_scope_binding_kind(binding.kind)),
+                    kind: if is_function_self(binding_id) {
+                        2
+                    } else {
+                        local_lexical_binding_by_id
+                            .get(binding_id)
+                            .map_or(0, |binding| runtime_scope_binding_kind(binding.kind))
+                    },
                 });
                 let initial_value = if let Some(own_name) = fv_id_to_name.get(binding_id) {
                     if own_name == name {
@@ -13500,7 +13534,7 @@ fn lower_ir2_to_ir3_with_input_hash_and_fixpoint(
                         // result; strict code's still throws at the const
                         // binding (bd-9vouw.331). `var init = function init()
                         // { init = null; ... }` threw.
-                        if fn_self_capture && fn_sloppy && fn_name == Some(name) {
+                        if fn_sloppy && is_function_self(binding_id) {
                             fn_value_stack.push(src);
                             continue;
                         }
@@ -13961,15 +13995,12 @@ fn lower_ir2_to_ir3_with_input_hash_and_fixpoint(
                             annotated_body_ops.get(op_index + 1).map(|next| &next.inner),
                             Some(Ir1Op::Pop | Ir1Op::Discard)
                         );
-                    // The function's own self-captured name in a sloppy body:
+                    // A private function name in a sloppy body, including a
+                    // name captured from an enclosing function expression:
                     // the assignment (`f = 1`, `f += 1`, `f++`) evaluates as
                     // usual and its store is ignored, as in the StoreBinding
                     // arm (bd-9vouw.331).
-                    let ignored_self_name_store = fn_self_capture
-                        && fn_sloppy
-                        && fv_id_to_name
-                            .get(binding_id)
-                            .is_some_and(|name| fn_name == Some(name));
+                    let ignored_self_name_store = fn_sloppy && is_function_self(binding_id);
                     if let Some(name) = fv_id_to_name
                         .get(binding_id)
                         .or_else(|| runtime_local_id_to_name.get(binding_id))
@@ -14500,23 +14531,11 @@ fn lower_ir2_to_ir3_with_input_hash_and_fixpoint(
                             )
                         })
                     };
-                    let available_capture_names: BTreeSet<&str> = fv_id_to_name
-                        .values()
-                        .chain(child_capture_id_to_name.values())
-                        .chain(
-                            runtime_global_id_to_name
-                                .values()
-                                .filter(|name| name.as_str() == "arguments"),
-                        )
-                        .map(String::as_str)
-                        .collect();
-                    let temp_free_vars: Vec<&String> = inner_fv
-                        .iter()
-                        .filter(|name| {
-                            !available_capture_names.contains(name.as_str())
-                                && global_object_capture_name(name).is_none()
-                        })
-                        .collect();
+                    let (temp_free_vars, inherited) =
+                        nested_capture_plan(&available_capture_names, inner_fv, inner_fv_ids, None);
+                    if !inherited.is_empty() {
+                        inherited_self_cells.insert(deferred_functions.len(), inherited);
+                    }
                     if !temp_free_vars.is_empty() {
                         ir3.instructions.push(Ir3Instruction::PushScope);
                         for name in &temp_free_vars {
@@ -14636,27 +14655,18 @@ fn lower_ir2_to_ir3_with_input_hash_and_fixpoint(
                     sloppy: inner_sloppy,
                 } => {
                     let dst = alloc_register(&mut fn_reg);
-                    let available_capture_names: BTreeSet<&str> = fv_id_to_name
-                        .values()
-                        .chain(child_capture_id_to_name.values())
-                        .chain(
-                            runtime_global_id_to_name
-                                .values()
-                                .filter(|name| name.as_str() == "arguments"),
-                        )
-                        .map(String::as_str)
-                        .collect();
                     let self_capture_name = inner_name
                         .as_ref()
                         .filter(|self_name| inner_fv.iter().any(|free_var| free_var == *self_name));
-                    let temp_free_vars: Vec<&String> = inner_fv
-                        .iter()
-                        .filter(|name| {
-                            global_object_capture_name(name).is_none()
-                                && (self_capture_name == Some(*name)
-                                    || !available_capture_names.contains(name.as_str()))
-                        })
-                        .collect();
+                    let (temp_free_vars, inherited) = nested_capture_plan(
+                        &available_capture_names,
+                        inner_fv,
+                        inner_fv_ids,
+                        self_capture_name,
+                    );
+                    if !inherited.is_empty() {
+                        inherited_self_cells.insert(deferred_functions.len(), inherited);
+                    }
                     if !temp_free_vars.is_empty() {
                         ir3.instructions.push(Ir3Instruction::PushScope);
                         for name in &temp_free_vars {
@@ -16112,6 +16122,34 @@ fn append_parameter_prologue_captures(
             outer_scope,
         );
     }
+}
+
+/// Return the cells to declare, in their original order, and the exact
+/// child IDs that refer to enclosing immutable function names. A named
+/// expression always creates its own cell, including when it hides a name
+/// with the same spelling. A global object reference never needs a cell.
+fn nested_capture_plan<'a>(
+    available: &BTreeMap<&str, bool>,
+    names: &'a [String],
+    ids: &[BindingId],
+    own_name: Option<&String>,
+) -> (Vec<&'a String>, BTreeSet<BindingId>) {
+    let mut temporary = Vec::new();
+    let mut inherited = BTreeSet::new();
+    for (index, name) in names.iter().enumerate() {
+        if global_object_capture_name(name).is_some() {
+            continue;
+        }
+        match available.get(name.as_str()) {
+            Some(immutable) if own_name != Some(name) => {
+                if *immutable && let Some(&id) = ids.get(index) {
+                    inherited.insert(id);
+                }
+            }
+            _ => temporary.push(name),
+        }
+    }
+    (temporary, inherited)
 }
 
 /// Compute the exact runtime capture-cell name and body binding ID demanded by

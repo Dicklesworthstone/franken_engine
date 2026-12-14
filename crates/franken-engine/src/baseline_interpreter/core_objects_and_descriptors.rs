@@ -12986,14 +12986,8 @@ impl InterpreterCore {
                     Ok(Value::Float(Float64::new(f64::NAN)))
                 }
             }
-            "builtin:MathMax" => {
-                let values = self.builtin_argument_values(args)?;
-                self.math_extremum(module, values, true)
-            }
-            "builtin:MathMin" => {
-                let values = self.builtin_argument_values(args)?;
-                self.math_extremum(module, values, false)
-            }
+            "builtin:MathMax" => self.math_extremum_from_registers(module, args, true),
+            "builtin:MathMin" => self.math_extremum_from_registers(module, args, false),
             "builtin:MathRandom" => {
                 // Math.random implementation - deterministic with proper [0,1) range
                 self.math_random_impl()

@@ -22,6 +22,32 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// (name, source, Node 22 output)
 const CASES: &[(&str, &str, &str)] = &[
     (
+        "spread_extrema",
+        r#"const large=Array.from({length:350},(_,i)=>(i*31)%257-180);
+const out=[Math.max(...large),Math.min(...large),Math.max(),Math.min()];
+for(const x of [[0,-0],[-0,0],[-0,-0],[NaN,1,7],["",false,2.1],[" -0",null],[Infinity,-Infinity],[2**31+2,2**40+1,-1.2]]){
+ const min=Math.min(...x),max=Math.max(...x); out.push(Object.is(min,-0)?"-0":min,Object.is(max,-0)?"-0":max);
+}
+console.log(out.join(" "));"#,
+        "76 -180 -Infinity Infinity -0 0 -0 0 -0 -0 NaN NaN 0 2.1 -0 0 -Infinity Infinity -1.2 1099511627777",
+    ),
+    (
+        "reentrant_extrema",
+        r#"let calls=0;
+const values=[{valueOf(){calls++; values[1]=-9; return 3;}},27];
+const a=Math.max(...values);
+const b=Math.min.apply(null,values);
+let trace="";
+for (const f of [Math.min,Math.max]) {
+ for (const z of [NaN,Infinity,-Infinity,0]) {
+  const x={valueOf(){trace+="X";return 1;}}, y={valueOf(){trace+="Y";return 2;}};
+  try{f(z,x,Symbol(),y);}catch(e){trace+=e.name;}
+ }
+}
+console.log(a,b,calls,trace);"#,
+        "27 -9 2 XTypeErrorXTypeErrorXTypeErrorXTypeErrorXTypeErrorXTypeErrorXTypeErrorXTypeError",
+    ),
+    (
         "surplus_arguments",
         r#"console.log(Math.sqrt(4,9n),Math.floor(3.9,1n),Math.pow(2,3,7n),Math.imul(3,5,8n),Math.fround(2,3n),Math.atan2(0,1,7n));"#,
         "2 3 8 15 2 0",

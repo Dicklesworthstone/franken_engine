@@ -1,5 +1,74 @@
 use super::*;
 
+/// Keep integer comparisons exact until the first non-integer argument.
+/// Converting the winning prefix to f64 at that point is sufficient because
+/// integer-to-double rounding is monotone. No previous argument is revisited.
+#[derive(Clone, Copy)]
+enum MathExtremum {
+    Empty,
+    Integer(i64),
+    Number(f64),
+}
+
+impl MathExtremum {
+    #[inline]
+    fn push_numeric(&mut self, value: &Value, is_max: bool) -> bool {
+        match value {
+            Value::Int(integer) => match *self {
+                Self::Empty => *self = Self::Integer(*integer),
+                Self::Integer(best) => {
+                    *self = Self::Integer(if is_max {
+                        best.max(*integer)
+                    } else {
+                        best.min(*integer)
+                    });
+                }
+                Self::Number(_) => self.push_number(*integer as f64, is_max),
+            },
+            Value::Float(number) => self.push_number(number.inner(), is_max),
+            _ => return false,
+        }
+        true
+    }
+
+    fn push_number(&mut self, number: f64, is_max: bool) {
+        let best = match *self {
+            Self::Empty => {
+                if is_max {
+                    f64::NEG_INFINITY
+                } else {
+                    f64::INFINITY
+                }
+            }
+            Self::Integer(integer) => integer as f64,
+            Self::Number(best) => best,
+        };
+        // A NaN stays the winner while later ToNumber calls still run.
+        *self = Self::Number(if number.is_nan() {
+            f64::NAN
+        } else if (is_max && number > best)
+            || (!is_max && number < best)
+            || (number == 0.0 && best == 0.0 && number.is_sign_positive() == is_max)
+        {
+            number
+        } else {
+            best
+        });
+    }
+
+    fn finish(self, is_max: bool) -> Value {
+        match self {
+            Self::Empty => Value::Float(Float64::new(if is_max {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            })),
+            Self::Integer(integer) => Value::Int(integer),
+            Self::Number(number) => Value::Float(Float64::new(number)),
+        }
+    }
+}
+
 /// TypedArray slice reads a live source. Buffer.copy, like memmove,
 /// observes the bytes present before any of the writes.
 enum OverlappingCopy {
@@ -10182,10 +10251,41 @@ impl InterpreterCore {
         self.replace_pending_hostcall_result_label(Some(merged))
     }
 
-    /// `Math.max` (`is_max`) / `Math.min`, ES2020 20.2.2.24/.25. Every
-    /// argument is converted first, in order. Any NaN makes the result NaN.
-    /// +0 beats -0 for max and -0 beats +0 for min. An all-integer list keeps
-    /// an Int result.
+    /// Read numeric calls straight from the active frame. Falling back after
+    /// a numeric prefix has no observable effects, including for a NaN.
+    pub(super) fn numeric_extremum(values: &[Value], is_max: bool) -> Option<Value> {
+        let mut result = MathExtremum::Empty;
+        for value in values {
+            if !result.push_numeric(value, is_max) {
+                return None;
+            }
+        }
+        Some(result.finish(is_max))
+    }
+
+    pub(super) fn math_extremum_from_registers(
+        &mut self,
+        module: Option<&Ir3Module>,
+        args: RegRange,
+        is_max: bool,
+    ) -> Result<Value, InterpreterError> {
+        if let Some(end) = args.start.checked_add(args.count)
+            && end <= self.config.max_registers
+            && let Some(start) = self.register_base.checked_add(args.start as usize)
+            && let Some(stop) = self.register_base.checked_add(end as usize)
+            && let Some(values) = self.registers.get(start..stop)
+            && let Some(result) = Self::numeric_extremum(values, is_max)
+        {
+            return Ok(result);
+        }
+        // Capture every argument before the first reentrant conversion.
+        // Overflow arguments and unmaterialized slots go through read_reg.
+        let values = self.builtin_argument_values(args)?;
+        self.math_extremum(module, values, is_max)
+    }
+
+    /// `Math.max` / `Math.min`, ES2020 20.2.2.24/.25. Fold the captured
+    /// inputs as ToNumber completes in order, even after a NaN or infinity.
     pub(super) fn math_extremum(
         &mut self,
         module: Option<&Ir3Module>,
@@ -10193,45 +10293,15 @@ impl InterpreterCore {
         is_max: bool,
     ) -> Result<Value, InterpreterError> {
         let mut label = None;
-        let mut numbers = Vec::with_capacity(values.len());
-        let mut integers = Vec::with_capacity(values.len());
+        let mut result = MathExtremum::Empty;
         for value in values {
-            match value {
-                Value::Int(integer) => {
-                    integers.push(integer);
-                    numbers.push(integer as f64);
-                }
-                other => numbers.push(self.builtin_argument_to_number(module, other, &mut label)?),
+            if !result.push_numeric(&value, is_max) {
+                let number = self.builtin_argument_to_number(module, value, &mut label)?;
+                result.push_number(number, is_max);
             }
         }
         self.join_into_pending_hostcall_result_label(label)?;
-        if !numbers.is_empty() && integers.len() == numbers.len() {
-            let extremum = if is_max {
-                integers.iter().copied().max()
-            } else {
-                integers.iter().copied().min()
-            };
-            return Ok(Value::Int(extremum.expect("non-empty integer list")));
-        }
-        let mut result = if is_max {
-            f64::NEG_INFINITY
-        } else {
-            f64::INFINITY
-        };
-        for number in numbers {
-            if number.is_nan() {
-                return Ok(Value::Float(Float64::new(f64::NAN)));
-            }
-            let better = if is_max {
-                number > result || (number == 0.0 && result == 0.0 && result.is_sign_negative())
-            } else {
-                number < result || (number == 0.0 && result == 0.0 && number.is_sign_negative())
-            };
-            if better {
-                result = number;
-            }
-        }
-        Ok(Value::Float(Float64::new(result)))
+        Ok(result.finish(is_max))
     }
 
     /// `String.fromCharCode`, ES2020 21.1.2.1: ToUint16(ToNumber(code)) per

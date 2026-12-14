@@ -10097,6 +10097,109 @@ fn hostcall_capability_granted() {
 }
 
 #[test]
+fn math_extremum_preserves_integer_precision_and_ieee_order_in_both_paths() {
+    let number = |x| Value::Float(Float64::new(x));
+    let choices = [
+        Value::Int(i64::MIN),
+        Value::Int(-1),
+        Value::Int(0),
+        Value::Int(9_007_199_254_740_992),
+        Value::Int(9_007_199_254_740_993),
+        Value::Int(i64::MAX),
+        number(f64::NEG_INFINITY),
+        number(-0.25),
+        number(-0.0),
+        number(0.0),
+        number(f64::from_bits(1)),
+        number(f64::INFINITY),
+        number(f64::NAN),
+    ];
+    let mut core = quickjs_test_core();
+    core.seed_register(0, Value::str("not an argument"))
+        .unwrap();
+    let args = RegRange { start: 1, count: 3 };
+    for a in &choices {
+        core.seed_register(1, a.clone()).unwrap();
+        for b in &choices {
+            core.seed_register(2, b.clone()).unwrap();
+            for c in &choices {
+                core.seed_register(3, c.clone()).unwrap();
+                for is_max in [false, true] {
+                    // Sorting with total_cmp gives -0 before +0. NaNs
+                    // dominate either direction, independently of position.
+                    let expected = if let (Value::Int(a), Value::Int(b), Value::Int(c)) = (a, b, c)
+                    {
+                        let mut values = [*a, *b, *c];
+                        values.sort_unstable();
+                        Value::Int(values[if is_max { 2 } else { 0 }])
+                    } else {
+                        let mut values =
+                            [a, b, c].map(|v| InterpreterCore::coerce_to_float(v).unwrap());
+                        if values.iter().any(|n| n.is_nan()) {
+                            number(f64::NAN)
+                        } else {
+                            values.sort_unstable_by(f64::total_cmp);
+                            number(values[if is_max { 2 } else { 0 }])
+                        }
+                    };
+                    let direct = core
+                        .math_extremum_from_registers(None, args, is_max)
+                        .unwrap();
+                    let captured = core
+                        .math_extremum(None, vec![a.clone(), b.clone(), c.clone()], is_max)
+                        .unwrap();
+                    for actual in [direct, captured] {
+                        match (&actual, &expected) {
+                            (Value::Float(x), Value::Float(y)) => {
+                                assert_eq!(x.inner().to_bits(), y.inner().to_bits())
+                            }
+                            _ => assert_eq!(actual, expected),
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn math_extremum_captures_virtual_arguments_and_still_converts_after_nan() {
+    let mut core = quickjs_test_core();
+    let boundary = core.config.max_registers;
+    let args = RegRange {
+        start: boundary,
+        count: 3,
+    };
+    let depth = core
+        .install_apply_argument_overflow(vec![Value::Int(10), Value::str("22"), Value::Int(-4)])
+        .unwrap();
+    let result = core.math_extremum_from_registers(None, args, true);
+    core.restore_argument_overflow(depth);
+    assert_eq!(result.unwrap(), Value::Float(Float64::new(22.0)));
+
+    core.seed_register(0, Value::Float(Float64::new(f64::NAN)))
+        .unwrap();
+    core.seed_register(1, Value::BigInt("9".into())).unwrap();
+    for is_max in [true, false] {
+        let args = RegRange { start: 0, count: 2 };
+        assert!(matches!(
+            core.math_extremum_from_registers(None, args, is_max),
+            Err(InterpreterError::TypeError { .. })
+        ));
+        let empty = RegRange { start: 0, count: 0 };
+        assert_eq!(
+            core.math_extremum_from_registers(None, empty, is_max)
+                .unwrap(),
+            Value::Float(Float64::new(if is_max {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            }))
+        );
+    }
+}
+
+#[test]
 fn active_math_abs_handles_min_int_and_coercions() {
     fn call_math_abs(value: Value) -> Value {
         let mut core = quickjs_test_core();

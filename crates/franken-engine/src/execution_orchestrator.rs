@@ -57,7 +57,7 @@ use crate::evidence_ledger::{
     CandidateAction, ChosenAction, DecisionType, EvidenceChainArtifact, EvidenceChainReceipt,
     EvidenceEntry, EvidenceEntryBuilder, EvidenceSigningAuthority, EvidenceVerificationIdentity,
     InMemoryLedger, LabEvidenceAuthority, LedgerError, RuntimeEvidenceAuthority,
-    ValidatedChainedBatch, Witness, derive_runtime_evidence_ledger_id,
+    ValidatedChainedBatch, Witness, derive_runtime_evidence_ledger_id, prepare_evidence_rows,
 };
 use crate::execution_cell::{
     CellEffectGuard, CellError, CellEvent, CellExecutionAuthority, CellExecutionAuthoritySnapshot,
@@ -7861,23 +7861,13 @@ impl ExecutionOrchestrator {
         entries.push(entry);
 
         if let Some(report) = guardplane_report {
-            for (index, decision) in report.decisions.iter().enumerate() {
-                #[cfg(test)]
-                if self.guardplane_builder_failure_index_override == Some(index) {
-                    self.guardplane_builder_failure_index_override = None;
-                    return Err(LedgerError::MissingChosenAction.into());
-                }
-                let guardplane_entry = Self::build_guardplane_decision_entry(
-                    trace_id,
-                    decision_id,
-                    package,
-                    index,
-                    decision,
-                    &self.config,
-                    &self.evidence_signing_authority,
-                )?;
-                entries.push(guardplane_entry);
-            }
+            self.append_guardplane_entries(
+                &mut entries,
+                trace_id,
+                decision_id,
+                package,
+                &report.decisions,
+            )?;
         }
 
         let validated_batch = self.ledger.issue_and_validate_chained_batch_for_commit(
@@ -7885,6 +7875,43 @@ impl ExecutionOrchestrator {
             &self.evidence_signing_authority,
         )?;
         Ok((validated_batch, compression_certificate, compression_status))
+    }
+
+    // The guardplane has already observed all operations in execution order.
+    // Only the deterministic construction and signing of each record can fan
+    // out. Keep the primary entry, ordered results and commit on this thread.
+    fn append_guardplane_entries(
+        &mut self,
+        entries: &mut Vec<EvidenceEntry>,
+        trace_id: &str,
+        decision_id: &str,
+        package: &ExtensionPackage,
+        decisions: &[GuardplaneDecisionRecord],
+    ) -> Result<(), LedgerError> {
+        let config = &self.config;
+        let authority = &self.evidence_signing_authority;
+        let prepared = prepare_evidence_rows(decisions, |index, decision| {
+            Self::build_guardplane_decision_entry(
+                trace_id,
+                decision_id,
+                package,
+                index,
+                decision,
+                config,
+                authority,
+            )
+        });
+        #[cfg(test)]
+        let prefix = entries.len();
+        for entry in prepared {
+            #[cfg(test)]
+            if self.guardplane_builder_failure_index_override == Some(entries.len() - prefix) {
+                self.guardplane_builder_failure_index_override = None;
+                return Err(LedgerError::MissingChosenAction);
+            }
+            entries.push(entry?);
+        }
+        Ok(())
     }
 
     fn build_guardplane_decision_entry(
@@ -7895,7 +7922,7 @@ impl ExecutionOrchestrator {
         record: &GuardplaneDecisionRecord,
         config: &OrchestratorConfig,
         signing_authority: &EvidenceSigningAuthority,
-    ) -> Result<EvidenceEntry, OrchestratorError> {
+    ) -> Result<EvidenceEntry, LedgerError> {
         let mut builder = EvidenceEntryBuilder::new_with_authority(
             trace_id,
             format!("{decision_id}:guardplane:{index}"),
@@ -8025,7 +8052,7 @@ impl ExecutionOrchestrator {
             }
         }
 
-        Ok(builder.build()?)
+        builder.build()
     }
 
     fn stage_adaptive_router_update(
@@ -10043,6 +10070,67 @@ mod tests {
             OrchestratorError::Ledger(LedgerError::SchemaValidationFailed { reason })
                 if reason.contains("unauthorized policy id")
         ));
+    }
+
+    #[test]
+    fn guardplane_signed_rows_match_serial_bytes_including_denials_and_late_errors() {
+        use crate::baseline_interpreter::{HookContext, InterpreterHook};
+
+        let package = simple_package();
+        let mut orchestrator = ExecutionOrchestrator::with_defaults();
+        let adapter = orchestrator.guardplane_adapter_for_package(&package);
+        for index in 0..151 {
+            let context = HookContext {
+                extension_id: package.extension_id.clone(),
+                instruction_count: index as u64 + 1,
+                current_ip: index,
+            };
+            let _ = adapter.pre_hostcall(&context, "builtin:ClearTimeout", index != 150);
+        }
+        let decisions = adapter.decision_records();
+        assert_eq!(decisions.len(), 151);
+        assert!(matches!(
+            decisions[150].operation,
+            GuardplaneOperation::Hostcall { allowed: false, .. }
+        ));
+        let serial = decisions
+            .iter()
+            .enumerate()
+            .map(|(index, record)| {
+                ExecutionOrchestrator::build_guardplane_decision_entry(
+                    "trace",
+                    "decision",
+                    &package,
+                    index,
+                    record,
+                    &orchestrator.config,
+                    &orchestrator.evidence_signing_authority,
+                )
+                .expect("sign individual decision")
+            })
+            .collect::<Vec<_>>();
+        let mut entries = Vec::new();
+        orchestrator.guardplane_builder_failure_index_override = Some(139);
+        assert_eq!(
+            orchestrator.append_guardplane_entries(
+                &mut entries,
+                "trace",
+                "decision",
+                &package,
+                &decisions,
+            ),
+            Err(LedgerError::MissingChosenAction),
+        );
+        assert_eq!(entries, serial[..139]);
+        assert!(orchestrator.ledger().is_empty());
+        let mut retry = Vec::new();
+        orchestrator
+            .append_guardplane_entries(&mut retry, "trace", "decision", &package, &decisions)
+            .expect("retry with all original decisions");
+        assert_eq!(
+            serde_json::to_vec(&retry).expect("ordered entries"),
+            serde_json::to_vec(&serial).expect("serial entries"),
+        );
     }
 
     #[test]

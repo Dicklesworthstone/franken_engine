@@ -188,13 +188,7 @@ impl InterpreterCore {
         write
     }
 
-    pub(super) fn generic_sort_properties(
-        &mut self,
-        m: Option<&Ir3Module>,
-        kind: BuiltinFunctionKind,
-        object: ObjectId,
-        args: RegRange,
-    ) -> Result<Value, InterpreterError> {
+    pub(super) fn sort_comparator(&self, args: RegRange) -> Result<Value, InterpreterError> {
         let comparator = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
         if !matches!(comparator, Value::Undefined) && !comparator.is_callable() {
             return Err(InterpreterError::TypeError {
@@ -202,6 +196,17 @@ impl InterpreterCore {
                 got: comparator.type_name().to_string(),
             });
         }
+        Ok(comparator)
+    }
+
+    pub(super) fn generic_sort_properties(
+        &mut self,
+        m: Option<&Ir3Module>,
+        kind: BuiltinFunctionKind,
+        object: ObjectId,
+        args: RegRange,
+    ) -> Result<Value, InterpreterError> {
+        let comparator = self.sort_comparator(args)?;
         let len = self.generic_length(m, object)?;
         // Retain a length getter's observations before an element getter can
         // replace the pending-result slot with a different callback result.
@@ -1181,7 +1186,7 @@ mod tests {
         ] {
             for in_place in [false, true] {
                 for floating in [false, true] {
-                    for budget in 0..=27 {
+                    for budget in 0..=39 {
                         let run = |fast| {
                             let mut config = InterpreterConfig::quickjs_defaults();
                             config.witness_mode = mode;
@@ -1213,9 +1218,13 @@ mod tests {
                         let (reference, expected, ordinary) = run(false);
                         assert_eq!(result, reference);
                         assert_eq!(values, expected);
-                        if budget == 27 {
-                            assert_eq!(values.len(), 13);
-                        }
+                        // Get costs one work tick, HasProperty another for
+                        // sort. The next hole-read admission also includes
+                        // every preceding native read, even for packed data.
+                        let ticks = 1 + u64::from(in_place);
+                        let admitted = budget.div_ceil(ticks + 1).min(budget / ticks).min(13);
+                        assert_eq!(values.len() as u64, admitted, "{in_place} {budget}");
+                        assert_eq!(result.is_ok(), admitted == 13);
                         assert_eq!(fast.instructions_executed, ordinary.instructions_executed);
                         assert_eq!(
                             fast.native_hole_reads.get(),

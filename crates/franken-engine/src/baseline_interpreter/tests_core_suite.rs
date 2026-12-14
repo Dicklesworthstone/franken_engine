@@ -1477,7 +1477,10 @@ fn compact_tier1_scope_inert_leaf_matches_full_activation_bd_bridge_5_3() {
 
     assert_execution_semantics_equal(&compact, &baseline);
     assert_eq!(compact.value, Value::Int(42));
-    assert_eq!(compact.tier_i_specialized_instructions_executed, 1);
+    // The verified direct-call quantum runs Call, Add and Return together.
+    // Neither the two constants, the closure creation nor Halt is specialized.
+    assert_eq!(compact.tier_i_specialized_instructions_executed, 3);
+    assert_eq!(compact.instructions_executed, 7);
     assert_eq!(
         compact_core.scope_chain.frames.len(),
         baseline_core.scope_chain.frames.len()

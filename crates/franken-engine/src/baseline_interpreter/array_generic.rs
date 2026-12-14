@@ -555,6 +555,12 @@ impl InterpreterCore {
             start: args.start.saturating_add(1),
             count: args.count.saturating_sub(1),
         };
+        // Validate before ToObject or entering the species observation
+        // scope. Invalid comparators are a direct TypeError even for an
+        // empty receiver or a standalone hostcall without an owner module.
+        if tail.count != 0 {
+            self.sort_comparator(tail)?;
+        }
         if let Some(module) = module {
             return self.dispatch_builtin_function(
                 module,

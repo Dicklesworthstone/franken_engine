@@ -1254,7 +1254,13 @@ mod tests {
                 assert_eq!(core.array_like_length(id), Ok(length - 1));
                 assert_eq!(core.heap[slot].properties.dense_kind(), kind);
                 assert!(core.array_cache_matches_visible_length(id, length - 1));
-                assert!(core.estimated_memory_bytes() < before);
+                assert!(
+                    core.estimated_memory_bytes() < before,
+                    "{kind:?} shift at length {length}: before {before}, after {}, recomputed {}, carrier {}",
+                    core.estimated_memory_bytes(),
+                    core.recompute_estimated_memory_bytes(),
+                    core.heap[slot].properties.estimated_bytes(),
+                );
                 assert_eq!(
                     core.estimated_memory_bytes(),
                     core.recompute_estimated_memory_bytes()
@@ -1778,10 +1784,11 @@ mod tests {
             assert_eq!(object.cached_dense_length, Some(1024));
             assert!(!object.properties.is_materialized_view_cached());
         }
-        // One observation and three mutation admissions. The store and
-        // dense-length maintenance each advance the seed epoch.
+        // One observation and three mutation admissions. Each admission
+        // advances the seed even when the Public label map remains empty,
+        // followed by the store and dense-length maintenance.
         assert_eq!(core.instructions_executed - start, 4 * 1024);
-        assert_eq!(core.seed_epoch - epoch, 2 * 1024);
+        assert_eq!(core.seed_epoch - epoch, (3 + 2) * 1024);
         assert_eq!(core.estimated_memory_bytes, memory);
         assert!(core.gc_is_remembered(id));
         let key = InterpreterCore::generic_index_key(13);

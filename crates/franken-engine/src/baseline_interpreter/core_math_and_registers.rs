@@ -1005,7 +1005,7 @@ impl InterpreterCore {
             // entries (and a duplicate key's replacement growth) out of the
             // running estimate, which only the full re-walk at every
             // microtask checkpoint used to repair.
-            self.set_object_property(entries_id, key_str, value)?;
+            self.set_collection_entry(entries_id, key_str, value)?;
         }
 
         self.finish_collection_seed(label)
@@ -1042,26 +1042,13 @@ impl InterpreterCore {
             let value_str = Self::collection_key_repr(&stored);
             self.persist_collection_seed_label(set_id)?;
 
-            let values_index = values_id.0 as usize;
-
-            // Incremental memory accounting (bd-s8u37): the value is inserted
-            // only when absent, so account exactly then.
-            let will_insert = self
+            if !self
                 .heap
-                .get(values_index)
-                .map(|v| !v.properties.contains_key(&value_str))
-                .unwrap_or(false);
-            if will_insert {
-                let new_bytes = Self::estimate_property_entry_bytes(&value_str, &stored);
-                self.apply_memory_component_delta(0, new_bytes)?;
+                .get(values_id.0 as usize)
+                .is_some_and(|storage| storage.properties.contains_key(&value_str))
+            {
+                self.set_collection_entry(values_id, value_str, stored)?;
             }
-            self.mutate_heap(|heap| {
-                if let Some(values_obj) = heap.get_mut(values_index) {
-                    if !values_obj.properties.contains_key(&value_str) {
-                        values_obj.properties.insert(value_str, stored);
-                    }
-                }
-            });
         }
 
         self.finish_collection_seed(label)
@@ -8837,6 +8824,31 @@ impl InterpreterCore {
         key: String,
         value: Value,
     ) -> Result<(), InterpreterError> {
+        self.store_named_property(object_id, key, value, true)
+    }
+
+    /// Private Map and Set entries have insertion order, but guest property
+    /// sites never address them by slot. Interning every prefix of a growing
+    /// collection retains a quadratic number of names and consumes the realm's
+    /// shared shape table. Use the ordered dictionary on the first write,
+    /// including after a clear or a restore of empty storage. Keep the normal
+    /// symbol, memory, integrity, exact-key, and write-barrier checks.
+    pub(super) fn set_collection_entry(
+        &mut self,
+        storage: ObjectId,
+        repr: String,
+        value: Value,
+    ) -> Result<(), InterpreterError> {
+        self.store_named_property(storage, repr, value, false)
+    }
+
+    fn store_named_property(
+        &mut self,
+        object_id: ObjectId,
+        key: String,
+        value: Value,
+        allow_shape_transition: bool,
+    ) -> Result<(), InterpreterError> {
         validate_symbol_value(&self.symbol_state, &value).map_err(|got| {
             InterpreterError::TypeError {
                 expected: "resolved Symbol value".to_string(),
@@ -8888,7 +8900,8 @@ impl InterpreterCore {
         // Fast path: adding a brand-new plain non-index data property onto an
         // empty or shaped non-array object transitions through the shared
         // ShapeTransitionTree at 8 B/prop (with zero OrderedStringMap fallback).
-        if !object.is_array
+        if allow_shape_transition
+            && !object.is_array
             && key != "__proto__"
             && Self::canonical_array_index_key(&key).is_none()
             && !matches!(value, Value::Accessor { .. })
@@ -8973,7 +8986,7 @@ impl InterpreterCore {
         let Some(object) = self.heap.get(heap_index) else {
             return Err(InterpreterError::ObjectNotFound { id: object_id.0 });
         };
-        let has_for_in_on_object = self.iterators.iter().any(
+        let has_for_in_on_object = array_length_assignment.is_some() && self.iterators.iter().any(
             |it| matches!(it, RuntimeIteratorState::ForIn(state) if state.object_id == object_id),
         );
         let dense_truncation_fast = array_length_assignment.is_some()

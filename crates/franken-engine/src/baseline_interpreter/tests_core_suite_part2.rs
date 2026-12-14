@@ -40,6 +40,114 @@ fn exact_active_empty_array_length_growth_is_memory_exact_bd_b12xs_5() {
 }
 
 #[test]
+fn private_collection_keys_use_ordered_storage_across_growth_clear_and_reuse() {
+    let mut core = quickjs_test_core();
+    let (map, entries) = core.alloc_empty_map().unwrap();
+    let set = core.alloc_empty_set().unwrap();
+    let members = core.collection_storage_id(set, "Set").unwrap();
+    let shape_count = |core: &InterpreterCore| {
+        (1..)
+            .take_while(|id| core.shape_table.meta(*id).is_some())
+            .count()
+    };
+    let initial_shapes = shape_count(&core);
+    let empty = core.estimated_memory_bytes();
+    for n in [513, 33] {
+        core.gc_clear_remembered_set();
+        for i in 0..n {
+            core.map_collection_set(map, Value::Int(i), Value::Int(i + 10))
+                .unwrap();
+            core.set_collection_add(set, Value::Int(i)).unwrap();
+            if i == 0 || i == 16 || i == n - 1 {
+                for id in [entries, members] {
+                    let props = &core.heap[id.0 as usize].properties;
+                    assert!(props.is_fallback_only());
+                    assert!(!props.is_materialized_view_cached());
+                    assert!(core.gc_is_remembered(id));
+                }
+                assert_eq!(
+                    core.estimated_memory_bytes(),
+                    core.recompute_estimated_memory_bytes()
+                );
+            }
+        }
+        assert_eq!(shape_count(&core), initial_shapes);
+        assert_eq!(
+            core.collection_get(map, "Map", &Value::Int(5)),
+            Value::Int(15)
+        );
+        assert_eq!(core.collection_size(set, "Set"), Some(n as usize));
+        core.map_collection_set(map, Value::Int(5), Value::Object(set))
+            .unwrap();
+        core.set_collection_add(set, Value::Int(5)).unwrap();
+        assert_eq!(
+            core.collection_entry_at(entries, 5),
+            Some(("n:5".into(), Value::Object(set)))
+        );
+        assert_eq!(
+            core.collection_entry_at(members, 5),
+            Some(("n:5".into(), Value::Int(5)))
+        );
+        assert_eq!(core.collection_size(set, "Set"), Some(n as usize));
+        assert!(core.collection_delete(map, "Map", &Value::Int(5)).unwrap());
+        core.map_collection_set(map, Value::Int(5), Value::Int(8))
+            .unwrap();
+        assert_eq!(
+            core.collection_entry_at(entries, n as usize - 1),
+            Some(("n:5".into(), Value::Int(8)))
+        );
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+        core.collection_clear(map, "Map").unwrap();
+        core.collection_clear(set, "Set").unwrap();
+        assert_eq!(core.estimated_memory_bytes(), empty);
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+    }
+}
+
+#[test]
+fn private_collection_entry_budget_checks_include_the_key_and_replacement() {
+    let mut core = quickjs_test_core();
+    let (map, storage) = core.alloc_empty_map().unwrap();
+    let key = Value::Str(JsString::from_code_units(&[0xD800]));
+    let value = Value::Int(14);
+    let before = core.estimated_memory_bytes();
+    let bytes = InterpreterCore::estimate_property_entry_bytes("u:d800", &value);
+    core.gc_clear_remembered_set();
+    core.config.max_total_memory_bytes = before + bytes - 1;
+    assert!(matches!(
+        core.map_collection_set(map, key.clone(), value.clone()),
+        Err(InterpreterError::MemoryBudgetExceeded { .. })
+    ));
+    assert_eq!(core.collection_size(map, "Map"), Some(0));
+    assert_eq!(core.estimated_memory_bytes(), before);
+    assert!(!core.gc_is_remembered(storage));
+    core.config.max_total_memory_bytes += 1;
+    core.map_collection_set(map, key.clone(), value.clone())
+        .unwrap();
+    assert_eq!(core.estimated_memory_bytes(), before + bytes);
+    assert!(core.gc_is_remembered(storage));
+    core.gc_clear_remembered_set();
+    assert!(matches!(
+        core.map_collection_set(map, key.clone(), Value::str("a".repeat(512))),
+        Err(InterpreterError::MemoryBudgetExceeded { .. })
+    ));
+    assert_eq!(core.collection_get(map, "Map", &key), value);
+    assert!(!core.collection_has(map, "Map", &Value::str("\u{fffd}")));
+    assert_eq!(core.estimated_memory_bytes(), before + bytes);
+    assert_eq!(
+        core.estimated_memory_bytes(),
+        core.recompute_estimated_memory_bytes()
+    );
+    assert!(!core.gc_is_remembered(storage));
+}
+
+#[test]
 fn exact_active_collection_backing_stays_memory_exact_bd_b12xs_5() {
     let mut core = quickjs_test_core();
     let entries = core

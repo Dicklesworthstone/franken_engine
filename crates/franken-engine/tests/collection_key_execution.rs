@@ -60,6 +60,43 @@ macro_rules! source_case {
 }
 
 source_case!(
+    private_entries_survive_clone_clear_and_live_iterator_edits,
+    r#"
+let map = new Map(), set = new Set();
+for (let i=0; i<513; i++) { map.set(i,i); set.add(i); }
+const a = map.keys(), b = set.values();
+const first = a.next().value + b.next().value;
+map.delete(0); set.delete(0);
+map.delete(1); set.delete(1);
+map.set(-0, 3); set.add(-0);
+map.set(2, 4);
+let second = a.next().value + b.next().value;
+let last = [...map.keys()].pop();
+const copy = structuredClone({map,set});
+let result = [first,second,copy.map.get(0),copy.map.get(2),copy.set.size,Object.is(last,0),Object.is([...copy.set].pop(),0)];
+map.clear(); set.clear();
+map.set("x", 1); set.add("y");
+result.push(a.next().value, b.next().value, map.size, set.size, Object.keys(map).length);
+result.join("|");
+"#,
+    "0|4|3|4|512|true|true|x|y|1|1|0"
+);
+
+source_case!(
+    private_collection_grouping_preserves_same_value_zero_and_exact_utf16,
+    r#"
+let a = [{n:1},{n:2}];
+const storage = [[NaN,"one"],[NaN,"two"],[a[0],3],[a[1],4],["\ud800",5],["\ufffd",6]];
+const map = new Map(storage);
+const set = new Set(storage.map(p => p[0]));
+const groups = Map.groupBy(storage, p=>p[0]);
+const objects = Object.groupBy([1,5,4,0], n => n % 2 ? "__proto__" : "constructor");
+[map.size,set.size,map.get(NaN),map.get(a[1]),map.get("\ud800"),map.get("\ufffd"),groups.size,groups.get(NaN).length,groups.get(a[0])[0][1],objects.__proto__.join(),objects.constructor.join()].join("|");
+"#,
+    "5|5|two|4|5|6|5|2|3|1,5|4,0"
+);
+
+source_case!(
     bigint_constructor_and_method_keys_share_one_identity,
     r#"
 const map = new Map([[1n, 'one'], [2n, 'two'], [1, 'number'], ['1', 'string']]);

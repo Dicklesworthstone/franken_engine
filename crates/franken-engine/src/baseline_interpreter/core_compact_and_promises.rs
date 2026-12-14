@@ -8951,7 +8951,7 @@ impl InterpreterCore {
     ) -> Result<Value, InterpreterError> {
         if let Some(entries_id) = self.collection_storage_id(map_id, "Map") {
             let repr = Self::collection_key_repr(&key);
-            self.set_object_property(entries_id, repr, value)?;
+            self.set_collection_entry(entries_id, repr, value)?;
         }
         Ok(Value::Object(map_id))
     }
@@ -9108,7 +9108,7 @@ impl InterpreterCore {
                         core.observe_scoped_callback_result()?;
                         core.executable_property_key_from_value(&key)
                     };
-                    core.append_group_member(storage, key, element)
+                    core.append_group_member(storage, key, element, into_map)
                 },
             );
             if let Err(error) = grouped {
@@ -9126,12 +9126,17 @@ impl InterpreterCore {
         storage: ObjectId,
         key: RuntimePropertyKey,
         element: Value,
+        into_map: bool,
     ) -> Result<(), InterpreterError> {
         let array = match self.heap[storage.0 as usize].own_runtime_property_value(&key) {
             Some(Value::Object(array)) => array,
             _ => {
                 let array = self.alloc_array_with_length(0)?;
-                self.set_object_runtime_property(storage, key, Value::Object(array))?;
+                if into_map && let Some(repr) = key.as_str() {
+                    self.set_collection_entry(storage, repr.to_owned(), Value::Object(array))?;
+                } else {
+                    self.set_object_runtime_property(storage, key, Value::Object(array))?;
+                }
                 array
             }
         };
@@ -9152,7 +9157,7 @@ impl InterpreterCore {
         let value = Self::collection_canonical_member(value);
         if let Some(values_id) = self.collection_storage_id(set_id, "Set") {
             let repr = Self::collection_key_repr(&value);
-            self.set_object_property(values_id, repr, value)?;
+            self.set_collection_entry(values_id, repr, value)?;
         }
         Ok(Value::Object(set_id))
     }
@@ -9160,9 +9165,11 @@ impl InterpreterCore {
     pub(super) fn collection_get(&self, obj_id: ObjectId, type_tag: &str, key: &Value) -> Value {
         if let Some(storage_id) = self.collection_storage_id(obj_id, type_tag)
             && let Some(storage) = self.heap.get(storage_id.0 as usize)
-            && let Some(v) = storage.properties.get(&Self::collection_key_repr(key))
+            && let Some(v) = storage
+                .properties
+                .get_value(&Self::collection_key_repr(key))
         {
-            return v.clone();
+            return v;
         }
         Value::Undefined
     }

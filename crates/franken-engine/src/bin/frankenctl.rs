@@ -67,9 +67,9 @@ use frankenengine_engine::differential_oracle_perf::{
 use frankenengine_engine::e8_analyzed_subset::{E8AnalyzedSubsetScan, scan_source};
 use frankenengine_engine::engine_object_id::{ObjectDomain, SchemaId, derive_id};
 use frankenengine_engine::evidence_ledger::{
-    EVIDENCE_CHAIN_RECEIPT_SCHEMA_VERSION, EvidenceChainArtifact, EvidenceSignatureEnvelope,
-    EvidenceTrustSnapshot, EvidenceVerificationIdentity, RuntimeEvidenceAuthority,
-    derive_runtime_evidence_ledger_id,
+    EVIDENCE_CHAIN_RECEIPT_SCHEMA_VERSION, EvidenceChainArtifact, EvidenceChainArtifactRef,
+    EvidenceSignatureEnvelope, EvidenceTrustSnapshot, EvidenceVerificationIdentity,
+    RuntimeEvidenceAuthority, derive_runtime_evidence_ledger_id,
 };
 use frankenengine_engine::execution_orchestrator::{
     ExecutionOrchestrator, ExtensionPackage, FailedExecutionReplayContext, OrchestratorConfig,
@@ -1204,7 +1204,7 @@ struct CompileCommandOutput {
 }
 
 #[derive(Debug, Clone, Serialize)]
-struct RunCommandOutput {
+struct RunCommandOutput<'a> {
     schema_version: String,
     extension_id: String,
     trace_id: String,
@@ -1234,7 +1234,7 @@ struct RunCommandOutput {
     evidence_chain_instance_id: String,
     evidence_ledger_id: String,
     evidence_chain_head: String,
-    evidence_chain_artifact: EvidenceChainArtifact,
+    evidence_chain_artifact: EvidenceChainArtifactRef<'a>,
     #[serde(skip_serializing_if = "Option::is_none")]
     evidence_trust_snapshot_digest: Option<String>,
     // bd-drb55: the sealed post-execution IR4 witness and its content hash.
@@ -1388,7 +1388,7 @@ fn is_zero_u64(value: &u64) -> bool {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct ReplayableRunReport {
+struct ReplayableRunReport<Artifact = EvidenceChainArtifact> {
     schema_version: String,
     extension_id: String,
     trace_id: String,
@@ -1420,7 +1420,7 @@ struct ReplayableRunReport {
     evidence_chain_head: String,
     // Preserve the exact signed entries and receipt. Authentication must not
     // deserialize a lossy decision-only projection of the recorded evidence.
-    evidence_chain_artifact: EvidenceChainArtifact,
+    evidence_chain_artifact: Artifact,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -7349,10 +7349,10 @@ fn execute_run(args: RunArgs) -> Result<i32, String> {
     let trusted_runtime_prepared_key = orchestrator.evidence_prepared_verification_key();
     let evidence_chain_instance_id = orchestrator.evidence_chain_instance_id().to_string();
     let evidence_ledger_id = orchestrator.evidence_ledger_id().to_string();
-    let evidence_chain_artifact = EvidenceChainArtifact::new(
-        result.evidence_entries.clone(),
-        result.evidence_chain_receipt.clone(),
-    );
+    let evidence_chain_artifact = EvidenceChainArtifactRef {
+        entries: &result.evidence_entries,
+        receipt: &result.evidence_chain_receipt,
+    };
     evidence_chain_artifact
         .verify_genesis_with_prepared_key(
             &trusted_runtime_identity,
@@ -7452,6 +7452,9 @@ fn execute_run(args: RunArgs) -> Result<i32, String> {
         _ => None,
     };
 
+    // The certificate is the final consumer of the live orchestrator. Release
+    // its ledger before assembling the signed replay input and JSON report.
+    drop(orchestrator);
     let ir4_witness_hash = result.ir4_witness.content_hash().to_hex();
     let unsigned_execution_content = UnsignedExecutionContent {
         ir4_witness_hash: ir4_witness_hash.clone(),
@@ -8161,7 +8164,7 @@ fn write_certificate_bundle(
 /// Report emitted by `frankenctl agent-sandbox` (bd-fqlfw.8.5): the sandbox
 /// run summary plus the E8 evidence artifacts the agent framework consumes.
 #[derive(Debug, Clone, Serialize)]
-struct AgentSandboxCommandOutput {
+struct AgentSandboxCommandOutput<'a> {
     schema_version: String,
     manifest_schema_version: String,
     report: AgentSandboxReport,
@@ -8176,12 +8179,12 @@ struct AgentSandboxCommandOutput {
     evidence_chain_instance_id: String,
     evidence_ledger_id: String,
     evidence_chain_head: String,
-    evidence_chain_artifact: EvidenceChainArtifact,
+    evidence_chain_artifact: EvidenceChainArtifactRef<'a>,
     #[serde(skip_serializing_if = "Option::is_none")]
     evidence_trust_snapshot_digest: Option<String>,
     /// Signed execution material consumed by `replay run`, without reopening
     /// the sandbox's filesystem root or performing live host effects.
-    replay: ReplayableRunReport,
+    replay: ReplayableRunReport<EvidenceChainArtifactRef<'a>>,
     observability_mode: ObservabilityModeOutput,
 }
 
@@ -8359,10 +8362,10 @@ fn execute_agent_sandbox(args: AgentSandboxArgs) -> Result<i32, String> {
     let trusted_runtime_prepared_key = orchestrator.evidence_prepared_verification_key();
     let evidence_chain_instance_id = orchestrator.evidence_chain_instance_id().to_string();
     let evidence_ledger_id = orchestrator.evidence_ledger_id().to_string();
-    let evidence_chain_artifact = EvidenceChainArtifact::new(
-        result.evidence_entries.clone(),
-        result.evidence_chain_receipt.clone(),
-    );
+    let evidence_chain_artifact = EvidenceChainArtifactRef {
+        entries: &result.evidence_entries,
+        receipt: &result.evidence_chain_receipt,
+    };
     evidence_chain_artifact
         .verify_genesis_with_prepared_key(
             &trusted_runtime_identity,
@@ -8412,6 +8415,7 @@ fn execute_agent_sandbox(args: AgentSandboxArgs) -> Result<i32, String> {
         _ => None,
     };
 
+    drop(orchestrator);
     let ir4_witness_hash = result.ir4_witness.content_hash().to_hex();
     let unsigned_execution_content = UnsignedExecutionContent {
         ir4_witness_hash: ir4_witness_hash.clone(),
@@ -8485,7 +8489,7 @@ fn execute_agent_sandbox(args: AgentSandboxArgs) -> Result<i32, String> {
         evidence_chain_instance_id: evidence_chain_instance_id.clone(),
         evidence_ledger_id: evidence_ledger_id.clone(),
         evidence_chain_head: result.evidence_chain_receipt.head_chain_hash.clone(),
-        evidence_chain_artifact: evidence_chain_artifact.clone(),
+        evidence_chain_artifact,
     };
     let output = AgentSandboxCommandOutput {
         schema_version: AGENT_SANDBOX_COMMAND_SCHEMA_VERSION.to_string(),
@@ -8558,7 +8562,7 @@ fn resolve_run_explain_path(args: &RunArgs) -> Option<PathBuf> {
 fn build_run_explain_bundle(
     args: &RunArgs,
     result: &OrchestratorResult,
-    output: &RunCommandOutput,
+    output: &RunCommandOutput<'_>,
     source_hash: ContentHash,
     output_bytes: &[u8],
 ) -> Result<RuntimeExplainBundle, String> {

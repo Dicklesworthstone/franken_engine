@@ -2131,6 +2131,16 @@ pub struct EvidenceChainArtifact {
     pub receipt: EvidenceChainReceipt,
 }
 
+/// Borrow the exact signed batch for verification and serialization while
+/// the execution result owns it. This has the same wire format as
+/// [`EvidenceChainArtifact`], including every entry and the complete receipt.
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename = "EvidenceChainArtifact")]
+pub struct EvidenceChainArtifactRef<'a> {
+    pub entries: &'a [EvidenceEntry],
+    pub receipt: &'a EvidenceChainReceipt,
+}
+
 impl EvidenceChainArtifact {
     pub fn new(entries: Vec<EvidenceEntry>, receipt: EvidenceChainReceipt) -> Self {
         Self { entries, receipt }
@@ -2182,6 +2192,29 @@ impl EvidenceChainArtifact {
         expected_ledger_id: &str,
         expected_run_id: &str,
     ) -> Result<(), LedgerError> {
+        EvidenceChainArtifactRef {
+            entries: &self.entries,
+            receipt: &self.receipt,
+        }
+        .verify_genesis_with_prepared_key(
+            trusted_identity,
+            prepared_key,
+            expected_ledger_id,
+            expected_run_id,
+        )
+    }
+}
+
+impl EvidenceChainArtifactRef<'_> {
+    /// Verify the borrowed entries and genesis receipt against the supplied
+    /// trust root, including the binding of the prepared key to that identity.
+    pub fn verify_genesis_with_prepared_key(
+        &self,
+        trusted_identity: &EvidenceVerificationIdentity,
+        prepared_key: &PreparedVerificationKey,
+        expected_ledger_id: &str,
+        expected_run_id: &str,
+    ) -> Result<(), LedgerError> {
         trusted_identity.validate()?;
         if prepared_key.raw() != &trusted_identity.verification_key {
             return Err(LedgerError::SchemaValidationFailed {
@@ -2190,7 +2223,7 @@ impl EvidenceChainArtifact {
             });
         }
         self.receipt.verify_exact_batch_inner(
-            &self.entries,
+            self.entries,
             trusted_identity,
             prepared_key,
             ExactBatchExpectation {
@@ -8498,6 +8531,34 @@ mod tests {
         let prep_a = authority_a.prepared_verification_key();
         let prep_b = authority_b.prepared_verification_key();
         assert_eq!(prep_a.raw(), &id_a.verification_key);
+
+        let borrowed = EvidenceChainArtifactRef {
+            entries: std::slice::from_ref(&entry),
+            receipt: &receipt,
+        };
+        assert_eq!(
+            serde_json::to_vec_pretty(&borrowed).expect("borrowed CLI artifact"),
+            serde_json::to_vec_pretty(&artifact).expect("owned CLI artifact"),
+        );
+        let encoded = serde_json::to_vec(&borrowed).expect("borrowed replay artifact");
+        assert_eq!(
+            encoded,
+            serde_json::to_vec(&artifact).expect("owned replay artifact")
+        );
+        assert_eq!(
+            serde_json::from_slice::<EvidenceChainArtifact>(&encoded).expect("read owned"),
+            artifact,
+        );
+        assert!(
+            borrowed
+                .verify_genesis_with_prepared_key(&id_a, &prep_b, "ledger-wave18", "trace-wave18",)
+                .is_err()
+        );
+        assert!(
+            borrowed
+                .verify_genesis_with_prepared_key(&id_a, &prep_a, "ledger-wave18", "different-run",)
+                .is_err()
+        );
 
         artifact
             .verify_genesis(&id_a, "ledger-wave18", "trace-wave18")

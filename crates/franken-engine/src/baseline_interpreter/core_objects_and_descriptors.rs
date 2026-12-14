@@ -10398,6 +10398,37 @@ impl InterpreterCore {
                     self.config.node_builtins.preserve_readable_chunks(),
                 ))
             }
+            "builtin:LiteralMethodReceiver" => {
+                if args.count != 3 {
+                    return Err(InterpreterError::TypeError {
+                        expected: "callee, receiver and literal method tag".to_string(),
+                        got: format!("{} arguments", args.count),
+                    });
+                }
+                // No property access or coercion here. Returning the receiver
+                // via JoinInputs carries the saved method's label to the
+                // native call, including through a staged arguments array.
+                let callee = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
+                let receiver = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
+                let Some(Value::Str(tag)) = self.builtin_arg(args, 2)? else {
+                    return Ok(Value::Undefined);
+                };
+                let matches_intrinsic = match (tag.as_str(), &receiver) {
+                    (Some("builtin:StringPrototypeCharAt"), Value::Str(_)) => {
+                        callee == Value::BuiltinFunction(BuiltinFunction::string_char_at())
+                    }
+                    (Some("builtin:ArrayPrototypeSome"), Value::Object(id)) => {
+                        callee == Value::BuiltinFunction(BuiltinFunction::array_some())
+                            && self.heap.get(id.0 as usize).is_some_and(|o| o.is_array)
+                    }
+                    _ => false,
+                };
+                Ok(if matches_intrinsic {
+                    receiver
+                } else {
+                    Value::Undefined
+                })
+            }
             "builtin:IsConsoleIntrinsic" => {
                 if args.count != 2 {
                     return Err(InterpreterError::TypeError {

@@ -255,6 +255,172 @@ fn console_value_methods_keep_exact_operation_names_in_both_lanes_bd_9vouw_7() {
 }
 
 #[test]
+fn literal_methods_resolve_once_before_arguments_and_preserve_the_receiver() {
+    let string = "builtin:StringPrototypeCharAt";
+    let array = "builtin:ArrayPrototypeSome";
+    for (tag, source, expected, calls) in [
+        (
+            string,
+            r#"String.prototype.charAt=function(v){'use strict';return typeof this+this+v};
+            console.log('ab'.charAt(2));"#,
+            "stringab2",
+            0,
+        ),
+        (
+            array,
+            "Array.prototype.some=function(x){return this[0]+x}; console.log([5].some(3));",
+            "8",
+            0,
+        ),
+        (
+            string,
+            r#"let r=''; Object.defineProperty(String.prototype,'charAt',{
+            get(){r+='G';return function(x){r+='C';return this[1]+x}}});
+            let x='ab'.charAt((r+='A',9));console.log(r,x);"#,
+            "GAC b9",
+            0,
+        ),
+        (
+            array,
+            r#"let r=''; Object.defineProperty(Array.prototype,'some',{
+            get(){r+='G';return function(a,b){r+='C';return this[0]+a+b}}});
+            let x=[(r+='B',7)].some((r+='A',2),3); console.log(r,x);"#,
+            "BGAC 12",
+            0,
+        ),
+        (
+            string,
+            r#"let r='';String.prototype.charAt=function(x,y){'use strict';return this+x+y+arguments.length};
+            function* a(){r+='G';yield 1;r+='A';yield 7;}console.log('ab'.charAt(...a()),r);"#,
+            "ab172 GA",
+            0,
+        ),
+        (
+            array,
+            r#"let n=0;Array.prototype.some=function(a,b){return this[1]+a+b+arguments.length};
+            function* a(){n++;yield 2;yield 3;}console.log([1,4].some(...a()),n);"#,
+            "11 1",
+            0,
+        ),
+        (
+            string,
+            r#"delete String.prototype.charAt;let s=0;try{'a'.charAt(++s)}
+            catch(e){if(e instanceof TypeError)s+=10}console.log(s);"#,
+            "11",
+            0,
+        ),
+        (
+            array,
+            r#"delete Array.prototype.some;let s=0;try{[2].some((s++,x=>x))}
+            catch(e){if(e instanceof TypeError)s+=10}console.log(s);"#,
+            "11",
+            0,
+        ),
+        (
+            string,
+            "console.log(''.charAt(0)==='', 'ab'.charAt(...[1]));",
+            "true b",
+            2,
+        ),
+        (
+            array,
+            "console.log([5,6].some(...[(x)=>x===6]));",
+            "true",
+            1,
+        ),
+        (
+            string,
+            r#"function* f(){String.prototype.charAt=()=>7;yield 1}
+            console.log('ab'.charAt(...f()),'ab'.charAt(0));"#,
+            "b 7",
+            1,
+        ),
+        (
+            array,
+            r#"let n=0;function* f(){Array.prototype.some=()=>7;yield x=>{n++;return x===2}}
+            console.log([1,2].some(...f()),[1].some(x=>true),n);"#,
+            "true 7 2",
+            1,
+        ),
+        (
+            string,
+            r#"let x=0;Object.defineProperty(String.prototype,'charAt',{get(){throw 3}});
+            try{'ab'.charAt(++x)}catch(e){x+=e}console.log(x);"#,
+            "3",
+            0,
+        ),
+        (
+            array,
+            r#"let x=0;Object.defineProperty(Array.prototype,'some',{get(){throw 3}});
+            try{[0].some(++x)}catch(e){x+=e}console.log(x);"#,
+            "3",
+            0,
+        ),
+    ] {
+        let module = lower(source);
+        for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+            let result = execute(&module, lane, None, None).result.unwrap().result;
+            assert_eq!(result.console_output.len(), 1, "{lane:?}: {source}");
+            assert_eq!(
+                result.console_output[0].message, expected,
+                "{lane:?}: {source}"
+            );
+            assert_eq!(
+                result
+                    .hostcall_decisions
+                    .iter()
+                    .filter(|d| d.capability.0 == tag && d.allowed)
+                    .count(),
+                calls,
+                "{lane:?}: {source}"
+            );
+            assert!(
+                result
+                    .hostcall_decisions
+                    .iter()
+                    .all(|d| d.capability.0 != "builtin:LiteralMethodReceiver")
+            );
+        }
+    }
+}
+
+#[test]
+fn literal_methods_keep_exact_native_authority_and_guardplane_denials() {
+    for (tag, source) in [
+        ("builtin:StringPrototypeCharAt", "'ab'.charAt(1);"),
+        ("builtin:ArrayPrototypeSome", "[1].some(x=>x);"),
+    ] {
+        let module = lower(source);
+        assert!(
+            module
+                .required_capabilities
+                .iter()
+                .any(|cap| cap.0 == "builtin")
+        );
+        for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+            let denied = execute(&module, lane, Some(RuntimeCapability::Builtin), None);
+            assert!(
+                matches!(denied.result,
+                    Err(InterpreterError::CapabilityDenied { ref capability }) if capability == tag
+                ),
+                "{lane:?}: {source}"
+            );
+            assert!(matches!(
+                only_decision(&denied.adapter, tag).operation,
+                GuardplaneOperation::Hostcall { allowed: false, .. }
+            ));
+            let stopped = execute(&module, lane, None, Some(tag));
+            let decision = only_decision(&stopped.adapter, tag);
+            assert_ne!(decision.action, HookAction::Allow);
+            assert_eq!(
+                stopped.result.unwrap().result.requested_hook_action,
+                Some(decision.action)
+            );
+        }
+    }
+}
+
+#[test]
 fn bare_timer_calls_observe_getters_deletion_and_argument_side_effects() {
     let cases = [
         (

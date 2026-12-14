@@ -11676,11 +11676,14 @@ pub(super) fn hostcall_exception_is_operand_derived(
 ) -> bool {
     let all_inputs_are_closed = || inputs.iter().all(|value| value.shape.is_closed());
 
-    // The console guard reads only internal callable identity and a primitive
-    // tag. It cannot invoke guest hooks, even when its callee is an object.
+    // Method guards read only internal callable identity and a primitive
+    // tag. They cannot invoke guest hooks, even for an object callee.
     // The ordinary JoinInputs contract still preserves every input label.
     if capability == "builtin:IsConsoleIntrinsic" {
         return inputs.len() == 2;
+    }
+    if capability == "builtin:LiteralMethodReceiver" {
+        return inputs.len() == 3;
     }
     if crate::capability::constructor_guard_name(capability).is_some() {
         return inputs.len() == 1;
@@ -12113,6 +12116,7 @@ fn hostcall_mutation_kind(capability: &str) -> HostcallMutationKind {
             capability,
             "builtin:ObjectKeys"
                 | "builtin:IsConsoleIntrinsic"
+                | "builtin:LiteralMethodReceiver"
                 | "builtin:StreamPreserveChunks"
                 | "builtin:BufferIsBuffer"
                 | "builtin:ArrayIsArrayFunction"
@@ -16812,6 +16816,7 @@ pub(crate) fn sink_clearance_from_capability(capability: &str) -> Label {
             capability,
             "builtin:ToPropertyKey"
                 | "builtin:IsConsoleIntrinsic"
+                | "builtin:LiteralMethodReceiver"
                 | "builtin:ReflectGet"
                 | "builtin:ReflectSet"
                 | "builtin:ReflectDefineProperty"

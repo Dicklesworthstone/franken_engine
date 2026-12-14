@@ -17595,9 +17595,53 @@ fn check_global_object_assignment_pattern(
     Ok(())
 }
 
+/// Append each expression to the array already on the stack. A staged
+/// argument list can start with a receiver, while an array literal starts
+/// empty. Neither form needs to copy the syntax tree or replay an iterator.
+fn lower_incremental_array_elements_to_ir1<'a>(
+    elements: impl Iterator<Item = Option<&'a Expression>>,
+    ctx: ExpressionLowerCtx<'_>,
+) -> Result<(), LoweringPipelineError> {
+    let ExpressionLowerCtx {
+        ops,
+        bindings,
+        binding_lookup,
+        binding_index,
+        root_scope_id,
+        label_counter,
+        span_table,
+    } = ctx;
+    for element in elements {
+        let (expr, append) = match element {
+            Some(Expression::SpreadElement(inner)) => (inner.as_ref(), Ir1Op::SpreadIntoArray),
+            Some(expr) => (expr, Ir1Op::ArrayPush),
+            None => {
+                ops.push(Ir1Op::LoadLiteral {
+                    value: Ir1Literal::Undefined,
+                });
+                ops.push(Ir1Op::ArrayPush);
+                continue;
+            }
+        };
+        lower_expression_to_ir1(
+            expr,
+            ops,
+            bindings,
+            binding_lookup,
+            binding_index,
+            root_scope_id,
+            label_counter,
+            span_table,
+        )?;
+        ops.push(append);
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 enum GuardedCallee<'a> {
     ConsoleMethod(&'a Expression),
+    LiteralMethod(&'a Expression),
     Conversion(&'a str),
     Constructor(&'a str),
 }
@@ -17629,13 +17673,23 @@ fn lower_guarded_call_to_ir1(
             property,
             computed,
             ..
+        })
+        | GuardedCallee::LiteralMethod(Expression::Member {
+            object,
+            property,
+            computed,
+            ..
         }) => {
             let receiver = alloc_internal_binding(
                 bindings,
                 binding_lookup,
                 binding_index,
                 root_scope_id,
-                "console_receiver",
+                if matches!(callee, GuardedCallee::LiteralMethod(_)) {
+                    "literal_receiver"
+                } else {
+                    "console_receiver"
+                },
             )?;
             lower_expression_to_ir1(
                 object,
@@ -17664,9 +17718,9 @@ fn lower_guarded_call_to_ir1(
             ops.push(Ir1Op::GetProperty { key });
             Some(receiver)
         }
-        GuardedCallee::ConsoleMethod(_) => {
+        GuardedCallee::ConsoleMethod(_) | GuardedCallee::LiteralMethod(_) => {
             return Err(LoweringPipelineError::InvariantViolation {
-                detail: "console intrinsic guard requires a member reference",
+                detail: "method intrinsic guard requires a member reference",
             });
         }
         GuardedCallee::Conversion(name) | GuardedCallee::Constructor(name) => {
@@ -17682,7 +17736,7 @@ fn lower_guarded_call_to_ir1(
         binding_lookup,
         binding_index,
         root_scope_id,
-        if receiver_binding.is_some() {
+        if matches!(callee, GuardedCallee::ConsoleMethod(_)) {
             "console_callee"
         } else {
             "native_callee"
@@ -17693,7 +17747,7 @@ fn lower_guarded_call_to_ir1(
         binding_lookup,
         binding_index,
         root_scope_id,
-        if receiver_binding.is_some() {
+        if matches!(callee, GuardedCallee::ConsoleMethod(_)) {
             "console_result"
         } else {
             "native_result"
@@ -17705,28 +17759,79 @@ fn lower_guarded_call_to_ir1(
     });
     ops.push(Ir1Op::Discard);
 
+    // Both literal receivers are non-nullish, including the empty string.
+    // Undefined therefore denotes a miss without testing truthiness or
+    // coercing a guest object. Capture before evaluating any argument.
+    let native_receiver =
+        if let (GuardedCallee::LiteralMethod(_), Some(receiver)) = (callee, receiver_binding) {
+            let binding = alloc_internal_binding(
+                bindings,
+                binding_lookup,
+                binding_index,
+                root_scope_id,
+                "native_receiver",
+            )?;
+            ops.push(Ir1Op::LoadBinding {
+                binding_id: callee_binding,
+            });
+            ops.push(Ir1Op::LoadBinding {
+                binding_id: receiver,
+            });
+            ops.push(Ir1Op::LoadLiteral {
+                value: Ir1Literal::String(capability.into()),
+            });
+            ops.push(Ir1Op::HostCall {
+                capability: "builtin:LiteralMethodReceiver".to_string(),
+                arg_count: 3,
+            });
+            ops.push(Ir1Op::StoreBinding {
+                binding_id: binding,
+            });
+            ops.push(Ir1Op::Discard);
+            Some(binding)
+        } else {
+            None
+        };
+
     // Wide and spread bare calls use ReflectApply or ReflectConstruct in the
-    // caller. A spread console call retains the explicit sink in its IR.
+    // caller. Staged method calls retain the explicit native sink in IR.
     let spread = receiver_binding.is_some() && stages_argument_array(arguments);
     let mut argument_bindings = Vec::with_capacity(if spread { 1 } else { arguments.len() });
     if spread {
-        let array = Expression::ArrayLiteral(arguments.iter().cloned().map(Some).collect());
-        lower_expression_to_ir1(
-            &array,
-            ops,
-            bindings,
-            binding_lookup,
-            binding_index,
-            root_scope_id,
-            label_counter,
-            span_table,
+        // A native prototype HostCall takes the receiver in slot zero.
+        // ReflectApply takes it separately. Choose the prefix once, then
+        // consume each guest argument and iterator exactly once on both arms.
+        ops.push(Ir1Op::NewArray { count: 0 });
+        if let Some(binding_id) = native_receiver {
+            let skip = alloc_label(label_counter);
+            ops.push(Ir1Op::LoadBinding { binding_id });
+            ops.push(Ir1Op::JumpIfNullish { label_id: skip });
+            ops.push(Ir1Op::LoadBinding { binding_id });
+            ops.push(Ir1Op::ArrayPush);
+            ops.push(Ir1Op::Label { id: skip });
+        }
+        lower_incremental_array_elements_to_ir1(
+            arguments.iter().map(Some),
+            ExpressionLowerCtx {
+                ops,
+                bindings,
+                binding_lookup,
+                binding_index,
+                root_scope_id,
+                label_counter,
+                span_table,
+            },
         )?;
         let binding = alloc_internal_binding(
             bindings,
             binding_lookup,
             binding_index,
             root_scope_id,
-            "console_arguments",
+            if native_receiver.is_some() {
+                "literal_arguments"
+            } else {
+                "console_arguments"
+            },
         )?;
         ops.push(Ir1Op::StoreBinding {
             binding_id: binding,
@@ -17750,7 +17855,7 @@ fn lower_guarded_call_to_ir1(
                 binding_lookup,
                 binding_index,
                 root_scope_id,
-                if receiver_binding.is_some() {
+                if matches!(callee, GuardedCallee::ConsoleMethod(_)) {
                     "console_argument"
                 } else {
                     "native_argument"
@@ -17766,11 +17871,20 @@ fn lower_guarded_call_to_ir1(
 
     let guest_label = alloc_label(label_counter);
     let end_label = alloc_label(label_counter);
-    ops.push(Ir1Op::LoadBinding {
-        binding_id: callee_binding,
-    });
     match callee {
+        GuardedCallee::LiteralMethod(_) => {
+            let binding_id = native_receiver.ok_or(LoweringPipelineError::InvariantViolation {
+                detail: "missing literal method receiver",
+            })?;
+            ops.push(Ir1Op::LoadBinding { binding_id });
+            ops.push(Ir1Op::JumpIfNullish {
+                label_id: guest_label,
+            });
+        }
         GuardedCallee::ConsoleMethod(_) => {
+            ops.push(Ir1Op::LoadBinding {
+                binding_id: callee_binding,
+            });
             ops.push(Ir1Op::LoadLiteral {
                 value: Ir1Literal::String(capability.into()),
             });
@@ -17778,22 +17892,30 @@ fn lower_guarded_call_to_ir1(
                 capability: "builtin:IsConsoleIntrinsic".to_string(),
                 arg_count: 2,
             });
+            ops.push(Ir1Op::JumpIfFalsyConsume {
+                label_id: guest_label,
+            });
         }
         GuardedCallee::Conversion(name) | GuardedCallee::Constructor(name) => {
+            ops.push(Ir1Op::LoadBinding {
+                binding_id: callee_binding,
+            });
             ops.push(Ir1Op::HostCall {
                 capability: format!("{}{name}", crate::capability::CONSTRUCTOR_GUARD_PREFIX),
                 arg_count: 1,
             });
+            ops.push(Ir1Op::JumpIfFalsyConsume {
+                label_id: guest_label,
+            });
         }
     }
-    ops.push(Ir1Op::JumpIfFalsyConsume {
-        label_id: guest_label,
-    });
 
     if spread {
         ops.push(Ir1Op::LoadLiteral {
             value: Ir1Literal::String(capability.into()),
         });
+    } else if let Some(binding_id) = native_receiver {
+        ops.push(Ir1Op::LoadBinding { binding_id });
     }
     for binding in &argument_bindings {
         ops.push(Ir1Op::LoadBinding {
@@ -17806,7 +17928,11 @@ fn lower_guarded_call_to_ir1(
         } else {
             capability.to_string()
         },
-        arg_count: if spread { 2 } else { arg_count },
+        arg_count: if spread {
+            2
+        } else {
+            arg_count + u32::from(native_receiver.is_some())
+        },
     });
     ops.push(Ir1Op::StoreBinding {
         binding_id: result_binding,
@@ -17835,7 +17961,9 @@ fn lower_guarded_call_to_ir1(
         });
     } else {
         ops.push(match callee {
-            GuardedCallee::ConsoleMethod(_) => Ir1Op::CallMethod { arg_count },
+            GuardedCallee::ConsoleMethod(_) | GuardedCallee::LiteralMethod(_) => {
+                Ir1Op::CallMethod { arg_count }
+            }
             GuardedCallee::Conversion(_) => Ir1Op::Call { arg_count },
             GuardedCallee::Constructor(_) => Ir1Op::Construct { arg_count },
         });
@@ -18476,7 +18604,7 @@ fn try_lower_optional_chain_to_ir1(
     Ok(true)
 }
 
-struct PostfixChainLowerCtx<'a> {
+struct ExpressionLowerCtx<'a> {
     ops: &'a mut Vec<Ir1Op>,
     bindings: &'a mut LoweringBindings,
     binding_lookup: &'a mut BTreeMap<String, BindingId>,
@@ -18495,9 +18623,9 @@ struct PostfixChainLowerCtx<'a> {
 #[inline(never)]
 fn try_lower_postfix_chain_to_ir1(
     expression: &Expression,
-    ctx: &mut PostfixChainLowerCtx<'_>,
+    ctx: &mut ExpressionLowerCtx<'_>,
 ) -> Result<bool, LoweringPipelineError> {
-    let PostfixChainLowerCtx {
+    let ExpressionLowerCtx {
         ops,
         bindings,
         binding_lookup,
@@ -19039,7 +19167,7 @@ fn lower_expression_to_ir1(
             )?
             || try_lower_postfix_chain_to_ir1(
                 expression,
-                &mut PostfixChainLowerCtx {
+                &mut ExpressionLowerCtx {
                     ops,
                     bindings,
                     binding_lookup,
@@ -20801,6 +20929,22 @@ fn lower_expression_to_ir1_inner(
                     span_table,
                 );
             }
+            if let Some(capability) = string_literal_builtin_call_capability(callee)
+                .or_else(|| array_literal_builtin_call_capability(callee))
+            {
+                return lower_guarded_call_to_ir1(
+                    GuardedCallee::LiteralMethod(callee),
+                    capability,
+                    arguments,
+                    ops,
+                    bindings,
+                    binding_lookup,
+                    binding_index,
+                    root_scope_id,
+                    label_counter,
+                    span_table,
+                );
+            }
             // bd-9vouw.366: read the live property before the argument list.
             // A replaced method, getter, or saved native alias must retain
             // the same behavior as an ordinary JavaScript member reference.
@@ -21115,46 +21259,6 @@ fn lower_expression_to_ir1_inner(
                     lower_spread_apply_hostcall_to_ir1(
                         capability,
                         &[Expression::UndefinedLiteral],
-                        arguments,
-                        ops,
-                        bindings,
-                        binding_lookup,
-                        binding_index,
-                        root_scope_id,
-                        label_counter,
-                        span_table,
-                    )?;
-                    return Ok(());
-                }
-                if let Some(capability) = string_literal_builtin_call_capability(callee) {
-                    let Expression::Member { object, .. } = callee.as_ref() else {
-                        return Err(LoweringPipelineError::InvariantViolation {
-                            detail: "string literal builtin capability without member callee",
-                        });
-                    };
-                    lower_spread_apply_hostcall_to_ir1(
-                        capability,
-                        &[object.as_ref().clone()],
-                        arguments,
-                        ops,
-                        bindings,
-                        binding_lookup,
-                        binding_index,
-                        root_scope_id,
-                        label_counter,
-                        span_table,
-                    )?;
-                    return Ok(());
-                }
-                if let Some(capability) = array_literal_builtin_call_capability(callee) {
-                    let Expression::Member { object, .. } = callee.as_ref() else {
-                        return Err(LoweringPipelineError::InvariantViolation {
-                            detail: "array literal builtin capability without member callee",
-                        });
-                    };
-                    lower_spread_apply_hostcall_to_ir1(
-                        capability,
-                        &[object.as_ref().clone()],
                         arguments,
                         ops,
                         bindings,
@@ -21945,47 +22049,6 @@ fn lower_expression_to_ir1_inner(
                     span_table,
                 );
             }
-            if let Some(capability) = string_literal_builtin_call_capability(callee) {
-                let arg_count = arguments.len().saturating_add(1);
-                if arg_count > u32::MAX as usize {
-                    return Err(LoweringPipelineError::TooManyArguments {
-                        count: arg_count,
-                        max: u32::MAX as usize,
-                    });
-                }
-                let Expression::Member { object, .. } = callee.as_ref() else {
-                    return Err(LoweringPipelineError::InvariantViolation {
-                        detail: "string literal builtin capability without member callee",
-                    });
-                };
-                lower_expression_to_ir1(
-                    object,
-                    ops,
-                    bindings,
-                    binding_lookup,
-                    binding_index,
-                    root_scope_id,
-                    label_counter,
-                    span_table,
-                )?;
-                for arg in arguments {
-                    lower_expression_to_ir1(
-                        arg,
-                        ops,
-                        bindings,
-                        binding_lookup,
-                        binding_index,
-                        root_scope_id,
-                        label_counter,
-                        span_table,
-                    )?;
-                }
-                ops.push(Ir1Op::HostCall {
-                    capability: capability.to_string(),
-                    arg_count: arg_count as u32,
-                });
-                return Ok(());
-            }
             if let Expression::Identifier(name) = callee.as_ref()
                 && name == "require"
                 && !has_source_lexical_binding(binding_lookup, name)
@@ -22066,47 +22129,6 @@ fn lower_expression_to_ir1_inner(
                 }
                 ops.push(Ir1Op::HostCall {
                     capability: "hostcall.invoke".to_string(),
-                    arg_count: arg_count as u32,
-                });
-                return Ok(());
-            }
-            if let Some(capability) = array_literal_builtin_call_capability(callee) {
-                let arg_count = arguments.len().saturating_add(1);
-                if arg_count > u32::MAX as usize {
-                    return Err(LoweringPipelineError::TooManyArguments {
-                        count: arg_count,
-                        max: u32::MAX as usize,
-                    });
-                }
-                let Expression::Member { object, .. } = callee.as_ref() else {
-                    return Err(LoweringPipelineError::InvariantViolation {
-                        detail: "array literal builtin capability without member callee",
-                    });
-                };
-                lower_expression_to_ir1(
-                    object,
-                    ops,
-                    bindings,
-                    binding_lookup,
-                    binding_index,
-                    root_scope_id,
-                    label_counter,
-                    span_table,
-                )?;
-                for arg in arguments {
-                    lower_expression_to_ir1(
-                        arg,
-                        ops,
-                        bindings,
-                        binding_lookup,
-                        binding_index,
-                        root_scope_id,
-                        label_counter,
-                        span_table,
-                    )?;
-                }
-                ops.push(Ir1Op::HostCall {
-                    capability: capability.to_string(),
                     arg_count: arg_count as u32,
                 });
                 return Ok(());
@@ -22982,45 +23004,18 @@ fn lower_expression_to_ir1_inner(
                 // 1. Create empty array
                 // 2. For each element: ArrayPush or SpreadIntoArray
                 ops.push(Ir1Op::NewArray { count: 0 });
-                for elem in elements {
-                    match elem {
-                        Some(Expression::SpreadElement(inner)) => {
-                            // Lower the iterable
-                            lower_expression_to_ir1(
-                                inner,
-                                ops,
-                                bindings,
-                                binding_lookup,
-                                binding_index,
-                                root_scope_id,
-                                label_counter,
-                                span_table,
-                            )?;
-                            ops.push(Ir1Op::SpreadIntoArray);
-                        }
-                        Some(expr) => {
-                            // Lower normal element
-                            lower_expression_to_ir1(
-                                expr,
-                                ops,
-                                bindings,
-                                binding_lookup,
-                                binding_index,
-                                root_scope_id,
-                                label_counter,
-                                span_table,
-                            )?;
-                            ops.push(Ir1Op::ArrayPush);
-                        }
-                        None => {
-                            // Hole - push undefined
-                            ops.push(Ir1Op::LoadLiteral {
-                                value: Ir1Literal::Undefined,
-                            });
-                            ops.push(Ir1Op::ArrayPush);
-                        }
-                    }
-                }
+                lower_incremental_array_elements_to_ir1(
+                    elements.iter().map(Option::as_ref),
+                    ExpressionLowerCtx {
+                        ops,
+                        bindings,
+                        binding_lookup,
+                        binding_index,
+                        root_scope_id,
+                        label_counter,
+                        span_table,
+                    },
+                )?;
             } else {
                 // No spreads - use original efficient batch approach
                 for elem in elements {

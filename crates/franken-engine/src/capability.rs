@@ -346,6 +346,9 @@ pub fn is_language_operation_tag(tag: &str) -> bool {
                 // Pure identity metadata; invoking the console function still
                 // requires Console authority at the actual call boundary.
                 | "builtin:IsConsoleIntrinsic"
+                // Return the receiver only for an exact saved literal method.
+                // Its invocation still checks the original HostCall tag.
+                | "builtin:LiteralMethodReceiver"
                 | "builtin:DestructureIteratorInit"
                 | "builtin:DestructureIteratorNext"
                 | "builtin:DestructureIteratorElide"

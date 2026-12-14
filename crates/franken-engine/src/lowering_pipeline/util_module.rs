@@ -191,6 +191,8 @@ pub(super) fn intrinsic_capability(name: &str) -> Option<&'static str> {
         "%StreamNextTick" => Some("builtin:ProcessNextTick"),
         "%StreamPreserveChunks" => Some("builtin:StreamPreserveChunks"),
         "%QuerystringModule" => Some("builtin:QuerystringModule"),
+        "%CoreNamespace" => Some("builtin:CoreNamespace"),
+        "%CoreFacade" => Some("builtin:CoreFacade"),
         "%NativeEventsModule" => Some("builtin:NativeEventsModule"),
         "%NativeStringDecoderModule" => Some("builtin:NativeStringDecoderModule"),
         "%NativeBufferPlatform" => Some("builtin:OsPlatform"),

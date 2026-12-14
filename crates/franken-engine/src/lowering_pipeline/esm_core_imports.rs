@@ -1,17 +1,14 @@
 //! ES module imports of Node core modules (bd-9vouw.181).
 //!
-//! The engine has no runtime module object for a Node core module. Lowering
-//! recognizes the call forms of `require('<module>')` aliases instead (path,
-//! os, url, querystring, util, zlib, crypto, timers, events), and an `import`
-//! of one of those modules reached none of them: the import loaded nothing at
-//! run time, and its opaque result was TopSecret, so nothing it produced
-//! could be printed. When the module does not bind `require` itself, this
-//! rewrite turns each such import into what Node's interop gives it, first in
-//! the program, since imports run before the module body:
+//! Standalone programs can use the engine's built-in facades without loading
+//! an external module. Import declarations run before the module body. Each
+//! default binding reads the CommonJS value, while a namespace captures the
+//! provider's named exports and retains the CommonJS value under `default`.
+//! Captured graphs keep their own resolver, link and authorization path.
 //!
 //! ```text
 //! import path from 'node:path'          -> const path = require('node:path');
-//! import * as path from 'node:path'     -> const path = require('node:path');
+//! import * as p from 'node:path'        -> const p = %CoreNamespace('path', require('node:path/posix'));
 //! import { join, sep as s } from 'path' -> const { join } = require('path');
 //!                                          const { sep: s } = require('path');
 //! import 'node:path'                    -> (nothing; a builtin has no side effect)
@@ -22,15 +19,13 @@
 //!                                          names becomes %core_import_0.createHash
 //! export { default as p } from 'path'   -> const %core_reexport_0 = require('node:path/posix');
 //!                                          export { %core_reexport_0 as p };
-//! export * as ns from 'node:path'       -> const %core_reexport_1 = require('node:path/posix');
+//! export * as ns from 'node:path'       -> const %core_reexport_1 = %CoreNamespace('path', require('node:path/posix'));
 //!                                          export { %core_reexport_1 as ns };
 //! ```
 //!
 //! A re-export (bd-9vouw.221) is the import of each name under a hidden
 //! local, exported by a local clause, so it lowers like `import { name as
-//! hidden } from '<module>'; export { hidden as exported };`. Left as it
-//! was, it loaded the module at run time, which no facade serves, and made
-//! the whole module TopSecret.
+//! hidden } from '<module>'; export { hidden as exported };`.
 //!
 //! The last form is for the modules whose facade recognizes member calls on
 //! an alias but no destructured binding (crypto, os, querystring,
@@ -337,13 +332,13 @@ pub(super) fn rewrite_core_module_imports_with_fs(
     }) {
         return None;
     }
-    let aliased_modules =
-        default_or_namespace_imported_modules(&tree.body, include_fs, &referenced);
+    let (aliased_modules, namespaces) = imported_modules(&tree.body, include_fs, &referenced);
     let direct_call_only = direct_call_only_locals(&tree.body, &referenced);
     let mut rewrite = Rewrite {
         referenced,
         exported,
         aliased_modules,
+        namespaces,
         direct_call_only,
         declarations: Vec::new(),
         renames: BTreeMap::new(),
@@ -416,17 +411,26 @@ fn referenced_names(statements: &[Statement]) -> (BTreeSet<String>, BTreeSet<Str
     (referenced, exported)
 }
 
-fn default_or_namespace_imported_modules(
+fn imported_modules(
     statements: &[Statement],
     include_fs: bool,
     referenced: &BTreeSet<String>,
-) -> BTreeSet<String> {
+) -> (BTreeSet<String>, BTreeSet<String>) {
     let mut modules = BTreeSet::new();
+    let mut namespaces = BTreeSet::new();
     for statement in statements {
         if let (Statement::Import(import), Some(module)) = (
             statement,
             rewritten_module(statement, include_fs, Some(referenced)),
         ) {
+            if let ImportClause::Namespace { local }
+            | ImportClause::DefaultAndNamespace {
+                namespace: local, ..
+            } = &import.clause
+                && referenced.contains(local)
+            {
+                namespaces.insert(module.to_string());
+            }
             match &import.clause {
                 ImportClause::Default { .. }
                 | ImportClause::Namespace { .. }
@@ -443,9 +447,14 @@ fn default_or_namespace_imported_modules(
                 }
                 _ => {}
             }
+        } else if let Some((_, clause, module)) = reexported_module(statement, include_fs)
+            && clause.canonical_head().starts_with("* as ")
+        {
+            modules.insert(module.to_string());
+            namespaces.insert(module.to_string());
         }
     }
-    modules
+    (modules, namespaces)
 }
 
 fn direct_call_only_locals(
@@ -542,6 +551,7 @@ struct Rewrite {
     referenced: BTreeSet<String>,
     exported: BTreeSet<String>,
     aliased_modules: BTreeSet<String>,
+    namespaces: BTreeSet<String>,
     direct_call_only: BTreeSet<String>,
     declarations: Vec<Statement>,
     /// A named import of a member module: local -> (alias, export name).
@@ -616,9 +626,10 @@ impl Rewrite {
     fn import(&mut self, import: &ImportDeclaration, module: &str) {
         match &import.clause {
             ImportClause::SideEffect => {}
-            ImportClause::Default { local } | ImportClause::Namespace { local } => {
+            ImportClause::Default { local } => {
                 self.alias(import, module, local);
             }
+            ImportClause::Namespace { local } => self.namespace(import, module, local),
             ImportClause::Named { specifiers } => self.named(import, module, specifiers),
             ImportClause::DefaultAndNamed {
                 default,
@@ -629,30 +640,67 @@ impl Rewrite {
             }
             ImportClause::DefaultAndNamespace { default, namespace } => {
                 self.alias(import, module, default);
-                self.alias(import, module, namespace);
+                self.namespace(import, module, namespace);
             }
         }
     }
 
-    /// `const <local> = require(<source>);` when the program names `local`.
     /// A path module alias requires `node:path/posix`, which the path module
     /// object (path_module.rs) always serves: the path facade confirms only
     /// an alias used outside functions, and an imported `path` is usually
     /// used inside them. On POSIX `path.posix` is `path` itself.
+    fn provider(&self, import: &ImportDeclaration, module: &str) -> Expression {
+        // These facades recognize individual calls, but cannot supply an
+        // escaping require() value. Use the existing realm objects whenever
+        // the program needs the provider as a whole.
+        if self.namespaces.contains(module)
+            && matches!(module, "crypto" | "os" | "perf_hooks" | "url")
+        {
+            return Expression::Call {
+                callee: Box::new(Expression::Identifier("%CoreFacade".into())),
+                arguments: vec![Expression::StringLiteral(module.into())],
+                span: Some(import.span),
+                diagnostic_site: Default::default(),
+            };
+        }
+        let source = if module == "path" {
+            "node:path/posix".into()
+        } else {
+            import.source.clone()
+        };
+        require_call(import, Expression::StringLiteral(source))
+    }
+
     fn alias(&mut self, import: &ImportDeclaration, module: &str, local: &str) {
         if !self.referenced.contains(local) {
             return;
         }
-        let pattern = BindingPattern::Identifier(local.to_string());
-        self.declarations.push(if module == "path" {
-            declaration(
-                import,
-                pattern,
-                require_call(import, Expression::StringLiteral("node:path/posix".into())),
-            )
-        } else {
-            require_declaration(import, pattern)
-        });
+        self.declarations.push(declaration(
+            import,
+            BindingPattern::Identifier(local.to_string()),
+            self.provider(import, module),
+        ));
+    }
+
+    fn namespace(&mut self, import: &ImportDeclaration, module: &str, local: &str) {
+        if !self.referenced.contains(local) {
+            return;
+        }
+        // Keep the request independent of the provider. On POSIX, path and
+        // path/posix share their default object but have distinct namespaces.
+        self.declarations.push(declaration(
+            import,
+            BindingPattern::Identifier(local.to_string()),
+            Expression::Call {
+                callee: Box::new(Expression::Identifier("%CoreNamespace".into())),
+                arguments: vec![
+                    Expression::StringLiteral(module.into()),
+                    self.provider(import, module),
+                ],
+                span: Some(import.span),
+                diagnostic_site: Default::default(),
+            },
+        ));
     }
 
     fn named(&mut self, import: &ImportDeclaration, module: &str, specifiers: &[ImportSpecifier]) {
@@ -664,6 +712,25 @@ impl Rewrite {
             }
             if name == "default" {
                 self.alias(import, module, local);
+            } else if self.namespaces.contains(module)
+                && matches!(
+                    module,
+                    "crypto" | "os" | "perf_hooks" | "url" | "querystring"
+                )
+            {
+                // Snapshot the binding just as the namespace does. A later
+                // assignment to the default object's property must not
+                // redirect an imported function.
+                self.declarations.push(declaration(
+                    import,
+                    BindingPattern::Identifier(local.clone()),
+                    Expression::Member {
+                        object: Box::new(self.provider(import, module)),
+                        property: Box::new(Expression::StringLiteral(name.as_str().into())),
+                        computed: true,
+                        span: Some(import.span),
+                    },
+                ));
             } else if is_global_export(module, name) {
                 if local != name {
                     self.declarations.push(declaration(

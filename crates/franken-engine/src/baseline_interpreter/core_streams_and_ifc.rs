@@ -7,6 +7,11 @@ const STREAM_FACTORY_KEY: &str = "\0franken-engine/native-stream";
 const STREAM_DUPLEX_PROTOTYPE: &str = "\0franken-engine/stream-duplex-prototype";
 const NET_SOCKET_PROTOTYPE: &str = "\0franken-engine/native-net/prototype/builtin:NetSocket";
 
+enum NamespaceSource<'a> {
+    Authorized(Option<&'a Label>),
+    Inline,
+}
+
 // One immutable borrow covers the complete dispatch, including its compact
 // instruction blocks. The first non-public condition needs a graph digest.
 // A reentrant dispatch gets a different cell, even at the same source path.
@@ -16797,7 +16802,55 @@ impl InterpreterCore {
         value: Value,
         import_bound: Option<&Label>,
     ) -> Result<Value, InterpreterError> {
-        let specifier = Self::native_builtin_namespace_specifier(native);
+        self.materialize_native_namespace(
+            module,
+            request_specifier,
+            native,
+            value,
+            NamespaceSource::Authorized(import_bound),
+        )
+    }
+
+    /// Project the provided facade only. Even a hand-built HostCall cannot
+    /// load a module or install its argument in the authenticated ESM cache.
+    pub(super) fn inline_core_namespace(
+        &mut self,
+        module: &Ir3Module,
+        args: RegRange,
+    ) -> Result<Value, InterpreterError> {
+        let invalid = || InterpreterError::TypeError {
+            expected: "a built-in specifier and its CommonJS value".into(),
+            got: "invalid inline namespace arguments".into(),
+        };
+        if args.count != 2 {
+            return Err(invalid());
+        }
+        let end = args.start.checked_add(2).ok_or_else(invalid)?;
+        let Value::Str(name) = self.read_reg(args.start)? else {
+            return Err(invalid());
+        };
+        let request = name.as_str().ok_or_else(invalid)?;
+        let native = NativeBuiltinModule::from_specifier(request).ok_or_else(invalid)?;
+        let value = self.read_reg(end - 1)?;
+        let observation = self.begin_property_observation(args.start..end)?;
+        let result = self.materialize_native_namespace(
+            module,
+            request,
+            native,
+            value,
+            NamespaceSource::Inline,
+        );
+        self.finish_property_read_observation(observation, result)
+    }
+
+    fn materialize_native_namespace(
+        &mut self,
+        module: &Ir3Module,
+        request_specifier: &str,
+        native: NativeBuiltinModule,
+        value: Value,
+        source: NamespaceSource<'_>,
+    ) -> Result<Value, InterpreterError> {
         let object = match &value {
             Value::Object(object) => *object,
             function => self
@@ -16805,6 +16858,17 @@ impl InterpreterCore {
                 .ok_or_else(|| InterpreterError::InternalError {
                     details: "native provider has no export property storage".to_string(),
                 })?,
+        };
+        let canonical = Self::native_builtin_namespace_specifier(native);
+        let inline;
+        let (specifier, import_bound) = match source {
+            NamespaceSource::Authorized(bound) => (canonical, bound),
+            NamespaceSource::Inline => {
+                // Aliases of the same provider share the snapshot. Distinct
+                // local factories and resolver-backed imports stay separate.
+                inline = format!("{canonical}\0inline/{}", object.0);
+                (inline.as_str(), None)
+            }
         };
         if import_bound.is_some() {
             // A submodule can cache a classified reference to an otherwise

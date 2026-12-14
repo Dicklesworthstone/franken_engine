@@ -4567,6 +4567,119 @@ mod function_prototype_call_apply_tests_current {
     }
 
     #[test]
+    fn inline_core_namespace_cannot_supply_an_authenticated_module() -> Result<(), InterpreterError>
+    {
+        let module = test_module_with_functions(Vec::new(), Vec::new());
+        let mut core = test_interpreter();
+        core.config
+            .granted_capabilities
+            .remove(&RuntimeCapability::ModuleLoad);
+        let fake = core.alloc_object_with_properties(&[("parse", Value::Int(17))])?;
+        let request = NativeBuiltinModule::Querystring;
+        let specifier = InterpreterCore::native_builtin_namespace_specifier(request);
+        let args = RegRange { start: 0, count: 2 };
+        core.write_reg(0, Value::str("querystring"))?;
+        core.write_reg_with_label(1, Value::Object(fake), Label::Secret)?;
+        let projected =
+            core.dispatch_builtin_hostcall("builtin:CoreNamespace", args, Some(&module))?;
+        assert_eq!(
+            core.take_pending_hostcall_result_label(),
+            Some(Label::Secret)
+        );
+        let Value::Object(id) = projected else {
+            return Err(InterpreterError::InternalError {
+                details: "expected a namespace".into(),
+            });
+        };
+        assert!(core.is_module_namespace(id));
+        assert_eq!(core.prototype_chain_get(id, "parse")?, Value::Int(17));
+        assert_eq!(
+            core.prototype_chain_get(id, "default")?,
+            Value::Object(fake)
+        );
+        for name in ["parse", "default"] {
+            let key = RuntimePropertyKey::String(name.into());
+            assert_eq!(core.runtime_property_label(id, &key), Label::Secret);
+        }
+        core.write_reg(0, Value::str("node:querystring"))?;
+        assert_eq!(
+            core.dispatch_builtin_hostcall("builtin:CoreNamespace", args, Some(&module))?,
+            projected
+        );
+        assert_eq!(
+            core.take_pending_hostcall_result_label(),
+            Some(Label::Secret)
+        );
+        assert!(!core.module_state.modules.contains_key(specifier));
+        assert!(matches!(
+            core.load_ordinary_native_builtin_namespace(&module, "node:querystring", request, None),
+            Err(InterpreterError::CapabilityDenied { .. })
+        ));
+        core.config
+            .granted_capabilities
+            .insert(RuntimeCapability::ModuleLoad);
+        let real =
+            core.load_ordinary_native_builtin_namespace(&module, "querystring", request, None)?;
+        let real_id = core.module_state.modules[specifier].namespace_object;
+        assert_eq!(real, Value::Object(real_id));
+        assert_ne!(real, projected);
+        assert_ne!(
+            core.prototype_chain_get(real_id, "default")?,
+            Value::Object(fake)
+        );
+        assert!(matches!(
+            core.prototype_chain_get(real_id, "parse")?,
+            Value::BuiltinFunction(_)
+        ));
+        assert_eq!(core.json_parse_temporary_bytes, 0);
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn inline_core_namespace_refuses_unknown_inputs_without_a_load() -> Result<(), InterpreterError>
+    {
+        let module = test_module_with_functions(Vec::new(), Vec::new());
+        let mut core = test_interpreter();
+        let args = RegRange { start: 0, count: 1 };
+        let holder = core.alloc_object_with_properties(&[])?;
+        core.write_reg(1, Value::Object(holder))?;
+        let modules = core.module_state.modules.len();
+        let objects = core.heap.len();
+        for name in [
+            "./payload.js",
+            "fs",
+            "node:fs",
+            "node:http",
+            "child_process",
+            "node:os",
+        ] {
+            core.write_reg(0, Value::str(name))?;
+            for operation in ["builtin:CoreFacade", "builtin:CoreNamespace"] {
+                assert!(matches!(
+                    core.dispatch_builtin_hostcall(operation, args, Some(&module)),
+                    Err(InterpreterError::TypeError { .. })
+                ));
+            }
+        }
+        core.write_reg(0, Value::str("./payload.js"))?;
+        assert!(matches!(
+            core.dispatch_builtin_hostcall(
+                "builtin:CoreNamespace",
+                RegRange { start: 0, count: 2 },
+                Some(&module)
+            ),
+            Err(InterpreterError::TypeError { .. })
+        ));
+        assert_eq!(core.module_state.modules.len(), modules);
+        assert_eq!(core.heap.len(), objects);
+        Ok(())
+    }
+
+    #[test]
     fn native_namespace_callable_keeps_secret_capture_labels_at_invocation() {
         let mut owner = test_module_with_functions(
             vec![

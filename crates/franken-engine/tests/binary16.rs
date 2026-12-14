@@ -235,22 +235,30 @@ fn atomics_require_integer_elements_before_coercing_the_index() {
 #[test]
 fn util_types_namespace_observes_the_target_at_execution() {
     let prepared = HybridRouter::prepare_eval_with_goal(
-        r#"import * as types from "node:util/types";
-console.log(typeof types.isFloat16Array, "isFloat16Array" in types);"#,
+        r#"import one,* as ns from "node:util/types";
+import * as other from "util/types";import {isDate} from "util/types";
+console.log(typeof ns.isFloat16Array,"isFloat16Array" in ns, typeof ns.default.isFloat16Array);
+console.log(one===ns.default,ns===other,ns!==one,ns.isDate===isDate,one.isDate===isDate);
+console.log(Object.getPrototypeOf(ns)===null,Object.isExtensible(ns),Object.prototype.toString.call(ns),Reflect.set(ns,"isDate",0),typeof ns.isDate);"#,
         frankenengine_engine::ast::ParseGoal::Module,
     )
     .unwrap();
     for (profile, expected) in [
-        (Node22, "undefined false"),
-        (Node24, "function true"),
-        (Node26, "function true"),
-        (Node22, "undefined false"),
+        (Node22, "undefined false undefined"),
+        (Node24, "function true function"),
+        (Node26, "function true function"),
+        (Node22, "undefined false undefined"),
     ] {
         let output = HybridRouter::with_node_builtins(profile)
             .eval_prepared(&prepared)
             .unwrap();
-        assert_eq!(output.console_output.len(), 1);
+        assert_eq!(output.console_output.len(), 3);
         assert_eq!(output.console_output[0].message, expected, "{profile:?}");
+        assert_eq!(output.console_output[1].message, "true true true true true");
+        assert_eq!(
+            output.console_output[2].message,
+            "true false [object Module] false function"
+        );
     }
 }
 

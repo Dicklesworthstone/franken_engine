@@ -101,6 +101,160 @@ fn assert_refused(files: &[(&str, &str)], diagnostic: &str) {
     });
 }
 
+/// Run a standalone entry with neither filesystem nor loader capabilities.
+fn standalone(source: &str, lane: LaneChoice) -> Result<Vec<String>, String> {
+    let package = ExtensionPackage {
+        extension_id: "inline-esm-namespace".to_string(),
+        source: source.to_string(),
+        source_file: None,
+        module_root: None,
+        capabilities: [
+            "vm_dispatch",
+            "heap_allocate",
+            "builtin",
+            "console",
+            "timer",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect(),
+        version: "1.0.0".to_string(),
+        metadata: Default::default(),
+    };
+    ExecutionOrchestrator::new(OrchestratorConfig {
+        force_lane: Some(lane),
+        parse_goal: ParseGoal::Module,
+        ..OrchestratorConfig::default()
+    })
+    .execute(&package)
+    .map(|result| {
+        result
+            .console_output
+            .into_iter()
+            .map(|line| line.message)
+            .collect()
+    })
+    .map_err(|error| error.to_string())
+}
+
+#[test]
+fn standalone_namespaces_snapshot_named_exports_without_a_module_loader() -> Result<(), String> {
+    // Both lanes run without module_load or filesystem authority. Exercise
+    // source facades, callable exports, private builtins, and lazy providers.
+    for (name, member) in [
+        ("assert", "ok"),
+        ("assert/strict", "ok"),
+        ("buffer", "Buffer"),
+        ("crypto", "createHash"),
+        ("diagnostics_channel", "channel"),
+        ("events", "EventEmitter"),
+        ("os", "platform"),
+        ("path", "join"),
+        ("path/posix", "join"),
+        ("path/win32", "join"),
+        ("perf_hooks", "performance"),
+        ("querystring", "parse"),
+        ("readline", "createInterface"),
+        ("readline/promises", "createInterface"),
+        ("stream", "Readable"),
+        ("stream/consumers", "text"),
+        ("stream/promises", "pipeline"),
+        ("stream/web", "ReadableStream"),
+        ("string_decoder", "StringDecoder"),
+        ("timers", "setInterval"),
+        ("timers/promises", "setTimeout"),
+        ("url", "URL"),
+        ("util", "format"),
+        ("util/types", "isSet"),
+        ("zlib", "gzipSync"),
+    ] {
+        let source = format!(
+            r#"
+import first, * as ns from "node:{name}";
+import * as other from "{name}";
+import {{ {member} as call }} from "node:{name}";
+console.log(ns.default===first,ns===other,ns!==first,ns.{member}===call,first.{member}===call);
+console.log(Object.getPrototypeOf(ns)===null,Object.isExtensible(ns),
+  Object.prototype.toString.call(ns),Reflect.set(ns,"{member}",0),typeof ns.{member});
+"#
+        );
+        for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+            let actual = standalone(&source, lane)
+                .map_err(|error| format!("{name} on {lane:?} failed with {error}"))?;
+            let expected = if name == "perf_hooks" {
+                "true false [object Module] false object"
+            } else {
+                "true false [object Module] false function"
+            };
+            assert_eq!(
+                actual,
+                ["true true true true true", expected],
+                "{name} on {lane:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn standalone_namespace_descriptors_and_aliases_follow_their_provider() {
+    let probes: &[(&str, &[&str])] = &[
+        (
+            r#"
+import first,* as x from "node:querystring";import {parse} from "querystring";import * as y from "querystring";
+const d=Object.getOwnPropertyDescriptor(x,"parse");
+const t=Object.getOwnPropertyDescriptor(x,Symbol.toStringTag);
+console.log(d.value===parse,d.enumerable,d.configurable,d.writable, t.value,t.enumerable,t.configurable,t.writable);
+const marker=()=>7;
+first.parse=marker;
+first.guestAdded=marker;
+console.log(x===y,parse===x.parse,x.default.parse===marker, "guestAdded" in x,typeof parse("a=b").a);
+console.log(Reflect.set(x,"parse",marker),Reflect.deleteProperty(x,"parse"),Reflect.defineProperty(x,"parse",{value:marker}),Reflect.defineProperty(x,"parse",{value:parse}));
+console.log(Object.isSealed(x),Object.isFrozen(x),Reflect.setPrototypeOf(x,null),Reflect.setPrototypeOf(x,{}));
+const names=Object.getOwnPropertyNames(x);console.log(names.join()===names.slice().sort().join(),names.includes("default"),Object.getOwnPropertySymbols(x).length);
+"#,
+            &[
+                "true true false true Module false false false",
+                "true true true false string",
+                "false false false true",
+                "true false true false",
+                "true true 1",
+            ],
+        ),
+        (
+            r#"
+import a,* as x from "node:path";
+import b,* as y from "path/posix";import * as z from "path";
+console.log(a===b,x===z,x!==y,x.default===y.default,x.join===y.join,x.default===a,y.default===b);
+"#,
+            &["true true true true true true true"],
+        ),
+        (
+            r#"
+import * as p from "node:os"; import o from "os"; import {platform as plat} from "os";
+const old=plat();o.platform=()=>"guest";
+console.log(p.default===o,p.platform===plat,p.platform()===old,plat()===old,p.default.platform());
+"#,
+            &["true true true true guest"],
+        ),
+        (
+            r#"
+export * as types from 'util/types'; import * as t from 'node:util/types';console.log(typeof t.default,t.default!==t,typeof t.isSet);
+"#,
+            &["object true function"],
+        ),
+    ];
+    for &(source, expected) in probes {
+        for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+            assert_eq!(
+                standalone(source, lane).unwrap(),
+                expected,
+                "{lane:?} {source}"
+            );
+        }
+    }
+}
+
 /// Default and namespace imports of path call its members and read its constants.
 #[test]
 fn path_default_and_namespace_imports() {

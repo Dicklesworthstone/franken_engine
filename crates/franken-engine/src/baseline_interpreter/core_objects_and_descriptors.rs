@@ -12830,6 +12830,34 @@ impl InterpreterCore {
                     self.source_builtin_module(module, NativeBuiltinModule::StringDecoder, None)
                 }
             }
+            "builtin:CoreFacade" => {
+                // Closed set of engine-owned values for standalone static
+                // imports. No resolver, filesystem or module specifier
+                // lookup. Each method retains its own capability checks.
+                let invalid = || InterpreterError::TypeError {
+                    expected: "an inline core facade".into(),
+                    got: "unsupported facade request".into(),
+                };
+                if args.count != 1 || self.module_resolver.is_some() {
+                    return Err(invalid());
+                }
+                let Value::Str(name) = self.read_reg(args.start)? else {
+                    return Err(invalid());
+                };
+                match name.as_str() {
+                    Some("crypto") => self.crypto_core_module(),
+                    Some("os") => self.os_core_module(),
+                    Some("perf_hooks") => self.perf_hooks_core_module(),
+                    Some("url") => self.url_core_module(),
+                    _ => Err(invalid()),
+                }
+            }
+            "builtin:CoreNamespace" => {
+                let module = module.ok_or_else(|| InterpreterError::InternalError {
+                    details: "inline namespace requires an executing module".into(),
+                })?;
+                self.inline_core_namespace(module, args)
+            }
             "builtin:QuerystringModule" => {
                 if args.count != 0 {
                     return Err(InterpreterError::TypeError {

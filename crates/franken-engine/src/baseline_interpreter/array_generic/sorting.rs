@@ -66,6 +66,89 @@ impl InterpreterCore {
         }
     }
 
+    /// Between guest calls, every index of these arrays is an own numeric
+    /// data property. A later comparator can change anything about the array,
+    /// so the capture and write phases establish this fact independently.
+    fn packed_sort_kind(&self, id: ObjectId, length: u64) -> Option<DenseElementKind> {
+        let n = u32::try_from(length).ok()?;
+        let object = self.heap.get(id.0 as usize)?;
+        let kind = object.properties.dense_kind();
+        if !matches!(
+            kind,
+            DenseElementKind::PackedSmi | DenseElementKind::PackedF64
+        ) || n == 0
+            || !self.array_cache_matches_visible_length(id, n as usize)
+            || object.properties.dense_elems_len() != n
+            || object.is_frozen
+            || object.brand() == Some(PROXY_TYPE_TAG)
+            || object.is_import_meta
+            || object.typed_array.is_some()
+            || object.array_buffer.is_some()
+            || object.data_view.is_some()
+            || object.primitive_value().is_some()
+            || object.properties.has_exact_only_keys()
+            || !object.property_labels_exact_empty()
+            || object.property_attributes().is_some_and(|attrs| {
+                attrs
+                    .iter()
+                    .any(|(key, a)| !a.writable && key.as_str() != Some("length"))
+            })
+            || self.is_module_namespace(id)
+            || self.generic_object_value(id) != Value::Object(id)
+            || !self.mapped_argument_bindings.is_empty()
+            || self.object_mutation_labels.contains_key(&id)
+            || !matches!(
+                self.active_inline_callback_context_label,
+                Some(Label::Public)
+            )
+            || !matches!(self.active_execution_context_label(), Some(Label::Public))
+            || !matches!(
+                self.pending_hostcall_result_label,
+                None | Some(Label::Public)
+            )
+            || self.check_temporary_memory_budget(0).is_err()
+        {
+            return None;
+        }
+        Some(kind)
+    }
+
+    fn packed_sort_read(
+        &mut self,
+        object: ObjectId,
+        index: u32,
+        has: bool,
+    ) -> Result<Option<Value>, InterpreterError> {
+        let Some(value) = self
+            .heap
+            .get(object.0 as usize)
+            .and_then(|object| object.properties.get_index_value(index))
+        else {
+            return Ok(None);
+        };
+        // Each [[HasProperty]] and [[Get]] observes exactly one owner.
+        if has {
+            self.json_charge_work()?;
+        }
+        self.json_charge_work()?;
+        // Generic Get resolves a string key even for decimal array indices.
+        // The canonical payload agrees with an index lookup, but the compact
+        // witness uses a different tag and key word for the two operations.
+        use crate::deterministic_replay::WitnessMode;
+        match self.config.witness_mode {
+            WitnessMode::BoundaryOnly => {}
+            WitnessMode::CompactDiagnosticTuple => {
+                self.capture_property_resolution_found_str(&index.to_string(), object, 0)
+            }
+            WitnessMode::CanonicalPropertyResolution => shape_ic::fold_own_index_property_found(
+                &mut self.nondeterminism_trace.deterministic_witness,
+                index,
+                object,
+            ),
+        }
+        Ok(Some(value))
+    }
+
     pub(super) fn generic_sort_properties(
         &mut self,
         m: Option<&Ir3Module>,
@@ -114,17 +197,32 @@ impl InterpreterCore {
                 None
             };
             let reads = indices.as_ref().map_or(len, |indices| indices.len() as u64);
+            let mut packed = self.packed_sort_kind(object, len);
             for step in 0..reads {
                 let index = indices
                     .as_ref()
                     .map_or(step, |indices| u64::from(indices[step as usize]));
                 self.charge_native_hole_read()?;
-                let key = Self::generic_index_key(index);
-                let present = !in_place || self.generic_has(m, object, &key)?;
-                self.observe_scoped_callback_result()?;
-                if present {
-                    let value = self.generic_get(m, object, &key)?;
+                let value = if packed.is_some()
+                    && let Some(value) = self.packed_sort_read(object, index as u32, in_place)?
+                {
+                    Some(value)
+                } else {
+                    // A generic lookup may invoke a getter. Never retain the
+                    // storage proof across a call to guest code.
+                    packed = None;
+                    let key = Self::generic_index_key(index);
+                    let present = !in_place || self.generic_has(m, object, &key)?;
                     self.observe_scoped_callback_result()?;
+                    if present {
+                        let value = self.generic_get(m, object, &key)?;
+                        self.observe_scoped_callback_result()?;
+                        Some(value)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(value) = value {
                     // A getter can return a fresh string, then a later getter
                     // can overwrite the last heap/register reference to it.
                     // The retained snapshot must remain charged independently.
@@ -1001,6 +1099,113 @@ mod tests {
         .into_iter()
         .collect();
         config
+    }
+
+    fn numeric_receiver(config: InterpreterConfig, floating: bool) -> (InterpreterCore, ObjectId) {
+        let mut core = InterpreterCore::new(sort_config(config), "packed-sort");
+        core.json_observe_label(Label::Public).unwrap();
+        let mut items: Vec<_> = (0..13).rev().map(Value::Int).collect();
+        if floating {
+            items[2] = Value::Float((-0.0).into());
+            items[11] = Value::Float((-3.25).into());
+        }
+        let id = core.alloc_array_from_values(&items).unwrap();
+        assert_eq!(
+            core.packed_sort_kind(id, 13),
+            Some(if floating {
+                super::DenseElementKind::PackedF64
+            } else {
+                super::DenseElementKind::PackedSmi
+            })
+        );
+        core.gc_clear_remembered_set();
+        (core, id)
+    }
+
+    #[test]
+    fn packed_sort_capture_keeps_string_key_witnesses_and_exact_read_costs() {
+        use crate::deterministic_replay::WitnessMode;
+        for mode in [
+            WitnessMode::BoundaryOnly,
+            WitnessMode::CompactDiagnosticTuple,
+            WitnessMode::CanonicalPropertyResolution,
+        ] {
+            for in_place in [false, true] {
+                for floating in [false, true] {
+                    for budget in 0..=27 {
+                        let run = |fast| {
+                            let mut config = InterpreterConfig::quickjs_defaults();
+                            config.witness_mode = mode;
+                            let (mut core, id) = numeric_receiver(config, floating);
+                            core.config.instruction_budget = budget;
+                            let mut seen = Vec::new();
+                            let outcome: Result<(), InterpreterError> = (|| {
+                                for index in 0..13 {
+                                    core.charge_native_hole_read()?;
+                                    if fast {
+                                        seen.push(
+                                            core.packed_sort_read(id, index, in_place)?.unwrap(),
+                                        );
+                                    } else {
+                                        let key =
+                                            InterpreterCore::generic_index_key(u64::from(index));
+                                        if in_place {
+                                            assert!(core.generic_has(None, id, &key)?);
+                                        }
+                                        core.observe_scoped_callback_result()?;
+                                        seen.push(core.generic_get(None, id, &key)?);
+                                        core.observe_scoped_callback_result()?;
+                                    }
+                                }
+                                Ok(())
+                            })(
+                            );
+                            (outcome, seen, core)
+                        };
+                        let (result, values, fast) = run(true);
+                        let (reference, expected, ordinary) = run(false);
+                        assert_eq!(result, reference);
+                        assert_eq!(values, expected);
+                        if budget == 27 {
+                            assert_eq!(values.len(), 13);
+                        }
+                        assert_eq!(fast.instructions_executed, ordinary.instructions_executed);
+                        assert_eq!(
+                            fast.native_hole_reads.get(),
+                            ordinary.native_hole_reads.get()
+                        );
+                        assert_eq!(fast.nondeterminism_trace, ordinary.nondeterminism_trace);
+                        assert_eq!(fast.seed_epoch, ordinary.seed_epoch);
+                        assert_eq!(fast.estimated_memory_bytes, ordinary.estimated_memory_bytes);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn packed_sort_rechecks_length_storage_and_observed_labels() {
+        let setup = || numeric_receiver(InterpreterConfig::quickjs_defaults(), false);
+        let (mut core, id) = setup();
+        assert!(core.packed_sort_kind(id, 14).is_none());
+        core.set_own_property_label(id, "2", &Label::Secret)
+            .unwrap();
+        assert!(core.packed_sort_kind(id, 13).is_none());
+        let (mut core, id) = setup();
+        core.join_direct_object_mutation_label(id, &Label::Secret)
+            .unwrap();
+        assert!(core.packed_sort_kind(id, 13).is_none());
+        let (mut core, id) = setup();
+        core.json_observe_label(Label::Secret).unwrap();
+        assert!(core.packed_sort_kind(id, 13).is_none());
+        let (mut core, id) = setup();
+        core.set_object_property(id, "4".to_owned(), Value::Undefined)
+            .unwrap();
+        assert!(core.packed_sort_kind(id, 13).is_none());
+        let (mut core, id) = setup();
+        core.set_object_property(id, "length".to_owned(), Value::Int(7))
+            .unwrap();
+        assert!(core.packed_sort_kind(id, 13).is_none());
     }
 
     #[test]

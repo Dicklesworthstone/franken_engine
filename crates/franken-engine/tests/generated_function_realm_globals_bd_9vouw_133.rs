@@ -57,6 +57,20 @@ fn generated_realm_global_object_and_sloppy_this() {
     );
 }
 
+#[test]
+fn generated_realm_sloppy_receiver_survives_replacement_of_both_aliases() {
+    let source = r#"
+        var plain = Function('return this');
+        var original = plain();
+        var locallyShadowed = Function('globalThis', 'return this');
+        var replace = Function('globalThis = {}; global = {}; return this');
+        [original !== globalThis, locallyShadowed({}) === original,
+         replace() === original, plain() === original,
+         Function('"use strict"; return this')() === undefined].join(' ');
+    "#;
+    assert_eq!(eval(source), "true true true true true");
+}
+
 /// core-js 2's global detection (json5's dist build, babel-polyfill) finds an object it can define properties on.
 #[test]
 fn generated_realm_core_js_global_detection() {

@@ -11527,11 +11527,13 @@ impl InterpreterCore {
             );
             self.apply_memory_component_delta(0, registry_bytes)?;
             self.generated_function_realm_globals = Some(globals);
+            self.generated_function_global_object = Some(global);
             Ok(())
         })();
 
         if let Err(error) = result {
             self.generated_function_realm_globals = None;
+            self.generated_function_global_object = None;
             self.rollback_heap_and_new_prototypes(
                 previous_heap_len,
                 previous_estimated_memory_bytes,
@@ -11589,6 +11591,7 @@ impl InterpreterCore {
         self.module_state.retained_wasm_bytes = 0;
         self.module_state.wasm_work_pool = None;
         self.generated_function_realm_globals = None;
+        self.generated_function_global_object = None;
         // Heap-backed realm values are recreated after the authoritative seed
         // reset. Keeping their binding cells here would retain stale ObjectIds.
         self.realm_dynamic_globals.clear();

@@ -20073,6 +20073,9 @@ pub struct InterpreterCore {
     /// invocation receives fresh frame structure that shares only these
     /// canonical cells. Caller/owner module bindings remain disconnected.
     generated_function_realm_globals: Option<BTreeMap<String, ScopeBinding>>,
+    /// Generated functions retain their own [[GlobalThisValue]] even when
+    /// both of that realm's public aliases have been overwritten.
+    generated_function_global_object: Option<ObjectId>,
     /// Monotonic realm identity mixed into every generated-artifact id.
     /// Module snapshots deliberately do not restore this process-lifetime
     /// nonce; top-level realm replacement advances it and invalidates every

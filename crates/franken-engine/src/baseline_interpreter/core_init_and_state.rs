@@ -1319,6 +1319,7 @@ impl InterpreterCore {
             realm_global_object: None,
             process_global_object: None,
             generated_function_realm_globals: None,
+            generated_function_global_object: None,
             generated_function_realm_generation: 0,
             runtime_name_references: Vec::new(),
             closures: ClosureTable::default(),

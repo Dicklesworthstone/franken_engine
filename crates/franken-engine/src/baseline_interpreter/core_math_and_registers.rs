@@ -10063,25 +10063,19 @@ impl InterpreterCore {
         }))
     }
 
-    /// The running code's `this`: the current frame's, or at top level
-    /// (bd-9vouw.47) the active CommonJS module's `exports`, else one
-    /// per-realm ordinary object. Node runs a script file as a CommonJS
-    /// module, whose top-level `this` is `module.exports`.
-    /// ES2020 9.2.1.2 OrdinaryCallBindThis steps 5-6 for non-strict code
-    /// (bd-9vouw.118): undefined or null is the global object (as
-    /// `globalThis` resolves in the running code, so generated functions get
-    /// their realm's), a primitive its wrapper object (ToObject). With no
-    /// global object bound, the value is left alone.
+    /// OrdinaryCallBindThis uses the callee realm's [[GlobalThisValue]] for a
+    /// nullish receiver. Resolving the identifier `globalThis` here would let
+    /// a captured local or a guest assignment change plain calls. Contained
+    /// generated code must never fall back to the outer realm.
     pub(super) fn sloppy_this_value(&mut self, value: Value) -> Result<Value, InterpreterError> {
         match value {
             Value::Undefined | Value::Null => {
-                let global = match self.resolve_runtime_name_binding("globalThis") {
-                    Some(binding) => Some(binding.state()?.value.clone()),
-                    None => None,
+                let global = if self.active_generated_function_artifact.is_some() {
+                    self.generated_function_global_object
+                } else {
+                    self.realm_global_object
                 };
-                Ok(global
-                    .filter(|global| global.is_object_like())
-                    .unwrap_or(value))
+                Ok(global.map(Value::Object).unwrap_or(value))
             }
             Value::Bool(_)
             | Value::Int(_)

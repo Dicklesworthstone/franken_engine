@@ -2342,6 +2342,7 @@ impl InterpreterCore {
             realm_global_object,
             process_global_object,
             generated_function_realm_globals,
+            generated_function_global_object,
             generated_function_realm_generation: _,
             runtime_name_references,
             // Traced per live closure by `gc_trace_closure`.
@@ -2592,6 +2593,9 @@ impl InterpreterCore {
             .for_each(|frame| m.finally_frame(frame));
         if let Some(globals) = generated_function_realm_globals {
             globals.values().for_each(|binding| m.binding(binding));
+        }
+        if let Some(global) = generated_function_global_object {
+            m.object(*global);
         }
         for reference in runtime_name_references {
             if let RuntimeNameReference::Resolved(binding) = reference {
@@ -3830,6 +3834,37 @@ mod tests {
                 core.chain_data_property(resource, "n"),
                 Some(&Value::Int(10))
             );
+            assert_eq!(
+                core.estimated_memory_bytes(),
+                core.recompute_estimated_memory_bytes()
+            );
+        }
+    }
+
+    #[test]
+    fn generated_function_global_object_outlives_both_public_aliases_until_rotation() {
+        for force_scanning in [false, true] {
+            let mut core = carrier_core();
+            core.ensure_generated_function_realm_globals().unwrap();
+            let global = core.generated_function_global_object.unwrap();
+            let bindings = core.generated_function_realm_globals.as_ref().unwrap();
+            for name in ["globalThis", "global"] {
+                let alias = bindings.get(name).unwrap();
+                assert_eq!(alias.value().unwrap(), Value::Object(global));
+                alias.set_state(Value::Undefined, true).unwrap();
+            }
+            core.sync_estimated_memory_bytes().unwrap();
+            let memory_limit = core.config.max_total_memory_bytes;
+            if force_scanning {
+                core.config.max_total_memory_bytes = core.estimated_memory_bytes();
+            }
+            core.collect_garbage();
+            core.config.max_total_memory_bytes = memory_limit;
+            assert!(core.heap.get(global.0 as usize).is_some());
+            core.rotate_generated_function_realm().unwrap();
+            assert!(core.generated_function_global_object.is_none());
+            core.collect_garbage();
+            assert!(core.heap.get(global.0 as usize).is_none());
             assert_eq!(
                 core.estimated_memory_bytes(),
                 core.recompute_estimated_memory_bytes()

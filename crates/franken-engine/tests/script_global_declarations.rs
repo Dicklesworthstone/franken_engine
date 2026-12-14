@@ -258,6 +258,40 @@ console.log(globalThis.Date, readMaterializedGlobals().join(','));
 }
 
 #[test]
+fn live_globals_sloppy_calls_use_the_realm_even_when_global_this_is_shadowed() {
+    assert_script_output(
+        r#"
+const original = globalThis;
+function make(globalThis) {
+    return function () { return [this === original, globalThis.tag].join(':') };
+}
+const f = make({tag:12});
+console.log(f(), f.call(null), f.apply(undefined, []), f.call({}));
+function plain(){return this === original}
+const bound = plain.bind(null);
+globalThis = {tag:88};
+console.log(plain(), bound(), Reflect.apply(plain, undefined, []));
+function* gen(){yield this === original}
+async function asyncRead(){console.log(this === original)}
+console.log(gen().next().value);
+asyncRead();
+function strict(){'use strict'; return this}
+console.log(strict() === undefined, strict.call(null) === null, strict.call(7) === 7);
+function boxed(){return typeof this + ':' + this.valueOf()}
+console.log(boxed.call(42), boxed.call(false), boxed.call('ab'));
+"#,
+        &[
+            "true:12 true:12 true:12 false:12",
+            "true true true",
+            "true",
+            "true",
+            "true true true",
+            "object:42 object:false object:ab",
+        ],
+    );
+}
+
+#[test]
 fn live_globals_follow_replacements_and_preserve_intrinsic_identity() {
     let source = r#"
 const D=Date, M=Math, P=Promise;

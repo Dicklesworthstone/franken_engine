@@ -4140,9 +4140,13 @@ fn merge_logical_lines_with(text: &str, initial_hashbang: bool) -> Vec<LogicalLi
                 previous.ends_with('}')
                     && (((starts_with_keyword(trimmed_line, "catch")
                         || starts_with_keyword(trimmed_line, "finally"))
-                        && starts_with_keyword(previous, "try"))
+                        && starts_with_keyword(unbraced_body_of_header_chain(previous), "try"))
                         || (starts_with_keyword(trimmed_line, "else")
-                            && starts_with_keyword(previous, "if")))
+                            && (starts_with_keyword(previous, "if")
+                                || starts_with_keyword(
+                                    unbraced_body_of_header_chain(previous),
+                                    "if",
+                                ))))
             });
             // A brace on its own line after a statement header (Allman
             // style: `function f(a)\n{`, `if (x)\n{`, `else\n{`) opens that

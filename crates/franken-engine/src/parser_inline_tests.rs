@@ -7249,6 +7249,23 @@ fn try_catch_finally() {
 }
 
 #[test]
+fn unbraced_headers_keep_their_nested_clauses_across_line_breaks() {
+    for source in [
+        "for(let i=0;i<2;i++) try { work(i) }\ncatch (e) { recover(e) }\nnext();",
+        "outer: while (ok) if (ready) try { work() }\nfinally { close() }\nnext();",
+        "if (ok) try { f() }\ncatch {}\nfinally { g() }\nelse { h() }\nnext();",
+        "for (const x of xs) if (x) { f(x) }\nelse { g(x) }\nnext();",
+    ] {
+        let tree = parse_script(source);
+        assert_eq!(tree.body.len(), 2, "{source}");
+        assert_eq!(
+            tree.body[1].span().start_offset as usize,
+            source.find("next").unwrap()
+        );
+    }
+}
+
+#[test]
 fn try_catch_preserves_statement_and_clause_spans() {
     let tree = parse_script("try { x } catch (e) { y } finally { z }");
     match &tree.body[0] {

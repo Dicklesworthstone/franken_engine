@@ -12431,6 +12431,12 @@ mod tests {
             cfg.instruction_budget = 1;
             let mut core = InterpreterCore::new(cfg, "arrow-entry");
             core.prepare_execution(&module).unwrap();
+            // Both execution lanes use these verified widths at the public
+            // entry point. This test drives the lower-level dispatcher.
+            core.entry_frame_widths = Some((
+                crate::baseline_interpreter::EntryModuleIdentity::new(&module, None),
+                CompactTier1Program::verified_frame_widths(&module).unwrap(),
+            ));
             loop {
                 assert!(matches!(
                     core.run_loop_labeled_with_compact_tier1(&module, None),
@@ -14094,6 +14100,10 @@ mod tests {
         config.witness_mode = mode;
         config.max_registers = 32;
         let mut core = InterpreterCore::new(config, "callback-capture");
+        core.entry_frame_widths = Some((
+            EntryModuleIdentity::new(module, None),
+            CompactTier1Program::verified_frame_widths(module).unwrap(),
+        ));
         core.top_level_compact_tier1 = Some((
             EntryModuleIdentity::new(module, None),
             Arc::new(CompactTier1Program::compile(module).unwrap()),
@@ -14949,10 +14959,19 @@ mod tests {
         let old_scope = core.scope_chain_memory_bytes();
         let old_closures = core.closures_memory_bytes();
         let old_stack = core.call_stack_memory_bytes();
+        // IR3 disambiguates shadowed bindings by origin. Install the same
+        // private cell name the lowered callback will actually read.
+        let mut keys = module.constant_pool.iter().filter_map(|s| {
+            let key = s.as_str()?;
+            let (_, source) = crate::ir_contract::parse_capture_cell_name(key)?;
+            (source == name).then_some(key)
+        });
+        let key = keys.next().expect("a lowered capture for this binding");
+        assert!(keys.next().is_none(), "ambiguous test binding");
         core.scope_chain
             .current_mut()
             .unwrap()
-            .insert_binding(name.to_owned(), cell);
+            .insert_binding(key.to_owned(), cell);
         core.closures.push(ClosureValue {
             function_index: 1,
             captured_env: core.scope_chain.snapshot(),

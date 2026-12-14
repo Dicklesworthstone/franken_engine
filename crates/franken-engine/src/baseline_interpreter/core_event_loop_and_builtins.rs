@@ -1558,6 +1558,23 @@ impl InterpreterCore {
                             self.remove_pending_promise_at_execution_boundary(*result_promise)?;
                             return outcome;
                         }
+                        if let Some((id, rejected)) =
+                            handler.and_then(|h| self.disposal_reaction(h))
+                        {
+                            let held = vec![Value::Object(id), Value::Promise(result_promise.0)];
+                            let outcome = self.with_event_job_gc_request(held, |core| {
+                                core.resume_disposable_stack(
+                                    module,
+                                    id,
+                                    *result_promise,
+                                    rejected.then_some(argument),
+                                    task_label,
+                                )
+                            });
+                            // Await leaves no user-visible derived promise.
+                            self.remove_pending_promise_at_execution_boundary(*result_promise)?;
+                            return outcome;
+                        }
                         // Check if this is an async function resumption
                         if handler.is_none() {
                             if let Some(context) = self.take_readable_from_await(result_promise.0) {
@@ -15065,6 +15082,16 @@ impl InterpreterCore {
                         HostObjectSlots::TimersPromisesInterval(interval) => {
                             if let Value::Object(value_id) = interval.value {
                                 visit_child(value_id);
+                            }
+                        }
+                        HostObjectSlots::DisposableStack(stack) => {
+                            if winner.is_none_or(|current| &stack.label > current) {
+                                winner = Some(&stack.label);
+                            }
+                            for child in stack.values() {
+                                if let Value::Object(child_id) = *child {
+                                    visit_child(child_id);
+                                }
                             }
                         }
                         HostObjectSlots::IteratorHelper(helper) => {

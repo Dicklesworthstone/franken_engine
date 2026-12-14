@@ -150,6 +150,224 @@ console.log(caught);
 }
 
 #[test]
+fn disposable_stack_prototypes_and_tags_match_the_target() {
+    let legacy = HybridRouter::with_node_builtins(Node22)
+        .eval("console.log(typeof DisposableStack,typeof AsyncDisposableStack)")
+        .unwrap();
+    assert_eq!(legacy.console_output[0].message, "undefined undefined");
+    modern(
+        r#"
+for(const C of [DisposableStack,AsyncDisposableStack]) {
+    const p=C.prototype,s=new C(),f=p.dispose||p.disposeAsync;
+    console.log(C.name,C.length,Object.getOwnPropertyNames(p).join(),
+                Object.getOwnPropertySymbols(p).map(x=>x.description).join(),
+                Reflect.ownKeys(s).length,Object.prototype.toString.call(s),
+                f===p[Symbol.dispose]||f===p[Symbol.asyncDispose]);
+    console.log(Object.getOwnPropertyNames(p).map(k=>{
+        const d=Object.getOwnPropertyDescriptor(p,k);
+        const g=d.get||d.value;
+        return g.name+":"+g.length
+    }).join());
+}
+"#,
+        &[
+            "DisposableStack 0 constructor,use,dispose,adopt,defer,move,disposed Symbol.dispose,Symbol.toStringTag 0 [object DisposableStack] true",
+            "DisposableStack:0,use:1,dispose:0,adopt:2,defer:1,move:0,get disposed:0",
+            "AsyncDisposableStack 0 constructor,use,disposeAsync,adopt,defer,move,disposed Symbol.asyncDispose,Symbol.toStringTag 0 [object AsyncDisposableStack] true",
+            "AsyncDisposableStack:0,use:1,disposeAsync:0,adopt:2,defer:1,move:0,get disposed:0",
+        ],
+    );
+}
+
+#[test]
+fn disposable_stack_captures_methods_once_and_cleans_up_in_reverse() {
+    modern(
+        r#"
+const s=new DisposableStack,log=[];
+Object.freeze(s);
+const val={get [Symbol.dispose](){
+    log.push("get");
+    return function(){"use strict";log.push(this===val,arguments.length,s.disposed)};
+}};
+console.log(s.use(undefined),s.use(null),s.use(val)===val,
+    s.adopt("x",function(a){"use strict";log.push(this===undefined,a,arguments.length)}),
+    s.defer(function(){"use strict";log.push("defer",this===undefined,arguments.length);s.dispose()}));
+Object.defineProperty(val,Symbol.dispose,{value:()=>log.push("later")});
+console.log(s.disposed,Reflect.ownKeys(s).length);
+console.log(s[Symbol.dispose](),s.dispose(),s.disposed,log.join());
+for(const f of [()=>s.adopt(1,0),()=>s.defer(1),()=>s.use(3),()=>s.move()]){
+    try {f()} catch(e){log.push(e.name)}
+}
+console.log(log.slice(-4).join());
+"#,
+        &[
+            "undefined null true x undefined",
+            "false 0",
+            "undefined undefined true get,defer,true,0,true,x,1,true,0,true",
+            "ReferenceError,ReferenceError,ReferenceError,ReferenceError",
+        ],
+    );
+}
+
+#[test]
+fn disposable_stack_move_transfers_to_the_intrinsic_and_checks_private_slots() {
+    modern(
+        r#"
+let log=[];
+for(const C of [DisposableStack,AsyncDisposableStack]){
+    class Child extends C {}
+    const s=new Child;
+    s.defer(()=>log.push(C.name));
+    Object.defineProperty(s,"constructor",{get(){throw 1}});
+    const t=s.move();
+    console.log(s.disposed,t.disposed,s instanceof Child,t instanceof Child,Object.getPrototypeOf(t)===C.prototype);
+    const key=C===DisposableStack?Symbol.dispose:Symbol.asyncDispose;
+    t[key]();s[key]();
+    let trap=0;
+    const r=new Proxy(t,{get(){trap++;throw 7}});
+    for (const f of [()=>C(),()=>C.prototype.use.call({}),()=>C.prototype.defer.call(r,()=>{}),
+        ()=>Object.getOwnPropertyDescriptor(C.prototype,"disposed").get.call(r),
+        ()=>C.prototype.use.call(C===DisposableStack?new AsyncDisposableStack:new DisposableStack,null)]) {
+        try{f()}catch(e){log.push(e.name)}
+    }
+    console.log(trap,log.join());log=[];
+}
+"#,
+        &[
+            "true false true false true",
+            "0 DisposableStack,TypeError,TypeError,TypeError,TypeError,TypeError",
+            "true false true false true",
+            "0 AsyncDisposableStack,TypeError,TypeError,TypeError,TypeError,TypeError",
+        ],
+    );
+}
+
+#[test]
+fn disposable_stack_getters_can_move_or_dispose_during_registration() {
+    modern(
+        r#"
+const s=new DisposableStack, log=[];let moved;
+const r={get [Symbol.dispose](){log.push("get");moved=s.move();return ()=>log.push("close")}};
+console.log(s.use(r)===r);
+console.log(s.disposed,moved.disposed);moved.dispose();console.log(log.join());
+const t=new DisposableStack;
+const b={get [Symbol.dispose](){t.dispose();return ()=>log.push("b")}};
+console.log(t.use(b)===b);t.dispose();console.log(log.join());
+"#,
+        &["true", "true false", "get", "true", "get"],
+    );
+}
+
+#[test]
+fn disposable_stack_keeps_a_thrown_undefined_in_the_suppression_chain() {
+    modern(
+        r#"
+const s=new DisposableStack;
+s.defer(()=>{throw 0});s.defer(()=>{throw undefined});s.defer(()=>{throw 'x'});
+try{s.dispose()}catch(e){
+    console.log(e.name,e.error,e.suppressed.name,e.suppressed.error,e.suppressed.suppressed,
+                JSON.stringify(e.message),Object.getOwnPropertyNames(e).join());
+}
+"#,
+        &[
+            r#"SuppressedError 0 SuppressedError undefined x "An error was suppressed during disposal" stack,message,error,suppressed"#,
+        ],
+    );
+}
+
+#[test]
+fn async_disposable_stack_takes_one_await_per_result_and_waits_for_release() {
+    modern(
+        r#"
+const events=[],s=new AsyncDisposableStack();
+let release;const gate=new Promise(r=>release=r);
+s.defer(()=>events.push("last"));
+s.adopt(42,function(a){"use strict";events.push(this===undefined,a,arguments.length);return gate;});
+const v={
+    get [Symbol.asyncDispose](){
+        events.push("get");
+        return function(){
+            events.push(this===v,arguments.length,s.disposed);
+            return {then(r){events.push("then");r(5)}}
+        }
+    },
+    get [Symbol.dispose](){throw 1}
+};
+s.use(v);
+const p=s[Symbol.asyncDispose]();
+console.log(p instanceof Promise,s.disposed,events.join());
+s.disposeAsync().then(()=>{events.push("again");release()});
+p.then(x=>console.log(x,events.join()));
+"#,
+        &[
+            "true true get,true,0,true",
+            "undefined get,true,0,true,then,again,true,42,1,last",
+        ],
+    );
+}
+
+#[test]
+fn async_disposable_stack_rejects_bad_receivers_and_composes_failures() {
+    modern(
+        r#"
+const s=new AsyncDisposableStack, a={},b={},c={};
+s.use({[Symbol.asyncDispose](){throw a}});
+s.defer(()=>Promise.reject(b));s.adopt(c, x=>{throw x});
+s.disposeAsync().then(()=>console.log("unexpected"),e=>console.log(e instanceof SuppressedError,
+    e.error===a,e.suppressed instanceof SuppressedError,e.suppressed.error===b,e.suppressed.suppressed===c));
+const p=AsyncDisposableStack.prototype.disposeAsync.call(1);
+console.log(p instanceof Promise);
+p.catch(e=>console.log(e instanceof TypeError));
+"#,
+        &["true", "true", "true true true true true"],
+    );
+}
+
+#[test]
+fn async_disposable_stack_falls_back_only_for_a_missing_async_method() {
+    modern(
+        r#"
+const s=new AsyncDisposableStack, log=[];
+for(const v of [0,false,"x",{}, {[Symbol.asyncDispose]:1,[Symbol.dispose](){log.push("bad")}}]) {
+    try{s.use(v)}catch(e){log.push(e.name)}
+}
+const v={
+    get [Symbol.asyncDispose](){log.push("async");return null},
+    get [Symbol.dispose](){
+        log.push("sync");
+        return function(){
+            log.push(this===v,arguments.length);
+            return {get then(){log.push("bad")}}
+        }
+    }
+};
+s.use(v);s.disposeAsync().then(()=>console.log(log.join()));
+"#,
+        &["TypeError,TypeError,TypeError,TypeError,TypeError,async,sync,true,0"],
+    );
+}
+
+#[test]
+fn async_disposable_stack_distinguishes_empty_nullish_and_throwing_resources() {
+    modern(
+        r#"
+const log=[];
+for(const v of ["empty",null,undefined,"ignore","throw","sync","syncThrow"]){
+    const s=new AsyncDisposableStack;
+    if(v==="ignore")s.use({[Symbol.dispose](){return {get then(){log.push("bad")}}}});
+    else if(v==="throw")s.defer(()=>{throw 42});
+    else if(v==="sync")s.defer(()=>42);
+    else if(v==="syncThrow")s.use({[Symbol.dispose](){throw 42}});
+    else if(v!=="empty")s.use(v);
+    s.disposeAsync().then(()=>log.push(String(v)),()=>log.push("bad"+v));
+}
+Promise.resolve().then(()=>log.push("tick")).then(()=>log.push("tick2")).then(()=>console.log(log.join()));
+"#,
+        &["empty,badthrow,tick,null,undefined,ignore,sync,badsyncThrow,tick2"],
+    );
+}
+
+#[test]
 fn iterator_disposal_descriptors_follow_the_selected_target() {
     let source = r#"
 const P=Iterator.prototype;const AP=Object.getPrototypeOf(Object.getPrototypeOf(Object.getPrototypeOf((async function*(){})())));

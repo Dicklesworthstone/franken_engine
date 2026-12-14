@@ -5,12 +5,300 @@
 use super::*;
 
 const SYMBOLS: &str = "\0franken-engine/disposal-symbols";
-pub(super) const CONSTRUCTORS: [&str; 1] = ["SuppressedError"];
+pub(super) const CONSTRUCTORS: [&str; 3] =
+    ["SuppressedError", "DisposableStack", "AsyncDisposableStack"];
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum Hint {
     Sync,
     Async,
+}
+
+impl Hint {
+    pub(super) fn from_constructor(name: &str) -> Option<Self> {
+        match name {
+            "DisposableStack" => Some(Self::Sync),
+            "AsyncDisposableStack" => Some(Self::Async),
+            _ => None,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Sync => "DisposableStack",
+            Self::Async => "AsyncDisposableStack",
+        }
+    }
+
+    fn close(self) -> &'static str {
+        match self {
+            Self::Sync => "dispose",
+            Self::Async => "disposeAsync",
+        }
+    }
+
+    fn method(self, name: &'static str) -> Value {
+        Value::BuiltinFunction(BuiltinFunction {
+            kind: match self {
+                Self::Sync => BuiltinFunctionKind::DisposableStackMethod,
+                Self::Async => BuiltinFunctionKind::AsyncDisposableStackMethod,
+            },
+            module_specifier: BuiltinModuleSpecifier::from_nonempty(name),
+            iterator_handle: None,
+            bound_object: None,
+        })
+    }
+}
+
+pub(super) fn method_name(name: &str) -> &'static str {
+    [
+        "use",
+        "dispose",
+        "disposeAsync",
+        "adopt",
+        "defer",
+        "move",
+        "get disposed",
+    ]
+    .into_iter()
+    .find(|method| *method == name)
+    .unwrap_or("")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum Action {
+    Method,
+    FromSync,
+    Adopt,
+    Defer,
+    AwaitNull,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Resource {
+    action: Action,
+    value: Value,
+    method: Value,
+}
+
+impl Resource {
+    fn estimated_bytes(&self) -> u64 {
+        (std::mem::size_of::<Self>() as u64)
+            .saturating_add(InterpreterCore::estimate_execution_seed_value_bytes(
+                &self.value,
+            ))
+            .saturating_add(InterpreterCore::estimate_execution_seed_value_bytes(
+                &self.method,
+            ))
+    }
+}
+
+/// Exactly one outstanding await owns the two private reaction handlers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Continuation {
+    remaining: usize,
+    output: Value,
+    carrier: Value,
+    failure: Option<Value>,
+    handlers: [u32; 2],
+}
+
+impl Continuation {
+    fn estimated_bytes(&self) -> u64 {
+        (std::mem::size_of::<Self>() as u64)
+            .saturating_add(InterpreterCore::estimate_execution_seed_value_bytes(
+                &self.output,
+            ))
+            .saturating_add(
+                self.failure
+                    .as_ref()
+                    .map_or(0, InterpreterCore::estimate_execution_seed_value_bytes),
+            )
+    }
+}
+
+/// Keep all roots live while any callback can still run. The disposal
+/// cursor moves in reverse and the final completion drops the vector.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Stack {
+    hint: Hint,
+    disposed: bool,
+    resources: Vec<Resource>,
+    waiting: Option<Box<Continuation>>,
+    pub(super) label: Label,
+}
+
+impl Stack {
+    // Reserve in powers of two and charge the same headroom after a seed
+    // restore. Vec cloning and deserialization may drop spare capacity.
+    fn slots(len: usize) -> usize {
+        if len == 0 {
+            0
+        } else {
+            len.checked_next_power_of_two().unwrap_or(usize::MAX)
+        }
+    }
+
+    fn spare_bytes(len: usize) -> u64 {
+        (Self::slots(len).saturating_sub(len) as u64)
+            .saturating_mul(std::mem::size_of::<Resource>() as u64)
+    }
+
+    pub(super) fn valid_for_restore(&self) -> bool {
+        let valid_wait = self.waiting.as_ref().is_none_or(|next| {
+            self.hint == Hint::Async
+                && self.disposed
+                && next.remaining < self.resources.len()
+                && matches!(next.output, Value::Promise(_))
+                && matches!(next.carrier, Value::Promise(_))
+                && next.carrier != next.output
+                && next.handlers[0] != next.handlers[1]
+                && next
+                    .handlers
+                    .iter()
+                    .all(|id| *id >= PROMISE_REACTION_CALLABLE_BASE)
+        });
+        valid_wait
+            && self.resources.iter().all(|record| match record.action {
+                Action::AwaitNull => {
+                    self.hint == Hint::Async
+                        && record.value == Value::Undefined
+                        && record.method == Value::Undefined
+                }
+                Action::FromSync | Action::Method => {
+                    (record.action == Action::Method || self.hint == Hint::Async)
+                        && record.value.is_object_like()
+                        && record.method.is_callable()
+                }
+                Action::Adopt => record.method.is_callable(),
+                Action::Defer => record.value == Value::Undefined && record.method.is_callable(),
+            })
+    }
+
+    pub(super) fn values(&self) -> impl Iterator<Item = &Value> {
+        self.resources
+            .iter()
+            .flat_map(|resource| [&resource.value, &resource.method])
+            .chain(self.waiting.iter().flat_map(|next| {
+                [&next.output, &next.carrier]
+                    .into_iter()
+                    .chain(next.failure.iter())
+            }))
+    }
+
+    pub(super) fn estimated_bytes(&self) -> u64 {
+        let bytes = (std::mem::size_of::<Self>() as u64)
+            .saturating_add(InterpreterCore::estimate_label_bytes(&self.label))
+            .saturating_add(Self::spare_bytes(self.resources.len()))
+            .saturating_add(
+                self.waiting
+                    .as_deref()
+                    .map_or(0, Continuation::estimated_bytes),
+            );
+        self.resources.iter().fold(bytes, |total, record| {
+            total.saturating_add(record.estimated_bytes())
+        })
+    }
+}
+
+fn invalid_state() -> InterpreterError {
+    InterpreterError::InternalError {
+        details: "lost private disposal state".into(),
+    }
+}
+
+impl InterpreterCore {
+    pub(super) fn install_disposable_stack_prototype(
+        &mut self,
+        prototype: ObjectId,
+        hint: Hint,
+    ) -> Result<(), InterpreterError> {
+        let constructor =
+            Value::BuiltinFunction(BuiltinFunction::standard_constructor(hint.name()));
+        for (name, value) in [
+            ("constructor", constructor),
+            ("use", hint.method("use")),
+            (hint.close(), hint.method(hint.close())),
+            ("adopt", hint.method("adopt")),
+            ("defer", hint.method("defer")),
+            ("move", hint.method("move")),
+        ] {
+            let key = RuntimePropertyKey::from(name);
+            self.set_object_runtime_property(prototype, key.clone(), value)?;
+            self.set_own_property_attributes(prototype, &key, NON_ENUMERABLE_DATA_ATTRIBUTES)?;
+        }
+        let readonly = PropertyAttributes {
+            writable: false,
+            enumerable: false,
+            configurable: true,
+        };
+        let key = RuntimePropertyKey::from("disposed");
+        self.define_accessor_property(
+            prototype,
+            key.clone(),
+            hint.method("get disposed"),
+            AccessorKind::Get,
+        )?;
+        self.set_own_property_attributes(prototype, &key, readonly)?;
+        let symbol = RuntimePropertyKey::Symbol(self.disposal_symbol(hint)?);
+        self.set_object_runtime_property(prototype, symbol.clone(), hint.method(hint.close()))?;
+        self.set_own_property_attributes(prototype, &symbol, NON_ENUMERABLE_DATA_ATTRIBUTES)?;
+        let key = RuntimePropertyKey::Symbol(WellKnownSymbol::ToStringTag.id());
+        self.set_object_runtime_property(prototype, key.clone(), Value::str(hint.name()))?;
+        self.set_own_property_attributes(prototype, &key, readonly)
+    }
+
+    pub(super) fn new_disposable_stack(
+        &mut self,
+        prototype: ObjectId,
+        hint: Hint,
+        label: Label,
+    ) -> Result<ObjectId, InterpreterError> {
+        let object = self.alloc_object_with_prototype(Some(prototype))?;
+        self.set_host_slots(
+            object,
+            HostObjectSlots::DisposableStack(Stack {
+                hint,
+                disposed: false,
+                resources: Vec::new(),
+                waiting: None,
+                label,
+            }),
+        )?;
+        Ok(object)
+    }
+
+    fn stack_slots(&self, id: ObjectId) -> Result<&Stack, InterpreterError> {
+        match self
+            .heap
+            .get(id.0 as usize)
+            .and_then(HeapObject::host_slots)
+        {
+            Some(HostObjectSlots::DisposableStack(stack)) => Ok(stack),
+            _ => Err(invalid_state()),
+        }
+    }
+
+    fn stack_receiver(
+        &mut self,
+        receiver: &Value,
+        hint: Hint,
+    ) -> Result<ObjectId, InterpreterError> {
+        if let Value::Object(id) = receiver
+            && let Some(HostObjectSlots::DisposableStack(stack)) = self
+                .heap
+                .get(id.0 as usize)
+                .and_then(HeapObject::host_slots)
+            && stack.hint == hint
+        {
+            self.json_observe_label(stack.label.clone())?;
+            return Ok(*id);
+        }
+        Err(InterpreterError::TypeError {
+            expected: format!("{} receiver", hint.name()),
+            got: receiver.type_name().into(),
+        })
+    }
 }
 
 impl InterpreterCore {
@@ -60,6 +348,626 @@ impl InterpreterCore {
             self.set_own_property_attributes(id, &key, NON_ENUMERABLE_DATA_ATTRIBUTES)?;
         }
         Ok(())
+    }
+
+    pub(super) fn disposable_stack_method(
+        &mut self,
+        module: &Ir3Module,
+        builtin: &BuiltinFunction,
+        args: RegRange,
+        receiver: Value,
+        receiver_register: Option<u32>,
+    ) -> Result<Value, InterpreterError> {
+        let hint = if builtin.kind == BuiltinFunctionKind::DisposableStackMethod {
+            Hint::Sync
+        } else {
+            Hint::Async
+        };
+        let observation = self.begin_property_observation(receiver_register)?;
+        let result = if builtin.display_name() == "disposeAsync" {
+            self.start_async_disposal(module, &receiver)
+        } else {
+            self.stack_operation(module, &receiver, hint, builtin.display_name(), args)
+        };
+        self.finish_property_read_observation(observation, result)
+    }
+
+    fn stack_operation(
+        &mut self,
+        module: &Ir3Module,
+        receiver: &Value,
+        hint: Hint,
+        method: &str,
+        args: RegRange,
+    ) -> Result<Value, InterpreterError> {
+        let id = self.stack_receiver(receiver, hint)?;
+        let disposed = self.stack_slots(id)?.disposed;
+        if method == "get disposed" {
+            return Ok(Value::Bool(disposed));
+        }
+        if method == "dispose" {
+            if !disposed {
+                self.seal_stack(id)?;
+                self.drain_stack(module, id, None, None)?;
+            }
+            return Ok(Value::Undefined);
+        }
+        if disposed {
+            return Err(self.throw_js_error(
+                "ReferenceError",
+                format!("{} is already disposed", hint.name()),
+            ));
+        }
+        if method == "move" {
+            // Moving uses the intrinsic prototype and never consults
+            // this.constructor or @@species, even on a derived instance.
+            let prototype = self.ensure_builtin_prototype(hint.name())?;
+            let label = self.json_parse_context_label()?;
+            let next = self.new_disposable_stack(prototype, hint, label)?;
+            self.seal_stack(id)?;
+            self.mutate_heap(|heap| {
+                let resources = std::mem::take(&mut Self::stack_mut(heap, id)?.resources);
+                Self::stack_mut(heap, next)?.resources = resources;
+                Ok::<_, InterpreterError>(())
+            })?;
+            self.gc_write_barrier(id);
+            self.gc_write_barrier(next);
+            return Ok(Value::Object(next));
+        }
+        let observed = self.join_arg_range_with_object_mutation_label(args)?;
+        self.json_observe_label(observed)?;
+        let first = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
+        let record = match method {
+            "use" => {
+                if matches!(first, Value::Undefined | Value::Null) {
+                    if hint == Hint::Sync {
+                        return Ok(first);
+                    }
+                    Resource {
+                        action: Action::AwaitNull,
+                        value: Value::Undefined,
+                        method: Value::Undefined,
+                    }
+                } else {
+                    let (action, method) = self.resource_disposer(module, &first, hint)?;
+                    Resource {
+                        action,
+                        value: first.clone(),
+                        method,
+                    }
+                }
+            }
+            "adopt" | "defer" => {
+                let (action, value, method) = if method == "adopt" {
+                    (
+                        Action::Adopt,
+                        first.clone(),
+                        self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined),
+                    )
+                } else {
+                    (Action::Defer, Value::Undefined, first.clone())
+                };
+                if !method.is_callable() {
+                    return Err(InterpreterError::TypeError {
+                        expected: "callable disposal callback".into(),
+                        got: method.type_name().into(),
+                    });
+                }
+                Resource {
+                    action,
+                    value,
+                    method,
+                }
+            }
+            _ => return Err(invalid_state()),
+        };
+        // A symbol getter can move or dispose this stack. Never append
+        // into the transferred list or resurrect a drained stack.
+        if !self.stack_slots(id)?.disposed {
+            self.append_resource(id, record)?;
+        }
+        Ok(if method == "defer" {
+            Value::Undefined
+        } else {
+            first
+        })
+    }
+
+    fn resource_disposer(
+        &mut self,
+        module: &Ir3Module,
+        value: &Value,
+        hint: Hint,
+    ) -> Result<(Action, Value), InterpreterError> {
+        if !value.is_object_like() {
+            return Err(InterpreterError::TypeError {
+                expected: "disposable object".into(),
+                got: value.type_name().into(),
+            });
+        }
+        let mut lookup = hint;
+        loop {
+            let key = RuntimePropertyKey::Symbol(self.disposal_symbol(lookup)?);
+            let method = self.get_v(module, value, &key)?;
+            self.observe_scoped_callback_result()?;
+            if method.is_callable() {
+                let action = if hint == lookup {
+                    Action::Method
+                } else {
+                    Action::FromSync
+                };
+                return Ok((action, method));
+            }
+            if lookup == Hint::Async && matches!(method, Value::Null | Value::Undefined) {
+                lookup = Hint::Sync;
+                continue;
+            }
+            return Err(InterpreterError::TypeError {
+                expected: "callable disposal method".into(),
+                got: method.type_name().into(),
+            });
+        }
+    }
+
+    fn stack_mut(heap: &mut Heap, id: ObjectId) -> Result<&mut Stack, InterpreterError> {
+        match heap
+            .get_mut(id.0 as usize)
+            .and_then(HeapObject::host_slots_mut)
+        {
+            Some(HostObjectSlots::DisposableStack(stack)) => Ok(stack),
+            _ => Err(invalid_state()),
+        }
+    }
+
+    // Admission for a single record is constant time. Cloning the whole
+    // host slot on every registration would copy a quadratic number of roots.
+    fn append_resource(&mut self, id: ObjectId, record: Resource) -> Result<(), InterpreterError> {
+        let stack = self.stack_slots(id)?;
+        let label = stack.label.join(&self.json_parse_context_label()?);
+        let len = stack.resources.len();
+        let next = len.saturating_add(1);
+        let before =
+            Self::estimate_label_bytes(&stack.label).saturating_add(Stack::spare_bytes(len));
+        let after = Self::estimate_label_bytes(&label)
+            .saturating_add(Stack::spare_bytes(next))
+            .saturating_add(record.estimated_bytes());
+        self.check_temporary_memory_budget(after.saturating_sub(before))?;
+        let stored = self.mutate_heap(|heap| {
+            let stack = Self::stack_mut(heap, id)?;
+            if stack
+                .resources
+                .try_reserve_exact(Stack::slots(next).saturating_sub(len))
+                .is_err()
+            {
+                return Ok::<_, InterpreterError>(false);
+            }
+            stack.resources.push(record);
+            stack.label = label;
+            Ok(true)
+        })?;
+        if !stored {
+            return Err(self.memory_budget_error(u64::MAX, self.heap_object_count_u32()));
+        }
+        self.apply_memory_component_delta(before, after)?;
+        self.gc_write_barrier(id);
+        Ok(())
+    }
+
+    fn seal_stack(&mut self, id: ObjectId) -> Result<(), InterpreterError> {
+        let old = &self.stack_slots(id)?.label;
+        let label = old.join(&self.json_parse_context_label()?);
+        self.apply_memory_component_delta(
+            Self::estimate_label_bytes(old),
+            Self::estimate_label_bytes(&label),
+        )?;
+        self.mutate_heap(|heap| {
+            let stack = Self::stack_mut(heap, id)?;
+            stack.label = label;
+            stack.disposed = true;
+            Ok(())
+        })
+    }
+
+    /// A cleanup failure replaces the completion. If a previous failure
+    /// exists, preserve it (including a thrown undefined) as suppressed.
+    fn suppress_disposal_failure(
+        &mut self,
+        earlier: Option<Value>,
+        error: Value,
+    ) -> Result<Value, InterpreterError> {
+        let Some(suppressed) = earlier else {
+            return Ok(error);
+        };
+        let label = self.json_parse_context_label()?;
+        let prototype = self.ensure_builtin_prototype("SuppressedError")?;
+        let id = self.alloc_object_with_prototype(Some(prototype))?;
+        self.initialize_error_object_with_label(
+            id,
+            NativeErrorKind::SuppressedError,
+            Some("An error was suppressed during disposal".into()),
+            &label,
+        )?;
+        self.install_suppressed_errors(id, [(error, label.clone()), (suppressed, label)])?;
+        Ok(Value::Object(id))
+    }
+
+    fn disposal_failure(&mut self, error: InterpreterError) -> Result<Value, InterpreterError> {
+        let (thrown, label) = self.catchable_thrown_value(error)?;
+        self.json_observe_label(label)?;
+        self.observe_scoped_callback_result()?;
+        Ok(thrown)
+    }
+
+    fn invoke_disposer(
+        &mut self,
+        module: &Ir3Module,
+        record: Resource,
+    ) -> Result<Value, InterpreterError> {
+        let receiver = match record.action {
+            Action::Method | Action::FromSync => record.value.clone(),
+            _ => Value::Undefined,
+        };
+        let arguments = if record.action == Action::Adopt {
+            vec![record.value]
+        } else {
+            Vec::new()
+        };
+        let label = self.json_parse_context_label()?;
+        // GetDisposeMethod wraps a synchronous fallback. Its return value
+        // (even a thenable) is ignored, but an exception rejects the wrapper.
+        let wrapper = if record.action == Action::FromSync {
+            Some(self.create_promise()?)
+        } else {
+            None
+        };
+        let pins = self.gc_pin_network_values(wrapper.map(|p| Value::Promise(p.0)));
+        let call = self.invoke_inline_method_call_with_argument_label(
+            Some(module),
+            record.method,
+            receiver,
+            arguments,
+            Some(label),
+        );
+        self.gc_unpin_network_values(pins);
+        let Some(wrapper) = wrapper else {
+            let (value, label) = call?;
+            self.json_observe_label(label)?;
+            return Ok(value);
+        };
+        match call {
+            Ok((_, label)) => {
+                self.json_observe_label(label)?;
+                let context = self.json_parse_context_label()?;
+                self.fulfill_promise(wrapper, crate::object_model::JsValue::Undefined, context)?;
+            }
+            Err(error) => {
+                let reason = self.disposal_failure(error)?;
+                let value = self.promise_value(&reason)?;
+                let context = self.json_parse_context_label()?;
+                self.reject_promise(wrapper, value, context)?;
+            }
+        }
+        Ok(Value::Promise(wrapper.0))
+    }
+
+    fn drain_stack(
+        &mut self,
+        module: &Ir3Module,
+        id: ObjectId,
+        output: Option<crate::promise_model::PromiseHandle>,
+        mut failure: Option<Value>,
+    ) -> Result<(), InterpreterError> {
+        let stack = self.stack_slots(id)?;
+        let mut remaining = stack
+            .waiting
+            .as_ref()
+            .map_or(stack.resources.len(), |next| next.remaining);
+        let mut awaited = stack.waiting.is_some();
+        let mut needs_await = false;
+        // A callback may run the collector, move other stacks, register
+        // more resources elsewhere or reenter this already closed instance.
+        let pins = self.gc_pin_network_values(
+            std::iter::once(Value::Object(id)).chain(output.map(|p| Value::Promise(p.0))),
+        );
+        let outcome = (|| {
+            while remaining != 0 {
+                self.json_charge_work()?;
+                remaining -= 1;
+                let record = self
+                    .stack_slots(id)?
+                    .resources
+                    .get(remaining)
+                    .ok_or_else(invalid_state)?;
+                if record.action == Action::AwaitNull {
+                    needs_await = true;
+                    continue;
+                }
+                self.check_temporary_memory_budget(record.estimated_bytes())?;
+                let record = record.clone();
+                let guard = self.gc_pin_network_values(failure.iter().cloned());
+                let result = self.invoke_disposer(module, record);
+                self.gc_unpin_network_values(guard);
+                let error = match (result, output) {
+                    (Err(error), _) => error,
+                    (Ok(_), None) => continue,
+                    (Ok(value), Some(output)) => {
+                        awaited = true;
+                        match self.await_disposal(
+                            module,
+                            id,
+                            output,
+                            remaining,
+                            value,
+                            failure.as_ref(),
+                        ) {
+                            Ok(()) => return Ok(()),
+                            Err(error) => error,
+                        }
+                    }
+                };
+                let reason = self.disposal_failure(error)?;
+                failure = Some(self.suppress_disposal_failure(failure, reason)?);
+            }
+            if needs_await
+                && !awaited
+                && let Some(output) = output
+            {
+                return self.await_disposal(
+                    module,
+                    id,
+                    output,
+                    0,
+                    Value::Undefined,
+                    failure.as_ref(),
+                );
+            }
+            self.finish_stack_disposal(id, output, failure)
+        })();
+        self.gc_unpin_network_values(pins);
+        outcome
+    }
+
+    fn finish_stack_disposal(
+        &mut self,
+        id: ObjectId,
+        output: Option<crate::promise_model::PromiseHandle>,
+        failure: Option<Value>,
+    ) -> Result<(), InterpreterError> {
+        let stack = self.stack_slots(id)?;
+        let handlers = stack.waiting.as_ref().map(|next| next.handlers);
+        let empty = Stack {
+            hint: stack.hint,
+            disposed: true,
+            resources: Vec::new(),
+            waiting: None,
+            label: stack.label.clone(),
+        };
+        self.set_host_slots(id, HostObjectSlots::DisposableStack(empty))?;
+        // These bound callbacks belong only to this serial sequence of
+        // awaits. The final reaction is already running and cannot recur.
+        if let Some(handlers) = handlers {
+            self.release_disposal_handlers(&handlers)?;
+        }
+        let label = self.json_parse_context_label()?;
+        match (output, failure) {
+            (None, None) => Ok(()),
+            (None, Some(thrown)) => Err(self.throw_guest_value(thrown, label)?),
+            (Some(promise), None) => {
+                self.fulfill_promise(promise, crate::object_model::JsValue::Undefined, label)
+            }
+            (Some(promise), Some(thrown)) => {
+                let reason = self.promise_value(&thrown)?;
+                self.reject_promise(promise, reason, label)
+            }
+        }
+    }
+
+    fn start_async_disposal(
+        &mut self,
+        module: &Ir3Module,
+        receiver: &Value,
+    ) -> Result<Value, InterpreterError> {
+        let output = self.create_promise()?;
+        let id = match self.stack_receiver(receiver, Hint::Async) {
+            Ok(id) => id,
+            Err(error) => {
+                let thrown = self.disposal_failure(error)?;
+                let reason = self.promise_value(&thrown)?;
+                let label = self.json_parse_context_label()?;
+                self.reject_promise(output, reason, label)?;
+                return Ok(Value::Promise(output.0));
+            }
+        };
+        if self.stack_slots(id)?.disposed {
+            let label = self.json_parse_context_label()?;
+            self.fulfill_promise(output, crate::object_model::JsValue::Undefined, label)?;
+        } else {
+            self.seal_stack(id)?;
+            self.drain_stack(module, id, Some(output), None)?;
+        }
+        Ok(Value::Promise(output.0))
+    }
+
+    fn release_disposal_handlers(&mut self, handlers: &[u32]) -> Result<(), InterpreterError> {
+        for handle in handlers {
+            let callable = self
+                .promise_reaction_callables
+                .remove(handle)
+                .ok_or_else(invalid_state)?;
+            let released = MEMORY_ESTIMATE_MAP_ENTRY_BYTES
+                .saturating_add(Self::estimate_value_bytes(&callable));
+            self.estimated_memory_bytes = self.estimated_memory_bytes.saturating_sub(released);
+        }
+        Ok(())
+    }
+
+    fn bind_disposal_handlers(&mut self, id: ObjectId) -> Result<[u32; 2], InterpreterError> {
+        // The shared registration path accounts for the complete table.
+        // Register once for the whole sequence and retire the pair together.
+        for _ in 0..self.promise_reaction_callables.len().div_ceil(64) {
+            self.json_charge_work()?;
+        }
+        let mut bind = |kind| {
+            self.register_promise_reaction_callable(Value::BuiltinFunction(
+                BuiltinFunction::bound_to(kind, id),
+            ))
+            .map(|handle| handle.0)
+        };
+        let fulfilled = bind(BuiltinFunctionKind::DisposalFulfilled)?;
+        match bind(BuiltinFunctionKind::DisposalRejected) {
+            Ok(rejected) => Ok([fulfilled, rejected]),
+            Err(error) => {
+                self.release_disposal_handlers(&[fulfilled])?;
+                self.next_promise_reaction_callable_id = fulfilled;
+                Err(error)
+            }
+        }
+    }
+
+    fn await_disposal(
+        &mut self,
+        module: &Ir3Module,
+        id: ObjectId,
+        output: crate::promise_model::PromiseHandle,
+        remaining: usize,
+        value: Value,
+        failure: Option<&Value>,
+    ) -> Result<(), InterpreterError> {
+        use crate::closure_model::ClosureHandle;
+        // PromiseResolve may read a guest constructor, adopt a thenable
+        // or throw. Install no continuation until it has succeeded.
+        let label = self.json_parse_context_label()?;
+        let pins =
+            self.gc_pin_network_values(std::iter::once(value.clone()).chain(failure.cloned()));
+        let awaited = self.promise_resolve_with_constructor(
+            module,
+            Value::BuiltinFunction(BuiltinFunction::standard_constructor("Promise")),
+            value,
+            label,
+        );
+        self.gc_unpin_network_values(pins);
+        let Value::Promise(awaited) = awaited? else {
+            return Err(invalid_state());
+        };
+        self.observe_scoped_callback_result()?;
+        let label = self.json_parse_context_label()?;
+        let prior = self.stack_slots(id)?.waiting.as_deref();
+        let before = prior.map_or(0, Continuation::estimated_bytes);
+        let existing = prior.map(|state| state.handlers);
+        let handlers = match existing {
+            Some(handles) => handles,
+            None => self.bind_disposal_handlers(id)?,
+        };
+        let mut state = Continuation {
+            remaining,
+            output: Value::Promise(output.0),
+            // Only the final handle is published, after both admissions.
+            carrier: Value::Undefined,
+            failure: failure.cloned(),
+            handlers,
+        };
+        let after = state.estimated_bytes();
+        let admission = (|| {
+            self.apply_memory_component_delta(before, after)?;
+            let result = self.register_promise_then(
+                crate::promise_model::PromiseHandle(awaited),
+                Some(ClosureHandle(handlers[0])),
+                Some(ClosureHandle(handlers[1])),
+                label,
+            );
+            if result.is_err() {
+                self.estimated_memory_bytes = self
+                    .estimated_memory_bytes
+                    .saturating_sub(after)
+                    .saturating_add(before);
+            }
+            result
+        })();
+        state.carrier = match admission {
+            Ok(handle) => Value::Promise(handle.0),
+            Err(error) => {
+                if existing.is_none() {
+                    self.release_disposal_handlers(&handlers)?;
+                    self.next_promise_reaction_callable_id = handlers[0];
+                }
+                return Err(error);
+            }
+        };
+        self.mutate_heap(|heap| {
+            let slot = &mut Self::stack_mut(heap, id)?.waiting;
+            match slot.as_deref_mut() {
+                Some(current) => *current = state,
+                None => *slot = Some(Box::new(state)),
+            }
+            Ok::<_, InterpreterError>(())
+        })?;
+        self.gc_write_barrier(id);
+        Ok(())
+    }
+
+    pub(super) fn disposal_reaction(
+        &self,
+        handler: crate::closure_model::ClosureHandle,
+    ) -> Option<(ObjectId, bool)> {
+        if handler.0 < PROMISE_REACTION_CALLABLE_BASE {
+            return None;
+        }
+        let Value::BuiltinFunction(builtin) = self.promise_reaction_callables.get(&handler.0)?
+        else {
+            return None;
+        };
+        let rejected = match builtin.kind {
+            BuiltinFunctionKind::DisposalFulfilled => false,
+            BuiltinFunctionKind::DisposalRejected => true,
+            _ => return None,
+        };
+        Some((ObjectId(builtin.bound_object?), rejected))
+    }
+
+    pub(super) fn resume_disposable_stack(
+        &mut self,
+        module: Option<&Ir3Module>,
+        id: ObjectId,
+        carrier: crate::promise_model::PromiseHandle,
+        rejection: Option<&crate::object_model::JsValue>,
+        task_label: &Label,
+    ) -> Result<(), InterpreterError> {
+        let module = module.ok_or_else(invalid_state)?;
+        let observation = self.begin_property_observation([])?;
+        let outcome = (|| {
+            let stack = self.stack_slots(id)?;
+            let state = stack.waiting.as_deref().ok_or_else(invalid_state)?;
+            let Value::Promise(output) = state.output else {
+                return Err(invalid_state());
+            };
+            if state.carrier != Value::Promise(carrier.0) {
+                return Err(invalid_state());
+            }
+            for (handle, kind) in state.handlers.into_iter().zip([
+                BuiltinFunctionKind::DisposalFulfilled,
+                BuiltinFunctionKind::DisposalRejected,
+            ]) {
+                let expected = Value::BuiltinFunction(BuiltinFunction::bound_to(kind, id));
+                if self.promise_reaction_callables.get(&handle) != Some(&expected) {
+                    return Err(invalid_state());
+                }
+            }
+            let mut failure = state.failure.clone();
+            let label = stack.label.join(task_label);
+            self.json_observe_label(label)?;
+            if let Some(argument) = rejection {
+                let reason = self.js_value_to_value(argument);
+                failure = Some(self.suppress_disposal_failure(failure, reason)?);
+            }
+            self.drain_stack(
+                module,
+                id,
+                Some(crate::promise_model::PromiseHandle(output)),
+                failure,
+            )?;
+            Ok(())
+        })();
+        self.finish_property_write_observation(observation, outcome)
     }
 
     /// GetMethod and Call are both observable. Unlike IteratorClose the

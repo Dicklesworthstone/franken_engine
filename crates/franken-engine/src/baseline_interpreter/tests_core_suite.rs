@@ -9843,6 +9843,198 @@ fn error_message_and_stack_keep_utf16_and_guest_labels() {
 }
 
 #[test]
+fn async_disposable_stack_validates_await_identity_and_retires_both_handlers() {
+    use crate::object_model::JsValue;
+    use crate::promise_model::{PromiseHandle, PromiseState};
+    let module = test_module(vec![Ir3Instruction::Halt]);
+    for exhausted in [true, false] {
+        let mut core = quickjs_test_core();
+        core.config.node_builtins = NodeBuiltinTarget::Node26;
+        let p = core
+            .ensure_builtin_prototype("AsyncDisposableStack")
+            .unwrap();
+        let id = core
+            .new_disposable_stack(p, disposal::Hint::Async, Label::Public)
+            .unwrap();
+        core.write_reg_with_label(0, Value::Object(id), Label::Public)
+            .unwrap();
+        core.write_reg_with_label(1, Value::Null, Label::Secret)
+            .unwrap();
+        let invoke = |core: &mut InterpreterCore, name: &'static str, count| {
+            let builtin = BuiltinFunction {
+                kind: BuiltinFunctionKind::AsyncDisposableStackMethod,
+                module_specifier: BuiltinModuleSpecifier::from_nonempty(name),
+                iterator_handle: None,
+                bound_object: None,
+            };
+            core.disposable_stack_method(
+                &module,
+                &builtin,
+                RegRange { start: 1, count },
+                Value::Object(id),
+                Some(0),
+            )
+        };
+        assert_eq!(invoke(&mut core, "use", 1).unwrap(), Value::Null);
+        assert_eq!(
+            core.take_pending_hostcall_result_label(),
+            Some(Label::Secret)
+        );
+        if exhausted {
+            core.next_promise_reaction_callable_id = u32::MAX - 1;
+            assert!(invoke(&mut core, "disposeAsync", 0).is_err());
+            assert!(core.promise_reaction_callables.is_empty());
+            assert_eq!(core.next_promise_reaction_callable_id, u32::MAX - 1);
+        } else {
+            let output = match invoke(&mut core, "disposeAsync", 0).unwrap() {
+                Value::Promise(p) => Some(PromiseHandle(p)),
+                _ => None,
+            }
+            .expect("async dispose returns its own Promise");
+            assert_eq!(
+                core.take_pending_hostcall_result_label(),
+                Some(Label::Secret)
+            );
+            assert_eq!(core.promise_reaction_callables.len(), 2);
+            let original = core.heap[id.0 as usize].clone();
+            let wire = serde_json::to_value(&original).unwrap();
+            let continuation = &wire["host_slots"]["DisposableStack"]["waiting"];
+            let carrier: Value = serde_json::from_value(continuation["carrier"].clone()).unwrap();
+            let carrier = match carrier {
+                Value::Promise(handle) => Some(PromiseHandle(handle)),
+                _ => None,
+            }
+            .unwrap();
+            assert_ne!(carrier, output);
+            assert!(core.promise_store.get(carrier).is_ok());
+            for (field, invalid) in [
+                ("carrier", continuation["output"].clone()),
+                ("handlers", serde_json::json!([1, 1])),
+                ("remaining", serde_json::json!(1)),
+            ] {
+                let mut broken = wire.clone();
+                broken["host_slots"]["DisposableStack"]["waiting"][field] = invalid;
+                assert!(serde_json::from_value::<HeapObject>(broken).is_err());
+            }
+            assert!(matches!(
+                core.resume_disposable_stack(Some(&module), id, output, None, &Label::Public),
+                Err(InterpreterError::InternalError { .. })
+            ));
+            assert_eq!(core.heap[id.0 as usize], original);
+            core.drain_microtasks(Some(&module)).unwrap();
+            assert!(core.promise_reaction_callables.is_empty());
+            assert!(core.promise_store.get(carrier).is_err());
+            let record = core.promise_store.get(output).unwrap();
+            assert_eq!(record.state, PromiseState::Fulfilled(JsValue::Undefined));
+            assert_eq!(record.label, Label::Secret);
+        }
+        assert!(core.active_inline_callback_context_label.is_none());
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+    }
+}
+
+#[test]
+fn disposable_stack_memory_limits_commit_only_complete_records_and_keep_labels() {
+    let mut core = quickjs_test_core();
+    core.config.node_builtins = NodeBuiltinTarget::Node26;
+    let module = test_module(vec![Ir3Instruction::Halt]);
+    let prototype = core.ensure_builtin_prototype("DisposableStack").unwrap();
+    let id = core
+        .new_disposable_stack(prototype, disposal::Hint::Sync, Label::Public)
+        .unwrap();
+    let adopt = BuiltinFunction {
+        kind: BuiltinFunctionKind::DisposableStackMethod,
+        module_specifier: BuiltinModuleSpecifier::from_nonempty("adopt"),
+        iterator_handle: None,
+        bound_object: None,
+    };
+    core.write_reg_with_label(0, Value::Object(id), Label::Public)
+        .unwrap();
+    core.write_reg_with_label(1, Value::str("protected"), Label::Secret)
+        .unwrap();
+    core.write_reg_with_label(
+        2,
+        Value::BuiltinFunction(BuiltinFunction::new_kind(
+            BuiltinFunctionKind::FunctionPrototype,
+        )),
+        Label::Public,
+    )
+    .unwrap();
+    let call = |core: &mut InterpreterCore| {
+        core.disposable_stack_method(
+            &module,
+            &adopt,
+            RegRange { start: 1, count: 2 },
+            Value::Object(id),
+            Some(0),
+        )
+    };
+    let limit = core.config.max_total_memory_bytes;
+    for len in 0..17 {
+        let before = core.estimated_memory_bytes();
+        let old = core.heap[id.0 as usize].clone();
+        core.config.max_total_memory_bytes = before;
+        assert!(matches!(
+            call(&mut core),
+            Err(InterpreterError::MemoryBudgetExceeded { .. })
+        ));
+        assert_eq!(core.heap[id.0 as usize], old);
+        assert!(core.active_inline_callback_context_label.is_none());
+        assert_eq!(core.estimated_memory_bytes(), before);
+        core.config.max_total_memory_bytes = limit;
+        assert_eq!(call(&mut core).unwrap(), Value::str("protected"));
+        assert_eq!(
+            core.take_pending_hostcall_result_label(),
+            Some(Label::Secret)
+        );
+        let stack = match core.heap[id.0 as usize].host_slots() {
+            Some(HostObjectSlots::DisposableStack(stack)) => Some(stack),
+            _ => None,
+        }
+        .expect("a successful registration retains the stack");
+        assert_eq!(stack.label, Label::Secret);
+        assert_eq!(stack.values().count(), 2 * (len + 1));
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+    }
+    let close = BuiltinFunction {
+        kind: BuiltinFunctionKind::DisposableStackMethod,
+        module_specifier: BuiltinModuleSpecifier::from_nonempty("dispose"),
+        iterator_handle: None,
+        bound_object: None,
+    };
+    let before = core.estimated_memory_bytes();
+    assert_eq!(
+        core.disposable_stack_method(
+            &module,
+            &close,
+            RegRange { start: 1, count: 0 },
+            Value::Object(id),
+            Some(0)
+        )
+        .unwrap(),
+        Value::Undefined
+    );
+    assert_eq!(
+        core.take_pending_hostcall_result_label(),
+        Some(Label::Secret)
+    );
+    assert!(
+        matches!(core.heap[id.0 as usize].host_slots(),Some(HostObjectSlots::DisposableStack(stack)) if stack.values().next().is_none())
+    );
+    assert!(core.estimated_memory_bytes() < before);
+    assert_eq!(
+        core.estimated_memory_bytes(),
+        core.recompute_estimated_memory_bytes()
+    );
+}
+
+#[test]
 fn iterator_disposal_retains_receiver_and_getter_labels_on_both_completions() {
     use crate::object_model::JsValue;
     use crate::promise_model::{PromiseHandle, PromiseState};

@@ -2011,6 +2011,11 @@ impl InterpreterCore {
                         HostObjectSlots::TimersPromisesInterval(interval) => {
                             marker.value(&interval.value);
                         }
+                        HostObjectSlots::DisposableStack(stack) => {
+                            for value in stack.values() {
+                                marker.value(value);
+                            }
+                        }
                         HostObjectSlots::IteratorHelper(helper) => {
                             marker.value(&helper.iterated);
                             marker.value(&helper.next);
@@ -3744,6 +3749,91 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn async_disposable_stack_does_not_retain_a_promise_for_each_await() {
+        let module = carrier_module(
+            "const s = new AsyncDisposableStack(); const gate = Promise.resolve(7); \
+             const next = () => gate; for(let i=0; i<128; ++i) s.defer(next); \
+             const output = s.disposeAsync(); [gate, output]",
+        );
+        let mut core = carrier_core();
+        core.config.node_builtins = NodeBuiltinTarget::Node26;
+        let initial_id = core.next_promise_reaction_callable_id;
+        core.execute(&module).unwrap();
+        assert_eq!(core.next_promise_reaction_callable_id, initial_id + 2);
+        assert!(core.promise_reaction_callables.is_empty());
+        assert!(core.promise_store.slot_count() >= 130);
+        assert_eq!(core.promise_store.len(), 2);
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+    }
+
+    #[test]
+    fn disposable_stack_traces_resources_through_move_and_seed_restore() {
+        let module = carrier_module(
+            "(() => { const s = new DisposableStack(); const payload = { n: 9 }; \
+                s.adopt(payload, x => { x.n += 1; }); return [s.move(), payload]; })()",
+        );
+        for force_scan in [false, true] {
+            let mut core = carrier_core();
+            core.config.node_builtins = NodeBuiltinTarget::Node26;
+            let object_id = |v: &Value| match v {
+                Value::Object(id) => Some(*id),
+                _ => None,
+            };
+            let result = core.execute(&module).unwrap().value;
+            let pair = core.read_array_like_values(object_id(&result).unwrap());
+            let stack = object_id(&pair[0]).unwrap();
+            let resource = object_id(&pair[1]).unwrap();
+            let encoded = serde_json::to_value(&core.heap[stack.0 as usize]).unwrap();
+            let decoded: HeapObject = serde_json::from_value(encoded.clone()).unwrap();
+            assert_eq!(decoded, core.heap[stack.0 as usize]);
+            let mut invalid = encoded;
+            invalid["host_slots"]["DisposableStack"]["resources"][0]["method"] =
+                serde_json::to_value(Value::Int(7)).unwrap();
+            assert!(serde_json::from_value::<HeapObject>(invalid).is_err());
+            core.clear_current_register_frame();
+            core.set_reg(0, Value::Object(stack));
+            let seed = core.capture_execution_seed().unwrap();
+            let max = core.config.max_total_memory_bytes;
+            if force_scan {
+                core.config.max_total_memory_bytes = core.estimated_memory_bytes();
+            }
+            core.collect_garbage();
+            core.config.max_total_memory_bytes = max;
+            assert!(core.heap.get(resource.0 as usize).is_some());
+            assert_eq!(
+                core.estimated_memory_bytes(),
+                core.recompute_estimated_memory_bytes()
+            );
+            core.reset_execution_state_from_seed(&seed).unwrap();
+            let dispose = core
+                .get_v(
+                    &module,
+                    &Value::Object(stack),
+                    &RuntimePropertyKey::from("dispose"),
+                )
+                .unwrap();
+            core.invoke_inline_method_call(
+                Some(&module),
+                dispose,
+                Value::Object(stack),
+                Vec::new(),
+            )
+            .unwrap();
+            assert_eq!(
+                core.chain_data_property(resource, "n"),
+                Some(&Value::Int(10))
+            );
+            assert_eq!(
+                core.estimated_memory_bytes(),
+                core.recompute_estimated_memory_bytes()
+            );
         }
     }
 

@@ -5260,6 +5260,19 @@ impl InterpreterCore {
             BuiltinFunctionKind::IteratorHelperMethod => {
                 self.iterator_helper_method(module, builtin, args, receiver)
             }
+            BuiltinFunctionKind::DisposableStackMethod
+            | BuiltinFunctionKind::AsyncDisposableStackMethod => self.disposable_stack_method(
+                module,
+                builtin,
+                args,
+                receiver.unwrap_or(Value::Undefined),
+                receiver_register,
+            ),
+            BuiltinFunctionKind::DisposalFulfilled | BuiltinFunctionKind::DisposalRejected => {
+                Err(InterpreterError::InternalError {
+                    details: "private disposal reaction outside its Promise job".into(),
+                })
+            }
             BuiltinFunctionKind::IteratorDispose | BuiltinFunctionKind::AsyncIteratorDispose => {
                 let hint = if builtin.kind == BuiltinFunctionKind::IteratorDispose {
                     disposal::Hint::Sync
@@ -17618,7 +17631,10 @@ impl InterpreterCore {
                                 BuiltinFunctionKind::NativeChildProcessFunction
                                     | BuiltinFunctionKind::NativeNetFunction
                                     | BuiltinFunctionKind::WebAssemblyConstructor
-                            ) || standard_name.and_then(temporal::class).is_some() =>
+                            ) || standard_name.and_then(temporal::class).is_some()
+                                || standard_name
+                                    .and_then(disposal::Hint::from_constructor)
+                                    .is_some() =>
                             {
                                 self.construct_builtin_with_new_target_and_labels(
                                     module,

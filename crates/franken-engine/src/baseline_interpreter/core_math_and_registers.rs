@@ -5266,6 +5266,7 @@ impl InterpreterCore {
                 (std::mem::size_of::<TimersPromisesIntervalSlots>() as u64)
                     .saturating_add(Self::estimate_execution_seed_value_bytes(&interval.value))
             }
+            HostObjectSlots::DisposableStack(stack) => stack.estimated_bytes(),
             HostObjectSlots::IteratorHelper(helper) => (std::mem::size_of::<IteratorHelperSlots>()
                 as u64)
                 .saturating_add(Self::estimate_execution_seed_value_bytes(&helper.iterated))
@@ -9607,6 +9608,12 @@ impl InterpreterCore {
             };
             return self.construct_suppressed_error(module, args, prototype, kind);
         }
+        if let Some(hint) = standard_name.and_then(disposal::Hint::from_constructor) {
+            let label = self.json_parse_context_label()?;
+            return self
+                .new_disposable_stack(prototype, hint, label)
+                .map(Value::Object);
+        }
         let mut result = match (standard_name, prepared_data_view, prepared_array_buffer) {
             (_, Some(prepared), _) => self.dispatch_prepared_data_view_hostcall(args, prepared)?,
             (_, None, Some((cap, shared, prepared))) => {
@@ -11583,10 +11590,20 @@ impl InterpreterCore {
         }
 
         let parent = match canonical {
-            "BigInt" | "Number" | "String" | "Boolean" | "Symbol" | "Function" | "Response"
-            | "Headers" | "Request" | "Crypto" | "SubtleCrypto" | "CryptoKey" => {
-                Some(self.ensure_builtin_prototype("Object")?)
-            }
+            "DisposableStack"
+            | "AsyncDisposableStack"
+            | "BigInt"
+            | "Number"
+            | "String"
+            | "Boolean"
+            | "Symbol"
+            | "Function"
+            | "Response"
+            | "Headers"
+            | "Request"
+            | "Crypto"
+            | "SubtleCrypto"
+            | "CryptoKey" => Some(self.ensure_builtin_prototype("Object")?),
             // ES2020 25.2.3, 25.7.3; ES2018 25.3.3: their [[Prototype]] is
             // %Function.prototype%.
             "GeneratorFunction" | "AsyncFunction" | "AsyncGeneratorFunction" => {
@@ -11666,6 +11683,9 @@ impl InterpreterCore {
                 )?;
                 self.set_own_property_attributes(prototype, &key, NON_ENUMERABLE_DATA_ATTRIBUTES)?;
             }
+        }
+        if let Some(hint) = disposal::Hint::from_constructor(canonical) {
+            self.install_disposable_stack_prototype(prototype, hint)?;
         }
         if canonical == "DataView" && self.config.node_builtins.has_binary16() {
             for name in DATA_VIEW_BINARY16_METHODS {
@@ -14357,6 +14377,8 @@ impl InterpreterCore {
                 | "Headers"
                 | "Response"
                 | "Iterator"
+                | "DisposableStack"
+                | "AsyncDisposableStack"
                 | TYPED_ARRAY_INTRINSIC => 0,
                 "RegExp" | "AggregateError" | "Proxy" => 2,
                 "Buffer" | "SuppressedError" => 3,
@@ -14556,7 +14578,7 @@ impl InterpreterCore {
             // constructors throw; construction reaches builtin:Map and the
             // like (and initialize_builtin_subclass_instance), never this
             // call path. `Map()` returned a map.
-            "Map" | "Set" | "WeakMap" | "WeakSet" => {
+            "Map" | "Set" | "WeakMap" | "WeakSet" | "DisposableStack" | "AsyncDisposableStack" => {
                 Err(self.throw_js_error("TypeError", format!("Constructor {name} requires 'new'")))
             }
             // ES2020 26.2.1.1: Proxy called without `new` throws; the

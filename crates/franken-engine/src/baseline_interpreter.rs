@@ -1564,6 +1564,8 @@ fn canonical_builtin_prototype_name(name: &str) -> Option<&'static str> {
         "URIError" => Some("URIError"),
         "AggregateError" => Some("AggregateError"),
         "SuppressedError" => Some("SuppressedError"),
+        "DisposableStack" => Some("DisposableStack"),
+        "AsyncDisposableStack" => Some("AsyncDisposableStack"),
         "EventEmitter" => Some("EventEmitter"),
         "ArrayBuffer" => Some("ArrayBuffer"),
         "SharedArrayBuffer" => Some("SharedArrayBuffer"),
@@ -4577,6 +4579,10 @@ pub enum BuiltinFunctionKind {
     ErrorIsError,
     IteratorDispose,
     AsyncIteratorDispose,
+    DisposableStackMethod,
+    AsyncDisposableStackMethod,
+    DisposalFulfilled,
+    DisposalRejected,
 }
 
 /// Annex B B.2.2.2-14: each String HTML method's tag and attribute name.
@@ -6180,6 +6186,10 @@ impl BuiltinFunction {
             BuiltinFunctionKind::AsyncGeneratorIteratorSelf => "@@asyncIterator",
             BuiltinFunctionKind::IteratorDispose => "[Symbol.dispose]",
             BuiltinFunctionKind::AsyncIteratorDispose => "[Symbol.asyncDispose]",
+            BuiltinFunctionKind::DisposableStackMethod
+            | BuiltinFunctionKind::AsyncDisposableStackMethod => {
+                disposal::method_name(&self.module_specifier)
+            }
             BuiltinFunctionKind::IteratorSelf => "@@iterator",
             BuiltinFunctionKind::ConsoleLog => "log",
             BuiltinFunctionKind::ConsoleError => "error",
@@ -6769,6 +6779,8 @@ impl BuiltinFunction {
             | BuiltinFunctionKind::PromiseFinallyThrower
             | BuiltinFunctionKind::ArrayFromAsyncFulfilled
             | BuiltinFunctionKind::ArrayFromAsyncRejected
+            | BuiltinFunctionKind::DisposalFulfilled
+            | BuiltinFunctionKind::DisposalRejected
             | BuiltinFunctionKind::FetchBodyBlobComplete
             | BuiltinFunctionKind::WebCryptoDigestComplete
             | BuiltinFunctionKind::FetchLocalResponseComplete
@@ -7113,6 +7125,13 @@ impl BuiltinFunction {
                 .map(|(_, _, length)| length);
         }
         let fixed = match self.kind {
+            K::DisposableStackMethod | K::AsyncDisposableStackMethod => {
+                Some(match self.display_name() {
+                    "adopt" => 2,
+                    "use" | "defer" => 1,
+                    _ => 0,
+                })
+            }
             K::Uint8ToBase64 | K::Uint8ToHex => Some(0),
             K::ErrorIsError
             | K::RegExpEscape
@@ -7134,6 +7153,8 @@ impl BuiltinFunction {
             | K::PromiseCatchFinally
             | K::ArrayFromAsyncFulfilled
             | K::ArrayFromAsyncRejected
+            | K::DisposalFulfilled
+            | K::DisposalRejected
             | K::PromiseAllResolveElement
             | K::PromiseCapabilityFulfillReaction
             | K::PromiseCapabilityRejectReaction
@@ -7383,7 +7404,7 @@ impl DynamicFunctionKind {
 /// Every name has a canonical builtin prototype (`ensure_builtin_prototype`),
 /// which is also the prototype engine-created instances use, so `instanceof`,
 /// `x.constructor === X` and `class E extends X` agree with the instances.
-pub(crate) const STANDARD_CONSTRUCTOR_GLOBALS: [&str; 58] = [
+pub(crate) const STANDARD_CONSTRUCTOR_GLOBALS: [&str; 60] = [
     "Object",
     "Array",
     "Number",
@@ -7401,6 +7422,8 @@ pub(crate) const STANDARD_CONSTRUCTOR_GLOBALS: [&str; 58] = [
     "URIError",
     "AggregateError",
     "SuppressedError",
+    "DisposableStack",
+    "AsyncDisposableStack",
     "RegExp",
     "WeakMap",
     "WeakSet",
@@ -11552,6 +11575,7 @@ enum HostObjectSlots {
     FetchHeaders(fetch::FetchHeadersSlots),
     FetchHeadersIterator(fetch::FetchHeadersIteratorSlots),
     FetchRequest(fetch::FetchRequestSlots),
+    DisposableStack(disposal::Stack),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -12339,6 +12363,13 @@ impl<'de> Deserialize<'de> for HeapObject {
         }
 
         let wire = HeapObjectWire::deserialize(deserializer)?;
+        if let Some(HostObjectSlots::DisposableStack(stack)) = wire.host_slots.as_deref()
+            && !stack.valid_for_restore()
+        {
+            return Err(D::Error::custom(
+                "invalid disposable stack resources or continuation",
+            ));
+        }
         if let Some(HostObjectSlots::CallableIdentity(identity)) = wire.host_slots.as_deref()
             && (!identity.value.is_callable()
                 || matches!(identity.value, Value::Function(_)) != identity.module_owner.is_some())
@@ -12709,6 +12740,11 @@ fn validate_heap_symbol_references(
                 }
                 HostObjectSlots::TimersPromisesInterval(interval) => {
                     validate_symbol_value(state, &interval.value)?;
+                }
+                HostObjectSlots::DisposableStack(stack) => {
+                    for value in stack.values() {
+                        validate_symbol_value(state, value)?;
+                    }
                 }
                 HostObjectSlots::IteratorHelper(helper) => {
                     validate_symbol_value(state, &helper.iterated)?;

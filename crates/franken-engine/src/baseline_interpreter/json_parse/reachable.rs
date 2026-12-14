@@ -453,6 +453,11 @@ impl InterpreterCore {
                 HostObjectSlots::TimersPromisesInterval(interval) => {
                     visit_value(&interval.value, &mut visit)?;
                 }
+                HostObjectSlots::DisposableStack(stack) => {
+                    for value in stack.values() {
+                        visit_value(value, &mut visit)?;
+                    }
+                }
                 HostObjectSlots::IteratorHelper(helper) => {
                     for value in [
                         &helper.iterated,
@@ -750,6 +755,7 @@ impl InterpreterCore {
                             heap_object
                                 .and_then(HeapObject::host_slots)
                                 .and_then(|slots| match slots {
+                                    HostObjectSlots::DisposableStack(stack) => Some(&stack.label),
                                     HostObjectSlots::RegExpStringIterator(rsi) => {
                                         Some(&rsi.subject_label)
                                     }

@@ -9688,6 +9688,11 @@ impl InterpreterCore {
                                 &mut queued,
                             );
                         }
+                        HostObjectSlots::DisposableStack(stack) => {
+                            for value in stack.values() {
+                                Self::queue_object_id_from_value(value, &mut frontier, &mut queued);
+                            }
+                        }
                         HostObjectSlots::IteratorHelper(helper) => {
                             for value in [
                                 &helper.iterated,
@@ -19539,6 +19544,8 @@ impl InterpreterCore {
                     | BuiltinFunctionKind::StreamReadableToArray
                     | BuiltinFunctionKind::IteratorDispose
                     | BuiltinFunctionKind::AsyncIteratorDispose
+                    | BuiltinFunctionKind::DisposableStackMethod
+                    | BuiltinFunctionKind::AsyncDisposableStackMethod
                     | BuiltinFunctionKind::TemporalMethod
             )
             && !(builtin.kind == BuiltinFunctionKind::StaticHostcall

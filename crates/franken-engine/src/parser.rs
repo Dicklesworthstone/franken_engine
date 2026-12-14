@@ -2623,13 +2623,19 @@ fn append_normalized_separator(
 // Most continuation lines can be joined with a space. An identifier
 // named async can be called across a line break, but cannot introduce
 // an async arrow across that same break. Keep the distinction until the
-// parser has seen what follows the closing parenthesis.
+// parser has seen what follows the closing parenthesis. Resource headers
+// also need the physical boundary inside parentheses, on both sides of
+// "using" in a for loop.
 fn expression_line_separator(previous: &str, next: &str) -> char {
-    if next.starts_with("=>")
-        || previous
-            .trim_end()
-            .strip_suffix("async")
+    let tail = previous.trim_end();
+    let ends_in_word = |word: &str| {
+        tail.strip_suffix(word)
             .is_some_and(|prefix| !prefix.ends_with(is_identifier_continue))
+    };
+    if next.starts_with("=>")
+        || ends_in_word("async")
+        || ends_in_word("using")
+        || (starts_with_keyword(next, "using") && ends_in_word("await"))
     {
         '\n'
     } else {
@@ -4049,7 +4055,7 @@ fn merge_logical_lines_with(text: &str, initial_hashbang: bool) -> Vec<LogicalLi
     // stays a line break in the merged text: the body is merged again when
     // it is parsed, and its statements need their breaks for ASI
     // (`function f() {\n let a = 1\n let b = 2\n}`). Inside parentheses or
-    // brackets most breaks become spaces. Restricted arrow heads
+    // brackets most breaks become spaces. Restricted arrow and resource heads
     // still need the physical boundary.
     let mut open_brackets: Vec<char> = Vec::new();
     let mut quotes = QuoteState::default();
@@ -7159,11 +7165,19 @@ fn split_pattern_elements(source: &str) -> Vec<&str> {
 /// parser. Whitespace can include stripped comments, but neither gap in
 /// the contextual head may include a line terminator.
 fn resource_declaration_head(statement: &str) -> Option<(VariableDeclarationKind, &str)> {
+    let (kind, body) = resource_declaration_candidate(statement)?;
+    let head = &statement[..statement.len() - body.len()];
+    (!head.contains(is_ecmascript_line_terminator)).then_some((kind, body))
+}
+
+// Keep the declaration shape separate from the restricted line breaks.
+// In a statement list a line break may end an expression named "using".
+// In a for header ASI cannot supply either of the two semicolons.
+fn resource_declaration_candidate(statement: &str) -> Option<(VariableDeclarationKind, &str)> {
     fn after<'a>(input: &'a str, keyword: &str) -> Option<&'a str> {
         let rest = input.strip_prefix(keyword)?;
         let body = rest.trim_start();
-        let gap = &rest[..rest.len() - body.len()];
-        (!gap.is_empty() && !gap.contains(is_ecmascript_line_terminator)).then_some(body)
+        (body.len() < rest.len()).then_some(body)
     }
     let (kind, head) = if let Some(head) = after(statement, "await") {
         (VariableDeclarationKind::AwaitUsing, head)
@@ -15793,7 +15807,10 @@ fn parse_for_statement(
     let init = if init_src.is_empty() {
         None
     } else if let Some(kind) = parse_variable_declaration_kind(init_src)
-        .or_else(|| resource_declaration_head(init_src).map(|(kind, _)| kind))
+        // Route broken resource heads to parse_variable_declaration's
+        // strict head check, too. Falling through to an expression here
+        // could turn "using\nx = v" into a successful assignment.
+        .or_else(|| resource_declaration_candidate(init_src).map(|(kind, _)| kind))
     {
         Some(Box::new(Statement::VariableDeclaration(
             parse_variable_declaration(init_src, kind, span.clone(), context)?,
@@ -15894,7 +15911,14 @@ fn try_parse_for_in_of(
         (Some(VariableDeclarationKind::Const), after)
     } else if let Some(after) = declaration("var") {
         (Some(VariableDeclarationKind::Var), after)
-    } else if let Some((kind, binding)) = resource_declaration_head(lhs) {
+    } else if let Some((kind, binding)) = resource_declaration_candidate(lhs) {
+        if resource_declaration_head(lhs).is_none() {
+            return Err(invalid_syntax_error(
+                "line break inside a resource declaration head",
+                span,
+                context,
+            ));
+        }
         if keyword != "of" {
             return Err(invalid_syntax_error(
                 "a resource binding cannot be the head of a for-in loop",

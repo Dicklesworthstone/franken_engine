@@ -76,6 +76,55 @@ fn lexical_disposal_module_evaluation_and_contextual_identifiers() {
 }
 
 #[test]
+fn resource_headers_keep_restricted_line_breaks_inside_parentheses() {
+    use frankenengine_engine::parser::{
+        CanonicalEs2020Parser, Es2020Parser, ParseErrorCode, ParseGoal,
+    };
+
+    for gap in [
+        "\n", "\r", "\r\n", "\u{2028}", "\u{2029}", "/*\n*/", "//x\n",
+    ] {
+        for head in [
+            format!("using{gap}x"),
+            format!("await{gap}using x"),
+            format!("await using{gap}x"),
+        ] {
+            for tail in [" = null;;", " of [null]"] {
+                let source = format!("async function f() {{ for ({head}{tail}) break; }}");
+                let error = CanonicalEs2020Parser
+                    .parse(&source, ParseGoal::Script)
+                    .expect_err(&source);
+                assert_eq!(error.code, ParseErrorCode::InvalidSyntax, "{source:?}");
+            }
+        }
+    }
+
+    // Breaks outside the restricted head are legal, including a member
+    // reference, an assignment and a for-of target named "using".
+    modern(
+        r#"
+let using = {};
+for (using
+    ["key"] = 1;;) break;
+console.log(using.key);
+for (using
+    = 2;;) break;
+for (using
+    of [3, 4]) {}
+console.log(using);
+for (
+    using /* inline */ item
+    = null;;) break;
+let x = 0;
+{ using
+    x = 5; }
+console.log(x);
+"#,
+        &["1", "4", "5"],
+    );
+}
+
+#[test]
 fn lexical_disposal_binding_and_capture() {
     modern(
         r#"

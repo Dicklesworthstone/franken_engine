@@ -1,4 +1,4 @@
-//! Public execution of the iterator cleanup protocols.
+//! Resource management and the native error properties used by cleanup.
 #![forbid(unsafe_code)]
 
 use frankenengine_engine::HybridRouter;
@@ -16,6 +16,51 @@ fn modern(source: &str, expected: &[&str]) {
             .map(|line| line.message.as_str())
             .collect();
         assert_eq!(actual, expected, "{target:?} running {source}");
+    }
+}
+
+#[test]
+fn native_errors_keep_property_order_and_utf16() {
+    let source = r#"
+for (const e of [new Error("m"), TypeError("m", {cause:42}), new AggregateError([7], "m", {cause:9})]) {
+    console.log(e.name, Object.getOwnPropertyNames(e).join(), Object.keys(e).length);
+}
+const input = "\ud800x\udc01";
+for (const e of [new Error(input), TypeError({toString(){return input}}),
+                 AggregateError([], {[Symbol.toPrimitive](){return input}})]) {
+    console.log(e.message === input, String(e) === e.name + ": " + input,
+                e.stack.startsWith(e.name + ": " + input), structuredClone(e).message === input);
+}
+console.log(Object.hasOwn(new Error,"message"), Object.hasOwn(Error(undefined),"message"),
+            Object.hasOwn(TypeError(null),"message"), Object.hasOwn(new AggregateError([]),"message"));
+let caught = false;
+try { RangeError(Symbol()) } catch(e) { caught = e instanceof TypeError }
+console.log(caught);
+"#;
+    let program = HybridRouter::prepare_eval(source).unwrap();
+    for target in [Node22, Node24, Node26] {
+        let output = HybridRouter::with_node_builtins(target)
+            .eval_prepared(&program)
+            .unwrap();
+        let actual: Vec<_> = output
+            .console_output
+            .iter()
+            .map(|line| line.message.as_str())
+            .collect();
+        assert_eq!(
+            actual,
+            [
+                "Error stack,message 0",
+                "TypeError stack,message,cause 0",
+                "AggregateError stack,message,cause,errors 0",
+                "true true true true",
+                "true true true true",
+                "true true true true",
+                "false false true false",
+                "true",
+            ],
+            "{target:?}"
+        );
     }
 }
 

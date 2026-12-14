@@ -12349,7 +12349,7 @@ impl InterpreterCore {
         &mut self,
         module: Option<&Ir3Module>,
         args: RegRange,
-    ) -> Result<(Option<String>, Label), InterpreterError> {
+    ) -> Result<(Option<JsString>, Label), InterpreterError> {
         let mut label = self.clone_active_execution_context_label()?;
         if args.count == 0 {
             return Ok((None, label));
@@ -12357,14 +12357,13 @@ impl InterpreterCore {
         let arg_label = self.get_register_label(args.start)?.clone();
         label = label.join(&arg_label);
         let prior_pending = self.take_pending_hostcall_result_label();
-        let outcome: Result<Option<String>, InterpreterError> =
+        let outcome: Result<Option<JsString>, InterpreterError> =
             (|| match self.read_reg(args.start)? {
                 Value::Undefined => Ok(None),
-                Value::Str(s) => Ok(Some(s.to_string())),
-                other => Ok(Some(
-                    self.scoped_conversion(|this| this.conversion_to_string(module, other))?
-                        .to_string(),
-                )),
+                Value::Str(s) => Ok(Some(s)),
+                other => Ok(Some(self.scoped_conversion(|this| {
+                    this.conversion_to_string(module, other)
+                })?)),
             })();
         if let Some(conv_label) = self.take_pending_hostcall_result_label() {
             label = label.join(&conv_label);

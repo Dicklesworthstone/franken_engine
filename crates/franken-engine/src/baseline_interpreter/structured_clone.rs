@@ -877,7 +877,10 @@ impl InterpreterCore {
                 .and_then(|object| object.properties.get(key).cloned())
                 .filter(|value| !matches!(value, Value::Accessor { .. }))
         };
-        let message = own(self, "message").map(|message| self.value_to_string(&message));
+        let message = own(self, "message").map(|message| match message {
+            Value::Str(text) => text,
+            other => JsString::from(self.value_to_string(&other)),
+        });
         let stack = own(self, "stack");
         let cause = own(self, "cause");
         let message_key = RuntimePropertyKey::String(JsString::from("message"));

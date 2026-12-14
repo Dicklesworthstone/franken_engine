@@ -9765,6 +9765,36 @@ fn symbol_allocations_charge_their_own_record_bd_9vouw_332() {
 }
 
 #[test]
+fn error_message_and_stack_keep_utf16_and_guest_labels() {
+    let mut core = quickjs_test_core();
+    let module = test_module(vec![Ir3Instruction::Halt]);
+    let text = JsString::from_code_units(&[0xd800, 120, 0xdc01]);
+    core.write_reg_with_label(0, Value::Str(text.clone()), Label::Secret)
+        .unwrap();
+    let (message, label) = core
+        .error_message_with_label_from_args(Some(&module), RegRange { start: 0, count: 1 })
+        .unwrap();
+    let prototype = core.ensure_builtin_prototype("TypeError").unwrap();
+    let id = core.alloc_object_with_prototype(Some(prototype)).unwrap();
+    core.initialize_error_object_with_label(id, NativeErrorKind::TypeError, message, &label)
+        .unwrap();
+    assert_eq!(
+        core.chain_data_property(id, "message"),
+        Some(&Value::Str(text.clone()))
+    );
+    let header = JsString::from("TypeError: ").concat(&text);
+    assert!(
+        matches!(core.chain_data_property(id, "stack"), Some(Value::Str(stack)) if stack.utf16_index_of(&header, 0) == Some(0))
+    );
+    for key in ["stack", "message"] {
+        assert_eq!(
+            core.runtime_property_label(id, &RuntimePropertyKey::from(key)),
+            Label::Secret
+        );
+    }
+}
+
+#[test]
 fn iterator_disposal_retains_receiver_and_getter_labels_on_both_completions() {
     use crate::object_model::JsValue;
     use crate::promise_model::{PromiseHandle, PromiseState};

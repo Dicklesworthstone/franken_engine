@@ -3628,7 +3628,7 @@ impl InterpreterCore {
         &mut self,
         object_id: ObjectId,
         kind: NativeErrorKind,
-        message: Option<String>,
+        message: Option<JsString>,
         message_label: &Label,
     ) -> Result<(), InterpreterError> {
         let has_message = message.is_some();
@@ -3679,7 +3679,7 @@ impl InterpreterCore {
         self.initialize_error_object(
             object_id,
             NativeErrorKind::from_intrinsic_name(name),
-            Some(message),
+            Some(message.into()),
         )
     }
 
@@ -3690,51 +3690,46 @@ impl InterpreterCore {
         &mut self,
         object_id: ObjectId,
         kind: NativeErrorKind,
-        message: Option<String>,
+        message: Option<JsString>,
     ) -> Result<(), InterpreterError> {
         let index = object_id.0 as usize;
         if self.heap.get(index).is_none() {
             return Err(InterpreterError::ObjectNotFound { id: object_id.0 });
         }
         self.mutate_heap(|heap| heap[index].rare_mut().error_data = Some(kind));
-        if let Some(message) = &message {
-            self.set_object_property(
-                object_id,
-                "message".to_string(),
-                Value::str(message.as_str()),
-            )?;
+        // V8 places the implementation-defined stack before the standard
+        // properties. Keep their order contiguous, and never project the
+        // name or message through UTF-8 (a lone surrogate is a valid unit).
+        let name = match self.chain_data_property(object_id, "name") {
+            Some(Value::Str(name)) => name.clone(),
+            _ => JsString::from("Error"),
+        };
+        let header = match &message {
+            Some(text) if name.is_empty() => text.clone(),
+            Some(text) if !text.is_empty() => name.concat(&JsString::from(": ")).concat(text),
+            _ => name,
+        };
+        let frames = self.format_stack_trace();
+        let stack_trace = if frames.is_empty() {
+            header
+        } else {
+            header.concat(&JsString::from(format!("\n{frames}")))
+        };
+        self.set_object_property(object_id, "stack".to_string(), Value::Str(stack_trace))?;
+        self.set_own_property_attributes(
+            object_id,
+            &RuntimePropertyKey::String(JsString::from("stack")),
+            NON_ENUMERABLE_DATA_ATTRIBUTES,
+        )?;
+        if let Some(message) = message {
+            self.set_object_property(object_id, "message".to_string(), Value::Str(message))?;
             self.set_own_property_attributes(
                 object_id,
                 &RuntimePropertyKey::String(JsString::from("message")),
                 NON_ENUMERABLE_DATA_ATTRIBUTES,
             )?;
         }
-        // Like V8, `stack` starts with the `Name: message` summary above the
-        // frames, so `console.error(err.stack)` shows what went wrong.
-        let name = match self.chain_data_property(object_id, "name") {
-            Some(Value::Str(name)) => name.to_string(),
-            _ => "Error".to_string(),
-        };
-        let message = message.unwrap_or_default();
-        let header = if message.is_empty() {
-            name
-        } else if name.is_empty() {
-            message
-        } else {
-            format!("{name}: {message}")
-        };
-        let frames = self.format_stack_trace();
-        let stack_trace = if frames.is_empty() {
-            header
-        } else {
-            format!("{header}\n{frames}")
-        };
-        self.set_object_property(object_id, "stack".to_string(), Value::str(stack_trace))?;
-        self.set_own_property_attributes(
-            object_id,
-            &RuntimePropertyKey::String(JsString::from("stack")),
-            NON_ENUMERABLE_DATA_ATTRIBUTES,
-        )
+        Ok(())
     }
 
     pub(super) fn alloc_iterator_result_object(
@@ -13268,7 +13263,7 @@ impl InterpreterCore {
         self.initialize_error_object(
             error_id,
             NativeErrorKind::AggregateError,
-            Some("All promises were rejected".to_string()),
+            Some("All promises were rejected".into()),
         )?;
         self.set_object_property(error_id, "errors".to_string(), Value::Object(errors_array))?;
         self.set_own_property_attributes(

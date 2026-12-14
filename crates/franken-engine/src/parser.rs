@@ -9065,18 +9065,21 @@ fn try_parse_assignment(
             if let Err(error) = reject_strict_eval_arguments_target(&left, span, context) {
                 return Some(refine_error_span(Err(error), lhs, span, context));
             }
-            // A parenthesized object or array literal is a value, not a
-            // destructuring pattern: `({}) = 1`, `([a]) = b` (ES2020
-            // 12.15.1; `(a) = 1` and `({}).x = 1` stay fine, bd-9vouw.402).
-            if lhs.starts_with('(')
+            // Defaults and rest are elements of a pattern. Neither can be
+            // the complete left hand side. Compound operators require a
+            // reference even when an unparenthesized pattern would fit '='.
+            if matches!(
+                left,
+                Expression::Assignment { .. } | Expression::SpreadElement(_)
+            ) || (op != AssignmentOperator::Assign
                 && matches!(
                     left,
                     Expression::ArrayLiteral(_) | Expression::ObjectLiteral(_)
-                )
+                ))
             {
                 let lhs_span = context.function_sources.span_of_slice(lhs).unwrap_or(*span);
                 return Some(Err(invalid_syntax_error(
-                    "a parenthesized literal is not an assignment target",
+                    "invalid assignment target",
                     &lhs_span,
                     context,
                 )));
@@ -11547,6 +11550,25 @@ fn parse_assignment_target_expression_inner(
         )));
     }
     let target = parse_expression(source, span, context, recursion_depth)?;
+    // Inside a pattern, `(x) = value` supplies a default for a reference.
+    // In `(x = value)` the parentheses enclose the entire expression,
+    // whose result is a value. Grouped literals cannot introduce a nested
+    // assignment pattern either (ES2020 12.15.1, bd-9vouw.402).
+    if source.starts_with('(')
+        && matches!(
+            target,
+            Expression::ArrayLiteral(_)
+                | Expression::ObjectLiteral(_)
+                | Expression::Assignment { .. }
+        )
+        && extract_balanced(source, '(', ')').is_some_and(|(_, rest)| rest.trim().is_empty())
+    {
+        return Err(invalid_syntax_error(
+            "a parenthesized value is not an assignment target",
+            span,
+            context,
+        ));
+    }
     // The specific diagnostic first: `config?.theme = value`.
     if assignment_target_has_optional_chain(&target) {
         return Err(ParseError::new(

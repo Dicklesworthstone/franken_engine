@@ -6399,6 +6399,41 @@ fn update_token_consumption_still_rejects_invalid_assignment_targets() {
 }
 
 #[test]
+fn assignment_targets_distinguish_references_defaults_and_grouped_values() {
+    for goal in [ParseGoal::Script, ParseGoal::Module] {
+        for source in [
+            "((x = true)) = 1;",
+            "(x = 0) /* comment */ += 1;",
+            "[(x = 1)] = [];",
+            "({a: (x = 1)} = {});",
+            "[([x])] = [[1]];",
+            "({a: ({x})} = {});",
+            "[({x}) = {}] = [];",
+            "[x] += 1;",
+            "({x} ||= {});",
+            "...x = [];",
+        ] {
+            let error = CanonicalEs2020Parser.parse(source, goal).expect_err(source);
+            assert_eq!(error.code, ParseErrorCode::InvalidSyntax, "{source}");
+        }
+        for source in [
+            "((x)) = 1;",
+            "((o.x)) += 1;",
+            "(o = {}).x = 1;",
+            "[(x) = 1] = [];",
+            "({a: (x) = 1} = {});",
+            "[[x] = [1]] = [];",
+            "({a: [x] = [1]} = {});",
+            "[x = (o.x = 1)] = [];",
+            "[...(x)] = [];",
+            "({... (x)} = {});",
+        ] {
+            CanonicalEs2020Parser.parse(source, goal).expect(source);
+        }
+    }
+}
+
+#[test]
 fn assignment_strictness_preserves_exact_directive_provenance_bd_0k19b() {
     let strict = parse_script(r#""use strict"; target = 1;"#);
     assert!(matches!(

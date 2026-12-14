@@ -341,24 +341,25 @@ fn parse_run_command_accepts_execution_limit_flags() {
     match parse_command(&args).expect("limit flags should parse") {
         CommandSpec::Run(spec) => {
             assert_eq!(
-                spec.limits,
-                ExecutionLimitOverrides {
+                spec.overrides,
+                ExecutionOverrides {
                     max_heap_objects: Some(2_000_000),
                     max_heap_bytes: Some(1_073_741_824),
                     max_console_entries: Some(50_000),
                     max_source_bytes: Some(4_194_304),
+                    node_builtins: None,
                 }
             );
             assert_eq!(spec.parser_max_token_count, Some(300_000));
             let mut runtime_config = RuntimeConfig::default();
-            spec.limits.apply_to_runtime_config(&mut runtime_config);
+            spec.overrides.apply_to_runtime_config(&mut runtime_config);
             assert_eq!(runtime_config.execution.max_heap_objects, Some(2_000_000));
             assert_eq!(
                 runtime_config.execution.max_total_memory_bytes,
                 Some(1_073_741_824)
             );
             assert_eq!(runtime_config.execution.max_console_entries, Some(50_000));
-            let options = spec.limits.parser_options();
+            let options = spec.overrides.parser_options();
             assert_eq!(options.budget.max_source_bytes, 4_194_304);
             assert_eq!(
                 options.budget.max_token_count,
@@ -398,7 +399,7 @@ fn cli_parser_options_raise_only_the_byte_budget() {
     // --max-source-bytes raises the byte cap alone; the token budget keeps
     // the library default, which `run --parser-max-tokens` raises.
     let defaults = ParserOptions::default();
-    let options = ExecutionLimitOverrides::default().parser_options();
+    let options = ExecutionOverrides::default().parser_options();
     assert_eq!(
         options.budget.max_source_bytes,
         defaults.budget.max_source_bytes
@@ -407,9 +408,9 @@ fn cli_parser_options_raise_only_the_byte_budget() {
         options.budget.max_token_count,
         defaults.budget.max_token_count
     );
-    let raised = ExecutionLimitOverrides {
+    let raised = ExecutionOverrides {
         max_source_bytes: Some(8 << 20),
-        ..ExecutionLimitOverrides::default()
+        ..ExecutionOverrides::default()
     }
     .parser_options();
     assert_eq!(raised.budget.max_source_bytes, 8 << 20);
@@ -421,12 +422,72 @@ fn cli_parser_options_raise_only_the_byte_budget() {
 
 #[test]
 fn execution_limit_overrides_stay_off_the_replay_wire_when_unset() {
-    let json = serde_json::to_string(&ExecutionLimitOverrides::default()).expect("serialize");
+    let json = serde_json::to_string(&ExecutionOverrides::default()).expect("serialize");
     assert_eq!(json, "{}");
-    let decoded: ExecutionLimitOverrides =
+    let decoded: ExecutionOverrides =
         serde_json::from_str(r#"{"max_heap_objects":7}"#).expect("deserialize");
     assert_eq!(decoded.max_heap_objects, Some(7));
     assert_eq!(decoded.max_source_bytes, None);
+    assert_eq!(decoded.node_builtins, None);
+    assert_eq!(
+        run_runtime_config(None, &decoded).execution.node_builtins,
+        NodeBuiltinTarget::Node22
+    );
+}
+
+#[test]
+fn node_builtins_share_one_target_across_execution_and_replay() {
+    for (name, target) in [
+        ("node22", NodeBuiltinTarget::Node22),
+        ("node24", NodeBuiltinTarget::Node24),
+        ("node26", NodeBuiltinTarget::Node26),
+    ] {
+        for prefix in [
+            ["run", "--input", "a.js", "--extension-id", "x"],
+            [
+                "agent-sandbox",
+                "--input",
+                "a.js",
+                "--manifest",
+                "manifest.json",
+            ],
+        ] {
+            let mut args = strings(&prefix);
+            args.extend(strings(&[
+                "--node-builtins",
+                name,
+                "--max-heap-objects",
+                "1234",
+            ]));
+            let parsed = match parse_command(&args).unwrap() {
+                CommandSpec::Run(run) => run.overrides,
+                CommandSpec::AgentSandbox(sandbox) => sandbox.overrides,
+                other => unreachable!("unexpected command {other:?}"),
+            };
+            let encoded = serde_json::to_value(parsed).unwrap();
+            assert_eq!(
+                encoded,
+                serde_json::json!({"node_builtins": name, "max_heap_objects": 1234})
+            );
+            let replayed = serde_json::from_value(encoded).unwrap();
+            assert_eq!(parsed, replayed);
+            let config = run_runtime_config(Some(12345), &replayed).execution;
+            assert_eq!(config.node_builtins, target);
+            assert_eq!(config.deterministic_budget, 12345);
+            assert_eq!(config.throughput_budget, 12345);
+            assert_eq!(config.max_heap_objects, Some(1234));
+            for suffix in [
+                vec!["--node-builtins"],
+                vec!["--node-builtins", "node23"],
+                vec!["--node-builtins", name, "--node-builtins", name],
+            ] {
+                let mut invalid = strings(&prefix);
+                invalid.extend(strings(&suffix));
+                let error = parse_command(&invalid).unwrap_err();
+                assert!(error.contains("--node-builtins"), "{error}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -445,7 +506,7 @@ fn parse_agent_sandbox_command_accepts_budget_and_limit_flags() {
     match parse_command(&args).expect("agent-sandbox limit flags should parse") {
         CommandSpec::AgentSandbox(spec) => {
             assert_eq!(spec.instruction_budget, Some(5_000_000));
-            assert_eq!(spec.limits.max_heap_objects, Some(500_000));
+            assert_eq!(spec.overrides.max_heap_objects, Some(500_000));
         }
         other => panic!("expected agent-sandbox command, got {other:?}"),
     }

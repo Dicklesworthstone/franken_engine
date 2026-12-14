@@ -129,7 +129,7 @@ use frankenengine_engine::receipt_verifier_pipeline::{
     verify_receipt_by_id,
 };
 use frankenengine_engine::replay_time_travel::{TimeTravelConfig, TimeTravelCursor};
-use frankenengine_engine::runtime_config::RuntimeConfig;
+use frankenengine_engine::runtime_config::{NodeBuiltinTarget, RuntimeConfig};
 use frankenengine_engine::runtime_diagnostics_cli::{
     CompatibilityAdvisoryInput, CompatibilityAdvisoryOutput, EvidenceExportFilter,
     OnboardingReadinessClass, OnboardingScorecardInput, OnboardingScorecardOutput,
@@ -523,8 +523,8 @@ struct RunArgs {
     /// tokens); the override is bounded by [`MAX_RUN_PARSER_TOKEN_COUNT`],
     /// applies to required modules too, and is recorded for exact replay.
     parser_max_token_count: Option<u64>,
-    /// Heap, console, and parser limit overrides (bd-9vouw.58).
-    limits: ExecutionLimitOverrides,
+    /// Resource limits and version-sensitive built-ins for this run.
+    overrides: ExecutionOverrides,
     /// `--safe-mode`: force deterministic Tier-R baseline execution and disable
     /// Tier-B / Compact-Tier-1 fast paths (`bd-perf-v8-qjs-gap-closure-e3bf8.8`).
     safe_mode: bool,
@@ -550,13 +550,11 @@ const MAX_RUN_CONSOLE_ENTRIES: u64 = 100_000_000;
 /// Upper bound for `--max-source-bytes` (256 MiB).
 const MAX_RUN_SOURCE_BYTES: u64 = 256 * 1024 * 1024;
 
-/// Resource-limit overrides shared by `run`, `agent-sandbox`, and strict
-/// replay (bd-9vouw.58). `None` keeps the containment default. `run` records
-/// every override in the report's replay input, so strict replay re-executes
-/// under the limits the run had; unset overrides serialize to nothing and
-/// earlier reports keep their exact bytes.
+/// Resource limits and built-in selection shared by both execution commands
+/// and both signed replay inputs. Unset overrides preserve the historical
+/// encoding. An explicit target is signed even when it matches the default.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-struct ExecutionLimitOverrides {
+struct ExecutionOverrides {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     max_heap_objects: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -565,11 +563,12 @@ struct ExecutionLimitOverrides {
     max_console_entries: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     max_source_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    node_builtins: Option<NodeBuiltinTarget>,
 }
 
-impl ExecutionLimitOverrides {
-    /// Consume the limit flag at `args[*index]` (and its value). Returns
-    /// `Ok(false)` when the flag is not a limit flag.
+impl ExecutionOverrides {
+    /// Consume one shared execution flag and its value at `args[*index]`.
     fn parse_flag(&mut self, args: &[String], index: &mut usize) -> Result<bool, String> {
         let flag = args[*index].as_str();
         let bounded = |value: u64, max: u64| {
@@ -580,6 +579,22 @@ impl ExecutionLimitOverrides {
             }
         };
         match flag {
+            "--node-builtins" => {
+                if self.node_builtins.is_some() {
+                    return Err("--node-builtins may be specified only once".to_string());
+                }
+                let target = next_arg(args, index, flag)?;
+                self.node_builtins = Some(match target.as_str() {
+                    "node22" => NodeBuiltinTarget::Node22,
+                    "node24" => NodeBuiltinTarget::Node24,
+                    "node26" => NodeBuiltinTarget::Node26,
+                    _ => {
+                        return Err(format!(
+                            "--node-builtins expects node22, node24 or node26, got `{target}`"
+                        ));
+                    }
+                });
+            }
             "--max-heap-objects" => {
                 let value = parse_positive_u64(&next_arg(args, index, flag)?, flag)?;
                 let value = bounded(value, u64::from(u32::MAX))?;
@@ -604,6 +619,9 @@ impl ExecutionLimitOverrides {
     }
 
     fn apply_to_runtime_config(&self, runtime_config: &mut RuntimeConfig) {
+        if let Some(target) = self.node_builtins {
+            runtime_config.execution.node_builtins = target;
+        }
         runtime_config.execution.max_heap_objects = self.max_heap_objects;
         runtime_config.execution.max_total_memory_bytes = self.max_heap_bytes;
         runtime_config.execution.max_console_entries = self.max_console_entries;
@@ -642,8 +660,8 @@ struct AgentSandboxArgs {
     /// Interpreter instruction budget override (bd-9vouw.58); same bound and
     /// semantics as `run --instruction-budget`.
     instruction_budget: Option<u64>,
-    /// Heap, console, and parser limit overrides (bd-9vouw.58).
-    limits: ExecutionLimitOverrides,
+    /// Resource limits and version-sensitive built-ins for this run.
+    overrides: ExecutionOverrides,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1291,9 +1309,9 @@ struct RunReplayInput {
     /// for default-budget runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     parser_max_token_count: Option<u64>,
-    /// Limit overrides used by the run (bd-9vouw.58); absent when unset.
+    /// Limits and built-ins used by the run. Absent when unset.
     #[serde(flatten)]
-    limits: ExecutionLimitOverrides,
+    overrides: ExecutionOverrides,
     /// `--goal commonjs` (bd-rff5g); absent for script and module runs.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     commonjs_entry: bool,
@@ -1421,7 +1439,7 @@ struct FailedRunReplayInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     parser_max_token_count: Option<u64>,
     #[serde(flatten)]
-    limits: ExecutionLimitOverrides,
+    overrides: ExecutionOverrides,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     commonjs_entry: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -3223,7 +3241,7 @@ fn parse_run_command(args: &[String]) -> Result<CommandSpec, String> {
     let mut cell_close_budget_ms: Option<u64> = None;
     let mut instruction_budget: Option<u64> = None;
     let mut parser_max_token_count: Option<u64> = None;
-    let mut limits = ExecutionLimitOverrides::default();
+    let mut overrides = ExecutionOverrides::default();
     let mut safe_mode = false;
     let mut witness_mode = frankenengine_engine::deterministic_replay::WitnessMode::default();
 
@@ -3396,7 +3414,7 @@ fn parse_run_command(args: &[String]) -> Result<CommandSpec, String> {
                 )?)?);
             }
             flag => {
-                if !limits.parse_flag(args, &mut index)? {
+                if !overrides.parse_flag(args, &mut index)? {
                     return Err(format!("unknown run flag `{flag}`"));
                 }
             }
@@ -3468,7 +3486,7 @@ fn parse_run_command(args: &[String]) -> Result<CommandSpec, String> {
         cell_close_budget_ms,
         instruction_budget,
         parser_max_token_count,
-        limits,
+        overrides,
         safe_mode,
         witness_mode,
     })))
@@ -3479,14 +3497,14 @@ fn parse_run_command(args: &[String]) -> Result<CommandSpec, String> {
 /// cannot change the effective budget between a run and its replay.
 fn run_runtime_config(
     instruction_budget: Option<u64>,
-    limits: &ExecutionLimitOverrides,
+    overrides: &ExecutionOverrides,
 ) -> RuntimeConfig {
     let mut runtime_config = RuntimeConfig::default();
     if let Some(budget) = instruction_budget {
         runtime_config.execution.deterministic_budget = budget;
         runtime_config.execution.throughput_budget = budget;
     }
-    limits.apply_to_runtime_config(&mut runtime_config);
+    overrides.apply_to_runtime_config(&mut runtime_config);
     runtime_config
 }
 
@@ -3505,7 +3523,7 @@ fn parse_agent_sandbox_command(args: &[String]) -> Result<CommandSpec, String> {
     let mut certificate_out: Option<PathBuf> = None;
     let mut cell_close_budget_ms: Option<u64> = None;
     let mut instruction_budget: Option<u64> = None;
-    let mut limits = ExecutionLimitOverrides::default();
+    let mut overrides = ExecutionOverrides::default();
 
     let mut index = 0usize;
     while index < args.len() {
@@ -3548,7 +3566,7 @@ fn parse_agent_sandbox_command(args: &[String]) -> Result<CommandSpec, String> {
                 instruction_budget = Some(parse_instruction_budget_flag(args, &mut index)?);
             }
             flag => {
-                if !limits.parse_flag(args, &mut index)? {
+                if !overrides.parse_flag(args, &mut index)? {
                     return Err(format!("unknown agent-sandbox flag `{flag}`"));
                 }
             }
@@ -3574,7 +3592,7 @@ fn parse_agent_sandbox_command(args: &[String]) -> Result<CommandSpec, String> {
         certificate_out,
         cell_close_budget_ms,
         instruction_budget,
-        limits,
+        overrides,
     })))
 }
 
@@ -7188,7 +7206,7 @@ fn execute_run(args: RunArgs) -> Result<i32, String> {
         commonjs_entry: args.commonjs_entry,
         auto_size_register_window: true,
         trace_id_prefix: "frankenctl-run".to_string(),
-        parser_options: args.limits.parser_options(),
+        parser_options: args.overrides.parser_options(),
         witness_mode: args.witness_mode,
         ..OrchestratorConfig::default()
     };
@@ -7230,7 +7248,7 @@ fn execute_run(args: RunArgs) -> Result<i32, String> {
     let mut orchestrator =
         ExecutionOrchestrator::try_new_with_runtime_config_authority_and_identities(
             orchestrator_config,
-            run_runtime_config(args.instruction_budget, &args.limits),
+            run_runtime_config(args.instruction_budget, &args.overrides),
             AmbientAuthorityGrant::DenyAll,
             evidence_authority.clone(),
             configured_evidence
@@ -7279,7 +7297,7 @@ fn execute_run(args: RunArgs) -> Result<i32, String> {
                 parse_goal: args.parse_goal,
                 instruction_budget: args.instruction_budget,
                 parser_max_token_count: args.parser_max_token_count,
-                limits: args.limits,
+                overrides: args.overrides,
                 commonjs_entry: args.commonjs_entry,
                 profile_execution: args.emit_profile.is_some(),
                 safe_mode: args.safe_mode,
@@ -7458,7 +7476,7 @@ fn execute_run(args: RunArgs) -> Result<i32, String> {
         instruction_budget: args.instruction_budget,
         clock_epoch_ms: resolved_clock_epoch_ms,
         parser_max_token_count: args.parser_max_token_count,
-        limits: args.limits,
+        overrides: args.overrides,
         commonjs_entry: args.commonjs_entry,
         profile_execution: args.emit_profile.is_some(),
         safe_mode: args.safe_mode,
@@ -8243,7 +8261,7 @@ fn execute_agent_sandbox(args: AgentSandboxArgs) -> Result<i32, String> {
     let mut orchestrator_config = OrchestratorConfig {
         parse_goal: args.parse_goal,
         trace_id_prefix: "frankenctl-agent-sandbox".to_string(),
-        parser_options: args.limits.parser_options(),
+        parser_options: args.overrides.parser_options(),
         ..OrchestratorConfig::default()
     };
     if let Some(cell_close_budget_ms) = args.cell_close_budget_ms {
@@ -8260,7 +8278,7 @@ fn execute_agent_sandbox(args: AgentSandboxArgs) -> Result<i32, String> {
     .map_err(|error| format!("failed to initialize runtime evidence authority: {error}"))?;
     let mut orchestrator = ExecutionOrchestrator::try_new_with_runtime_config_and_authority(
         orchestrator_config,
-        run_runtime_config(args.instruction_budget, &args.limits),
+        run_runtime_config(args.instruction_budget, &args.overrides),
         AmbientAuthorityGrant::DenyAll,
         evidence_authority.clone(),
     )
@@ -8300,7 +8318,7 @@ fn execute_agent_sandbox(args: AgentSandboxArgs) -> Result<i32, String> {
                 parse_goal: args.parse_goal,
                 instruction_budget: args.instruction_budget,
                 parser_max_token_count: None,
-                limits: args.limits,
+                overrides: args.overrides,
                 commonjs_entry: false,
                 profile_execution: false,
                 safe_mode: false,
@@ -8418,7 +8436,7 @@ fn execute_agent_sandbox(args: AgentSandboxArgs) -> Result<i32, String> {
         instruction_budget: args.instruction_budget,
         clock_epoch_ms: None,
         parser_max_token_count: None,
-        limits: args.limits,
+        overrides: args.overrides,
         commonjs_entry: false,
         profile_execution: false,
         safe_mode: false,
@@ -10553,7 +10571,7 @@ struct FailedRunEmitContext<'a> {
     parse_goal: ParseGoal,
     instruction_budget: Option<u64>,
     parser_max_token_count: Option<u64>,
-    limits: ExecutionLimitOverrides,
+    overrides: ExecutionOverrides,
     commonjs_entry: bool,
     profile_execution: bool,
     safe_mode: bool,
@@ -10704,10 +10722,10 @@ mod failed_run_input_compatibility_tests {
             None,
         )
         .expect("runtime authority");
-        let limits = ExecutionLimitOverrides::default();
+        let overrides = ExecutionOverrides::default();
         let mut orchestrator = ExecutionOrchestrator::try_new_with_runtime_config_and_authority(
             config.clone(),
-            run_runtime_config(None, &limits),
+            run_runtime_config(None, &overrides),
             AmbientAuthorityGrant::DenyAll,
             authority.clone(),
         )
@@ -10745,7 +10763,7 @@ mod failed_run_input_compatibility_tests {
             parse_goal: config.parse_goal,
             instruction_budget: None,
             parser_max_token_count: None,
-            limits,
+            overrides,
             commonjs_entry: true,
             profile_execution: false,
             safe_mode: false,
@@ -10914,7 +10932,7 @@ fn emit_orchestration_failure(
                     instruction_budget: ctx.instruction_budget,
                     clock_epoch_ms: ctx.clock_epoch_ms,
                     parser_max_token_count: ctx.parser_max_token_count,
-                    limits: ctx.limits,
+                    overrides: ctx.overrides,
                     commonjs_entry: ctx.commonjs_entry,
                     profile_execution: ctx.profile_execution,
                     safe_mode: ctx.safe_mode,
@@ -13799,7 +13817,7 @@ fn execute_run_report_replay(args: ReplayArgs) -> Result<i32, String> {
         policy_id: input.policy_id.clone(),
         epoch: SecurityEpoch::from_raw(input.policy_epoch),
         cell_close_budget_ms: input.cell_close_budget_ms,
-        parser_options: input.limits.parser_options(),
+        parser_options: input.overrides.parser_options(),
         witness_mode: input.witness_mode,
         ..OrchestratorConfig::default()
     };
@@ -13815,7 +13833,7 @@ fn execute_run_report_replay(args: ReplayArgs) -> Result<i32, String> {
     .map_err(|error| format!("failed to initialize replay evidence authority: {error}"))?;
     let mut orchestrator = ExecutionOrchestrator::try_new_with_runtime_config_and_authority(
         orchestrator_config,
-        run_runtime_config(input.instruction_budget, &input.limits),
+        run_runtime_config(input.instruction_budget, &input.overrides),
         AmbientAuthorityGrant::DenyAll,
         evidence_authority,
     )
@@ -14214,7 +14232,7 @@ fn execute_failed_run_report_replay(
         policy_id: input.policy_id.clone(),
         epoch: SecurityEpoch::from_raw(input.policy_epoch),
         cell_close_budget_ms: input.cell_close_budget_ms,
-        parser_options: input.limits.parser_options(),
+        parser_options: input.overrides.parser_options(),
         witness_mode: input.witness_mode,
         ..OrchestratorConfig::default()
     };
@@ -14230,7 +14248,7 @@ fn execute_failed_run_report_replay(
     .map_err(|error| format!("failed to initialize replay evidence authority: {error}"))?;
     let mut orchestrator = ExecutionOrchestrator::try_new_with_runtime_config_and_authority(
         orchestrator_config,
-        run_runtime_config(input.instruction_budget, &input.limits),
+        run_runtime_config(input.instruction_budget, &input.overrides),
         AmbientAuthorityGrant::DenyAll,
         evidence_authority,
     )
@@ -19593,10 +19611,11 @@ fn check_usage() -> String {
     .join("\n")
 }
 
-/// Shared help text for the limit flags of `run` and `agent-sandbox`
-/// (bd-9vouw.58).
-const EXECUTION_LIMITS_HELP: &str =
-    "  Limit flags (all optional, all recorded in the report's replay input):
+/// Shared execution options for `run` and `agent-sandbox`.
+const EXECUTION_OVERRIDES_HELP: &str = "  Both commands record these optional settings for replay.
+  --node-builtins selects version-sensitive behavior (default node22).
+  node24 includes Atomics.pause. node26 also preserves readable byte
+  chunks. This flag grants no capabilities and runs no external engine.
   --max-heap-objects caps live heap objects (default 100000 on the
   deterministic profile, 1000000 on the throughput profile).
   --max-heap-bytes caps estimated memory (default 64 MiB / 512 MiB).
@@ -19700,6 +19719,7 @@ fn run_usage() -> String {
         "       --trust-snapshot <public.json> --expected-trust-digest <64-hex-digest>]",
         "      [--instruction-budget <n>] [--parser-max-tokens <n>] [--max-heap-objects <n>]",
         "      [--max-heap-bytes <n>] [--max-console-entries <n>] [--max-source-bytes <n>]",
+        "      [--node-builtins node22|node24|node26]",
         "",
         "  --goal commonjs runs the entry as a CommonJS module, as Node runs a .js",
         "  entry outside a \"type\": \"module\" package: require, module, exports,",
@@ -19718,7 +19738,7 @@ fn run_usage() -> String {
         "  121349). Exhaustion still fails closed; the value is recorded in the",
         "  report's replay input so strict replay reuses it.",
         "",
-        EXECUTION_LIMITS_HELP,
+        EXECUTION_OVERRIDES_HELP,
         "",
         "  --emit-trace writes the run's recorded nondeterminism trace — the",
         "  exact input `frankenctl replay debug --trace` consumes, enabling",
@@ -19784,6 +19804,7 @@ fn agent_sandbox_usage() -> String {
         "      [--data-contract <contract.json>] [--purpose <purpose>] [--certificate-out <bundle-dir>]",
         "      [--cell-close-budget-ms <n>] [--instruction-budget <n>] [--max-heap-objects <n>]",
         "      [--max-heap-bytes <n>] [--max-console-entries <n>] [--max-source-bytes <n>]",
+        "      [--node-builtins node22|node24|node26]",
         "",
         "  Runs AI-agent-generated code under the tool authority the manifest",
         "  declares (franken-engine.agent-sandbox-manifest.v1): each tool grant",
@@ -19820,7 +19841,7 @@ fn agent_sandbox_usage() -> String {
         "",
         "  --instruction-budget overrides the interpreter instruction budget",
         "  (default 100000, at most 10000000000).",
-        EXECUTION_LIMITS_HELP,
+        EXECUTION_OVERRIDES_HELP,
     ]
     .join("\n")
 }

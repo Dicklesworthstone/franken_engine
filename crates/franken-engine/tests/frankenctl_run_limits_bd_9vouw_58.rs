@@ -50,6 +50,103 @@ fn stderr_of(output: &Output) -> String {
 }
 
 #[test]
+fn node_builtins_are_selected_and_authenticated_in_success_and_failure_replay() {
+    for (name, target, fail, expected) in [
+        ("implicit", None, false, "undefined"),
+        ("old", Some("node22"), false, "undefined"),
+        ("pause", Some("node24"), false, "function"),
+        ("latest", Some("node26"), false, "function"),
+        ("failed", Some("node26"), true, "function"),
+    ] {
+        let dir = temp_dir(&format!("fe_builtins_{name}"));
+        let source = dir.join("probe.js");
+        let report = dir.join("report.json");
+        let trust = dir.join("trust.json");
+        let tail = if fail {
+            "throw new Error('after probe');"
+        } else {
+            ""
+        };
+        fs::write(
+            &source,
+            format!("console.log(typeof Atomics.pause); {tail}"),
+        )
+        .unwrap();
+        let mut args = vec![
+            "run",
+            "--input",
+            utf8(&source),
+            "--extension-id",
+            "builtin-target",
+            "--emit-evidence-trust",
+            utf8(&trust),
+            "--out",
+            utf8(&report),
+        ];
+        if let Some(target) = target {
+            args.extend(["--node-builtins", target]);
+        }
+        let output = frankenctl(&args);
+        assert_eq!(
+            output.status.success(),
+            !fail,
+            "{name} {}",
+            stderr_of(&output)
+        );
+        let mut run: serde_json::Value =
+            serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
+        let input = &run["replay_input"];
+        assert_eq!(
+            input.get("node_builtins"),
+            target.map(serde_json::Value::from).as_ref()
+        );
+        let execution = if fail { &input["execution"] } else { &run };
+        assert_eq!(execution["console_output"][0]["message"], expected);
+        let digest = run["evidence_trust_snapshot_digest"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let replay = |path: &Path| {
+            frankenctl(&[
+                "replay",
+                "run",
+                "--trace",
+                utf8(path),
+                "--mode",
+                "strict",
+                "--trust-snapshot",
+                utf8(&trust),
+                "--expected-trust-digest",
+                &digest,
+            ])
+        };
+        let repeated = replay(&report);
+        assert!(repeated.status.success(), "{name} {}", stderr_of(&repeated));
+        let result: serde_json::Value = serde_json::from_slice(&repeated.stdout).unwrap();
+        assert_eq!(result["complete"], true);
+        assert_eq!(result["evidence_authenticated"], true);
+
+        // Even swapping targets with the same observable result for this
+        // program must break the signature before any re-execution.
+        let other = if target == Some("node26") {
+            "node24"
+        } else {
+            "node26"
+        };
+        run["replay_input"]["node_builtins"] = serde_json::json!(other);
+        let tampered = dir.join("tampered.json");
+        fs::write(&tampered, serde_json::to_vec(&run).unwrap()).unwrap();
+        let rejected = replay(&tampered);
+        assert!(!rejected.status.success());
+        let message = stderr_of(&rejected);
+        assert!(
+            message.contains("signed replay input rejected"),
+            "{message}"
+        );
+    }
+}
+
+#[test]
 fn default_token_budget_fails_closed_with_the_flag_named_bd_9vouw_58() {
     let dir = temp_dir("fe_run_parser_default");
     let source = dir.join("large.js");

@@ -10160,16 +10160,13 @@ impl Heap {
         if len_cur != Some(i64::from(elem_index)) {
             return Err(value);
         }
-        let predicted_delta = slot
+        let Some(predicted_delta) = slot
             .object
             .properties
-            .predict_dense_push_delta(&value, false)
-            .unwrap_or_else(|| {
-                estimate_index_property_entry_bytes(
-                    elem_index,
-                    InterpreterCore::estimate_value_bytes(&value),
-                )
-            });
+            .plain_array_append_delta(elem_index, &value, false)
+        else {
+            return Err(value);
+        };
         if predicted_delta > max_delta_bytes {
             return Err(value);
         }
@@ -10263,21 +10260,13 @@ impl Heap {
                     _ => return Err(value),
                 }
             };
-        let predicted_delta = slot
-            .object
-            .properties
-            .predict_dense_push_delta(&value, needs_length_init)
-            .unwrap_or_else(|| {
-                let elem_b = estimate_index_property_entry_bytes(
-                    elem_index,
-                    InterpreterCore::estimate_value_bytes(&value),
-                );
-                if needs_length_init {
-                    elem_b.saturating_add(8)
-                } else {
-                    elem_b
-                }
-            });
+        let Some(predicted_delta) =
+            slot.object
+                .properties
+                .plain_array_append_delta(elem_index, &value, needs_length_init)
+        else {
+            return Err(value);
+        };
         if predicted_delta > max_delta_bytes {
             return Err(value);
         }

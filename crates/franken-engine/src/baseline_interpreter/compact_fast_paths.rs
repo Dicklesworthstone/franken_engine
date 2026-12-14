@@ -14909,6 +14909,81 @@ mod tests {
     }
 
     #[test]
+    fn fast_tarjan_grown_length_cannot_buy_sparse_conversion_for_one_packed_slot() {
+        for init_allowed in [false, true] {
+            let mut cfg = InterpreterConfig::quickjs_defaults();
+            cfg.granted_capabilities = test_capabilities();
+            let mut core = InterpreterCore::new(cfg, "packed-gap");
+            let id = core
+                .alloc_array_from_values(&[Value::Int(1), Value::Int(2)])
+                .unwrap();
+            core.set_object_property(id, "length".to_owned(), Value::Int(8))
+                .unwrap();
+            let slot = id.0 as usize;
+            let before = core.heap.value.estimated_bytes();
+            let snapshot = core.heap.value.get(slot).unwrap().clone();
+            assert_eq!(snapshot.cached_dense_length, Some(8));
+            assert_eq!(snapshot.properties.dense_elems_len(), 2);
+            let element = Value::Int(99);
+            let charge = snapshot
+                .properties
+                .predict_dense_push_delta(&element, false)
+                .unwrap();
+            let (released, acquired) = snapshot.properties.insert_delta("8", &element);
+            assert!(acquired > released + charge);
+            let result = if init_allowed {
+                let shapes = (
+                    core.shape_table.empty_array_shape_id(),
+                    core.shape_table.dense_array_with_length_shape_id(),
+                );
+                core.heap.value.append_plain_dense_index_or_init(
+                    slot,
+                    8,
+                    element.clone(),
+                    charge,
+                    None,
+                    shapes,
+                )
+            } else {
+                core.heap
+                    .value
+                    .append_plain_dense_index(slot, 8, element.clone(), charge)
+            };
+            assert_eq!(result, Err(element));
+            assert_eq!(core.heap.value.get(slot), Some(&snapshot));
+            assert_eq!(core.heap.value.estimated_bytes(), before);
+        }
+    }
+
+    #[test]
+    fn fast_tarjan_appends_after_growing_length_preserve_holes_and_accounting() {
+        for (src, answer) in [
+            (
+                "var a=[1,2],i=0,n=0;a.length=8;while(i<100){n+=a.push(i);i++;} n;",
+                Value::Int(5850),
+            ),
+            (
+                "var a=[1,2],i=0,n=0;a.length=8;while(i<100){a[a.length]=i;n+=a.length;i++;} n;",
+                Value::Int(5850),
+            ),
+            (
+                "var a=[1,2],i=0,n=0;a[5]=20;while(i<100){a.push(i);n+=a.length;i++;} n;",
+                Value::Int(5650),
+            ),
+            (
+                "var a=[1,2],i=0;a.length=5;while(i<60){a.push(i,i+1);i++;} [a.length,a[1],a[4],a[5],a[124]].join(',');",
+                Value::str("125,2,,0,60"),
+            ),
+            (
+                "var a=[1,2],i=0;a.length=9;while(i<20){a.push(i);i++;} [a.length,a[0],a[8],a[9],a[28],8 in a].join(',');",
+                Value::str("29,1,,0,19,false"),
+            ),
+        ] {
+            assert_fast_matches_tier_r(src, answer, 100_000);
+        }
+    }
+
+    #[test]
     fn fast_tarjan_literal_transitions_preserve_names_and_distinct_objects() {
         for (source, expected) in [
             (

@@ -2397,6 +2397,34 @@ impl ObjectProperties {
         Some(elem_delta.saturating_add(len_delta))
     }
 
+    /// Cost of appending to a verified missing array index. Increasing
+    /// `length` can leave the packed storage shorter than the logical
+    /// array. A gap or a packed-limit crossing materializes every slot,
+    /// so defer that conversion to the ordinary insert_delta projection.
+    #[inline]
+    pub(super) fn plain_array_append_delta(
+        &self,
+        index: u32,
+        value: &Value,
+        init_length: bool,
+    ) -> Option<u64> {
+        if init_length && !matches!(self.ordinary, OrdinaryProps::Empty) {
+            return None;
+        }
+        if self.is_dense_sparse() {
+            return (!init_length).then(|| {
+                super::estimate_index_property_entry_bytes(
+                    index,
+                    InterpreterCore::estimate_value_bytes(value),
+                )
+            });
+        }
+        if index != self.dense_elems_len() {
+            return None;
+        }
+        self.predict_dense_push_delta(value, init_length)
+    }
+
     /// Append a validated short string without materializing a temporary
     /// JsString. Only element storage can change. Return that component's
     /// old and new sizes, leaving named properties and length alone.

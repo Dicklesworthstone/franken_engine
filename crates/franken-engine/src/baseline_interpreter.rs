@@ -6278,7 +6278,8 @@ impl BuiltinFunction {
             BuiltinFunctionKind::StringIterator | BuiltinFunctionKind::GeneratorIteratorSelf => {
                 "@@iterator"
             }
-            BuiltinFunctionKind::ProxyRevoke => "revoke",
+            // ES2020 26.2.2.1.1: Proxy revocation functions are anonymous (`name === ""`).
+            BuiltinFunctionKind::ProxyRevoke => "",
             BuiltinFunctionKind::ObjectProtoSetter => "set __proto__",
             BuiltinFunctionKind::CallableProxy => "",
             BuiltinFunctionKind::UrlMethod => {

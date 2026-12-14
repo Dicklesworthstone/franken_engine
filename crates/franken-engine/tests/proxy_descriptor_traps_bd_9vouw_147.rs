@@ -1077,11 +1077,13 @@ fn string_exotic_define_own_property_direct_and_through_nested_proxies() {
             (Object.preventExtensions(s), Reflect.defineProperty(p2, 'foo', { value: 5 })),
             Reflect.defineProperty(p2, '1', { value: 't' }),
             s[0] + s[1] + s[2],
+            // ES2020 26.2.2.1.1: Proxy revocation functions are anonymous (`name === ""`).
+            JSON.stringify(Object.getOwnPropertyDescriptor(Proxy.revocable({}, {}).revoke, 'name')),
         ];
         out.join('|');
     "#;
     assert_eq!(
         eval(source),
-        "true|4|TypeError|TypeError|true|true|false|false|false|false|TypeError|true|false|false|true|str"
+        "true|4|TypeError|TypeError|true|true|false|false|false|false|TypeError|true|false|false|true|str|{\"value\":\"\",\"writable\":false,\"enumerable\":false,\"configurable\":true}"
     );
 }

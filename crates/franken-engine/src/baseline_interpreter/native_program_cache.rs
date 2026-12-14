@@ -1082,6 +1082,63 @@ mod tests {
     }
 
     #[test]
+    fn packed_native_factories_keep_charges_and_source_locations_on_disk_and_in_memory() {
+        let context = context()
+            .with_authenticated_commonjs_runtime_bindings()
+            .with_preserved_runtime_module_loads();
+        let dir = tempfile::tempdir().unwrap();
+        let fingerprint = executable_build_fingerprint().expect("test executable");
+        let mut memory = NativeProgramCache::new();
+        for (native, label) in [
+            (NativeBuiltinModule::Fs, "\0franken-engine/native-fs"),
+            (
+                NativeBuiltinModule::Stream,
+                "\0franken-engine/native-stream",
+            ),
+        ] {
+            let tree = crate::lowering_pipeline::native_runtime_module_tree(native).unwrap();
+            let mut input = Ir0Module::from_syntax_tree(tree, label);
+            input.script_strict = Some(false);
+            let lowered = lower_ir0_to_ir3(&input, &context).unwrap();
+            let flow_ceiling = crate::lowering_pipeline::lowered_unit_flow_label_ceiling(
+                &lowered.ir2,
+                context.host_io_exception_provenance,
+            );
+            let compiled = CompiledNativeProgram {
+                module: Arc::new(lowered.ir3),
+                flow_ceiling,
+                static_bounded_ceiling: None,
+                cjs_scan_summary: CjsExportScanSummary::default(),
+            };
+            let key = NativeProgramKey::for_authenticated_factory(
+                native, label, true, false, &context, false,
+            )
+            .unwrap();
+            let original = &compiled.module;
+            assert!(!original.function_sources.is_empty());
+            let charge = InterpreterCore::retained_module_program_bytes(original, label);
+            store_to_disk_in_dir(dir.path(), &key, &compiled, &fingerprint);
+            let disk = load_from_disk_in_dir(dir.path(), &key, &fingerprint)
+                .unwrap_or_else(|| panic!("disk miss for {native:?}"));
+            memory.insert(key.clone(), disk.clone(), estimate_entry_bytes(&disk));
+            let hit = memory.get(&key).expect("in-memory hit");
+            assert!(Arc::ptr_eq(&hit.module, &disk.module));
+            assert_eq!(hit.flow_ceiling, compiled.flow_ceiling);
+            assert_eq!(&hit.module, original);
+            assert_eq!(hit.module.content_hash(), original.content_hash());
+            assert_eq!(hit.module.function_sources, original.function_sources);
+            assert_eq!(
+                hit.module.instruction_locations,
+                original.instruction_locations
+            );
+            assert_eq!(
+                InterpreterCore::retained_module_program_bytes(&hit.module, label),
+                charge
+            );
+        }
+    }
+
+    #[test]
     fn persistent_disk_cache_roundtrips_bit_identical_and_rejects_tampering() {
         let dir = tempfile::tempdir().expect("temp cache dir");
         let syntax = ir0("function add(x) { return x + 2; } add(40);");

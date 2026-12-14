@@ -61,6 +61,7 @@ struct Induction {
 impl Induction {
     fn recognize(
         registers: &[Value],
+        body: &[FastOp],
         update: FastOp,
         compare: FastOp,
         jump: FastOp,
@@ -68,12 +69,30 @@ impl Induction {
     ) -> Option<Self> {
         let counter = update.dst;
         let condition = compare.dst;
-        if update.lhs != counter || jump.lhs != condition || jump.payload != entry.body as u64 {
+        if jump.lhs != condition || jump.payload != entry.body as u64 {
             return None;
         }
         let ascending = match update.opcode {
-            Op::Inc => true,
-            Op::Dec => false,
+            Op::Inc | Op::Dec if update.lhs == counter => update.opcode == Op::Inc,
+            // An explicit i = i + step can use the same proof as ++i
+            // only if neither the body nor its test can replace step.
+            Op::Add | Op::Sub => {
+                let step = if update.lhs == counter {
+                    update.rhs
+                } else if update.opcode == Op::Add && update.rhs == counter {
+                    update.lhs
+                } else {
+                    return None;
+                };
+                if step == counter || step == condition || body.iter().any(|op| op.dst == step) {
+                    return None;
+                }
+                match integer(registers, step)? {
+                    1 => update.opcode == Op::Add,
+                    -1 => update.opcode == Op::Sub,
+                    _ => return None,
+                }
+            }
             _ => return None,
         };
         let jump_on_true = match jump.opcode {
@@ -416,7 +435,7 @@ pub(super) fn attempt(
     if test_first && entry.header.checked_sub(entry.body)? != ops.len() - 2 {
         return None;
     }
-    let induction = Induction::recognize(registers, *update, *compare, *jump, entry)?;
+    let induction = Induction::recognize(registers, body, *update, *compare, *jump, entry)?;
     let count = induction.until_exit.min(limit);
     if count < MIN_BATCH || count > 4096 {
         return None;
@@ -565,6 +584,81 @@ mod tests {
         attempt(regs, ops, BODY_FIRST, cap, u64::MAX, 0, || {
             panic!("unexpected poll")
         })
+    }
+
+    #[test]
+    fn integer_loop_accepts_invariant_unit_addends_in_both_directions() {
+        for (opcode, lhs, rhs, unit, stride) in [
+            (Op::Add, 1, 4, 1, 1),
+            (Op::Add, 4, 1, 1, 1),
+            (Op::Sub, 1, 4, -1, 1),
+            (Op::Add, 1, 4, -1, -1),
+            (Op::Add, 4, 1, -1, -1),
+            (Op::Sub, 1, 4, 1, -1),
+        ] {
+            let mut ops = sum();
+            ops[1] = instruction(opcode, 1, lhs, rhs);
+            let start = if stride > 0 { 8 } else { 100 };
+            let bound = if stride > 0 { 100 } else { 8 };
+            ops[2].opcode = if stride > 0 { Op::Lt } else { Op::Gt };
+            for entry in [BODY_FIRST, Entry { body: 0, header: 2 }] {
+                for cap in [8, 63, 64, 91, 92, 4096] {
+                    let mut regs = [
+                        Value::Int(3),
+                        Value::Int(start),
+                        Value::Int(bound),
+                        Value::Undefined,
+                        Value::Int(unit),
+                    ];
+                    let batch =
+                        attempt(&mut regs, &ops, entry, cap, u64::MAX, 0, || false).unwrap();
+                    let n = cap.min(92);
+                    let exit = entry.header == 0 && n == 92;
+                    let expected = 3 + (0..n as i64).map(|k| start + k * stride).sum::<i64>();
+                    assert_eq!(
+                        (batch.iterations, batch.exited, batch.dirty_end),
+                        (n, exit, 4)
+                    );
+                    assert_eq!(
+                        regs,
+                        [
+                            Value::Int(expected),
+                            Value::Int(start + n as i64 * stride),
+                            Value::Int(bound),
+                            Value::Bool(!exit),
+                            Value::Int(unit)
+                        ]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn integer_loop_never_treats_reassigned_or_nonunit_steps_as_increments() {
+        for (lhs, rhs, unit, opcode) in [
+            (1, 0, 1, Op::Add),
+            (1, 1, 1, Op::Add),
+            (1, 3, 1, Op::Add),
+            (1, 4, 0, Op::Add),
+            (1, 4, 2, Op::Add),
+            (4, 1, 1, Op::Sub),
+            (1, 4, -1, Op::Add),
+            (1, 5, 1, Op::Add),
+        ] {
+            let mut ops = sum();
+            ops[1] = instruction(opcode, 1, lhs, rhs);
+            let mut regs = [
+                Value::Int(1),
+                Value::Int(1),
+                Value::Int(32),
+                Value::Int(1),
+                Value::Int(unit),
+            ];
+            let initial = regs.clone();
+            assert!(advance(&mut regs, &ops, 64).is_none());
+            assert_eq!(regs, initial);
+        }
     }
 
     #[test]

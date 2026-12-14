@@ -6413,7 +6413,7 @@ fn nested_module_declarations_are_syntax_errors_even_inside_script_subgrammars()
             format!("class C {{ static {{ {item} }} }}"),
         ] {
             for goal in [ParseGoal::Script, ParseGoal::Module] {
-                let error = parser.parse(&source, goal).unwrap_err();
+                let error = parser.parse(source.as_str(), goal).unwrap_err();
                 assert_eq!(error.code, ParseErrorCode::InvalidSyntax, "{source}");
             }
         }

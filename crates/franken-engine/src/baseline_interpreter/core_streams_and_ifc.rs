@@ -10955,6 +10955,13 @@ impl InterpreterCore {
                 Value::BuiltinFunction(BuiltinFunction::promise_with_resolvers()),
             ),
         ])?;
+        if self.config.node_builtins.has_promise_try() {
+            self.set_object_property(
+                properties,
+                "try".to_owned(),
+                Value::BuiltinFunction(BuiltinFunction::new_kind(BuiltinFunctionKind::PromiseTry)),
+            )?;
+        }
         self.mark_builtin_members_non_enumerable(properties)?;
         self.mark_materialized_constructor_name_and_length(properties)?;
         self.define_species_getter(properties, "Promise")?;
@@ -18386,6 +18393,7 @@ impl InterpreterCore {
             | BuiltinFunctionKind::PromiseAllSettled
             | BuiltinFunctionKind::PromiseAny
             | BuiltinFunctionKind::PromiseWithResolvers
+            | BuiltinFunctionKind::PromiseTry
             | BuiltinFunctionKind::PromiseConstructor
             | BuiltinFunctionKind::DateConstructor
             | BuiltinFunctionKind::DateNow

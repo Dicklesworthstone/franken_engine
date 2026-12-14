@@ -330,6 +330,85 @@ impl InterpreterCore {
         Ok(Value::Undefined)
     }
 
+    /// Node 24 and 26 implement the ES2025 order. Construct the capability
+    /// before the synchronous callback, even when it returns a native promise.
+    /// Only the callback's JavaScript exception becomes a rejection.
+    pub(super) fn promise_try_call(
+        &mut self,
+        module: &Ir3Module,
+        args: RegRange,
+        receiver: Option<&Value>,
+    ) -> Result<Value, InterpreterError> {
+        let constructor = Self::promise_static_this(receiver, "try")?;
+        let label = self.join_arg_range_with_object_mutation_label(args)?;
+        self.join_into_pending_hostcall_result_label(Some(label.clone()))?;
+        let roots = if Self::is_intrinsic_promise_constructor(&constructor) {
+            Vec::new()
+        } else {
+            self.check_temporary_memory_budget(
+                u64::from(args.count).saturating_mul(size_of::<Value>() as u64),
+            )?;
+            self.call_arguments(args)?
+        };
+        let capability = self.new_promise_capability_record(module, constructor, roots)?;
+        let context = self.promise_rejection_context(label)?;
+        let callback = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
+        let completion = if callback.is_callable() {
+            let count = args.count.saturating_sub(1);
+            self.preflight_inline_method_call_with_argument_label_and_temporary(
+                Some(module),
+                &callback,
+                count as usize,
+                Some(&context),
+                (u64::from(count) + 3).saturating_mul(size_of::<Value>() as u64),
+            )?;
+            let arguments = self.call_arguments(RegRange {
+                start: args.start.saturating_add(1),
+                count,
+            })?;
+            let held = vec![
+                capability.promise.clone(),
+                capability.resolve.clone(),
+                capability.reject.clone(),
+            ];
+            self.with_gc_nested_request(held, |core| {
+                core.invoke_inline_method_call_with_argument_label_preflighted(
+                    Some(module),
+                    callback,
+                    Value::Undefined,
+                    arguments,
+                    Some(context.clone()),
+                )
+            })
+        } else {
+            Err(InterpreterError::TypeError {
+                expected: "callable Promise.try callback".to_owned(),
+                got: callback.type_name().to_owned(),
+            })
+        };
+        let (settle, value, label) = match completion {
+            Ok((value, label)) => (capability.resolve, value, label),
+            Err(error) => {
+                let (thrown, label) = self.promise_rejection_completion(error)?;
+                (capability.reject, thrown, label)
+            }
+        };
+        let label = context.join(&label);
+        self.join_into_pending_hostcall_result_label(Some(label.clone()))?;
+        let (_, settlement_label) =
+            self.with_gc_nested_request(vec![capability.promise.clone()], |core| {
+                core.invoke_inline_method_call_with_argument_label(
+                    Some(module),
+                    settle,
+                    Value::Undefined,
+                    vec![value],
+                    Some(label),
+                )
+            })?;
+        self.join_into_pending_hostcall_result_label(Some(settlement_label))?;
+        Ok(capability.promise)
+    }
+
     /// ES2020 25.6.4.5.1 PromiseResolve(C, x):
     /// a promise whose `constructor` is C is returned as is; anything else
     /// resolves a new capability of C.

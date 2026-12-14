@@ -56,6 +56,124 @@ fn assert_fixture(source: &str, expected: &str) {
     }
 }
 
+#[test]
+fn promise_try_invokes_the_constructor_before_the_callback_on_node_targets() {
+    let active = module(
+        r#"
+const d = Object.getOwnPropertyDescriptor(Promise, 'try');
+console.log(typeof Promise.try, d.value.name, d.value.length, d.enumerable, d.writable, d.configurable);
+var log = [];
+function C(exec) {
+    log.push('new');
+    exec(v => log.push('+' + v), e => log.push('-' + e));
+}
+const instance = Promise.try.call(C, function (x, y) {
+    'use strict';
+    log.push(this === undefined, arguments.length);
+    return x + y;
+}, 40, 2);
+Promise.try.call(C, () => { throw 7; });
+try { Promise.try.call({}, () => log.push('unexpected')); } catch (e) { log.push(e.name); }
+console.log(instance instanceof C, log.join(','));
+const tag = {};
+function Bad(exec) { exec(() => { throw tag; }, () => log.push('wrong')); }
+try { Promise.try.call(Bad, () => 1); } catch (e) { console.log(e === tag); }
+const same = Promise.resolve(6);
+const copy = Promise.try(() => same);
+console.log(copy === same);
+class Task extends Promise {}
+const job = Task.try(() => 5);
+console.log(job instanceof Task, job.constructor === Task);
+(async () => {
+    console.log(await job, await copy);
+    try { await Promise.try(() => { throw tag; }); } catch (e) { console.log(e === tag); }
+    try { await Promise.try(); } catch (e) { console.log(e instanceof TypeError); }
+    const result = await Promise.try(() => ({ then(ok) { ok(9); } }));
+    console.log(result);
+})();
+"#,
+    );
+    let inactive = module("console.log(Object.hasOwn(Promise, 'try'), typeof Promise.try);");
+    let expected = concat!(
+        "function try 1 false true true\ntrue new,true,2,+42,new,-7,TypeError\n",
+        "true\nfalse\ntrue true\n5 6\ntrue\ntrue\n9"
+    );
+    for (target, program, output) in [
+        (NodeBuiltinTarget::Node22, &inactive, "false undefined"),
+        (NodeBuiltinTarget::Node24, &active, expected),
+        (NodeBuiltinTarget::Node26, &active, expected),
+    ] {
+        for throughput in [false, true] {
+            for stress in [None, Some(7)] {
+                let mut cfg = config(throughput);
+                cfg.node_builtins = target;
+                let mut core = InterpreterCore::new(cfg, "promise-try");
+                core.set_gc_stress_interval(stress);
+                let result = core.execute(program).expect("Promise.try execution");
+                let actual = result
+                    .console_output
+                    .iter()
+                    .map(|line| line.message.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert_eq!(actual, output, "{target:?} {throughput} {stress:?}");
+                assert_eq!(core.memory_walk_drift(), 0);
+            }
+        }
+    }
+}
+
+#[test]
+fn promise_try_retains_settlement_labels_and_propagates_resource_errors() {
+    let base = module("0;");
+    let exhausted =
+        module("Promise.try(() => { while (true) {} }).catch(() => console.log('caught'));");
+    for throughput in [false, true] {
+        let mut cfg = config(throughput);
+        cfg.node_builtins = NodeBuiltinTarget::Node26;
+        let mut core = InterpreterCore::new(cfg.clone(), "promise-try-labels");
+        core.execute(&base).unwrap();
+        let constructor = core.alloc_promise_global().unwrap();
+        for (callback, rejected) in [
+            (
+                Value::BuiltinFunction(BuiltinFunction::new_kind(BuiltinFunctionKind::MathAbs)),
+                false,
+            ),
+            (Value::Undefined, true),
+        ] {
+            core.clear_pending_hostcall_result_label();
+            core.write_reg_with_label(1, callback, Label::Secret)
+                .unwrap();
+            core.write_reg_with_label(2, Value::Int(-3), Label::Public)
+                .unwrap();
+            let result = core
+                .promise_try_call(&base, RegRange { start: 1, count: 2 }, Some(&constructor))
+                .unwrap();
+            let Value::Promise(id) = result else {
+                panic!("native promise expected")
+            };
+            let record = core
+                .promise_store
+                .get(crate::promise_model::PromiseHandle(id))
+                .unwrap();
+            assert_eq!(record.label, Label::Secret);
+            assert_eq!(matches!(record.state, PromiseState::Rejected(_)), rejected);
+            assert_eq!(
+                matches!(record.state, PromiseState::Fulfilled(_)),
+                !rejected
+            );
+        }
+        cfg.instruction_budget = 2_000;
+        let mut core = InterpreterCore::new(cfg, "promise-try-limit");
+        let outcome = core.execute(&exhausted);
+        assert!(matches!(
+            outcome,
+            Err(InterpreterError::BudgetExhausted { .. })
+        ));
+        assert!(core.console_output.is_empty());
+    }
+}
+
 const CLOSE_IDENTITY_SOURCE: &str = r#"
 (async () => {
   const reasons = [undefined, null, false, -0, Symbol('reason'), 17n, '\ud800', function reason() {}, {}];

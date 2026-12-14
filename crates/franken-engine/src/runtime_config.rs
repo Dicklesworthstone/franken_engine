@@ -114,6 +114,10 @@ impl NodeBuiltinTarget {
         matches!(self, Self::Node24 | Self::Node26)
     }
 
+    pub(crate) fn has_promise_try(self) -> bool {
+        matches!(self, Self::Node24 | Self::Node26)
+    }
+
     pub(crate) fn has_iterator_concat(self) -> bool {
         matches!(self, Self::Node26)
     }

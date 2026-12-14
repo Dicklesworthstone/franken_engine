@@ -4583,6 +4583,7 @@ pub enum BuiltinFunctionKind {
     AsyncDisposableStackMethod,
     DisposalFulfilled,
     DisposalRejected,
+    PromiseTry,
 }
 
 /// Annex B B.2.2.2-14: each String HTML method's tag and attribute name.
@@ -6523,6 +6524,7 @@ impl BuiltinFunction {
             BuiltinFunctionKind::PromiseRace => "race",
             BuiltinFunctionKind::PromiseAllSettled => "allSettled",
             BuiltinFunctionKind::PromiseWithResolvers => "withResolvers",
+            BuiltinFunctionKind::PromiseTry => "try",
             BuiltinFunctionKind::PromiseAny => "any",
             BuiltinFunctionKind::PromiseThen => "then",
             BuiltinFunctionKind::PromiseCatch => "catch",
@@ -6961,6 +6963,7 @@ impl BuiltinFunction {
             | K::PromiseRace
             | K::PromiseReject
             | K::PromiseResolve
+            | K::PromiseTry
             | K::PromiseWithResolvers => "Promise",
             K::PromiseThen | K::PromiseCatch | K::PromiseFinally => "Promise.prototype",
             K::TypedArrayCopyWithin
@@ -7134,6 +7137,7 @@ impl BuiltinFunction {
             }
             K::Uint8ToBase64 | K::Uint8ToHex => Some(0),
             K::ErrorIsError
+            | K::PromiseTry
             | K::RegExpEscape
             | K::Uint8FromBase64
             | K::Uint8FromHex

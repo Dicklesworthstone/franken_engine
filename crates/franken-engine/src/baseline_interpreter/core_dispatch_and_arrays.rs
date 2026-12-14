@@ -4756,6 +4756,9 @@ impl InterpreterCore {
                 args,
                 receiver.as_ref(),
             ),
+            BuiltinFunctionKind::PromiseTry => {
+                self.promise_try_call(module, args, receiver.as_ref())
+            }
             // ES2024 27.2.4.8: NewPromiseCapability(this) as an object, for
             // any constructor `this` (bd-9vouw.137, bd-9vouw.282).
             BuiltinFunctionKind::PromiseWithResolvers => {

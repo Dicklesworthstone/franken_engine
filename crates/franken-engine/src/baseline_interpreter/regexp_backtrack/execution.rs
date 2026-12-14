@@ -4,7 +4,9 @@
 //! (lookaround is atomic), and its failure cannot consume a caller's choices.
 //! Work charges are unchanged; reuse never grants a fresh search allowance.
 
-use super::{BacktrackError, BacktrackRegExp, Captures, CodePoint, Inst, PreparedInput};
+use super::{
+    BacktrackError, BacktrackRegExp, CaptureTarget, Captures, CodePoint, Inst, PreparedInput,
+};
 use super::{ScopedAtom, is_line_terminator, is_word_char};
 
 mod captured;
@@ -497,6 +499,21 @@ impl Run<'_> {
                     backward,
                     ignore_case,
                 } => {
+                    let group = match group {
+                        CaptureTarget::Single(number) => number,
+                        CaptureTarget::Alternatives(numbers) => {
+                            // At most one alternative participated. A reference
+                            // inside an open group sees an unset capture in
+                            // either matching direction. Charge before scanning.
+                            self.charge(numbers.len())?;
+                            numbers
+                                .iter()
+                                .find(|&&n| {
+                                    self.slots[2 * n].is_some() && self.slots[2 * n + 1].is_some()
+                                })
+                                .unwrap_or(&numbers[0])
+                        }
+                    };
                     // Comparing the captured text costs its length.
                     let captured = match (
                         self.slots.get(group * 2).copied().flatten(),

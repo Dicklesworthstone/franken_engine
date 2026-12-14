@@ -12239,25 +12239,8 @@ impl InterpreterCore {
         // `input` is the subject itself (ES2020 21.2.5.2.2 step 22), lone
         // surrogates included; it was the U+FFFD projection.
         self.set_object_property(result, "input".to_string(), Value::Str(subject.clone()))?;
-        let named: Vec<(String, Value)> = regex
-            .group_names()
-            .into_iter()
-            .enumerate()
-            .filter_map(|(slot, name)| name.map(|name| (name, values[slot].clone())))
-            .collect();
-        // A match's `groups` is OrdinaryObjectCreate(null) (ES2020 21.2.5.2.2
-        // step 25): no inherited members, and a group named `__proto__` is
-        // an ordinary own property (bd-9vouw.365).
-        let groups = if named.is_empty() {
-            Value::Undefined
-        } else {
-            let groups = self.alloc_object_with_prototype(None)?;
-            self.store_prototype_link(groups, None);
-            for (name, value) in named {
-                self.set_object_property(groups, name, value)?;
-            }
-            Value::Object(groups)
-        };
+        let names = regex.group_names();
+        let groups = self.regexp_named_groups(&names, &values)?;
         self.set_object_property(result, "groups".to_string(), groups)?;
         if has_indices {
             let utf16 =
@@ -12272,26 +12255,41 @@ impl InterpreterCore {
                 });
             }
             let indices = self.alloc_array_from_values(&pairs)?;
-            let named: Vec<(String, Value)> = regex
-                .group_names()
-                .into_iter()
-                .enumerate()
-                .filter_map(|(slot, name)| name.map(|name| (name, pairs[slot].clone())))
-                .collect();
-            let index_groups = if named.is_empty() {
-                Value::Undefined
-            } else {
-                let groups = self.alloc_object_with_prototype(None)?;
-                self.store_prototype_link(groups, None);
-                for (name, value) in named {
-                    self.set_object_property(groups, name, value)?;
-                }
-                Value::Object(groups)
-            };
+            let index_groups = self.regexp_named_groups(&names, &pairs)?;
             self.set_object_property(indices, "groups".to_string(), index_groups)?;
             self.set_object_property(result, "indices".to_string(), Value::Object(indices))?;
         }
         Ok(Some((Value::Object(result), utf16_offset(whole_end))))
+    }
+
+    /// RegExpBuiltinExec and MakeMatchIndicesIndexPairArray share the same
+    /// projection with a replacement callback. Create the key at its first
+    /// declaration even when that branch lost, then keep the participating
+    /// capture. Cloning a pair's Value preserves its object identity.
+    pub(super) fn regexp_named_groups(
+        &mut self,
+        names: &[Option<String>],
+        values: &[Value],
+    ) -> Result<Value, InterpreterError> {
+        if !names.iter().any(Option::is_some) {
+            return Ok(Value::Undefined);
+        }
+        // OrdinaryObjectCreate(null) makes `__proto__` an ordinary own key
+        // and excludes inherited properties (bd-9vouw.365).
+        let groups = self.alloc_object_with_prototype(None)?;
+        self.store_prototype_link(groups, None);
+        for (name, value) in names.iter().zip(values) {
+            let Some(name) = name else { continue };
+            if matches!(value, Value::Undefined)
+                && self.heap[groups.0 as usize]
+                    .properties
+                    .contains_key(name.as_str())
+            {
+                continue;
+            }
+            self.set_object_property(groups, name.clone(), value.clone())?;
+        }
+        Ok(Value::Object(groups))
     }
 
     /// The matcher assumes argument conversion cannot change the receiver's

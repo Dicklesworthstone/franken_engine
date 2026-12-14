@@ -190,6 +190,19 @@ impl Run<'_> {
                     backward,
                     ignore_case,
                 } => {
+                    let group = match group {
+                        CaptureTarget::Single(number) => number,
+                        CaptureTarget::Alternatives(numbers) => {
+                            self.charge(numbers.len())?;
+                            let mut selected = &numbers[0];
+                            for number in numbers.iter() {
+                                if let [Some(_), Some(_)] = self.slots[2 * number..2 * number + 2] {
+                                    selected = number;
+                                }
+                            }
+                            selected
+                        }
+                    };
                     // Comparing the captured text costs its length.
                     let captured = match (
                         self.slots.get(group * 2).copied().flatten(),
@@ -307,6 +320,9 @@ fn shared_stack_matches_reference_captures_and_every_budget_boundary() {
         "(a?b??)*",
         r"(?=(a+))a*b\1",
         r"(?=(a|ab))\1c",
+        r"(?:(?<x>a)|(?<x>b)|c)+\k<x>",
+        r"(?<=\k<x>(?:(?<x>a)|(?<x>b)))a",
+        r"\k<x>(?:(?<x>)|(?<x>b))\k<x>",
         r"(a)(?!(b|c))|b",
         r"(?<=(a+)(b+))c",
         r"(?<!(a|b))c|a",

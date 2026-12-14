@@ -8,6 +8,70 @@
 use frankenengine_engine::HybridRouter;
 
 #[test]
+fn disjoint_names_project_the_participating_capture_and_preserve_key_order() {
+    let source = r#"
+const choice = /(?:(?<x>a)|(?<y>c)(?<x>b)|d)/dg;
+for (const m of 'a-cb-d'.matchAll(choice)) {
+  const i = m.indices;
+  const n = m[1] !== undefined ? 1 : 3;
+  console.log(Object.keys(m.groups).join(), m.groups.x, m.groups.y,
+    Object.keys(i.groups).join(), i.groups.x === i[n], String(i.groups.x),
+    Object.getPrototypeOf(i.groups) === null, Object.getPrototypeOf(m.groups) === null);
+}
+console.log('acbd'.replace(choice, '[$<x>,$<y>,$<unknown>,$1,$3,$<x>]'));
+console.log('acbd'.replace(choice, (m, a, b, c, i, s, g) =>
+  [g.x, g.y, i, s, Object.keys(g).join(), Object.getPrototypeOf(g) === null].join('/')));
+const proto = /(?<__proto__>x)|(?<__proto__>y)/d.exec('y');
+console.log(Object.getPrototypeOf(proto.groups) === null, proto.groups.__proto__,
+  proto.indices.groups.__proto__ === proto.indices[2]);
+const repeated = /^(?:(?<r>a)|(?<r>b)|c)+\k<r>$/;
+for (const s of ['abb','baa','abc','bba']) {
+  const r = repeated.exec(s);
+  console.log(s, r && r[1], r && r[2], r && r.groups.r);
+}
+const empty = /^(?:(?<g>)|(?<g>z))\k<g>$/d.exec('');
+console.log(empty.groups.g === '', empty.indices.groups.g === empty.indices[1]);
+const unicode = new RegExp('(?<\\u{1D49C}>🚲)|(?<𝒜>🚃)', 'du');
+const car = unicode.exec('x🚃');
+console.log(car.groups.𝒜, car.indices.groups.𝒜.join('-'), car.indices.groups.𝒜 === car.indices[2]);
+for (const bad of ['(?<x>a)(?<x>b)', '(?<x>a|(?<x>b))', '(?:(?<x>a)|b)(?:c|(?<x>d))', '(?<x>a)|(?<x>b)(?<\\u0078>c)']) {
+  try { new RegExp(bad, 'u'); console.log('accepted'); } catch (e) { console.log(e.name); }
+}
+"#;
+    let outcome = HybridRouter::default()
+        .eval(source)
+        .expect("execute disjoint names");
+    let lines: Vec<_> = outcome
+        .console_output
+        .iter()
+        .map(|entry| entry.message.as_str())
+        .collect();
+    // Both Node 26 and Bun agree on the selected values, property order,
+    // numeric slots and the identity of the arrays produced under /d.
+    assert_eq!(
+        lines,
+        [
+            "x,y a undefined x,y true 0,1 true true",
+            "x,y b c x,y true 3,4 true true",
+            "x,y undefined undefined x,y true undefined true true",
+            "[a,,,a,,a][b,c,,,b,b][,,,,,]",
+            "a//0/acbd/x,y/trueb/c/1/acbd/x,y/true//3/acbd/x,y/true",
+            "true y true",
+            "abb undefined b b",
+            "baa a undefined a",
+            "abc undefined undefined undefined",
+            "bba null null null",
+            "true true",
+            "🚃 1-3 true",
+            "SyntaxError",
+            "SyntaxError",
+            "SyntaxError",
+            "SyntaxError",
+        ]
+    );
+}
+
+#[test]
 fn match_groups_objects_have_a_null_prototype() {
     let source = r#"
 var out = [];

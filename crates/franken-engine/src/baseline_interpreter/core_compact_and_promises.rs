@@ -6023,16 +6023,23 @@ impl InterpreterCore {
         // Names are identifiers, not matcher units. The replacement template
         // uses the encoded carrier too, so compare it with encoded names
         // while keeping the original names on a callback's groups object.
-        let substitution_names: Vec<Option<Vec<u8>>> = group_names
-            .iter()
-            .map(|name| {
-                name.as_ref().map(|name| {
-                    RegExpInput::encode(&JsString::from(name.as_str()), full_unicode)
-                        .into_owned()
-                        .into_bytes()
+        let needs_names = !callable
+            && group_names.iter().any(Option::is_some)
+            && template.as_bytes().windows(2).any(|pair| pair == b"$<");
+        let substitution_names: Vec<Option<Vec<u8>>> = if needs_names {
+            group_names
+                .iter()
+                .map(|name| {
+                    name.as_ref().map(|name| {
+                        RegExpInput::encode(&JsString::from(name.as_str()), full_unicode)
+                            .into_owned()
+                            .into_bytes()
+                    })
                 })
-            })
-            .collect();
+                .collect()
+        } else {
+            Vec::new()
+        };
         // The replacer's position (UTF-16) is counted on from the previous
         // match (matches come in order) and its string argument is made
         // once: decoding the prefix and copying the subject per call made a
@@ -6060,17 +6067,10 @@ impl InterpreterCore {
                 arguments.push(subject_value.clone());
                 // ES2020 21.2.5.8 step 14.l: with named groups the replacer
                 // also receives the groups object, as its last argument.
-                if group_names.iter().any(Option::is_some) {
-                    // OrdinaryObjectCreate(null), as a match's `groups` is
-                    // (bd-9vouw.365): `None` alone links Object.prototype.
-                    let named = self.alloc_object_with_prototype(None)?;
-                    self.store_prototype_link(named, None);
-                    for (name, value) in group_names.iter().zip(&arguments[1..1 + groups.len()]) {
-                        if let Some(name) = name {
-                            self.set_object_property(named, name.clone(), value.clone())?;
-                        }
-                    }
-                    arguments.push(Value::Object(named));
+                let named =
+                    self.regexp_named_groups(&group_names, &arguments[1..1 + groups.len()])?;
+                if !matches!(named, Value::Undefined) {
+                    arguments.push(named);
                 }
                 self.preflight_inline_method_call_with_argument_label(
                     module,
@@ -6145,7 +6145,11 @@ impl InterpreterCore {
         template: &[u8],
         output: &mut RegExpOutput,
     ) -> Result<(), InterpreterError> {
-        let has_named_groups = names.iter().any(Option::is_some);
+        let mut has_named_groups = names.iter().any(Option::is_some);
+        // Only participating captures contribute text. Index them at the
+        // first substitution so repeated $<name> tokens never rescan a
+        // long list of alternatives. An empty capture is still present.
+        let named_matches = std::cell::OnceCell::new();
         let group = |index: usize| {
             (1..=groups.len())
                 .contains(&index)
@@ -6157,20 +6161,26 @@ impl InterpreterCore {
                 let next = template[index + 1];
                 let expansion = match next {
                     b'$' => Some((b"$".as_slice(), 2)),
-                    b'<' if has_named_groups => template[index + 2..]
-                        .iter()
-                        .position(|&byte| byte == b'>')
-                        .map(|close| {
-                            let name = &template[index + 2..index + 2 + close];
-                            let text = names
-                                .iter()
-                                .position(|candidate| candidate.as_deref() == Some(name))
-                                .and_then(|position| {
-                                    groups.get(position).and_then(Option::as_deref)
-                                })
-                                .unwrap_or_default();
-                            (text, close + 3)
-                        }),
+                    b'<' if has_named_groups => {
+                        let rest = &template[index + 2..];
+                        if let Some(close) = rest.iter().position(|&byte| byte == b'>') {
+                            let name = &rest[..close];
+                            let captures = named_matches.get_or_init(|| {
+                                names
+                                    .iter()
+                                    .zip(groups)
+                                    .filter_map(|(key, value)| {
+                                        Some((key.as_deref()?, value.as_deref()?))
+                                    })
+                                    .collect::<std::collections::HashMap<_, _>>()
+                            });
+                            Some((captures.get(name).copied().unwrap_or_default(), close + 3))
+                        } else {
+                            // No closing bracket remains for any later $< either.
+                            has_named_groups = false;
+                            None
+                        }
+                    }
                     b'&' => Some((matched, 2)),
                     b'`' => Some((&input[..start], 2)),
                     b'\'' => Some((&input[end..], 2)),

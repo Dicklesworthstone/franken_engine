@@ -440,6 +440,7 @@ impl BacktrackRegExp {
 
     /// When a pattern needs the ECMAScript matcher even if the automaton
     /// accepts its syntax (bd-9vouw.367, bd-9vouw.524).
+    /// - one name can refer to several captures in disjoint alternatives;
     /// - local modifiers change JS dot, word, anchor and case-folding rules
     ///   within just one disjunction, including in lookbehind and backreferences;
     /// - a quantified atom that may iterate more than once and holds a
@@ -458,7 +459,7 @@ impl BacktrackRegExp {
         }
         let mut parser = Parser::new(pattern, flags);
         let root = parser.pattern().ok()?;
-        if !automaton_diverges(&root) {
+        if !parser.has_duplicate_names && !automaton_diverges(&root) {
             return None;
         }
         // Reuse the parse, including the potentially expensive Unicode
@@ -814,6 +815,15 @@ fn is_in(unit: u32, (first, last): (u32, u32)) -> bool {
 // ---------------------------------------------------------------------------
 // Parser
 
+/// Numeric backreferences always refer to just one slot. Only a named
+/// reference can select between alternatives. Share that list across all
+/// references (including those emitted by unrolling a repetition).
+#[derive(Clone)]
+enum CaptureTarget {
+    Single(usize),
+    Alternatives(Rc<Vec<usize>>),
+}
+
 enum Node {
     Empty,
     Char(char),
@@ -836,7 +846,7 @@ enum Node {
         negated: bool,
         body: Box<Node>,
     },
-    BackRef(usize),
+    BackRef(CaptureTarget),
     Concat(Vec<Node>),
     Alt(Vec<Node>),
     /// `groups` are the capture numbers inside `body`, cleared at the start
@@ -926,9 +936,13 @@ struct Parser {
     group_count: usize,
     named_groups: bool,
     names: Vec<Option<String>>,
+    captures_by_name: std::collections::HashMap<String, CaptureTarget>,
+    has_duplicate_names: bool,
+    /// Capture numbers in completed branches of each enclosing disjunction.
+    earlier_alternatives: Vec<std::ops::Range<usize>>,
     classes: Vec<CharClass>,
     /// Named backreferences, resolved once every name is known.
-    pending_names: Vec<(usize, String)>,
+    pending_names: Vec<String>,
     /// Groups open around the cursor (bounded by [`MAX_GROUP_NESTING`]).
     depth: usize,
     /// Repeated escapes share the same resolved property and folding mode.
@@ -954,6 +968,9 @@ impl Parser {
             group_count: 0,
             named_groups,
             names: vec![None; group_total + 1],
+            captures_by_name: std::collections::HashMap::new(),
+            has_duplicate_names: false,
+            earlier_alternatives: Vec::new(),
             classes: Vec::new(),
             pending_names: Vec::new(),
             depth: 0,
@@ -1004,18 +1021,13 @@ impl Parser {
         // (franken_engine#2 follow-up).
         let pending = std::mem::take(&mut self.pending_names);
         if !pending.is_empty() {
-            let groups_by_name: std::collections::HashMap<&str, usize> = self
-                .names
-                .iter()
-                .enumerate()
-                .rev()
-                .filter_map(|(group, name)| name.as_deref().map(|name| (name, group)))
-                .collect();
-            let mut resolved = vec![0usize; pending.len()];
-            for (placeholder, name) in &pending {
-                resolved[*placeholder] = *groups_by_name
-                    .get(name.as_str())
+            let mut resolved = Vec::with_capacity(pending.len());
+            for name in pending {
+                let target = self
+                    .captures_by_name
+                    .get(&name)
                     .ok_or_else(|| "Invalid named capture referenced".to_string())?;
+                resolved.push(target.clone());
             }
             resolve_named_backrefs(&mut root, &resolved);
         }
@@ -1023,10 +1035,16 @@ impl Parser {
     }
 
     fn disjunction(&mut self) -> Result<Node, String> {
+        // Exclude the enclosing group's own capture. It can participate
+        // with every branch of its body.
+        let first = self.group_count + 1;
         let mut alternatives = vec![self.alternative()?];
         while self.peek(0) == Some('|') {
             self.index += 1;
-            alternatives.push(self.alternative()?);
+            self.earlier_alternatives.push(first..self.group_count + 1);
+            let branch = self.alternative();
+            self.earlier_alternatives.pop();
+            alternatives.push(branch?);
         }
         Ok(if alternatives.len() == 1 {
             alternatives.pop().unwrap_or(Node::Empty)
@@ -1223,16 +1241,7 @@ impl Parser {
                 self.index += 3;
                 let name = self.group_name()?;
                 self.group_count += 1;
-                if self
-                    .names
-                    .iter()
-                    .any(|known| known.as_deref() == Some(&name))
-                {
-                    return Err("Duplicate capture group name".to_string());
-                }
-                if let Some(slot) = self.names.get_mut(self.group_count) {
-                    *slot = Some(name);
-                }
+                self.declare_capture(name)?;
                 Some(self.group_count)
             }
             (Some('?'), _) => {
@@ -1265,6 +1274,44 @@ impl Parser {
             return Err("Unterminated group".to_string());
         }
         self.index += 1;
+        Ok(())
+    }
+
+    fn declare_capture(&mut self, name: String) -> Result<(), String> {
+        use std::collections::hash_map::Entry;
+
+        let number = self.group_count;
+        match self.captures_by_name.entry(name.clone()) {
+            Entry::Vacant(entry) => {
+                entry.insert(CaptureTarget::Single(number));
+            }
+            Entry::Occupied(mut entry) => {
+                // MightBothParticipate. Only the last declaration needs
+                // checking. The disjunctions separating it from its previous
+                // and next namesakes both enclose it, so they are nested.
+                // The outer split separates the first and third as well.
+                let last = match entry.get() {
+                    CaptureTarget::Single(previous) => *previous,
+                    CaptureTarget::Alternatives(groups) => groups[groups.len() - 1],
+                };
+                if !self.earlier_alternatives.iter().any(|r| r.contains(&last)) {
+                    return Err("Duplicate capture group name".to_string());
+                }
+                self.has_duplicate_names = true;
+                let target = entry.get_mut();
+                match target {
+                    CaptureTarget::Single(_) => {
+                        *target = CaptureTarget::Alternatives(Rc::new(vec![last, number]));
+                    }
+                    CaptureTarget::Alternatives(groups) => Rc::make_mut(groups).push(number),
+                }
+            }
+        }
+        let slot = self
+            .names
+            .get_mut(number)
+            .ok_or_else(|| "Invalid capture group".to_string())?;
+        *slot = Some(name);
         Ok(())
     }
 
@@ -1348,7 +1395,7 @@ impl Parser {
                 }
                 if number <= self.group_total {
                     self.index = end;
-                    return Ok(Node::BackRef(number));
+                    return Ok(Node::BackRef(CaptureTarget::Single(number)));
                 }
                 if self.unicode {
                     return Err("Invalid escape".to_string());
@@ -1372,8 +1419,10 @@ impl Parser {
                 self.index += 3;
                 let name = self.group_name()?;
                 let placeholder = self.pending_names.len();
-                self.pending_names.push((placeholder, name));
-                Ok(Node::BackRef(usize::MAX - placeholder))
+                self.pending_names.push(name);
+                Ok(Node::BackRef(CaptureTarget::Single(
+                    usize::MAX - placeholder,
+                )))
             }
             'c' if !self.peek(2).is_some_and(|c| c.is_ascii_alphabetic()) => {
                 // A backslash; the `c` is read as the next atom.
@@ -1801,10 +1850,14 @@ fn count_groups(chars: &[char]) -> (usize, bool) {
 
 /// Replace every named-backreference placeholder (`usize::MAX - n`) with
 /// `resolved[n]`, in one walk (its depth is bounded by [`MAX_GROUP_NESTING`]).
-fn resolve_named_backrefs(node: &mut Node, resolved: &[usize]) {
+fn resolve_named_backrefs(node: &mut Node, resolved: &[CaptureTarget]) {
     match node {
-        Node::BackRef(index) if *index > usize::MAX - resolved.len() => {
-            *index = resolved[usize::MAX - *index];
+        Node::BackRef(target) => {
+            if let CaptureTarget::Single(index) = target
+                && *index > usize::MAX - resolved.len()
+            {
+                *target = resolved[usize::MAX - *index].clone();
+            }
         }
         Node::Group { body, .. } | Node::Look { body, .. } | Node::Repeat { body, .. } => {
             resolve_named_backrefs(body, resolved);
@@ -1901,7 +1954,7 @@ enum Inst {
         min: usize,
     },
     BackRef {
-        group: usize,
+        group: CaptureTarget,
         backward: bool,
         ignore_case: Option<bool>,
     },
@@ -2020,7 +2073,7 @@ impl Compiler {
             }
             Node::BackRef(group) => {
                 self.push(Inst::BackRef {
-                    group: *group,
+                    group: group.clone(),
                     backward,
                     ignore_case: self.modifiers.ignore_case,
                 });
@@ -2680,10 +2733,12 @@ mod tests {
     use super::super::regexp_input::RegExpInput;
     use super::super::{InterpreterConfig, InterpreterCore};
     use super::{
-        BacktrackError, BacktrackRegExp, CaptureRetention, CompiledRegExp, GlobalMatchError,
-        MAX_GLOBAL_MATCH_RETAINED_BYTES, MAX_GROUP_NESTING, PreparedInput, RetentionBudget,
+        BacktrackError, BacktrackRegExp, CaptureRetention, CaptureTarget, CompiledRegExp,
+        GlobalMatchError, Inst, MAX_GLOBAL_MATCH_RETAINED_BYTES, MAX_GROUP_NESTING, PreparedInput,
+        RetentionBudget,
     };
     use crate::js_string::JsString;
+    use std::rc::Rc;
 
     fn unbounded() -> RetentionBudget {
         RetentionBudget::new(u64::MAX)
@@ -3122,6 +3177,87 @@ mod tests {
             ]
         );
         assert!(BacktrackRegExp::new(r"(?<a\u0020>x)", "").is_err());
+    }
+
+    #[test]
+    fn duplicate_names_require_a_common_disjunction_between_each_pair() {
+        for valid in [
+            r"(?<x>a)|(?<x>b)|(?<x>c)",
+            r"(?:(?<x>a)|(?:(?<x>b)|(?<x>c)))|(?<x>d)",
+            r"(?=(?<x>a))|(?<=(?<x>b))|(?<\u0078>c)",
+            r"(?:(?<x>a)|(?<x>b))+",
+            r"(?<x>a)|(?<y>b)(?:(?<x>c)|(?<x>d))",
+        ] {
+            assert_eq!(BacktrackRegExp::syntax_error(valid, "u"), None, "{valid}");
+            assert!(BacktrackRegExp::preferred(valid, "u").is_some(), "{valid}");
+        }
+        for invalid in [
+            r"(?<x>a)(?<x>b)",
+            r"(?<x>a|(?<x>b))",
+            r"(?<x>a)|(?<x>b)(?<\u0078>c)",
+            r"(?:(?<x>a)|(?<x>b))(?<x>c)",
+            r"(?:(?<x>a)|b)(?:c|(?<x>d))",
+            r"(?<x>)(?!(?<x>)|y)",
+            r"(?<x>a)[|](?<x>b)",
+            r"(?<x>a)\|(?<x>b)",
+        ] {
+            assert_eq!(
+                BacktrackRegExp::syntax_error(invalid, "u").as_deref(),
+                Some("Duplicate capture group name"),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn named_backreferences_select_the_participating_branch_in_both_directions() {
+        let pattern = r"^\k<x>(?:(?<x>a)|(?<\u0078>b)|c)+\k<x>$";
+        for (text, first, second) in [
+            ("abb", None, Some("b")),
+            ("baa", Some("a"), None),
+            ("abc", None, None),
+        ] {
+            assert_eq!(
+                exec(pattern, "u", text),
+                Some((0, groups(&[Some(text), first, second])))
+            );
+        }
+        assert_eq!(exec(pattern, "u", "bba"), None);
+        assert_eq!(
+            exec(r"(?<=\k<x>(?:(?<x>a)|(?<x>b)))z", "u", "bbz"),
+            Some((2, groups(&[Some("z"), None, Some("b")])))
+        );
+        assert_eq!(
+            exec(r"^(?:(?<x>a)|(?<x>b))\1\2$", "", "bb"),
+            Some((0, groups(&[Some("bb"), None, Some("b")])))
+        );
+        assert_eq!(
+            exec(r"^(?:(?<x>a)|(?<x>\k<x>b))$", "", "b"),
+            Some((0, groups(&[Some("b"), None, Some("b")])))
+        );
+        assert_eq!(exec(r"^(?:(?<x>a)|(?<x>b))\k<x>$", "", "ab"), None);
+    }
+
+    #[test]
+    fn shared_named_reference_targets_do_not_expand_for_each_use() {
+        // A quadratic expansion would require over a GiB of group numbers.
+        let pattern = format!(
+            "{}(?<x>b){}",
+            "(?<x>a)|".repeat(8192),
+            r"\k<x>".repeat(16384)
+        );
+        let regexp = BacktrackRegExp::new(&pattern, "u").unwrap();
+        let mut targets = regexp.program.iter().filter_map(|inst| match inst {
+            Inst::BackRef {
+                group: CaptureTarget::Alternatives(targets),
+                ..
+            } => Some(targets),
+            _ => None,
+        });
+        let first = targets.next().expect("a compiled named backreference");
+        assert_eq!(first.len(), 8193);
+        assert_eq!(targets.clone().count(), 16383);
+        assert!(targets.all(|group| Rc::ptr_eq(first, group)));
     }
 
     #[test]

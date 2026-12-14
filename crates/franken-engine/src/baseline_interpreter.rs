@@ -18379,7 +18379,9 @@ struct ModuleExecutionSnapshot {
     /// IFC labels parallel the logical register file. Inline callback
     /// execution replaces the register values, so its snapshot must preserve
     /// labels as well or a stream/event callback can corrupt caller taint.
-    register_labels: Vec<Label>,
+    /// Keep the sparse file intact. The snapshot budget still accounts for
+    /// every logical slot, independently of this physical representation.
+    register_labels: RegisterTaintBitset,
     /// [`InterpreterCore::register_labels_memory_bytes`] of
     /// `register_labels`, which no one writes while they are parked here.
     register_label_bytes: u64,

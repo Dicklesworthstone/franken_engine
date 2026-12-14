@@ -2251,6 +2251,67 @@ fn stale_registers_of_deeper_frames_are_cleared_by_the_next_entry() {
 }
 
 #[test]
+fn module_snapshot_preserves_sparse_labels_and_logical_charges_bd_9vouw_500() {
+    let mut config = test_quickjs_config();
+    config.max_registers = 257;
+    let mut core = InterpreterCore::new(config, "snapshot-labels");
+    for (index, label) in [
+        (0, Label::Secret),
+        (63, Label::Confidential),
+        (
+            64,
+            Label::Custom {
+                name: "origin".repeat(12),
+                level: 8,
+            },
+        ),
+        (256, Label::Secret),
+    ] {
+        core.write_reg_with_label(index, Value::Int(i64::from(index)), label)
+            .unwrap();
+    }
+    let original = core.register_labels.to_vec();
+    let words = core.register_labels.taint_words().as_ptr();
+    let baseline = core.estimated_memory_bytes();
+    let charge = core.module_execution_snapshot_memory_bytes();
+    assert!(charge >= (original.len() * std::mem::size_of::<Label>()) as u64);
+    core.config.max_total_memory_bytes = baseline + charge - 1;
+    assert!(matches!(
+        core.isolate_module_execution(),
+        Err(InterpreterError::MemoryBudgetExceeded { .. })
+    ));
+    assert_eq!(core.register_labels.taint_words().as_ptr(), words);
+    assert_eq!(core.register_labels.to_vec(), original);
+    assert_eq!(core.estimated_memory_bytes(), baseline);
+
+    core.config.max_total_memory_bytes += 1;
+    let isolated = core.isolate_module_execution().unwrap();
+    assert_eq!(isolated.accounted_bytes, charge);
+    assert_eq!(isolated.register_labels.taint_words().as_ptr(), words);
+    assert_eq!(isolated.register_labels.tainted_count(), 4);
+    assert_eq!(isolated.register_labels.to_vec(), original);
+    assert!(core.register_labels.is_all_public());
+    assert_eq!(core.estimated_memory_bytes(), baseline + charge);
+    core.restore_module_execution(isolated, false);
+    assert_eq!(core.register_labels.taint_words().as_ptr(), words);
+    assert_eq!(core.register_labels.to_vec(), original);
+    assert_eq!(core.estimated_memory_bytes(), baseline);
+
+    let rollback = core.snapshot_module_execution().unwrap();
+    assert_ne!(rollback.register_labels.taint_words().as_ptr(), words);
+    core.set_register_label(64, Label::Public).unwrap();
+    assert_eq!(core.register_labels.tainted_count(), 3);
+    core.restore_module_execution(rollback, true);
+    assert_eq!(core.register_labels.to_vec(), original);
+    assert_eq!(core.register_dirty_end, 257);
+    assert_eq!(core.estimated_memory_bytes(), baseline);
+    assert_eq!(
+        core.estimated_memory_bytes(),
+        core.recompute_estimated_memory_bytes()
+    );
+}
+
+#[test]
 fn module_execution_restore_keeps_the_parked_dirty_end_bd_9vouw_500() {
     let mut core = quickjs_test_core();
     let max_registers = core.config.max_registers as usize;

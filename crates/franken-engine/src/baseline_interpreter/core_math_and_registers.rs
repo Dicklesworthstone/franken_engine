@@ -5862,16 +5862,14 @@ impl InterpreterCore {
     /// onwards is known Public (fresh padding or the snapshot's cleared tail).
     pub(super) fn install_register_labels(
         &mut self,
-        labels: Vec<Label>,
+        labels: RegisterTaintBitset,
         bytes: Option<u64>,
         public_tail: usize,
     ) {
         self.note_registers_written_to(labels.len());
-        let (_prefix, cleared) = labels.split_at(public_tail.min(labels.len()));
-        debug_assert!(cleared.iter().all(|label| matches!(label, Label::Public)));
-        let bitset = RegisterTaintBitset::from_vec(labels);
-        self.all_register_labels_public = bitset.is_all_public();
-        self.register_labels = bitset;
+        debug_assert!(labels.is_range_public(public_tail..labels.len()));
+        self.all_register_labels_public = labels.is_all_public();
+        self.register_labels = labels;
         self.register_labels_bytes.set(bytes);
     }
 

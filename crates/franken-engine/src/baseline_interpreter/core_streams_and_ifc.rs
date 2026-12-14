@@ -10593,7 +10593,7 @@ impl InterpreterCore {
         let accounted_bytes = self.charge_module_execution_snapshot()?;
         let registers = self.registers.to_vec();
         let register_bytes = self.registers_memory_bytes();
-        let register_labels = self.register_labels.to_vec();
+        let register_labels = self.register_labels.clone();
         let register_label_bytes = self.register_labels_memory_bytes();
         Ok(self.module_execution_snapshot(
             accounted_bytes,
@@ -10624,8 +10624,7 @@ impl InterpreterCore {
         // `Undefined` carries no bytes beyond its slot.
         self.registers_value_bytes.set(Some(0));
         let register_label_bytes = self.register_labels_memory_bytes();
-        let previous_labels = std::mem::replace(&mut self.register_labels, fresh_labels);
-        let register_labels = previous_labels.to_vec();
+        let register_labels = std::mem::replace(&mut self.register_labels, fresh_labels);
         self.all_register_labels_public = true;
         // A Public label owns no bytes beyond its slot.
         self.register_labels_bytes.set(Some(0));
@@ -10661,7 +10660,7 @@ impl InterpreterCore {
         accounted_bytes: u64,
         registers: Vec<Value>,
         register_bytes: u64,
-        register_labels: Vec<Label>,
+        register_labels: RegisterTaintBitset,
         register_label_bytes: u64,
     ) -> ModuleExecutionSnapshot {
         ModuleExecutionSnapshot {
@@ -10787,7 +10786,7 @@ impl InterpreterCore {
             r.clear();
             r.resize(max_regs, Value::Undefined);
         });
-        self.install_register_labels(vec![Label::Public; max_regs], Some(0), 0);
+        self.install_register_labels(RegisterTaintBitset::new(max_regs), Some(0), 0);
         self.call_stack.clear(&mut self.closures.cold_cells);
         self.ip = 0;
         self.register_base = 0;

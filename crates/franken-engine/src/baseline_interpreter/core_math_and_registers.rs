@@ -3444,20 +3444,28 @@ impl InterpreterCore {
         base_bytes.saturating_sub(previous).saturating_add(next)
     }
 
+    pub(super) fn estimate_ordered_label_entry_bytes(
+        key: &str,
+        label: &Label,
+        exact_order_is_active: bool,
+    ) -> u64 {
+        let owned_key_copies =
+            if exact_order_is_active && Self::canonical_array_index_key(key).is_none() {
+                4
+            } else {
+                2
+            };
+        MEMORY_ESTIMATE_MAP_ENTRY_BYTES
+            .saturating_add(Self::estimate_string_bytes(key).saturating_mul(owned_key_copies))
+            .saturating_add(Self::estimate_label_bytes(label))
+    }
+
     pub(super) fn estimate_execution_seed_ordered_label_map_bytes(
         labels: &OrderedStringMap<Label>,
     ) -> u64 {
         let exact_order_is_active = labels.exact_len() != labels.len();
         Self::saturating_sum(labels.well_formed_data_entries().map(|(key, label)| {
-            let owned_key_copies =
-                if exact_order_is_active && Self::canonical_array_index_key(key).is_none() {
-                    4
-                } else {
-                    2
-                };
-            MEMORY_ESTIMATE_MAP_ENTRY_BYTES
-                .saturating_add(Self::estimate_string_bytes(key).saturating_mul(owned_key_copies))
-                .saturating_add(Self::estimate_label_bytes(label))
+            Self::estimate_ordered_label_entry_bytes(key, label, exact_order_is_active)
         }))
         .saturating_add(Self::saturating_sum(labels.exact_only_data_entries().map(
             |(key, label)| {

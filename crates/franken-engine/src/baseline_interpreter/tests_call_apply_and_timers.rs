@@ -5578,6 +5578,144 @@ mod function_prototype_call_apply_tests_current {
     }
 
     #[test]
+    fn namespace_export_updates_preserve_order_labels_and_exact_memory() {
+        let module = test_module_with_functions(Vec::new(), Vec::new());
+        let mut core = test_interpreter();
+        let namespace = core.ensure_module_record(&module, "updates").unwrap();
+        core.sync_estimated_memory_bytes().unwrap();
+        let mut keys = Vec::new();
+        for i in 0..96 {
+            let name = JsString::from(format!("π{}", 95 - i));
+            keys.push(name.clone());
+            core.set_module_namespace_export(
+                namespace,
+                name,
+                Value::Int(i),
+                if i % 2 == 0 {
+                    &Label::Public
+                } else {
+                    &Label::Secret
+                },
+            )
+            .unwrap();
+        }
+        assert!(
+            core.heap[namespace.0 as usize]
+                .properties
+                .is_ordinary_fallback()
+        );
+        for (i, name) in keys.iter().enumerate() {
+            let label = if i % 2 == 0 {
+                Label::Internal
+            } else {
+                Label::Public
+            };
+            let value = Value::str(format!("a longer value {i}"));
+            core.set_module_namespace_export(namespace, name.clone(), value.clone(), &label)
+                .unwrap();
+            let key = RuntimePropertyKey::String(name.clone());
+            let object = &core.heap[namespace.0 as usize];
+            assert_eq!(object.own_runtime_property_value(&key), Some(value));
+            let attrs = object.own_property_attributes(&key);
+            assert!(attrs.enumerable && attrs.writable && !attrs.configurable);
+            assert_eq!(
+                core.own_stored_runtime_property_label(namespace, &key),
+                label
+            );
+            assert_eq!(
+                core.estimated_memory_bytes(),
+                core.recompute_estimated_memory_bytes()
+            );
+        }
+        let observed: Vec<_> = core.heap[namespace.0 as usize]
+            .properties
+            .exact_entries()
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect();
+        assert_eq!(observed, keys);
+        // These require full projections, including updates after activation
+        // of the extra UTF-16 chronology.
+        for name in [
+            JsString::from("1"),
+            JsString::from_code_units(&[0xd800]),
+            keys[3].clone(),
+        ] {
+            core.set_module_namespace_export(
+                namespace,
+                name.clone(),
+                Value::Int(17),
+                &Label::Secret,
+            )
+            .unwrap();
+            assert_eq!(
+                core.heap[namespace.0 as usize].properties.get_exact(&name),
+                Some(&Value::Int(17))
+            );
+            assert_eq!(
+                core.estimated_memory_bytes(),
+                core.recompute_estimated_memory_bytes()
+            );
+        }
+    }
+
+    #[test]
+    fn namespace_export_keeps_both_projection_peaks_and_atomic_refusals() {
+        let module = test_module_with_functions(Vec::new(), Vec::new());
+        let mut core = test_interpreter();
+        let namespace = core.ensure_module_record(&module, "peaks").unwrap();
+        let name = JsString::from("live");
+        let key = RuntimePropertyKey::String(name.clone());
+        core.set_module_namespace_export(namespace, name.clone(), Value::Int(7), &Label::Public)
+            .unwrap();
+        core.sync_estimated_memory_bytes().unwrap();
+        let before = core.estimated_memory_bytes();
+        let properties = &core.heap[namespace.0 as usize].properties;
+        let old_peak = properties.estimated_bytes();
+        let value = Value::str("a longer binding".repeat(12));
+        let mut projected = properties.clone();
+        projected.insert_exact(name.clone(), value.clone());
+        let mut labels = OrderedStringMap::new();
+        labels.insert_exact(name.clone(), Label::Secret);
+        let next_peak = projected.estimated_bytes()
+            + InterpreterCore::estimate_execution_seed_ordered_label_map_bytes(&labels);
+        assert!(next_peak > old_peak && old_peak > 0);
+        for limit in [old_peak - 1, next_peak - 1] {
+            core.config.max_total_memory_bytes = before + limit;
+            assert!(matches!(
+                core.set_module_namespace_export(
+                    namespace,
+                    name.clone(),
+                    value.clone(),
+                    &Label::Secret
+                ),
+                Err(InterpreterError::MemoryBudgetExceeded { .. })
+            ));
+            assert_eq!(core.estimated_memory_bytes(), before);
+            assert_eq!(
+                core.heap[namespace.0 as usize].own_runtime_property_value(&key),
+                Some(Value::Int(7))
+            );
+            assert_eq!(
+                core.own_stored_runtime_property_label(namespace, &key),
+                Label::Public
+            );
+        }
+        core.config.max_total_memory_bytes = before + next_peak;
+        core.set_module_namespace_export(namespace, name, value.clone(), &Label::Secret)
+            .unwrap();
+        assert_eq!(
+            core.heap[namespace.0 as usize].own_runtime_property_value(&key),
+            Some(value)
+        );
+        assert_eq!(core.estimated_memory_bytes(), before + next_peak - old_peak);
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+    }
+
+    #[test]
     fn module_binding_identity_metadata_refuses_over_budget_growth_atomically() {
         let module = test_module_with_functions(Vec::new(), Vec::new());
         let mut core = test_interpreter();

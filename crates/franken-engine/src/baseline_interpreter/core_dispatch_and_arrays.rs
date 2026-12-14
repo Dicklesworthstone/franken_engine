@@ -6499,6 +6499,42 @@ impl InterpreterCore {
         }
     }
 
+    /// Once the ordinary map exists, replacing a data binding changes
+    /// exactly one value and at most one label. Index packing and the
+    /// sidecars for unpaired surrogates require the complete projection.
+    fn namespace_export_delta(
+        object: &HeapObject,
+        name: &JsString,
+        value: &Value,
+        label: &Label,
+    ) -> Option<(u64, u64)> {
+        let name = name.as_str()?;
+        let dense_elems::OrdinaryProps::Fallback(properties) = &object.properties.ordinary else {
+            return None;
+        };
+        let labels = object.property_labels();
+        if Self::canonical_array_index_key(name).is_some()
+            || matches!(value, Value::Accessor { .. })
+            || properties.has_exact_only_keys()
+            || labels.is_some_and(|map| map.exact_len() != map.len())
+        {
+            return None;
+        }
+        let mut previous = properties
+            .get(name)
+            .map_or(0, |old| Self::estimate_property_entry_bytes(name, old));
+        if let Some(old) = labels.and_then(|map| map.get(name)) {
+            previous =
+                previous.saturating_add(Self::estimate_ordered_label_entry_bytes(name, old, false));
+        }
+        let mut next = Self::estimate_property_entry_bytes(name, value);
+        if !matches!(label, Label::Public) {
+            next =
+                next.saturating_add(Self::estimate_ordered_label_entry_bytes(name, label, false));
+        }
+        Some((previous, next))
+    }
+
     /// Publish an exported binding into its namespace's private carrier.
     /// Guests see a non-extensible exotic object with writable, enumerable,
     /// non-configurable data descriptors; only the exporting module can
@@ -6523,10 +6559,6 @@ impl InterpreterCore {
             .heap
             .get(namespace.0 as usize)
             .ok_or(InterpreterError::ObjectNotFound { id: namespace.0 })?;
-        let previous_bytes = Self::estimate_ordered_property_map_bytes(&object.properties)
-            .saturating_add(object.property_labels().map_or(0, |labels| {
-                Self::estimate_execution_seed_ordered_label_map_bytes(labels)
-            }));
         let attribute_bytes = if object
             .property_attributes()
             .is_some_and(|attrs| attrs.contains_key(&key))
@@ -6535,36 +6567,62 @@ impl InterpreterCore {
         } else {
             Self::estimate_property_attributes_entry_bytes(&key)
         };
-        self.check_temporary_memory_budget(previous_bytes)?;
-        let mut properties = object.properties.clone();
-        let mut labels = object.property_labels().cloned().unwrap_or_default();
-        properties.insert_exact(name.clone(), value);
-        if matches!(label, Label::Public) {
-            labels.remove_exact(&name);
+        let attributes = PropertyAttributes {
+            writable: true,
+            enumerable: true,
+            configurable: false,
+        };
+        let update_label = |labels: &mut OrderedStringMap<Label>| {
+            if matches!(label, Label::Public) {
+                labels.remove_exact(&name);
+            } else {
+                labels.insert_exact(name.clone(), label.clone());
+            }
+        };
+        // The current base already includes both maps. Charging a second
+        // copy of the whole base plus the incoming entry bounds *both*
+        // projection peaks. Near a limit, retain the two exact checks below
+        // and their original refusal order and byte counts.
+        if let Some((previous, next)) = Self::namespace_export_delta(object, &name, &value, label)
+            && !self.memory_request_exceeds_budget(
+                self.estimated_memory_bytes
+                    .saturating_mul(2)
+                    .saturating_add(next)
+                    .saturating_add(attribute_bytes),
+                self.config.max_total_memory_bytes,
+            )
+        {
+            self.apply_memory_component_delta(previous, next.saturating_add(attribute_bytes))?;
+            self.mutate_heap(|heap| {
+                let object = &mut heap[namespace.0 as usize];
+                object.properties.insert_exact(name.clone(), value);
+                update_label(object.property_labels_mut());
+                object.property_attributes_mut().insert(key, attributes);
+            });
         } else {
-            labels.insert_exact(name, label.clone());
+            let previous_bytes = Self::estimate_ordered_property_map_bytes(&object.properties)
+                .saturating_add(object.property_labels().map_or(0, |labels| {
+                    Self::estimate_execution_seed_ordered_label_map_bytes(labels)
+                }));
+            self.check_temporary_memory_budget(previous_bytes)?;
+            let mut properties = object.properties.clone();
+            let mut labels = object.property_labels().cloned().unwrap_or_default();
+            properties.insert_exact(name.clone(), value);
+            update_label(&mut labels);
+            let next_bytes = Self::estimate_ordered_property_map_bytes(&properties)
+                .saturating_add(Self::estimate_execution_seed_ordered_label_map_bytes(
+                    &labels,
+                ))
+                .saturating_add(attribute_bytes);
+            self.check_temporary_memory_budget(next_bytes)?;
+            self.apply_memory_component_delta(previous_bytes, next_bytes)?;
+            self.mutate_heap(|heap| {
+                let object = &mut heap[namespace.0 as usize];
+                object.properties = properties;
+                object.set_property_labels(labels);
+                object.property_attributes_mut().insert(key, attributes);
+            });
         }
-        let next_bytes = Self::estimate_ordered_property_map_bytes(&properties).saturating_add(
-            Self::estimate_execution_seed_ordered_label_map_bytes(&labels),
-        );
-        self.check_temporary_memory_budget(next_bytes.saturating_add(attribute_bytes))?;
-        self.apply_memory_component_delta(
-            previous_bytes,
-            next_bytes.saturating_add(attribute_bytes),
-        )?;
-        self.mutate_heap(|heap| {
-            let object = &mut heap[namespace.0 as usize];
-            object.properties = properties;
-            object.set_property_labels(labels);
-            object.property_attributes_mut().insert(
-                key,
-                PropertyAttributes {
-                    writable: true,
-                    enumerable: true,
-                    configurable: false,
-                },
-            );
-        });
         self.gc_write_barrier(namespace);
         Ok(())
     }

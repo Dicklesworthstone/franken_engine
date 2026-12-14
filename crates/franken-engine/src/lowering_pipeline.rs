@@ -429,15 +429,17 @@ fn runtime_lexical_binding_name(binding_id: BindingId, source_name: &str) -> Str
 /// Display a lexical binding with its source spelling. Keep the scoped
 /// identity intact in the IR, binding cells and replay payloads.
 pub(crate) fn binding_diagnostic_name(name: &str) -> &str {
-    if let Some((id, source)) = name
+    let name = if let Some((id, source)) = name
         .strip_prefix(RUNTIME_LEXICAL_BINDING_NAME_PREFIX)
         .and_then(|encoded| encoded.split_once('\0'))
         && id.parse::<BindingId>().is_ok()
         && !source.is_empty()
     {
-        return source;
-    }
-    name
+        source
+    } else {
+        name
+    };
+    parse_class_expression_self_capture_name(name).map_or(name, |(_, source)| source)
 }
 
 fn runtime_scope_binding_name(
@@ -3719,66 +3721,94 @@ fn restore_binding_entries(
     }
 }
 
-/// Temporarily expose the class expression's internal constructor binding under
-/// its source-local name while lowering a constructor or method body. The
-/// snapshot is restored before lowering returns to the enclosing expression,
-/// so the name never becomes an outer lexical binding.
-fn expose_class_expression_self_binding(
-    binding_lookup: &mut BTreeMap<String, BindingId>,
-    self_name: &str,
-    class_binding: BindingId,
-) -> Vec<(String, Option<BindingId>)> {
-    let keys = [
-        self_name.to_string(),
-        lexical_binding_sentinel(self_name),
-        capture_origin_sentinel(self_name),
-    ];
-    let snapshot = keys
-        .iter()
-        .map(|key| (key.clone(), binding_lookup.get(key).copied()))
-        .collect();
-    binding_lookup.insert(self_name.to_string(), class_binding);
-    binding_lookup.insert(lexical_binding_sentinel(self_name), 0);
-    binding_lookup.insert(capture_origin_sentinel(self_name), class_binding);
-    snapshot
+/// A class can outlive a reassignment of the variable it initializes.
+/// The immutable name in its definition is visible even in the heritage
+/// expression, but reads must fail until all keys have been evaluated.
+struct ClassNameScope {
+    id: BindingId,
+    previous: Vec<(String, Option<BindingId>)>,
 }
 
-/// Replace the ordinary outer-capture alias synthesized by `collect_free_vars`
-/// with the class-specific runtime name selected by the caller. Both the
-/// constructor and methods now use a private `class_expression_self_capture_name`
-/// alias for the already-created internal class binding: the literal source name
-/// collides with a same-named outer binding, so a self-reference lowered against
-/// the literal name (notably a parameter default `constructor(v = Inner)`) could
-/// capture the OUTER binding instead of the class value (bd-4thqe). The private
-/// alias binds unambiguously to the class self-cell and never leaks the source
-/// name; body self-references still resolve through the exposed self binding.
-fn rewrite_class_expression_self_capture(
-    outer_lookup: &mut BTreeMap<String, BindingId>,
-    body_binding: BindingId,
-    class_binding: BindingId,
-    runtime_name: String,
-    retain_outer_capture: bool,
-    free_vars: &mut [String],
-    free_var_ids: &[BindingId],
-) {
-    let Some(index) = free_var_ids.iter().position(|id| *id == body_binding) else {
-        return;
-    };
-    let Some(free_var) = free_vars.get_mut(index) else {
-        return;
-    };
+// This marker travels alongside the name's origin across functions. A
+// child that only creates another closure must not read the class early
+// just to copy its value to an intermediate alias.
+fn class_name_origin_sentinel(name: &str) -> String {
+    format!("{LEXICAL_BINDING_SENTINEL_PREFIX}{CLASS_EXPRESSION_SELF_CAPTURE_PREFIX}{name}")
+}
 
-    let ordinary_name = std::mem::replace(free_var, runtime_name);
-    outer_lookup.remove(&child_capture_binding_sentinel(
-        class_binding,
-        &ordinary_name,
-    ));
-    if retain_outer_capture {
-        let specialized_name = free_var.clone();
-        outer_lookup.insert(
-            child_capture_binding_sentinel(class_binding, &specialized_name),
-            class_binding,
-        );
+fn begin_class_name_scope<'a>(
+    source_name: Option<&'a str>,
+    mentions: &mut MentionedNames<'a>,
+    ops: &mut Vec<Ir1Op>,
+    bindings: &mut LoweringBindings,
+    binding_lookup: &mut BTreeMap<String, BindingId>,
+    binding_index: &mut BindingId,
+    scope_id: ScopeId,
+) -> Result<Option<ClassNameScope>, LoweringPipelineError> {
+    // The existing syntactic walk visits defaults, nested bodies, heritage
+    // and computed keys. Add the name for the constructor's scope analysis
+    // only after testing whether the definition itself mentioned it.
+    let Some(self_name) = source_name else {
+        return Ok(None);
+    };
+    if mentions.names.insert(self_name) {
+        return Ok(None);
+    }
+
+    let private_name = class_expression_self_capture_name(self_name, *binding_index);
+    let id = alloc_binding(
+        bindings,
+        binding_lookup,
+        binding_index,
+        scope_id,
+        &private_name,
+        BindingKind::Const,
+    )
+    .map_err(LoweringPipelineError::SemanticViolation)?;
+    // Executing the same class expression twice in a loop must create
+    // distinct cells, even when both sets of methods remain reachable.
+    ops.push(Ir1Op::CreatePerIterationBinding {
+        binding_id: id,
+        kind: BindingKind::Const,
+        preserve_state: false,
+    });
+    // Hide any outer import or built-in provenance while evaluating
+    // heritage and keys. Method bodies also consult the outer markers.
+    let mut previous =
+        binding_entry_snapshot(binding_lookup, &BTreeSet::from([self_name.to_string()]));
+    for (key, _) in &previous {
+        binding_lookup.remove(key);
+    }
+    for key in [
+        lexical_binding_sentinel(self_name),
+        class_name_origin_sentinel(self_name),
+        script_global_binding_sentinel(self_name),
+        script_global_value_sentinel(self_name),
+        global_object_alias_sentinel(self_name),
+    ] {
+        let value = binding_lookup.remove(&key);
+        previous.push((key, value));
+    }
+    binding_lookup.insert(class_name_origin_sentinel(self_name), id);
+    binding_lookup.insert(self_name.to_string(), id);
+    binding_lookup.insert(lexical_binding_sentinel(self_name), 0);
+    binding_lookup.insert(capture_origin_sentinel(self_name), id);
+    Ok(Some(ClassNameScope { id, previous }))
+}
+
+fn initialize_class_name(
+    ops: &mut Vec<Ir1Op>,
+    binding_lookup: &mut BTreeMap<String, BindingId>,
+    name_scope: Option<ClassNameScope>,
+    constructor: BindingId,
+) {
+    if let Some(ClassNameScope { id, previous }) = name_scope {
+        ops.push(Ir1Op::LoadBinding {
+            binding_id: constructor,
+        });
+        ops.push(Ir1Op::InitializeBinding { binding_id: id });
+        ops.push(Ir1Op::Discard);
+        restore_binding_entries(binding_lookup, previous);
     }
 }
 
@@ -3884,6 +3914,15 @@ fn prepare_function_body_bindings(
         for internal in ["\0", "<", "@@franken_internal_"] {
             let internal_prefix = format!("{prefix}{internal}");
             for (key, binding_id) in prefixed_entries(outer_lookup, &internal_prefix) {
+                // A fresh unit can reuse the class cell's numeric ID for a
+                // parameter or local. Never inherit its alias in that case.
+                if key
+                    .strip_prefix(LEXICAL_BINDING_SENTINEL_PREFIX)
+                    .and_then(|rest| rest.strip_prefix(CLASS_EXPRESSION_SELF_CAPTURE_PREFIX))
+                    .is_some_and(|name| local_names.contains(name))
+                {
+                    continue;
+                }
                 if !body_lookup.contains_key(key) {
                     body_lookup.insert(key.clone(), *binding_id);
                 }
@@ -8417,6 +8456,46 @@ fn lower_statement_to_ir1_with_flow(
                 scope_id,
             )?;
             let class_name = cls.name.clone().unwrap_or_else(|| "anonymous".to_string());
+            let outer_id = alloc_binding(
+                bindings,
+                binding_lookup,
+                binding_index,
+                scope_id,
+                &class_name,
+                BindingKind::Let,
+            )
+            .map_err(LoweringPipelineError::SemanticViolation)?;
+            let mut class_mentions =
+                MentionedNames::of_class(None, cls.super_class.as_deref(), &cls.body);
+            let name_scope = begin_class_name_scope(
+                cls.name.as_deref(),
+                &mut class_mentions,
+                ops,
+                bindings,
+                binding_lookup,
+                binding_index,
+                scope_id,
+            )?;
+            // A callback invoked by the definition can observe the outer
+            // declaration even when the class never mentions its own name.
+            let delayed = name_scope.is_some()
+                || cls.super_class.is_some()
+                || cls.body.iter().any(|m| {
+                    m.computed
+                        || m.is_static
+                            && matches!(m.kind, MethodKind::Field | MethodKind::StaticBlock)
+                });
+            let bid = if delayed {
+                alloc_internal_binding(
+                    bindings,
+                    binding_lookup,
+                    binding_index,
+                    scope_id,
+                    "class_constructor",
+                )?
+            } else {
+                outer_id
+            };
             // Find the constructor method, if any.
             let constructor = cls.body.iter().find(|m| m.kind == MethodKind::Constructor);
             // Lower constructor as a function declaration.
@@ -8496,11 +8575,6 @@ fn lower_statement_to_ir1_with_flow(
                 &mut body_label_counter,
                 &mut body_spans,
             )?;
-            let class_mentions = MentionedNames::of_class(
-                cls.name.as_deref(),
-                cls.super_class.as_deref(),
-                &cls.body,
-            );
             let ctor_statements = constructor.map(|ctor| ctor.body.body.as_slice());
             let ctor_pre_lower_names = prepare_function_body_bindings(
                 ctor_statements,
@@ -8530,15 +8604,6 @@ fn lower_statement_to_ir1_with_flow(
                 });
                 body_ops.push(Ir1Op::Return);
             }
-            let bid = alloc_binding(
-                bindings,
-                binding_lookup,
-                binding_index,
-                scope_id,
-                &class_name,
-                BindingKind::Let,
-            )
-            .map_err(LoweringPipelineError::SemanticViolation)?;
             let (mut ctor_free_vars, mut ctor_free_var_ids) = collect_free_vars(
                 &body_lookup,
                 &ctor_pre_lower_names,
@@ -8936,8 +9001,18 @@ fn lower_statement_to_ir1_with_flow(
                 ops.push(Ir1Op::Discard);
             }
             push_class_members_non_enumerable(ops, &cls.body, bid);
+            initialize_class_name(ops, binding_lookup, name_scope, bid);
             push_class_static_field_initialization(ops, &cls.body, bid);
             restore_shadowed_private_names(binding_lookup, private_names);
+            if bid != outer_id {
+                // A throwing static initializer leaves the declaration in
+                // its temporal dead zone. Only normal completion publishes it.
+                ops.push(Ir1Op::LoadBinding { binding_id: bid });
+                ops.push(Ir1Op::InitializeBinding {
+                    binding_id: outer_id,
+                });
+                ops.push(Ir1Op::Discard);
+            }
         }
         Statement::Import(_) | Statement::Export(_) => {
             // Handled at top level only.
@@ -16163,7 +16238,14 @@ fn append_free_var_capture(
         // whose fresh binding-id space happens to reuse the root id.
         format!("{GLOBAL_OBJECT_CAPTURE_PREFIX}{name}")
     } else {
-        let runtime_name = capture_cell_name(name, origin_id);
+        // A class's private cell is also the origin of transitive
+        // captures, including aliases made by parameter initializers.
+        let runtime_name =
+            if outer_lookup.get(&class_name_origin_sentinel(name)) == Some(&origin_id) {
+                class_expression_self_capture_name(name, origin_id)
+            } else {
+                capture_cell_name(name, origin_id)
+            };
         outer_lookup.insert(
             child_capture_binding_sentinel(outer_id, &runtime_name),
             outer_id,
@@ -16337,7 +16419,10 @@ fn collect_function_local_lexical_bindings(
         .ordered
         .iter()
         .filter_map(|binding| {
-            if is_internal_lowering_binding(&binding.name)
+            if (is_internal_lowering_binding(&binding.name)
+                && !binding
+                    .name
+                    .starts_with(CLASS_EXPRESSION_SELF_CAPTURE_PREFIX))
                 || excluded_ids.contains(&binding.binding_id)
             {
                 return None;
@@ -23797,9 +23882,16 @@ fn lower_expression_to_ir1_inner(
                 binding_index,
                 root_scope_id,
             )?;
-            let ctor_self_snapshot = name.as_deref().map(|self_name| {
-                expose_class_expression_self_binding(binding_lookup, self_name, bid)
-            });
+            let mut class_mentions = MentionedNames::of_class(None, super_class.as_deref(), body);
+            let name_scope = begin_class_name_scope(
+                name.as_deref(),
+                &mut class_mentions,
+                ops,
+                bindings,
+                binding_lookup,
+                binding_index,
+                root_scope_id,
+            )?;
 
             let constructor = body.iter().find(|m| m.kind == MethodKind::Constructor);
             // Identifier params keep their name; non-identifier patterns (default
@@ -23880,8 +23972,6 @@ fn lower_expression_to_ir1_inner(
                 &mut body_label_counter,
                 &mut body_spans,
             )?;
-            let class_mentions =
-                MentionedNames::of_class(name.as_deref(), super_class.as_deref(), body);
             let ctor_statements = constructor.map(|ctor| ctor.body.body.as_slice());
             let ctor_pre_lower_names = prepare_function_body_bindings(
                 ctor_statements,
@@ -23939,28 +24029,6 @@ fn lower_expression_to_ir1_inner(
                 name.as_deref(),
                 &mut body_spans.diagnostic_locations,
             );
-            if let Some(self_name) = name.as_deref()
-                && let Some(self_binding) = parameter_prologue
-                    .references
-                    .iter()
-                    .find_map(|(reference, binding_id)| {
-                        (reference == self_name).then_some(*binding_id)
-                    })
-                    .or_else(|| body_lookup.get(self_name).copied())
-            {
-                rewrite_class_expression_self_capture(
-                    binding_lookup,
-                    self_binding,
-                    bid,
-                    class_expression_self_capture_name(self_name, bid),
-                    true,
-                    &mut ctor_free_vars,
-                    &ctor_free_var_ids,
-                );
-            }
-            if let Some(snapshot) = ctor_self_snapshot {
-                restore_binding_entries(binding_lookup, snapshot);
-            }
             let ctor_child_captured_locals =
                 collect_child_captured_locals(&body_lookup, &ctor_free_vars, &ctor_free_var_ids);
             let ctor_local_lexical_bindings = collect_function_local_lexical_bindings(
@@ -24110,9 +24178,6 @@ fn lower_expression_to_ir1_inner(
                     suppress_child_process_module_sentinel(&mut m_lookup, self_name);
                     suppress_events_module_sentinel(&mut m_lookup, self_name);
                 }
-                let method_self_snapshot = name.as_deref().map(|self_name| {
-                    expose_class_expression_self_binding(binding_lookup, self_name, bid)
-                });
                 let mut m_binding_index: BindingId = 0;
                 let m_scope = ScopeId { depth: 0, index: 0 };
                 let mut m_label_counter: u32 = 0;
@@ -24259,28 +24324,6 @@ fn lower_expression_to_ir1_inner(
                     name.as_deref(),
                     &mut m_spans.diagnostic_locations,
                 );
-                if let Some(self_name) = name.as_deref()
-                    && let Some(self_binding) = parameter_prologue
-                        .references
-                        .iter()
-                        .find_map(|(reference, binding_id)| {
-                            (reference == self_name).then_some(*binding_id)
-                        })
-                        .or_else(|| m_lookup.get(self_name).copied())
-                {
-                    rewrite_class_expression_self_capture(
-                        binding_lookup,
-                        self_binding,
-                        bid,
-                        class_expression_self_capture_name(self_name, bid),
-                        true,
-                        &mut method_free_vars,
-                        &method_free_var_ids,
-                    );
-                }
-                if let Some(snapshot) = method_self_snapshot {
-                    restore_binding_entries(binding_lookup, snapshot);
-                }
                 let m_child_captured_locals = collect_child_captured_locals(
                     &m_lookup,
                     &method_free_vars,
@@ -24333,6 +24376,7 @@ fn lower_expression_to_ir1_inner(
                 ops.push(Ir1Op::Discard);
             }
             push_class_members_non_enumerable(ops, body, bid);
+            initialize_class_name(ops, binding_lookup, name_scope, bid);
             push_class_static_field_initialization(ops, body, bid);
             restore_shadowed_private_names(binding_lookup, private_names);
 

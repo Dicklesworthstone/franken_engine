@@ -19,6 +19,96 @@ fn eval_ok(src: &str) -> String {
 }
 
 #[test]
+fn class_definition_captures_a_private_name_before_publishing_the_declaration() {
+    for (setup, expression, expected) in [
+        (
+            "class C { constructor(x=C){this.id=x} static f(){return new C()} }
+             const read=()=>C, D=C; C=7;",
+            "D.f().id===D && read()===7",
+            "true",
+        ),
+        (
+            "let f; class B{} class C extends (f=(()=>()=>C)(), B) {
+               static here=C; static later=()=>C;
+             } const D=C; C=null;",
+            "f()===D && D.here===D && D.later()===D",
+            "true",
+        ),
+        (
+            "let C=1, f; const D=class C {[(f=()=>C,'test')](){return C}};",
+            "f()===D && new D().test()===D && C===1",
+            "true",
+        ),
+        (
+            "const rows=[]; for (let i=0;i<3;i++) {
+               class C { static f(){ return C; } }
+               rows.push(C); C=null;
+             }",
+            "rows[0]!==rows[1] && rows[0].f()===rows[0] && rows[1].f()===rows[1]",
+            "true",
+        ),
+        (
+            "const rows=[]; for (let i=0;i<3;i++) {
+               rows.push(class C { static f(){ return C; } });
+             }",
+            "rows[0]!==rows[1] && rows[0].f()===rows[0] && rows[1].f()===rows[1]",
+            "true",
+        ),
+        (
+            "let C=3; const D=class C {static f(){ let C=5; return ()=>++C; }};
+             const f=D.f();",
+            "f()*100+f()*10+C",
+            "673",
+        ),
+    ] {
+        let script = format!("{setup} {expression};");
+        assert_eq!(eval_ok(&script), expected, "{script}");
+        let local = format!("function local(){{{setup} return {expression};}} local();");
+        assert_eq!(eval_ok(&local), expected, "{local}");
+    }
+}
+
+#[test]
+fn class_definition_keeps_tdz_and_immutable_assignment_failures_distinct() {
+    for (script, expected) in [
+        ("class C extends C {}", "ReferenceError"),
+        ("class C extends (C=Object) {}", "ReferenceError"),
+        ("class C {[C](){}}", "ReferenceError"),
+        ("let X=1; const D=class X {[X](){}};", "ReferenceError"),
+        (
+            "function read(){return C} class C {static x=read()}",
+            "ReferenceError",
+        ),
+        (
+            "function read(){return C} class C {[read()](){}}",
+            "ReferenceError",
+        ),
+        ("class C {static {C=1}}", "TypeError"),
+        ("class C {m(){C=1}} new C().m();", "TypeError"),
+        ("const D=class C {m(){C++}}; new D().m();", "TypeError"),
+        (
+            "class C {static f(){return ()=>()=>{C=1}}} C.f()()();",
+            "TypeError",
+        ),
+    ] {
+        let check =
+            format!("let result='completed'; try {{{script}}} catch(e) {{result=e.name}} result;");
+        assert_eq!(eval_ok(&check), expected, "{script}");
+        let local = format!(
+            "function local(){{try {{{script}}}catch(e){{return e.name}} return 'completed'}}local();"
+        );
+        assert_eq!(eval_ok(&local), expected, "{local}");
+    }
+    assert_eq!(
+        eval_ok(
+            "let f, result; try {f=()=>C; class C {static {throw 42}}}
+                 catch(e){result=e} try {f()} catch(e){result+=' '+e.name} result;"
+        ),
+        "42 ReferenceError",
+    );
+}
+
+#[test]
 fn typeof_class_expression_is_function() {
     // The whole point: evaluating a class expression must yield a function.
     assert_eq!(eval_ok("typeof (class { constructor(){} })"), "function");

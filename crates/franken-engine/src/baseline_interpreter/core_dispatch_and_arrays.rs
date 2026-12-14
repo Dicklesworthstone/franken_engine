@@ -11556,18 +11556,62 @@ impl InterpreterCore {
         )
     }
 
+    // The destination may be the live variable being assigned. Check it
+    // before allocating an activation, but leave its value and label intact
+    // until parameter initialization and prototype selection both succeed.
+    fn generator_call_context(
+        &self,
+        callee: u32,
+        dst: u32,
+    ) -> Result<Option<Label>, InterpreterError> {
+        if dst >= self.config.max_registers {
+            return Err(InterpreterError::RegisterOutOfBounds {
+                register: dst,
+                max: self.config.max_registers,
+            });
+        }
+        let label = self.get_register_label(callee)?;
+        Ok(match self.active_execution_context_label() {
+            Some(active) => Some(active.join(label)),
+            None if *label > Label::Public => {
+                Some(self.clone_register_label_with_temporary_budget(callee)?)
+            }
+            None => None,
+        })
+    }
+
+    // A throwing initializer may itself have created and exposed a new
+    // generator. Only remove the unpublished tail, never another call's
+    // handle. All other unreachable slots remain with the collector.
+    fn discard_unpublished_generator(&mut self, id: u32, async_id: Option<u32>) {
+        if let Some(async_id) = async_id {
+            self.complete_async_generator_activation(async_id);
+            if self.async_generators.len().checked_sub(1) != Some(async_id as usize) {
+                return;
+            }
+            self.pop_async_generator_object_and_release();
+        }
+        if self.generators.len().checked_sub(1) == Some(id as usize)
+            && self.generators[id as usize].execution.is_none()
+        {
+            self.pop_generator_object_and_release();
+        }
+    }
+
     /// bd-9vouw.49: run a generator a call just created through its
     /// parameter prologue, up to the `generator:prologue` marker the lowering
     /// places after it. FunctionDeclarationInstantiation precedes
     /// GeneratorStart (ES2020 14.4.10), so a throwing parameter initializer or
     /// destructuring pattern throws from the call, not from the first
     /// `next()`. Modules lowered without the marker keep the lazy start.
-    pub(super) fn start_generator_through_prologue(
+    fn start_generator_through_prologue(
         &mut self,
         module: &Ir3Module,
         gen_id: u32,
         function: &Value,
+        callee: u32,
         dst: u32,
+        handle: Value,
     ) -> Result<(), InterpreterError> {
         // The marker is in the module that lowered the generator function,
         // which is where the generator runs (a required module's generator
@@ -11597,23 +11641,22 @@ impl InterpreterCore {
             outcome?;
         }
 
-        // The activation must be rooted during parameter initialization.
-        // Only a successful prologue selects the instance prototype. A
-        // default expression can replace it or choose the intrinsic by
-        // assigning a primitive. Keep that choice and its label at the call.
+        // The nested generator loop runs with the caller parked and no
+        // nested collection armed. Its restored register window still
+        // contains the callee, even if the allocator reused it for dst.
+        // A default expression can replace the prototype or throw. Publish
+        // the handle in one write after all guest code has succeeded.
         let (prototype, label) = self.generator_instance_prototype(module, function)?;
-        if label != Label::Public {
-            let current = self.clone_register_label_with_temporary_budget(dst)?;
-            let joined = self.join_owned_label_with_temporary_budget(current, &label)?;
-            self.set_register_label(dst, joined)?;
-        }
+        let current = self.clone_register_label_with_temporary_budget(callee)?;
+        let joined = self.join_owned_label_with_temporary_budget(current, &label)?;
         let generator = self.generators.get_mut(gen_id as usize).ok_or_else(|| {
             InterpreterError::InternalError {
                 details: "generator activation lost during parameter initialization".into(),
             }
         })?;
         generator.prototype = prototype;
-        Ok(())
+        // The ordinary register write joins the caller's active context.
+        self.write_reg_with_label(dst, handle, joined)
     }
 
     pub(super) fn generator_resume_with_async(
@@ -13908,14 +13951,7 @@ impl InterpreterCore {
                     if let Value::GeneratorFunction(cid) = &callee_val {
                         let (arguments, argument_labels) =
                             self.capture_generator_arguments(args)?;
-                        let callee_reg_label = self.get_register_label(callee)?.clone();
-                        let gen_context_label = match self.active_execution_context_label() {
-                            Some(active) => Some(active.join(&callee_reg_label)),
-                            None if callee_reg_label > Label::Public => {
-                                Some(callee_reg_label.clone())
-                            }
-                            None => None,
-                        };
+                        let gen_context_label = self.generator_call_context(callee, dst)?;
                         let owner_module = self.continuation_owner_module(*cid, module)?;
                         let (module_specifier, generated_function_artifact) =
                             self.closure_execution_provenance(&callee_val, module)?;
@@ -13928,7 +13964,7 @@ impl InterpreterCore {
                                 argument_labels,
                                 this_value: Value::Undefined,
                                 this_label: Label::Public,
-                                inline_context_label: gen_context_label.clone(),
+                                inline_context_label: gen_context_label,
                                 module_specifier: Some(module_specifier),
                                 generated_function_artifact,
                             }),
@@ -13937,16 +13973,15 @@ impl InterpreterCore {
                             phase: GeneratorPhase::SuspendedStart,
                             prototype: None,
                         })?;
-                        let gen_dst_label = gen_context_label.unwrap_or(callee_reg_label);
-                        if let Err(error) =
-                            self.write_reg_with_label(dst, Value::Generator(gen_id), gen_dst_label)
-                        {
-                            self.pop_generator_object_and_release();
-                            return Err(error);
-                        }
-                        if let Err(error) =
-                            self.start_generator_through_prologue(module, gen_id, &callee_val, dst)
-                        {
+                        if let Err(error) = self.start_generator_through_prologue(
+                            module,
+                            gen_id,
+                            &callee_val,
+                            callee,
+                            dst,
+                            Value::Generator(gen_id),
+                        ) {
+                            self.discard_unpublished_generator(gen_id, None);
                             match self.route_isolated_explicit_throw(module, error)? {
                                 None => continue,
                                 Some(error) => return Err(error),
@@ -14167,14 +14202,7 @@ impl InterpreterCore {
                     if let Value::AsyncGeneratorFunction(cid) = &callee_val {
                         let (arguments, argument_labels) =
                             self.capture_generator_arguments(args)?;
-                        let callee_reg_label = self.get_register_label(callee)?.clone();
-                        let async_gen_context_label = match self.active_execution_context_label() {
-                            Some(active) => Some(active.join(&callee_reg_label)),
-                            None if callee_reg_label > Label::Public => {
-                                Some(callee_reg_label.clone())
-                            }
-                            None => None,
-                        };
+                        let async_gen_context_label = self.generator_call_context(callee, dst)?;
                         let owner_module = self.continuation_owner_module(*cid, module)?;
                         let (module_specifier, generated_function_artifact) =
                             self.closure_execution_provenance(&callee_val, module)?;
@@ -14187,31 +14215,25 @@ impl InterpreterCore {
                                 argument_labels,
                                 this_value: Value::Undefined,
                                 this_label: Label::Public,
-                                inline_context_label: async_gen_context_label.clone(),
+                                inline_context_label: async_gen_context_label,
                                 module_specifier: Some(module_specifier),
                                 generated_function_artifact,
                             },
                             None,
                         )?;
-                        let async_gen_dst_label =
-                            async_gen_context_label.unwrap_or(callee_reg_label);
-                        if let Err(error) = self.write_reg_with_label(
-                            dst,
-                            Value::AsyncGeneratorObject(async_gen_id),
-                            async_gen_dst_label,
-                        ) {
-                            self.pop_async_generator_object_and_release();
-                            self.pop_generator_object_and_release();
-                            return Err(error);
-                        }
                         // bd-9vouw.49: an async generator binds its parameters
                         // at the call too, and a parameter error throws from
                         // the call (it does not reject a later next()).
                         let backing = self.async_generators[async_gen_id as usize].generator_id;
-                        if let Err(error) =
-                            self.start_generator_through_prologue(module, backing, &callee_val, dst)
-                        {
-                            self.complete_async_generator_activation(async_gen_id);
+                        if let Err(error) = self.start_generator_through_prologue(
+                            module,
+                            backing,
+                            &callee_val,
+                            callee,
+                            dst,
+                            Value::AsyncGeneratorObject(async_gen_id),
+                        ) {
+                            self.discard_unpublished_generator(backing, Some(async_gen_id));
                             match self.route_isolated_explicit_throw(module, error)? {
                                 None => continue,
                                 Some(error) => return Err(error),
@@ -14653,14 +14675,7 @@ impl InterpreterCore {
                             self.capture_generator_arguments(args)?;
                         let receiver_label =
                             self.clone_register_label_with_temporary_budget(receiver)?;
-                        let callee_reg_label = self.get_register_label(callee)?.clone();
-                        let gen_context_label = match self.active_execution_context_label() {
-                            Some(active) => Some(active.join(&callee_reg_label)),
-                            None if callee_reg_label > Label::Public => {
-                                Some(callee_reg_label.clone())
-                            }
-                            None => None,
-                        };
+                        let gen_context_label = self.generator_call_context(callee, dst)?;
                         let owner_module = self.continuation_owner_module(*cid, module)?;
                         let (module_specifier, generated_function_artifact) =
                             self.closure_execution_provenance(&callee_val, module)?;
@@ -14673,7 +14688,7 @@ impl InterpreterCore {
                                 argument_labels,
                                 this_value: receiver_val.clone(),
                                 this_label: receiver_label,
-                                inline_context_label: gen_context_label.clone(),
+                                inline_context_label: gen_context_label,
                                 module_specifier: Some(module_specifier),
                                 generated_function_artifact,
                             }),
@@ -14682,16 +14697,15 @@ impl InterpreterCore {
                             phase: GeneratorPhase::SuspendedStart,
                             prototype: None,
                         })?;
-                        let gen_dst_label = gen_context_label.unwrap_or(callee_reg_label);
-                        if let Err(error) =
-                            self.write_reg_with_label(dst, Value::Generator(gen_id), gen_dst_label)
-                        {
-                            self.pop_generator_object_and_release();
-                            return Err(error);
-                        }
-                        if let Err(error) =
-                            self.start_generator_through_prologue(module, gen_id, &callee_val, dst)
-                        {
+                        if let Err(error) = self.start_generator_through_prologue(
+                            module,
+                            gen_id,
+                            &callee_val,
+                            callee,
+                            dst,
+                            Value::Generator(gen_id),
+                        ) {
+                            self.discard_unpublished_generator(gen_id, None);
                             match self.route_isolated_explicit_throw(module, error)? {
                                 None => continue,
                                 Some(error) => return Err(error),
@@ -14900,14 +14914,7 @@ impl InterpreterCore {
                             self.capture_generator_arguments(args)?;
                         let receiver_label =
                             self.clone_register_label_with_temporary_budget(receiver)?;
-                        let callee_reg_label = self.get_register_label(callee)?.clone();
-                        let async_gen_context_label = match self.active_execution_context_label() {
-                            Some(active) => Some(active.join(&callee_reg_label)),
-                            None if callee_reg_label > Label::Public => {
-                                Some(callee_reg_label.clone())
-                            }
-                            None => None,
-                        };
+                        let async_gen_context_label = self.generator_call_context(callee, dst)?;
                         let owner_module = self.continuation_owner_module(*cid, module)?;
                         let (module_specifier, generated_function_artifact) =
                             self.closure_execution_provenance(&callee_val, module)?;
@@ -14920,31 +14927,25 @@ impl InterpreterCore {
                                 argument_labels,
                                 this_value: receiver_val.clone(),
                                 this_label: receiver_label,
-                                inline_context_label: async_gen_context_label.clone(),
+                                inline_context_label: async_gen_context_label,
                                 module_specifier: Some(module_specifier),
                                 generated_function_artifact,
                             },
                             None,
                         )?;
-                        let async_gen_dst_label =
-                            async_gen_context_label.unwrap_or(callee_reg_label);
-                        if let Err(error) = self.write_reg_with_label(
-                            dst,
-                            Value::AsyncGeneratorObject(async_gen_id),
-                            async_gen_dst_label,
-                        ) {
-                            self.pop_async_generator_object_and_release();
-                            self.pop_generator_object_and_release();
-                            return Err(error);
-                        }
                         // bd-9vouw.49: an async generator binds its parameters
                         // at the call too, and a parameter error throws from
                         // the call (it does not reject a later next()).
                         let backing = self.async_generators[async_gen_id as usize].generator_id;
-                        if let Err(error) =
-                            self.start_generator_through_prologue(module, backing, &callee_val, dst)
-                        {
-                            self.complete_async_generator_activation(async_gen_id);
+                        if let Err(error) = self.start_generator_through_prologue(
+                            module,
+                            backing,
+                            &callee_val,
+                            callee,
+                            dst,
+                            Value::AsyncGeneratorObject(async_gen_id),
+                        ) {
+                            self.discard_unpublished_generator(backing, Some(async_gen_id));
                             match self.route_isolated_explicit_throw(module, error)? {
                                 None => continue,
                                 Some(error) => return Err(error),

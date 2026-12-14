@@ -80,6 +80,33 @@ fn eval_under_gc_stress(source: &str) -> String {
 }
 
 #[test]
+fn generator_parameter_throw_keeps_the_destination_and_nested_activations() {
+    for (definition, call) in [
+        ("function* g(x = fail()) {}", "g()"),
+        ("async function* g(x = fail()) {}", "g()"),
+        ("const g = function* ([x = fail()]) {};", "g([])"),
+        ("const g = async function* ({x = fail()}) {};", "g({})"),
+        ("const o = { *g({x = fail()}) {} };", "o.g({})"),
+        ("const o = { async *g([x = fail()]) {} };", "o.g([])"),
+    ] {
+        let source = format!(
+            r#"
+const bad = {{}}, before = {{}};
+let held, calls = 0;
+function* keep() {{ yield 42; }}
+function fail() {{ calls++; held = keep(); throw bad; }}
+{definition}
+let result = before, caught = false;
+try {{ result = {call}; }} catch (e) {{ caught = e === bad; }}
+[caught, result === before, calls, held.next().value].join();
+"#
+        );
+        assert_eq!(eval(&source), "true,true,1,42", "{source}");
+        assert_eq!(eval_under_gc_stress(&source), "true,true,1,42", "{source}");
+    }
+}
+
+#[test]
 fn generator_prototypes_are_chosen_after_parameters_before_the_body() {
     for (source, expected) in [
         (

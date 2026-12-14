@@ -1,5 +1,39 @@
 use super::*;
 
+impl Heap {
+    /// Simultaneously borrow two existing, distinct backing stores. Go
+    /// through the ordinary mutation barrier before splitting the arena so
+    /// the target is dirty and loses its cached shape and move proofs.
+    fn distinct_buffer_bytes(
+        &mut self,
+        source: ObjectId,
+        target: ObjectId,
+    ) -> Option<(&[u8], &mut [u8])> {
+        let (from, to) = (source.0 as usize, target.0 as usize);
+        self.get_mut(to)?;
+        let chunks = [from / HEAP_CHUNK_SLOTS, to / HEAP_CHUNK_SLOTS];
+        let slots = [from % HEAP_CHUNK_SLOTS, to % HEAP_CHUNK_SLOTS];
+        let [read, write] = if chunks[0] == chunks[1] {
+            self.chunks
+                .get_mut(chunks[0])?
+                .as_mut()?
+                .slots
+                .get_disjoint_mut(slots)
+                .ok()?
+        } else {
+            let [a, b] = self.chunks.get_disjoint_mut(chunks).ok()?;
+            [
+                a.as_mut()?.slots.get_mut(slots[0])?,
+                b.as_mut()?.slots.get_mut(slots[1])?,
+            ]
+        };
+        Some((
+            &read.as_deref()?.object.array_buffer.as_ref()?.bytes,
+            &mut write.as_deref_mut()?.object.array_buffer.as_mut()?.bytes,
+        ))
+    }
+}
+
 impl InterpreterCore {
     pub(super) fn execute_pending_dynamic_import(
         &mut self,
@@ -4516,7 +4550,9 @@ impl InterpreterCore {
                     && Self::standard_constructor_name(builtin)
                         .is_ok_and(|name| name == kind.type_name()))
         };
-        if matches!(constructor, Value::Undefined) || is_own_intrinsic(&constructor) {
+        // The intrinsic itself can have an overriding @@species getter, or
+        // inherit one from %TypedArray%. Read it before choosing the default.
+        if matches!(constructor, Value::Undefined) {
             return Ok(None);
         }
         if !constructor.is_object_like() {
@@ -4562,6 +4598,7 @@ impl InterpreterCore {
                 got: result.type_name().to_string(),
             });
         };
+        Self::reject_out_of_bounds_typed_array(&created_view, "species construction")?;
         if requested_length.is_some_and(|length| created_view.length < length) {
             return Err(InterpreterError::TypeError {
                 expected: format!(
@@ -4632,48 +4669,176 @@ impl InterpreterCore {
         Ok(())
     }
 
+    /// Slice reads and writes in increasing byte order. For an overlapping
+    /// destination to the right, each written byte can become the next
+    /// source. The result repeats the original gap. Copy a prefix and double
+    /// the initialized region until it covers the destination.
+    fn copy_buffer_range_forward(
+        &mut self,
+        source: ObjectId,
+        range: std::ops::Range<usize>,
+        target: ObjectId,
+        offset: usize,
+    ) -> Result<(), InterpreterError> {
+        let invalid = || InterpreterError::RangeError {
+            message: "Slice range exceeds backing storage".to_string(),
+        };
+        let end = offset.checked_add(range.len()).ok_or_else(invalid)?;
+        self.mutate_heap(|heap| {
+            if source != target {
+                let (read, write) = heap
+                    .distinct_buffer_bytes(source, target)
+                    .ok_or_else(invalid)?;
+                let src = read.get(range).ok_or_else(invalid)?;
+                let dst = write.get_mut(offset..end).ok_or_else(invalid)?;
+                dst.copy_from_slice(src);
+                return Ok(());
+            }
+            let bytes = &mut heap
+                .get_mut(target.0 as usize)
+                .and_then(|object| object.array_buffer.as_deref_mut())
+                .ok_or_else(invalid)?
+                .bytes;
+            if end > bytes.len() || bytes.get(range.clone()).is_none() {
+                return Err(invalid());
+            }
+            if offset > range.start && offset < range.end {
+                let mut next = offset;
+                while next < end {
+                    let width = (next - range.start).min(end - next);
+                    bytes.copy_within(range.start..range.start + width, next);
+                    next += width;
+                }
+            } else {
+                bytes.copy_within(range, offset);
+            }
+            Ok(())
+        })
+    }
+
+    fn copy_typed_array_slice(
+        &mut self,
+        source: &TypedArrayView,
+        start: usize,
+        target: &TypedArrayView,
+        count: usize,
+        custom: bool,
+    ) -> Result<(), InterpreterError> {
+        if count == 0 {
+            // A fresh result always has a single backing initialization,
+            // even for an empty slice. Do not touch the source here.
+            if !custom {
+                self.with_array_buffer_bytes_mut(target.buffer, |_| ())?;
+            }
+            return Ok(());
+        }
+        if source.kind == target.kind || (source.kind.is_bigint() && target.kind.is_bigint()) {
+            // Preserve NaN payloads, signed zero and the 64-bit residue
+            // shared by BigInt64 and BigUint64. No boxed elements or
+            // decimal BigInts are materialized.
+            let (from, _) =
+                Self::typed_array_element_range(source.kind, source.byte_offset, start)?;
+            let (_, to) = Self::typed_array_element_range(
+                source.kind,
+                source.byte_offset,
+                start + count - 1,
+            )?;
+            self.copy_buffer_range_forward(
+                source.buffer,
+                from..to,
+                target.buffer,
+                target.byte_offset,
+            )?;
+        } else {
+            // Different Number kinds may also overlap. Read one primitive
+            // from the live source immediately before each conversion.
+            self.mutate_heap(|heap| {
+                let missing = || InterpreterError::TypeError {
+                    expected: "live backing stores for TypedArray.prototype.slice".to_string(),
+                    got: "missing backing store".to_string(),
+                };
+                let (read, write) = if source.buffer == target.buffer {
+                    let backing = heap
+                        .get_mut(target.buffer.0 as usize)
+                        .and_then(|object| object.array_buffer.as_deref_mut())
+                        .ok_or_else(missing)?;
+                    (None, backing.bytes.as_mut_slice())
+                } else {
+                    let (src, dst) = heap
+                        .distinct_buffer_bytes(source.buffer, target.buffer)
+                        .ok_or_else(missing)?;
+                    (Some(src), dst)
+                };
+                for index in 0..count {
+                    let value = Self::read_typed_array_element_bytes(
+                        source,
+                        read.unwrap_or(write),
+                        start + index,
+                    )?;
+                    Self::write_typed_array_element_bytes_at_offset(
+                        target.kind,
+                        target.byte_offset,
+                        write,
+                        index,
+                        &value,
+                    )?;
+                }
+                Ok::<_, InterpreterError>(())
+            })?;
+        }
+        if custom {
+            // The species path logically performs one indexed write
+            // per element. The bulk mutation accounted for the first.
+            self.seed_epoch = self.seed_epoch.wrapping_add(count as u64 - 1);
+        }
+        Ok(())
+    }
+
     pub(super) fn typed_array_slice(
         &mut self,
         module: &Ir3Module,
         receiver: Value,
         args: RegRange,
     ) -> Result<Value, InterpreterError> {
-        let (target_id, view) = self.typed_array_receiver_view(receiver, "slice")?;
+        let (source_id, view) = self.typed_array_receiver_view(receiver, "slice")?;
         let mut label = self.join_arg_range_label(args)?;
-        if let Some(storage) = self.binary_storage_label_ref(target_id) {
+        if let Some(storage) = self.binary_storage_label_ref(source_id) {
             label = label.join(storage);
         }
         let (start, end) = self.typed_array_method_range(module, args, 0, 1, view.length)?;
         if let Some(callback) = self.pending_hostcall_result_label.as_ref() {
             label = label.join(callback);
         }
-        // ES2020 22.2.3.24 step 9: the result exists before any element is
-        // read.
-        let count = Value::Int(i64::try_from(end.saturating_sub(start)).unwrap_or(i64::MAX));
-        let species = self.typed_array_species_result(module, target_id, view.kind, vec![count])?;
+        // The requested length is fixed before species construction. The
+        // number of elements still available to copy can change afterward.
+        let requested = end.saturating_sub(start);
+        let count = Value::Int(i64::try_from(requested).unwrap_or(i64::MAX));
+        let species = self.typed_array_species_result(module, source_id, view.kind, vec![count])?;
         if let Some(callback) = self.pending_hostcall_result_label.as_ref() {
             label = label.join(callback);
         }
-        let values = self.typed_array_values_in_range(&view, start, end.max(start))?;
-        let retained = Self::estimate_value_vec_bytes(&values).saturating_add(
-            ((values.capacity() - values.len()) as u64)
-                .saturating_mul(std::mem::size_of::<Value>() as u64),
-        );
-        self.json_reserve_temporary(retained)?;
-        let outcome = (|| {
-            let result = match species {
-                Some(created) => {
-                    self.typed_array_write_values(created, target_id, &values)?;
-                    created
-                }
-                None => self.alloc_typed_array_from_values(view.kind, &values)?,
-            };
-            self.join_binary_storage_label(result, &label)?;
-            self.join_into_pending_hostcall_result_label(Some(label))?;
-            Ok(Value::Object(result))
-        })();
-        self.json_release_temporary(retained);
-        outcome
+        let result = match species {
+            Some(created) => created,
+            None => self.alloc_typed_array_with_fresh_buffer(view.kind, requested)?,
+        };
+        let (_, target) = self.typed_array_receiver_view(Value::Object(result), "slice")?;
+        let source = if requested > 0 {
+            self.typed_array_receiver_view(Value::Object(source_id), "slice")?
+                .1
+        } else {
+            view
+        };
+        let available = end.min(source.length).saturating_sub(start);
+        // A species getter can change the bytes and their provenance. Admit
+        // all label storage before writing into any externally visible view.
+        label = label.join(&self.binary_storage_label(source_id));
+        if species.is_some() {
+            self.join_typed_array_source_label(result, source_id)?;
+        }
+        self.join_binary_storage_label(result, &label)?;
+        self.join_into_pending_hostcall_result_label(Some(label))?;
+        self.copy_typed_array_slice(&source, start, &target, available, species.is_some())?;
+        Ok(Value::Object(result))
     }
 
     /// ES2020 24.1.4.3 ArrayBuffer.prototype.slice(start, end): a new

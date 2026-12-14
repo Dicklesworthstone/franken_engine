@@ -253,6 +253,80 @@ fn typed_array_and_array_buffer_methods_use_species_like_node() {
 }
 
 #[test]
+fn typed_array_slice_reads_each_overlapping_element_after_preceding_writes() {
+    let program = r#"
+for (const K of [Uint8Array, Int16Array, Uint32Array, Float32Array, Float64Array, BigInt64Array]) {
+    const a = new K(6);
+    for (let i=0; i<6; i++) a[i] = K === BigInt64Array ? BigInt(10*i+10) : 10*i+10;
+    a.constructor = { [Symbol.species]: function() { return new K(a.buffer, 2*K.BYTES_PER_ELEMENT); } };
+    console.log(a.slice(1,4).join(), a.join());
+}
+for (const offset of [0,2,3,5,7]) {
+    const a = new Uint8Array([0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]);
+    a.constructor = { [Symbol.species]: function(n) { return new Uint8Array(a.buffer, offset, n); } };
+    console.log(a.slice(2,11).join());
+}
+const a = new Int16Array([11,21,31,41,51,61,71,81]);
+a.constructor = { [Symbol.species]: function(n) { return new Uint8ClampedArray(a.buffer, 4, n); } };
+console.log(a.slice(1,6).join(), new Uint8Array(a.buffer).join());
+"#;
+    let expected = "20,20,20,60 10,20,20,20,20,60\n".repeat(6)
+        + "2,3,4,5,6,7,8,9,10\n2,3,4,5,6,7,8,9,10\n2,2,2,2,2,2,2,2,2\n2,3,4,2,3,4,2,3,4\n2,3,4,5,6,2,3,4,5\n21,21,41,51,61 11,0,21,0,21,21,41,51,61,0,61,0,71,0,81,0";
+    assert_eq!(console_output(program).unwrap(), expected);
+}
+
+#[test]
+fn typed_array_slice_revalidates_bounds_after_coercion_and_species() {
+    let program = r#"
+for (const fixed of [true,false]) {
+    for (const inSpecies of [true,false]) {
+        const b = new ArrayBuffer(8, { maxByteLength:16 });
+        const a = fixed ? new Uint16Array(b,0,4) : new Uint16Array(b);
+        a.set([9,8,7,6]);
+        const d = new Uint16Array(5).fill(12);
+        if (inSpecies) a.constructor = { [Symbol.species]: function(n) { b.resize(4); return d; } };
+        try {
+            const c = a.slice({ valueOf() { if (!inSpecies) b.resize(4); return 1; } });
+            console.log(c === d, c.join());
+        } catch(e) { console.log(e.name, d.join()); }
+    }
+}
+for (const n of [0,3]) {
+    const a = new Int32Array([1,2,3]);
+    a.constructor = { [Symbol.species]: function(k) { a.buffer.transfer(); return new Int16Array(k); } };
+    try { console.log(a.slice(0,n).length); } catch(e) { console.log(e.name); }
+    const t = new Int32Array(3);
+    t.constructor = { [Symbol.species]: function(k) { const d = new Int32Array(k); d.buffer.transfer(); return d; } };
+    try { console.log(t.slice(0,n).length); } catch(e) { console.log(e.name); }
+}
+"#;
+    assert_eq!(
+        console_output(program).unwrap(),
+        "TypeError 12,12,12,12,12\nTypeError 12,12,12,12,12\ntrue 8,12,12,12,12\nfalse 8,0,0\n0\nTypeError\nTypeError\nTypeError"
+    );
+}
+
+#[test]
+fn typed_array_slice_observes_overrides_even_on_the_original_constructor() {
+    let program = r#"
+const a = new Uint8Array([5,6,7]);
+let reads = 0;
+Object.defineProperty(Uint8Array, Symbol.species, { get() {
+    ++reads;
+    a[1] = 100;
+    return this === Uint8Array ? Int16Array : null;
+} });
+const b = a.slice();
+const c = a.map(x => x + 1000);
+console.log(reads, b instanceof Int16Array, b.join(), c instanceof Int16Array, c.join());
+"#;
+    assert_eq!(
+        console_output(program).unwrap(),
+        "2 true 5,100,7 true 1005,1100,1007"
+    );
+}
+
+#[test]
 fn species_results_get_create_data_property_semantics() {
     let output = console_output(PROGRAM_DEFINE).expect("the program runs");
     for (index, (actual, expected)) in output.lines().zip(NODE_OUTPUT_DEFINE.lines()).enumerate() {

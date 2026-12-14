@@ -2829,6 +2829,101 @@ pub(in crate::baseline_interpreter) mod active_builtin_regressions {
     }
 
     #[test]
+    fn typed_array_slice_admits_only_the_real_result_and_preserves_binary_labels() {
+        const LEN: usize = 65_536;
+        const KIND: TypedArrayKind = TypedArrayKind::Uint8;
+        let prepare = || {
+            let mut core = test_core();
+            let source = core.alloc_typed_array_with_fresh_buffer(KIND, LEN).unwrap();
+            let buffer = core.array_buffer_id_for_object(source).unwrap();
+            core.with_array_buffer_bytes_mut(buffer, |bytes| bytes.fill(137))
+                .unwrap();
+            core.join_binary_storage_label(source, &Label::Secret)
+                .unwrap();
+            (core, source, buffer)
+        };
+        // Compute the limit independently of slice. A carrier with one
+        // Value per byte would exceed this by several megabytes.
+        let (mut reference, _, _) = prepare();
+        reference
+            .alloc_typed_array_with_fresh_buffer(KIND, LEN)
+            .unwrap();
+        let exact = reference.estimated_memory_bytes();
+        for limit in [exact, exact - 1] {
+            let (mut core, source, original) = prepare();
+            core.config.max_total_memory_bytes = limit;
+            let result =
+                call_builtin_for_test(&mut core, BuiltinFunction::typed_array_slice(), source, &[]);
+            if limit == exact {
+                let id = expect_object_id(result.unwrap());
+                let buffer = core.array_buffer_id_for_object(id).unwrap();
+                assert_ne!(buffer, original);
+                assert_eq!(core.binary_storage_label(id), Label::Secret);
+                assert_eq!(core.estimated_memory_bytes(), exact);
+                core.with_array_buffer_bytes(buffer, |bytes| {
+                    assert_eq!(bytes.len(), LEN);
+                    assert!(bytes.iter().all(|&b| b == 137));
+                })
+                .unwrap();
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(InterpreterError::MemoryBudgetExceeded { .. })
+                ));
+            }
+            assert_eq!(core.json_parse_temporary_bytes, 0);
+            assert_eq!(
+                core.estimated_memory_bytes(),
+                core.recompute_estimated_memory_bytes()
+            );
+            core.with_array_buffer_bytes(original, |bytes| {
+                assert!(bytes.iter().all(|&b| b == 137))
+            })
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn typed_array_slice_crosses_heap_chunks_without_touching_adjacent_bytes() {
+        let mut core = test_core();
+        let source = core
+            .alloc_typed_array_with_fresh_buffer(TypedArrayKind::Float32, 4)
+            .unwrap();
+        let buffer = core.array_buffer_id_for_object(source).unwrap();
+        let bits: Vec<u8> = [0_u32, 0x7f81_2345, 0x8000_0000, 0xff81_1234]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        core.with_array_buffer_bytes_mut(buffer, |bytes| bytes.copy_from_slice(&bits))
+            .unwrap();
+        for _ in 0..HEAP_CHUNK_SLOTS {
+            core.alloc_object_with_prototype(None).unwrap();
+        }
+        let copied = expect_object_id(
+            call_builtin_for_test(
+                &mut core,
+                BuiltinFunction::typed_array_slice(),
+                source,
+                &[Value::Int(1), Value::Int(4)],
+            )
+            .unwrap(),
+        );
+        let other = core.array_buffer_id_for_object(copied).unwrap();
+        assert_ne!(
+            buffer.0 as usize / HEAP_CHUNK_SLOTS,
+            other.0 as usize / HEAP_CHUNK_SLOTS
+        );
+        core.with_array_buffer_bytes(other, |bytes| assert_eq!(bytes, &bits[4..]))
+            .unwrap();
+        core.with_array_buffer_bytes(buffer, |bytes| assert_eq!(bytes, bits.as_slice()))
+            .unwrap();
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+    }
+
+    #[test]
     fn typed_array_subarray_shares_and_slice_copies_backing_store() {
         let mut core = test_core();
         let source = core

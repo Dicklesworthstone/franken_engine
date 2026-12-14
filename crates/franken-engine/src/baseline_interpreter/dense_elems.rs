@@ -2370,13 +2370,25 @@ impl ObjectProperties {
         self.dense_elems.overwrite_existing_ref(index, value)
     }
 
+    /// Only the removed indices need label, attribute and for-in cleanup.
+    /// The physical packed span stays authoritative after front shifts.
+    pub(super) fn index_keys_from(&self, first: u32) -> Vec<String> {
+        if self.is_dense_sparse() {
+            self.view().index_keys_from(first)
+        } else {
+            (first..self.dense_elems_len())
+                .map(|index| index.to_string())
+                .collect()
+        }
+    }
+
     /// Truncate dense array elements to `new_len` (O(1) on `Packed*`).
     pub fn truncate_dense_indices(&mut self, new_len: u32) {
         self.invalidate_view();
         if !self.dense_elems.is_sparse() {
             self.dense_elems.truncate(new_len as usize);
         } else if let OrdinaryProps::Fallback(map) = &mut self.ordinary {
-            map.retain(|key, _| canonical_array_index(key).is_none_or(|idx| idx < new_len));
+            map.truncate_index_keys(new_len);
         }
     }
 

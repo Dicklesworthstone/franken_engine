@@ -1170,6 +1170,24 @@ impl<V> OrderedStringMap<V> {
         self.array_entries.values_only()
     }
 
+    /// Canonical own array indices at or above `first`, in ascending order.
+    pub fn index_keys_from(&self, first: u32) -> Vec<String> {
+        self.array_entries.index_keys_from(first)
+    }
+
+    /// Remove exactly the keys returned by [`Self::index_keys_from`].
+    /// Large named stores may require tombstone compaction, and sidecars
+    /// can carry mixed accessor/data chronology. Keep their full order
+    /// maintenance. A small ordinary vector has no derived positions.
+    pub fn truncate_index_keys(&mut self, first: u32) {
+        if self.sidecars.is_some() || matches!(self.by_key, KeyedValues::Large(_)) {
+            self.retain(|key, _| canonical_array_index(key).is_none_or(|index| index < first));
+        } else {
+            self.array_entries
+                .retain_from(first, |index, _, _| *index == u32::MAX);
+        }
+    }
+
     /// True when any canonical array index key is present.
     #[inline]
     pub fn has_index_keys(&self) -> bool {
@@ -5971,6 +5989,70 @@ mod tests {
             assert_eq!(restored.exact_entries(), map.exact_entries());
             assert_eq!(map.insert("key-0".to_string(), 99), None);
             assert_eq!(map.exact_keys().last(), Some(&JsString::from("key-0")));
+        }
+    }
+
+    #[test]
+    fn array_index_suffix_matches_full_walk_order_sidecars_and_probe_costs() {
+        let mut packed = OrderedStringMap::new();
+        for i in 0..192 {
+            packed.insert_index(i, i);
+        }
+        for name in ["unit", "014", "-0", "4294967295"] {
+            packed.insert(name.into(), 999);
+        }
+        let mut queue = packed.clone();
+        assert_eq!(queue.shift_dense_index_values(192), Some(0));
+        let mut holey = packed.clone();
+        for i in 63..132 {
+            assert_eq!(holey.remove_index(i), Some(i));
+        }
+        let mut dictionary = packed.clone();
+        for i in [65536, 1 << 29, u32::MAX - 1] {
+            dictionary.insert_index(i, i);
+        }
+        let mut mixed = dictionary.clone();
+        mixed.insert_exact(JsString::from_code_units(&[0xD800]), 123);
+        let mut many_names = holey.clone();
+        for i in 0..80 {
+            many_names.insert(format!("key{i}"), i);
+        }
+        many_names.remove("key31");
+        for map in [packed, queue, holey, dictionary, mixed, many_names] {
+            for first in [
+                0,
+                1,
+                62,
+                64,
+                130,
+                190,
+                191,
+                192,
+                65536,
+                u32::MAX - 1,
+                u32::MAX,
+            ] {
+                let expected: Vec<_> = map
+                    .keys()
+                    .filter(|key| canonical_array_index(key).is_some_and(|i| i >= first))
+                    .cloned()
+                    .collect();
+                assert_eq!(map.index_keys_from(first), expected);
+                let mut reference = map.clone();
+                reference.retain(|key, _| canonical_array_index(key).is_none_or(|i| i < first));
+                let mut actual = map.clone();
+                actual.truncate_index_keys(first);
+                assert_eq!(actual.exact_entries(), reference.exact_entries());
+                assert!(actual.index_keys_from(first).is_empty());
+                for start in [0, 60, 63, 130, 191, first] {
+                    for backwards in [true, false] {
+                        assert_eq!(
+                            actual.probe_index_key(start..u32::MAX, backwards),
+                            reference.probe_index_key(start..u32::MAX, backwards)
+                        );
+                    }
+                }
+            }
         }
     }
 

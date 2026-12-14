@@ -15285,8 +15285,8 @@ impl InterpreterCore {
     /// public setter may place an index exactly at the recorded length without
     /// growing it. For all other writes use actual storage, independent of
     /// both length hints. Packed elements occupy the contiguous logical
-    /// indices 0..dense_elems_len even after shifts. Sparse storage still
-    /// requires the ordered key walk.
+    /// indices 0..dense_elems_len even after shifts. Sparse storage seeks
+    /// the first possible deletion in the numeric index store.
     pub(super) fn array_length_truncation_keys(
         object: &HeapObject,
         new_length: i64,
@@ -15300,25 +15300,8 @@ impl InterpreterCore {
             return None;
         }
 
-        let new_length = new_length as u64;
-        if object.properties.is_dense_elems_active() {
-            // Only deleted keys go through label, attribute and for-in
-            // cleanup. Rebuilding the ordered view of every surviving
-            // element here makes repeated single-element shrinks quadratic.
-            let end = u64::from(object.properties.dense_elems_len());
-            return Some((new_length..end).map(|index| index.to_string()).collect());
-        }
-        Some(
-            object
-                .properties
-                .keys()
-                .filter(|candidate| {
-                    Self::canonical_array_index_key(candidate)
-                        .is_some_and(|index| u64::from(index) >= new_length)
-                })
-                .cloned()
-                .collect(),
-        )
+        let first = u32::try_from(new_length).unwrap_or(u32::MAX);
+        Some(object.properties.index_keys_from(first))
     }
 
     /// A class private name reaches a function only through its captured

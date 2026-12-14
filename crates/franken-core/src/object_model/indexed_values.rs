@@ -339,19 +339,56 @@ impl<V> IndexedValues<V> {
     /// sparse. Callbacks can panic without reindexing the unvisited suffix.
     /// Successful filtering can recover a dense prefix; ordinary
     /// insertion/deletion still never oscillates between storage forms.
-    pub(super) fn retain(&mut self, mut keep: impl FnMut(&u32, &String, &mut V) -> bool) {
+    /// Ordered, present array indices at or above the requested length.
+    /// Skip holes and the non-index spelling of u32::MAX. Seeking a tiny
+    /// suffix must not allocate a key for every element of the prefix.
+    pub(super) fn index_keys_from(&self, first: u32) -> Vec<String> {
+        match self {
+            Self::Packed(_) | Self::Queue(_) => (first as usize..self.len())
+                .map(|index| index.to_string())
+                .collect(),
+            Self::Holey(entries) => entries
+                .slots
+                .iter()
+                .enumerate()
+                .skip(first as usize)
+                .filter(|(_, value)| value.is_some())
+                .map(|(index, _)| index.to_string())
+                .collect(),
+            Self::Dictionary(entries) => entries
+                .range(first..u32::MAX)
+                .map(|(&index, (stored, _))| dictionary_key(index, stored).clone())
+                .collect(),
+        }
+    }
+
+    pub(super) fn retain(&mut self, keep: impl FnMut(&u32, &String, &mut V) -> bool) {
+        self.retain_from(0, keep);
+    }
+
+    /// The caller has proved that every earlier entry survives unchanged.
+    /// Retain the same migration, repacking and drop order as a full walk.
+    pub(super) fn retain_from(
+        &mut self,
+        first: u32,
+        mut keep: impl FnMut(&u32, &String, &mut V) -> bool,
+    ) {
         if self.is_empty() {
             self.clear();
             return;
         }
         self.queue_to_packed();
         if matches!(self, Self::Holey(_)) {
-            self.retain_holey(0, &mut keep);
+            self.retain_holey(first as usize, &mut keep);
         } else if let Self::Packed(entries) = self {
-            let first_removed = entries.iter_mut().enumerate().find_map(|(index, value)| {
-                let index = index as u32;
-                (!keep(&index, static_index_key(index), value)).then_some(index)
-            });
+            let first_removed = entries
+                .iter_mut()
+                .enumerate()
+                .skip(first as usize)
+                .find_map(|(index, value)| {
+                    let index = index as u32;
+                    (!keep(&index, static_index_key(index), value)).then_some(index)
+                });
             let Some(first_removed) = first_removed else {
                 return;
             };
@@ -369,9 +406,11 @@ impl<V> IndexedValues<V> {
             // building a dictionary for a single hole in a dense array.
             self.retain_holey(first_removed as usize + 1, &mut keep);
         } else if let Self::Dictionary(entries) = self {
-            entries.retain(|index, (stored_key, value)| {
-                keep(index, dictionary_key(*index, stored_key), value)
-            });
+            entries
+                .extract_if(first.., |index, (stored_key, value)| {
+                    !keep(index, dictionary_key(*index, stored_key), value)
+                })
+                .for_each(drop);
         }
         self.repack_dense_prefix();
     }
@@ -1626,6 +1665,32 @@ mod tests {
                     (index >= rejected_prefix).then_some(u64::from(index) + 1)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn array_index_suffix_never_visits_the_prefix_and_leaves_later_keys_on_panic() {
+        let mut packed = dense(192);
+        assert_eq!(packed.shift_dense(192), Some(0));
+        let mut holey = dense(192);
+        assert_eq!(holey.remove_value(&174), Some(174));
+        let mut dictionary = dense(192);
+        dictionary.insert_value(u32::MAX - 1, 200);
+        for mut values in [dense(192), packed, holey, dictionary] {
+            let before = values.index_keys_from(0);
+            let mut visits = Vec::new();
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                values.retain_from(171, |&index, _, _| {
+                    visits.push(index);
+                    assert_ne!(index, 173, "deliberate predicate panic");
+                    false
+                });
+            }));
+            assert!(result.is_err());
+            assert_eq!(visits, [171, 172, 173]);
+            let mut expected = before;
+            expected.drain(171..173);
+            assert_eq!(values.index_keys_from(0), expected);
         }
     }
 

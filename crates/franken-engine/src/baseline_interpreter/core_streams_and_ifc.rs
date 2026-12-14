@@ -7,6 +7,32 @@ const STREAM_FACTORY_KEY: &str = "\0franken-engine/native-stream";
 const STREAM_DUPLEX_PROTOTYPE: &str = "\0franken-engine/stream-duplex-prototype";
 const NET_SOCKET_PROTOTYPE: &str = "\0franken-engine/native-net/prototype/builtin:NetSocket";
 
+// One immutable borrow covers the complete dispatch, including its compact
+// instruction blocks. The first non-public condition needs a graph digest.
+// A reentrant dispatch gets a different cell, even at the same source path.
+pub(super) struct DispatchControlFlow<'a> {
+    module: &'a Ir3Module,
+    fingerprint: std::cell::OnceCell<[u8; 32]>,
+}
+
+impl<'a> DispatchControlFlow<'a> {
+    pub(super) fn new(module: &'a Ir3Module) -> Self {
+        Self {
+            module,
+            fingerprint: std::cell::OnceCell::new(),
+        }
+    }
+
+    pub(super) fn module(&self) -> &'a Ir3Module {
+        self.module
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_fingerprint(&self) -> bool {
+        self.fingerprint.get().is_some()
+    }
+}
+
 impl InterpreterCore {
     pub(super) fn allocate_readable_with_state(
         &mut self,
@@ -8424,28 +8450,30 @@ impl InterpreterCore {
         hasher.finalize().into()
     }
 
-    pub(super) fn ipdom_for(&mut self, module: &Ir3Module, branch_ip: usize) -> usize {
-        let key = Self::ipdom_cfg_fingerprint(module);
-        let table = if let Some(cached) = self.ipdom_cache.get(&key) {
-            Arc::clone(cached)
-        } else {
-            if self.ipdom_cache.len() >= 16 {
-                self.ipdom_cache.clear();
-            }
-            let computed = Self::compute_ipdom_table(module);
-            self.ipdom_cache.insert(key, Arc::clone(&computed));
-            computed
-        };
-        table
-            .get(branch_ip)
-            .copied()
-            .unwrap_or(module.instructions.len())
+    pub(super) fn ipdom_for(&mut self, flow: &DispatchControlFlow<'_>, branch_ip: usize) -> usize {
+        let module = flow.module;
+        let key = flow
+            .fingerprint
+            .get_or_init(|| Self::ipdom_cfg_fingerprint(module));
+        let exit = module.instructions.len();
+        if let Some(table) = self.ipdom_cache.get(key) {
+            return table.get(branch_ip).copied().unwrap_or(exit);
+        }
+        // A nested invocation can evict the table while this dispatch is
+        // suspended. Keep only the digest on the stack, never a table lease.
+        if self.ipdom_cache.len() >= 16 {
+            self.ipdom_cache.clear();
+        }
+        let table = Self::compute_ipdom_table(module);
+        let target = table.get(branch_ip).copied().unwrap_or(exit);
+        self.ipdom_cache.insert(*key, table);
+        target
     }
 
     #[inline]
     pub(super) fn push_branch_pc_label_if_tainted(
         &mut self,
-        module: &Ir3Module,
+        flow: &DispatchControlFlow<'_>,
         cond_reg: u32,
     ) -> Result<(), InterpreterError> {
         if self.all_register_labels_public {
@@ -8459,7 +8487,7 @@ impl InterpreterCore {
             Some(active) => active.join(cond_label),
             None => cond_label.clone(),
         };
-        let reconvergence_ip = self.ipdom_for(module, self.ip);
+        let reconvergence_ip = self.ipdom_for(flow, self.ip);
         let call_depth = self.call_stack.len();
         if self.pc_label_stack.last().is_some_and(|top| {
             top.reconvergence_ip == reconvergence_ip

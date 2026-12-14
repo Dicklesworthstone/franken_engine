@@ -434,11 +434,12 @@ impl InterpreterCore {
     #[inline]
     pub(super) fn execute_compact_tier1_instruction(
         &mut self,
-        module: &Ir3Module,
+        flow: &core_streams_and_ifc::DispatchControlFlow<'_>,
         instruction: CompactTier1Instruction,
     ) -> Result<(), InterpreterError> {
         use CompactTier1Opcode as Op;
 
+        let module = flow.module();
         let dst = u32::from(instruction.dst);
         let lhs = u32::from(instruction.lhs);
         let rhs = u32::from(instruction.rhs);
@@ -712,7 +713,7 @@ impl InterpreterCore {
                 self.compact_tier1_jump(instruction.payload as u32);
             }
             Op::JumpIf => {
-                self.push_branch_pc_label_if_tainted(module, lhs)?;
+                self.push_branch_pc_label_if_tainted(flow, lhs)?;
                 let branch_taken = self
                     .compact_borrowed_reg(lhs)?
                     .is_some_and(Value::is_truthy);
@@ -724,7 +725,7 @@ impl InterpreterCore {
                 }
             }
             Op::JumpIfNot => {
-                self.push_branch_pc_label_if_tainted(module, lhs)?;
+                self.push_branch_pc_label_if_tainted(flow, lhs)?;
                 let branch_taken = !self
                     .compact_borrowed_reg(lhs)?
                     .is_some_and(Value::is_truthy);
@@ -736,7 +737,7 @@ impl InterpreterCore {
                 }
             }
             Op::JumpIfNullish => {
-                self.push_branch_pc_label_if_tainted(module, lhs)?;
+                self.push_branch_pc_label_if_tainted(flow, lhs)?;
                 let branch_taken = self
                     .compact_borrowed_reg(lhs)?
                     .is_none_or(Value::is_nullish);

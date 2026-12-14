@@ -4397,6 +4397,94 @@ mod ifc_taint_closures_rc_c1 {
     }
 
     #[test]
+    fn implicit_flow_fingerprint_follows_the_dispatch_borrow_and_survives_table_eviction() {
+        use core_streams_and_ifc::DispatchControlFlow;
+
+        let mut core = InterpreterCore::new(ifc_test_config(), "branch-digest");
+        let mut module = module_for("0;");
+        module.instructions = vec![
+            Ir3Instruction::JumpIf { cond: 0, target: 2 },
+            Ir3Instruction::Jump { target: 3 },
+            Ir3Instruction::Jump { target: 3 },
+            Ir3Instruction::Halt,
+        ];
+        let flow = DispatchControlFlow::new(&module);
+        core.ip = 0;
+        core.write_reg_with_label(0, Value::Bool(true), Label::Public)
+            .unwrap();
+        core.push_branch_pc_label_if_tainted(&flow, 0).unwrap();
+        assert!(!flow.has_fingerprint());
+        assert!(core.pc_label_stack.is_empty());
+        core.write_reg_with_label(0, Value::Bool(true), Label::Secret)
+            .unwrap();
+        for _ in 0..128 {
+            core.push_branch_pc_label_if_tainted(&flow, 0).unwrap();
+            assert!(flow.has_fingerprint());
+            assert_eq!(core.pc_label_stack.len(), 1);
+            assert_eq!(core.pc_label_stack[0].reconvergence_ip, 3);
+            assert_eq!(core.pc_label_stack[0].label, Label::Secret);
+        }
+        assert_eq!(core.ipdom_cache.len(), 1);
+
+        // Nested dispatches can fill and clear the table cache while the
+        // outer call is suspended. Its digest must still select the right CFG.
+        let mut child = module.clone();
+        child.instructions[0] = Ir3Instruction::JumpIf { cond: 0, target: 1 };
+        for _ in 0..16 {
+            child.instructions.push(Ir3Instruction::Halt);
+            let nested = DispatchControlFlow::new(&child);
+            assert_eq!(core.ipdom_for(&nested, 0), 1);
+        }
+        assert_eq!(core.ipdom_cache.len(), 1);
+        assert_eq!(core.ipdom_for(&flow, 0), 3);
+        assert_eq!(core.ipdom_for(&flow, usize::MAX), 4);
+        assert_eq!(core.ipdom_cache.len(), 2);
+
+        // Same address, instruction count and source ID, different edge.
+        module.instructions[0] = Ir3Instruction::JumpIf { cond: 0, target: 1 };
+        let updated = DispatchControlFlow::new(&module);
+        assert!(!updated.has_fingerprint());
+        assert_eq!(core.ipdom_for(&updated, 0), 1);
+        assert_eq!(core.ipdom_cache.len(), 3);
+    }
+
+    #[test]
+    fn implicit_flow_repeated_conditions_retain_the_label_until_the_join() {
+        for output in ["score", "42"] {
+            let module = module_for(&format!(
+                "let score = 0;
+                 for (let i = 0; i < 128; ++i) {{
+                   if (__secretPayload === 'selected') score++; else score--;
+                 }}
+                 console.log({output});
+                 42;"
+            ));
+            let compact = CompactTier1Program::compile(&module).expect("compile loop");
+            for value in ["selected", "other"] {
+                for use_compact in [false, true] {
+                    let mut core = core_with_secret_box(value);
+                    let result = if use_compact {
+                        core.execute_ephemeral_with_compact_tier1(&module, &compact)
+                    } else {
+                        core.execute(&module)
+                    };
+                    if output == "score" {
+                        assert!(matches!(
+                            result,
+                            Err(InterpreterError::CapabilityDenied { capability })
+                                if capability == "console:log:confidentiality"
+                        ));
+                    } else {
+                        let result = result.expect("public output after reconvergence");
+                        assert_eq!(result.completion_label, Label::Public);
+                        assert_eq!(result.value, Value::Int(42));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn implicit_flow_branch_pc_taint_blocks_leaks_and_reconverges_at_ipdom() {
         // 1. Direct conditional mutation under Secret branch condition -> blocked at sink.
         let mut core = core_with_secret_box("top-secret-token");

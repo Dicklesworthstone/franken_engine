@@ -13274,6 +13274,7 @@ impl InterpreterCore {
         trampoline: &[Ir3Instruction],
         checkpoint_guard: &mut Option<CheckpointGuard>,
     ) -> Result<DispatchOutcome, InterpreterError> {
+        let flow = core_streams_and_ifc::DispatchControlFlow::new(module);
         loop {
             // Collector safe point (bd-9vouw.57): every live value is in
             // interpreter state here, before this iteration moves anything
@@ -13391,7 +13392,7 @@ impl InterpreterCore {
                         self.instructions_executed += 1;
                         self.tier_i_instructions_executed =
                             self.tier_i_instructions_executed.saturating_add(1);
-                        self.execute_compact_tier1_instruction(module, cell)?;
+                        self.execute_compact_tier1_instruction(&flow, cell)?;
                         if !self.all_register_labels_public
                             || !self.pc_label_stack.is_empty()
                             || !program.ip_in_loop_scc(quantum.header_scc_id, self.ip)
@@ -13449,7 +13450,7 @@ impl InterpreterCore {
                     self.instructions_executed += 1;
                     self.tier_i_instructions_executed =
                         self.tier_i_instructions_executed.saturating_add(1);
-                    self.execute_compact_tier1_instruction(module, cell)?;
+                    self.execute_compact_tier1_instruction(&flow, cell)?;
                     if self.ip != ip_before + 1 || !self.pc_label_stack.is_empty() {
                         break;
                     }
@@ -13524,7 +13525,7 @@ impl InterpreterCore {
             if let Some(compact_instruction) = compact_instruction {
                 self.tier_i_instructions_executed =
                     self.tier_i_instructions_executed.saturating_add(1);
-                self.execute_compact_tier1_instruction(module, compact_instruction)?;
+                self.execute_compact_tier1_instruction(&flow, compact_instruction)?;
                 continue;
             }
             if reentrant_only {
@@ -13670,7 +13671,7 @@ impl InterpreterCore {
                         Self::instruction_with_trampoline(module, trampoline, self.ip),
                         Ok(Ir3Instruction::JumpIfNot { .. })
                     );
-                    self.push_branch_pc_label_if_tainted(module, cond)?;
+                    self.push_branch_pc_label_if_tainted(&flow, cond)?;
                     let val = self.read_reg(cond)?;
                     if val.is_truthy() ^ invert {
                         let target_ip = target as usize;
@@ -13689,7 +13690,7 @@ impl InterpreterCore {
                     }
                 }
                 Ir3Instruction::JumpIfNullish { cond, target } => {
-                    self.push_branch_pc_label_if_tainted(module, cond)?;
+                    self.push_branch_pc_label_if_tainted(&flow, cond)?;
                     let val = self.read_reg(cond)?;
                     if val.is_nullish() {
                         let target_ip = target as usize;

@@ -1491,8 +1491,10 @@ mod tests {
             core.write_reg(1, input).unwrap();
             assert!(!core.compact_instruction_needs_baseline(&get));
             assert!(!core.heap[slot].properties.is_materialized_view_cached());
-            core.execute_compact_tier1_instruction(&module, get)
-                .unwrap();
+            let flow = crate::baseline_interpreter::core_streams_and_ifc::DispatchControlFlow::new(
+                &module,
+            );
+            core.execute_compact_tier1_instruction(&flow, get).unwrap();
             assert_eq!(core.read_reg(2).unwrap(), expected);
             assert_eq!(
                 core.ordinary_own_property_fast_read(id, &key),

@@ -969,6 +969,10 @@ mod tests {
             core.take_pending_hostcall_result_label(),
             Some(Label::Secret)
         );
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
 
         // at(-1) and at(0) on [Public(1), Secret(7)] preserve element-specific labels.
         let at_arr = core
@@ -1228,6 +1232,26 @@ mod tests {
             core.estimated_memory_bytes(),
             core.recompute_estimated_memory_bytes()
         );
+    }
+
+    #[test]
+    fn packed_singleton_length_update_fits_the_exact_post_delete_budget() {
+        let (_, mut core) = bd_ojvo1_test_core();
+        let id = core.alloc_array_from_values(&[Value::Int(7)]).unwrap();
+        let before = core.estimated_memory_bytes();
+        assert!(core.remove_object_property(id, "0").unwrap());
+        let after = core.recompute_estimated_memory_bytes();
+        assert_eq!(before - after, 4);
+        assert_eq!(core.estimated_memory_bytes(), after);
+        core.config.max_total_memory_bytes = after;
+        assert!(
+            core.set_array_length_after_dense_tail_removal(id, 1, 0, "0")
+                .unwrap()
+        );
+        assert_eq!(core.array_like_length(id), Ok(0));
+        assert!(core.array_cache_matches_visible_length(id, 0));
+        assert_eq!(core.estimated_memory_bytes(), after);
+        assert_eq!(core.recompute_estimated_memory_bytes(), after);
     }
 
     #[test]

@@ -9820,10 +9820,15 @@ impl InterpreterCore {
         let Ok(cached_length) = u32::try_from(new_length) else {
             return Ok(false);
         };
-        let new_length_value = Value::Int(i64::from(cached_length));
-        let previous_bytes =
-            Self::estimate_property_entry_bytes("length", &Value::Int(visible_length));
-        let new_bytes = Self::estimate_property_entry_bytes("length", &new_length_value);
+        // A shaped length occupies one tag. Subtracting and adding a
+        // dictionary entry can inflate the estimate when the whole live
+        // heap is smaller than that entry and subtraction saturates.
+        let Some((previous_bytes, new_bytes)) = object
+            .properties
+            .ordinary_overwrite_delta(length_slot, &Value::Int(i64::from(cached_length)))
+        else {
+            return Ok(false);
+        };
         self.apply_memory_component_delta(previous_bytes, new_bytes)?;
         // A mutable map reference would first convert a shaped length to
         // a dictionary. A u32 length always fits the existing tagged slot.

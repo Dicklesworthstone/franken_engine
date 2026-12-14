@@ -87,6 +87,100 @@ fn units(text: &JsString) -> impl Iterator<Item = u8> + '_ {
     text.encode_utf16().map(|u| u8::try_from(u).unwrap_or(BAD))
 }
 
+/// Older Node Buffer decoders look up the low byte of each UTF-16 unit.
+/// The Node 26 decoders reject a wide hex digit and skip a wide base64
+/// digit. Uint8Array always uses the full unit for validation.
+fn buffer_units(text: &JsString, target: NodeBuiltinTarget) -> impl Iterator<Item = u8> + '_ {
+    let truncate = matches!(
+        target,
+        NodeBuiltinTarget::Node22 | NodeBuiltinTarget::Node24
+    );
+    text.encode_utf16().map(move |unit| {
+        if truncate {
+            unit as u8
+        } else {
+            u8::try_from(unit).unwrap_or(BAD)
+        }
+    })
+}
+
+pub(super) fn buffer_hex(text: &JsString, target: NodeBuiltinTarget) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.utf16_len() / 2);
+    if text.is_ascii() && text.concat_parts().nodes == 0 {
+        for &[a, b] in text.as_bytes().as_chunks::<2>().0 {
+            let high = HEX[usize::from(a)];
+            let low = HEX[usize::from(b)];
+            if high | low == BAD {
+                break;
+            }
+            out.push((high << 4) | low);
+        }
+    } else {
+        let mut digits = buffer_units(text, target).map(|b| HEX[usize::from(b)]);
+        while let (Some(high), Some(low)) = (digits.next(), digits.next()) {
+            if high | low == BAD {
+                break;
+            }
+            out.push((high << 4) | low);
+        }
+    }
+    out
+}
+
+/// Both Buffer encoding names accept both alphabets. Invalid characters
+/// are ignored and the first '=' terminates input, even inside a chunk.
+/// Emit each complete byte as soon as its last bit arrives.
+fn loose_buffer_base64(input: impl Iterator<Item = u8>, out: &mut Vec<u8>) {
+    const BOTH: [u8; 256] = {
+        let mut table = STANDARD;
+        table[b'-' as usize] = 62;
+        table[b'_' as usize] = 63;
+        table
+    };
+    let mut carry = 0u16;
+    let mut bits = 0;
+    for b in input {
+        if b == b'=' {
+            break;
+        }
+        let digit = BOTH[usize::from(b)];
+        if digit == BAD {
+            continue;
+        }
+        carry = (carry << 6) | u16::from(digit);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((carry >> bits) as u8);
+        }
+    }
+}
+
+pub(super) fn buffer_base64(text: &JsString, target: NodeBuiltinTarget, url: bool) -> Vec<u8> {
+    use base64::{
+        Engine as _,
+        engine::general_purpose::{GeneralPurpose, PAD_INDIFFERENT},
+    };
+    const CONFIG: base64::engine::general_purpose::GeneralPurposeConfig =
+        PAD_INDIFFERENT.with_decode_allow_trailing_bits(true);
+    const B64: GeneralPurpose = GeneralPurpose::new(&base64::alphabet::STANDARD, CONFIG);
+    const URL: GeneralPurpose = GeneralPurpose::new(&base64::alphabet::URL_SAFE, CONFIG);
+    let mut out = Vec::with_capacity(text.utf16_len().div_ceil(4) * 3);
+    if text.is_ascii() && text.concat_parts().nodes == 0 {
+        let engine = if url { &URL } else { &B64 };
+        if engine.decode_vec(text.as_bytes(), &mut out).is_ok() {
+            return out;
+        }
+        // A noncanonical input can still be valid for Buffer. Reuse the
+        // output allocation, discarding any partially decoded bytes.
+        out.clear();
+        loose_buffer_base64(text.bytes(), &mut out);
+    } else {
+        loose_buffer_base64(buffer_units(text, target), &mut out);
+    }
+    out
+}
+
 impl Decoder {
     fn table(self) -> &'static [u8; 256] {
         match self {
@@ -834,6 +928,38 @@ mod tests {
             core.estimated_memory_bytes(),
             core.recompute_estimated_memory_bytes()
         );
+    }
+
+    #[test]
+    fn buffer_decode_reserves_one_output_even_for_mixed_or_invalid_input() {
+        let mut core = core();
+        let baseline = core.estimated_memory_bytes();
+        for (name, input, upper, expected) in [
+            ("base64", "Zh==", 3, "66"),
+            ("base64", "Zm9", 3, "666f"),
+            ("base64url", "AA-A_/", 6, "000f80ff"),
+            ("base64", "abcde", 6, "69b71d"),
+            ("base64url", "YQ=?=aA", 6, "61"),
+            ("base64", "AQID Zg==\n ", 9, "01020366"),
+            ("base64", "?", 3, ""),
+            ("hex", "1", 0, ""),
+            ("hex", "1AzzFF", 3, "1a"),
+            ("hex", "aa\u{141}f", 2, "aa"),
+        ] {
+            let text = JsString::from(input);
+            if upper > 0 {
+                core.config.max_total_memory_bytes = baseline + upper - 1;
+                assert!(matches!(
+                    core.decode_buffer_string(&text, name),
+                    Err(InterpreterError::MemoryBudgetExceeded { .. })
+                ));
+            }
+            core.config.max_total_memory_bytes = baseline + upper;
+            let bytes = core.decode_buffer_string(&text, name).unwrap();
+            assert_eq!(hex::encode(&bytes), expected, "{input:?}");
+            assert!(bytes.capacity() as u64 <= upper);
+            assert_eq!(core.estimated_memory_bytes(), baseline);
+        }
     }
 
     #[test]

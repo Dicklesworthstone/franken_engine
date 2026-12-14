@@ -6201,8 +6201,6 @@ impl InterpreterCore {
         text: &JsString,
         encoding: &str,
     ) -> Result<Vec<u8>, InterpreterError> {
-        use base64::Engine as _;
-
         match encoding {
             "utf8" | "utf-8" => {
                 self.check_buffer_temporary_bytes(text.len())?;
@@ -6231,57 +6229,18 @@ impl InterpreterCore {
                 Ok(decoded)
             }
             "hex" => {
-                let raw = text.as_bytes();
-                self.check_buffer_temporary_bytes(raw.len() / 2)?;
-                let mut decoded = Vec::with_capacity(raw.len() / 2);
-                for pair in raw.as_chunks::<2>().0 {
-                    let Some(high) = qs_hex_digit_value(pair[0]) else {
-                        break;
-                    };
-                    let Some(low) = qs_hex_digit_value(pair[1]) else {
-                        break;
-                    };
-                    decoded.push((high << 4) | low);
-                }
-                Ok(decoded)
+                self.check_buffer_temporary_bytes(text.utf16_len() / 2)?;
+                Ok(uint8_codec::buffer_hex(text, self.config.node_builtins))
             }
             "base64" | "base64url" => {
-                // Node accepts both standard and URL-safe alphabet characters
-                // for both names, ignores whitespace/non-alphabet bytes, and
-                // tolerates missing padding. Canonicalize to the standard
-                // alphabet before using the strict Rust decoder.
-                let maximum_temporary = text
-                    .len()
-                    .checked_mul(2)
-                    .and_then(|bytes| bytes.checked_add(3))
-                    .ok_or_else(|| InterpreterError::RangeError {
-                        message: "base64 Buffer temporary size overflows".to_string(),
-                    })?;
+                // One output vector, including the final partial group.
+                let maximum_temporary = text.utf16_len().div_ceil(4) * 3;
                 self.check_buffer_temporary_bytes(maximum_temporary)?;
-                let mut normalized = Vec::with_capacity(text.len().saturating_add(3));
-                for byte in text.bytes() {
-                    match byte {
-                        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/' => {
-                            normalized.push(byte);
-                        }
-                        b'-' => normalized.push(b'+'),
-                        b'_' => normalized.push(b'/'),
-                        b'=' => break,
-                        b' ' | b'\t' | b'\r' | b'\n' => {}
-                        _ => {}
-                    }
-                }
-                while normalized.len() % 4 == 1 {
-                    normalized.pop();
-                }
-                while normalized.len() % 4 != 0 {
-                    normalized.push(b'=');
-                }
-                let decoded = base64::engine::general_purpose::STANDARD.decode(&normalized);
-                decoded.map_err(|_| InterpreterError::TypeError {
-                    expected: format!("valid {encoding} Buffer input"),
-                    got: Self::crypto_diagnostic_fragment(text),
-                })
+                Ok(uint8_codec::buffer_base64(
+                    text,
+                    self.config.node_builtins,
+                    encoding == "base64url",
+                ))
             }
             _ => Err(InterpreterError::TypeError {
                 expected: "a recognized Node BufferEncoding".to_string(),
@@ -6803,17 +6762,19 @@ impl InterpreterCore {
                             message: "UTF-16LE Buffer byte length overflows host address space"
                                 .to_string(),
                         })?,
-                    "hex" => text.len() / 2,
+                    "hex" => text.utf16_len() / 2,
                     "base64" | "base64url" => {
                         // Node intentionally returns an encoded-length estimate
                         // here instead of fully decoding/validating the input.
                         // Strip only terminal padding; embedded padding and
                         // ignored characters still contribute to the estimate.
-                        let mut encoded_len = text.len();
-                        if text.as_bytes().get(encoded_len.wrapping_sub(1)) == Some(&b'=') {
-                            encoded_len -= 1;
-                        }
-                        if text.as_bytes().get(encoded_len.wrapping_sub(1)) == Some(&b'=') {
+                        let mut encoded_len = text.utf16_len();
+                        for _ in 0..2 {
+                            if encoded_len == 0
+                                || text.code_unit_at(encoded_len - 1) != Some(u16::from(b'='))
+                            {
+                                break;
+                            }
                             encoded_len -= 1;
                         }
                         encoded_len.saturating_mul(3) / 4
@@ -15322,11 +15283,10 @@ impl InterpreterCore {
     /// low-level caller from using the shortcut after constructing an index
     /// above that length. Equality remains conservative because the low-level
     /// public setter may place an index exactly at the recorded length without
-    /// growing it. If either value is missing, malformed, sparse, disagrees
-    /// with the runtime-maintained cache, or is unchanged, keep the scan used
-    /// before this fast path. This trust rule covers states reachable through
-    /// the runtime mutation protocol; it is not a validator for an arbitrarily
-    /// assembled `HeapObject`.
+    /// growing it. For all other writes use actual storage, independent of
+    /// both length hints. Packed elements occupy the contiguous logical
+    /// indices 0..dense_elems_len even after shifts. Sparse storage still
+    /// requires the ordered key walk.
     pub(super) fn array_length_truncation_keys(
         object: &HeapObject,
         new_length: i64,
@@ -15341,6 +15301,13 @@ impl InterpreterCore {
         }
 
         let new_length = new_length as u64;
+        if object.properties.is_dense_elems_active() {
+            // Only deleted keys go through label, attribute and for-in
+            // cleanup. Rebuilding the ordered view of every surviving
+            // element here makes repeated single-element shrinks quadratic.
+            let end = u64::from(object.properties.dense_elems_len());
+            return Some((new_length..end).map(|index| index.to_string()).collect());
+        }
         Some(
             object
                 .properties

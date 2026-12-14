@@ -4,6 +4,80 @@
 use frankenengine_engine::HybridRouter;
 use frankenengine_engine::runtime_config::NodeBuiltinTarget;
 
+#[test]
+fn buffer_estimates_use_code_units_and_decoding_uses_the_selected_target() {
+    let source = r#"
+const d=Buffer.alloc(10,255);
+for (const [s,k] of [["c1\u0141f","hex"],["A\u0141==","base64"],["Yx==","base64url"],["a\u0131c","hex"],["YWJjZA","base64"],["YQĽĽQQ","base64"],["\ud841F","hex"],["Zm9","base64"],["ff💎ee","base64"],["A=","base64"],["A\u013d","base64"]]) {
+ const b=Buffer.from(s,k);
+ const n=d.write(s,1,6,k);
+ console.log(k,b.toString("hex"),b.length,Buffer.byteLength(s,k),n,d.toString("hex"));
+}
+"#;
+    for target in [
+        NodeBuiltinTarget::Node22,
+        NodeBuiltinTarget::Node24,
+        NodeBuiltinTarget::Node26,
+    ] {
+        let mut router = HybridRouter::with_node_builtins(target);
+        let out = router.eval(source).expect("Buffer.from and write");
+        let lines: Vec<_> = out
+            .console_output
+            .iter()
+            .map(|line| line.message.as_str())
+            .collect();
+        let expected = if target == NodeBuiltinTarget::Node26 {
+            [
+                "hex c1 1 2 1 ffc1ffffffffffffffff",
+                "base64  0 1 0 ffc1ffffffffffffffff",
+                "base64url 63 1 1 1 ff63ffffffffffffffff",
+                "hex  0 1 0 ff63ffffffffffffffff",
+                "base64 61626364 4 4 4 ff61626364ffffffffff",
+                "base64 610410 3 4 3 ff61041064ffffffffff",
+                "hex  0 1 0 ff61041064ffffffffff",
+                "base64 666f 2 2 2 ff666f1064ffffffffff",
+                "base64 7df79e 3 4 3 ff7df79e64ffffffffff",
+                "base64  0 0 0 ff7df79e64ffffffffff",
+                "base64  0 1 0 ff7df79e64ffffffffff",
+            ]
+        } else {
+            [
+                "hex c1af 2 2 2 ffc1afffffffffffffff",
+                "base64 00 1 1 1 ff00afffffffffffffff",
+                "base64url 63 1 1 1 ff63afffffffffffffff",
+                "hex a1 1 1 1 ffa1afffffffffffffff",
+                "base64 61626364 4 4 4 ff61626364ffffffffff",
+                "base64 61 1 4 1 ff61626364ffffffffff",
+                "hex af 1 1 1 ffaf626364ffffffffff",
+                "base64 666f 2 2 2 ff666f6364ffffffffff",
+                "base64 7d 1 4 1 ff7d6f6364ffffffffff",
+                "base64  0 0 0 ff7d6f6364ffffffffff",
+                "base64  0 1 0 ff7d6f6364ffffffffff",
+            ]
+        };
+        assert_eq!(lines, expected, "{target:?}");
+    }
+}
+
+#[test]
+fn buffer_ignores_non_alphabet_bytes_and_reads_complete_bytes_from_incomplete_chunks() {
+    check(
+        r#"
+for(const k of ["base64","base64url","hex"]){
+  const cases=["Zh==","Zh","Zm9","Zm9=","0000A","A===","A=","abcde","Xw","AA-A_/", "YWJjZA","YQ=?=aA", "A","AQID Zg==\n ","abc!", "?", "===", "Ab/c_+-d"];
+  const h=cases.map(s=>Buffer.from(s,k).toString("hex")).join("|");
+  const l=cases.map(s=>Buffer.byteLength(s,k)).join(",");
+  console.log(k,h,l);
+}
+"#,
+        &[
+            "base64 66|66|666f|666f|d34d34|||69b71d|5f|000f80ff|61626364|61||01020366|69b7|||01bfdcffef9d 1,1,2,2,3,1,0,3,1,4,4,5,0,8,3,0,0,6",
+            "base64url 66|66|666f|666f|d34d34|||69b71d|5f|000f80ff|61626364|61||01020366|69b7|||01bfdcffef9d 1,1,2,2,3,1,0,3,1,4,4,5,0,8,3,0,0,6",
+            "hex ||||0000|||abcd||aa|||||ab|||ab 2,1,1,2,2,2,1,2,1,3,3,3,0,5,2,0,1,4",
+        ],
+    );
+}
+
 fn check(source: &str, expected: &[&str]) {
     let mut router = HybridRouter::with_node_builtins(NodeBuiltinTarget::Node26);
     let output = router.eval(source).expect("Uint8Array script");

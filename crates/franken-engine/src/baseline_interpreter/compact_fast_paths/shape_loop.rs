@@ -1,11 +1,11 @@
-//! General counted integer + monomorphic `ShapedInline` slot loop executor
+//! General counted integer + shaped-object `ShapeSlots` loop executor
 //! inside an already-admitted Compact Tier-I quantum (`RC-1210-4B`,
 //! `bd-rc-2026-12-10-epic-jjbob.16`).
 //!
 //! Runs any straight-line post-test loop whose body performs exact safe-integer
-//! register operations and/or monomorphic reads and SMI writes to inline
-//! `ShapeSlots` (`OrdinaryProps::ShapedInline`) on loop-invariant receiver
-//! objects.
+//! register operations and/or monomorphic (or per-call-invariant polymorphic)
+//! reads and SMI writes to shaped `ShapeSlots` (`ShapedInline` or
+//! `ShapedOverflow`) on loop-invariant receiver objects.
 //!
 //! Soundness & rollback contract (`#![forbid(unsafe_code)]`):
 //! - All execution runs on private stack arrays (`[i64; 64]` registers and
@@ -45,6 +45,8 @@ pub(super) struct Limits<'a> {
     pub iterations: u64,
     pub checkpoint: Option<&'a CheckpointGuard>,
     pub ticks: u64,
+    pub max_iter_cost: u64,
+    pub ticks_until_checkpoint: u64,
     pub current_backedges: u64,
     pub witness_mode: WitnessMode,
 }
@@ -573,39 +575,53 @@ pub(super) fn attempt(
                 let Some(ic_slot) = ic_table.slots.get(op_ip) else {
                     return AttemptOutcome::Ineligible;
                 };
-                let IpIcSlot::PropRead {
-                    shape_id,
-                    key,
-                    slot,
-                    last_obj_id,
-                    witness,
-                } = ic_slot
-                else {
-                    if matches!(ic_slot, IpIcSlot::Empty) {
-                        return AttemptOutcome::Defer;
-                    }
-                    return AttemptOutcome::Ineligible;
-                };
-                if key != expected_key {
-                    return AttemptOutcome::Ineligible;
-                }
                 let Some((cur_shape, obj)) = core.heap.value.get_with_shape(oid.0 as usize) else {
                     return AttemptOutcome::Ineligible;
                 };
-                if cur_shape != *shape_id || !obj.properties.is_shaped() {
+                if !obj.properties.is_shaped() {
                     return AttemptOutcome::Ineligible;
                 }
+                let (matched_shape, matched_slot, matched_key, cached_witness) = match ic_slot {
+                    IpIcSlot::PropRead {
+                        shape_id,
+                        key,
+                        slot,
+                        last_obj_id,
+                        witness,
+                    } => {
+                        if key != expected_key || cur_shape != *shape_id {
+                            return AttemptOutcome::Ineligible;
+                        }
+                        (
+                            *shape_id,
+                            *slot as usize,
+                            key,
+                            (*last_obj_id == oid).then_some(witness),
+                        )
+                    }
+                    IpIcSlot::PolyPropRead(entries) => {
+                        let Some(entry) = entries
+                            .iter()
+                            .find(|e| e.shape_id == cur_shape && &e.key == expected_key)
+                        else {
+                            return AttemptOutcome::Ineligible;
+                        };
+                        (entry.shape_id, entry.slot, &entry.key, None)
+                    }
+                    IpIcSlot::Empty => return AttemptOutcome::Defer,
+                    _ => return AttemptOutcome::Ineligible,
+                };
                 let Some(smi) = obj
                     .properties
-                    .get_ordinary_slot_tagged(*slot as usize)
+                    .get_ordinary_slot_tagged(matched_slot)
                     .and_then(|tv| tv.as_smi())
                 else {
                     return AttemptOutcome::Ineligible;
                 };
                 let Some(prop_idx) = intern_prop(
                     oid,
-                    *shape_id,
-                    *slot as usize,
+                    matched_shape,
+                    matched_slot,
                     smi,
                     &mut prop_bindings,
                     &mut prop_slots,
@@ -614,7 +630,7 @@ pub(super) fn attempt(
                     return AttemptOutcome::Ineligible;
                 };
                 if limits.witness_mode != WitnessMode::BoundaryOnly {
-                    if *last_obj_id == oid {
+                    if let Some(witness) = cached_witness {
                         if !witness.append_mix_words_into(
                             limits.witness_mode,
                             &mut witness_words,
@@ -622,7 +638,7 @@ pub(super) fn attempt(
                         ) {
                             return AttemptOutcome::Ineligible;
                         }
-                    } else if let Some(k) = key.as_str() {
+                    } else if let Some(k) = matched_key.as_str() {
                         let computed =
                             PropertyWitnessWords::for_own_string_mode(limits.witness_mode, k, oid);
                         if !computed.append_mix_words_into(
@@ -750,9 +766,13 @@ pub(super) fn attempt(
         .saturating_add(1) // comparison dst
         .saturating_add(2u64.saturating_mul(prop_writes_per_iter));
 
+    // Leave at least one full trip before `budget_limit` so ordinary dispatch
+    // observes the exact budget-exhaustion instruction.
+    let budget_reserve = limits.max_iter_cost.max(ticks_per_trip).max(8);
+    let usable_ticks = limits.ticks.saturating_sub(budget_reserve);
     let cap = limits
         .iterations
-        .min(limits.ticks / ticks_per_trip)
+        .min(usable_ticks / ticks_per_trip)
         .min(before_promotion(
             limits.current_backedges,
             core.jit_hot_threshold,
@@ -761,14 +781,25 @@ pub(super) fn attempt(
         return AttemptOutcome::Defer;
     }
 
-    let interval = if limits.checkpoint.is_some() {
-        core.config.checkpoint_density / ticks_per_trip
+    let (first_interval, interval) = if let Some(guard) = limits.checkpoint {
+        let full = core.config.checkpoint_density / ticks_per_trip;
+        if full == 0 {
+            return AttemptOutcome::Defer;
+        }
+        let first = limits.ticks_until_checkpoint / ticks_per_trip;
+        if first == 0 {
+            // Next checkpoint is less than one trip away: poll immediately so
+            // total ticks between polls never exceed `checkpoint_density`.
+            if guard.is_cancel_pending() {
+                return AttemptOutcome::CancelPending;
+            }
+            (full, full)
+        } else {
+            (first.min(full), full)
+        }
     } else {
-        cap
+        (cap, cap)
     };
-    if interval == 0 {
-        return AttemptOutcome::Defer;
-    }
 
     let jump_on_true = branch.opcode == Op::JumpIf;
     let cond_spec = LoopCond {
@@ -782,9 +813,15 @@ pub(super) fn attempt(
     let active_steps = &steps[..step_len];
     let mut iterations = 0u64;
     let mut bailed = false;
+    let mut exited_loop = false;
 
     while iterations < cap {
-        let wanted = interval.min(cap - iterations);
+        let chunk_limit = if iterations == 0 {
+            first_interval
+        } else {
+            interval
+        };
+        let wanted = chunk_limit.min(cap - iterations);
         let (completed, exit) =
             run_chunk(active_steps, &mut regs, &mut prop_slots, wanted, cond_spec);
         if limits
@@ -796,7 +833,10 @@ pub(super) fn attempt(
         iterations += completed;
         match exit {
             ChunkExit::Completed => {}
-            ChunkExit::LoopConditionFalse => break,
+            ChunkExit::LoopConditionFalse => {
+                exited_loop = true;
+                break;
+            }
             ChunkExit::Bailed => {
                 bailed = true;
                 break;
@@ -805,7 +845,11 @@ pub(super) fn attempt(
     }
 
     if iterations < MIN_TRIPS {
-        return AttemptOutcome::Defer;
+        return if exited_loop {
+            AttemptOutcome::Ineligible
+        } else {
+            AttemptOutcome::Defer
+        };
     }
 
     if bailed {
@@ -833,7 +877,7 @@ pub(super) fn attempt(
         };
     }
 
-    // Commit dirty `ShapedInline` property slots once and record unique written OIDs.
+    // Commit dirty shaped property slots once and record unique written OIDs.
     let mut written_oids = [ObjectId(0); MAX_PROP_SLOTS];
     let mut written_oid_len = 0usize;
     let mut pmask = prop_dirty_mask;
@@ -847,7 +891,7 @@ pub(super) fn attempt(
             binding.slot,
             &Value::Int(i64::from(prop_slots[k])),
         );
-        debug_assert_eq!(ok, Some(true), "verified ShapedInline SMI write-back");
+        debug_assert_eq!(ok, Some(true), "verified shaped SMI write-back");
         if !written_oids[..written_oid_len].contains(&binding.oid) {
             written_oids[written_oid_len] = binding.oid;
             written_oid_len += 1;

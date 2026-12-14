@@ -29,7 +29,7 @@ use crate::ir_contract::Ir3Instruction;
 use crate::js_string::JsString;
 
 use super::shape_ic::{
-    ConstructSiteIc, IpIcSlot, PolyPropEntry, PropertyWitnessWords, ProtoMethodIc,
+    ConstructSiteIc, IpIcSlot, ModuleIcKey, PolyPropEntry, PropertyWitnessWords, ProtoMethodIc,
     SHAPE_ID_UNVERIFIED, StringProtoMethodIc, fold_own_index_property_found_mode,
     fold_own_string_property_found_mode, fold_string_property_found_at_depth_mode,
 };
@@ -3442,11 +3442,11 @@ impl InterpreterCore {
         let max_heap_objects = self.config.max_heap_objects as usize;
         let jit_hot_threshold = self.jit_hot_threshold;
 
-        let instr_ptr = module.instructions.as_ptr() as usize;
-        let instr_len = module.instructions.len();
-        let mut ic_table = self.ic_store.take_or_create(instr_ptr, instr_len);
+        let ic_key = ModuleIcKey::for_module(module, self.config.witness_mode);
+        let static_ic_trusted = module.header.source_hash.is_some();
+        let mut ic_table = self.ic_store.take_or_create(ic_key);
         if ic_table.should_skip_header(header_ip) {
-            self.ic_store.restore(instr_ptr, instr_len, ic_table);
+            self.ic_store.restore(ic_key, ic_table);
             return false;
         }
 
@@ -4022,9 +4022,9 @@ impl InterpreterCore {
                         shape_loop::Limits {
                             iterations: iters_left,
                             checkpoint: checkpoint_guard.as_ref(),
-                            ticks: budget_limit
-                                .saturating_sub(exec_ticks)
-                                .saturating_sub(max_iter_cost.max(8)),
+                            ticks: budget_limit.saturating_sub(exec_ticks),
+                            max_iter_cost,
+                            ticks_until_checkpoint: next_checkpoint_tick.saturating_sub(exec_ticks),
                             current_backedges,
                             witness_mode,
                         },
@@ -4049,6 +4049,14 @@ impl InterpreterCore {
                             det_witness = batch.det_witness;
                             for &oid in batch.written_oids() {
                                 note_remembered!(oid);
+                            }
+                            if checkpoint_guard.is_some()
+                                && checkpoint_density > 0
+                                && exec_ticks >= next_checkpoint_tick
+                            {
+                                next_checkpoint_tick = ((exec_ticks / checkpoint_density) + 1)
+                                    .saturating_mul(checkpoint_density);
+                                callee_effective_stop = callee_stop_tick.min(next_checkpoint_tick);
                             }
                             if iters_left == 0 || exec_ticks >= header_stop_tick {
                                 break;
@@ -5099,7 +5107,7 @@ impl InterpreterCore {
                                     slot,
                                     last_obj_id,
                                     witness,
-                                } if is_static || key == key_str => {
+                                } if (is_static && static_ic_trusted) || key == key_str => {
                                     if let Some((cur_shape, o)) = obj_and_shape
                                         && cur_shape == *shape_id
                                     {
@@ -5186,7 +5194,9 @@ impl InterpreterCore {
                                 IpIcSlot::PolyPropRead(entries) => {
                                     if let Some((s, o)) = obj_and_shape
                                         && let Some(entry) = entries.iter().find(|e| {
-                                            e.shape_id == s && (is_static || &e.key == key_str)
+                                            e.shape_id == s
+                                                && ((is_static && static_ic_trusted)
+                                                    || &e.key == key_str)
                                         })
                                     {
                                         if let Some(tv) =
@@ -5750,7 +5760,7 @@ impl InterpreterCore {
                                 shape_id,
                                 key,
                                 slot,
-                            } if is_static || key == key_str => {
+                            } if (is_static && static_ic_trusted) || key == key_str => {
                                 match self.heap.value.overwrite_plain_ordinary_slot_with_shape(
                                     oid.0 as usize,
                                     *shape_id,
@@ -5921,45 +5931,34 @@ impl InterpreterCore {
                         && let Some(idx) =
                             numeric_array_index(&self.registers.value[base + key_reg])
                     {
-                        let outcome =
-                            match self.heap.value.overwrite_plain_dense_index_ref_if_shape(
+                        let overwrite = |core: &mut Self| {
+                            core.heap.value.overwrite_plain_dense_index_ref_if_shape(
                                 oid.0 as usize,
                                 idx,
-                                &self.registers.value[base + val_reg],
+                                &core.registers.value[base + val_reg],
                                 |s| {
-                                    self.shape_table
-                                        .meta(s)
-                                        .is_some_and(|m| m.is_array && m.all_indices_writable)
+                                    core.shape_table.meta(s).is_some_and(|m| {
+                                        m.all_indices_writable && (m.is_array || !m.is_builtin_prototype)
+                                    })
                                 },
-                            ) {
-                                DenseIndexOverwrite::UnverifiedShape => {
-                                    if self.ensure_plain_object_shape_id(oid) == SHAPE_ID_UNVERIFIED
-                                    {
-                                        DenseIndexOverwrite::Rejected
-                                    } else {
-                                        self.heap.value.overwrite_plain_dense_index_ref_if_shape(
-                                            oid.0 as usize,
-                                            idx,
-                                            &self.registers.value[base + val_reg],
-                                            |s| {
-                                                self.shape_table.meta(s).is_some_and(|m| {
-                                                    m.is_array && m.all_indices_writable
-                                                })
-                                            },
-                                        )
-                                    }
-                                }
-                                other => other,
-                            };
+                            )
+                        };
+                        let outcome = match overwrite(self) {
+                            DenseIndexOverwrite::UnverifiedShape
+                                if self.ensure_plain_object_shape_id(oid) != SHAPE_ID_UNVERIFIED =>
+                            {
+                                overwrite(self)
+                            }
+                            other => other,
+                        };
                         match outcome {
-                            DenseIndexOverwrite::Written => {
+                            DenseIndexOverwrite::Written { is_array } => {
                                 note_remembered!(oid);
-                                // Tier-R calls `join_object_mutation_label` (+1),
-                                // 3x `reflect_admit_mutation_label` (+3),
-                                // `set_object_property` (+1), and
-                                // `maintain_array_index_assignment` (+1).
-                                total_writes += 6;
-                                // Own dense array element overwrite = 1 dispatch + 4 observation ticks.
+                                // Plain own stores join the mutation label and
+                                // write the property. Arrays also perform three
+                                // admissions and maintain the length cache.
+                                total_writes += if is_array { 6 } else { 2 };
+                                // One dispatch plus four observations in either case.
                                 exec_ticks += 5;
                                 extra_exec_ticks += 4;
                                 ip += 1;
@@ -7109,7 +7108,7 @@ impl InterpreterCore {
         }
 
         // Epilogue: restore module IC table and flush all batched state ONCE.
-        self.ic_store.restore(instr_ptr, instr_len, ic_table);
+        self.ic_store.restore(ic_key, ic_table);
 
         let tier_i_ops = exec_ticks - initial_exec_ticks - extra_exec_ticks;
         if tier_i_ops == 0 {
@@ -7405,12 +7404,11 @@ impl InterpreterCore {
         stack.resize(first_width, TaggedVal::UNDEFINED);
         stack[..entry_copy_count].copy_from_slice(&entry_args_buf[..entry_copy_count]);
 
-        let instr_ptr = module.instructions.as_ptr() as usize;
-        let instr_len = module.instructions.len();
-        let mut ic_table = self.ic_store.take_or_create(instr_ptr, instr_len);
+        let witness_mode = self.config.witness_mode;
+        let ic_key = ModuleIcKey::for_module(module, witness_mode);
+        let mut ic_table = self.ic_store.take_or_create(ic_key);
         let scope_stamp = self.scope_chain.structural_stamp();
         let global_id = self.name_resolving_global_object();
-        let witness_mode = self.config.witness_mode;
         let mut det_witness = self.nondeterminism_trace.deterministic_witness;
         let jit_hot_threshold = self.jit_hot_threshold;
 
@@ -8382,7 +8380,7 @@ impl InterpreterCore {
         }
 
         // Epilogue: restore module IC table and commit all batched VM state ONCE.
-        self.ic_store.restore(instr_ptr, instr_len, ic_table);
+        self.ic_store.restore(ic_key, ic_table);
         let tier_i_ops = exec_ticks - initial_exec_ticks - extra_exec_ticks;
         if let Some(guard) = checkpoint_guard.as_mut() {
             guard.advance_steps(tier_i_ops);
@@ -15633,6 +15631,130 @@ mod tests {
                 "budget={budget} witness"
             );
             assert_eq!(bi.events, br.events, "budget={budget} events");
+        }
+
+        // Polymorphic-caller monomorphic-body loop (`PolyPropRead` inside `shape_loop`)
+        // across all three witness modes.
+        let poly_src = r#"
+            function sumProps(o) {
+                let s = 0;
+                for (let i = 0; i < 150; i++) {
+                    s += o.a + o.b;
+                }
+                return s;
+            }
+            sumProps({ a: 1, b: 2 }) + sumProps({ pad: 9, a: 3, b: 4 }) + sumProps({ a: 5, b: 6 })
+        "#;
+        let poly_mod = lower_script(poly_src);
+        let poly_prog = CompactTier1Program::compile(&poly_mod).expect("compile poly");
+        for mode in [
+            WitnessMode::CanonicalPropertyResolution,
+            WitnessMode::CompactDiagnosticTuple,
+            WitnessMode::BoundaryOnly,
+        ] {
+            let mut pcfg = InterpreterConfig::quickjs_defaults();
+            pcfg.instruction_budget = 2_000_000;
+            pcfg.granted_capabilities = test_capabilities();
+            pcfg.witness_mode = mode;
+
+            let mut tr = InterpreterCore::new(pcfg.clone(), "shape-loop-poly");
+            let rr = tr
+                .execute_with_trace_handoff(&poly_mod, None, TraceHandoff::RetainInCore)
+                .expect("poly Tier-R");
+            let mut ti = InterpreterCore::new(pcfg, "shape-loop-poly");
+            let ri = ti
+                .execute_with_trace_handoff(&poly_mod, Some(&poly_prog), TraceHandoff::RetainInCore)
+                .expect("poly Tier-I");
+            assert_eq!(ri.value, rr.value, "poly mode={mode:?} value");
+            assert_eq!(
+                ri.instructions_executed, rr.instructions_executed,
+                "poly mode={mode:?} ticks"
+            );
+            assert_eq!(
+                ti.seed_epoch, tr.seed_epoch,
+                "poly mode={mode:?} seed_epoch"
+            );
+            assert_eq!(
+                ti.nondeterminism_trace, tr.nondeterminism_trace,
+                "poly mode={mode:?} witness"
+            );
+            assert_eq!(ti.events, tr.events, "poly mode={mode:?} events");
+        }
+
+        // Cancellation checkpoint polling in `shape_loop`: pre-cancelled token
+        // must discard scratch cleanly and abort via checkpoint.
+        use crate::checkpoint::CancellationToken;
+        let cancel_mod = lower_script(cases[0].1);
+        let cancel_prog = CompactTier1Program::compile(&cancel_mod).expect("compile cancel");
+        let token = CancellationToken::new();
+        token.cancel();
+        let mut ccfg = InterpreterConfig::quickjs_defaults();
+        ccfg.instruction_budget = 2_000_000;
+        ccfg.checkpoint_density = 64;
+        ccfg.granted_capabilities = test_capabilities();
+        ccfg.cancellation_token = Some(token);
+        let mut core_c = InterpreterCore::new(ccfg, "shape-loop-cancel");
+        let res = core_c.execute_with_trace_handoff(
+            &cancel_mod,
+            Some(&cancel_prog),
+            TraceHandoff::RetainInCore,
+        );
+        assert!(
+            res.is_err(),
+            "pre-cancelled shape_loop must abort via checkpoint"
+        );
+
+        // WitnessMode isolation via ModuleIcKey: running the same module across
+        // BoundaryOnly -> CompactDiagnosticTuple -> CanonicalPropertyResolution
+        // on one core must never leak a `(0, 0)` BoundaryOnly sentinel witness.
+        let iso_mod = lower_script(cases[0].1);
+        let iso_prog = CompactTier1Program::compile(&iso_mod).expect("compile iso");
+        let mut icfg = InterpreterConfig::quickjs_defaults();
+        icfg.instruction_budget = 2_000_000;
+        icfg.granted_capabilities = test_capabilities();
+        icfg.witness_mode = WitnessMode::BoundaryOnly;
+        let mut reuse_core = InterpreterCore::new(icfg, "shape-loop-ic-key");
+        let b_out = reuse_core
+            .execute_with_trace_handoff(&iso_mod, Some(&iso_prog), TraceHandoff::RetainInCore)
+            .expect("boundary run");
+        assert_eq!(b_out.value, Value::Int(185_100));
+        assert_eq!(
+            reuse_core
+                .nondeterminism_trace
+                .deterministic_witness
+                .event_count,
+            0
+        );
+        for mode in [
+            WitnessMode::CompactDiagnosticTuple,
+            WitnessMode::CanonicalPropertyResolution,
+        ] {
+            reuse_core.config.witness_mode = mode;
+            let reuse_out = reuse_core
+                .execute_with_trace_handoff(&iso_mod, Some(&iso_prog), TraceHandoff::RetainInCore)
+                .expect("reuse mode run");
+            let mut fresh_cfg = InterpreterConfig::quickjs_defaults();
+            fresh_cfg.instruction_budget = 2_000_000;
+            fresh_cfg.granted_capabilities = test_capabilities();
+            fresh_cfg.witness_mode = mode;
+            let mut fresh_r = InterpreterCore::new(fresh_cfg, "shape-loop-ic-key");
+            let fresh_out = fresh_r
+                .execute_with_trace_handoff(&iso_mod, None, TraceHandoff::RetainInCore)
+                .expect("fresh Tier-R");
+            assert_eq!(reuse_out.value, fresh_out.value, "reuse {mode:?} value");
+            assert_eq!(
+                reuse_core.nondeterminism_trace.deterministic_witness,
+                fresh_r.nondeterminism_trace.deterministic_witness,
+                "reuse {mode:?} witness"
+            );
+            assert!(
+                reuse_core
+                    .nondeterminism_trace
+                    .deterministic_witness
+                    .event_count
+                    > 0,
+                "reuse {mode:?} must fold non-zero events"
+            );
         }
     }
 }

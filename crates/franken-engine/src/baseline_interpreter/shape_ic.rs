@@ -18,6 +18,8 @@ use std::rc::Weak;
 use std::sync::Arc;
 
 use crate::deterministic_replay::{DeterministicEventWitness, NondeterminismSource, WitnessMode};
+use crate::hash_tiers::ContentHash;
+use crate::ir_contract::Ir3Module;
 use crate::js_string::JsString;
 
 use super::dense_elems::{
@@ -625,7 +627,9 @@ impl PropertyWitnessWords {
         match mode {
             WitnessMode::BoundaryOnly => true,
             WitnessMode::CompactDiagnosticTuple => match *self {
-                Self::CompactTuple(header, key_word) => push(&[header, key_word]),
+                // `BoundaryOnly` stores `(0, 0)` as a sentinel placeholder; valid
+                // compact tuples always carry a non-zero tag in the upper bits.
+                Self::CompactTuple(header, key_word) if header != 0 => push(&[header, key_word]),
                 _ => false,
             },
             WitnessMode::CanonicalPropertyResolution => match self {
@@ -1347,10 +1351,40 @@ impl ModuleIcTable {
     }
 }
 
-/// Bounded map of `(instructions_ptr, instructions_len) -> ModuleIcTable`.
+/// Collision-resistant identity key for a module's inline cache table.
+///
+/// Binding `constant_pool` pointer/length, `IrHeader::source_hash`, and
+/// `witness_mode` prevents both allocator pointer-reuse aliasing across
+/// dynamically lowered `eval`/`Function` modules and stale `PropertyWitnessWords`
+/// reuse if the same core changes `WitnessMode` between executions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct ModuleIcKey {
+    instructions_ptr: usize,
+    instructions_len: usize,
+    constant_pool_ptr: usize,
+    constant_pool_len: usize,
+    source_hash: Option<ContentHash>,
+    witness_mode: WitnessMode,
+}
+
+impl ModuleIcKey {
+    #[inline]
+    pub(super) fn for_module(module: &Ir3Module, witness_mode: WitnessMode) -> Self {
+        Self {
+            instructions_ptr: module.instructions.as_ptr() as usize,
+            instructions_len: module.instructions.len(),
+            constant_pool_ptr: module.constant_pool.as_ptr() as usize,
+            constant_pool_len: module.constant_pool.len(),
+            source_hash: module.header.source_hash,
+            witness_mode,
+        }
+    }
+}
+
+/// Bounded map of `ModuleIcKey -> ModuleIcTable`.
 #[derive(Debug, Clone, Default)]
 pub(super) struct ModuleIcStore {
-    tables: BTreeMap<(usize, usize), ModuleIcTable>,
+    tables: BTreeMap<ModuleIcKey, ModuleIcTable>,
 }
 
 const MAX_IC_MODULES: usize = 32;
@@ -1361,28 +1395,17 @@ impl ModuleIcStore {
     }
 
     #[inline]
-    pub(super) fn take_or_create(
-        &mut self,
-        instructions_ptr: usize,
-        instructions_len: usize,
-    ) -> ModuleIcTable {
-        let key = (instructions_ptr, instructions_len);
+    pub(super) fn take_or_create(&mut self, key: ModuleIcKey) -> ModuleIcTable {
         if let Some(table) = self.tables.remove(&key)
-            && table.slots.len() == instructions_len
+            && table.slots.len() == key.instructions_len
         {
             return table;
         }
-        ModuleIcTable::new(instructions_len)
+        ModuleIcTable::new(key.instructions_len)
     }
 
     #[inline]
-    pub(super) fn restore(
-        &mut self,
-        instructions_ptr: usize,
-        instructions_len: usize,
-        table: ModuleIcTable,
-    ) {
-        let key = (instructions_ptr, instructions_len);
+    pub(super) fn restore(&mut self, key: ModuleIcKey, table: ModuleIcTable) {
         if self.tables.len() >= MAX_IC_MODULES && !self.tables.contains_key(&key) {
             self.tables.clear();
         }

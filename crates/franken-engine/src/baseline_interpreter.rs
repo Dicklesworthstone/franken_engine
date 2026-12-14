@@ -10433,7 +10433,7 @@ impl Heap {
     fn json_insert_plain_object_property(
         &mut self,
         index: usize,
-        key: String,
+        key: Cow<'_, str>,
         value: Value,
         shape_table: &mut shape_ic::ShapeTable,
     ) -> Result<(u64, u64), Value> {
@@ -10459,7 +10459,7 @@ impl Heap {
                 .properties
                 .overwrite_ordinary_slot_value(existing_slot, value)
             {
-                slot.object.properties.insert(key, v);
+                slot.object.properties.insert(key.into_owned(), v);
                 slot.shape_id.set(shape_ic::SHAPE_ID_UNVERIFIED);
             }
         } else if canonical_array_index(&key).is_none()
@@ -10485,16 +10485,16 @@ impl Heap {
                         slot.shape_id.set(shape_ic::SHAPE_ID_UNVERIFIED);
                     }
                     Err(v) => {
-                        slot.object.properties.insert(key, v);
+                        slot.object.properties.insert(key.into_owned(), v);
                         slot.shape_id.set(shape_ic::SHAPE_ID_UNVERIFIED);
                     }
                 }
             } else {
-                slot.object.properties.insert(key, value);
+                slot.object.properties.insert(key.into_owned(), value);
                 slot.shape_id.set(shape_ic::SHAPE_ID_UNVERIFIED);
             }
         } else {
-            slot.object.properties.insert(key, value);
+            slot.object.properties.insert(key.into_owned(), value);
             slot.shape_id.set(shape_ic::SHAPE_ID_UNVERIFIED);
         }
         let after = slot.object.properties.estimated_bytes();

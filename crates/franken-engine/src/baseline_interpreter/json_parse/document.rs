@@ -37,18 +37,18 @@ impl InterpreterCore {
         let mut pos = 0usize;
         let max_mem = self.config.max_total_memory_bytes;
 
-        enum AsciiContainer {
+        enum AsciiContainer<'a> {
             Array {
                 object: ObjectId,
                 length: u32,
             },
             Object {
                 object: ObjectId,
-                key: Option<String>,
+                key: Option<Cow<'a, str>>,
             },
         }
 
-        let mut frames: Vec<AsciiContainer> = Vec::new();
+        let mut frames: Vec<AsciiContainer<'_>> = Vec::new();
         let mut retained = 0_u64;
         let outcome = (|| -> Result<Option<Value>, InterpreterError> {
             loop {
@@ -103,8 +103,8 @@ impl InterpreterCore {
                         } else {
                             if frames.len() == frames.capacity() {
                                 let add = frames.capacity().max(8);
-                                let bytes_needed = (add as u64)
-                                    .saturating_mul(std::mem::size_of::<AsciiContainer>() as u64);
+                                let frame_bytes = std::mem::size_of::<AsciiContainer<'_>>() as u64;
+                                let bytes_needed = (add as u64).saturating_mul(frame_bytes);
                                 self.json_reserve_temporary(bytes_needed)?;
                                 retained = retained.saturating_add(bytes_needed);
                                 if frames.try_reserve_exact(add).is_err() {
@@ -365,11 +365,17 @@ impl InterpreterCore {
     }
 
     #[inline]
-    fn json_parse_ascii_member_key(text: &str, bytes: &[u8], pos: &mut usize) -> Option<String> {
+    fn json_parse_ascii_member_key<'a>(
+        text: &'a str,
+        bytes: &[u8],
+        pos: &mut usize,
+    ) -> Option<Cow<'a, str>> {
         while *pos < bytes.len() && matches!(bytes[*pos], b' ' | b'\t' | b'\n' | b'\r') {
             *pos += 1;
         }
-        let key = Self::json_parse_ascii_raw_str(text, bytes, pos)?.into_owned();
+        // The input outlives every pending container. A repeated shape already
+        // owns the unescaped key, even when its value is deeply nested.
+        let key = Self::json_parse_ascii_raw_str(text, bytes, pos)?;
         while *pos < bytes.len() && matches!(bytes[*pos], b' ' | b'\t' | b'\n' | b'\r') {
             *pos += 1;
         }
@@ -678,5 +684,85 @@ impl InterpreterCore {
         self.json_release_temporary(old_bytes);
         *retained -= old_bytes;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ascii_member_key_borrows_the_input_until_decoding_is_needed() {
+        let input = r#"  "name" :[0]"#;
+        let mut pos = 0;
+        let key = InterpreterCore::json_parse_ascii_member_key(input, input.as_bytes(), &mut pos);
+        assert!(matches!(key, Some(Cow::Borrowed("name"))));
+        assert_eq!(&input[pos..], "[0]");
+        let escaped = r#""a\tb":false"#;
+        let mut pos = 0;
+        let key =
+            InterpreterCore::json_parse_ascii_member_key(escaped, escaped.as_bytes(), &mut pos);
+        assert!(matches!(key, Some(Cow::Owned(text)) if text == "a\tb"));
+        assert_eq!(&escaped[pos..], "false");
+        for invalid in [r#""a" false"#, r#""unclosed"#, r#""bad\q":0"#] {
+            assert!(
+                InterpreterCore::json_parse_ascii_member_key(invalid, invalid.as_bytes(), &mut 0)
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn ascii_member_keys_survive_nested_frames_duplicate_writes_and_index_fallback() {
+        let mut config = InterpreterConfig::quickjs_defaults();
+        config.granted_capabilities.extend([
+            RuntimeCapability::Builtin,
+            RuntimeCapability::VmDispatch,
+            RuntimeCapability::HeapAllocate,
+        ]);
+        let mut core = InterpreterCore::new(config, "nested-member-keys");
+        let object = core.ensure_builtin_prototype("Object").unwrap();
+        let array = core.ensure_builtin_prototype("Array").unwrap();
+        let root = {
+            let input = String::from(
+                r#"[{"first":[{"a\tb":1}],"next":2,"next":3},{"first":[],"next":4},{"11":"old","0":8,"11":7,"01":5}]"#,
+            );
+            let Some(Value::Object(root)) = core
+                .try_json_parse_ascii_document(&input, Some((object, array)))
+                .unwrap()
+            else {
+                panic!("expected direct ASCII parse");
+            };
+            root
+        };
+        let row = |index| {
+            let Some(Value::Object(id)) =
+                core.heap[root.0 as usize].properties.get_index_value(index)
+            else {
+                panic!("expected row {index}");
+            };
+            &core.heap[id.0 as usize].properties
+        };
+        assert_eq!(row(0).get_value("next"), Some(Value::Int(3)));
+        assert_eq!(row(1).get_value("next"), Some(Value::Int(4)));
+        assert_eq!(row(2).get_value("11"), Some(Value::Int(7)));
+        assert_eq!(row(2).get_value("0"), Some(Value::Int(8)));
+        assert_eq!(row(2).get_value("01"), Some(Value::Int(5)));
+        let Some(Value::Object(inner)) = row(0).get_value("first") else {
+            panic!("expected nested array");
+        };
+        let Some(Value::Object(nested)) = core.heap[inner.0 as usize].properties.get_index_value(0)
+        else {
+            panic!("expected nested object");
+        };
+        assert_eq!(
+            core.heap[nested.0 as usize].properties.get_value("a\tb"),
+            Some(Value::Int(1))
+        );
+        assert_eq!(core.json_parse_temporary_bytes, 0);
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
     }
 }

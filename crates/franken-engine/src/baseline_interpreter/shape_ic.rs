@@ -649,8 +649,11 @@ pub(super) struct ShapeTable {
     /// Shared immutable `ShapeDescriptor` per plain data shape (`descriptors[id - 1]`).
     /// `None` for shapes that contain own accessors or non-contiguous slots.
     descriptors: Vec<Option<Arc<ShapeDescriptor>>>,
-    /// Deterministic hash-consed transition tree edges:
-    /// `(from_shape_id, property_name, attr_flags) -> to_shape_id`.
+    /// The first outgoing edge for each source shape. Its destination
+    /// descriptor already owns the key and flags. Repeated records need no
+    /// temporary String or tree lookup while following these edges.
+    first_successors: Vec<u32>,
+    /// Remaining branches, keyed by source shape, property and flags.
     transitions: BTreeMap<(u32, String, u8), u32>,
     empty_plain_shape_id: u32,
     empty_array_shape_id: u32,
@@ -664,6 +667,7 @@ impl ShapeTable {
         self.by_signature.clear();
         self.metas.clear();
         self.descriptors.clear();
+        self.first_successors.clear();
         self.transitions.clear();
         self.empty_plain_shape_id = SHAPE_ID_UNVERIFIED;
         self.empty_array_shape_id = SHAPE_ID_UNVERIFIED;
@@ -731,6 +735,21 @@ impl ShapeTable {
         self.descriptors.get(idx)?.as_ref()
     }
 
+    fn link_transition(&mut self, from: u32, key: &str, flags: u8, to: u32) {
+        // Only reached after validating the parent descriptor. Shape IDs
+        // start at one and are bounded by MAX_SHAPES.
+        let len = from as usize;
+        if self.first_successors.len() < len {
+            self.first_successors.resize(len, SHAPE_ID_UNVERIFIED);
+        }
+        let first = &mut self.first_successors[len - 1];
+        if *first == SHAPE_ID_UNVERIFIED {
+            *first = to;
+        } else {
+            self.transitions.insert((from, key.to_owned(), flags), to);
+        }
+    }
+
     /// Deterministic hash-consed shape transition: extend `from_shape_id` with
     /// one new ordinary data property `(key, attr_flags)` appended at the next
     /// contiguous slot (`DISC-013` insertion order).
@@ -751,11 +770,23 @@ impl ShapeTable {
         {
             return None;
         }
-        let edge_key = (from_shape_id, key.to_string(), attr_flags);
-        if let Some(&to_id) = self.transitions.get(&edge_key) {
-            let desc = self.descriptor(to_id)?.clone();
-            let slot = desc.len().checked_sub(1)?;
-            return Some((to_id, desc, slot));
+        if let Some(&first) = self.first_successors.get(from_shape_id as usize - 1)
+            && let Some(desc) = self.descriptor(first)
+        {
+            if desc.flags.last() == Some(&attr_flags)
+                && desc.keys.last().is_some_and(|last| last.as_str() == key)
+            {
+                return Some((first, Arc::clone(desc), desc.len() - 1));
+            }
+            if !self.transitions.is_empty()
+                && let Some(&to_id) =
+                    self.transitions
+                        .get(&(from_shape_id, key.to_owned(), attr_flags))
+            {
+                let desc = self.descriptor(to_id)?.clone();
+                let slot = desc.len().checked_sub(1)?;
+                return Some((to_id, desc, slot));
+            }
         }
         let parent_desc = self.descriptor(from_shape_id)?.clone();
         if parent_desc.is_frozen
@@ -798,11 +829,13 @@ impl ShapeTable {
             slots: sig_slots,
         };
         if let Some(&existing_id) = self.by_signature.get(&signature) {
-            // Ensure existing shape has a matching descriptor; only link edge if identical key order.
+            // The broad lookup signature only records writability. Sharing a
+            // descriptor also requires identical enumeration and configuration.
             if let Some(existing_desc) = self.descriptor(existing_id).cloned()
                 && existing_desc.keys.as_ref() == keys.as_slice()
+                && existing_desc.flags.as_ref() == flags.as_slice()
             {
-                self.transitions.insert(edge_key, existing_id);
+                self.link_transition(from_shape_id, key, attr_flags, existing_id);
                 return Some((existing_id, existing_desc, new_slot));
             }
             return None;
@@ -838,7 +871,7 @@ impl ShapeTable {
         });
         self.descriptors.push(Some(Arc::clone(&desc)));
         self.by_signature.insert(signature, to_id);
-        self.transitions.insert(edge_key, to_id);
+        self.link_transition(from_shape_id, key, attr_flags, to_id);
         let _ = writable;
         Some((to_id, desc, new_slot))
     }
@@ -2080,8 +2113,8 @@ mod tests {
         let mut t1 = ShapeTable::default();
         let mut t2 = ShapeTable::default();
 
-        let root1 = t1.empty_plain_object_shape_id();
-        let root2 = t2.empty_plain_object_shape_id();
+        let root1 = t1.empty_plain_shape_id();
+        let root2 = t2.empty_plain_shape_id();
         assert_eq!(root1, root2);
 
         let (sx1, desc_x1, slot_x1) = t1
@@ -2141,5 +2174,61 @@ mod tests {
             t1.transition_add_property(sxy1, "x", SHAPE_FLAG_DEFAULT_DATA)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn shape_transition_branches_preserve_attributes_and_clear_with_the_table() {
+        let mut table = ShapeTable::default();
+        let root = table.empty_plain_shape_id();
+        let first = table
+            .transition_add_property(root, "first", SHAPE_FLAG_DEFAULT_DATA)
+            .unwrap();
+        let other = table
+            .transition_add_property(root, "other", SHAPE_FLAG_DEFAULT_DATA)
+            .unwrap();
+        for expected in [&first, &other, &first, &other] {
+            let key = expected.1.key_at(0).unwrap();
+            let (id, desc, slot) = table
+                .transition_add_property(root, key, SHAPE_FLAG_DEFAULT_DATA)
+                .unwrap();
+            assert_eq!(id, expected.0);
+            assert_eq!(slot, 0);
+            assert!(Arc::ptr_eq(&desc, &expected.1));
+            // Same writability, but absent enumerable/configurable bits.
+            assert!(
+                table
+                    .transition_add_property(root, key, SHAPE_FLAG_WRITABLE)
+                    .is_none()
+            );
+        }
+        assert!(
+            table
+                .transition_add_property(0, "first", SHAPE_FLAG_DEFAULT_DATA)
+                .is_none()
+        );
+        assert!(
+            table
+                .transition_add_property(u32::MAX, "first", SHAPE_FLAG_DEFAULT_DATA)
+                .is_none()
+        );
+        for key in ["0", "231", "__proto__"] {
+            assert!(
+                table
+                    .transition_add_property(root, key, SHAPE_FLAG_DEFAULT_DATA)
+                    .is_none()
+            );
+        }
+        table.clear();
+        let fresh = table.empty_plain_shape_id();
+        assert_eq!(fresh, root);
+        let (id, desc, _) = table
+            .transition_add_property(fresh, "other", SHAPE_FLAG_DEFAULT_DATA)
+            .unwrap();
+        assert_eq!(id, first.0);
+        assert_eq!(desc.key_at(0), Some("other"));
+        let (_, desc, _) = table
+            .transition_add_property(fresh, "first", SHAPE_FLAG_DEFAULT_DATA)
+            .unwrap();
+        assert_eq!(desc.key_at(0), Some("first"));
     }
 }

@@ -13168,53 +13168,21 @@ impl InterpreterCore {
             return Ok(());
         }
 
-        let previous_total_bytes = {
-            let Some(object) = self.heap.get(heap_index) else {
-                return Err(InterpreterError::ObjectNotFound { id: object_id.0 });
-            };
-            object.properties.estimated_bytes()
-        };
-        let mut estimated_add_bytes = 0u64;
-        {
-            let Some(object) = self.heap.get(heap_index) else {
-                return Err(InterpreterError::ObjectNotFound { id: object_id.0 });
-            };
-            let mut pending: BTreeMap<&str, u64> = BTreeMap::new();
-            for (key, value) in props {
-                let entry_bytes = Self::estimate_property_entry_bytes(key, value);
-                if let Some(prev_in_batch) = pending.insert(*key, entry_bytes) {
-                    estimated_add_bytes = estimated_add_bytes.saturating_sub(prev_in_batch);
-                } else if !object.properties.contains_key(key) {
-                    estimated_add_bytes = estimated_add_bytes.saturating_add(entry_bytes);
-                } else {
-                    estimated_add_bytes =
-                        estimated_add_bytes.saturating_add(Self::estimate_value_bytes(value));
-                }
-            }
+        // A single new name can convert every existing shaped slot to
+        // dictionary storage. Repeated keys can replace or release overflow
+        // cells. Stage these internal batches on a detached carrier so a
+        // refused transition cannot publish properties or dirty the heap.
+        let current = &self.heap[heap_index].properties;
+        let previous_total_bytes = current.estimated_bytes();
+        let mut next = current.clone();
+        if needs_reserve {
+            next.reserve_plain_keys(props.len());
         }
-        let optimistic_requested = self
-            .estimated_memory_bytes
-            .saturating_add(estimated_add_bytes);
-        if self
-            .memory_request_exceeds_budget(optimistic_requested, self.config.max_total_memory_bytes)
-        {
-            return Err(
-                self.memory_budget_error(optimistic_requested, self.heap_object_count_u32())
-            );
+        for (key, value) in props {
+            next.insert((*key).to_string(), value.clone());
         }
-        let mut next_total_bytes = previous_total_bytes;
-        self.mutate_heap(|heap| {
-            if let Some(object) = heap.get_mut(heap_index) {
-                if needs_reserve {
-                    object.properties.reserve_plain_keys(props.len());
-                }
-                for (key, value) in props {
-                    object.properties.insert((*key).to_string(), value.clone());
-                }
-                next_total_bytes = object.properties.estimated_bytes();
-            }
-        });
-        self.apply_memory_component_delta(previous_total_bytes, next_total_bytes)?;
+        self.apply_memory_component_delta(previous_total_bytes, next.estimated_bytes())?;
+        self.mutate_heap(|heap| heap[heap_index].properties = next);
         self.gc_write_barrier(object_id);
         Ok(())
     }

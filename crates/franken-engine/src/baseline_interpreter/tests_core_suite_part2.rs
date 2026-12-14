@@ -2497,6 +2497,85 @@ fn bd_en0uq_inject_runtime_globals_is_failure_atomic_under_memory_refusal() {
 }
 
 #[test]
+fn wave17_existing_batch_admits_the_final_carrier_or_leaves_it_untouched() {
+    let make = || {
+        let mut core = quickjs_test_core();
+        let object = core
+            .alloc_object_with_properties(&[("a", Value::Int(1)), ("b", Value::Int(2))])
+            .unwrap();
+        assert!(core.heap[object.0 as usize].properties.is_shaped());
+        core.gc_clear_remembered_set();
+        (core, object)
+    };
+    for key in ["a", "new", "9"] {
+        let batch = [
+            (key, Value::Int(3)),
+            ("b", Value::Int(9)),
+            (key, Value::str("last value".repeat(90))),
+        ];
+        let (mut reference, object) = make();
+        reference
+            .set_plain_object_properties_batch(object, &batch)
+            .unwrap();
+        let after = reference.recompute_estimated_memory_bytes();
+        assert_eq!(reference.estimated_memory_bytes(), after);
+        let (mut core, receiver) = make();
+        let index = receiver.0 as usize;
+        let before = core.estimated_memory_bytes();
+        let epoch = core.seed_epoch;
+        let old_shape = core.heap.slot_shape_id(index);
+        assert!(after > before);
+        core.config.max_total_memory_bytes = after - 1;
+        assert!(matches!(
+            core.set_plain_object_properties_batch(receiver, &batch),
+            Err(InterpreterError::MemoryBudgetExceeded { .. })
+        ));
+        assert_eq!(core.seed_epoch, epoch);
+        assert_eq!(core.heap.slot_shape_id(index), old_shape);
+        assert_eq!(
+            core.heap[index].properties.get_value("a"),
+            Some(Value::Int(1))
+        );
+        assert_eq!(
+            core.heap[index].properties.get_value("b"),
+            Some(Value::Int(2))
+        );
+        assert_eq!(core.heap[index].properties.exact_len(), 2);
+        assert_eq!(core.estimated_memory_bytes(), before);
+        assert_eq!(core.recompute_estimated_memory_bytes(), before);
+        assert!(!core.gc_is_remembered(receiver));
+        core.config.max_total_memory_bytes = after;
+        core.set_plain_object_properties_batch(receiver, &batch)
+            .unwrap();
+        assert_eq!(
+            core.heap[index].properties,
+            reference.heap[object.0 as usize].properties
+        );
+        assert_eq!(
+            core.heap[index].properties.get_value(key),
+            Some(batch[2].1.clone())
+        );
+        assert_eq!(core.estimated_memory_bytes(), after);
+        assert_eq!(core.recompute_estimated_memory_bytes(), after);
+        assert!(core.gc_is_remembered(receiver));
+    }
+
+    // A replacement discards the old payload before admitting the new one.
+    let (mut core, receiver) = make();
+    core.set_plain_object_properties_batch(receiver, &[("a", Value::str("a".repeat(128)))])
+        .unwrap();
+    let before = core.estimated_memory_bytes();
+    core.config.max_total_memory_bytes = before;
+    core.set_plain_object_properties_batch(receiver, &[("a", Value::str("b".repeat(120)))])
+        .unwrap();
+    assert!(core.estimated_memory_bytes() < before);
+    assert_eq!(
+        core.estimated_memory_bytes(),
+        core.recompute_estimated_memory_bytes()
+    );
+}
+
+#[test]
 fn wave17_batched_plain_properties_and_owned_attributes_preserve_semantics_and_accounting() {
     let mut core = InterpreterCore::new(test_quickjs_config(), "wave17-batch-props");
     core.inject_runtime_globals()

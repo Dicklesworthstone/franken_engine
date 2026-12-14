@@ -5938,14 +5938,16 @@ impl InterpreterCore {
                                 &core.registers.value[base + val_reg],
                                 |s| {
                                     core.shape_table.meta(s).is_some_and(|m| {
-                                        m.all_indices_writable && (m.is_array || !m.is_builtin_prototype)
+                                        m.all_indices_writable
+                                            && (m.is_array || !m.is_builtin_prototype)
                                     })
                                 },
                             )
                         };
                         let outcome = match overwrite(self) {
                             DenseIndexOverwrite::UnverifiedShape
-                                if self.ensure_plain_object_shape_id(oid) != SHAPE_ID_UNVERIFIED =>
+                                if self.ensure_plain_object_shape_id(oid)
+                                    != SHAPE_ID_UNVERIFIED =>
                             {
                                 overwrite(self)
                             }

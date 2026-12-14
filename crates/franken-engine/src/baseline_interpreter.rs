@@ -9736,7 +9736,11 @@ impl Heap {
         }
         let is_array = slot.object.is_array;
         if !slot.object.is_frozen
-            && (!is_array || slot.object.cached_dense_length.is_some_and(|len| elem_index < len))
+            && (!is_array
+                || slot
+                    .object
+                    .cached_dense_length
+                    .is_some_and(|len| elem_index < len))
             && !slot.object.properties.has_exact_only_keys()
             && slot.object.property_labels_exact_empty()
         {

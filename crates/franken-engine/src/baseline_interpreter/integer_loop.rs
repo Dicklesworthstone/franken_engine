@@ -2,7 +2,7 @@
 //!
 //! The induction variable moves by one, the bound is invariant, and the
 //! straight-line body has no observable effects except register writes. The
-//! arithmetic runs in source order unless every intermediate of an additive
+//! arithmetic runs in source order unless every intermediate of an affine
 //! integer recurrence has an exact range and degree proof. Until publication
 //! every change lives on the stack, so a failed guard resumes at the original
 //! header with the original registers and accounting.
@@ -163,12 +163,12 @@ fn execute_body(body: &[FastOp], values: &mut [i64; WINDOW]) -> Option<()> {
     Some(())
 }
 
-// Abstract value C + P(k) or P(k), where C is the incoming accumulator
-// and k starts at zero at this header. Bound the polynomial part separately
-// so the proof can check every partial sum, including overwritten registers.
+// Abstract value carry * C + P(k), where C is the incoming accumulator
+// and k starts at zero at this header. Keep the coefficient nonnegative
+// and bound P separately, including for overwritten temporary registers.
 #[derive(Clone, Copy)]
 struct Term {
-    carry: bool,
+    carry: i64,
     degree: u8,
     low: i64,
     high: i64,
@@ -177,7 +177,7 @@ struct Term {
 impl Term {
     fn constant(value: i64) -> Self {
         Self {
-            carry: false,
+            carry: 0,
             degree: 0,
             low: value,
             high: value,
@@ -186,12 +186,35 @@ impl Term {
 
     fn combine(self, op: Op, rhs: Self) -> Option<Self> {
         let degree = self.degree.max(rhs.degree);
-        let (low, high, degree) = match op {
-            Op::Add if !(self.carry && rhs.carry) => {
-                (self.low + rhs.low, self.high + rhs.high, degree)
+        let (carry, low, high, degree) = match op {
+            Op::Add => (
+                self.carry + rhs.carry,
+                self.low + rhs.low,
+                self.high + rhs.high,
+                degree,
+            ),
+            Op::Sub if rhs.carry == 0 => {
+                (self.carry, self.low - rhs.high, self.high - rhs.low, degree)
             }
-            Op::Sub if !rhs.carry => (self.low - rhs.high, self.high - rhs.low, degree),
-            Op::Mul if !self.carry && !rhs.carry && self.degree + rhs.degree <= 2 => {
+            Op::Mul if self.carry != 0 || rhs.carry != 0 => {
+                let (term, scale) = if self.carry == 0 {
+                    (rhs, self)
+                } else {
+                    (self, rhs)
+                };
+                // A strictly positive invariant cannot produce negative zero
+                // from an exact integer or change the polynomial degree.
+                if scale.carry != 0 || scale.low <= 0 || scale.low != scale.high {
+                    return None;
+                }
+                (
+                    term.carry.checked_mul(scale.low)?,
+                    term.low.checked_mul(scale.low)?,
+                    term.high.checked_mul(scale.low)?,
+                    term.degree,
+                )
+            }
+            Op::Mul if self.degree + rhs.degree <= 2 => {
                 let contains_zero = |x: Self| x.low <= 0 && x.high >= 0;
                 if (contains_zero(self) && rhs.low < 0) || (contains_zero(rhs) && self.low < 0) {
                     return None; // A possible -0 is observable even if later discarded.
@@ -203,6 +226,7 @@ impl Term {
                     self.high.checked_mul(rhs.high)?,
                 ];
                 (
+                    0,
                     *products.iter().min()?,
                     *products.iter().max()?,
                     self.degree + rhs.degree,
@@ -210,17 +234,19 @@ impl Term {
             }
             _ => return None,
         };
-        (low >= MIN_SAFE_INTEGER && high <= MAX_SAFE_INTEGER).then_some(Self {
-            carry: self.carry || rhs.carry,
-            degree,
-            low,
-            high,
-        })
+        (carry <= MAX_SAFE_INTEGER && low >= MIN_SAFE_INTEGER && high <= MAX_SAFE_INTEGER)
+            .then_some(Self {
+                carry,
+                degree,
+                low,
+                high,
+            })
     }
 }
 
 struct Reduction {
     accumulator: usize,
+    factor: i64,
     samples: [i64; 3],
     modulus: Option<i64>,
 }
@@ -244,13 +270,13 @@ impl Reduction {
         let end = induction.start + (count as i64 - 1) * induction.stride;
         let mut terms = values.map(Term::constant);
         terms[counter] = Term {
-            carry: false,
+            carry: 0,
             degree: 1,
             low: induction.start.min(end),
             high: induction.start.max(end),
         };
         terms[accumulator] = Term {
-            carry: true,
+            carry: 1,
             ..Term::constant(0)
         };
         let (arithmetic, result) = if last.opcode == Op::Mod {
@@ -258,17 +284,18 @@ impl Reduction {
         } else {
             (body, accumulator)
         };
-        let (mut least, mut most) = (0, 0);
+        let (mut least, mut most, mut max_factor) = (0, 0, 1);
         for op in arithmetic {
             let term = terms[slot(op.lhs)].combine(op.opcode, terms[slot(op.rhs)])?;
-            if term.carry {
+            if term.carry != 0 {
+                max_factor = max_factor.max(term.carry);
                 least = least.min(term.low);
                 most = most.max(term.high);
             }
             terms[slot(op.dst)] = term;
         }
         let delta = terms[result];
-        if !delta.carry {
+        if delta.carry == 0 {
             return None;
         }
         let initial = values[accumulator];
@@ -276,14 +303,20 @@ impl Reduction {
             let divisor = terms[slot(last.rhs)];
             if initial < 0
                 || delta.low < 0
-                || divisor.carry
+                || divisor.carry != 0
                 || divisor.low <= 0
                 || divisor.low != divisor.high
             {
                 return None;
             }
-            (0, initial.max(divisor.high - 1), Some(divisor.high))
+            // A residue is in [0, divisor), except for the very first
+            // iteration which can consume a larger, unreduced seed.
+            let peak = initial.max(divisor.high - 1).checked_mul(max_factor)?;
+            (0, peak, Some(divisor.high))
         } else {
+            if max_factor != 1 {
+                return None;
+            }
             let steps = count as i64 - 1;
             (
                 initial.checked_add(steps.checked_mul(delta.low.min(0))?)?,
@@ -305,6 +338,7 @@ impl Reduction {
         }
         Some(Self {
             accumulator,
+            factor: delta.carry,
             samples,
             modulus,
         })
@@ -313,6 +347,9 @@ impl Reduction {
     fn after(&self, seed: i64, steps: u64) -> Option<i64> {
         if steps == 0 {
             return Some(seed);
+        }
+        if self.factor != 1 {
+            return self.scaled_after(seed, steps);
         }
         // Sum the Newton forward differences. Three safe-integer samples
         // and at most 4096 iterations leave ample headroom in i128.
@@ -323,6 +360,37 @@ impl Reduction {
             + (b - a) * n * (n - 1) / 2
             + (c - 2 * b + a) * n * (n - 1) * (n - 2) / 6;
         i64::try_from(self.modulus.map_or(sum, |m| sum % i128::from(m))).ok()
+    }
+
+    // At offset k a span h maps C to f*C + b + k*d + choose(k,2)*e.
+    // Doubling composes that map at k and k+h. Consume the selected spans
+    // in order, without dividing by f-1 (it may have no modular inverse).
+    // Even the first product of a safe integer and a second difference
+    // fits in 109 bits. Later coefficients are reduced after each doubling.
+    fn scaled_after(&self, seed: i64, mut steps: u64) -> Option<i64> {
+        let m = i128::from(self.modulus?);
+        let [a, b, c] = self.samples.map(i128::from);
+        let (mut bias, mut slope, mut curve) = (a, b - a, c - 2 * b + a);
+        let mut factor = i128::from(self.factor);
+        let mut value = i128::from(seed);
+        let (mut offset, mut span) = (0_i128, 1_i128);
+        let pairs = |n: i128| n * (n - 1) / 2;
+        loop {
+            if steps & 1 != 0 {
+                value =
+                    (factor * value + bias + offset * slope + pairs(offset) * curve).rem_euclid(m);
+                offset += span;
+            }
+            steps >>= 1;
+            if steps == 0 {
+                return i64::try_from(value).ok();
+            }
+            bias = ((factor + 1) * bias + span * slope + pairs(span) * curve).rem_euclid(m);
+            slope = ((factor + 1) * slope + span * curve).rem_euclid(m);
+            curve = ((factor + 1) * curve).rem_euclid(m);
+            factor = (factor * factor) % m;
+            span *= 2;
+        }
     }
 }
 
@@ -598,6 +666,109 @@ mod tests {
             assert_eq!(regs[6], Value::Int(total));
             assert_eq!(regs[7], Value::Int(modulus));
         }
+    }
+
+    #[test]
+    fn integer_loop_scaled_reduction_matches_every_prefix_and_cancelled_scratch() {
+        let count = 4096_u64;
+        // The divisor need not be prime or coprime to either the multiplier
+        // or its predecessor. Descending squares have a negative first difference.
+        for (start, stride, factor, seed, modulus) in [
+            (0, 1, 83, 7, 777037),
+            (4100, -1, 21, 1000000, 140),
+            (5102, -1, 65537, 2, 1),
+            (0, 1, 1000003, 73, 4000000000),
+            (90000000, -1, 2, 1, 1000),
+        ] {
+            let end = start + stride * count as i64;
+            let (step, test) = if stride > 0 {
+                (Op::Inc, Op::Lt)
+            } else {
+                (Op::Dec, Op::Gt)
+            };
+            let ops = [
+                instruction(Op::Mul, 5, 1, 1),
+                instruction(Op::Mul, 6, 4, 0),
+                instruction(Op::Add, 6, 6, 5),
+                instruction(Op::Mod, 0, 6, 7),
+                instruction(step, 1, 1, 0),
+                instruction(test, 3, 1, 2),
+                instruction(Op::JumpIf, 0, 3, 0),
+            ];
+            let mut values = [0; WINDOW];
+            values[..8].copy_from_slice(&[seed, start, end, 0, factor, 0, 0, modulus]);
+            let mut regs = values[..8]
+                .iter()
+                .copied()
+                .map(Value::Int)
+                .collect::<Vec<_>>();
+            let induction =
+                Induction::recognize(&regs, ops[4], ops[5], ops[6], BODY_FIRST).unwrap();
+            let proof = Reduction::prove(&ops[..4], induction, &values, 1, count).unwrap();
+            assert_eq!(proof.factor, factor);
+            assert_eq!(proof.after(seed, 0), Some(seed));
+            let mut expected = seed;
+            for k in 0..count {
+                let i = start + stride * k as i64;
+                let full = expected * factor + i * i;
+                expected = full % modulus;
+                assert_eq!(proof.after(seed, k + 1), Some(expected), "k={k}");
+                if k == 136 {
+                    let tick = (k + 1) * ops.len() as u64 - 1;
+                    let batch =
+                        attempt(&mut regs, &ops, BODY_FIRST, count, tick, 41, || true).unwrap();
+                    assert_eq!((batch.iterations, batch.exited), (k + 1, false));
+                    assert_eq!(regs[0], Value::Int(expected));
+                    assert_eq!(regs[1], Value::Int(i + stride));
+                    assert_eq!(regs[3], Value::Bool(true));
+                    assert_eq!(regs[5], Value::Int(i * i));
+                    assert_eq!(regs[6], Value::Int(full));
+                }
+            }
+            let batch = advance(&mut regs, &ops, count).unwrap();
+            assert_eq!(batch.iterations, count - 137);
+            assert!(batch.exited);
+            assert_eq!(regs[0], Value::Int(expected));
+            assert_eq!(regs[1], Value::Int(end));
+        }
+    }
+
+    #[test]
+    fn integer_loop_scaled_reduction_requires_an_exact_nonnegative_trajectory() {
+        let ops = [
+            instruction(Op::Mul, 3, 0, 4),
+            instruction(Op::Add, 3, 3, 1),
+            instruction(Op::Mod, 0, 3, 5),
+            instruction(Op::Inc, 1, 1, 0),
+            instruction(Op::Lt, 3, 1, 2),
+            instruction(Op::JumpIf, 0, 3, 0),
+        ];
+        let induction =
+            Induction::recognize(&registers(), ops[3], ops[4], ops[5], BODY_FIRST).unwrap();
+        for (seed, factor, modulus) in [
+            (-1, 7, 73),
+            (9, -1, 73),
+            (9, 0, 73),
+            (9, 4, 0),
+            (9, 4, -1),
+            (1, 3, MAX_SAFE_INTEGER),
+            (MAX_SAFE_INTEGER / 2, 2, 19),
+        ] {
+            let mut values = [0; WINDOW];
+            values[..6].copy_from_slice(&[seed, 8, 100, 0, factor, modulus]);
+            assert!(Reduction::prove(&ops[..3], induction, &values, 1, 92).is_none());
+        }
+        let mut regs = registers().to_vec();
+        regs[0] = Value::Int(MAX_SAFE_INTEGER / 2);
+        regs.extend([Value::Int(2), Value::Int(19)]);
+        let original = regs.clone();
+        assert!(advance(&mut regs, &ops, 92).is_none());
+        assert_eq!(regs, original);
+        let mut values = [0; WINDOW];
+        values[..6].copy_from_slice(&[3, 8, 100, 0, 7, 73]);
+        let mut unbounded = ops;
+        unbounded[1].dst = 0;
+        assert!(Reduction::prove(&unbounded[..2], induction, &values, 1, 92).is_none());
     }
 
     #[test]

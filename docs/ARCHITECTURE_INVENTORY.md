@@ -8,7 +8,7 @@ This file is an exact golden artifact. Update it only by regenerating the invent
 
 | Metric | Count |
 | --- | ---: |
-| Source module files | 911 |
+| Source module files | 923 |
 | lib.rs public module exports | 631 |
 | Disabled lib.rs exports | 0 |
 | Gate module files | 62 |
@@ -98,6 +98,9 @@ This file is an exact golden artifact. Update it only by regenerating the invent
 - `baseline_interpreter::collector::network` — `crates/franken-engine/src/baseline_interpreter/collector/network.rs`
 - `baseline_interpreter::commonjs_exports` — `crates/franken-engine/src/baseline_interpreter/commonjs_exports.rs`
 - `baseline_interpreter::compact_fast_paths` — `crates/franken-engine/src/baseline_interpreter/compact_fast_paths.rs`
+- `baseline_interpreter::compact_fast_paths::branch_loop` — `crates/franken-engine/src/baseline_interpreter/compact_fast_paths/branch_loop.rs`
+- `baseline_interpreter::compact_fast_paths::leaf_loop` — `crates/franken-engine/src/baseline_interpreter/compact_fast_paths/leaf_loop.rs`
+- `baseline_interpreter::compact_fast_paths::shape_loop` — `crates/franken-engine/src/baseline_interpreter/compact_fast_paths/shape_loop.rs`
 - `baseline_interpreter::core_compact_and_promises` — `crates/franken-engine/src/baseline_interpreter/core_compact_and_promises.rs`
 - `baseline_interpreter::core_dispatch_and_arrays` — `crates/franken-engine/src/baseline_interpreter/core_dispatch_and_arrays.rs`
 - `baseline_interpreter::core_event_loop_and_builtins` — `crates/franken-engine/src/baseline_interpreter/core_event_loop_and_builtins.rs`
@@ -108,6 +111,7 @@ This file is an exact golden artifact. Update it only by regenerating the invent
 - `baseline_interpreter::core_streams_and_ifc` — `crates/franken-engine/src/baseline_interpreter/core_streams_and_ifc.rs`
 - `baseline_interpreter::crypto_signatures` — `crates/franken-engine/src/baseline_interpreter/crypto_signatures.rs`
 - `baseline_interpreter::date_locale` — `crates/franken-engine/src/baseline_interpreter/date_locale.rs`
+- `baseline_interpreter::dense_elems` — `crates/franken-engine/src/baseline_interpreter/dense_elems.rs`
 - `baseline_interpreter::event_target` — `crates/franken-engine/src/baseline_interpreter/event_target.rs`
 - `baseline_interpreter::fetch` — `crates/franken-engine/src/baseline_interpreter/fetch.rs`
 - `baseline_interpreter::fetch::form_data` — `crates/franken-engine/src/baseline_interpreter/fetch/form_data.rs`
@@ -121,6 +125,7 @@ This file is an exact golden artifact. Update it only by regenerating the invent
 - `baseline_interpreter::fetch::streams` — `crates/franken-engine/src/baseline_interpreter/fetch/streams.rs`
 - `baseline_interpreter::form_data_intrinsics` — `crates/franken-engine/src/baseline_interpreter/form_data_intrinsics.rs`
 - `baseline_interpreter::inspect` — `crates/franken-engine/src/baseline_interpreter/inspect.rs`
+- `baseline_interpreter::integer_loop` — `crates/franken-engine/src/baseline_interpreter/integer_loop.rs`
 - `baseline_interpreter::intl` — `crates/franken-engine/src/baseline_interpreter/intl.rs`
 - `baseline_interpreter::intl_segmenter` — `crates/franken-engine/src/baseline_interpreter/intl_segmenter.rs`
 - `baseline_interpreter::iterator_helpers` — `crates/franken-engine/src/baseline_interpreter/iterator_helpers.rs`
@@ -188,6 +193,7 @@ This file is an exact golden artifact. Update it only by regenerating the invent
 - `baseline_interpreter::regexp_input` — `crates/franken-engine/src/baseline_interpreter/regexp_input.rs`
 - `baseline_interpreter::regexp_protocol` — `crates/franken-engine/src/baseline_interpreter/regexp_protocol.rs`
 - `baseline_interpreter::regexp_syntax` — `crates/franken-engine/src/baseline_interpreter/regexp_syntax.rs`
+- `baseline_interpreter::regexp_syntax::unicode_property` — `crates/franken-engine/src/baseline_interpreter/regexp_syntax/unicode_property.rs`
 - `baseline_interpreter::resizable_buffers` — `crates/franken-engine/src/baseline_interpreter/resizable_buffers.rs`
 - `baseline_interpreter::resizable_buffers::registry` — `crates/franken-engine/src/baseline_interpreter/resizable_buffers/registry.rs`
 - `baseline_interpreter::resizable_buffers::registry::tests` — `crates/franken-engine/src/baseline_interpreter/resizable_buffers/registry/tests.rs`
@@ -199,6 +205,12 @@ This file is an exact golden artifact. Update it only by regenerating the invent
 - `baseline_interpreter::structured_clone::buffer_copy` — `crates/franken-engine/src/baseline_interpreter/structured_clone/buffer_copy.rs`
 - `baseline_interpreter::structured_clone::transfer` — `crates/franken-engine/src/baseline_interpreter/structured_clone/transfer.rs`
 - `baseline_interpreter::tagged_val` — `crates/franken-engine/src/baseline_interpreter/tagged_val.rs`
+- `baseline_interpreter::temporal` — `crates/franken-engine/src/baseline_interpreter/temporal.rs`
+- `baseline_interpreter::temporal::conversion` — `crates/franken-engine/src/baseline_interpreter/temporal/conversion.rs`
+- `baseline_interpreter::temporal::operations` — `crates/franken-engine/src/baseline_interpreter/temporal/operations.rs`
+- `baseline_interpreter::temporal::options` — `crates/franken-engine/src/baseline_interpreter/temporal/options.rs`
+- `baseline_interpreter::temporal::slots` — `crates/franken-engine/src/baseline_interpreter/temporal/slots.rs`
+- `baseline_interpreter::temporal::tests` — `crates/franken-engine/src/baseline_interpreter/temporal/tests.rs`
 - `baseline_interpreter::tests_async_runtime` — `crates/franken-engine/src/baseline_interpreter/tests_async_runtime.rs`
 - `baseline_interpreter::tests_async_runtime_part2` — `crates/franken-engine/src/baseline_interpreter/tests_async_runtime_part2.rs`
 - `baseline_interpreter::tests_builtins_and_modules` — `crates/franken-engine/src/baseline_interpreter/tests_builtins_and_modules.rs`

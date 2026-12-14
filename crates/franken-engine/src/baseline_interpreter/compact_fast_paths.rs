@@ -10282,6 +10282,57 @@ mod tests {
     }
 
     #[test]
+    fn fast_method_constructor_samples_resume_and_track_receiver_allocations() {
+        let script = |n: u32| {
+            lower_script(&format!(
+                "class Counter {{
+                    constructor(value) {{ this.value = value; }}
+                    bump() {{ this.value = this.value + 1; return this.value; }}
+                 }}
+                 var i = 0, sum = 0;
+                 while (i < {n}) {{
+                    var c = new Counter(i);
+                    sum = sum + c.bump();
+                    i = i + 1;
+                 }}
+                 sum;"
+            ))
+        };
+        let run = |module: &crate::ir_contract::Ir3Module, plan| {
+            let mut cfg = InterpreterConfig::quickjs_defaults();
+            cfg.granted_capabilities = test_capabilities();
+            cfg.instruction_budget = 1_000_000;
+            let mut core = InterpreterCore::new(cfg, "construct-tripwires");
+            let hook = budgeted_hooks();
+            core.set_hook(hook.clone());
+            let result = core
+                .execute_with_trace_handoff(module, plan, TraceHandoff::RetainInCore)
+                .unwrap();
+            (core, hook, result)
+        };
+        let setup = run(&script(0), None).1.tripwire_stats().unwrap();
+        let module = script(4099);
+        let program = CompactTier1Program::compile(&module).unwrap();
+        let (fast, observed, actual) = run(&module, Some(&program));
+        let (slow, reference, expected) = run(&module, None);
+        assert_eq!(actual.value, Value::Int(4099 * 4100 / 2));
+        assert_eq!(actual.value, expected.value);
+        assert_eq!(actual.instructions_executed, expected.instructions_executed);
+        assert_eq!(fast.seed_epoch, slow.seed_epoch);
+        assert_eq!(fast.estimated_memory_bytes, slow.estimated_memory_bytes);
+        assert_eq!(fast.register_labels, slow.register_labels);
+        assert_eq!(fast.gc_get_remembered_set(), slow.gc_get_remembered_set());
+        assert_eq!(fast.nondeterminism_trace, slow.nondeterminism_trace);
+        let stats = observed.tripwire_stats().unwrap();
+        assert_eq!(stats.allocations, setup.allocations + 4099);
+        assert_eq!(stats.calls, setup.calls + 2 * 4099);
+        assert_eq!(observed.tripwire_stats(), reference.tripwire_stats());
+        assert_eq!(observed.decision_records(), reference.decision_records());
+        // The loop must resume after each sample, including the fourth.
+        assert!(fast.tier_i_specialized_instructions_executed >= 4099 * 24);
+    }
+
+    #[test]
     fn fast_method_loop_preserves_sampled_call_and_allocation_order() {
         let module = lower_script(
             r#"

@@ -9575,6 +9575,25 @@ impl InterpreterCore {
         self.enforce_hook_action(hook.pre_call(&ctx, &function_ref, args))
     }
 
+    // The hoisted Construct counts a receiver as one allocation. On a
+    // sampling boundary it leaves Construct at the current IP so dispatch
+    // can ask the hook before creating `this` or running instance fields.
+    // An uninitialized derived receiver consumes no allocation until super.
+    fn allocate_constructor_receiver(
+        &mut self,
+        module: &Ir3Module,
+        prototype: ObjectId,
+        is_array: bool,
+    ) -> Result<ObjectId, InterpreterError> {
+        let kind = if is_array {
+            AllocKind::Array
+        } else {
+            AllocKind::Object
+        };
+        self.run_pre_allocation_hook(module, kind, 0)?;
+        self.alloc_object_with_prototype_and_flags(Some(prototype), is_array)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn enter_constructor_call(
         &mut self,
@@ -9670,11 +9689,8 @@ impl InterpreterCore {
             Value::Str(parent_name) => {
                 let parent_name = parent_name.to_string();
                 let prototype = self.constructor_prototype_for_value(module, &new_target_value)?;
-                let object_id = if parent_name == "Array" {
-                    self.alloc_array_with_prototype(Some(prototype))?
-                } else {
-                    self.alloc_object_with_prototype(Some(prototype))?
-                };
+                let object_id =
+                    self.allocate_constructor_receiver(module, prototype, parent_name == "Array")?;
                 // This optional diagnostic index exists only for module-local
                 // functions. A valid newTarget may instead be a proxy or bound
                 // constructor; its observable prototype was resolved above.
@@ -9857,7 +9873,7 @@ impl InterpreterCore {
             // super()) makes an Array exotic object. Treating it as an array
             // made `this[this.length] = x; this.length++` count twice
             // (cytoscape's collections, bd-9vouw.152).
-            let object_id = self.alloc_object_with_prototype(Some(prototype))?;
+            let object_id = self.allocate_constructor_receiver(module, prototype, false)?;
             self.mutate_heap(|heap| {
                 if let Some(object) = heap.get_mut(object_id.0 as usize) {
                     object.constructor_function = Some(function_index);
@@ -17506,7 +17522,8 @@ impl InterpreterCore {
                             let builtin_parent = self.builtin_subclass_ancestor_name(prototype)?;
                             // An ordinary object, never an Array exotic
                             // (OrdinaryCreateFromConstructor, bd-9vouw.152).
-                            let this_id = self.alloc_object_with_prototype(Some(prototype))?;
+                            let this_id =
+                                self.allocate_constructor_receiver(module, prototype, false)?;
                             let this_index = this_id.0 as usize;
                             self.mutate_heap(|heap| {
                                 if let Some(this_obj) = heap.get_mut(this_index) {

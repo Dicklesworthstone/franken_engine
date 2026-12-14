@@ -1986,16 +1986,11 @@ fn compact_tier1_verified_width_covers_method_call_entry_bd_bridge_5_3() {
     assert_eq!(baseline_core.register_labels.len(), max_registers * 2);
 }
 
-#[test]
-fn compact_tier1_verified_width_covers_constructor_entry_bd_bridge_5_3() {
-    let module = test_module_with_functions(
+fn constructor_entry_module(construct: Ir3Instruction) -> Ir3Module {
+    test_module_with_functions(
         vec![
             Ir3Instruction::LoadInt { dst: 3, value: 0 },
-            Ir3Instruction::Construct {
-                callee: 0,
-                args: RegRange { start: 2, count: 0 },
-                dst: 1,
-            },
+            construct,
             Ir3Instruction::Return { value: 1 },
             Ir3Instruction::LoadUndefined { dst: 0 },
             Ir3Instruction::Return { value: 0 },
@@ -2018,7 +2013,16 @@ fn compact_tier1_verified_width_covers_constructor_entry_bd_bridge_5_3() {
                 rest_param_index: None,
             },
         ],
-    );
+    )
+}
+
+#[test]
+fn compact_tier1_verified_width_covers_constructor_entry_bd_bridge_5_3() {
+    let module = constructor_entry_module(Ir3Instruction::Construct {
+        callee: 0,
+        args: RegRange { start: 2, count: 0 },
+        dst: 1,
+    });
     let plan = CompactTier1Program::compile(&module).expect("constructor compact plan");
     assert_eq!(plan.verified_function_frame_clear_width, Some(4));
 
@@ -7313,6 +7317,56 @@ fn interpreter_hook_called_on_allocation() {
             size_hint: 0,
         }]
     );
+}
+
+#[test]
+fn interpreter_hook_denies_constructor_receiver_before_allocation_and_call() {
+    let args = RegRange { start: 2, count: 0 };
+    for construct in [
+        Ir3Instruction::Construct {
+            callee: 0,
+            args,
+            dst: 1,
+        },
+        Ir3Instruction::ConstructWithNewTarget {
+            callee: 0,
+            new_target: 0,
+            args,
+            dst: 1,
+        },
+    ] {
+        let module = constructor_entry_module(construct);
+        let mut core = InterpreterCore::new(test_quickjs_config(), "deny-constructor");
+        core.set_reg(0, Value::Function(1));
+        core.prepare_execution(&module).unwrap();
+        core.ensure_function_prototype(&module, 1).unwrap();
+        let before = core.heap.len();
+        let hook = Arc::new(RecordingHook::with_allocation_action(
+            HookAction::Terminate("denied receiver".to_string()),
+        ));
+        core.set_hook(hook.clone());
+        let result = core.run_loop_labeled_with_compact_tier1(&module, None);
+        assert_eq!(
+            result.unwrap_err(),
+            InterpreterError::ContainmentActionRequested {
+                action: "terminate".to_string(),
+                reason: Some("denied receiver".to_string()),
+            }
+        );
+        assert_eq!(core.heap.len(), before);
+        assert_eq!(
+            hook.records(),
+            vec![HookRecord::Allocation {
+                ctx: HookContext {
+                    extension_id: "test".to_string(),
+                    instruction_count: 2,
+                    current_ip: 1,
+                },
+                kind: AllocKind::Object,
+                size_hint: 0,
+            }]
+        );
+    }
 }
 
 #[test]

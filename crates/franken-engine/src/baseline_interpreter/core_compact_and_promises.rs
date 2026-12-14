@@ -11183,13 +11183,21 @@ impl InterpreterCore {
         &self,
         object_id: ObjectId,
     ) -> Result<Vec<Value>, InterpreterError> {
+        self.ordinary_own_keys(object_id, true)
+    }
+
+    /// Reflect.ownKeys and Object.getOwnPropertyNames share the same order.
+    /// A names-only request never needs to walk the object's symbol table.
+    pub(super) fn ordinary_own_keys(
+        &self,
+        object_id: ObjectId,
+        include_symbols: bool,
+    ) -> Result<Vec<Value>, InterpreterError> {
         if let Some(names) = self.linked_namespace_names(object_id, false)? {
             return Ok(names
                 .into_iter()
                 .map(Value::Str)
-                .chain(std::iter::once(Value::Symbol(
-                    WellKnownSymbol::ToStringTag.id(),
-                )))
+                .chain(include_symbols.then_some(Value::Symbol(WellKnownSymbol::ToStringTag.id())))
                 .collect());
         }
         let mut keys: Vec<Value> = self
@@ -11197,50 +11205,63 @@ impl InterpreterCore {
             .into_iter()
             .map(|(key, _)| Value::Str(key))
             .collect();
-        // A String wrapper's `length` follows its indices (ES2020 9.4.3.3);
-        // Reflect.ownKeys(new String('ab')) left it out (bd-9vouw.356).
         let string_wrapper = matches!(self.primitive_wrapper_value(object_id), Some(Value::Str(_)));
-        if string_wrapper {
-            keys.push(Value::Str(JsString::from("length")));
-        }
         let virtual_keys = self.canonical_prototype_virtual_own_keys(object_id);
-        keys.extend(virtual_keys.iter().cloned());
         let object = self
             .heap
             .get(object_id.0 as usize)
             .ok_or(InterpreterError::ObjectNotFound { id: object_id.0 })?;
+        let mut stored = object
+            .properties
+            .exact_keys()
+            .into_iter()
+            .filter(|key| self.own_runtime_property_visible(object_id, key))
+            .peekable();
+        // Both stores enumerate their own indices in ascending order. A
+        // String's extra indices are necessarily beyond its code units.
+        // Consume this prefix before adding even the oldest intrinsic names.
+        if string_wrapper || !virtual_keys.is_empty() {
+            while let Some(key) = stored.next_if(|key| {
+                key.as_str()
+                    .and_then(Self::canonical_array_index_key)
+                    .is_some()
+            }) {
+                keys.push(Value::Str(key));
+            }
+        }
+        if string_wrapper {
+            keys.push(Value::str("length"));
+        }
         keys.extend(
-            object
-                .own_runtime_property_keys()
-                .into_iter()
-                .filter_map(|key| match key {
-                    RuntimePropertyKey::String(key)
-                        if self.own_runtime_property_visible(object_id, &key)
-                            && !(string_wrapper && key.as_str() == Some("length")) =>
-                    {
-                        Some(Value::Str(key))
-                    }
-                    RuntimePropertyKey::Symbol(symbol) => Some(Value::Symbol(symbol)),
-                    RuntimePropertyKey::String(_) => None,
-                })
+            virtual_keys
+                .iter()
+                .filter(|key| matches!(key, Value::Str(_)))
+                .cloned(),
+        );
+        keys.extend(
+            stored
+                .filter(|key| !(string_wrapper && key.as_str() == Some("length")))
+                .map(Value::Str)
                 .filter(|key| !virtual_keys.contains(key)),
         );
-        // Both stores enumerate their own indices in ascending order.
-        // Heap indices added to a prototype precede even its oldest
-        // intrinsic names. Keep the original order within each group.
-        keys.sort_by_key(|key| match key {
-            Value::Symbol(_) => 2,
-            Value::Str(name)
-                if !virtual_keys.is_empty()
-                    && name
-                        .as_str()
-                        .and_then(Self::canonical_array_index_key)
-                        .is_some() =>
-            {
-                0
-            }
-            _ => 1,
-        });
+        if include_symbols {
+            keys.extend(
+                virtual_keys
+                    .iter()
+                    .filter(|key| matches!(key, Value::Symbol(_)))
+                    .cloned(),
+            );
+            keys.extend(
+                object
+                    .properties
+                    .baseline_symbol_key_order()
+                    .iter()
+                    .copied()
+                    .map(engine_symbol_id)
+                    .map(Value::Symbol)
+                    .filter(|key| !virtual_keys.contains(key)),
+            );
+        }
         Ok(keys)
     }
 

@@ -15039,44 +15039,7 @@ impl InterpreterCore {
                         Ok(Value::Object(array_id))
                     }
                     Value::Object(obj_id) => {
-                        if let Some(names) = self.linked_namespace_names(obj_id, false)? {
-                            self.join_pending_hostcall_object_state_label(obj_id)?;
-                            let keys: Vec<_> = names.into_iter().map(Value::Str).collect();
-                            return Ok(Value::Object(self.alloc_array_from_values(&keys)?));
-                        }
-                        let mut property_name_values = self
-                            .indexed_own_entries(obj_id)?
-                            .into_iter()
-                            .map(|(key, _)| Value::Str(key))
-                            .collect::<Vec<_>>();
-                        // A String wrapper's `length` follows its indices, as
-                        // for a string primitive above (bd-9vouw.356).
-                        let string_wrapper =
-                            matches!(self.primitive_wrapper_value(obj_id), Some(Value::Str(_)));
-                        if string_wrapper {
-                            property_name_values.push(Value::str("length"));
-                        }
-                        // bd-9vouw.122: %Array.prototype%'s virtual names first.
-                        let virtual_names = self
-                            .canonical_prototype_virtual_own_keys(obj_id)
-                            .into_iter()
-                            .filter(|key| matches!(key, Value::Str(_)))
-                            .collect::<Vec<_>>();
-                        property_name_values.extend(virtual_names.iter().cloned());
-                        property_name_values.extend(
-                            self.heap
-                                .get(obj_id.0 as usize)
-                                .ok_or(InterpreterError::ObjectNotFound { id: obj_id.0 })?
-                                .properties
-                                .exact_keys()
-                                .into_iter()
-                                .filter(|key| {
-                                    self.own_runtime_property_visible(obj_id, key)
-                                        && !(string_wrapper && key.as_str() == Some("length"))
-                                })
-                                .map(Value::Str)
-                                .filter(|key| !virtual_names.contains(key)),
-                        );
+                        let property_name_values = self.ordinary_own_keys(obj_id, false)?;
                         self.join_pending_hostcall_object_state_label(obj_id)?;
                         let array_id = self.alloc_array_from_values(&property_name_values)?;
                         Ok(Value::Object(array_id))

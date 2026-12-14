@@ -166,6 +166,44 @@ console.log(Reflect.defineProperty(p, 'length', {value: 1}), p[17], p[1], p['01'
     );
 }
 
+#[test]
+fn ordinary_name_and_key_order_agree_across_stores() {
+    let output = console_output(r#"const sym = Symbol("last");
+function show(obj) {
+    obj[sym] = 9;
+    obj.tail = 8;
+    obj[17] = 7;
+    obj[2] = 6;
+    obj["01"] = 5;
+    const keys = Reflect.ownKeys(obj);
+    console.log(Object.getOwnPropertyNames(obj).join(), keys.slice(0,-1).join(), keys[keys.length-1] === sym);
+}
+show(new String("ab"));
+show({});
+show([]);"#).unwrap();
+    assert_eq!(
+        output,
+        "0,1,2,17,length,tail,01 0,1,2,17,length,tail,01 true\n\
+         2,17,tail,01 2,17,tail,01 true\n\
+         2,17,length,tail,01 2,17,length,tail,01 true"
+    );
+}
+
+#[test]
+fn array_prototype_redefined_iterator_keeps_its_position() {
+    let output = console_output(r#"const p = Array.prototype;
+const user = Symbol();
+p[user] = 1;
+p[17] = 7;
+p[2] = 2;
+Object.defineProperty(p, Symbol.iterator, {value: p.values});
+const ks = Reflect.ownKeys(p);
+const str = Object.getOwnPropertyNames(p);
+console.log(ks.slice(0,4).join(), ks.slice(0,str.length).join()===str.join());
+console.log(ks.length-str.length,ks[str.length]===Symbol.iterator,ks[str.length+1]===Symbol.unscopables,ks[str.length+2]===user);"#).unwrap();
+    assert_eq!(output, "2,17,length,constructor true\n3 true true true");
+}
+
 /// bd-9vouw.249: the other built-in prototypes whose methods are served
 /// virtually list their own names too:
 /// `Object.getOwnPropertyNames(Map.prototype)` was empty, and

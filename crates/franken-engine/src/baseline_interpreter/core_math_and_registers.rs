@@ -11531,7 +11531,16 @@ impl InterpreterCore {
             }
             _ => None,
         };
-        let prototype = self.alloc_object_with_prototype(parent)?;
+        // %Array.prototype% is itself an array exotic. Give it a real
+        // length before publishing the intrinsic so indexed definitions,
+        // truncation and integrity operations all see the same descriptor.
+        // The implicit prototype lookup excludes the intrinsic itself and
+        // continues to %Object.prototype%.
+        let prototype = if canonical == "Array" {
+            self.alloc_array_from_values(&[])?
+        } else {
+            self.alloc_object_with_prototype(parent)?
+        };
         if self.config.node_builtins == NodeBuiltinTarget::Node26
             && matches!(canonical, "Map" | "WeakMap")
         {
@@ -14822,9 +14831,6 @@ impl InterpreterCore {
             "EventTarget" | "Event" | "AbortController" | "AbortSignal" => {
                 Self::event_target_prototype_method(name, key)
             }
-            // %Array.prototype% is itself an Array whose length is 0
-            // (ES2020 22.1.3), bd-9vouw.122.
-            "Array" if key == "length" => Some(Value::Int(0)),
             "Array" => Self::array_prototype_method(key).map(Value::BuiltinFunction),
             "String" => Self::string_prototype_method(key),
             "Number" => defined(Self::number_property_value(key)),
@@ -15094,9 +15100,6 @@ impl InterpreterCore {
             .map(|method| Value::BuiltinFunction(BuiltinFunction::regexp_symbol_method(method)))
     }
 
-    /// Whether the virtual own property `key` of the canonical prototype
-    /// `object_id` is configurable: all are but %Array.prototype%.length
-    /// (ES2020 22.1.3, an Array's `length`).
     /// Whether a write may replace the virtual own property `key` of the
     /// canonical prototype `object_id`: every one is writable except
     /// %Function.prototype%'s `length` and `name` (ES2020 19.2.3), while they
@@ -15113,20 +15116,8 @@ impl InterpreterCore {
                 .is_some())
     }
 
-    pub(super) fn virtual_property_is_configurable(
-        &self,
-        object_id: ObjectId,
-        key: &RuntimePropertyKey,
-    ) -> bool {
-        !(key.as_str() == Some("length")
-            && self.builtin_prototypes.get("Array") == Some(&object_id))
-    }
-
-    /// The attributes of the virtual own data property `key` of the
-    /// canonical prototype `object_id`: %Function.prototype%'s `length` and
-    /// `name` are read-only, %Array.prototype%.length is non-configurable,
-    /// and the rest are { writable: true, enumerable: false, configurable:
-    /// true }.
+    /// Virtual methods are configurable and non-enumerable. The name
+    /// and length of %Function.prototype% are also read-only.
     pub(super) fn virtual_property_attributes(
         &self,
         object_id: ObjectId,
@@ -15136,14 +15127,8 @@ impl InterpreterCore {
             && self.builtin_prototypes.get("Function") == Some(&object_id)
         {
             FUNCTION_NAME_LENGTH_ATTRIBUTES
-        } else if self.virtual_property_is_configurable(object_id, key) {
-            NON_ENUMERABLE_DATA_ATTRIBUTES
         } else {
-            PropertyAttributes {
-                writable: true,
-                enumerable: false,
-                configurable: false,
-            }
+            NON_ENUMERABLE_DATA_ATTRIBUTES
         }
     }
 

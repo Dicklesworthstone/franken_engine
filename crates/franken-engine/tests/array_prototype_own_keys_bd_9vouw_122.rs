@@ -1,19 +1,12 @@
 //! bd-9vouw.122: %Array.prototype% lists its own keys.
 //!
-//! `Object.getOwnPropertyNames(Array.prototype)` was empty (Node v22: 40
-//! names), `Array.prototype.hasOwnProperty(Symbol.iterator)` was false and
-//! `Array.prototype.length` was undefined, although each method was already
-//! an own property to hasOwnProperty and getOwnPropertyDescriptor. PROGRAM
-//! checks the names in Node's order, `length` 0, the own @@iterator (key
-//! and descriptor), Reflect.ownKeys order, that Object.keys stays empty, and
-//! that a property a program adds comes last. NODE_OUTPUT is Node v22.2.0's
-//! output.
+//! Check the intrinsic key order, iterator descriptor and initial length
+//! against Node. The prototype has array storage, so guest indices precede
+//! intrinsic names and participate in length growth and truncation.
 //!
 //! `toLocaleString` is compared separately: the engine lists it exactly when
 //! Array.prototype has it as an own property, which it does not yet here
 //! (the read falls through to Object.prototype.toLocaleString).
-//! No-claim: @@unscopables is not listed, as Array.prototype has no
-//! @@unscopables object in this engine.
 
 #![forbid(unsafe_code)]
 
@@ -96,6 +89,81 @@ fn array_prototype_own_keys_match_node() {
         assert_eq!(actual, expected, "line {}", index + 1);
     }
     assert_eq!(output.lines().count(), NODE_OUTPUT.lines().count());
+}
+
+#[test]
+fn array_prototype_index_definitions_and_fixed_length() {
+    let output = console_output(
+        r#"const p = Array.prototype;
+const d = Object.getOwnPropertyDescriptor(p, 'length');
+console.log(Array.isArray(p), Object.prototype.toString.call(p), p instanceof Array,
+            Object.getPrototypeOf(p) === Object.prototype);
+console.log(d.value, d.writable, d.enumerable, d.configurable, delete p.length);
+p[2] = 15;
+console.log(p.length, [][2], Object.create(p).length, Object.keys(p).join());
+delete p[2];
+console.log(p.length, 2 in p);
+Object.defineProperty(p, '8', {value: 7, writable: true, configurable: true});
+console.log(p.length, p[8]);
+p.length = 1;
+console.log(p.length, 8 in p, 8 in []);
+try { p.length = 1.5; } catch (e) { console.log(e.name, p.length); }
+Object.defineProperty(p, 'length', {writable: false});
+console.log(Reflect.set(p, '4', 21), Reflect.defineProperty(p, '9', {value: 1}), p.length);
+console.log([1, 2, 3].length, Object.getOwnPropertyDescriptor(p, 'length').writable);"#,
+    )
+    .unwrap();
+    assert_eq!(
+        output,
+        "true [object Array] false true\n0 true false false false\n3 15 3 2\n3 false\n9 7\n\
+         1 false false\nRangeError 1\nfalse false 1\n3 false"
+    );
+}
+
+#[test]
+fn array_prototype_proxy_and_sparse_boundary() {
+    let output = console_output(
+        r#"const p = Array.prototype;
+const a = new Proxy(p, {});
+a[2] = 3;
+console.log(Array.isArray(a), p.length, a.length, a[2]);
+a.length = 0;
+console.log(2 in p, p.length, delete a.length);
+Object.defineProperty(p, '33', { value: 7, writable: true });
+console.log(Reflect.defineProperty(p, 'length', {value: 2}), p.length, p[33]);
+p[4294967294] = 2;
+p[4294967295] = 4;
+console.log(p.length, p[4294967294], p[4294967295]);
+p.length = 34;
+console.log(p.length, p[4294967294], p[4294967295]);"#,
+    )
+    .unwrap();
+    assert_eq!(
+        output,
+        "true 3 3 3\nfalse 0 false\nfalse 34 7\n4294967295 2 4\n34 undefined 4"
+    );
+}
+
+#[test]
+fn array_prototype_indices_precede_intrinsic_names() {
+    let output = console_output(
+        r#"const p = Array.prototype;
+p.extra = 5;
+p[17] = 5;
+p[1] = 4;
+p["01"] = 2;
+console.log(Object.getOwnPropertyNames(p).slice(0,4).join());
+console.log(Reflect.ownKeys(p).slice(0,4).join());
+console.log(Object.keys(p).join(), p.length, p[17]);
+console.log(Object.getOwnPropertyNames(p).slice(-2).join());
+console.log(Reflect.defineProperty(p, 'length', {value: 1}), p[17], p[1], p['01']);"#,
+    )
+    .unwrap();
+    assert_eq!(
+        output,
+        "1,17,length,constructor\n1,17,length,constructor\n1,17,extra,01 18 5\nextra,01\n\
+         true undefined undefined 2"
+    );
 }
 
 /// bd-9vouw.249: the other built-in prototypes whose methods are served

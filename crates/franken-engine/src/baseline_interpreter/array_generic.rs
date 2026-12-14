@@ -159,7 +159,7 @@ impl InterpreterCore {
                     .map_or((true, false), |object| {
                         (object.is_array, object.typed_array.is_some())
                     });
-                if is_array || self.builtin_prototypes.get("Array") == Some(&object_id) {
+                if is_array {
                     // A length-changing method on an Array whose `length`
                     // is not writable (defineProperty, freeze) runs
                     // generically: its Set(O, "length", len, true) fails with
@@ -1895,8 +1895,7 @@ impl InterpreterCore {
             return Ok(self
                 .heap
                 .get(current.0 as usize)
-                .is_some_and(|object| object.is_array)
-                || self.builtin_prototypes.get("Array") == Some(&current));
+                .is_some_and(|object| object.is_array));
         }
         Err(InterpreterError::TypeError {
             expected: "bounded Proxy target chain".to_string(),

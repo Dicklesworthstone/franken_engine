@@ -11137,7 +11137,7 @@ impl InterpreterCore {
             // an inherited property with the same name remains observable.
             if !object.contains_own_runtime_property(key) {
                 if virtual_property {
-                    if object.is_frozen || !self.virtual_property_is_configurable(object_id, key) {
+                    if object.is_frozen {
                         return Ok(false);
                     }
                     self.delete_virtual_own_property(object_id, key)?;
@@ -11225,13 +11225,27 @@ impl InterpreterCore {
                 })
                 .filter(|key| !virtual_keys.contains(key)),
         );
-        // String keys come before Symbol keys (ES2020 9.1.11.1).
-        keys.sort_by_key(|key| matches!(key, Value::Symbol(_)));
+        // Both stores enumerate their own indices in ascending order.
+        // Heap indices added to a prototype precede even its oldest
+        // intrinsic names. Keep the original order within each group.
+        keys.sort_by_key(|key| match key {
+            Value::Symbol(_) => 2,
+            Value::Str(name)
+                if !virtual_keys.is_empty()
+                    && name
+                        .as_str()
+                        .and_then(Self::canonical_array_index_key)
+                        .is_some() =>
+            {
+                0
+            }
+            _ => 1,
+        });
         Ok(keys)
     }
 
-    /// bd-9vouw.122: the own keys %Array.prototype% supplies virtually, in
-    /// Node's order: `length`, `constructor`, the methods this engine serves,
+    /// bd-9vouw.122: %Array.prototype%'s intrinsic keys, including its
+    /// stored `length`, `constructor`, the methods this engine serves,
     /// and @@iterator. Empty for any other object. Without them
     /// `Object.getOwnPropertyNames(Array.prototype)` was empty (Node: 40
     /// names). @@unscopables is an ordinary own property
@@ -11301,8 +11315,10 @@ impl InterpreterCore {
         let mut keys: Vec<Value> = ARRAY_PROTOTYPE_OWN_NAMES
             .iter()
             .filter(|name| {
-                self.canonical_prototype_own_virtual_value(object_id, name)
-                    .is_some()
+                **name == "length"
+                    || self
+                        .canonical_prototype_own_virtual_value(object_id, name)
+                        .is_some()
             })
             .map(|name| Value::str(*name))
             .collect();

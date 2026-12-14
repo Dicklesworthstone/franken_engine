@@ -3169,6 +3169,158 @@ saved instruction position. It clears the compact stack for reuse.
 This is why a comparison should include the execution count and witness
 as well as the final number.
 
+### Which object does a function see?
+
+A method call supplies a receiver. JavaScript also lets a function
+carry a receiver from where it was created. You can see the difference
+by storing two functions in the same object and calling both through
+that object.
+
+```js
+const source = {
+  base: 7,
+  make() { return n => this.base + n; },
+  add(n) { return this.base + n; }
+};
+const other = {base: 100, arrow: source.make(), add: source.add};
+console.log(other.arrow(2), other.add(2));
+```
+
+The output is `9 102`. Calling `source.make()` captures `source` in the
+arrow. Moving the arrow to `other` leaves that binding intact. The call
+to `other.add` supplies `other` as the ordinary method's receiver.
+
+There is a third piece of information when a method uses `super`.
+Lookup starts at the prototype of the object where the method was
+defined, its *home object*. The method can still read fields on the
+receiver supplied by the call. A frame therefore keeps the two object
+identities separately. This matters when an instruction limit interrupts
+a recursive call. The ordinary interpreter has to recover both identities
+for every pending frame before the next property lookup.
+
+An eligible arrow can carry a public object handle or lexical
+`undefined` through a compact frame. The latter is a complete binding.
+Substituting the receiver from the property access would change the
+result of `this === undefined`. A derived constructor awaiting
+`super()`, an arrow using lexical `super`, or a binding with a
+non-public label needs the ordinary interpreter's additional state.
+
+### Between two calls to a generator
+
+A suspended generator keeps a continuation. Its next instruction,
+registers, labels, pending handlers and destination for the argument
+to `next` all survive while its caller runs. This example alternates
+between two suspension points.
+
+```js
+function* samples(n) {
+  for (let i = 0; i < n; ++i) {
+    if (i % 2) yield i * 3;
+    else yield i / 8;
+  }
+}
+const it = samples(4);
+const first = it.next();
+let total = first.value;
+for (let i = 1; i < 4; ++i) total += it.next().value;
+console.log(first.value, total, it.next().done);
+```
+
+The values are `0`, `3`, `0.25` and `9`. The output is
+`0 12.25 true`. The first result object retains its original value
+through all subsequent calls. The fifth call reaches the end of the
+function and reports completion.
+
+The [interpreter](crates/franken-engine/src/baseline_interpreter/compact_fast_paths.rs)
+can evaluate a short sequence of scalar instructions directly against
+the suspended state. It stages register writes in a local array and
+marks the touched slots in a bit mask. A conditional jump follows the
+actual JavaScript condition. For instance, the remainder in `if (i % 2)`
+is a number. Both signs of zero take the false branch.
+
+This path examines at most 24 instructions and 32 register slots and
+requires one backward jump before the next ordinary `yield`. Those
+bounds limit the speculative work. A larger generator can resume
+through the regular dispatcher. A path that encounters an unsupported
+operation discards its staged writes, so a getter or allocation can
+execute once at its original position. The interpreter also checks
+fuel, cancellation checkpoints, collection thresholds and loop
+promotion before committing the step. It allocates the result through
+the ordinary iterator-result allocator.
+
+### Stable sorting with observable comparisons
+
+A sort can move an index much more cheaply than an entire record.
+The [array sorting implementation](crates/franken-engine/src/baseline_interpreter/array_generic/sorting.rs)
+captures values, computes a destination-to-source permutation and
+applies it by following cycles. Try changing the order of the two
+records with equal keys in this example.
+
+```js
+const rows = [
+  {k: 2, id: "A"},
+  {k: 1, id: "B"},
+  {k: 2, id: "C"}
+];
+const sorted = rows.toSorted((a, b) => a.k - b.k);
+console.log(sorted[0].id, sorted[1].id, sorted[2].id);
+console.log(rows[0] === sorted[1], rows[2] === sorted[2]);
+```
+
+The output is `B A C` followed by `true true`. Stability preserves
+the order of A and C. The output array is separate, and the objects
+inside it retain their identities. The permutation here is `[1, 0, 2]`.
+Swapping positions zero and one completes the only nontrivial cycle.
+
+For `n` captured items the index merge requests `n` machine words for
+the order and `floor(n / 2)` for scratch. On a 64-bit machine, 100,000
+items require 1,200,000 bytes for these two requests. The captured
+values, output storage and any surplus capacity are separate costs.
+The interpreter accounts for the temporary allocation before a
+comparison can call back into JavaScript.
+
+When merging two sorted ranges, one comparison advances one range
+and leaves the other head in place. For a callback like
+`(a, b) => a.k - b.k`, a public own data field on that unchanged
+record can supply the next comparison. The interpreter matches both
+object identity and field identity. This distinction matters for
+`a.x - b.y` when a record moves from one side to the other. The
+interpreter still records each property observation in order and
+charges each comparison. It discards the saved fields before a getter,
+conversion or sampled call can change the record.
+
+### A missing element and an explicit undefined
+
+The difference between an array hole and a stored `undefined` is
+visible even when reading either position returns the same value.
+The `in` operator exposes the difference for an array with no inherited
+index properties.
+
+```js
+const a = [3, , undefined, 1];
+const b = a.toSorted();
+a.sort();
+console.log(a.length, 2 in a, 3 in a);
+console.log(b.length, 2 in b, 3 in b);
+```
+
+The first line reads `4 true false`. In-place sorting moves the two
+numbers to the front, then the explicit `undefined`, leaving the last
+position empty. The second line reads `4 true true`. The copying
+operation reads through the hole and stores a value at every index.
+
+The [element storage](crates/franken-engine/src/baseline_interpreter/dense_elems.rs)
+can hold consecutive small integers in four bytes each. A packed
+floating-point slot takes eight bytes. For a plain packed numeric
+array, removing the first element can advance a head index. When the
+consumed prefix is at least as large as the live suffix, the engine
+copies the suffix back to the front. Each copied element can then be
+charged to a distinct removal since the previous compaction. This
+gives amortized constant work per front removal for that storage
+operation. A hole can expose an inherited value, and an indexed
+accessor can run guest code. Either can require the general property
+algorithm instead.
+
 ### Where information-flow labels live
 
 Each register has a bit in a separate array of 64-bit words. A clear

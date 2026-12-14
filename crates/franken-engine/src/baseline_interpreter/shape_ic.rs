@@ -79,7 +79,9 @@ fn fold_property_resolution_bytes_into(witness: &mut DeterministicEventWitness, 
 }
 
 pub(super) const COMPACT_TAG_STRING_FOUND: u16 = 1;
-pub(super) const COMPACT_TAG_INDEX_FOUND: u16 = 2;
+// Tag 2 reserved: numeric index lookups unify with `COMPACT_TAG_STRING_FOUND`
+// using `fast_index_key_word(index)` so Tier-I numeric fast paths and Tier-R
+// string-keyed `[[Get]]` produce identical `CompactDiagnosticTuple` digests.
 pub(super) const COMPACT_TAG_CHAIN_LIMIT: u16 = 3;
 pub(super) const COMPACT_TAG_NOT_FOUND: u16 = 4;
 pub(super) const COMPACT_TAG_DESCRIPTOR_CHAIN_LIMIT: u16 = 5;
@@ -150,6 +152,15 @@ pub(super) fn fold_own_string_property_found_mode(
     }
 }
 
+/// Zero-allocation `DeterministicEventWitness::fast_key_word` for the decimal
+/// ASCII representation of a canonical `u32` array index.
+#[inline]
+pub(super) fn fast_index_key_word(index: u32) -> u64 {
+    let mut digits = [0u8; 10];
+    let len = write_u32_decimal(&mut digits, 0, index);
+    DeterministicEventWitness::fast_key_word(&digits[..len])
+}
+
 /// Mode-aware wrapper around [`fold_own_index_property_found`].
 #[inline(always)]
 pub(super) fn fold_own_index_property_found_mode(
@@ -161,7 +172,12 @@ pub(super) fn fold_own_index_property_found_mode(
     match mode {
         WitnessMode::BoundaryOnly => {}
         WitnessMode::CompactDiagnosticTuple => {
-            witness.fold_compact_tuple(COMPACT_TAG_INDEX_FOUND, object_id.0, index as u64, 0);
+            witness.fold_compact_tuple(
+                COMPACT_TAG_STRING_FOUND,
+                object_id.0,
+                fast_index_key_word(index),
+                0,
+            );
         }
         WitnessMode::CanonicalPropertyResolution => {
             fold_own_index_property_found(witness, index, object_id);
@@ -445,11 +461,11 @@ impl PropertyWitnessWords {
             WitnessMode::BoundaryOnly => Self::CompactTuple(0, 0),
             WitnessMode::CompactDiagnosticTuple => Self::CompactTuple(
                 DeterministicEventWitness::compact_tuple_header(
-                    COMPACT_TAG_INDEX_FOUND,
+                    COMPACT_TAG_STRING_FOUND,
                     object_id.0,
                     0,
                 ),
-                index as u64,
+                fast_index_key_word(index),
             ),
             WitnessMode::CanonicalPropertyResolution => Self::for_own_index(index, object_id),
         }
@@ -1620,6 +1636,39 @@ mod tests {
                 assert_eq!(
                     stack, canonical,
                     "index witness mismatch for idx={idx} oid={oid:?}"
+                );
+
+                // CompactDiagnosticTuple must match string-keyed Tier-R `[[Get]]`
+                // bit-for-bit (`arr[idx]` == `arr[String(idx)]`).
+                let idx_str = idx.to_string();
+                let mut str_compact = DeterministicEventWitness::default();
+                fold_own_string_property_found_mode(
+                    WitnessMode::CompactDiagnosticTuple,
+                    &mut str_compact,
+                    &idx_str,
+                    oid,
+                );
+                let mut idx_compact = DeterministicEventWitness::default();
+                fold_own_index_property_found_mode(
+                    WitnessMode::CompactDiagnosticTuple,
+                    &mut idx_compact,
+                    idx,
+                    oid,
+                );
+                assert_eq!(
+                    idx_compact, str_compact,
+                    "compact diagnostic index witness mismatch for idx={idx} oid={oid:?}"
+                );
+                let mut cached_compact = DeterministicEventWitness::default();
+                PropertyWitnessWords::for_own_index_mode(
+                    WitnessMode::CompactDiagnosticTuple,
+                    idx,
+                    oid,
+                )
+                .fold_into_mode(WitnessMode::CompactDiagnosticTuple, &mut cached_compact);
+                assert_eq!(
+                    cached_compact, str_compact,
+                    "cached compact diagnostic index witness mismatch for idx={idx} oid={oid:?}"
                 );
             }
         }

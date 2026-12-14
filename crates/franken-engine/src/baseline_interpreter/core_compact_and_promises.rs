@@ -7631,9 +7631,9 @@ impl InterpreterCore {
                 self.nondeterminism_trace
                     .deterministic_witness
                     .fold_compact_tuple(
-                        super::shape_ic::COMPACT_TAG_INDEX_FOUND,
+                        super::shape_ic::COMPACT_TAG_STRING_FOUND,
                         object_id.0,
-                        index as u64,
+                        super::shape_ic::fast_index_key_word(index),
                         depth.min(u16::MAX as u32) as u16,
                     );
                 return;

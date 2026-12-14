@@ -131,21 +131,14 @@ impl InterpreterCore {
             self.json_charge_work()?;
         }
         self.json_charge_work()?;
-        // Generic Get resolves a string key even for decimal array indices.
-        // The canonical payload agrees with an index lookup, but the compact
-        // witness uses a different tag and key word for the two operations.
-        use crate::deterministic_replay::WitnessMode;
-        match self.config.witness_mode {
-            WitnessMode::BoundaryOnly => {}
-            WitnessMode::CompactDiagnosticTuple => {
-                self.capture_property_resolution_found_str(&index.to_string(), object, 0)
-            }
-            WitnessMode::CanonicalPropertyResolution => shape_ic::fold_own_index_property_found(
-                &mut self.nondeterminism_trace.deterministic_witness,
-                index,
-                object,
-            ),
-        }
+        // Generic Get resolves decimal array indices with the same compact and
+        // canonical witness digest as `fold_own_index_property_found_mode`.
+        shape_ic::fold_own_index_property_found_mode(
+            self.config.witness_mode,
+            &mut self.nondeterminism_trace.deterministic_witness,
+            index,
+            object,
+        );
         Ok(Some(value))
     }
 

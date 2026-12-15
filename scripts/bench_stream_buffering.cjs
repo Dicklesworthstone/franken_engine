@@ -26,6 +26,21 @@ async function singleItem(stream) {
   await tick();
   return sum;
 }
+async function drainEach(stream) {
+  const r = new stream.Readable({ read() {} });
+  const bytes = Buffer.from([31, 42]);
+  let sum = 0;
+  for (let i = 0; i < 200000; i++) {
+    r.push(bytes);
+    const chunk = r.read();
+    assert.equal(chunk, bytes);
+    sum += chunk.length;
+  }
+  assert.equal(r.readableLength, 0);
+  r.destroy();
+  await tick();
+  return sum;
+}
 async function steady(stream) {
   const r = new stream.Readable({ objectMode: true, highWaterMark: 16, read() {} });
   for (let i = 0; i < 64; i++) r.push(i);
@@ -87,6 +102,7 @@ async function pipeline(stream) {
 const cases = [
   ['construct_1000', construction, 1000],
   ['single_item_1000', singleItem, 499500],
+  ['drain_each_buffer_200000', drainEach, 400000],
   ['steady_fifo_200000', steady, 19987104096],
   ['prepend_drain_65536', prepend, 2147450880],
   ['buffered_writes_65536', stream => writes(stream, false), 2147450880],

@@ -47,11 +47,12 @@ export function Field() {
 `);
 
 const origin = "https://app.test";
-function invoke(target, source, outDir) {
+function invoke(target, source, outDir, extraArgs = []) {
   const result = spawnSync(resolve(process.argv[2]), [
     "react", "build", "--entry", source, "--target", target,
     "--external", "react=" + origin + "/react.mjs",
     "--external", "react-dom/client=" + origin + "/client.mjs",
+    ...extraArgs,
     "--out-dir", outDir,
     "--trace-id", "hydration", "--decision-id", "form", "--policy-id", "test",
   ], { encoding: "utf8", timeout: 60_000 });
@@ -59,13 +60,59 @@ function invoke(target, source, outDir) {
   return result;
 }
 
-function build(target) {
-  const result = invoke(target, entry, join(work, target));
+function successfulReport(result) {
   assert.equal(result.status, 0, result.stderr);
   const report = JSON.parse(result.stdout);
   assert.equal(report.blocked, false);
   assert.equal(report.diagnostic.error_code, "OK");
   return report;
+}
+
+function build(target) {
+  return successfulReport(invoke(target, entry, join(work, target)));
+}
+
+// Exercise the emitted .js specifier in a TypeScript dependency two edges
+// away from the TSX entry. Neither the entry nor the re-export changes.
+function buildArticle(name, candidates, failure) {
+  const project = join(work, name);
+  mkdirSync(project);
+  const source = join(project, "article.tsx");
+  writeFileSync(source, `
+import { label } from "./data.ts";
+export default function Article() { return <article>{label}</article>; }
+`);
+  writeFileSync(join(project, "data.ts"), 'export { label } from "./label.js";');
+  for (const [file, value] of Object.entries(candidates)) {
+    writeFileSync(join(project, file), `export const label: string = ${JSON.stringify(value)};`);
+  }
+  const outDir = join(project, "dist");
+  const result = invoke("hydration", source, outDir, ["--external", "react/jsx-runtime=" + origin + "/jsx.mjs"]);
+  if (failure) {
+    assert.equal(result.status, 2, result.stderr);
+    assert.match(result.stderr, failure);
+    assert.equal(existsSync(outDir), false);
+    return;
+  }
+  const { build_directory, hydration_build } = successfulReport(result);
+  const expected = server.renderToString(React.createElement("article", null, candidates["label.ts"]));
+  assert.equal(readFileSync(join(build_directory, "ssr-output.html"), "utf8"), expected);
+  return hydration_build;
+}
+
+buildArticle("missing", {}, /FE-REACT-BUILD-MISSING/);
+buildArticle("ambiguous", { "label.ts": "One", "label.tsx": "Two" }, /FE-REACT-BUILD-AMBIGUOUS/);
+const first = buildArticle("first", { "label.ts": "One" });
+const second = buildArticle("second", { "label.ts": "Two & three" });
+const bySource = build => Object.fromEntries(build.client.modules.map(m => [m.source_path, m]));
+const before = bySource(first);
+const after = bySource(second);
+for (const path of ["article.tsx", "data.ts"]) {
+  assert.deepEqual(before[path].source_hash, after[path].source_hash);
+}
+assert.notDeepEqual(before["label.ts"].output_hash, after["label.ts"].output_hash);
+for (const key of ["ssr_graph_hash", "client_graph_hash", "hydration_hash"]) {
+  assert.notDeepEqual(first[key], second[key], key);
 }
 
 const broken = join(app, "broken.mjs");

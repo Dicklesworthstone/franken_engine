@@ -92,7 +92,7 @@ fn resource_headers_keep_restricted_line_breaks_inside_parentheses() {
             for tail in [" = null;;", " of [null]"] {
                 let source = format!("async function f() {{ for ({head}{tail}) break; }}");
                 let error = CanonicalEs2020Parser
-                    .parse(&source, ParseGoal::Script)
+                    .parse(source.as_str(), ParseGoal::Script)
                     .expect_err(&source);
                 assert_eq!(error.code, ParseErrorCode::InvalidSyntax, "{source:?}");
             }

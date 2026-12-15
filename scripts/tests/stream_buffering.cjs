@@ -27,7 +27,21 @@ function loadStream(filename = defaultSource) {
   return compileStream(fs.readFileSync(filename, 'utf8'), filename)(
     require('node:events').EventEmitter, require('node:string_decoder'), process.nextTick.bind(process));
 }
-function checkChunkTargets(filename) {
+async function destroyedFlowTrace(stream, initial) {
+  const events = [];
+  const r = new stream.PassThrough();
+  for (const name of ['pause', 'resume', 'close']) r.on(name, () => events.push(name));
+  if (initial) r[initial]();
+  r.destroy();
+  assert.equal(r.pause(), r);
+  events.push(r.readableFlowing, r.isPaused());
+  assert.equal(r.resume(), r);
+  events.push(r.readableFlowing, r.isPaused());
+  await tick();
+  return events;
+}
+
+async function checkReadableTargets(filename) {
   const factory = compileStream(fs.readFileSync(filename, 'utf8'), filename);
   const initialize = major => factory(require('node:events').EventEmitter,
     require('node:string_decoder'), process.nextTick, AbortSignal, major);
@@ -48,6 +62,22 @@ function checkChunkTargets(filename) {
     assert.deepEqual(r.read(3), Buffer.from('abc'));
     assert.deepEqual(r.read(), Buffer.from('d'));
     r.destroy();
+
+    // Node 26.1 stopped changing flow on destroyed streams. An already
+    // scheduled resume still runs in its original position before close.
+    const expected = major === 26 ? [
+      [null, false, null, false, 'close'],
+      [true, false, true, false, 'resume', 'close'],
+      ['pause', false, true, false, true, 'close'],
+    ] : [
+      ['pause', false, true, true, false, 'close', 'resume'],
+      ['pause', false, true, true, false, 'resume', 'close'],
+      ['pause', false, true, true, false, 'close', 'resume'],
+    ];
+    for (const [i, initial] of [null, 'resume', 'pause'].entries()) {
+      assert.deepEqual(await destroyedFlowTrace(stream, initial), expected[i],
+        `destroyed flow, node${major}, initial=${initial}`);
+    }
   }
 }
 const tick = () => new Promise(resolve => setImmediate(resolve));
@@ -473,7 +503,7 @@ function checkBufferLimitIsolation(filename) {
 
 async function sourceTests(filename) {
   const bufferLimits = checkBufferLimitIsolation(filename);
-  checkChunkTargets(filename);
+  await checkReadableTargets(filename);
   await checkReadableTicks(filename);
   const stream = loadStream(filename);
   const queue = checkQueue(stream);

@@ -6,9 +6,9 @@
   // process.nextTick queue (placeholders the lowering rewrite resolves).
   const EventEmitter = __franken_stream_events;
   const StringDecoder = __franken_stream_string_decoder.StringDecoder;
-  // The same compiled factory can run under different recorded Node
-  // targets. Capture the setting when this realm initializes the module.
-  const preserveReadableChunks = __franken_stream_preserve_chunks();
+  // NodeBuiltinTarget::preserve_readable_chunks selects exactly Node26.
+  // Capture this realm's target once, independently of the installed host.
+  const node26Streams = __franken_stream_preserve_chunks();
   // The intrinsic queues a handler and its arguments. Keep user callbacks
   // as arguments so ordinary JS call semantics apply when the job runs.
   function deliverError(callback, error) { callback(error); }
@@ -814,7 +814,7 @@
     if (n <= 0 || (state.length === 0 && state.ended)) return 0;
     if (state.objectMode) return 1;
     if (Number.isNaN(n)) {
-      if (state.length && (state.flowing || (preserveReadableChunks && !state.decoder))) {
+      if (state.length && (state.flowing || (node26Streams && !state.decoder))) {
         return state.buffer.first().length;
       }
       return state.length;
@@ -1167,6 +1167,9 @@
   }
   Readable.prototype.resume = function () {
     const state = this._readableState;
+    // Since Node 26.1 a destroyed stream ignores new flow requests.
+    // Do not suppress a resumeNT that was queued before destroy().
+    if (node26Streams && state.destroyed) return this;
     if (!state.flowing) {
       state.flowing = !state.readableListening;
       if (!state.resumeScheduled) {
@@ -1186,6 +1189,7 @@
   }
   Readable.prototype.pause = function () {
     const state = this._readableState;
+    if (node26Streams && state.destroyed) return this;
     if (state.flowing !== false) {
       state.flowing = false;
       this.emit('pause');

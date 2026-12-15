@@ -9561,6 +9561,39 @@ mod tests {
         }
 
         #[test]
+        fn staged_checkpoint_preserves_evidence_and_rejects_inconsistent_totals() {
+            let (signer, registry, anchor) = fixture();
+            let live = state();
+            let mut staged = live.stage_checkpoint_update();
+            let packet = evidence();
+            staged
+                .process_evidence(
+                    &packet,
+                    &signer.sign_detached_message_v2(&packet).unwrap(),
+                    &registry,
+                    &anchor,
+                )
+                .unwrap();
+            assert_eq!(live.state().evidence.evidence_count("ext"), 0);
+
+            let restore = |snapshot| {
+                AuthenticatedFleetProtocolStateV2::restore_checkpoint_snapshot(
+                    snapshot,
+                    test_fleet_authority_id(),
+                    &NodeId::new("local"),
+                    &GossipConfig::default(),
+                )
+            };
+            let restored = restore(staged.recovery_snapshot()).unwrap();
+            assert_eq!(restored.state().evidence.posterior_delta("ext"), 125_000);
+            assert_eq!(snapshot(&restored), snapshot(&staged));
+
+            let mut corrupt = staged.recovery_snapshot();
+            *corrupt.exact_evidence_totals.get_mut("ext").unwrap() += 1;
+            assert!(restore(corrupt).unwrap_err().contains("exact totals"));
+        }
+
+        #[test]
         fn recovery_growth_bounds_cover_actual_escaped_admission() {
             let node_text = format!("n{}", "\u{0001}".repeat(255));
             let signer = v2_test_signer(&node_text, 1, 91);

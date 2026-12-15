@@ -143,6 +143,88 @@ mod host_effect_authority_tests {
 }
 
 #[cfg(test)]
+mod virtual_prototype_lookup_tests {
+    fn eval(source: &str) -> String {
+        crate::HybridRouter::default()
+            .eval(source)
+            .expect("prototype lookup must complete")
+            .value
+    }
+
+    #[test]
+    fn array_methods_follow_detached_and_restored_links() {
+        let source = r#"
+const a = [1];
+const typed = new Uint8Array(1);
+const ordinary = Object.create(Array.prototype);
+const inspect = x => ["map" in x, typeof x.map, x.missing === undefined,
+  Symbol.iterator in x, typeof x[Symbol.iterator], typeof x.constructor].join(":");
+const initial = [inspect(a), inspect(typed), inspect(ordinary)].join("|");
+Object.setPrototypeOf(a, null);
+Object.setPrototypeOf(typed, null);
+Object.setPrototypeOf(ordinary, { map: undefined });
+const changed = [inspect(a), inspect(typed), inspect(ordinary)].join("|");
+Object.setPrototypeOf(a, Array.prototype);
+Object.setPrototypeOf(typed, Uint8Array.prototype);
+[initial, changed, inspect(a), inspect(typed)].join("|");
+"#;
+        assert_eq!(
+            eval(source),
+            "true:function:true:true:function:function|true:function:true:true:function:function|\
+             true:function:true:true:function:function|false:undefined:true:false:undefined:undefined|\
+             false:undefined:true:false:undefined:undefined|true:undefined:true:false:undefined:function|\
+             true:function:true:true:function:function|true:function:true:true:function:function"
+        );
+    }
+
+    #[test]
+    fn implicit_array_owner_precedes_object_prototype_before_materialization() {
+        let source = r#"
+const proto = [];
+const child = Object.create(proto);
+const read = () => [
+  "push" in child, typeof child.push, typeof child[Symbol.iterator],
+  child.constructor === Array, "absent" in child, child.absent === undefined
+].join(":");
+Object.prototype.push = 42;
+const lazy = read();
+const materialized = Array.prototype;
+const linked = read();
+const deleted = delete materialized.push;
+const shadow = child.push;
+delete Object.prototype.push;
+const missing = read();
+[lazy, linked, deleted, shadow, missing].join("|");
+"#;
+        assert_eq!(
+            eval(source),
+            "true:function:function:true:false:true|true:function:function:true:false:true|\
+             true|42|false:undefined:function:true:false:true"
+        );
+    }
+
+    #[test]
+    fn inherited_virtual_methods_and_misses_cross_proxy_boundary_once() {
+        let source = r#"
+const target = Object.create(Map.prototype);
+const seen = [];
+const handler = {
+  has(t,k) { seen.push("has:" + k); return Reflect.has(t,k); },
+  get(t,k,r) { seen.push("get:" + k); return Reflect.get(t,k,r); }
+};
+const leaf = Object.create(new Proxy(target, handler));
+const first = ["get" in leaf, typeof leaf.get, "other" in leaf, typeof leaf.other];
+Object.defineProperty(target, "get", {value: undefined, configurable: true});
+[first.join(":"), "get" in leaf, typeof leaf.get, seen.join(",")].join("|");
+"#;
+        assert_eq!(
+            eval(source),
+            "true:function:false:undefined|true|undefined|has:get,get:get,has:other,get:other,has:get,get:get"
+        );
+    }
+}
+
+#[cfg(test)]
 mod dynamic_value_label_tests {
     use super::*;
 

@@ -6807,33 +6807,34 @@ impl InterpreterCore {
         Ok(false)
     }
 
-    /// Whether `key` names a builtin method this engine supplies virtually
-    /// (not as an own property of the shared prototype objects) somewhere on
-    /// `object_id`'s chain, so `'push' in []` and `'hasOwnProperty' in {}`
-    /// agree with the [[Get]] fallbacks (bd-9vouw.34).
-    /// Whether `object_id` inherits the Array.prototype builtins through an
-    /// array further up its chain (`F.prototype = [...]`,
-    /// `Object.create([])`): an array whose own link is the default one
-    /// reaches %Array.prototype%, which is not allocated until a program
-    /// names it (with it allocated, the canonical-prototype walk serves the
-    /// methods). The root itself is the caller's `is_array` check.
-    pub(super) fn chain_inherits_array_prototype(&self, object_id: ObjectId) -> bool {
-        let array_prototype = self.builtin_prototypes.get("Array").copied();
-        let mut current = self.observable_prototype_of(object_id);
-        for _ in 0..MAX_PROTOTYPE_CHAIN_DEPTH {
-            let Some(id) = current else {
-                return false;
-            };
-            let Some(object) = self.heap.get(id.0 as usize) else {
-                return false;
-            };
-            if object.is_array {
-                return !object.is_null_prototype
-                    && (object.prototype.is_none() || object.prototype == array_prototype);
-            }
-            current = self.observable_prototype_link(object, id);
+    /// Before %Array.prototype% is allocated its virtual members belong
+    /// between the array and %Object.prototype%, even for Object.create([]).
+    /// Once allocated, the ordinary walk visits the actual owner, including
+    /// any replacements or deletions. An explicit link always takes priority.
+    fn implicit_array_prototype_value(
+        &self,
+        object: &HeapObject,
+        key: &RuntimePropertyKey,
+    ) -> Option<Value> {
+        if !object.is_array
+            || object.is_null_prototype
+            || object.prototype.is_some()
+            || self.builtin_prototypes.contains_key("Array")
+        {
+            return None;
         }
-        false
+        match key {
+            RuntimePropertyKey::String(name) => match name.as_str()? {
+                "constructor" => Some(Value::BuiltinFunction(
+                    BuiltinFunction::standard_constructor("Array"),
+                )),
+                method => Self::array_prototype_method(method).map(Value::BuiltinFunction),
+            },
+            RuntimePropertyKey::Symbol(symbol) if *symbol == WellKnownSymbol::Iterator.id() => {
+                Some(Value::BuiltinFunction(BuiltinFunction::array_values()))
+            }
+            RuntimePropertyKey::Symbol(_) => None,
+        }
     }
 
     /// The collection whose `size` accessor a [[Get]] or HasProperty of
@@ -6847,35 +6848,17 @@ impl InterpreterCore {
         })
     }
 
-    pub(super) fn chain_has_virtual_builtin_property(
-        &self,
-        object_id: ObjectId,
-        key: &str,
-    ) -> bool {
+    // The main walk already tested each canonical prototype for the key.
+    // Only implicit collection and Object members remain (bd-9vouw.252).
+    fn chain_has_virtual_builtin_property(&self, object_id: ObjectId, key: &str) -> bool {
         if key == "size"
             && let Some(owner) = self.collection_size_owner(object_id)
             && !self.canonical_virtual_name_deleted(owner, key)
         {
             return true;
         }
-        let root_is_array = self
-            .heap
-            .get(object_id.0 as usize)
-            .is_some_and(|object| object.is_array);
-        if (root_is_array || self.chain_inherits_array_prototype(object_id))
-            && Self::array_prototype_method(key).is_some()
-            && !self.canonical_virtual_name_deleted("Array", key)
-        {
-            return true;
-        }
-        if self
-            .builtin_prototype_method_for_chain(object_id, key)
-            .is_some()
-        {
-            return true;
-        }
-        self.chain_reaches_object_prototype(object_id)
-            && (key == "constructor" || Self::object_prototype_method(key).is_some())
+        (key == "constructor" || Self::object_prototype_method(key).is_some())
+            && self.chain_reaches_object_prototype(object_id)
             && !self.canonical_virtual_name_deleted("Object", key)
     }
 
@@ -6985,15 +6968,10 @@ impl InterpreterCore {
                     return Ok(value);
                 }
             }
-            let (property_value, next_prototype) = {
-                let Some(object) = self.heap.get(id.0 as usize) else {
-                    return Err(InterpreterError::ObjectNotFound { id: id.0 });
-                };
-                (
-                    object.own_runtime_property_value(key),
-                    self.observable_prototype_link(object, id),
-                )
+            let Some(object) = self.heap.get(id.0 as usize) else {
+                return Err(InterpreterError::ObjectNotFound { id: id.0 });
             };
+            let property_value = object.own_runtime_property_value(key);
             if property_value.is_none()
                 && let Some(name) = key.string()
                 && self.pending_namespace_export(id, name)
@@ -7041,115 +7019,30 @@ impl InterpreterCore {
                 self.capture_property_resolution_found(key, id, depth);
                 return self.legacy_regexp_static_value(name);
             }
-            let skip_inherited_buffer_fallback = self.builtin_prototypes.get("Buffer") == Some(&id)
-                && key.as_str().is_some_and(|k| {
-                    k != "constructor" && Self::buffer_prototype_method(k).is_none()
-                });
-            if !skip_inherited_buffer_fallback
-                && let Some(val) = self.canonical_prototype_virtual_property(id, key)
-            {
+            if let Some(val) = self.canonical_prototype_virtual_property(id, key) {
                 self.capture_property_resolution_found(key, id, depth);
                 return Ok(val);
             }
-            if id == object_id
-                && !self.builtin_prototypes.contains_key("Array")
-                && self.heap.get(id.0 as usize).is_some_and(|obj| {
-                    obj.is_array && !obj.is_null_prototype && obj.prototype.is_none()
-                })
-                && !self.canonical_virtual_property_deleted("Array", key)
-            {
-                let implicit_array_val = match key {
-                    RuntimePropertyKey::String(name) => match name.as_str() {
-                        Some("constructor") => Some(Value::BuiltinFunction(
-                            BuiltinFunction::standard_constructor("Array"),
-                        )),
-                        Some(method) => {
-                            Self::array_prototype_method(method).map(Value::BuiltinFunction)
-                        }
-                        None => None,
-                    },
-                    RuntimePropertyKey::Symbol(symbol)
-                        if *symbol == WellKnownSymbol::Iterator.id() =>
-                    {
-                        Some(Value::BuiltinFunction(BuiltinFunction::array_values()))
-                    }
-                    RuntimePropertyKey::Symbol(_) => None,
-                };
-                if let Some(val) = implicit_array_val {
-                    self.capture_property_resolution_found(key, id, depth + 1);
-                    return Ok(val);
-                }
+            if let Some(val) = self.implicit_array_prototype_value(object, key) {
+                self.capture_property_resolution_found(key, id, depth + 1);
+                return Ok(val);
             }
-            current = next_prototype;
+            current = self.observable_prototype_link(object, id);
             depth += 1;
         }
 
-        // URL fields are native accessors over authenticated side-table state.
-        // Consult them only after ordinary own/inherited properties have had a
-        // chance to shadow the accessor, and never trust guest heap metadata as
-        // a brand (bd-8y0gs).
+        // The walk above already checked materialized iterator owners.
+        // URLSearchParams also has an implicit native receiver (bd-9vouw.126).
         if matches!(
             key,
             RuntimePropertyKey::Symbol(symbol)
                 if *symbol == WellKnownSymbol::Iterator.id()
-        ) {
-            let Some(root) = self.heap.get(object_id.0 as usize) else {
-                return Err(InterpreterError::ObjectNotFound { id: object_id.0 });
-            };
-            let root_has_implicit_array_prototype =
-                root.is_array && !root.is_null_prototype && root.prototype.is_none();
-            let root_is_typed_array = root.typed_array.is_some();
-            // A deleted %Array.prototype%[@@iterator] (bd-9vouw.93) leaves
-            // arrays without one, like every prototype's virtual method below.
-            let array_deleted = self.canonical_virtual_property_deleted("Array", key);
-            if root_has_implicit_array_prototype && !array_deleted {
-                return Ok(Value::BuiltinFunction(BuiltinFunction::array_values()));
-            }
-            // %TypedArray%.prototype[@@iterator] is
-            // %TypedArray%.prototype.values (ES2020 22.2.3.32), so a typed
-            // array, Int8Array.prototype and %TypedArray%.prototype give one
-            // function.
-            if (root_is_typed_array
-                || self.chain_reaches_canonical_prototype(object_id, "TypedArray"))
-                && !self.canonical_virtual_property_deleted("TypedArray", key)
-            {
-                return Ok(Value::BuiltinFunction(BuiltinFunction::typed_array_values()));
-            }
-            // %Array.prototype%[@@iterator] is %Array.prototype.values%
-            // (ES2020 22.1.3.31): read from Array.prototype itself or from an
-            // object inheriting from it (`Object.create(Array.prototype)`).
-            if (self.chain_reaches_canonical_prototype(object_id, "Array")
-                || self.chain_inherits_array_prototype(object_id))
-                && !array_deleted
-            {
-                return Ok(Value::BuiltinFunction(BuiltinFunction::array_values()));
-            }
-            // Map.prototype[@@iterator] is Map.prototype.entries, Set's is
-            // Set.prototype.values (ES2020 23.1.3.12, 23.2.3.11) and
-            // String.prototype[@@iterator] the string iterator (21.1.3.29),
-            // read from the prototypes themselves too: only instances and
-            // primitives had them, so `typeof Map.prototype[Symbol.iterator]`
-            // was "undefined".
-            for (prototype, kind) in [
-                ("Map", BuiltinFunctionKind::MapEntries),
-                ("Set", BuiltinFunctionKind::SetValues),
-                ("String", BuiltinFunctionKind::StringIterator),
-            ] {
-                if self.chain_reaches_canonical_prototype(object_id, prototype)
-                    && !self.canonical_virtual_property_deleted(prototype, key)
-                {
-                    return Ok(Value::BuiltinFunction(BuiltinFunction::new_kind(kind)));
-                }
-            }
-            // URLSearchParams.prototype[@@iterator] is its entries (bd-9vouw.126).
-            if (self.url_search_params.contains_key(&object_id)
-                || self.chain_reaches_canonical_prototype(object_id, "URLSearchParams"))
-                && !self.canonical_virtual_property_deleted("URLSearchParams", key)
-            {
-                return Ok(Value::BuiltinFunction(BuiltinFunction::new_kind(
-                    BuiltinFunctionKind::UrlSearchParamsEntries,
-                )));
-            }
+        ) && self.url_search_params.contains_key(&object_id)
+            && !self.canonical_virtual_property_deleted("URLSearchParams", key)
+        {
+            return Ok(Value::BuiltinFunction(BuiltinFunction::new_kind(
+                BuiltinFunctionKind::UrlSearchParamsEntries,
+            )));
         }
         // RegExp.prototype's symbol-keyed methods (ES2020 21.2.5.6-11), once
         // own and inherited properties have had their chance to shadow them.
@@ -7199,18 +7092,16 @@ impl InterpreterCore {
             }
             None => None,
         };
-        let backing_forbids_function_prototype =
-            self.heap.get(object_id.0 as usize).is_some_and(|object| {
-                object.is_null_prototype
-                    || (object.prototype.is_some()
-                        && !self.chain_reaches_canonical_prototype(object_id, "Function"))
-            });
         if receiver.is_callable()
             && authoritative_standard_backing.is_none()
-            && !backing_forbids_function_prototype
             && !matches!(&receiver, Value::BuiltinFunction(builtin)
                 if builtin.kind == BuiltinFunctionKind::FunctionPrototype)
             && let Some(value) = Self::function_prototype_property(key_text)
+            && !self.heap.get(object_id.0 as usize).is_some_and(|object| {
+                object.is_null_prototype
+                    || (object.prototype.is_some()
+                        && !self.chain_reaches_canonical_prototype(object_id, "Function"))
+            })
             && !self.canonical_virtual_property_deleted("Function", key)
         {
             return Ok(value);
@@ -7230,17 +7121,20 @@ impl InterpreterCore {
                 receiver,
             );
         }
+        // URL fields are native accessors over authenticated side-table state.
+        // Ordinary own and inherited properties shadow them (bd-8y0gs).
         if let Some(value) = self.url_object_property_value(object_id, key_text)? {
             return Ok(value);
         }
-        // bd-9vouw.17: `constructor` of the canonical builtin prototypes is
-        // virtual (never an own, enumerable property of the shared
-        // prototypes), so `thrown.constructor === TypeError` and
-        // `[].constructor === Array` hold without changing enumeration.
+        // A pristine %Object.prototype% can still be implicit. The walk
+        // already resolved every materialized constructor at its owner.
         if key_text == "constructor"
-            && let Some(constructor) = self.standard_constructor_for_chain(object_id)
+            && self.chain_reaches_object_prototype(object_id)
+            && !self.canonical_virtual_property_deleted("Object", key)
         {
-            return Ok(constructor);
+            return Ok(Value::BuiltinFunction(
+                BuiltinFunction::standard_constructor("Object"),
+            ));
         }
         // `Error.prototype.toString` for error objects (own/inherited data
         // properties walked above still win, e.g. a user `toString`).
@@ -7253,30 +7147,6 @@ impl InterpreterCore {
             )));
         }
 
-        // Array exotic objects expose their prototype methods (e.g. `push`)
-        // even though we do not allocate a shared `Array.prototype` object.
-        // This is a fallback: own/inherited data properties walked above win,
-        // so a user-assigned `arr.push = ...` still shadows the builtin
-        // (bd-bg9l1.27.9 / DISC-012).
-        let root_is_array = self
-            .heap
-            .get(object_id.0 as usize)
-            .map(|object| object.is_array)
-            .unwrap_or(false);
-        if let Some(builtin) = Self::array_prototype_method(key_text)
-            && (root_is_array || self.chain_inherits_array_prototype(object_id))
-            && !self.canonical_virtual_property_deleted("Array", key)
-        {
-            return Ok(Value::BuiltinFunction(builtin));
-        }
-        // bd-9vouw.17: the canonical `Array.prototype`, `String.prototype`
-        // and `Number.prototype` objects (and objects inheriting from them)
-        // expose the builtin methods as values, so
-        // `Array.prototype.every.call(arrayLike, f)` works.
-        if let Some(method) = self.builtin_prototype_method_for_chain(object_id, key_text) {
-            return Ok(method);
-        }
-
         // Map/Set exotic objects expose their prototype methods via member
         // access (bd-juodx). Like arrays, own/inherited data properties walked
         // above win first — so `m.size` resolves to the `size` data property,
@@ -7285,7 +7155,7 @@ impl InterpreterCore {
         let root_has_writable = self.writable_streams.contains_key(&object_id)
             || self.writable_terminal_states.contains_key(&object_id);
         let root_type_tag = if self.url_search_params.contains_key(&object_id) {
-            Some("URLSearchParams".to_string())
+            Some("URLSearchParams")
         } else if root_has_readable && root_has_writable {
             Some(
                 match self
@@ -7295,28 +7165,22 @@ impl InterpreterCore {
                 {
                     Some(WritableStreamFlavor::Transform) => "Transform",
                     _ => "PassThrough",
-                }
-                .to_string(),
+                },
             )
         } else if root_has_readable {
-            Some("Readable".to_string())
+            Some("Readable")
         } else if root_has_writable {
-            Some("Writable".to_string())
+            Some("Writable")
         } else {
+            // Typed arrays and Buffers always receive a concrete prototype
+            // at allocation. A brand fallback would resurrect deleted
+            // methods or bypass an explicitly replaced prototype.
             self.heap
                 .get(object_id.0 as usize)
-                .and_then(|object| object.brand().map(str::to_string))
+                .filter(|object| object.typed_array.is_none())
+                .and_then(HeapObject::brand)
         };
-        let root_is_buffer = self.heap.get(object_id.0 as usize).is_some_and(|object| {
-            object
-                .typed_array
-                .as_ref()
-                .is_some_and(|view| view.is_buffer)
-        });
-        if root_is_buffer && let Some(builtin) = Self::buffer_prototype_method(key_text) {
-            return Ok(Value::BuiltinFunction(builtin));
-        }
-        if let Some(tag) = root_type_tag.as_deref()
+        if let Some(tag) = root_type_tag
             && (tag != "URLSearchParams" || self.url_search_params.contains_key(&object_id))
             && let Some(builtin) = Self::collection_prototype_method(tag, key_text)
             && !self.canonical_virtual_property_deleted(tag, key)
@@ -7328,8 +7192,8 @@ impl InterpreterCore {
         // Object.prototype: `Object.create(null)` dictionaries have no
         // `toString` / `hasOwnProperty` (a key like "toString" read a builtin
         // function), matching the `in` check's rule.
-        if self.chain_reaches_object_prototype(object_id)
-            && let Some(builtin) = Self::object_prototype_method(key_text)
+        if let Some(builtin) = Self::object_prototype_method(key_text)
+            && self.chain_reaches_object_prototype(object_id)
             && !self.canonical_virtual_property_deleted("Object", key)
         {
             return Ok(Value::BuiltinFunction(builtin));
@@ -11091,31 +10955,19 @@ impl InterpreterCore {
                     || (key.as_str().is_some_and(is_legacy_regexp_static)
                         && self.is_regexp_constructor_backing(id))
                     || self.canonical_prototype_virtual_property(id, key).is_some()
+                    || self.implicit_array_prototype_value(object, key).is_some()
                 {
                     return Ok(true);
                 }
                 current = self.observable_prototype_link(object, id);
                 depth += 1;
             }
-            // The virtual @@iterator of the canonical Array, %TypedArray%,
-            // Map, Set and String prototypes (served by [[Get]]'s fallback)
-            // is found by HasProperty too: `Symbol.iterator in Map.prototype`.
             if matches!(
                 key,
                 RuntimePropertyKey::Symbol(symbol) if *symbol == WellKnownSymbol::Iterator.id()
             ) {
-                let root_has_implicit_iterator =
-                    self.heap.get(object_id.0 as usize).is_some_and(|object| {
-                        object.typed_array.is_some()
-                            || (object.is_array
-                                && !object.is_null_prototype
-                                && object.prototype.is_none())
-                    });
-                return Ok(root_has_implicit_iterator
-                    || self.chain_inherits_array_prototype(object_id)
-                    || ["Array", "TypedArray", "Map", "Set", "String"]
-                        .iter()
-                        .any(|name| self.chain_reaches_canonical_prototype(object_id, name)));
+                return Ok(self.url_search_params.contains_key(&object_id)
+                    && !self.canonical_virtual_property_deleted("URLSearchParams", key));
             }
             return Ok(key
                 .as_str()

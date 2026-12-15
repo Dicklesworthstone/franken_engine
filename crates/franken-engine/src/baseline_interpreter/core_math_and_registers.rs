@@ -15195,13 +15195,9 @@ impl InterpreterCore {
             "TypedArray" => {
                 Self::typed_array_prototype_method("Int8Array", key).map(Value::BuiltinFunction)
             }
-            // Buffer.prototype's own methods (toString, slice, read*, ...)
-            // shadow %TypedArray.prototype%'s; the rest are inherited
-            // (bd-9vouw.104). The chain lookup stops at the first canonical
-            // prototype, so this answers for both.
-            "Buffer" => Self::buffer_prototype_method(key)
-                .map(Value::BuiltinFunction)
-                .or_else(|| Self::canonical_prototype_method("TypedArray", key)),
+            // Buffer.prototype owns its overrides. The ordinary chain
+            // reaches shared methods via Uint8Array.prototype (bd-9vouw.104).
+            "Buffer" => Self::buffer_prototype_method(key).map(Value::BuiltinFunction),
             // The rest of a URL's members are answered by the instance.
             "URL" if matches!(key, "toString" | "toJSON") => {
                 Some(Value::BuiltinFunction(BuiltinFunction {
@@ -15214,53 +15210,6 @@ impl InterpreterCore {
             "Blob" => BuiltinFunction::blob_method(key).map(Value::BuiltinFunction),
             _ => None,
         }
-    }
-
-    /// bd-9vouw.17: a builtin method named `key` on the first canonical
-    /// prototype in `object_id`'s chain that supplies methods virtually.
-    pub(super) fn builtin_prototype_method_for_chain(
-        &self,
-        object_id: ObjectId,
-        key: &str,
-    ) -> Option<Value> {
-        if VIRTUAL_METHOD_PROTOTYPES
-            .iter()
-            .all(|name| Self::canonical_prototype_method(name, key).is_none())
-        {
-            return None;
-        }
-        let mut current = Some(object_id);
-        let mut depth = 0u32;
-        while let Some(id) = current {
-            if depth >= MAX_PROTOTYPE_CHAIN_DEPTH {
-                return None;
-            }
-            let name = self
-                .builtin_prototypes
-                .iter()
-                .find(|(_, prototype)| **prototype == id)
-                .map(|(name, _)| name.as_str());
-            // A method `delete` removed from this prototype (bd-9vouw.93)
-            // is looked up further along the chain.
-            // A prototype without the method passes the lookup on to its own
-            // [[Prototype]], as [[Get]] does: AbortSignal.prototype holds
-            // throwIfAborted, EventTarget.prototype addEventListener
-            // (bd-9vouw.170).
-            if let Some(name) = name
-                && VIRTUAL_METHOD_PROTOTYPES.contains(&name)
-                && !(self.virtual_property_deletions
-                    && self.virtual_own_property_deleted(
-                        id,
-                        &RuntimePropertyKey::String(JsString::from(key)),
-                    ))
-                && let Some(method) = Self::canonical_prototype_method(name, key)
-            {
-                return Some(method);
-            }
-            current = self.observable_prototype_of(id);
-            depth += 1;
-        }
-        None
     }
 
     /// A builtin that the canonical prototype `object_id` itself (not an
@@ -15517,66 +15466,6 @@ impl InterpreterCore {
         self.mutate_heap(|heap| heap[index].insert_deleted_virtual_key(key.clone()));
         self.virtual_property_deletions = true;
         Ok(())
-    }
-
-    /// bd-9vouw.17: virtual, non-enumerable `constructor` of the canonical
-    /// builtin prototypes (and of arrays, which carry no prototype object).
-    pub(super) fn standard_constructor_for_chain(&self, object_id: ObjectId) -> Option<Value> {
-        let constructor = |name: &'static str| {
-            Value::BuiltinFunction(BuiltinFunction::standard_constructor(name))
-        };
-        // A `constructor` deleted from a canonical prototype (bd-9vouw.93)
-        // is skipped: the walk goes on to the next prototype.
-        let constructor_key = RuntimePropertyKey::String(JsString::from("constructor"));
-        if (self.heap.get(object_id.0 as usize)?.is_array
-            || self.chain_inherits_array_prototype(object_id))
-            && !self.canonical_virtual_property_deleted("Array", &constructor_key)
-        {
-            return Some(constructor("Array"));
-        }
-        let mut current = Some(object_id);
-        let mut depth = 0u32;
-        while let Some(id) = current {
-            if depth >= MAX_PROTOTYPE_CHAIN_DEPTH {
-                break;
-            }
-            let canonical = self
-                .builtin_prototypes
-                .iter()
-                .find(|(_, prototype)| **prototype == id)
-                .map(|(name, _)| name.as_str())
-                .filter(|_| !self.virtual_own_property_deleted(id, &constructor_key));
-            // %Promise.prototype%.constructor is %Promise% and
-            // %Date.prototype%.constructor is %Date%, materialized
-            // constructors rather than standard constructor builtins.
-            if let Some(name @ ("Promise" | "Date")) = canonical {
-                return self.materialized_intrinsic_constructor(name);
-            }
-            if canonical == Some("Function") {
-                return Some(Value::BuiltinFunction(
-                    BuiltinFunction::function_constructor(),
-                ));
-            }
-            if canonical == Some(TYPED_ARRAY_INTRINSIC) {
-                return Some(constructor(TYPED_ARRAY_INTRINSIC));
-            }
-            if let Some(name) = canonical.and_then(|name| {
-                STANDARD_CONSTRUCTOR_GLOBALS
-                    .iter()
-                    .copied()
-                    .chain(FUNCTION_KIND_INTRINSICS)
-                    .find(|candidate| *candidate == name)
-            }) {
-                return Some(constructor(name));
-            }
-            current = self.observable_prototype_of(id);
-            depth += 1;
-        }
-        // Every other ordinary chain ends at %Object.prototype%, whose
-        // `constructor` is `Object` (bd-9vouw.34).
-        (self.chain_reaches_object_prototype(object_id)
-            && !self.canonical_virtual_property_deleted("Object", &constructor_key))
-        .then(|| constructor("Object"))
     }
 
     /// Write register `val` to `property_key` on ordinary backing storage,

@@ -292,6 +292,37 @@ fn buffer_buffer_methods_win() {
     );
 }
 
+#[test]
+fn buffer_prototype_lookup_keeps_typed_array_methods_at_their_owner() {
+    let source = r#"
+const b = Buffer.from('hi');
+const p = Buffer.prototype;
+const alias = Object.create(p);
+const typed = Object.getPrototypeOf(Uint8Array.prototype);
+const own = (o,k) => Object.prototype.hasOwnProperty.call(o,k);
+const read = () => [
+  own(p, "map"), Object.getOwnPropertyDescriptor(p, "map") === undefined,
+  "map" in alias, typeof alias.map, "map" in b, typeof b.map,
+  own(p, "readUInt8"), typeof b.readUInt8
+].join(":");
+const initial = read();
+Object.defineProperty(Uint8Array.prototype, "map", {value: 13, configurable: true});
+const shadow = [alias.map, b.map].join(":");
+delete Uint8Array.prototype.map;
+const removed = delete typed.map;
+const inherited = read();
+const direct = delete p.readUInt8;
+const after = read();
+[initial, shadow, removed, inherited, direct, after].join("|");
+"#;
+    assert_eq!(
+        eval(source),
+        "false:true:true:function:true:function:true:function|13:13|true|\
+         false:true:false:undefined:false:undefined:true:function|true|\
+         false:true:false:undefined:false:undefined:false:undefined"
+    );
+}
+
 /// The is-buffer package's duck check and instanceof without a typeof guard.
 #[test]
 fn buffer_is_buffer_package_check() {

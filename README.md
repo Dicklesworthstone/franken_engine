@@ -247,14 +247,14 @@ The orchestrated extension path composes capability, security-epoch, evidence, a
 
 | Surface | Count / size (tracked HEAD, verified 2026-12-12) |
 |---|---|
-| Source modules in `crates/franken-engine/src/` | 645 top-level `.rs` files / 631 `pub mod` declarations in `lib.rs` (`baseline_interpreter.rs` alone is ~0.8 MB / 20,460 LoC). The generated companion [`docs/ARCHITECTURE_INVENTORY.md`](./docs/ARCHITECTURE_INVENTORY.md) counts module files recursively (excluding `lib.rs` itself). |
+| Source modules in `crates/franken-engine/src/` | 645 top-level `.rs` files / 631 `pub mod` declarations in `lib.rs` (`baseline_interpreter.rs` alone is ~0.8 MB / 20,533 LoC). The generated companion [`docs/ARCHITECTURE_INVENTORY.md`](./docs/ARCHITECTURE_INVENTORY.md) counts module files recursively (excluding `lib.rs` itself). |
 | Internal operator binaries in `crates/franken-engine/src/bin/` | 74 `.rs` files in total (the 6 binary targets listed above and 68 other operator tools) |
-| Integration tests in `crates/franken-engine/tests/` | 2,299 top-level `.rs` files (41 are RGC gate tests) |
+| Integration tests in `crates/franken-engine/tests/` | 2,301 top-level `.rs` files (41 are RGC gate tests) |
 | Operator gate scripts in `scripts/run_*.sh` | 297 (RGC, parser, and FRX families plus claim/evidence/build plumbing) |
 | Replay wrappers in `scripts/e2e/*_replay.sh` | 187 (some are exact `<gate>_replay.sh` partners to a `run_<gate>.sh`; the rest cover composite or sub-gate replay shapes) |
 | Architecture / contract docs in `docs/` | 739 top-level files (`*.md` + `*.json` contracts) plus `docs/architecture/`, `docs/adr/`, `docs/plans/`, `docs/planning/` (janitor-relocated root reports: `HASHER_AUDIT_FIXED_LAYOUT_MIGRATION.md`, `REVIEW_SUMMARY.md`), `docs/templates/`, `docs/operator-gates/` |
 | Impossible-by-default demos under `examples/` | 13 impossible-by-default *capabilities* across 24 numbered directories (`01_…` through `26_…`, with gaps at `08_…` and `10_…`). The 13 capabilities are the originally-scoped set; the remaining dirs cover live-runtime variants and integration smokes that sit alongside but are not themselves separate capability claims. |
-| Tracked beads in `.beads/issues.jsonl` | ≈5,204 records (open + closed); closed-bead history with reasons is the durable journal (historical session journals are not checked in) |
+| Tracked beads in `.beads/issues.jsonl` | ≈5,209 records (open + closed); closed-bead history with reasons is the durable journal (historical session journals are not checked in) |
 | Cargo fuzz harnesses | 33 across two trees: 17 in top-level `fuzz/fuzz_targets/` + 16 in `crates/franken-engine/fuzz/fuzz_targets/` |
 | Benchmark suites in `benchmarks/` | `macro/`, `micro/`, `runtime_comparison/` |
 
@@ -286,7 +286,7 @@ franken_engine/
 ├── benchmarks/                      # Benchmark inputs and goldens
 ├── artifacts/                       # Timestamped gate output bundles (gitignored)
 ├── legacy_quickjs/, legacy_v8/      # Reference corpora ONLY (never runtime deps)
-└── LICENSE                          # MIT
+└── LICENSE                          # MIT (with OpenAI/Anthropic Rider)
 ```
 
 ---
@@ -3321,6 +3321,122 @@ operation. A hole can expose an inherited value, and an indexed
 accessor can run guest code. Either can require the general property
 algorithm instead.
 
+### What a copy remembers
+
+The right time to take a snapshot depends on what the next line of
+JavaScript can observe. Consider an object spread whose first getter
+edits the source.
+
+```js
+const source = {
+  get first() {
+    delete this.second;
+    this.third = 17;
+    this.fourth = 4;
+    return 3;
+  },
+  second: 2,
+  third: 0
+};
+const copy = {...source};
+console.log(Object.keys(copy).join(","), copy.first, copy.third);
+```
+
+The output is `first,third 3 17`. The interpreter takes the list of
+own keys before reading `first`. It checks each key's current descriptor
+when its turn arrives. The deletion removes `second` from consideration,
+the write to `third` is visible and `fourth` arrived too late to enter
+the list. With `Object.assign`, a setter on the destination can also
+make these edits between reads. Spread defines own data properties on
+the new object and therefore bypasses inherited setters.
+
+A record's **shape** describes the names and slot positions shared by
+objects with the same layout. For an ordinary record whose shape names
+are exactly its own keys in enumeration order, the
+[property copy loop](crates/franken-engine/src/baseline_interpreter/core_compact_and_promises.rs)
+can retain the immutable shape. If a callback adds a field, the receiver
+can transition to another shape while the loop still holds the original
+names. Retaining that reference costs constant extra space for the key
+list. Each value still comes from a live read. A proxy can compute its
+own keys, and a binary view has indices supplied by its backing store.
+Those cases use the general enumeration algorithm.
+
+The interpreter charges the logical size of the saved list for the
+duration of the copy, including the time spent inside callbacks. This
+keeps the guest's memory boundary consistent across storage layouts.
+Even an excluded key in a rest binding consumes a traversal step.
+
+### Views, copies and conversion order
+
+Typed arrays are useful when a program needs both a byte-level view of
+a packet and a set of numbers it can edit independently. The argument
+to the constructor determines which of those operations it performs.
+
+```js
+const packet = new Uint8Array([5, 10, 15, 20]);
+const window = new Uint8Array(packet.buffer, 1, 2);
+const saved = new Uint8Array(window);
+const wider = new Uint16Array(window);
+window[0] = 99;
+console.log(packet[1], saved[0], wider[0], wider.byteLength);
+console.log(window.buffer === packet.buffer, saved.buffer === packet.buffer);
+```
+
+The two lines read `99 10 10 4` and `true false`. In the buffer overload
+the offset counts bytes and the length counts elements. Passing a typed
+array as the source copies its visible elements. Widening two unsigned
+bytes produces two 16-bit integers and requires four bytes in the result.
+
+| Constructor input | What the engine reads | When a write to the source can affect the result |
+|---|---|---|
+| An `ArrayBuffer` and an offset | A range in the existing store | Both views continue to see the same bytes |
+| A typed array | Its internal view bounds and backing storage | Once copying finishes, the stores are independent |
+| An iterable object | The values returned by its iterator | Iteration finishes before element conversion begins |
+| An array-like object with a nullish iterator method | One length and then each indexed property | Converting one element can change the next indexed read |
+
+The [constructor](crates/franken-engine/src/baseline_interpreter/core_math_and_registers.rs)
+checks for a typed array before looking up an iterator method. A copy
+between identical kinds can transfer the byte range directly. This
+preserves signed zero and the payload bits of a floating-point NaN.
+The two BigInt kinds can also transfer the same 64 bits. For example,
+the bit pattern for `-1n` in a `BigInt64Array` represents
+`18446744073709551615n` in a `BigUint64Array`. Crossing between a Number
+kind and a BigInt kind raises a `TypeError`.
+
+For different Number kinds the engine decodes and writes one element
+at a time. Both paths use the
+[backing-store copy routine](crates/franken-engine/src/baseline_interpreter/core_event_loop_and_builtins.rs)
+that also serves `TypedArray.prototype.slice`. A copy of 65,536 bytes
+needs a fresh 65,536-byte payload plus its view and buffer metadata.
+The engine can make that copy without retaining 65,536 boxed values.
+The destination inherits the source's information-flow label even when
+the loop never constructs a JavaScript value for an individual byte.
+
+An ordinary iterable has a different constraint. Its iterator may yield
+objects whose `valueOf` methods run JavaScript. The following example
+shows why the engine sometimes has to retain the whole sequence.
+
+```js
+const events = [];
+const numbers = {
+  *[Symbol.iterator]() {
+    events.push("yield");
+    yield {valueOf() { events.push("convert"); return 6; }};
+    events.push("done");
+  }
+};
+const result = new Uint8Array(numbers);
+console.log(events.join(","), result[0]);
+```
+
+The output is `yield,done,convert 6`. The runtime acquires the iterator
+method once and saves the iterator's `next` method. It accounts for the
+collected values while conversion runs. In contrast, an array-like
+source with no iterator can supply one indexed value at a time. The
+[typed-array memory tests](crates/franken-engine/tests/typed_array_memory_budget.rs)
+exercise conversion order, a replaced iterator method, allocation inside
+callbacks and the memory remaining after an exception.
+
 ### Where information-flow labels live
 
 Each register has a bit in a separate array of 64-bit words. A clear
@@ -5003,4 +5119,4 @@ question is whether a particular signed run reproduces.
 
 ## License
 
-MIT, see [LICENSE](./LICENSE).
+`LicenseRef-MIT-OpenAI-Anthropic-Rider` — MIT License with OpenAI/Anthropic Rider, see [LICENSE](./LICENSE).

@@ -51,6 +51,37 @@ function checkChunkTargets(filename) {
   }
 }
 const tick = () => new Promise(resolve => setImmediate(resolve));
+async function checkReadableTicks(filename) {
+  const factory = compileStream(fs.readFileSync(filename, 'utf8'), filename);
+  for (const objectMode of [false, true]) {
+    const callbacks = new Set();
+    const stream = factory(require('node:events').EventEmitter, require('node:string_decoder'),
+      (callback, ...args) => { callbacks.add(callback); process.nextTick(callback, ...args); });
+    async function trace(io) {
+      const r = new io.Readable({ objectMode, read() {} });
+      const value = objectMode ? {} : Buffer.from('abc');
+      const events = [];
+      for (let i = 0; i < 32; i++) {
+        r.push(value);
+        assert.equal(r.read(), value);
+        if (i === 16) process.nextTick(() => events.push('middle'));
+      }
+      if (io === stream) assert.equal(callbacks.size, 2, 'one refill and one notification callback');
+      process.nextTick(() => events.push('after'));
+      // Listeners attached after the reads can observe every pending job.
+      r.on('readable', () => events.push('readable'));
+      r.push(value);
+      await tick();
+      assert.equal(r.read(), value);
+      r.destroy();
+      await tick();
+      return events;
+    }
+    const expected = await trace(nativeStream);
+    assert.equal(expected.filter(event => event === 'readable').length, 32);
+    assert.deepEqual(await trace(stream), expected);
+  }
+}
 function queueOf(stream) {
   return new stream.Readable({ objectMode: true, read() {} })._readableState.buffer;
 }
@@ -330,6 +361,7 @@ function checkBufferLimitIsolation(filename) {
 async function sourceTests(filename) {
   const bufferLimits = checkBufferLimitIsolation(filename);
   checkChunkTargets(filename);
+  await checkReadableTicks(filename);
   const stream = loadStream(filename);
   const queue = checkQueue(stream);
   const modes = ['object', 'text', 'bytes'];

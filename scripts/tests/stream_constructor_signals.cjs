@@ -27,7 +27,7 @@ function load(dependencies) {
     const signal = AbortSignal.any(sources); signals.push(signal); return signal;
   } };
   const stream = compileStream(source)(dependencies?.events || events,
-    dependencies?.decoder || decoder, callback => process.nextTick(callback), signalType);
+    dependencies?.decoder || decoder, process.nextTick, signalType);
   return { stream, signals };
 }
 const candidate = load().stream;
@@ -414,7 +414,7 @@ for (const kind of adapterKinds) {
         const core=${JSON.stringify(source)},bridge=${JSON.stringify(bridgeSource)};
         const s=${JSON.stringify(role)}==='node'?require('node:stream'):
           new Function('return '+bridge)()(compileStream(core)(
-              require('node:events'),require('node:string_decoder'),f=>process.nextTick(f)),()=>web);
+              require('node:events'),require('node:string_decoder'),process.nextTick),()=>web);
         const c=new AbortController();c.abort('never-owned');let effects=0;
         const r=new web.ReadableStream({cancel(){effects++;}},{highWaterMark:0});
         const w=new web.WritableStream({abort(){effects++;}});

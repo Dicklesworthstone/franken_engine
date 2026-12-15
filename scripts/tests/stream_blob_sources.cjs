@@ -14,7 +14,7 @@ const root = path.join(__dirname, '../../crates/franken-engine/src/lowering_pipe
 function load(webModules = web) {
   const core = fs.readFileSync(process.env.STREAM_SOURCE || path.join(root, 'stream_module.js'), 'utf8');
   const stream = compileStream(core)(require('node:events'), require('node:string_decoder'),
-    callback => process.nextTick(callback));
+    process.nextTick);
   const operators = fs.readFileSync(process.env.STREAM_OPERATORS_SOURCE || path.join(root, 'stream_operators.js'), 'utf8');
   const start = operators.indexOf('  function installDuplexFrom() {');
   const end = operators.indexOf('  // The focused Readable-operator host', start);

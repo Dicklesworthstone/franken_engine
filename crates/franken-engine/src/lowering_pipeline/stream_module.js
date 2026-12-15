@@ -704,13 +704,13 @@
           state.needReadable = false;
           if (!state.emittedReadable) {
             state.emittedReadable = true;
-            nextTick(emitReadableNT, this);
+            __franken_stream_next_tick(emitReadableNT, this);
           }
         }
       }
       if (!state.readingMore && state.constructed) {
         state.readingMore = true;
-        nextTick(maybeReadMoreNT, this, state);
+        __franken_stream_next_tick(maybeReadMoreNT, this, state);
       }
       return !state.ended && (state.length < state.highWaterMark || state.length === 0);
     }
@@ -958,7 +958,9 @@
     state.needReadable = false;
     if (!state.emittedReadable) {
       state.emittedReadable = true;
-      nextTick(emitReadableNT, stream);
+      // The queue forwards arguments. Reuse the handler for each job,
+      // preserving separate notifications and their FIFO positions.
+      __franken_stream_next_tick(emitReadableNT, stream);
     }
   }
   function emitReadableNT(stream) {
@@ -973,7 +975,7 @@
   function maybeReadMore(stream, state) {
     if (!state.readingMore && state.constructed) {
       state.readingMore = true;
-      nextTick(maybeReadMoreNT, stream, state);
+      __franken_stream_next_tick(maybeReadMoreNT, stream, state);
     }
   }
   function maybeReadMoreNT(stream, state) {

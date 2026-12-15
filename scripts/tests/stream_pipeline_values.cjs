@@ -14,7 +14,7 @@ const { compileStream } = require('./stream_buffering.cjs');
 const sources = path.resolve(__dirname, '../../crates/franken-engine/src/lowering_pipeline');
 function load(webOverride) {
   const core = fs.readFileSync(process.env.STREAM_SOURCE || path.join(sources, 'stream_module.js'), 'utf8');
-  const stream = compileStream(core)(events, decoder, cb => process.nextTick(cb));
+  const stream = compileStream(core)(events, decoder, process.nextTick);
   const operators = fs.readFileSync(process.env.PIPELINE_OPERATORS_SOURCE || path.join(sources, 'stream_operators.js'), 'utf8');
   const start = operators.indexOf('  function installDuplexFrom() {');
   assert(start >= 0, 'canonical converter is present');

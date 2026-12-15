@@ -464,7 +464,8 @@ fn m1_fifty_vector_static_runtime_soundness_and_precision_invariant() {
             extension_id: format!("m1-soundness-{}", vec_case.id),
             source: vec_case.source.to_string(),
             source_file: Some(label),
-            capabilities: default_caps.iter().copied().collect(),
+            module_root: None,
+            capabilities: default_caps.iter().map(ToString::to_string).collect(),
             version: "1.0.0".to_string(),
             metadata: Default::default(),
         };

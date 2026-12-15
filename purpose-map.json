@@ -2,6 +2,9 @@
   "purpose": "FrankenEngine runs JavaScript and TypeScript for developers and extension hosts with bounded execution, explicit permissions and independently inspectable results.",
   "scope": "Release CLI checks in scripts/dsr/franken_engine.yaml. Use purpose_gate.py with a fresh report. A passing example alone does not establish fault detection.",
   "maintenance": "The release smoke previously ran a debug binary. Recheck the CLI entry points and effects when commands change. Retire the map and fault report when the release suite stops using this selection.",
+  "accepted": [
+    "scripts/e2e/engine_object_id_versioning_guard_smoke.py: Its local scandir patch forces a permission error only in the object ID scanner process. Neither CLI test module imports or runs that script."
+  ],
   "sources": [
     "README.md, Quick Start, Lifecycle of a frankenctl run, Security Model and Deterministic Replay",
     "docs/plans/PLAN_TO_CREATE_FRANKEN_ENGINE.md",

@@ -13471,9 +13471,12 @@ impl InterpreterCore {
             None
         };
 
+        // Keep the lazy CFG digest across builtin, iterator and exception
+        // handoffs. A nested run loop gets its own immutable module borrow.
+        let flow = core_streams_and_ifc::DispatchControlFlow::new(module);
         loop {
             let result = match self.run_loop_dispatch(
-                module,
+                &flow,
                 compact_tier1,
                 trampoline,
                 &mut checkpoint_guard,
@@ -13606,12 +13609,12 @@ impl InterpreterCore {
     #[inline(never)]
     pub(super) fn run_loop_dispatch(
         &mut self,
-        module: &Ir3Module,
+        flow: &core_streams_and_ifc::DispatchControlFlow<'_>,
         compact_tier1: Option<&CompactTier1Program>,
         trampoline: &[Ir3Instruction],
         checkpoint_guard: &mut Option<CheckpointGuard>,
     ) -> Result<DispatchOutcome, InterpreterError> {
-        let flow = core_streams_and_ifc::DispatchControlFlow::new(module);
+        let module = flow.module();
         loop {
             // Collector safe point (bd-9vouw.57): every live value is in
             // interpreter state here, before this iteration moves anything
@@ -13749,7 +13752,7 @@ impl InterpreterCore {
                         self.charge_dispatch_step(checkpoint_guard)?;
                         self.tier_i_instructions_executed =
                             self.tier_i_instructions_executed.saturating_add(1);
-                        self.execute_compact_tier1_instruction(&flow, cell)?;
+                        self.execute_compact_tier1_instruction(flow, cell)?;
                         if !self.all_register_labels_public
                             || !self.pc_label_stack.is_empty()
                             || self.gc_safe_point_due()
@@ -13803,7 +13806,7 @@ impl InterpreterCore {
                     self.charge_dispatch_step(checkpoint_guard)?;
                     self.tier_i_instructions_executed =
                         self.tier_i_instructions_executed.saturating_add(1);
-                    self.execute_compact_tier1_instruction(&flow, cell)?;
+                    self.execute_compact_tier1_instruction(flow, cell)?;
                     if self.ip != ip_before + 1
                         || !self.pc_label_stack.is_empty()
                         || self.gc_safe_point_due()
@@ -13856,7 +13859,7 @@ impl InterpreterCore {
             if let Some(compact_instruction) = compact_instruction {
                 self.tier_i_instructions_executed =
                     self.tier_i_instructions_executed.saturating_add(1);
-                self.execute_compact_tier1_instruction(&flow, compact_instruction)?;
+                self.execute_compact_tier1_instruction(flow, compact_instruction)?;
                 continue;
             }
             if reentrant_only {
@@ -14002,7 +14005,7 @@ impl InterpreterCore {
                         Self::instruction_with_trampoline(module, trampoline, self.ip),
                         Ok(Ir3Instruction::JumpIfNot { .. })
                     );
-                    self.push_branch_pc_label_if_tainted(&flow, cond)?;
+                    self.push_branch_pc_label_if_tainted(flow, cond)?;
                     let val = self.read_reg(cond)?;
                     if val.is_truthy() ^ invert {
                         let target_ip = target as usize;
@@ -14021,7 +14024,7 @@ impl InterpreterCore {
                     }
                 }
                 Ir3Instruction::JumpIfNullish { cond, target } => {
-                    self.push_branch_pc_label_if_tainted(&flow, cond)?;
+                    self.push_branch_pc_label_if_tainted(flow, cond)?;
                     let val = self.read_reg(cond)?;
                     if val.is_nullish() {
                         let target_ip = target as usize;

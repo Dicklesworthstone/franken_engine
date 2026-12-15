@@ -12,9 +12,14 @@ enum NamespaceSource<'a> {
     Inline,
 }
 
-// One immutable borrow covers the complete dispatch, including its compact
-// instruction blocks. The first non-public condition needs a graph digest.
-// A reentrant dispatch gets a different cell, even at the same source path.
+#[cfg(test)]
+thread_local! {
+    pub(super) static IPDOM_FINGERPRINTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+// One immutable borrow covers every dispatch fragment of a run loop, including
+// compact blocks. Only the first non-public condition needs a graph digest.
+// Nested runs have separate cells even when the source paths match.
 pub(super) struct DispatchControlFlow<'a> {
     module: &'a Ir3Module,
     fingerprint: std::cell::OnceCell<[u8; 32]>,
@@ -8381,6 +8386,9 @@ impl InterpreterCore {
 
     fn ipdom_cfg_fingerprint(module: &Ir3Module) -> [u8; 32] {
         use sha2::{Digest, Sha256};
+
+        #[cfg(test)]
+        IPDOM_FINGERPRINTS.set(IPDOM_FINGERPRINTS.get() + 1);
 
         let mut hasher = Sha256::new();
         hasher.update(b"franken-engine.ipdom-cfg.v1\0");

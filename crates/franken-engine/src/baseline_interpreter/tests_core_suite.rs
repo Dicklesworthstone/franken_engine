@@ -330,6 +330,59 @@ fn compact_tier1_cancellation_density_matches_tier_r_bd_performance_bridge_5_2()
 }
 
 #[test]
+fn implicit_flow_fingerprint_is_lazy_and_shared_across_iterator_resumptions() {
+    use core_streams_and_ifc::IPDOM_FINGERPRINTS;
+
+    // Both iterator instructions hand control back to the driver. Each
+    // subsequent branch must still join the condition until its own merge.
+    let module = test_module(vec![
+        Ir3Instruction::JumpIfNot { cond: 0, target: 2 },
+        Ir3Instruction::LoadInt { dst: 3, value: 11 },
+        Ir3Instruction::ForInInit { src: 1, dst: 2 },
+        Ir3Instruction::JumpIfNot { cond: 0, target: 5 },
+        Ir3Instruction::LoadInt { dst: 4, value: 22 },
+        Ir3Instruction::ForInNext {
+            iterator: 2,
+            value_dst: 5,
+            done_target: 8,
+        },
+        Ir3Instruction::JumpIfNot { cond: 0, target: 8 },
+        Ir3Instruction::LoadInt { dst: 6, value: 33 },
+        Ir3Instruction::LoadInt { dst: 7, value: 44 },
+        Ir3Instruction::Return { value: 7 },
+    ]);
+    let plan = CompactTier1Program::compile(&module).expect("compact branch plan");
+    for program in [None, Some(&plan)] {
+        for (label, digests) in [
+            (Label::Public, 0),
+            (Label::Confidential, 1),
+            (Label::Secret, 1),
+        ] {
+            let mut core = quickjs_test_core();
+            core.write_reg_with_label(0, Value::Bool(true), label.clone())
+                .unwrap();
+            core.write_reg(1, Value::str("a")).unwrap();
+            let before = IPDOM_FINGERPRINTS.get();
+            let result = core
+                .run_loop_labeled_with_compact_tier1(&module, program)
+                .expect("iterator resumes");
+            assert_eq!(IPDOM_FINGERPRINTS.get() - before, digests);
+            assert_eq!(core.instructions_executed, 10);
+            assert_eq!(core.tier_i_instructions_executed > 0, program.is_some());
+            for (reg, expected) in [(3, 11), (4, 22), (6, 33)] {
+                assert_eq!(core.read_reg(reg).unwrap(), Value::Int(expected));
+                assert_eq!(core.get_register_label(reg), Ok(&label));
+            }
+            assert_eq!(core.read_reg(5).unwrap(), Value::str("0"));
+            assert_eq!(core.get_register_label(5), Ok(&Label::Public));
+            assert_eq!(result.value, Value::Int(44));
+            assert_eq!(result.label, Label::Public);
+            assert!(core.pc_label_stack.is_empty());
+        }
+    }
+}
+
+#[test]
 fn compact_dispatch_charges_each_guarded_cell_before_effects() {
     let module = test_module(vec![
         Ir3Instruction::LoadInt { dst: 0, value: 17 },
@@ -374,8 +427,9 @@ fn compact_dispatch_charges_each_guarded_cell_before_effects() {
                     if cancelled {
                         token.cancel();
                     }
+                    let flow = core_streams_and_ifc::DispatchControlFlow::new(&module);
                     let error = core
-                        .run_loop_dispatch(&module, program, &[], &mut guard)
+                        .run_loop_dispatch(&flow, program, &[], &mut guard)
                         .err()
                         .expect("unbounded loop must stop");
                     let mut guard = guard.expect("live checkpoint");

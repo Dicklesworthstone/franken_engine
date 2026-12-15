@@ -1622,22 +1622,50 @@ function nextHook() {
   return component.hooks[index];
 }
 
-function renderComponent(type, props, ref, forwardReference) {
+// React 18 hydration identifies a position by the one-based slots at each
+// fork, with the earliest slot in the low bits. Reserve the width of the
+// whole sibling list, including empty children. Spill complete base-32
+// digits before a new slot would exceed the 30-bit working word.
+function childTree(parent, count, index) {
+  let bits = parent.bits;
+  let width = parent.width;
+  let suffix = parent.suffix;
+  const slotWidth = 32 - Math.clz32(count);
+  if (width + slotWidth > 30) {
+    const spill = width - width % 5;
+    suffix = (bits & ((1 << spill) - 1)).toString(32) + suffix;
+    bits = bits >>> spill;
+    width -= spill;
+  }
+  return { bits: bits | ((index + 1) << width), width: width + slotWidth, suffix: suffix };
+}
+
+export function useId() {
+  const component = renderingComponent();
+  const tree = component.tree;
+  const local = component.idCount++;
+  return ":R" + tree.bits.toString(32) + tree.suffix +
+    (local === 0 ? "" : "H" + local.toString(32)) + ":";
+}
+
+function renderComponent(type, props, tree, ref, forwardReference) {
   const previous = currentComponent;
-  const component = { hooks: [], cursor: 0, rerenders: 0, pending: false };
+  const component = { hooks: [], cursor: 0, rerenders: 0, pending: false, tree: tree, idCount: 0 };
   const context = forwardReference ? ref : maskedLegacyContext(type);
   currentComponent = component;
   try {
     let rendered;
     do {
       component.cursor = 0;
+      component.idCount = 0;
       component.pending = false;
       rendered = type(props, context);
       if (component.pending) {
         component.rerenders += 1;
       }
     } while (component.pending);
-    return rendered;
+    // Only components that used an ID need a distinct slot for their child.
+    return { node: rendered, tree: component.idCount === 0 ? tree : childTree(tree, 1, 0) };
   } finally {
     currentComponent = previous;
   }
@@ -1764,7 +1792,7 @@ function runLegacyClassMount(instance, props, maskedContext) {
   }
 }
 
-function renderClassComponent(type, props, depth, stats) {
+function renderClassComponent(type, props, depth, stats, tree) {
   const previousComponent = currentComponent;
   const previousLegacyContext = legacyContext;
   currentComponent = null;
@@ -1809,7 +1837,7 @@ function renderClassComponent(type, props, depth, stats) {
       }
       legacyContext = Object.assign({}, legacyContext, childContext);
     }
-    return renderNode(rendered, depth + 1, stats);
+    return renderNode(rendered, depth + 1, stats, tree);
   } finally {
     currentComponent = previousComponent;
     legacyContext = previousLegacyContext;
@@ -2509,7 +2537,7 @@ function isSelectedOption(value, selected, children, selectedValue) {
   return "" + selectedValue === stringValue;
 }
 
-function renderNode(node, depth, stats) {
+function renderNode(node, depth, stats, tree) {
   let type;
   let props;
   while (true) {
@@ -2527,7 +2555,7 @@ function renderNode(node, depth, stats) {
         const proto = type.prototype;
         if (proto !== undefined && proto !== null && proto.isReactComponent) {
           if (currentComponent !== null) {
-            return renderClassComponent(type, props, depth, stats);
+            return renderClassComponent(type, props, depth, stats, tree);
           }
           const maskedContext = type.contextTypes === undefined || type.contextTypes === null
             ? emptyContext : maskedLegacyContext(type);
@@ -2570,7 +2598,7 @@ function renderNode(node, depth, stats) {
             }
             legacyContext = Object.assign({}, legacyContext, childContext);
             try {
-              return renderNode(rendered, depth + 1, stats);
+              return renderNode(rendered, depth + 1, stats, tree);
             } finally {
               legacyContext = previousLegacyContext;
             }
@@ -2579,7 +2607,9 @@ function renderNode(node, depth, stats) {
           depth += 1;
           continue;
         }
-        node = renderComponent(type, props);
+        const result = renderComponent(type, props, tree);
+        node = result.node;
+        tree = result.tree;
         depth += 1;
         continue;
       }
@@ -2601,7 +2631,9 @@ function renderNode(node, depth, stats) {
         continue;
       }
       if (wrapper === "forward_ref") {
-        node = renderComponent(type.render, props, node.ref, true);
+        const result = renderComponent(type.render, props, tree, node.ref, true);
+        node = result.node;
+        tree = result.tree;
         depth += 1;
         continue;
       }
@@ -2610,7 +2642,7 @@ function renderNode(node, depth, stats) {
         if (contextType.provider) {
           contextStack.push({ context: contextType.context, value: props.value });
           try {
-            return renderNode(props.children, depth + 1, stats);
+            return renderNode(props.children, depth + 1, stats, tree);
           } finally {
             contextStack.pop();
           }
@@ -2645,7 +2677,7 @@ function renderNode(node, depth, stats) {
       // Rendering captures the array's length, unlike Children.map's live walk.
       const length = node.length;
       for (let i = 0; i < length; i++) {
-        out += renderNode(node[i], depth + 1, stats);
+        out += renderNode(node[i], depth + 1, stats, childTree(tree, length, i));
       }
       return out;
     }
@@ -2663,11 +2695,8 @@ function renderNode(node, depth, stats) {
           }
           children.push(step.value);
         }
-        let out = "";
-        for (let i = 0; i < children.length; i++) {
-          out += renderNode(children[i], depth + 1, stats);
-        }
-        return out;
+        node = children;
+        continue;
       }
     }
     throw new TypeError("Objects are not valid as a React SSR child");
@@ -2824,7 +2853,7 @@ function renderNode(node, depth, stats) {
   stats.selectedValue = childSelectedValue;
   let inner;
   try {
-    inner = renderNode(children, depth + 1, stats);
+    inner = renderNode(children, depth + 1, stats, tree);
   } finally {
     // Nested selects, thrown components and subsequent siblings must never
     // inherit a selection from a completed or failed subtree.
@@ -2870,7 +2899,7 @@ export function __frankenRenderSsrEntry(entryNamespace) {
       throw new TypeError("SSR entry must export a default React element/component or a named render/App function");
     }
     const stats = { elementCount: 0, lastText: false, selectedValue: null };
-    const html = renderNode(target, 0, stats);
+    const html = renderNode(target, 0, stats, { bits: 0, width: 0, suffix: "" });
     return JSON.stringify({
       root_kind: rootKind,
       html: html,
@@ -2899,6 +2928,7 @@ export default {
   memo: memo,
   createContext: createContext,
   useContext: useContext,
+  useId: useId,
   useState: useState,
   useReducer: useReducer,
   useMemo: useMemo,
@@ -2945,6 +2975,7 @@ export const forwardRef = __rt.forwardRef;
 export const memo = __rt.memo;
 export const createContext = __rt.createContext;
 export const useContext = __rt.useContext;
+export const useId = __rt.useId;
 export const useState = __rt.useState;
 export const useReducer = __rt.useReducer;
 export const useMemo = __rt.useMemo;
@@ -6784,6 +6815,71 @@ export function Header(props) {
     }
 
     #[test]
+    fn react_hydration_ids_follow_tree_slots_across_rerenders_and_wrappers() {
+        let (_dir, mut config) = fixture(&[
+            (
+                "entry.js",
+                r#"
+import { createElement as h, useId, useState, memo, forwardRef } from "react";
+import { Field } from "./field.js";
+const Part = memo(forwardRef((props, ref) => h("b", { id: useId() }, h(Field))));
+export default function Form() {
+  const id = useId();
+  const [value, setValue] = useState(0);
+  if (value === 0) setValue(1);
+  return h("div", { id }, h(Field), null, h(Part));
+}
+"#,
+            ),
+            (
+                "field.js",
+                r#"
+import React from "react";
+export function Field() {
+  return React.createElement("i", { id: React.useId() }, React.useId());
+}
+"#,
+            ),
+        ]);
+        for provider in ["react", "react-dom/client"] {
+            config.externals.insert(
+                provider.to_string(),
+                format!("https://example.test/{provider}.mjs"),
+            );
+        }
+        let built = build_react_hydration(&config).expect("multi-file form hydration");
+        assert_eq!(
+            built.ssr.rendered_html,
+            r#"<div id=":R0:"><i id=":R3:">:R3H1:</i><b id=":R7:"><i id=":Rf:">:RfH1:</i></b></div>"#
+        );
+        assert_eq!(built, build_react_hydration(&config).unwrap());
+    }
+
+    #[test]
+    fn react_ssr_ids_keep_deep_slots_and_reset_between_roots() {
+        let (_dir, config) = fixture(&[(
+            "entry.js",
+            r#"
+import { createElement as h, useId } from "react";
+import { __frankenRenderSsrEntry as render } from "react/jsx-runtime";
+function Field() { return h("i", { id: useId() }, useId()); }
+let nested = h(Field);
+for (let i = 0; i < 16; i++) nested = [nested, null];
+export default function Form() {
+  const first = useId();
+  const child = JSON.parse(render({ default: nested })).html;
+  return h("b", { id: first, title: useId(), dangerouslySetInnerHTML: { __html: child } });
+}
+"#,
+        )]);
+        let built = build_react_ssr(&config).expect("nested SSR ID allocation");
+        assert_eq!(
+            built.rendered_html,
+            r#"<b id=":R0:" title=":R0H1:"><i id=":R1alalal:">:R1alalalH1:</i></b>"#
+        );
+    }
+
+    #[test]
     fn react_ssr_hooks_queue_updates_with_current_reducer_and_initialize_once() {
         let (_dir, config) = fixture(&[(
             "entry.jsx",
@@ -7045,6 +7141,10 @@ export default function ExtraHook() {
     #[test]
     fn react_ssr_hooks_reject_calls_outside_components_and_missing_server_snapshots() {
         for source in [
+            r#"
+import { useId } from "react";
+export default useId();
+"#,
             r#"
 import { createElement as h, useState } from "react";
 useState(0);

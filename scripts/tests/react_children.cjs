@@ -190,6 +190,27 @@ function fixtures(React) {
 function renderFixtures(React, render) {
   const h = React.createElement;
   return [
+    { name: 'SSR useId counts positions in lists and restarts on a render-phase update',
+      expected: '<div id=":R0:"><i id=":R3:">:R3H1:</i><b id=":R7:"><i id=":Rf:">:RfH1:</i></b></div>',
+      run() {
+        function Field() { return h('i', { id: React.useId() }, React.useId()); }
+        const Part = React.memo(React.forwardRef((props, ref) => h('b', { id: React.useId() }, h(Field))));
+        function Form() {
+          const id = React.useId();
+          const [value, setValue] = React.useState(0);
+          if (value === 0) setValue(1);
+          return h('div', { id }, h(Field), null, h(Part));
+        }
+        return render(h(Form));
+      } },
+    { name: 'SSR useId retains deep forks, iterable positions and separate roots',
+      expected: ['<i id=":R1alalal:">:R1alalalH1:</i>', '<i id=":R2:">:R2H1:</i>', '<i id=":R0:">:R0H1:</i>'],
+      run() {
+        function Field() { return h('i', { id: React.useId() }, React.useId()); }
+        let nested = h(Field);
+        for (let i = 0; i < 16; i++) nested = [nested, null];
+        return [render(nested), render(new Set([false, h(Field)])), render(h(Field))];
+      } },
     { name: 'SSR renders Set children and components',
       expected: '<main><span>a</span><em>b</em></main>',
       run() {

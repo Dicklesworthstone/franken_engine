@@ -612,12 +612,6 @@ fn resolve_client_source(
         },
     )?;
     let path = confined_file(&target.path, root)?;
-    if is_typescript_declaration_path(&path) {
-        return Err(ReactClientBuildError::new(
-            "FE-REACT-BUILD-FORMAT",
-            "package entry selects a declaration file instead of runtime code",
-        ));
-    }
     Ok((path, target.format))
 }
 
@@ -3508,6 +3502,14 @@ fn source_name(path: &Path, root: &Path) -> BuildResult<String> {
 
 fn confined_file(path: &Path, root: &Path) -> BuildResult<PathBuf> {
     let canonical = confined_input_file(path, root)?;
+    // Check the canonical name before classifying extensions. Declarations
+    // include .d.cts and mixed-case suffixes that are not runtime formats.
+    if is_typescript_declaration_path(&canonical) {
+        return Err(ReactClientBuildError::new(
+            "FE-REACT-BUILD-FORMAT",
+            "module selects a declaration file instead of runtime code",
+        ));
+    }
     let _ = source_language(&canonical)?;
     Ok(canonical)
 }
@@ -3745,9 +3747,10 @@ fn resolve_local_source(referrer: &Path, specifier: &str, root: &Path) -> BuildR
         for extension in alternatives {
             let path = candidate.with_extension(extension);
             if path.is_file() {
-                let canonical = confined_file(&path, root)?;
-                // Declaration modules contain types without runtime values.
+                let canonical = confined_input_file(&path, root)?;
+                // A declaration is not a candidate for an emitted JS path.
                 if !is_typescript_declaration_path(&canonical) {
+                    let _ = source_language(&canonical)?;
                     matches.insert(canonical);
                 }
             }
@@ -5680,6 +5683,8 @@ export const describe = async () => `loaded:${(await import('./lazy.js')).value}
             ("card.tsx", ""),
             ("schema.d.ts", ""),
             ("schema.D.ts", ""),
+            ("schema.d.cts", ""),
+            ("schema.D.MTS", ""),
             ("nested/entry.mts", ""),
             ("logic.mts", ""),
         ]);
@@ -5687,6 +5692,11 @@ export const describe = async () => `loaded:${(await import('./lazy.js')).value}
         let resolve = |entry: &str, specifier: &str| {
             resolve_local_source(&root.join(entry), specifier, &root)
         };
+        for path in ["./schema.d.ts", "./schema.d.cts", "./schema.D.MTS"] {
+            let error = resolve("app.ts", path).unwrap_err();
+            assert_eq!(error.code, "FE-REACT-BUILD-FORMAT");
+            assert!(error.message.contains("declaration file"), "{error}");
+        }
         assert_eq!(
             resolve("app.ts", "./exact.js").unwrap(),
             root.join("exact.js")

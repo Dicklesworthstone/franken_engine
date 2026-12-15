@@ -14,7 +14,7 @@ use frankenengine_engine::baseline_interpreter::{
     InterpreterConfig, InterpreterCore, InterpreterError, Value,
 };
 use frankenengine_engine::capability::RuntimeCapability;
-use frankenengine_engine::flow_lattice::Label;
+use frankenengine_engine::ifc_artifacts::Label;
 use frankenengine_engine::ir_contract::{
     CapabilityTag, Ir0Module, Ir3Instruction, Ir3Module, RegRange,
 };

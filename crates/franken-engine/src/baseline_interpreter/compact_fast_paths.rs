@@ -13512,10 +13512,13 @@ mod tests {
                  for(let i=0;i<80;i++){if(i===37) f.cost=5; s+=f.cost;} s;",
                 289,
             ),
+            // Build the descriptor outside the loop. Creating the getter
+            // inside the branch splits the compact loop into two entries.
             (
                 "function f() {} f.cost=2; let s=0, calls=0;
+                 const desc={get(){calls++;return this===f?5:0;}};
                  for(let i=0;i<80;i++){
-                   if(i===37) Object.defineProperty(f,'cost',{get(){calls++;return this===f?5:0;}});
+                   if(i===37) Object.defineProperty(f,'cost',desc);
                    s+=f.cost;
                  } calls*1000+s;",
                 43289,

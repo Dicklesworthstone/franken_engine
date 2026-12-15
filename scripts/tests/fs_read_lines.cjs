@@ -9,15 +9,15 @@ const os = require('node:os');
 const events = require('node:events');
 const decoder = require('node:string_decoder');
 const { test } = require('node:test');
+const { compileStream } = require('./stream_buffering.cjs');
 const base = path.join(__dirname, '../../crates/franken-engine/src/lowering_pipeline');
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
 function createHarness(options = {}) {
   const effects = [], live = new Set(), loads = [];
   const readSource = name => fs.readFileSync(path.join(base, name), 'utf8');
-  const streams = new Function('__franken_stream_events', '__franken_stream_string_decoder',
-    '__franken_stream_next_tick', 'return ' + readSource('stream_module.js'))(
-      events, decoder, callback => process.nextTick(callback));
+  const streams = compileStream(readSource('stream_module.js'))(
+    events, decoder, callback => process.nextTick(callback));
   const readline = new Function('__franken_readline_events', '__franken_readline_decoder',
     'return ' + readSource('readline_module.js'))(events, decoder);
   const native = Object.fromEntries(['openSync', 'closeSync', 'readSync', 'writeSync', 'fsyncSync',

@@ -9,6 +9,7 @@ const path = require('node:path');
 const events = require('node:events');
 const decoder = require('node:string_decoder');
 const node = require('node:stream');
+const { compileStream } = require('./stream_buffering.cjs');
 const source = fs.readFileSync(process.env.STREAM_SOURCE || path.join(__dirname,
   '../../crates/franken-engine/src/lowering_pipeline/stream_module.js'), 'utf8');
 function load(dependencies) {
@@ -16,10 +17,8 @@ function load(dependencies) {
   const signalType = { prototype: AbortSignal.prototype, any(sources) {
     const signal = AbortSignal.any(sources); signals.push(signal); return signal;
   } };
-  const stream = new Function('__franken_stream_events', '__franken_stream_string_decoder',
-    '__franken_stream_next_tick', 'AbortSignal', 'return ' + source)(
-      dependencies?.events || events, dependencies?.decoder || decoder,
-      callback => process.nextTick(callback), signalType);
+  const stream = compileStream(source)(dependencies?.events || events,
+    dependencies?.decoder || decoder, callback => process.nextTick(callback), signalType);
   return { stream, signals };
 }
 const candidate = load().stream;
@@ -391,10 +390,10 @@ for (const kind of adapterKinds) {
     for (const role of ['candidate', 'node']) {
       const code = `
         const assert=require('node:assert/strict'),web=require('node:stream/web');
+        const {compileStream}=require(${JSON.stringify(require.resolve('./stream_buffering.cjs'))});
         const core=${JSON.stringify(source)},bridge=${JSON.stringify(bridgeSource)};
         const s=${JSON.stringify(role)}==='node'?require('node:stream'):
-          new Function('return '+bridge)()(new Function('__franken_stream_events',
-            '__franken_stream_string_decoder','__franken_stream_next_tick','return '+core)(
+          new Function('return '+bridge)()(compileStream(core)(
               require('node:events'),require('node:string_decoder'),f=>process.nextTick(f)),()=>web);
         const c=new AbortController();c.abort('never-owned');let effects=0;
         const r=new web.ReadableStream({cancel(){effects++;}},{highWaterMark:0});

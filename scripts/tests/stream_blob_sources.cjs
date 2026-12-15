@@ -9,11 +9,11 @@ const { test } = require('node:test');
 const reference = require('node:stream');
 const web = require('node:stream/web');
 const { Blob, File } = require('node:buffer');
+const { compileStream } = require('./stream_buffering.cjs');
 const root = path.join(__dirname, '../../crates/franken-engine/src/lowering_pipeline');
 function load(webModules = web) {
   const core = fs.readFileSync(process.env.STREAM_SOURCE || path.join(root, 'stream_module.js'), 'utf8');
-  const stream = new Function('__franken_stream_events', '__franken_stream_string_decoder',
-    '__franken_stream_next_tick', 'return ' + core)(require('node:events'), require('node:string_decoder'),
+  const stream = compileStream(core)(require('node:events'), require('node:string_decoder'),
     callback => process.nextTick(callback));
   const operators = fs.readFileSync(process.env.STREAM_OPERATORS_SOURCE || path.join(root, 'stream_operators.js'), 'utf8');
   const start = operators.indexOf('  function installDuplexFrom() {');

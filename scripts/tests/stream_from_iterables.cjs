@@ -9,12 +9,11 @@ const events = require('node:events');
 const decoder = require('node:string_decoder');
 const reference = require('node:stream');
 const { createHook } = require('node:async_hooks');
+const { compileStream } = require('./stream_buffering.cjs');
 const sourcePath = process.env.STREAM_SOURCE || path.join(__dirname,
   '../../crates/franken-engine/src/lowering_pipeline/stream_module.js');
 function load(file = sourcePath) {
-  return Function('__franken_stream_events', '__franken_stream_string_decoder',
-    '__franken_stream_next_tick', 'return ' + fs.readFileSync(file, 'utf8'))(
-      events, decoder, process.nextTick);
+  return compileStream(fs.readFileSync(file, 'utf8'), file)(events, decoder, process.nextTick);
 }
 const candidate = load();
 const tick = () => new Promise(resolve => setImmediate(resolve));
@@ -243,6 +242,7 @@ test('one early promised value does not allocate one Promise per later plain rec
   const script = `
     const assert=require('node:assert/strict'),fs=require('node:fs');
     const events=require('node:events'),decoder=require('node:string_decoder');
+    const {compileStream}=require(${JSON.stringify(require.resolve('./stream_buffering.cjs'))});
     const reference=require('node:stream'),{createHook}=require('node:async_hooks');
     const sourcePath=${JSON.stringify(sourcePath)};
     ${load.toString()}

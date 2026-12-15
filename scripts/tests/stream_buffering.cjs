@@ -10,14 +10,45 @@ const nativeStream = require('node:stream');
 
 const defaultSource = path.resolve(__dirname,
   '../../crates/franken-engine/src/lowering_pipeline/stream_module.js');
-function loadStream(filename) {
-  const source = fs.readFileSync(filename, 'utf8');
+const hostMajor = Number(process.versions.node.split('.')[0]);
+
+// Keep the production factory's host inputs together. The same compiled
+// function can initialize separate realms with different Node targets.
+function compileStream(source, filename = defaultSource) {
   const factory = vm.runInThisContext(
     '(function (__franken_stream_events, __franken_stream_string_decoder, ' +
-    '__franken_stream_next_tick) { return ' + source + '; })',
+    '__franken_stream_next_tick, __franken_stream_preserve_chunks, AbortSignal) { return ' +
+    source + '; })',
     { filename });
-  return factory(require('node:events').EventEmitter,
-    require('node:string_decoder'), process.nextTick.bind(process));
+  return (events, decoder, nextTick, signal = globalThis.AbortSignal, major = hostMajor) =>
+    factory(events, decoder, nextTick, () => major >= 26, signal);
+}
+function loadStream(filename = defaultSource) {
+  return compileStream(fs.readFileSync(filename, 'utf8'), filename)(
+    require('node:events').EventEmitter, require('node:string_decoder'), process.nextTick.bind(process));
+}
+function checkChunkTargets(filename) {
+  const factory = compileStream(fs.readFileSync(filename, 'utf8'), filename);
+  const initialize = major => factory(require('node:events').EventEmitter,
+    require('node:string_decoder'), process.nextTick, AbortSignal, major);
+  const realms = [22, 26, 24].map(major => [major, initialize(major)]);
+  for (const [major, stream] of realms) {
+    const r = new stream.Readable({ read() {} });
+    const first = Buffer.from('ab'), second = Buffer.from('cd');
+    r.push(first); r.push(second);
+    if (major === 26) {
+      assert.equal(r.read(), first);
+      assert.equal(r.readableLength, 2);
+      assert.equal(r.read(), second);
+    } else {
+      assert.deepEqual(r.read(), Buffer.from('abcd'));
+    }
+    assert.equal(r.readableLength, 0);
+    r.push(first); r.push(second);
+    assert.deepEqual(r.read(3), Buffer.from('abc'));
+    assert.deepEqual(r.read(), Buffer.from('d'));
+    r.destroy();
+  }
 }
 const tick = () => new Promise(resolve => setImmediate(resolve));
 function queueOf(stream) {
@@ -139,8 +170,13 @@ function readableProbe(stream, mode) {
         const result = readable.read(n);
         actual.push(text ? result : result.toString('hex'));
         expected.push(text ? joined.slice(0, n) : joined.subarray(0, n).toString('hex'));
-        reference.length = 0;
-        if (joined.length > n) reference.push(joined.slice(n));
+        // A sized read can split the front chunk but leaves later chunk
+        // boundaries intact for the next unsized byte read.
+        let consumed = n;
+        while (reference.length && consumed >= reference[0].length) {
+          consumed -= reference.shift().length;
+        }
+        if (consumed) reference[0] = reference[0].slice(consumed);
       }
     }
   }
@@ -149,6 +185,11 @@ function readableProbe(stream, mode) {
     while (reference.length) {
       const result = readable.read(); assert.equal(result, reference[0]);
       actual.push(result.i); expected.push(reference.shift().i);
+    }
+  } else if (!text && hostMajor >= 26) {
+    for (const chunk of reference) {
+      actual.push(readable.read().toString('hex'));
+      expected.push(chunk.toString('hex'));
     }
   } else {
     const result = readable.read();
@@ -288,6 +329,7 @@ function checkBufferLimitIsolation(filename) {
 
 async function sourceTests(filename) {
   const bufferLimits = checkBufferLimitIsolation(filename);
+  checkChunkTargets(filename);
   const stream = loadStream(filename);
   const queue = checkQueue(stream);
   const modes = ['object', 'text', 'bytes'];
@@ -311,4 +353,4 @@ if (require.main === module) {
       scope: 'engine-owned JavaScript under Node; not the Rust engine', ...result }, null, 2)))
     .catch(error => { console.error(error); process.exitCode = 1; });
 }
-module.exports = { loadStream, tick, checkQueue, readableProbe, sourceTests, writableProbe, defaultSource };
+module.exports = { compileStream, loadStream, tick, checkQueue, readableProbe, sourceTests, writableProbe, defaultSource };

@@ -10,6 +10,7 @@ const { test } = require('node:test');
 const events = require('node:events');
 const decoder = require('node:string_decoder');
 const native = require('node:stream');
+const { compileStream } = require('./stream_buffering.cjs');
 const root = path.resolve(__dirname, '../..');
 const fixture = fs.readFileSync(path.join(root,
   'crates/franken-engine/tests/fixtures/stream_mixed_routes.js'), 'utf8');
@@ -17,9 +18,7 @@ const asyncFixture = fs.readFileSync(path.join(root,
   'crates/franken-engine/tests/fixtures/stream_cjs_async_sources.js'), 'utf8');
 const source = fs.readFileSync(process.env.STREAM_SOURCE || path.join(root,
   'crates/franken-engine/src/lowering_pipeline/stream_module.js'), 'utf8');
-const factory = vm.runInThisContext(
-  '(function(__franken_stream_events, __franken_stream_string_decoder, ' +
-  '__franken_stream_next_tick) { return ' + source + '; })');
+const factory = compileStream(source);
 
 function run(module, sourceText) {
   return new Promise((resolve, reject) => {

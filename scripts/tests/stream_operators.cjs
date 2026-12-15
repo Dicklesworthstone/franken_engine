@@ -16,8 +16,8 @@ const install = vm.runInThisContext(fs.readFileSync(path.join(root, 'stream_oper
   { filename: 'stream_operators.js' });
 let base = native;
 if (process.argv.includes('--engine-shim')) {
-  const factory = vm.runInThisContext('(function(__franken_stream_events, __franken_stream_string_decoder, __franken_stream_next_tick) { return ' +
-    fs.readFileSync(path.join(root, 'stream_module.js'), 'utf8') + '; })', { filename: 'stream_module.js' });
+  const { compileStream } = require('./stream_buffering.cjs');
+  const factory = compileStream(fs.readFileSync(path.join(root, 'stream_module.js'), 'utf8'));
   base = factory(events.EventEmitter, decoder, process.nextTick);
 } else if (!process.argv.includes('--reference-host')) {
   throw new Error('Select --reference-host or --engine-shim; never silently substitute Node for the engine');

@@ -191,7 +191,9 @@ impl InterpreterCore {
         object: ObjectId,
         key: &RuntimePropertyKey,
     ) -> Option<BuiltinFunction> {
-        if self.virtual_own_property_deleted(object, key) {
+        if !self.builtin_prototype_ids.may_contain(object)
+            || self.virtual_own_property_deleted(object, key)
+        {
             return None;
         }
         let RuntimePropertyKey::String(key) = key else {
@@ -214,7 +216,8 @@ impl InterpreterCore {
         object: ObjectId,
         key: &RuntimePropertyKey,
     ) -> Result<Option<Value>, InterpreterError> {
-        if self.virtual_own_property_deleted(object, key)
+        if !self.builtin_prototype_ids.may_contain(object)
+            || self.virtual_own_property_deleted(object, key)
             || self
                 .heap
                 .get(object.0 as usize)

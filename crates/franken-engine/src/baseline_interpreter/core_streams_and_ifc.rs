@@ -6991,13 +6991,23 @@ impl InterpreterCore {
                 .value
                 .set_slot_shape_id(id.0 as usize, shape_ic::SHAPE_ID_UNVERIFIED);
         }
+        // If a registry edit unwinds, even newly inserted ids must take
+        // the exact path until the next completed edit.
+        self.builtin_prototype_ids = BuiltinPrototypeFilter([u64::MAX; 4]);
         let result = f(&mut self.builtin_prototypes.value);
+        self.reindex_builtin_prototypes();
+        result
+    }
+
+    fn reindex_builtin_prototypes(&mut self) {
+        let mut ids = BuiltinPrototypeFilter::default();
         for &id in self.builtin_prototypes.value.values() {
+            ids.insert(id);
             self.heap
                 .value
                 .set_slot_shape_id(id.0 as usize, shape_ic::SHAPE_ID_UNVERIFIED);
         }
-        result
+        self.builtin_prototype_ids = ids;
     }
 
     pub(super) fn mutate_symbol_state<R>(
@@ -7251,6 +7261,7 @@ impl InterpreterCore {
             self.builtin_function_backings = true;
             self.virtual_property_deletions = true;
             self.builtin_prototypes.value = builtin_prototypes;
+            self.reindex_builtin_prototypes();
             self.symbol_state.value = symbol_state;
             self.weakmap_storage = weakmap_storage;
             self.object_mutation_labels = weak_collection_labels;

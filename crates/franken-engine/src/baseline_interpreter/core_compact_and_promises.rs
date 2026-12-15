@@ -10364,10 +10364,7 @@ impl InterpreterCore {
         let receiver = self.heap.get(object_id.0 as usize)?;
         if !ordinary(receiver, object_id)
             || receiver.is_frozen
-            || self
-                .builtin_prototypes
-                .values()
-                .any(|prototype| *prototype == object_id)
+            || self.builtin_prototype_name(object_id).is_some()
         {
             return None;
         }
@@ -11190,12 +11187,7 @@ impl InterpreterCore {
     /// from `Object.getOwnPropertyNames` (Object.prototype listed nothing)
     /// though `hasOwnProperty` answered true.
     pub(super) fn canonical_prototype_virtual_own_keys(&self, object_id: ObjectId) -> Vec<Value> {
-        let Some(name) = self
-            .builtin_prototypes
-            .iter()
-            .find(|(_, prototype)| **prototype == object_id)
-            .map(|(name, _)| name.as_str())
-        else {
+        let Some(name) = self.builtin_prototype_name(object_id) else {
             return Vec::new();
         };
         if name != "Array" {
@@ -11515,10 +11507,7 @@ impl InterpreterCore {
             || self.writable_streams.contains_key(&id)
             || self.writable_terminal_states.contains_key(&id)
             || self.linked_namespace(id).is_some()
-            || self
-                .builtin_prototypes
-                .values()
-                .any(|&prototype| prototype == id)
+            || self.builtin_prototype_name(id).is_some()
         {
             return None;
         }

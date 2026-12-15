@@ -8505,6 +8505,31 @@ impl fmt::Display for Value {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct ObjectId(pub u32);
 
+/// One bit per low byte of a registered builtin id. A clear bit rules out
+/// every virtual method and getter on this object. A set bit still requires
+/// an exact registry lookup, including after id wraparound or rollback.
+/// Fixed size even for a sparse heap with a very high last allocated id.
+#[derive(Default)]
+struct BuiltinPrototypeFilter([u64; 4]);
+
+impl BuiltinPrototypeFilter {
+    fn slot(id: ObjectId) -> (usize, u64) {
+        let bucket = id.0 % 256;
+        ((bucket / 64) as usize, 1u64 << (bucket % 64))
+    }
+
+    fn insert(&mut self, id: ObjectId) {
+        let (word, bit) = Self::slot(id);
+        self.0[word] |= bit;
+    }
+
+    #[inline]
+    fn may_contain(&self, id: ObjectId) -> bool {
+        let (word, bit) = Self::slot(id);
+        self.0[word] & bit != 0
+    }
+}
+
 /// The GC remembered set (bd-28ezw) as one bit per heap index
 /// (bd-9vouw.490): every reference write inserts its object, and the
 /// `BTreeSet` it was searched a tree on each write, about 360 instructions,
@@ -19982,6 +20007,8 @@ pub struct InterpreterCore {
     virtual_property_deletions: bool,
     /// Lazily allocated prototype objects for modeled builtin constructors. SEED-SURFACE.
     builtin_prototypes: SeedTrackedField<BTreeMap<String, ObjectId>>,
+    /// Derived from the current registry on mutation and seed restoration.
+    builtin_prototype_ids: BuiltinPrototypeFilter,
     /// Current seed epoch for lazy materialization.
     seed_epoch: u64,
     /// Pending lazy seeds to materialize on next write.

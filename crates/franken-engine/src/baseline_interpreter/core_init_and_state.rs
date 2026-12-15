@@ -1314,6 +1314,7 @@ impl InterpreterCore {
             builtin_function_backings: false,
             virtual_property_deletions: false,
             builtin_prototypes: SeedTrackedField::new(BTreeMap::new()),
+            builtin_prototype_ids: BuiltinPrototypeFilter::default(),
             seed_epoch: 0,
             pending_lazy_seeds: Vec::new(),
             pending_arguments_object: None,

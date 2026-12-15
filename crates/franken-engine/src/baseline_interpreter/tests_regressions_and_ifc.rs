@@ -227,6 +227,41 @@ Object.setPrototypeOf(p, Object.prototype);
     }
 
     #[test]
+    fn builtin_registry_preserves_shadows_and_deleted_getters_across_allocations() {
+        let source = r#"
+const map = new Map([[1, 23]]);
+const base = Object.create(Map.prototype);
+const proto = Object.create(base);
+const rows = [];
+let plain = 0;
+for (let i=0; i<520; i++) {
+  const x = {value:i};
+  if (!("size" in x) && x.get === undefined &&
+      Object.getOwnPropertyDescriptor(x,"size") === undefined) plain++;
+}
+const read = () => [
+  "size" in proto, typeof proto.get, Symbol.iterator in proto,
+  Object.getOwnPropertyDescriptor(proto,"get") === undefined
+].join(":");
+rows.push(plain, read(), map.get(1));
+Object.defineProperty(base, "get", {value:undefined, configurable:true});
+rows.push(read());
+delete base.get;
+const size = Object.getOwnPropertyDescriptor(Map.prototype, "size");
+delete Map.prototype.size;
+rows.push(read());
+Object.defineProperty(Map.prototype, "size", size);
+rows.push(read(), map.size);
+rows.join("|");
+"#;
+        assert_eq!(
+            eval(source),
+            "520|true:function:true:true|23|true:undefined:true:true|\
+             false:function:true:true|true:function:true:true|1"
+        );
+    }
+
+    #[test]
     fn inherited_virtual_methods_and_misses_cross_proxy_boundary_once() {
         let source = r#"
 const target = Object.create(Map.prototype);
@@ -1413,6 +1448,108 @@ mod lazy_seed_tests {
             }
         });
         assert!(core.seed_epoch > pre_epoch);
+    }
+
+    fn builtin_registry_core() -> InterpreterCore {
+        let mut core = test_core();
+        core.config
+            .granted_capabilities
+            .insert(RuntimeCapability::HeapAllocate);
+        core
+    }
+
+    #[test]
+    fn builtin_registry_restores_virtual_members() -> Result<(), InterpreterError> {
+        let mut core = builtin_registry_core();
+        let original = core.ensure_builtin_prototype("Map")?;
+        let replacement = core.alloc_object_with_prototype(None)?;
+        let size = RuntimePropertyKey::from("size");
+        let get = RuntimePropertyKey::from("get");
+        let iterator = RuntimePropertyKey::Symbol(WellKnownSymbol::Iterator.id());
+        let check = |core: &InterpreterCore, owner, other| {
+            assert!(!core.builtin_prototype_ids.may_contain(other));
+            assert!(core.prototype_getter_at(owner, &size).is_some());
+            assert!(core.prototype_getter_at(other, &size).is_none());
+            for key in [&get, &iterator] {
+                assert!(
+                    core.canonical_prototype_virtual_property(owner, key)
+                        .is_some()
+                );
+                assert!(
+                    core.canonical_prototype_virtual_property(other, key)
+                        .is_none()
+                );
+            }
+        };
+        check(&core, original, replacement);
+        core.sync_estimated_memory_bytes()?;
+        let seed = core.capture_execution_seed()?;
+        core.mutate_builtin_prototypes(|entries| {
+            entries.insert("Map".into(), replacement);
+        });
+        check(&core, replacement, original);
+        core.reset_execution_state_from_seed(&seed)?;
+        check(&core, original, replacement);
+        Ok(())
+    }
+
+    #[test]
+    fn builtin_registry_collision_and_rollback() -> Result<(), InterpreterError> {
+        let mut core = builtin_registry_core();
+        let map = core.ensure_builtin_prototype("Map")?;
+        while core.heap.len() < map.0 as usize + 256 {
+            core.alloc_object_with_prototype(None)?;
+        }
+        let plain = core.alloc_object_with_prototype(None)?;
+        assert!(core.builtin_prototype_ids.may_contain(plain));
+        assert_eq!(core.builtin_prototype_name(plain), None);
+        let size = RuntimePropertyKey::from("size");
+        assert!(core.prototype_getter_descriptor(plain, &size)?.is_none());
+        assert!(!core.materialize_virtual_own_property(plain, &RuntimePropertyKey::from("get"))?);
+        assert!(core.canonical_prototype_virtual_own_keys(plain).is_empty());
+
+        let checkpoint = core.heap.len();
+        let bytes = core.estimated_memory_bytes;
+        let temporary = core.alloc_object_with_prototype(None)?;
+        core.mutate_builtin_prototypes(|entries| {
+            entries.insert("Set".into(), temporary);
+        });
+        assert!(core.prototype_getter_at(temporary, &size).is_some());
+        core.rollback_heap_and_new_prototypes(checkpoint, bytes);
+        let reused = core.alloc_object_with_prototype(None)?;
+        assert_eq!(temporary, reused);
+        assert!(core.prototype_getter_at(reused, &size).is_none());
+        assert!(core.prototype_getter_at(map, &size).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn builtin_registry_ancestor_aliases_and_cycles() -> Result<(), InterpreterError> {
+        let mut core = builtin_registry_core();
+        let parent = core.alloc_object_with_prototype(None)?;
+        let child = core.alloc_object_with_prototype(Some(parent))?;
+        core.mutate_builtin_prototypes(|entries| {
+            entries.insert("Map".into(), parent);
+            entries.insert("Array".into(), parent);
+        });
+        assert_eq!(core.builtin_prototype_name(parent), Some("Array"));
+        assert_eq!(
+            core.builtin_subclass_ancestor_name(child)?.as_deref(),
+            Some("Map")
+        );
+        core.mutate_builtin_prototypes(|entries| {
+            entries.clear();
+            entries.insert("Error".into(), parent);
+        });
+        assert_eq!(core.builtin_subclass_ancestor_name(child)?, None);
+        core.mutate_builtin_prototypes(|entries| entries.clear());
+        core.mutate_heap(|heap| {
+            heap.get_mut(parent.0 as usize)
+                .expect("live parent")
+                .prototype = Some(child);
+        });
+        assert_eq!(core.builtin_subclass_ancestor_name(child)?, None);
+        Ok(())
     }
 
     #[test]

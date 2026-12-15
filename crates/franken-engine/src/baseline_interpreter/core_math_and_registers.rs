@@ -12282,22 +12282,24 @@ impl InterpreterCore {
         &self,
         prototype: ObjectId,
     ) -> Result<Option<String>, InterpreterError> {
-        let prototype_names: BTreeMap<ObjectId, String> = self
-            .builtin_prototypes
-            .iter()
-            .map(|(name, object_id)| (*object_id, name.clone()))
-            .collect();
         let mut current = self
             .heap
             .get(prototype.0 as usize)
             .ok_or(InterpreterError::ObjectNotFound { id: prototype.0 })?
             .prototype;
         let mut depth = 0u32;
-        let mut visited = BTreeSet::new();
+        let mut visited = ChainGuard::default();
         visited.insert(prototype);
 
         while let Some(object_id) = current {
-            if let Some(name) = prototype_names.get(&object_id) {
+            // The former reverse map retained the last name in registry
+            // order for aliases. Clone only that name on an actual hit.
+            if self.builtin_prototype_ids.may_contain(object_id)
+                && let Some((name, _)) = self
+                    .builtin_prototypes
+                    .iter()
+                    .rfind(|(_, id)| **id == object_id)
+            {
                 // Inheriting Error.prototype through an ordinary constructor does
                 // not execute Error(). Only an actual super() creates [[ErrorData]].
                 if ERROR_PROTOTYPE_NAMES.contains(&name.as_str()) {
@@ -15063,9 +15065,11 @@ impl InterpreterCore {
             if depth >= MAX_PROTOTYPE_CHAIN_DEPTH {
                 return false;
             }
-            if self.builtin_prototypes.iter().any(|(name, prototype)| {
-                *prototype == id && ERROR_PROTOTYPE_NAMES.contains(&name.as_str())
-            }) {
+            if self.builtin_prototype_ids.may_contain(id)
+                && self.builtin_prototypes.iter().any(|(name, prototype)| {
+                    *prototype == id && ERROR_PROTOTYPE_NAMES.contains(&name.as_str())
+                })
+            {
                 return true;
             }
             current = self
@@ -15212,6 +15216,19 @@ impl InterpreterCore {
         }
     }
 
+    /// Canonical virtual properties use the first registered name in key
+    /// order. Skip the search for ordinary heap slots (bd-9vouw.252).
+    #[inline]
+    pub(super) fn builtin_prototype_name(&self, object_id: ObjectId) -> Option<&str> {
+        if !self.builtin_prototype_ids.may_contain(object_id) {
+            return None;
+        }
+        self.builtin_prototypes
+            .iter()
+            .find(|(_, prototype)| **prototype == object_id)
+            .map(|(name, _)| name.as_str())
+    }
+
     /// A builtin that the canonical prototype `object_id` itself (not an
     /// object inheriting from it) supplies virtually, which ES2020 17 makes
     /// an own data property { writable: true, enumerable: false,
@@ -15224,11 +15241,7 @@ impl InterpreterCore {
         object_id: ObjectId,
         key: &str,
     ) -> Option<Value> {
-        let name = self
-            .builtin_prototypes
-            .iter()
-            .find(|(_, prototype)| **prototype == object_id)
-            .map(|(name, _)| name.as_str())?;
+        let name = self.builtin_prototype_name(object_id)?;
         if self.virtual_property_deletions
             && self.virtual_own_property_deleted(
                 object_id,
@@ -15337,11 +15350,7 @@ impl InterpreterCore {
             }
             RuntimePropertyKey::Symbol(symbol) => *symbol,
         };
-        let name = self
-            .builtin_prototypes
-            .iter()
-            .find(|(_, prototype)| **prototype == object_id)
-            .map(|(name, _)| name.as_str())?;
+        let name = self.builtin_prototype_name(object_id)?;
         if self.virtual_own_property_deleted(object_id, key) {
             return None;
         }
@@ -15417,10 +15426,7 @@ impl InterpreterCore {
             .heap
             .get(object_id.0 as usize)
             .is_none_or(|object| object.contains_own_runtime_property(key))
-            || !self
-                .builtin_prototypes
-                .values()
-                .any(|prototype| *prototype == object_id)
+            || !self.builtin_prototype_ids.may_contain(object_id)
         {
             return Ok(false);
         }
@@ -15429,10 +15435,8 @@ impl InterpreterCore {
                 (value, self.virtual_property_attributes(object_id, key))
             } else if let Some(getter) = self.prototype_getter_at(object_id, key) {
                 let setter = key.as_str().and_then(|name| {
-                    self.builtin_prototypes
-                        .iter()
-                        .find(|(_, prototype)| **prototype == object_id)
-                        .and_then(|(owner, _)| Self::prototype_accessor_setter(owner, name))
+                    self.builtin_prototype_name(object_id)
+                        .and_then(|owner| Self::prototype_accessor_setter(owner, name))
                 });
                 (
                     Self::accessor_property_value(Some(Value::BuiltinFunction(getter)), setter),

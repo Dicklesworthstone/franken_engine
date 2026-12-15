@@ -1531,10 +1531,7 @@ impl InterpreterCore {
         {
             return SHAPE_ID_UNVERIFIED;
         }
-        let is_builtin_prototype = self
-            .builtin_prototypes
-            .values()
-            .any(|prototype| *prototype == object_id);
+        let is_builtin_prototype = self.builtin_prototype_name(object_id).is_some();
         let shape_id = self
             .shape_table
             .intern_plain_object(object, is_builtin_prototype);

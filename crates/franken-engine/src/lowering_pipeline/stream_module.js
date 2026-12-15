@@ -508,7 +508,19 @@
     this.chunks = [];
     this.single = undefined;
     this.index = 0;
+    this.offset = 0;
     this.length = 0;
+  }
+  // Only a partially consumed string can have an offset. Materialize its
+  // unread suffix when exposing or replacing the head, or crossing chunks.
+  function trimBufferHead(list) {
+    const chunks = list.chunks;
+    const head = chunks.length === 0 ? list.single : chunks[list.index];
+    const rest = head.slice(list.offset);
+    if (chunks.length === 0) list.single = rest;
+    else chunks[list.index] = rest;
+    list.offset = 0;
+    return rest;
   }
   function growBufferList(list, old) {
     const chunks = new Array(old.length === 0 ? 8 : old.length * 2);
@@ -546,6 +558,7 @@
   };
   BufferList.prototype.unshift = function (chunk) {
     if (this.length === 0) return this.push(chunk);
+    if (this.offset) trimBufferHead(this);
     let chunks = this.chunks;
     if (this.length >= chunks.length) chunks = growBufferList(this, chunks);
     this.index = this.index === 0 ? chunks.length - 1 : this.index - 1;
@@ -553,9 +566,11 @@
     this.length += 1;
   };
   BufferList.prototype.first = function () {
+    if (this.offset) return trimBufferHead(this);
     return this.chunks.length === 0 ? this.single : this.chunks[this.index];
   };
   BufferList.prototype.shift = function () {
+    if (this.offset) trimBufferHead(this);
     const chunks = this.chunks;
     if (chunks.length === 0) {
       const value = this.single;
@@ -575,9 +590,11 @@
     if (this.chunks.length === 0) this.single = undefined;
     else this.chunks = [];
     this.index = 0;
+    this.offset = 0;
     this.length = 0;
   };
   BufferList.prototype.all = function () {
+    if (this.offset) trimBufferHead(this);
     if (this.chunks.length === 0) return this.length === 0 ? [] : [this.single];
     const chunks = new Array(this.length);
     let index = this.index;
@@ -590,16 +607,25 @@
   };
   // Take `n` bytes (or characters when the chunks are strings) from the front.
   BufferList.prototype.consume = function (n, hasStrings) {
-    const first = this.first();
-    if (n < first.length) {
-      if (this.chunks.length === 0) this.single = first.slice(n);
-      else this.chunks[this.index] = first.slice(n);
-      return first.slice(0, n);
+    const chunks = this.chunks;
+    const first = chunks.length === 0 ? this.single : chunks[this.index];
+    const start = this.offset;
+    const end = start + n;
+    if (end < first.length) {
+      // Rebase at half length to bound both copying and retained text.
+      if (typeof first === 'string' && end * 2 < first.length) {
+        this.offset = end;
+      } else {
+        if (chunks.length === 0) this.single = first.slice(end);
+        else chunks[this.index] = first.slice(end);
+        if (start) this.offset = 0;
+      }
+      return first.slice(start, end);
     }
-    if (n === first.length) return this.shift();
+    if (end === first.length) return this.shift();
+    if (start) trimBufferHead(this);
     // A read spanning chunks necessarily uses the ring. Walk it once and
     // leave the unread suffix in its original slot, including at wraparound.
-    const chunks = this.chunks;
     let text = '';
     const parts = hasStrings ? null : [];
     const total = n;
@@ -831,7 +857,6 @@
   }
   function howMuchToRead(n, state) {
     if (n <= 0 || (state.length === 0 && state.ended)) return 0;
-    if (state.objectMode) return 1;
     if (Number.isNaN(n)) {
       if (state.length && (state.flowing || (node26Streams && !state.decoder))) {
         return state.buffer.first().length;
@@ -866,18 +891,17 @@
     }
     if (state.objectMode) {
       n = (n <= 0 || (state.length === 0 && state.ended)) ? 0 : 1;
-    } else {
+    } else if (!(n > 0 && n <= state.length)) {
+      // A positive request already in the buffer is exact. Unsized reads
+      // and short buffers still depend on flow, decoding and EOF.
       n = howMuchToRead(n, state);
     }
     if (n === 0 && state.ended) {
       if (state.length === 0) endReadable(this);
       return null;
     }
-    let doRead = state.needReadable;
-    if (state.length === 0 || state.length - n < state.highWaterMark) doRead = true;
-    if (state.ended || state.reading || state.destroyed || state.errored || !state.constructed) {
-      doRead = false;
-    } else if (doRead) {
+    if (!state.ended && !state.reading && !state.destroyed && !state.errored && state.constructed
+      && (state.needReadable || state.length === 0 || state.length - n < state.highWaterMark)) {
       state.reading = true;
       state.sync = true;
       if (state.length === 0) state.needReadable = true;
@@ -895,9 +919,12 @@
         }
       }
     }
-    let ret = n > 0
-      ? (state.objectMode ? (state.length === 0 ? null : state.buffer.shift()) : fromList(n, state))
-      : null;
+    let ret = null;
+    if (n > 0 && state.length !== 0) {
+      if (state.objectMode) ret = state.buffer.shift();
+      else if (n < state.length) ret = state.buffer.consume(n, !!state.decoder);
+      else ret = drainList(state);
+    }
     if (ret === null) {
       state.needReadable = state.length <= state.highWaterMark;
       n = 0;
@@ -919,10 +946,8 @@
     }
     return ret;
   };
-  function fromList(n, state) {
-    if (state.length === 0) return null;
+  function drainList(state) {
     const buffer = state.buffer;
-    if (n < state.length) return buffer.consume(n, !!state.decoder);
     // unshift can prepend a raw Buffer to a decoded stream. In that case
     // even a single chunk still needs the ordinary string conversion.
     if (buffer.length === 1 && (!state.decoder || typeof buffer.first() === 'string')) {

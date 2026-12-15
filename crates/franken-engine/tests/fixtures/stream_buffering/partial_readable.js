@@ -25,6 +25,23 @@ decoded.push('xy');
 if (decoded.read(3) !== '\u00a3x' || decoded.read() !== 'y') throw new Error('mixed partial read');
 decoded.destroy();
 
+// Split an astral character, grow the ring with that partial head, then
+// synchronously refill while reading across the original chunk boundary.
+const crossing = new stream.Readable({
+  encoding: 'utf8', highWaterMark: 1,
+  read() { this.push('!'); this.push(null); },
+});
+const original = 'a\uD83D\uDE89z'.repeat(32);
+crossing.push(original);
+if (crossing.read(2) !== original.slice(0, 2)) throw new Error('split high surrogate');
+for (let i = 0; i < 10; i++) crossing.push('xy');
+const remaining = original.slice(2) + 'xy'.repeat(10);
+if (crossing.readableLength !== remaining.length || crossing.read(remaining.length) !== remaining
+    || crossing.readableLength !== 1 || crossing.read() !== '!' || crossing.read() !== null) {
+  throw new Error('partial head lost during growth or synchronous refill');
+}
+crossing.destroy();
+
 const r = new stream.Readable({ encoding: 'utf8', read() {} });
 let reference = '';
 let checksum = 0;

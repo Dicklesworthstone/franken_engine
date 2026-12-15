@@ -115,7 +115,58 @@ async function checkReadableTicks(filename) {
 function queueOf(stream) {
   return new stream.Readable({ objectMode: true, read() {} })._readableState.buffer;
 }
+function checkDecodedPartialReads(stream) {
+  const text = '北🚉\ud800Z\udc00'.repeat(1024);
+  const q = queueOf(stream);
+  // The engine copies flat string slices. Count the requested UTF-16
+  // units for both an inline head and a backlog.
+  const slice = String.prototype.slice;
+  for (const count of [1, 3]) {
+    for (let i = 0; i < count; i++) q.push(text);
+    const units = [];
+    let sliced = 0;
+    try {
+      String.prototype.slice = function (...args) {
+        const result = Reflect.apply(slice, this, args);
+        sliced += result.length;
+        return result;
+      };
+      for (let i = 0; i < count * text.length; i++) units.push(q.consume(1, true));
+    } finally { String.prototype.slice = slice; }
+    assert.equal(q.length, 0);
+    assert.equal(units.join(''), text.repeat(count));
+    assert(sliced <= count * text.length * 3, 'small reads repeatedly copied the unread suffix: ' + sliced);
+  }
+
+  // Start the remainder at the low half of the first astral character.
+  const rest = text.slice(2);
+  for (const action of ['first', 'all', 'shift', 'push', 'unshift', 'clear']) {
+    q.push(text);
+    assert.equal(q.consume(2, true), text.slice(0, 2));
+    if (action === 'push') {
+      q.push('end');
+      assert.equal(q.consume(rest.length + 1, true), rest + 'e');
+      assert.equal(q.shift(), 'nd');
+    } else if (action === 'unshift') {
+      const bytes = Buffer.from('start');
+      q.unshift(bytes);
+      assert.equal(q.shift(), bytes);
+      assert.equal(q.shift(), rest);
+    } else if (action === 'clear') {
+      q.clear();
+      q.push('fresh');
+      assert.equal(q.shift(), 'fresh');
+    } else {
+      if (action === 'first') assert.equal(q.first(), rest);
+      if (action === 'all') assert.deepEqual(q.all(), [rest]);
+      assert.equal(q.shift(), rest);
+    }
+    assert.equal(q.first(), undefined);
+    assert.deepEqual(q.all(), []);
+  }
+}
 function checkQueue(stream) {
+  checkDecodedPartialReads(stream);
   // A reader keeping up with its producer should never grow a ring,
   // allocate a snapshot per read, or retain the last chunk after draining.
   for (const mode of ['object', 'text', 'bytes']) {

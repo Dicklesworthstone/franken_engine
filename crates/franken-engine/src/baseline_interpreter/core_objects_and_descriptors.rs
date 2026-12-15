@@ -18024,19 +18024,15 @@ impl InterpreterCore {
                     forwarded.push(self.read_reg(register)?);
                 }
                 let label = self.join_arg_range_label(args)?;
-                let previous_bytes = self.next_tick_queue_memory_bytes();
-                self.next_tick_queue.push_back(NextTickTask {
+                let task = NextTickTask {
                     callback,
                     args: forwarded,
                     label,
-                });
-                if let Err(error) = self.apply_memory_component_delta(
-                    previous_bytes,
-                    self.next_tick_queue_memory_bytes(),
-                ) {
-                    self.next_tick_queue.pop_back();
-                    return Err(error);
-                }
+                };
+                // Charge before publishing. Walking the backlog twice per
+                // insertion made a burst of N callbacks quadratic (bd-0qb27).
+                self.apply_memory_component_delta(0, Self::next_tick_task_memory_bytes(&task))?;
+                self.next_tick_queue.push_back(task);
                 Ok(Value::Undefined)
             }
 

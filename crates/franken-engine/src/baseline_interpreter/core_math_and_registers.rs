@@ -4432,18 +4432,26 @@ impl InterpreterCore {
             self.promise_combinator_watchers_memory_bytes_by_walk();
     }
 
+    /// Jobs own their callback, arguments and joined label. None changes
+    /// while queued, so adding or removing a job changes only its own charge.
+    pub(super) fn next_tick_task_memory_bytes(task: &NextTickTask) -> u64 {
+        MEMORY_ESTIMATE_MAP_ENTRY_BYTES
+            .saturating_add(Self::estimate_value_bytes(&task.callback))
+            .saturating_add(Self::saturating_sum(
+                task.args.iter().map(Self::estimate_value_bytes),
+            ))
+            .saturating_add(Self::estimate_label_bytes(&task.label))
+    }
+
     /// Owned footprint of the `process.nextTick` job queue (bd-8nrud).
     /// Charged as its own component (not part of `promise_runtime_memory_bytes`)
     /// so the Promise then/fulfill projected-delta preflights stay exact.
     pub(super) fn next_tick_queue_memory_bytes(&self) -> u64 {
-        Self::saturating_sum(self.next_tick_queue.iter().map(|task| {
-            MEMORY_ESTIMATE_MAP_ENTRY_BYTES
-                .saturating_add(Self::estimate_value_bytes(&task.callback))
-                .saturating_add(Self::saturating_sum(
-                    task.args.iter().map(Self::estimate_value_bytes),
-                ))
-                .saturating_add(Self::estimate_label_bytes(&task.label))
-        }))
+        Self::saturating_sum(
+            self.next_tick_queue
+                .iter()
+                .map(Self::next_tick_task_memory_bytes),
+        )
     }
 
     /// Owned footprint of the non-closure reaction-callable side table.

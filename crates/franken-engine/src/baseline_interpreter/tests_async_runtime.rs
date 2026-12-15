@@ -102,6 +102,114 @@ fn cancelled_native_promise_jobs_preserve_the_unexecuted_queue() {
 }
 
 #[test]
+fn next_tick_admission_charges_the_new_payload_and_preserves_a_full_queue() {
+    use crate::object_model::JsValue;
+    use crate::promise_model::PromiseState;
+
+    let mut core = test_interpreter();
+    let module = test_module_with_functions(vec![Ir3Instruction::Halt], Vec::new());
+    let promise = core.create_promise().unwrap();
+    let resolve = core.make_promise_capability(BuiltinFunctionKind::PromiseResolve, promise);
+    let bare = MEMORY_ESTIMATE_MAP_ENTRY_BYTES + InterpreterCore::estimate_value_bytes(&resolve);
+    let label = Label::Custom {
+        name: "queued".to_string(),
+        level: 7,
+    };
+    core.write_reg(0, resolve).unwrap();
+    core.write_reg_with_label(1, Value::str("first"), label.clone())
+        .unwrap();
+    let initial = core.estimated_memory_bytes();
+    let payload = bare
+        + InterpreterCore::estimate_string_bytes("first")
+        + InterpreterCore::estimate_string_bytes("queued");
+    let limit = core.config.max_total_memory_bytes;
+    core.config.max_total_memory_bytes = initial + payload;
+    core.dispatch_builtin_hostcall(
+        "builtin:ProcessNextTick",
+        RegRange { start: 0, count: 2 },
+        Some(&module),
+    )
+    .expect("exact fit for the callback, string and custom label");
+    assert_eq!(core.estimated_memory_bytes(), initial + payload);
+    assert_eq!(core.recompute_estimated_memory_bytes(), initial + payload);
+
+    // Both producers use the same FIFO. The rejected job must neither
+    // displace the first one nor leave a charge that prevents retry.
+    let required = initial + payload + bare;
+    core.config.max_total_memory_bytes = required - 1;
+    let enqueue_second = |core: &mut InterpreterCore| {
+        core.dispatch_builtin_hostcall(
+            "builtin:UtilCallbackifyNextTick",
+            RegRange { start: 0, count: 1 },
+            Some(&module),
+        )
+    };
+    assert!(matches!(
+        enqueue_second(&mut core),
+        Err(InterpreterError::MemoryBudgetExceeded { requested_bytes, .. })
+            if requested_bytes == required
+    ));
+    assert_eq!(core.next_tick_queue.len(), 1);
+    assert_eq!(core.estimated_memory_bytes(), initial + payload);
+    assert_eq!(core.recompute_estimated_memory_bytes(), initial + payload);
+    core.config.max_total_memory_bytes = required;
+    enqueue_second(&mut core).expect("retry with the missing byte");
+    assert_eq!(core.next_tick_queue.len(), 2);
+    assert_eq!(core.estimated_memory_bytes(), required);
+    assert_eq!(core.recompute_estimated_memory_bytes(), required);
+
+    core.config.max_total_memory_bytes = limit;
+    let mut drained = 0;
+    core.drain_next_tick_queue(Some(&module), &mut drained)
+        .unwrap();
+    assert_eq!(drained, 2);
+    assert!(core.next_tick_queue.is_empty());
+    let record = core.promise_store.get(promise).unwrap();
+    assert_eq!(
+        record.state,
+        PromiseState::Fulfilled(JsValue::Str("first".into()))
+    );
+    assert_eq!(record.label, label);
+    assert_eq!(
+        core.estimated_memory_bytes(),
+        core.recompute_estimated_memory_bytes()
+    );
+}
+
+#[test]
+fn next_tick_reset_releases_the_undrained_backlog() {
+    let mut core = test_interpreter();
+    let module = test_module_with_functions(vec![Ir3Instruction::Halt], Vec::new());
+    let promise = core.create_promise().unwrap();
+    let resolve = core.make_promise_capability(BuiltinFunctionKind::PromiseResolve, promise);
+    core.write_reg(0, resolve).unwrap();
+    core.write_reg(1, Value::str("pending")).unwrap();
+    core.write_reg(2, Value::str("extra")).unwrap();
+    for i in 0..256 {
+        core.dispatch_builtin_hostcall(
+            "builtin:ProcessNextTick",
+            RegRange {
+                start: 0,
+                count: 1 + i % 3,
+            },
+            Some(&module),
+        )
+        .unwrap();
+    }
+    assert_eq!(core.next_tick_queue.len(), 256);
+    assert_eq!(
+        core.estimated_memory_bytes(),
+        core.recompute_estimated_memory_bytes()
+    );
+    core.reset_repeat_execution_state().unwrap();
+    assert!(core.next_tick_queue.is_empty());
+    assert_eq!(
+        core.estimated_memory_bytes(),
+        core.recompute_estimated_memory_bytes()
+    );
+}
+
+#[test]
 fn cancelled_native_next_tick_does_not_consume_or_invoke_the_callback() {
     use crate::object_model::JsValue;
     use crate::promise_model::PromiseState;

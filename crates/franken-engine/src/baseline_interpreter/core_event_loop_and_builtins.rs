@@ -1482,11 +1482,10 @@ impl InterpreterCore {
             self.check_event_job_cancellation()?;
             // Collector safe point between nextTick callbacks (bd-9vouw.57).
             self.gc_event_loop_safe_point();
-            let previous_bytes = self.next_tick_queue_memory_bytes();
             let Some(task) = self.next_tick_queue.pop_front() else {
                 break;
             };
-            self.apply_memory_component_delta(previous_bytes, self.next_tick_queue_memory_bytes())?;
+            self.apply_memory_component_delta(Self::next_tick_task_memory_bytes(&task), 0)?;
             *drained += 1;
             let module = module.ok_or_else(|| InterpreterError::TypeError {
                 expected: "module-backed process.nextTick dispatch".to_string(),

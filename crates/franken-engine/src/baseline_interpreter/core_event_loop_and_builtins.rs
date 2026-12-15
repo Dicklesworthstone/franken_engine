@@ -76,7 +76,60 @@ enum OverlappingCopy {
     Snapshot,
 }
 
+impl HostObjectSlots {
+    // Keep the storage proof and the graph walk on the same label sources.
+    fn dynamic_value_label(&self) -> Option<&Label> {
+        match self {
+            Self::DisposableStack(stack) => Some(&stack.label),
+            Self::RegExpStringIterator(iterator) => Some(&iterator.subject_label),
+            _ => None,
+        }
+    }
+}
+
+impl HeapObject {
+    #[inline]
+    pub(super) fn has_non_public_storage_label(&self) -> bool {
+        // A view's label lives on its backing object, which has its own slot.
+        self.array_buffer
+            .as_ref()
+            .is_some_and(|backing| backing.label != Label::Public)
+            || self
+                .host_slots()
+                .and_then(HostObjectSlots::dynamic_value_label)
+                .is_some_and(|label| *label != Label::Public)
+    }
+}
+
 impl Heap {
+    #[inline]
+    pub(super) fn may_have_labeled_storage(&self) -> bool {
+        match self.storage_labels {
+            HeapStorageLabels::Public => false,
+            HeapStorageLabels::CheckSlot(index) => self
+                .get(index)
+                .is_some_and(HeapObject::has_non_public_storage_label),
+            HeapStorageLabels::PossiblyLabeled => true,
+        }
+    }
+
+    // Whole-object writes go through get_mut. Plain property fast paths
+    // can change edges, but cannot create storage labels. A removed slot
+    // carries no label, and push checks a replacement independently.
+    #[inline]
+    pub(super) fn note_storage_borrow(&mut self, index: usize) {
+        match self.storage_labels {
+            HeapStorageLabels::PossiblyLabeled => return,
+            HeapStorageLabels::CheckSlot(previous) if previous == index => return,
+            _ => {}
+        }
+        self.storage_labels = if self.may_have_labeled_storage() {
+            HeapStorageLabels::PossiblyLabeled
+        } else {
+            HeapStorageLabels::CheckSlot(index)
+        };
+    }
+
     /// Simultaneously borrow two existing, distinct backing stores. Go
     /// through the ordinary mutation barrier before splitting the arena so
     /// the target is dirty and loses its cached shape and move proofs.
@@ -15082,6 +15135,11 @@ impl InterpreterCore {
                     }
                 }
                 if let Some(slots) = object.host_slots() {
+                    if let Some(candidate) = slots.dynamic_value_label()
+                        && winner.is_none_or(|current| candidate > current)
+                    {
+                        winner = Some(candidate);
+                    }
                     let mut visit_child = |child_id: ObjectId| {
                         if visited.insert(child_id) {
                             pending.extend(next.replace(child_id));
@@ -15122,9 +15180,6 @@ impl InterpreterCore {
                             }
                         }
                         HostObjectSlots::DisposableStack(stack) => {
-                            if winner.is_none_or(|current| &stack.label > current) {
-                                winner = Some(&stack.label);
-                            }
                             for child in stack.values() {
                                 if let Value::Object(child_id) = *child {
                                     visit_child(child_id);
@@ -15145,9 +15200,6 @@ impl InterpreterCore {
                             }
                         }
                         HostObjectSlots::RegExpStringIterator(rsi) => {
-                            if winner.is_none_or(|current| &rsi.subject_label > current) {
-                                winner = Some(&rsi.subject_label);
-                            }
                             if let Value::Object(re_id) = rsi.regexp {
                                 visit_child(re_id);
                             }

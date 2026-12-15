@@ -171,6 +171,165 @@ mod dynamic_value_label_tests {
         (root, leaf)
     }
 
+    fn argument_label(core: &InterpreterCore) -> Label {
+        core.join_arg_range_with_object_mutation_label(RegRange { start: 0, count: 1 })
+            .unwrap()
+    }
+
+    #[test]
+    fn public_graph_join_keeps_context_and_validates_virtual_registers() {
+        let mut core = test_core();
+        let start = core.config.max_registers;
+        let range = RegRange { start, count: 1 };
+        let root = core.alloc_object_with_prototype(None).unwrap();
+        let depth =
+            core.install_argument_overflow(vec![Value::Object(root)], vec![Label::Internal], 0);
+        assert_eq!(
+            core.join_arg_range_with_object_mutation_label(range),
+            Ok(Label::Internal)
+        );
+        core.push_callee_pc_label(Label::Secret);
+        assert_eq!(
+            core.join_arg_range_with_object_mutation_label(range),
+            Ok(Label::Secret)
+        );
+        core.restore_argument_overflow(depth);
+        assert!(matches!(
+            core.join_arg_range_with_object_mutation_label(range),
+            Err(InterpreterError::RegisterOutOfBounds { register, max })
+                if register == start && max == start
+        ));
+    }
+
+    #[test]
+    fn growing_public_assign_target_stops_qualifying_when_a_child_changes() {
+        let mut core = test_core();
+        let target = core.alloc_object_with_prototype(None).unwrap();
+        let first = core.alloc_object_with_prototype(None).unwrap();
+        for i in 0..128 {
+            let key = format!("k{i}");
+            let child = if i == 0 {
+                first
+            } else {
+                core.alloc_object_with_prototype(None).unwrap()
+            };
+            let source = core
+                .alloc_object_with_properties(&[(&key, Value::Object(child))])
+                .unwrap();
+            let result = core
+                .execute_builtin_call(
+                    "builtin:ObjectAssign",
+                    vec![Value::Object(target), Value::Object(source)],
+                )
+                .unwrap();
+            assert_eq!(result, Value::Object(target));
+            assert!(!core.may_have_dynamic_argument_labels());
+        }
+        assert_eq!(core.heap[target.0 as usize].properties.exact_len(), 128);
+        core.write_reg(0, Value::Object(target)).unwrap();
+        core.join_direct_object_mutation_label(first, &Label::Secret)
+            .unwrap();
+        assert_eq!(argument_label(&core), Label::Secret);
+    }
+
+    #[test]
+    fn argument_join_observes_new_labels_after_public_graph_reads() {
+        let mut core = test_core();
+        let (root, leaf) = deep_graph(&mut core, 256);
+        core.write_reg_with_label(0, Value::Object(root), Label::Internal)
+            .unwrap();
+        assert_eq!(argument_label(&core), Label::Internal);
+        core.join_direct_object_mutation_label(leaf, &Label::Secret)
+            .unwrap();
+        assert_eq!(argument_label(&core), Label::Secret);
+
+        // A label elsewhere must not contaminate the argument. Conversely, a
+        // crypto lifecycle alone must suffice to require the graph walk.
+        let other = core.alloc_object_with_prototype(None).unwrap();
+        core.write_reg(0, Value::Object(other)).unwrap();
+        assert_eq!(argument_label(&core), Label::Public);
+        let mut core = test_core();
+        let (root, leaf) = deep_graph(&mut core, 4);
+        core.write_reg(0, Value::Object(root)).unwrap();
+        assert_eq!(argument_label(&core), Label::Public);
+        core.crypto_objects.insert(
+            leaf,
+            CryptoObjectState::HashFinalized {
+                lifecycle_label: Label::Confidential,
+            },
+        );
+        assert_eq!(argument_label(&core), Label::Confidential);
+    }
+
+    #[test]
+    fn argument_join_observes_late_labels_on_aliased_storage_across_heap_restores() {
+        let mut core = test_core();
+        let buffer = core.alloc_buffer_from_bytes(b"abcd").unwrap();
+        let backing = core.array_buffer_id_for_object(buffer).unwrap();
+        let alias = core.alloc_buffer_view_object(backing, 1, 2).unwrap();
+        let root = core
+            .alloc_object_with_properties(&[("view", Value::Object(alias))])
+            .unwrap();
+        core.write_reg(0, Value::Object(root)).unwrap();
+        assert_eq!(argument_label(&core), Label::Public);
+        let clean = core.capture_execution_seed().unwrap();
+        assert!(!core.may_have_dynamic_argument_labels());
+        let custom = Label::Custom {
+            level: 0,
+            name: "above-public".to_string(),
+        };
+        core.join_binary_storage_label(buffer, &custom).unwrap();
+        assert_eq!(argument_label(&core), custom);
+        let pending = core.capture_execution_seed().unwrap();
+        // A subsequent mutable borrow of a different object must not erase
+        // the backing store write, even across a memory-accounting pass.
+        core.mutate_heap(|heap| {
+            heap.get_mut(root.0 as usize).unwrap();
+            heap.estimated_bytes();
+        });
+        assert_eq!(argument_label(&core), custom);
+        core.reset_execution_state_from_seed(&clean).unwrap();
+        assert!(!core.may_have_dynamic_argument_labels());
+        assert_eq!(argument_label(&core), Label::Public);
+        core.reset_execution_state_from_seed(&pending).unwrap();
+        assert_eq!(argument_label(&core), custom);
+        let restored = Heap::from(core.heap.iter().cloned().collect::<Vec<_>>());
+        core.mutate_heap(|current| *current = restored);
+        assert_eq!(argument_label(&core), custom);
+    }
+
+    #[test]
+    fn argument_join_observes_labels_held_only_in_host_slots() {
+        let mut core = test_core();
+        let (root, leaf) = deep_graph(&mut core, 2);
+        core.write_reg(0, Value::Object(root)).unwrap();
+        assert_eq!(argument_label(&core), Label::Public);
+        core.set_host_slots(
+            leaf,
+            HostObjectSlots::RegExpStringIterator(RegExpStringIteratorSlots {
+                regexp: Value::Undefined,
+                subject: JsString::from("subject"),
+                subject_label: Label::Confidential,
+                global: true,
+                full_unicode: false,
+                done: false,
+            }),
+        )
+        .unwrap();
+        assert_eq!(argument_label(&core), Label::Confidential);
+
+        let mut core = test_core();
+        let prototype = core.alloc_object_with_prototype(None).unwrap();
+        let stack = core
+            .new_disposable_stack(prototype, disposal::Hint::Sync, Label::Secret)
+            .unwrap();
+        let root = core
+            .alloc_object_with_properties(&[("stack", Value::Object(stack))])
+            .unwrap();
+        core.write_reg(0, Value::Object(root)).unwrap();
+        assert_eq!(argument_label(&core), Label::Secret);
+    }
+
     #[test]
     fn deep_graph_label_traversal_uses_no_native_recursion() {
         let mut core = test_core();

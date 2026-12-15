@@ -9480,6 +9480,18 @@ impl HeapSlot {
     }
 }
 
+/// Conservative proof for builtin argument joins (bd-9vouw.333). An
+/// exclusive borrow can change a backing store or a host slot. Inspect its
+/// final contents before trusting the proof or handing out the next borrow.
+/// Once a label is seen, reclamation can only cause extra full walks.
+#[derive(Debug, Clone, Copy, Default)]
+enum HeapStorageLabels {
+    #[default]
+    Public,
+    CheckSlot(usize),
+    PossiblyLabeled,
+}
+
 /// The interpreter heap. `ObjectId(n)` names slot `n`; the collector
 /// (bd-9vouw.57) empties the slot of an unreachable object.
 ///
@@ -9504,6 +9516,9 @@ pub struct Heap {
     measured_bytes: Cell<u64>,
     /// Ids of slots marked dirty; a slot is listed at most once.
     dirty: RefCell<Vec<usize>>,
+    // Cloned with the slots, rebuilt by push on import. Like shape IDs this
+    // is derived state, absent from equality, serialization and guest charges.
+    storage_labels: HeapStorageLabels,
 }
 
 #[inline(never)]
@@ -9670,6 +9685,7 @@ impl Heap {
     }
 
     pub fn get_mut(&mut self, index: usize) -> Option<&mut HeapObject> {
+        self.note_storage_borrow(index);
         let slot = self
             .chunks
             .get_mut(index / HEAP_CHUNK_SLOTS)?
@@ -10783,6 +10799,9 @@ impl Heap {
     }
 
     pub fn push(&mut self, object: HeapObject) {
+        if object.has_non_public_storage_label() {
+            self.storage_labels = HeapStorageLabels::PossiblyLabeled;
+        }
         if self.len.is_multiple_of(HEAP_CHUNK_SLOTS) {
             self.chunks.push(Some(HeapChunk {
                 slots: Vec::with_capacity(HEAP_CHUNK_SLOTS),

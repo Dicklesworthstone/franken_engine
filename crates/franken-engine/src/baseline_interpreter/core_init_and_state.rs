@@ -1741,11 +1741,24 @@ impl InterpreterCore {
             .unwrap_or(Label::Public)
     }
 
+    // Only the result of the walk is consumed here. Callers that need
+    // visited IDs or a borrowed label still run the complete traversal.
+    #[inline]
+    pub(super) fn may_have_dynamic_argument_labels(&self) -> bool {
+        !self.object_mutation_labels.is_empty()
+            || !self.crypto_objects.is_empty()
+            || self.heap.may_have_labeled_storage()
+    }
+
     pub(super) fn join_arg_range_with_object_mutation_label(
         &self,
         args: RegRange,
     ) -> Result<Label, InterpreterError> {
         let mut label = self.clone_active_execution_context_label()?;
+        // No guest code runs between arguments. If no dynamic label can
+        // contribute, joining Public would leave the register/context join
+        // unchanged, even for Custom labels at level zero.
+        let walk = self.may_have_dynamic_argument_labels();
         for offset in 0..args.count {
             let register =
                 args.start
@@ -1754,10 +1767,14 @@ impl InterpreterCore {
                         register: args.start,
                         max: self.config.max_registers,
                     })?;
-            let value = self.read_reg(register)?;
-            label = label
-                .join(self.get_register_label(register)?)
-                .join(&self.process_dynamic_value_label(&value, &mut BTreeSet::new()));
+            // The label lookup also validates both halves of an overflow
+            // argument. In-range value reads are infallible, so on the
+            // public path no argument value needs to be cloned.
+            label = label.join(self.get_register_label(register)?);
+            if walk {
+                let value = self.read_reg(register)?;
+                label = label.join(&self.process_dynamic_value_label(&value, &mut BTreeSet::new()));
+            }
         }
         Ok(label)
     }

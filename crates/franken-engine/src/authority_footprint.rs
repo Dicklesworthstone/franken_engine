@@ -518,8 +518,8 @@ fn detect_restricted_host_module_import(
 ) -> Option<(EffectKind, String, SourceSpan)> {
     for statement in &tree.body {
         if let Statement::Import(import) = statement {
-            let raw = import.source.to_string_lossy();
-            let normalized = raw.strip_prefix("node:").unwrap_or(&raw);
+            let raw = import.source.as_utf8_projection();
+            let normalized = raw.strip_prefix("node:").unwrap_or(raw);
             let effect = match normalized {
                 "child_process" | "worker_threads" | "cluster" => Some(EffectKind::ProcSpawn),
                 "net" | "http" | "https" | "http2" | "dns" | "dgram" | "tls" => {

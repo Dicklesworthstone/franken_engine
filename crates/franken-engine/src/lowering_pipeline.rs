@@ -19743,7 +19743,10 @@ fn lower_expression_to_ir1_inner(
             {
                 // Pure prototype-chain check (`x instanceof Function`) does not
                 // invoke dynamic code generation even under `forbid_dynamic_codegen`.
-                ops.push(Ir1Op::LoadName { name: name.clone() });
+                ops.push(Ir1Op::LoadName {
+                    name: name.clone(),
+                    allow_missing: false,
+                });
             } else {
                 lower_expression_to_ir1(
                     right,

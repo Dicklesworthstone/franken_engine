@@ -618,9 +618,10 @@ impl JsString {
                 if split_end {
                     projection.push('\u{fffd}');
                 }
-                let units: Arc<[u16]> = rest.encode_utf16().skip(skipped).take(count).collect();
+                let mut units = Vec::with_capacity(count);
+                units.extend(rest.encode_utf16().skip(skipped).take(count));
                 Self {
-                    utf8: Text::exact(Arc::from(projection), units),
+                    utf8: Text::exact(Arc::from(projection), units.into_boxed_slice()),
                 }
             }
             Some(units) => Self::from_code_units(&units[start..end]),

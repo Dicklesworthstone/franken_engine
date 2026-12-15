@@ -83,6 +83,7 @@
 
 use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::marker::PhantomData;
@@ -156,7 +157,9 @@ enum ComplexText {
     Concat { node: Concat, utf16_len: usize },
     /// String containing >= 1 unpaired UTF-16 surrogate: `utf8` is the U+FFFD
     /// lossy projection and `units` are the exact UTF-16 code units.
-    Exact { utf8: Arc<str>, units: Arc<[u16]> },
+    /// Clones share the enclosing Arc. The units never escape it, so a
+    /// completed Vec can supply the backing allocation directly.
+    Exact { utf8: Arc<str>, units: Box<[u16]> },
 }
 
 /// Two well-formed strings joined, with what readers and memory accounting
@@ -232,7 +235,7 @@ impl Text {
     }
 
     #[inline]
-    pub(super) fn exact_units(&self) -> Option<&Arc<[u16]>> {
+    pub(super) fn exact_units(&self) -> Option<&[u16]> {
         match self {
             Self::Complex(complex) => match complex.as_ref() {
                 ComplexText::Exact { units, .. } => Some(units),
@@ -306,7 +309,7 @@ impl Text {
     }
 
     #[inline]
-    fn exact(utf8: Arc<str>, units: Arc<[u16]>) -> Self {
+    fn exact(utf8: Arc<str>, units: Box<[u16]>) -> Self {
         Self::Complex(Arc::new(ComplexText::Exact { utf8, units }))
     }
 
@@ -451,10 +454,7 @@ impl PartialEq for JsString {
                     ComplexText::Exact {
                         units: right_units, ..
                     },
-                ) => {
-                    Arc::ptr_eq(left_units, right_units)
-                        || left_units.as_ref() == right_units.as_ref()
-                }
+                ) => left_units == right_units,
                 (ComplexText::Exact { .. }, _) | (_, ComplexText::Exact { .. }) => false,
                 _ => {
                     self.utf16_len() == other.utf16_len()
@@ -719,12 +719,19 @@ impl JsString {
     /// supplementary code point (concatenation healing); only genuinely
     /// unpaired surrogates cause the exact-unit backing to be retained.
     pub fn from_code_units(units: &[u16]) -> Self {
-        match String::from_utf16(units) {
+        Self::normalize_code_units(Cow::Borrowed(units))
+    }
+
+    fn normalize_code_units(units: Cow<'_, [u16]>) -> Self {
+        match String::from_utf16(&units) {
             Ok(text) => Self {
                 utf8: Text::well_formed(Arc::from(text), units.len()),
             },
             Err(_) => Self {
-                utf8: Text::exact(Arc::from(String::from_utf16_lossy(units)), Arc::from(units)),
+                utf8: Text::exact(
+                    Arc::from(String::from_utf16_lossy(&units)),
+                    units.into_owned().into_boxed_slice(),
+                ),
             },
         }
     }
@@ -839,7 +846,7 @@ impl JsString {
             }
         }
         output.extend(transform(&span)?.encode_utf16());
-        Ok(Self::from_code_units(&output))
+        Ok(Self::normalize_code_units(Cow::Owned(output)))
     }
 
     /// Convert this string to its deterministic canonical representation.
@@ -1019,7 +1026,7 @@ impl JsString {
             None => units.extend(other.encode_utf16()),
         }
         if boundary_heals {
-            return Self::from_code_units(&units);
+            return Self::normalize_code_units(Cow::Owned(units));
         }
         let left_utf8 = self.as_utf8_projection();
         let right_utf8 = other.as_utf8_projection();
@@ -1027,7 +1034,7 @@ impl JsString {
         utf8.push_str(left_utf8);
         utf8.push_str(right_utf8);
         Self {
-            utf8: Text::exact(Arc::from(utf8), Arc::from(units)),
+            utf8: Text::exact(Arc::from(utf8), units.into_boxed_slice()),
         }
     }
 
@@ -1133,11 +1140,6 @@ impl JsString {
     /// code-point order. (bd-rdnhc)
     pub fn utf16_cmp(&self, other: &JsString) -> std::cmp::Ordering {
         if self.utf8.shares_storage(&other.utf8) {
-            return std::cmp::Ordering::Equal;
-        }
-        if let (Some(left), Some(right)) = (self.utf8.exact_units(), other.utf8.exact_units())
-            && Arc::ptr_eq(left, right)
-        {
             return std::cmp::Ordering::Equal;
         }
         if self.is_ascii() && other.is_ascii() {
@@ -1528,7 +1530,7 @@ impl Serialize for JsString {
             Some(units) => {
                 use serde::ser::SerializeMap;
                 let mut map = serializer.serialize_map(Some(1))?;
-                map.serialize_entry(WTF16_MAP_KEY, units.as_ref())?;
+                map.serialize_entry(WTF16_MAP_KEY, units)?;
                 map.end()
             }
         }
@@ -1585,11 +1587,9 @@ impl<'de> Deserialize<'de> for JsString {
                         "expected exactly one \"$wtf16\" entry, found extra keys",
                     ));
                 }
-                // from_code_units re-normalizes, so a map claiming lone
-                // surrogates for well-formed content deserializes to the
-                // canonical well-formed representation rather than a
-                // non-canonical value.
-                Ok(JsString::from_code_units(&units))
+                // A map containing only valid pairs and scalars must
+                // deserialize to the canonical well-formed representation.
+                Ok(JsString::normalize_code_units(Cow::Owned(units)))
             }
         }
 
@@ -2013,6 +2013,39 @@ mod tests {
         assert!(healed.is_well_formed());
         assert_eq!(healed.as_str(), Some("\u{1F600}"));
         assert_eq!(healed, JsString::from("\u{1F600}"));
+    }
+
+    #[test]
+    fn exact_string_keeps_the_owned_buffer_across_clones() {
+        let units = vec![LOW, 0xFFFD, HIGH, LOW, HIGH];
+        let allocation = units.as_ptr();
+        let text = JsString::normalize_code_units(Cow::Owned(units));
+        let alias = text.clone();
+        drop(text);
+        let retained = alias.utf8.exact_units().expect("two unpaired surrogates");
+        assert_eq!(retained.as_ptr(), allocation);
+        assert_eq!(alias.as_utf8_projection(), "\u{fffd}\u{fffd}😀\u{fffd}");
+        assert_eq!(alias.utf16_slice(2, 4).as_str(), Some("😀"));
+        assert_eq!(alias.utf16_slice(1, 3).code_units_vec(), [0xFFFD, HIGH]);
+        assert_eq!(alias.code_unit_at(0), Some(LOW));
+    }
+
+    #[test]
+    fn concat_heals_only_the_boundary_pair_on_the_wire() -> serde_json::Result<()> {
+        let left = JsString::from_code_units(&[LOW, HIGH]);
+        let right = JsString::from_code_units(&[LOW, HIGH]);
+        let joined = left.concat(&right).concat(&JsString::from("a"));
+        let expected = [LOW, HIGH, LOW, HIGH, 0x61];
+        assert_eq!(joined.code_units_vec(), expected);
+        assert_eq!(joined.as_utf8_projection(), "\u{fffd}😀\u{fffd}a");
+        assert_eq!(joined.code_point_at(1), Some(0x1F600));
+        let encoded = serde_json::to_string(&joined)?;
+        assert_eq!(encoded, r#"{"$wtf16":[56832,55357,56832,55357,97]}"#);
+        let decoded: JsString = serde_json::from_str(&encoded)?;
+        assert_eq!(joined, decoded);
+        assert_eq!(decoded.utf16_cmp(&joined), std::cmp::Ordering::Equal);
+        assert_eq!(left.code_units_vec(), [LOW, HIGH]);
+        Ok(())
     }
 
     #[test]

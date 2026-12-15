@@ -9,26 +9,10 @@
   // The same compiled factory can run under different recorded Node
   // targets. Capture the setting when this realm initializes the module.
   const preserveReadableChunks = __franken_stream_preserve_chunks();
-  // process.nextTick's queue, through an intrinsic that is only ever called.
-  function nextTick(callback, a, b, c, d) {
-    const argc = arguments.length;
-    if (argc === 1) {
-      __franken_stream_next_tick(callback);
-    } else if (argc === 2) {
-      __franken_stream_next_tick(function () { callback(a); });
-    } else if (argc === 3) {
-      __franken_stream_next_tick(function () { callback(a, b); });
-    } else if (argc === 4) {
-      __franken_stream_next_tick(function () { callback(a, b, c); });
-    } else if (argc === 5) {
-      __franken_stream_next_tick(function () { callback(a, b, c, d); });
-    } else {
-      const args = Array.prototype.slice.call(arguments, 1);
-      __franken_stream_next_tick(function () {
-        callback.apply(undefined, args);
-      });
-    }
-  }
+  // The intrinsic queues a handler and its arguments. Keep user callbacks
+  // as arguments so ordinary JS call semantics apply when the job runs.
+  function deliverError(callback, error) { callback(error); }
+  function deliverPipelineResult(callback, error, value) { callback(error, value); }
   const kOnFinished = Symbol('kOnFinished');
   const kCallback = Symbol('kCallback');
   const kIsDestroyed = Symbol('kIsDestroyed');
@@ -262,9 +246,9 @@
       if (readableState) readableState.closed = true;
       if (typeof callback === 'function') callback(destroyError);
       if (destroyError) {
-        nextTick(emitErrorCloseNT, self, destroyError);
+        __franken_stream_next_tick(emitErrorCloseNT, self, destroyError);
       } else {
-        nextTick(emitCloseNT, self);
+        __franken_stream_next_tick(emitCloseNT, self);
       }
     }
     try {
@@ -332,14 +316,13 @@
       if (writableState && !writableState.errored) writableState.errored = error;
       if (readableState && !readableState.errored) readableState.errored = error;
       if (sync) {
-        nextTick(emitErrorNT, stream, error);
+        __franken_stream_next_tick(emitErrorNT, stream, error);
       } else {
         emitErrorNT(stream, error);
       }
     }
   }
   function constructStream(stream, callback, awaitingWritable) {
-    if (typeof stream._construct !== 'function') return;
     const readableState = stream._readableState;
     const writableState = stream._writableState;
     if (readableState) readableState.constructed = false;
@@ -350,7 +333,7 @@
       return;
     }
     stream[kConstructWaiters] = [callback];
-    nextTick(constructNT, stream, awaitingWritable);
+    __franken_stream_next_tick(constructNT, stream, awaitingWritable);
   }
   function constructDone(stream, error) {
     const waiters = stream[kConstructWaiters].splice(0);
@@ -378,13 +361,13 @@
       } else if (error) {
         errorOrDestroy(stream, error, true);
       } else {
-        nextTick(constructDone, stream);
+        __franken_stream_next_tick(constructDone, stream);
       }
     }
     try {
-      stream._construct(function (error) { nextTick(onConstruct, error); });
+      stream._construct(function (error) { __franken_stream_next_tick(onConstruct, error); });
     } catch (error) {
-      nextTick(onConstruct, error);
+      __franken_stream_next_tick(onConstruct, error);
     }
   }
   function aggregateTwoErrors(inner, outer) {
@@ -673,10 +656,12 @@
       if (typeof options.construct === 'function') this._construct = options.construct;
     }
     Stream.call(this, options);
-    const self = this;
-    constructStream(this, function () {
-      if (self._readableState.needReadable) maybeReadMore(self, self._readableState);
-    }, isDuplex);
+    if (typeof this._construct === 'function') {
+      const self = this;
+      constructStream(this, function () {
+        if (self._readableState.needReadable) maybeReadMore(self, self._readableState);
+      }, isDuplex);
+    }
     if (signal !== undefined) attachConstructorSignal(this, signal);
   }
   Object.setPrototypeOf(Readable.prototype, Stream.prototype);
@@ -1001,7 +986,7 @@
     const doEnd = !pipeOptions || pipeOptions.end !== false;
     const endFn = doEnd ? onend : unpipe;
     if (state.endEmitted) {
-      nextTick(endFn);
+      __franken_stream_next_tick(endFn);
     } else {
       src.once('end', endFn);
     }
@@ -1129,7 +1114,7 @@
         if (state.length) {
           emitReadable(stream);
         } else if (!state.reading) {
-          nextTick(nReadingNextTick, stream);
+          __franken_stream_next_tick(nReadingNextTick, stream);
         }
       }
     }
@@ -1157,13 +1142,13 @@
   };
   Readable.prototype.removeListener = function (event, listener) {
     const result = Stream.prototype.removeListener.call(this, event, listener);
-    if (event === 'readable') nextTick(updateReadableListening, this);
+    if (event === 'readable') __franken_stream_next_tick(updateReadableListening, this);
     return result;
   };
   Readable.prototype.off = Readable.prototype.removeListener;
   Readable.prototype.removeAllListeners = function (event) {
     const result = Stream.prototype.removeAllListeners.apply(this, arguments);
-    if (event === 'readable' || event === undefined) nextTick(updateReadableListening, this);
+    if (event === 'readable' || event === undefined) __franken_stream_next_tick(updateReadableListening, this);
     return result;
   };
   function updateReadableListening(self) {
@@ -1186,7 +1171,7 @@
       state.flowing = !state.readableListening;
       if (!state.resumeScheduled) {
         state.resumeScheduled = true;
-        nextTick(resumeNT, this, state);
+        __franken_stream_next_tick(resumeNT, this, state);
       }
     }
     state.paused = false;
@@ -1332,7 +1317,7 @@
     const state = stream._readableState;
     if (!state.endEmitted) {
       state.ended = true;
-      nextTick(endReadableNT, state, stream);
+      __franken_stream_next_tick(endReadableNT, state, stream);
     }
   }
   function endReadableNT(state, stream) {
@@ -1341,7 +1326,7 @@
       releaseFinishedConstructorSignal(stream);
       stream.emit('end');
       if (stream.writable && stream.allowHalfOpen === false) {
-        nextTick(endWritableNT, stream);
+        __franken_stream_next_tick(endWritableNT, stream);
       } else if (state.autoDestroy) {
         const writableState = stream._writableState;
         const autoDestroy = !writableState
@@ -1421,8 +1406,10 @@
       stopped = true;
       reading = false;
       close(error).then(
-        function () { nextTick(callback, error); },
-        function (closeError) { nextTick(callback, aggregateTwoErrors(closeError, error)); },
+        function () { __franken_stream_next_tick(deliverError, callback, error); },
+        function (closeError) {
+          __franken_stream_next_tick(deliverError, callback, aggregateTwoErrors(closeError, error));
+        },
       );
     };
     async function close(error) {
@@ -1550,7 +1537,6 @@
     this.corked = 0;
     this.sync = true;
     this.bufferProcessing = false;
-    const self = this;
     this.onwrite = function (error) { onwrite(stream, error); };
     this.writecb = null;
     this.writelen = 0;
@@ -1566,7 +1552,6 @@
     this.closed = false;
     this.closeEmitted = false;
     this[kOnFinished] = [];
-    void self;
   }
   function resetBuffer(state) {
     state.buffered = [];
@@ -1596,12 +1581,14 @@
       if (typeof options.construct === 'function') this._construct = options.construct;
     }
     Stream.call(this, options);
-    const self = this;
-    constructStream(this, function () {
-      const state = self._writableState;
-      if (!state.writing) clearBuffer(self, state);
-      finishMaybe(self, state);
-    });
+    if (typeof this._construct === 'function') {
+      const self = this;
+      constructStream(this, function () {
+        const state = self._writableState;
+        if (!state.writing) clearBuffer(self, state);
+        finishMaybe(self, state);
+      });
+    }
     if (signal !== undefined) attachConstructorSignal(this, signal);
   }
   Object.setPrototypeOf(Writable.prototype, Stream.prototype);
@@ -1653,7 +1640,7 @@
       error = errors.destroyed('write');
     }
     if (error) {
-      nextTick(callback, error);
+      __franken_stream_next_tick(deliverError, callback, error);
       errorOrDestroy(stream, error, true);
       return error;
     }
@@ -1756,7 +1743,7 @@
       if (!state.errored) state.errored = error;
       if (stream._readableState && !stream._readableState.errored) stream._readableState.errored = error;
       if (sync) {
-        nextTick(onwriteError, stream, state, error, callback);
+        __franken_stream_next_tick(onwriteError, stream, state, error, callback);
       } else {
         onwriteError(stream, state, error, callback);
       }
@@ -1767,7 +1754,7 @@
           state.afterWriteTickInfo.count++;
         } else {
           state.afterWriteTickInfo = { count: 1, callback: callback, stream: stream, state: state };
-          nextTick(afterWriteTick, state.afterWriteTickInfo);
+          __franken_stream_next_tick(afterWriteTick, state.afterWriteTickInfo);
         }
       } else {
         if (!state.ending && !state.destroyed && state.length === 0 && state.needDrain) {
@@ -1794,9 +1781,14 @@
       state.needDrain = false;
       stream.emit('drain');
     }
-    while (count-- > 0) {
-      state.pendingcb--;
-      if (callback !== nop) callback(null);
+    if (callback === nop) {
+      state.pendingcb -= count;
+    } else {
+      // Real callbacks may reenter the stream and observe each completion.
+      while (count-- > 0) {
+        state.pendingcb--;
+        callback(null);
+      }
     }
     if (state.destroyed) errorBuffer(state);
     // Completion after a write callback still crosses a nextTick boundary.
@@ -1921,7 +1913,7 @@
     }
     if (typeof callback === 'function') {
       if (error || state.finished) {
-        nextTick(callback, error);
+        __franken_stream_next_tick(deliverError, callback, error);
       } else {
         state[kOnFinished].push(callback);
       }
@@ -1950,7 +1942,7 @@
         state.prefinished = true;
         stream.emit('prefinish');
         state.pendingcb++;
-        nextTick(finish, stream, state);
+        __franken_stream_next_tick(finish, stream, state);
       }
     }
     state.sync = true;
@@ -1973,23 +1965,17 @@
       }
     }
   }
+  function finishMaybeNT(stream, state) {
+    if (needFinish(state)) finish(stream, state);
+    else state.pendingcb--;
+  }
   function finishMaybe(stream, state, sync) {
     if (needFinish(state)) {
       prefinish(stream, state);
       if (state.pendingcb === 0 && needFinish(state)) {
-        if (sync) {
-          state.pendingcb++;
-          nextTick(function () {
-            if (needFinish(state)) {
-              finish(stream, state);
-            } else {
-              state.pendingcb--;
-            }
-          });
-        } else {
-          state.pendingcb++;
-          finish(stream, state);
-        }
+        state.pendingcb++;
+        if (sync) __franken_stream_next_tick(finishMaybeNT, stream, state);
+        else finish(stream, state);
       }
     }
   }
@@ -2043,7 +2029,7 @@
   Writable.prototype.destroy = function (error, callback) {
     const state = this._writableState;
     if (!state.destroyed && (state.bufferedIndex < state.buffered.length || state[kOnFinished].length)) {
-      nextTick(errorBuffer, state);
+      __franken_stream_next_tick(errorBuffer, state);
     }
     destroy.call(this, error, callback);
     return this;
@@ -2169,7 +2155,7 @@
       }
       if (value != null) self.push(value);
       if (readableState.ended) {
-        nextTick(callback);
+        __franken_stream_next_tick(callback);
       } else if (writableState.ended || length === readableState.length
         || readableState.length < readableState.highWaterMark) {
         callback();
@@ -2288,18 +2274,18 @@
     stream.on('close', onclose);
     if (cancellation) {
       removeAbort = cancellation.listen(onabort);
-      if (cancellation.aborted()) nextTick(onabort);
+      if (cancellation.aborted()) __franken_stream_next_tick(onabort);
     }
     if (closed) {
-      nextTick(onclose);
+      __franken_stream_next_tick(onclose);
     } else if ((writableState && writableState.errorEmitted) || (readableState && readableState.errorEmitted)) {
-      if (!emitsClose) nextTick(onclosed);
+      if (!emitsClose) __franken_stream_next_tick(onclosed);
     } else if (!readable && (!emitsClose || isReadable(stream))
       && (writableFinished || isWritable(stream) === false)) {
-      nextTick(onclosed);
+      __franken_stream_next_tick(onclosed);
     } else if (!writable && (!emitsClose || isWritable(stream))
       && (readableFinished || isReadable(stream) === false)) {
-      nextTick(onclosed);
+      __franken_stream_next_tick(onclosed);
     }
     function cleanup() {
       callback = nop;
@@ -2602,7 +2588,7 @@
         // on success. Function stages receive completion cancellation too.
         cancellation.abort(error);
         if (!error) cleanups.forEach(function (cleanup) { cleanup(); });
-        if (!setupThrew) nextTick(callback, error, value);
+        if (!setupThrew) __franken_stream_next_tick(deliverPipelineResult, callback, error, value);
       } finally { updating = false; }
     }
     function ownStream(stream, reading, writing, end) {
@@ -2716,7 +2702,7 @@
       } else { sourceDone(error); }
     });
     const destinationCleanup = eos(dst, { readable: false, writable: true }, destinationDone);
-    if (isReadableFinished(src)) nextTick(endFn);
+    if (isReadableFinished(src)) __franken_stream_next_tick(endFn);
     else src.once('end', endFn);
     src.pipe(dst, { end: false });
     return function () {
@@ -2946,7 +2932,7 @@
       if (outputReadable) {
         tail.on('readable', drain);
         tail.on('end', onend);
-        if (tail.readableEnded) nextTick(onend);
+        if (tail.readableEnded) __franken_stream_next_tick(onend);
       }
     } catch (error) {
       // Endpoint getters and listener registration are guest-observable. A

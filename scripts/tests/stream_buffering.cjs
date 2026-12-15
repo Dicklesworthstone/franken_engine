@@ -361,6 +361,39 @@ async function writePressureTrace(io, objectMode, highWaterMark, kind) {
   return events;
 }
 
+async function checkWriteCompletions(filename) {
+  const jobs = [];
+  const stream = compileStream(fs.readFileSync(filename, 'utf8'), filename)(
+    require('node:events').EventEmitter, require('node:string_decoder'),
+    (callback, ...args) => { jobs.push(callback); process.nextTick(callback, ...args); });
+  const w = new stream.Writable({ objectMode: true, write(value, encoding, done) { done(); } });
+  for (let i = 0; i < 2048; i++) w.write(i);
+  assert.equal(jobs.length, 1);
+  // Count bookkeeping work only during completion of the no-callback batch.
+  const state = w._writableState;
+  let pending = state.pendingcb, updates = 0;
+  assert.equal(pending, 2048);
+  Object.defineProperty(state, 'pendingcb', {
+    get() { return pending; }, set(value) { pending = value; updates++; },
+  });
+  await tick();
+  assert.equal(pending, 0);
+  assert.equal(updates, 1, 'settle a callback-free batch in one step');
+
+  jobs.length = 0;
+  const seen = [];
+  for (let i = 0; i < 32; i++) {
+    w.write(i, error => { assert.ifError(error); seen.push(i); });
+  }
+  assert.equal(jobs.length, 32, 'distinct callbacks keep their tick positions');
+  assert.equal(new Set(jobs).size, 1, 'reuse the write completion handler');
+  assert.equal(seen.length, 0);
+  w.end(() => seen.push('end'));
+  await tick();
+  assert.deepEqual(seen, [...Array.from({ length: 32 }, (_, i) => i), 'end']);
+  assert.equal(pending, 0);
+}
+
 async function checkWritable(stream) {
   const result = {};
   for (const objectMode of [true, false]) {
@@ -424,6 +457,7 @@ async function sourceTests(filename) {
   }
   await tick();
   const writable = await checkWritable(stream);
+  await checkWriteCompletions(filename);
   return { queue, readableModes: modes, fixtureOutputs, writable, bufferLimits };
 }
 if (require.main === module) {

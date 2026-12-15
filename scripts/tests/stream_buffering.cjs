@@ -323,8 +323,55 @@ async function writableProbe(stream, n, kind = 'ordinary') {
   return { observable: { seen, callbacks, events, returns }, moved, compactions };
 }
 
+async function writePressureTrace(io, objectMode, highWaterMark, kind) {
+  const events = [];
+  let release;
+  let nested = false;
+  const value = objectMode ? {} : Buffer.from('abc');
+  const w = new io.Writable({ objectMode, highWaterMark,
+    write(chunk, encoding, done) {
+      events.push(['write', this.writableLength, this.writableNeedDrain]);
+      if (kind === 'reentrant' && !nested) {
+        nested = true;
+        events.push(['nested', this.write(value), this.writableNeedDrain]);
+        done();
+      } else if (kind === 'pending' || kind === 'reentrant') release = done;
+      else if (kind === 'error') done(new Error('failed'));
+      else done();
+    },
+  });
+  w.on('drain', () => events.push('drain'));
+  w.on('error', error => events.push(error.message));
+  w.on('finish', () => events.push('finish'));
+  w.on('close', () => events.push('close'));
+  function shared(error) { events.push(['shared', error && error.message]); }
+  if (kind === 'cork') w.cork();
+  const count = ['pending', 'error', 'reentrant'].includes(kind) ? 1 : 8;
+  for (let i = 0; i < count; i++) {
+    const result = kind === 'none' ? w.write(value)
+      : w.write(value, kind === 'distinct' ? error => events.push([i, error]) : shared);
+    events.push(['returned', result, w.writableLength, w.writableNeedDrain]);
+    if (i === 3) process.nextTick(() => events.push('middle'));
+  }
+  if (kind === 'cork') w.uncork();
+  if (release) release();
+  await tick();
+  if (kind !== 'error') w.end(() => events.push('ended'));
+  await tick();
+  return events;
+}
+
 async function checkWritable(stream) {
   const result = {};
+  for (const objectMode of [true, false]) {
+    for (const limit of [0, 1, 3]) {
+      for (const kind of ['none', 'shared', 'distinct', 'pending', 'reentrant', 'cork', 'error']) {
+        const expected = await writePressureTrace(nativeStream, objectMode, limit, kind);
+        assert.deepEqual(await writePressureTrace(stream, objectMode, limit, kind), expected,
+          `writable pressure: objectMode=${objectMode} highWaterMark=${limit} ${kind}`);
+      }
+    }
+  }
   for (const kind of ['ordinary', 'reentrant', 'vector', 'error']) {
     const actual = await writableProbe(stream, 2048, kind);
     const expected = await writableProbe(nativeStream, 2048, kind);

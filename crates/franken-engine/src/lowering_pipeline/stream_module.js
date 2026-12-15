@@ -1666,8 +1666,6 @@
       && chunk !== null && !state.ending && !state.destroyed) {
       state.pendingcb++;
       state.length += 1;
-      const ret = state.length < state.highWaterMark;
-      if (!ret) state.needDrain = true;
       if (state.writing || state.bufferProcessing || state.corked || state.errored || !state.constructed) {
         state.buffered.push({ chunk: chunk, encoding: state.defaultEncoding, callback: nop });
         if (state.allBuffers && state.defaultEncoding !== 'buffer') state.allBuffers = false;
@@ -1679,6 +1677,10 @@
         this._write(chunk, state.defaultEncoding, state.onwrite);
         state.sync = false;
       }
+      // A synchronous _write can consume the whole chunk or buffer more.
+      // Only the outstanding length can require a later drain.
+      const ret = state.length === 0 || state.length < state.highWaterMark;
+      if (!ret) state.needDrain = true;
       return ret && !state.errored && !state.destroyed;
     }
     return writeChunk(this, chunk, encoding, callback) === true;
@@ -1702,8 +1704,6 @@
   function writeOrBuffer(stream, state, chunk, encoding, callback) {
     const length = state.objectMode ? 1 : chunk.length;
     state.length += length;
-    const ret = state.length < state.highWaterMark;
-    if (!ret) state.needDrain = true;
     if (state.writing || state.bufferProcessing || state.corked || state.errored || !state.constructed) {
       state.buffered.push({ chunk: chunk, encoding: encoding, callback: callback });
       if (state.allBuffers && encoding !== 'buffer') state.allBuffers = false;
@@ -1716,6 +1716,8 @@
       stream._write(chunk, encoding, state.onwrite);
       state.sync = false;
     }
+    const ret = state.length === 0 || state.length < state.highWaterMark;
+    if (!ret) state.needDrain = true;
     return ret && !state.errored && !state.destroyed;
   }
   function doWrite(stream, state, writev, length, chunk, encoding, callback) {

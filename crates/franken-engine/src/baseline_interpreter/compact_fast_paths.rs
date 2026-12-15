@@ -4022,6 +4022,34 @@ impl InterpreterCore {
         )
     }
 
+    // A user function with an initialized backing can use the same own-slot
+    // cache as an object. Resolve the current owner on every read. A miss
+    // must use the original callable as the receiver for inherited getters.
+    fn fast_function_read_owner(
+        &self,
+        module: &Ir3Module,
+        function: &Value,
+        key: &JsString,
+    ) -> Option<ObjectId> {
+        let name = key.as_str()?;
+        if matches!(name, "prototype" | "__proto__")
+            || matches!(function, Value::Closure(id)
+                if !is_public_closure_prop(&self.closure_method_metadata, *id))
+        {
+            return None;
+        }
+        let owner = self.function_own_property_object(module, function).ok()??;
+        let object = self.heap.get(owner.0 as usize)?;
+        // Tier R initializes the identity and prototype on demand. Leave
+        // that work to it, and only admit a present, public own key. The
+        // shape guard below excludes accessor slots on both hits and misses.
+        (&object.callable_identity()?.value == function
+            && (object.prototype.is_some() || object.is_null_prototype)
+            && object.property_labels_exact_empty()
+            && object.properties.contains_key(name))
+        .then_some(owner)
+    }
+
     #[cold]
     #[inline(never)]
     fn fast_get_prop_ic_miss(
@@ -6176,12 +6204,8 @@ impl InterpreterCore {
                     // A string result may exceed the memory budget even when
                     // the receiver/key lookup and inline cache were valid.
                     let mut read_witness = det_witness;
-                    let obj_kind = match &self.registers.value[base + obj_reg] {
-                        Value::Object(oid) => Some(*oid),
-                        Value::Str(_) => None,
-                        _ => break,
-                    };
-                    if let Some(oid) = obj_kind {
+                    let receiver = &self.registers.value[base + obj_reg];
+                    if !matches!(receiver, Value::Str(_)) {
                         let static_key = if is_static {
                             let Some(s) = module.constant_pool.get(op.payload as usize) else {
                                 break;
@@ -6196,6 +6220,18 @@ impl InterpreterCore {
                                 Value::Str(s) => Some(s),
                                 _ => None,
                             },
+                        };
+                        let oid = match receiver {
+                            Value::Object(oid) => *oid,
+                            Value::Function(_) | Value::Closure(_) => {
+                                let Some(owner) = key_str_opt.and_then(|key| {
+                                    self.fast_function_read_owner(module, receiver, key)
+                                }) else {
+                                    break;
+                                };
+                                owner
+                            }
+                            _ => break,
                         };
                         if let Some(key_str) = key_str_opt {
                             let ic_slot = &mut ic_table.slots[ip];
@@ -13415,20 +13451,91 @@ mod tests {
 
     #[test]
     fn fast_method_string_codes_stay_in_the_quantum_across_calls() {
+        assert_reads_stay_in_quantum(
+            r#"let text = "a\uD83D\uDE00\uD800", s = 0;"#,
+            &[
+                "text.charCodeAt(i & 3)",
+                "text.codePointAt(i & 3)",
+                "text.charAt(i & 3).length",
+                "text.at((i & 3) - 4).length",
+                "text[i & 3].length",
+                "text['2'].length",
+                "text[-0].length",
+            ],
+        );
+    }
+
+    #[test]
+    fn fast_function_own_reads_stay_in_quantum() {
+        assert_reads_stay_in_quantum(
+            "function f(x) { return x; } f.cost = 7; let s = 0, key = 'cost';",
+            &["f.cost", "f[key]"],
+        );
+        assert_reads_stay_in_quantum("const f = x => x; f.cost = 9; let s = 0;", &["f.cost"]);
+    }
+
+    #[test]
+    fn fast_function_own_reads_stop_when_the_stored_label_changes() {
+        use super::{JsString, Label, RuntimePropertyKey};
+
+        let module = lower_script("function f() {} f.cost = 7; f;");
+        let mut config = InterpreterConfig::quickjs_defaults();
+        config.granted_capabilities = test_capabilities();
+        let mut core = InterpreterCore::new(config, "function-property");
+        let function = core.execute(&module).unwrap().value;
+        let key = JsString::from("cost");
+        let owner = core
+            .fast_function_read_owner(&module, &function, &key)
+            .expect("public own field");
+        core.set_own_property_label(owner, "cost", &Label::Secret)
+            .unwrap();
+        assert!(
+            core.fast_function_read_owner(&module, &function, &key)
+                .is_none()
+        );
+        assert_eq!(
+            core.runtime_property_label(owner, &RuntimePropertyKey::String(key)),
+            Label::Secret
+        );
+    }
+
+    #[test]
+    fn fast_function_own_reads_recheck_owner_value_and_descriptor() {
+        for (src, answer) in [
+            (
+                "function f() {} function g() {} f.cost=3; g.cost=7;
+                 let s=0; for(let i=0;i<80;i++) s+=(i&1?f:g).cost; s;",
+                400,
+            ),
+            (
+                "function f() {} f.cost=2; let s=0;
+                 for(let i=0;i<80;i++){if(i===37) f.cost=5; s+=f.cost;} s;",
+                289,
+            ),
+            (
+                "function f() {} f.cost=2; let s=0, calls=0;
+                 for(let i=0;i<80;i++){
+                   if(i===37) Object.defineProperty(f,'cost',{get(){calls++;return this===f?5:0;}});
+                   s+=f.cost;
+                 } calls*1000+s;",
+                43289,
+            ),
+            (
+                "function f() {} Object.setPrototypeOf(f,{cost:5}); f.cost=2; let s=0;
+                 for(let i=0;i<80;i++){if(i===37) delete f.cost; s+=f.cost;} s;",
+                289,
+            ),
+        ] {
+            assert_fast_matches_tier_r(src, Value::Int(answer), 100_000);
+        }
+    }
+
+    fn assert_reads_stay_in_quantum(setup: &str, reads: &[&str]) {
         use super::InterpreterError;
 
-        for read in [
-            "text.charCodeAt(i & 3)",
-            "text.codePointAt(i & 3)",
-            "text.charAt(i & 3).length",
-            "text.at((i & 3) - 4).length",
-            "text[i & 3].length",
-            "text['2'].length",
-            "text[-0].length",
-        ] {
+        for read in reads {
             let module = lower_script(&format!(
-                r#"let text = "a\uD83D\uDE00\uD800", s = 0;
-                   for (let i=0; i<2000; ++i) s += {read}; s;"#
+                "{setup} for (let i=0; i<2000; ++i) s += {read}; s;"
             ));
             let program = CompactTier1Program::compile(&module).unwrap();
             let at_header = || {
@@ -13459,7 +13566,7 @@ mod tests {
             );
             assert!(
                 fast.instructions_executed > start + 128,
-                "left the string loop on {read}"
+                "left the loop on {read} with {setup}"
             );
             slow.config.instruction_budget = fast.instructions_executed;
             assert!(matches!(

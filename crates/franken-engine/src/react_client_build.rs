@@ -417,13 +417,12 @@ impl ReactHydrationBuild {
         if self.hydration_hash != expected_hash {
             return Err(malformed());
         }
-        let expected_div = format!(
-            "<div id=\"{}\" data-franken-hydration-hash=\"{}\">{}</div>",
-            self.container_id,
-            self.hydration_hash.to_hex(),
-            self.ssr.rendered_html
-        );
-        if !self.index_html.contains(&expected_div) {
+        // The serialized hashes can be recomputed over stale assets. Bind the
+        // executable imports, payload and root to the verified graph pair.
+        if self.bootstrap_code != generate_hydration_bootstrap(&self.client, &self.ssr)?
+            || self.index_html
+                != generate_hydration_index_html(&self.client, &self.ssr, expected_hash)?
+        {
             return Err(malformed());
         }
         Ok(())
@@ -6806,6 +6805,50 @@ export function Header(props) {
         let mut tampered = hydration.clone();
         tampered.ssr.rendered_html.push_str("<!-- tampered -->");
         assert!(tampered.verify_integrity().is_err());
+
+        // Keep the correct root and a valid checksum while changing only the
+        // provider imported by the page.
+        let mut stale_page = hydration.clone();
+        stale_page.index_html = stale_page
+            .index_html
+            .replace("react-dom-client.mjs", "previous-client.mjs");
+        stale_page.index_html_hash = ContentHash::compute(stale_page.index_html.as_bytes());
+        assert_ne!(stale_page.index_html_hash, hydration.index_html_hash);
+        assert_eq!(
+            stale_page.verify_integrity().unwrap_err().code,
+            "FE-REACT-HYDRATION-INTEGRITY"
+        );
+
+        // A syntactically valid bootstrap can still reference the wrong graph,
+        // even with a matching manifest and index regenerated around its hash.
+        let mut stale_script = hydration.clone();
+        stale_script.bootstrap_code = stale_script.bootstrap_code.replace(
+            &stale_script.client_graph_hash.to_hex(),
+            &stale_script.ssr_graph_hash.to_hex(),
+        );
+        stale_script.bootstrap_hash = ContentHash::compute(stale_script.bootstrap_code.as_bytes());
+        assert_ne!(stale_script.bootstrap_hash, hydration.bootstrap_hash);
+        stale_script.hydration_hash = hydration_identity_hash(
+            &stale_script.container_id,
+            &stale_script.entry_asset,
+            &stale_script.bootstrap_asset,
+            stale_script.client_graph_hash,
+            stale_script.ssr_graph_hash,
+            stale_script.html_hash,
+            stale_script.bootstrap_hash,
+        )
+        .unwrap();
+        stale_script.index_html = generate_hydration_index_html(
+            &stale_script.client,
+            &stale_script.ssr,
+            stale_script.hydration_hash,
+        )
+        .unwrap();
+        stale_script.index_html_hash = ContentHash::compute(stale_script.index_html.as_bytes());
+        assert_eq!(
+            stale_script.verify_integrity().unwrap_err().code,
+            "FE-REACT-HYDRATION-INTEGRITY"
+        );
 
         let mut tampered_html = hydration;
         tampered_html.index_html = tampered_html

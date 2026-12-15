@@ -467,15 +467,15 @@ function renderFixtures(React, render) {
 }
 module.exports = { fixtures, renderFixtures };
 
-if (typeof require === 'function' && require.main === module) {
+async function runTests() {
   const assert = require('node:assert/strict'), { test } = require('node:test');
   const fs = require('node:fs'), path = require('node:path');
   const file = process.env.REACT_SSR_SOURCE || path.join(__dirname, '../../crates/franken-engine/src/react_client_build.rs');
   const rust = fs.readFileSync(file, 'utf8'), marker = 'const SSR_JSX_RUNTIME_SOURCE: &str = r#"';
   assert.equal(rust.split(marker).length, 2, 'one exact embedded SSR runtime');
   const source = rust.split(marker)[1].split('"#;')[0];
-  const candidate = new Function('"use strict";\n' +
-    source.replace(/^export (const|function|class) /gm, '$1 ').replace('export default {', 'return {'))();
+  // Load the actual module, including its exports, unchanged.
+  const { default: candidate } = await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'));
   const lanes = [['candidate', candidate, element => JSON.parse(candidate.__frankenRenderSsrEntry({ default: element })).html]];
   if (process.env.REACT_REFERENCE_ROOT) {
     assert.equal(process.env.NODE_ENV, 'production', 'the React 18.3.1 oracle requires NODE_ENV=production');
@@ -484,6 +484,26 @@ if (typeof require === 'function' && require.main === module) {
     assert.equal(reference.version, '18.3.1');
     assert.equal(server.version, '18.3.1');
     lanes.push(['react-18.3.1', reference, element => server.renderToString(element)]);
+    test('useId matches React across variable-width forks and repeated base-32 spills', () => {
+      function tree(React, seed) {
+        const h = React.createElement;
+        function Leaf() { return h('i', { id: React.useId() }, React.useId()); }
+        function Branch(props) { return h('aside', { id: React.useId() }, props.children); }
+        let node = h(Leaf);
+        for (let depth = 0; depth < 32; depth++) {
+          seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+          const children = Array((seed >>> 8) % 33 + 1).fill(null);
+          children[seed % children.length] = node;
+          node = seed & 1 ? children : h(Branch, null, children);
+        }
+        return node;
+      }
+      for (let seed = 0; seed < 256; seed++) {
+        const expected = server.renderToString(tree(reference, seed));
+        const actual = JSON.parse(candidate.__frankenRenderSsrEntry({ default: tree(candidate, seed) }));
+        assert.equal(actual.html, expected, 'tree seed ' + seed);
+      }
+    });
   }
   for (const [name, react, render] of lanes) {
     for (const fixture of fixtures(react).concat(renderFixtures(react, render))) {
@@ -495,5 +515,12 @@ if (typeof require === 'function' && require.main === module) {
     assert.throws(() => candidate.Children.count(children), {
       name: 'RangeError', message: 'React.Children traversal exceeded maximum depth'
     });
+  });
+}
+
+if (typeof require === 'function' && require.main === module) {
+  runTests().catch(error => {
+    console.error(error);
+    process.exitCode = 1;
   });
 }

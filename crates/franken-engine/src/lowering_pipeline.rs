@@ -17407,13 +17407,26 @@ fn expr_is_global_object_ref(
     }
 }
 
+fn is_dynamic_codegen_constructor_name(name: &str) -> bool {
+    matches!(
+        name,
+        "Function" | "AsyncFunction" | "GeneratorFunction" | "AsyncGeneratorFunction"
+    )
+}
+
 fn is_unshadowed_dynamic_function_callee(
     callee: &Expression,
     binding_lookup: &BTreeMap<String, BindingId>,
-) -> bool {
+) -> Option<&'static str> {
     match callee {
-        Expression::Identifier(name) => {
-            name == "Function" && !has_source_lexical_binding(binding_lookup, name)
+        Expression::Identifier(name) if !has_source_lexical_binding(binding_lookup, name) => {
+            match name.as_str() {
+                "Function" => Some("Function"),
+                "AsyncFunction" => Some("AsyncFunction"),
+                "GeneratorFunction" => Some("GeneratorFunction"),
+                "AsyncGeneratorFunction" => Some("AsyncGeneratorFunction"),
+                _ => None,
+            }
         }
         Expression::Member {
             object,
@@ -17427,11 +17440,45 @@ fn is_unshadowed_dynamic_function_callee(
             computed,
             ..
         } => {
-            expr_is_global_object_ref(object, binding_lookup)
-                && static_member_property_name(property, *computed)
-                    .is_some_and(|prop| prop == "Function")
+            let prop_name = static_member_property_name(property, *computed)?;
+            if expr_is_global_object_ref(object, binding_lookup) {
+                return match prop_name.as_str() {
+                    "Function" => Some("Function"),
+                    "AsyncFunction" => Some("AsyncFunction"),
+                    "GeneratorFunction" => Some("GeneratorFunction"),
+                    "AsyncGeneratorFunction" => Some("AsyncGeneratorFunction"),
+                    _ => None,
+                };
+            }
+            if prop_name == "constructor" {
+                match object.as_ref() {
+                    Expression::Function { .. } | Expression::ArrowFunction { .. } => {
+                        return Some("Function.constructor");
+                    }
+                    Expression::Member {
+                        object: proto_owner,
+                        property: proto_prop,
+                        computed: proto_computed,
+                        ..
+                    }
+                    | Expression::OptionalMember {
+                        object: proto_owner,
+                        property: proto_prop,
+                        computed: proto_computed,
+                        ..
+                    } if static_member_property_name(proto_prop, *proto_computed).as_deref()
+                        == Some("prototype")
+                        && is_unshadowed_dynamic_function_callee(proto_owner, binding_lookup)
+                            .is_some() =>
+                    {
+                        return Some("Function.prototype.constructor");
+                    }
+                    _ => {}
+                }
+            }
+            None
         }
-        _ => false,
+        _ => None,
     }
 }
 
@@ -17480,7 +17527,7 @@ fn check_member_ambient_authority_violation(
         None => return Ok(()),
     };
     let required_effect = if ambient_base == "globalThis"
-        && prop_for_check == "Function"
+        && is_dynamic_codegen_constructor_name(prop_for_check)
         && binding_lookup.contains_key(FORBID_DYNAMIC_CODEGEN_SENTINEL)
     {
         Some(EffectKind::Eval)
@@ -17552,7 +17599,7 @@ fn check_global_object_destructuring_pattern(
                     }
                     continue;
                 };
-                let required_effect = if key_name == "Function"
+                let required_effect = if is_dynamic_codegen_constructor_name(&key_name)
                     && binding_lookup.contains_key(FORBID_DYNAMIC_CODEGEN_SENTINEL)
                 {
                     Some(EffectKind::Eval)
@@ -17642,7 +17689,7 @@ fn check_global_object_assignment_pattern(
             }
             continue;
         };
-        let required_effect = if key_name == "Function"
+        let required_effect = if is_dynamic_codegen_constructor_name(&key_name)
             && binding_lookup.contains_key(FORBID_DYNAMIC_CODEGEN_SENTINEL)
         {
             Some(EffectKind::Eval)
@@ -19379,7 +19426,13 @@ fn lower_expression_to_ir1_inner(
             }
             // Check for ambient authority violation on direct identifier access
             if !has_source_lexical_binding(binding_lookup, name)
-                && let Some(required_effect) = required_effect_for_ambient_authority(name, None)
+                && let Some(required_effect) = if is_dynamic_codegen_constructor_name(name)
+                    && binding_lookup.contains_key(FORBID_DYNAMIC_CODEGEN_SENTINEL)
+                {
+                    Some(EffectKind::Eval)
+                } else {
+                    required_effect_for_ambient_authority(name, None)
+                }
                 && let Err(caller_profile) =
                     check_ambient_authority_allowed(required_effect, root_scope_id, binding_lookup)
             {
@@ -19683,16 +19736,26 @@ fn lower_expression_to_ir1_inner(
                 label_counter,
                 span_table,
             )?;
-            lower_expression_to_ir1(
-                right,
-                ops,
-                bindings,
-                binding_lookup,
-                binding_index,
-                root_scope_id,
-                label_counter,
-                span_table,
-            )?;
+            if *operator == BinaryOperator::Instanceof
+                && let Expression::Identifier(name) = right.as_ref()
+                && !has_source_lexical_binding(binding_lookup, name)
+                && is_dynamic_codegen_constructor_name(name)
+            {
+                // Pure prototype-chain check (`x instanceof Function`) does not
+                // invoke dynamic code generation even under `forbid_dynamic_codegen`.
+                ops.push(Ir1Op::LoadName { name: name.clone() });
+            } else {
+                lower_expression_to_ir1(
+                    right,
+                    ops,
+                    bindings,
+                    binding_lookup,
+                    binding_index,
+                    root_scope_id,
+                    label_counter,
+                    span_table,
+                )?;
+            }
             ops.push(Ir1Op::BinaryOp {
                 operator: *operator,
             });
@@ -20896,14 +20959,15 @@ fn lower_expression_to_ir1_inner(
                 });
             }
             if binding_lookup.contains_key(FORBID_DYNAMIC_CODEGEN_SENTINEL)
-                && is_unshadowed_dynamic_function_callee(callee, binding_lookup)
+                && let Some(accessor) =
+                    is_unshadowed_dynamic_function_callee(callee, binding_lookup)
                 && let Err(caller_profile) =
                     check_ambient_authority_allowed(EffectKind::Eval, root_scope_id, binding_lookup)
             {
                 return Err(LoweringPipelineError::AmbientAuthorityViolation {
                     required_effect: EffectKind::Eval,
                     caller_profile,
-                    accessor: "Function".to_string(),
+                    accessor: accessor.to_string(),
                     span: *span,
                 });
             }
@@ -23693,14 +23757,15 @@ fn lower_expression_to_ir1_inner(
             callee, arguments, ..
         } => {
             if binding_lookup.contains_key(FORBID_DYNAMIC_CODEGEN_SENTINEL)
-                && is_unshadowed_dynamic_function_callee(callee, binding_lookup)
+                && let Some(accessor) =
+                    is_unshadowed_dynamic_function_callee(callee, binding_lookup)
                 && let Err(caller_profile) =
                     check_ambient_authority_allowed(EffectKind::Eval, root_scope_id, binding_lookup)
             {
                 return Err(LoweringPipelineError::AmbientAuthorityViolation {
                     required_effect: EffectKind::Eval,
                     caller_profile,
-                    accessor: "Function".to_string(),
+                    accessor: accessor.to_string(),
                     span: None,
                 });
             }

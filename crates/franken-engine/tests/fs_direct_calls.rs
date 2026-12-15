@@ -356,13 +356,12 @@ fn bound_writes_retain_the_secret_flow_refusal() {
     ] {
         let report =
             analyze_authority_footprint(source, "bound-secret-write.js", ParseGoal::Script);
-        assert_ne!(report.outcome(), CheckOutcome::Clean);
+        assert_eq!(report.outcome(), CheckOutcome::FindingsPresent);
         assert!(
-            report
-                .fail_closed_reason
-                .as_deref()
-                .is_some_and(|reason| { reason.contains("unauthorized flow") }),
-            "the original IFC boundary must reject this data flow: {report:?}"
+            report.findings.iter().any(|finding| {
+                finding.error_code == "FE-CAP-0002" && finding.message.contains("unauthorized flow")
+            }),
+            "the original IFC boundary must reject this data flow as FE-CAP-0002: {report:?}"
         );
     }
 }

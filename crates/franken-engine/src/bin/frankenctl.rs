@@ -7550,7 +7550,11 @@ fn execute_run(args: RunArgs) -> Result<i32, String> {
     }
     write_json_bytes_stdout(&output_bytes)?;
 
-    Ok(0)
+    // Canonical CLI exit disposition shared with `agent-sandbox` (M1-S2,
+    // bd-rc-2026-12-14-bridge-kbhh6.3): emit the full signed report for
+    // strict replay, then exit with code 3 whenever an in-flight guardplane
+    // hook requested a non-allow containment action.
+    Ok(CliExitDisposition::from_evidence_entries(&result.evidence_entries).exit_code())
 }
 
 fn emit_run_profile(
@@ -8516,13 +8520,48 @@ fn execute_agent_sandbox(args: AgentSandboxArgs) -> Result<i32, String> {
     // A contained run must not look like a successful one to the agent
     // framework consuming this shim (bd-9vouw.60): the report is still
     // written, and the exit code says the guardplane stopped the agent.
-    Ok(agent_sandbox_exit_code(
-        result
-            .evidence_entries
-            .iter()
-            .filter_map(|entry| entry.metadata.get("hook_requested_action"))
-            .map(String::as_str),
-    ))
+    Ok(CliExitDisposition::from_evidence_entries(&result.evidence_entries).exit_code())
+}
+
+/// Canonical CLI process exit disposition shared across `frankenctl run` and
+/// `frankenctl agent-sandbox` (M1-S2, `bd-rc-2026-12-14-bridge-kbhh6.3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CliExitDisposition {
+    AllowCompleted,
+    GuardplaneContained,
+}
+
+impl CliExitDisposition {
+    fn from_hook_requested_actions<'a>(
+        hook_requested_actions: impl IntoIterator<Item = &'a str>,
+    ) -> Self {
+        if hook_requested_actions
+            .into_iter()
+            .any(|action| !action.eq_ignore_ascii_case("allow"))
+        {
+            Self::GuardplaneContained
+        } else {
+            Self::AllowCompleted
+        }
+    }
+
+    fn from_evidence_entries(
+        entries: &[frankenengine_engine::evidence_ledger::EvidenceEntry],
+    ) -> Self {
+        Self::from_hook_requested_actions(
+            entries
+                .iter()
+                .filter_map(|entry| entry.metadata.get("hook_requested_action"))
+                .map(String::as_str),
+        )
+    }
+
+    const fn exit_code(self) -> i32 {
+        match self {
+            Self::AllowCompleted => 0,
+            Self::GuardplaneContained => AGENT_SANDBOX_EXIT_CONTAINED,
+        }
+    }
 }
 
 /// `agent-sandbox` exit code for a run that produced a report: 0 when the
@@ -8533,17 +8572,10 @@ fn execute_agent_sandbox(args: AgentSandboxArgs) -> Result<i32, String> {
 /// `containment_action` alone cannot tell, because it is also computed for
 /// runs that completed.
 fn agent_sandbox_exit_code<'a>(hook_requested_actions: impl IntoIterator<Item = &'a str>) -> i32 {
-    if hook_requested_actions
-        .into_iter()
-        .any(|action| !action.eq_ignore_ascii_case("allow"))
-    {
-        AGENT_SANDBOX_EXIT_CONTAINED
-    } else {
-        0
-    }
+    CliExitDisposition::from_hook_requested_actions(hook_requested_actions).exit_code()
 }
 
-/// Documented `agent-sandbox` exit code for a guardplane-contained run.
+/// Documented `run` / `agent-sandbox` exit code for a guardplane-contained run.
 const AGENT_SANDBOX_EXIT_CONTAINED: i32 = 3;
 
 fn resolve_run_explain_path(args: &RunArgs) -> Option<PathBuf> {

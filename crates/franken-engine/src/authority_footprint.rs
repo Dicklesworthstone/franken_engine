@@ -37,14 +37,15 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::ast::{ParseGoal, SourceSpan};
+use crate::ast::{ParseGoal, SourceSpan, Statement, SyntaxTree};
 use crate::capability::RuntimeCapability;
 use crate::effect_set::EffectKind;
+use crate::ifc_artifacts::Label;
 use crate::ir_contract::{Ir0Module, Ir2Module};
 use crate::jsx_tsx_parser::JsxRuntimeMode;
 use crate::lowering_pipeline::{
-    Ir2FlowProofArtifact, LoweringContext, LoweringPipelineError, has_ambient_fs_require,
-    lower_ir0_to_ir3,
+    EVAL_VALUE_CAPABILITY, Ir2FlowProofArtifact, LoweringContext, LoweringPipelineError,
+    has_ambient_fs_require, lower_ir0_to_ir3,
 };
 use crate::parser::{CanonicalEs2020Parser, ParserOptions};
 use crate::react_compilation_pipeline::{
@@ -495,6 +496,9 @@ pub fn capability_for_effect(effect: EffectKind) -> RuntimeCapability {
 /// textual prefix is not an authority proof. Retain the legacy best-effort
 /// mapping only for tags outside the registry, with the raw tag still recorded.
 fn capability_for_tag(tag: &str) -> Option<RuntimeCapability> {
+    if tag == EVAL_VALUE_CAPABILITY {
+        return Some(RuntimeCapability::VmDispatch);
+    }
     if let Some(row) = crate::capability::hostcall_registry_row(tag) {
         return row.authority;
     }
@@ -503,6 +507,33 @@ fn capability_for_tag(tag: &str) -> Option<RuntimeCapability> {
             .next()
             .and_then(RuntimeCapability::from_tag_str)
     })
+}
+
+/// Detect top-level ESM imports targeting restricted host-authority Node built-ins
+/// that are not mediated by first-class safe facades. Returns the first restricted
+/// `(EffectKind, accessor, SourceSpan)` so `frankenctl check` reports an exact
+/// `FE-CAP-0001` violation instead of returning a false-negative `Clean` verdict.
+fn detect_restricted_host_module_import(
+    tree: &SyntaxTree,
+) -> Option<(EffectKind, String, SourceSpan)> {
+    for statement in &tree.body {
+        if let Statement::Import(import) = statement {
+            let raw = import.source.to_string_lossy();
+            let normalized = raw.strip_prefix("node:").unwrap_or(&raw);
+            let effect = match normalized {
+                "child_process" | "worker_threads" | "cluster" => Some(EffectKind::ProcSpawn),
+                "net" | "http" | "https" | "http2" | "dns" | "dgram" | "tls" => {
+                    Some(EffectKind::NetConnect)
+                }
+                "vm" | "inspector" => Some(EffectKind::Eval),
+                _ => None,
+            };
+            if let Some(required_effect) = effect {
+                return Some((required_effect, format!("import \"{raw}\""), import.span));
+            }
+        }
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -859,14 +890,22 @@ pub fn analyze_authority_footprint_with_react_language(
         }
     }
 
+    if let Some((required_effect, accessor, span)) =
+        detect_restricted_host_module_import(&syntax_tree)
+    {
+        return report_from_ambient_violation(base(true), required_effect, accessor, Some(span));
+    }
+
     let ir0 = Ir0Module::from_syntax_tree_with_source(syntax_tree, source_label, &prepared_source);
     let context = LoweringContext::new(
         CHECK_TRACE_ID.to_string(),
         CHECK_DECISION_ID.to_string(),
         CHECK_POLICY_ID.to_string(),
     )
+    .with_forbid_dynamic_codegen(true)
     .with_typed_hostcall_annotations(typed_hostcall_annotations);
 
+    #[deny(unreachable_patterns)]
     let report = match lower_ir0_to_ir3(&ir0, &context) {
         Ok(output) => {
             report_from_clean_lowering(base(true), &output.ir2, &output.ir2_flow_proof_artifact)
@@ -877,7 +916,30 @@ pub fn analyze_authority_footprint_with_react_language(
             span,
             ..
         }) => report_from_ambient_violation(base(true), required_effect, accessor, span),
-        Err(other) => fail_closed(format!("unsupported or unanalyzable construct: {other}")),
+        Err(LoweringPipelineError::UnauthorizedFlow {
+            op_index,
+            source_label,
+            sink_clearance,
+            detail,
+        }) => report_from_unauthorized_flow(
+            base(true),
+            op_index,
+            source_label,
+            sink_clearance,
+            detail,
+        ),
+        Err(
+            err @ (LoweringPipelineError::EmptyIr0Body
+            | LoweringPipelineError::IrContractValidation { .. }
+            | LoweringPipelineError::InvariantViolation { .. }
+            | LoweringPipelineError::TypedHostcallContract { .. }
+            | LoweringPipelineError::FlowLatticeFailure { .. }
+            | LoweringPipelineError::SemanticViolation(_)
+            | LoweringPipelineError::UnsupportedSyntax(_)
+            | LoweringPipelineError::ValueStackUnderflow
+            | LoweringPipelineError::AllocationBudgetExceeded { .. }
+            | LoweringPipelineError::TooManyArguments { .. }),
+        ) => fail_closed(format!("unsupported or unanalyzable construct: {err}")),
     };
 
     if let Some(lookup) = source_map_lookup.as_ref() {
@@ -921,6 +983,34 @@ fn report_from_ambient_violation(
     });
     report.least_authority_suggestion = format!(
         "mediate `{accessor}` through an explicit `{capability}` capability grant (never widen the ambient profile), or remove the ambient access. Lowering fail-closes on the first ambient violation — re-run `frankenctl check` after resolving this one to surface any others."
+    );
+    report.finalize()
+}
+
+/// Build the report for a file that hit a fail-closed IFC flow violation at
+/// lowering time. Surfaces `FE-CAP-0002` (`UnauthorizedFlow`) with exact
+/// source/sink labels instead of collapsing the file to `Unanalyzable`.
+fn report_from_unauthorized_flow(
+    mut report: AuthorityFootprintReport,
+    op_index: usize,
+    source_label: Label,
+    sink_clearance: Label,
+    detail: String,
+) -> AuthorityFootprintReport {
+    report.analysis_completeness = AnalysisCompleteness::BoundedAtFirstViolation;
+    report.findings.push(CheckFinding {
+        error_code: CheckFindingKind::UnauthorizedFlow.error_code().to_string(),
+        kind: CheckFindingKind::UnauthorizedFlow,
+        confidence: FindingConfidence::Definite,
+        message: format!(
+            "unauthorized flow detected at op {op_index}: {source_label:?} -> {sink_clearance:?} ({detail})"
+        ),
+        accessor: None,
+        implied_capability: None,
+        location: None,
+    });
+    report.least_authority_suggestion = format!(
+        "remove the forbidden {source_label:?} -> {sink_clearance:?} data flow or mediate it through an explicit signed declassification route (FE-CAP-0003). Lowering fail-closes on the first unauthorized flow — re-run `frankenctl check` after resolving this one to surface any others."
     );
     report.finalize()
 }
@@ -1023,6 +1113,30 @@ fn report_from_clean_lowering(
             implied_capability: None,
             location: span_for(obligation.op_index),
         });
+    }
+
+    // Indirect `eval` value reads (`const e = eval`, `(0, eval)(...)`) lower to
+    // the inert `EVAL_VALUE_CAPABILITY` sentinel so intrinsic-table modules can
+    // still load (bd-9vouw.191), while throwing `EvalError` if called at runtime.
+    // Static `check` must surface this dynamic-eval authority surface as a
+    // definite FE-CAP-0001 finding rather than returning a false-negative Clean.
+    for requirement in &report.required_capabilities {
+        if requirement.capability_tag == EVAL_VALUE_CAPABILITY {
+            report.findings.push(CheckFinding {
+                error_code: CheckFindingKind::AmbientAuthorityViolation
+                    .error_code()
+                    .to_string(),
+                kind: CheckFindingKind::AmbientAuthorityViolation,
+                confidence: FindingConfidence::Definite,
+                message: format!(
+                    "indirect access to `eval` (`{EVAL_VALUE_CAPABILITY}`) touches dynamic code evaluation authority ({}); calling it throws EvalError at runtime unless mediated",
+                    RuntimeCapability::VmDispatch
+                ),
+                accessor: Some("eval".to_string()),
+                implied_capability: Some(RuntimeCapability::VmDispatch),
+                location: requirement.call_sites.first().cloned(),
+            });
+        }
     }
 
     // Hostcalls whose capability names a declassification route are an IFC
@@ -1401,12 +1515,22 @@ mod tests {
             );
             let report =
                 analyze_authority_footprint(&source, "crypto-secret-fs.js", ParseGoal::Script);
-            assert_eq!(report.outcome(), CheckOutcome::Unanalyzable, "{report:?}");
+            assert!(report.analyzable, "{report:?}");
+            assert_eq!(
+                report.outcome(),
+                CheckOutcome::FindingsPresent,
+                "{report:?}"
+            );
+            assert_eq!(
+                report.analysis_completeness,
+                AnalysisCompleteness::BoundedAtFirstViolation
+            );
             assert!(
-                report
-                    .fail_closed_reason
-                    .as_deref()
-                    .is_some_and(|reason| reason.contains("Secret -> Internal")),
+                report.findings.iter().any(|finding| {
+                    finding.kind == CheckFindingKind::UnauthorizedFlow
+                        && finding.error_code == "FE-CAP-0002"
+                        && finding.message.contains("Secret -> Internal")
+                }),
                 "the entropy source must retain its Secret label at either filesystem operand: {report:?}"
             );
         }
@@ -1692,11 +1816,23 @@ mod tests {
             ParseGoal::Script,
         );
         assert_eq!(
-            unauthorized.analysis_completeness,
-            AnalysisCompleteness::Unanalyzable,
-            "Internal -> Public typed hostcall flow must fail closed during lowering"
+            unauthorized.outcome(),
+            CheckOutcome::FindingsPresent,
+            "Internal -> Public typed hostcall flow must emit FE-CAP-0002 during lowering"
         );
-        assert!(!unauthorized.analyzable);
+        assert_eq!(
+            unauthorized.analysis_completeness,
+            AnalysisCompleteness::BoundedAtFirstViolation,
+            "Internal -> Public typed hostcall flow must fail closed at first violation"
+        );
+        assert!(
+            unauthorized.findings.iter().any(|finding| {
+                finding.kind == CheckFindingKind::UnauthorizedFlow
+                    && finding.error_code == "FE-CAP-0002"
+                    && finding.message.contains("Internal -> Public")
+            }),
+            "expected FE-CAP-0002 Internal -> Public finding: {unauthorized:?}"
+        );
 
         for evasion in [
             "const g = globalThis;\nconst { process: p } = g;\nconst x = p.env.PATH;\n",

@@ -10,6 +10,15 @@ const events = require('node:events');
 const decoder = require('node:string_decoder');
 const node = require('node:stream');
 const { compileStream } = require('./stream_buffering.cjs');
+// Reference-only expectations. Backports changed the host primitives at
+// different minor releases. The engine's disposal contract stays fixed.
+const [major, minor] = process.versions.node.split('.').map(Number);
+const hostUsesSignalSlots = major > 26 || (major === 26 && minor >= 10) ||
+  (major === 24 && minor >= 22);
+const hostDisposesToNull = (major === 22 && minor < 17) || (major === 24 && minor < 2);
+const hostSuppressesCleanupFailure = major > 26 || (major === 26 && minor >= 3) ||
+  (major === 24 && minor >= 20);
+
 const source = fs.readFileSync(process.env.STREAM_SOURCE || path.join(__dirname,
   '../../crates/franken-engine/src/lowering_pipeline/stream_module.js'), 'utf8');
 function load(dependencies) {
@@ -289,15 +298,26 @@ test('reference difference: constructor captures signal once; Node 22.16 reads i
     }
   }
 });
-test('host boundary: Node AbortSignal intrinsics accept proxy signals and inspect preexisting own properties', () => {
+test('host boundary: Node AbortSignal intrinsics on proxies and shadowed properties', () => {
   // This documents the primitive supplied by this host test, not an engine
   // security guarantee. Native Rust accessor behavior must be tested natively.
-  const signal = new AbortController().signal;
+  const controller = new AbortController(), signal = controller.signal;
   const getter = Object.getOwnPropertyDescriptor(AbortSignal.prototype, 'aborted').get;
   assert.equal(Reflect.apply(getter, new Proxy(signal, {}), []), false);
   const failure = new Error('preexisting property');
-  Object.defineProperty(signal, 'aborted', { get() { throw failure; } });
-  assert.throws(() => AbortSignal.any([signal]), error => error === failure);
+  let reads = 0;
+  Object.defineProperty(signal, 'aborted', { get() { reads++; throw failure; } });
+  if (hostUsesSignalSlots) {
+    const joined = AbortSignal.any([signal]);
+    assert.equal(joined.aborted, false);
+    controller.abort(failure);
+    assert.equal(joined.aborted, true);
+    assert.equal(joined.reason, failure);
+    assert.equal(reads, 0);
+  } else {
+    assert.throws(() => AbortSignal.any([signal]), error => error === failure);
+    assert.equal(reads, 1);
+  }
 });
 
 // Exercise the production Web adapter together with the complete production
@@ -689,7 +709,8 @@ for (const [label, io] of [['candidate', candidate], ['node', node]]) {
       const observation = observed(stream, t);
       stream.on('close', () => trace.push('close'));
       const disposal = stream[Symbol.asyncDispose]().then(value => {
-        assert.equal(value, undefined); settled = true; trace.push('disposed');
+        assert.equal(value, label === 'node' && hostDisposesToNull ? null : undefined);
+        settled = true; trace.push('disposed');
       });
       assert.equal(stream.destroyed, true);
       await tick();
@@ -764,10 +785,9 @@ for (const [label, io] of [['candidate', candidate], ['node', node]]) {
       });
       const observation = observed(stream, t);
       const disposal = stream[Symbol.asyncDispose]();
-      // Node 24 settles from the retained disposal AbortError and suppresses
-      // this callback failure. The shipped eos observer retains its existing
-      // stronger contract: unsuccessful cleanup rejects with its real error.
-      if (label === 'node') await disposal;
+      // Some Node releases settle from the retained disposal AbortError.
+      // The engine always rejects with the real cleanup error.
+      if (label === 'node' && hostSuppressesCleanupFailure) assert.equal(await disposal, undefined);
       else await assert.rejects(disposal, error => error === failure);
       await observation.closed;
       assert.equal(initialError.name, 'AbortError');

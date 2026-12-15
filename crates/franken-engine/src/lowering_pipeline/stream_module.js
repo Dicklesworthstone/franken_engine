@@ -1537,9 +1537,54 @@
     this.corked = 0;
     this.sync = true;
     this.bufferProcessing = false;
-    this.onwrite = function (error) { onwrite(stream, error); };
+    // Keep a single completion function per stream. The implementation can
+    // call it detached or with an arbitrary receiver, so capture the owner.
+    this.onwrite = function (error) {
+      const state = stream._writableState;
+      const sync = state.sync;
+      const callback = state.writecb;
+      if (typeof callback !== 'function') {
+        errorOrDestroy(stream, errors.multipleCallback());
+        return;
+      }
+      state.writing = false;
+      state.writecb = null;
+      state.length -= state.writelen;
+      state.writelen = 0;
+      if (error) {
+        if (!state.errored) state.errored = error;
+        if (stream._readableState && !stream._readableState.errored) stream._readableState.errored = error;
+        if (sync) {
+          __franken_stream_next_tick(onwriteError, stream, state, error, callback);
+        } else {
+          onwriteError(stream, state, error, callback);
+        }
+        return;
+      }
+      if (state.buffered.length > state.bufferedIndex) clearBuffer(stream, state);
+      if (!sync) {
+        afterWrite(stream, state, 1, callback);
+      } else if (callback === nop) {
+        // A pending completion already checks for drain and finish. Keep
+        // the last real callback's tick position across callback-free writes.
+        if (state.afterWritePending) {
+          state.pendingcb--;
+          if (state.ending) finishMaybe(stream, state, true);
+        } else {
+          state.afterWritePending = true;
+          __franken_stream_next_tick(afterWrite, stream, state, 1, nop);
+        }
+      } else if (state.afterWriteTickInfo !== null && state.afterWriteTickInfo.callback === callback) {
+        state.afterWriteTickInfo.count++;
+      } else {
+        state.afterWritePending = true;
+        state.afterWriteTickInfo = { count: 1, callback: callback, stream: stream, state: state };
+        __franken_stream_next_tick(afterWriteTick, state.afterWriteTickInfo);
+      }
+    };
     this.writecb = null;
     this.writelen = 0;
+    this.afterWritePending = false;
     this.afterWriteTickInfo = null;
     resetBuffer(this);
     this.pendingcb = 0;
@@ -1649,16 +1694,19 @@
   }
   Writable.prototype.write = function (chunk, encoding, callback) {
     const state = this._writableState;
-    if (encoding === undefined && callback === undefined && state.objectMode
+    if (state.objectMode && ((encoding === undefined && callback === undefined) || typeof encoding === 'function')
       && chunk !== null && !state.ending && !state.destroyed) {
+      // write(value) and write(value, callback) use the default encoding.
+      const done = encoding || nop;
       state.pendingcb++;
       state.length += 1;
       if (state.writing || state.bufferProcessing || state.corked || state.errored || !state.constructed) {
-        state.buffered.push({ chunk: chunk, encoding: state.defaultEncoding, callback: nop });
+        state.buffered.push({ chunk: chunk, encoding: state.defaultEncoding, callback: done });
         if (state.allBuffers && state.defaultEncoding !== 'buffer') state.allBuffers = false;
+        if (done !== nop) state.allNoop = false;
       } else {
         state.writelen = 1;
-        state.writecb = nop;
+        state.writecb = done;
         state.writing = true;
         state.sync = true;
         this._write(chunk, state.defaultEncoding, state.onwrite);
@@ -1727,62 +1775,19 @@
     errorBuffer(state);
     errorOrDestroy(stream, error);
   }
-  function onwrite(stream, error) {
-    const state = stream._writableState;
-    const sync = state.sync;
-    const callback = state.writecb;
-    if (typeof callback !== 'function') {
-      errorOrDestroy(stream, errors.multipleCallback());
-      return;
-    }
-    state.writing = false;
-    state.writecb = null;
-    state.length -= state.writelen;
-    state.writelen = 0;
-    if (error) {
-      if (!state.errored) state.errored = error;
-      if (stream._readableState && !stream._readableState.errored) stream._readableState.errored = error;
-      if (sync) {
-        __franken_stream_next_tick(onwriteError, stream, state, error, callback);
-      } else {
-        onwriteError(stream, state, error, callback);
-      }
-    } else {
-      if (state.buffered.length > state.bufferedIndex) clearBuffer(stream, state);
-      if (sync) {
-        if (state.afterWriteTickInfo !== null && state.afterWriteTickInfo.callback === callback) {
-          state.afterWriteTickInfo.count++;
-        } else {
-          state.afterWriteTickInfo = { count: 1, callback: callback, stream: stream, state: state };
-          __franken_stream_next_tick(afterWriteTick, state.afterWriteTickInfo);
-        }
-      } else {
-        if (!state.ending && !state.destroyed && state.length === 0 && state.needDrain) {
-          state.needDrain = false;
-          stream.emit('drain');
-        }
-        state.pendingcb--;
-        if (callback !== nop) callback(null);
-        if (state.destroyed) errorBuffer(state);
-        // Completion after a write callback still crosses a nextTick boundary.
-        // Emitting finish here can overtake readable end and callback-scheduled
-        // work, even when _write itself completed asynchronously (bd-305gi.2).
-        if (state.ending) finishMaybe(stream, state, true);
-      }
-    }
-  }
   function afterWriteTick(info) {
     info.state.afterWriteTickInfo = null;
     return afterWrite(info.stream, info.state, info.count, info.callback);
   }
   function afterWrite(stream, state, count, callback) {
+    state.afterWritePending = false;
     const needDrain = !state.ending && !state.destroyed && state.length === 0 && state.needDrain;
     if (needDrain) {
       state.needDrain = false;
       stream.emit('drain');
     }
     if (callback === nop) {
-      state.pendingcb -= count;
+      state.pendingcb--;
     } else {
       // Real callbacks may reenter the stream and observe each completion.
       while (count-- > 0) {

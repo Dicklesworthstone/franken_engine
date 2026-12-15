@@ -95,13 +95,14 @@ async function syncWrites(stream, mode) {
     let accepted;
     if (mode === 'none') accepted = w.write(i);
     else if (mode === 'shared') accepted = w.write(i, shared);
+    else if (mode === 'mixed') accepted = i % 2 === 0 ? w.write(i, shared) : w.write(i);
     else accepted = w.write(i, error => { assert.equal(completed, i); shared(error); });
     assert.equal(accepted, true);
   }
   assert.equal(completed, 0);
   w.end();
   await tick();
-  assert.equal(completed, mode === 'none' ? 0 : count);
+  assert.equal(completed, mode === 'none' ? 0 : mode === 'mixed' ? count / 2 : count);
   assert.equal(w.writableLength, 0);
   assert.equal(w.writableFinished, true);
   return sum;
@@ -131,6 +132,7 @@ const cases = [
   ['vector_writes_65536', stream => writes(stream, true), 2147450880],
   ['sync_no_callback_65536', stream => syncWrites(stream, 'none'), 2147450880],
   ['sync_shared_callback_65536', stream => syncWrites(stream, 'shared'), 2147450880],
+  ['sync_mixed_callbacks_65536', stream => syncWrites(stream, 'mixed'), 2147450880],
   ['sync_distinct_callbacks_65536', stream => syncWrites(stream, 'distinct'), 2147450880],
   ['backpressured_pipeline_2048', pipeline, 2096128],
 ];

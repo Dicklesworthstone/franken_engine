@@ -135,6 +135,17 @@ original.destroy();
 console.log('buffer-limits', refusals, coerced, stream.getDefaultHighWaterMark(false) === byteDefault,
   stream.getDefaultHighWaterMark(true) === objectDefault);
 
+const order = [];
+const mixed = new stream.Writable({
+  objectMode: true, highWaterMark: 1, write(chunk, encoding, done) { done(); }
+});
+function shared() { order.push('callback'); }
+mixed.write(1, shared);
+process.nextTick(() => order.push('marker'));
+mixed.write(2);
+mixed.write(3, shared);
+mixed.end(() => order.push('end'));
+
 let constructions = 0;
 for (const name of ['Duplex', 'Transform', 'PassThrough']) {
   refused(() => new stream[name]({
@@ -143,6 +154,7 @@ for (const name of ['Duplex', 'Transform', 'PassThrough']) {
   }), 'TypeError', 'ERR_INVALID_ARG_VALUE');
 }
 setImmediate(() => {
+  check(order.join(',') === 'callback,callback,marker,end', 'mixed write completion order');
   check(constructions === 0, 'a failed constructor started acquiring resources');
   console.log('failed-construction', constructions);
 });

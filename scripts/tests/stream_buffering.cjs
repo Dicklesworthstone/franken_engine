@@ -361,18 +361,51 @@ async function writePressureTrace(io, objectMode, highWaterMark, kind) {
   return events;
 }
 
+async function mixedWriteTrace(io, pattern, corked) {
+  const events = [];
+  const w = new io.Writable({ objectMode: true, highWaterMark: 1,
+    write(value, encoding, done) { done(); },
+  });
+  const record = name => events.push([name, w._writableState.pendingcb]);
+  const callbacks = [undefined, () => record('first'), () => record('second')];
+  w.on('drain', () => record('drain'));
+  w.on('finish', () => record('finish'));
+  for (let i = 0; i < pattern.length; i++) {
+    if (corked && i === 1) w.cork();
+    w.write(i, callbacks[pattern[i]]);
+    record('write' + i);
+    process.nextTick(() => record('tick' + i));
+  }
+  if (corked) w.uncork();
+  record('submitted');
+  await tick();
+  w.end(() => record('end'));
+  await tick();
+  return events;
+}
+
 async function checkWriteCompletions(filename) {
   const jobs = [];
   const stream = compileStream(fs.readFileSync(filename, 'utf8'), filename)(
     require('node:events').EventEmitter, require('node:string_decoder'),
     (callback, ...args) => { jobs.push(callback); process.nextTick(callback, ...args); });
+  // Interleave two callback identities and callback-free writes across tick
+  // boundaries. A write without a callback must not split a shared callback.
+  for (let i = 0; i < 3 ** 4; i++) {
+    const pattern = i.toString(3).padStart(4, '0');
+    for (const corked of [false, true]) {
+      assert.deepEqual(await mixedWriteTrace(stream, pattern, corked),
+        await mixedWriteTrace(nativeStream, pattern, corked), `mixed writes ${pattern}, corked=${corked}`);
+    }
+  }
+  jobs.length = 0;
   const w = new stream.Writable({ objectMode: true, write(value, encoding, done) { done(); } });
   for (let i = 0; i < 2048; i++) w.write(i);
   assert.equal(jobs.length, 1);
   // Count bookkeeping work only during completion of the no-callback batch.
   const state = w._writableState;
   let pending = state.pendingcb, updates = 0;
-  assert.equal(pending, 2048);
+  assert.equal(pending, 1, 'only the first callback-free completion needs a tick');
   Object.defineProperty(state, 'pendingcb', {
     get() { return pending; }, set(value) { pending = value; updates++; },
   });

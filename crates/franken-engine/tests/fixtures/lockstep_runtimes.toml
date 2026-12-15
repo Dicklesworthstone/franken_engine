@@ -10,6 +10,7 @@ args = ["--experimental-vm-modules", "--no-warnings", "scripts/lockstep_runtime_
 [[runtimes]]
 runtime_id = "bun"
 display_name = "Bun Stable"
-version_pin = "bun@1.1.34"
+# 1.1.34 lacks compile-only validation for both vm constructors.
+version_pin = "bun@1.4.5"
 command = "bun"
 args = ["scripts/lockstep_runtime_adapter_bun.mjs"]

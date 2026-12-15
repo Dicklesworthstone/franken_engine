@@ -1557,10 +1557,27 @@ fn execute_engine(
             match parser.parse(fixture.source.as_str(), goal) {
                 Ok(tree) => {
                     allocation_estimate = estimate_syntax_tree_allocation_count(&tree);
-                    (
-                        EngineObservation::Hash(tree.canonical_hash()),
-                        Some("ok".to_string()),
-                    )
+                    let hash = tree.canonical_hash();
+                    // Phase-0 goldens record grammar trees, including those
+                    // with early errors. Runtime adapters compile the source,
+                    // so compare them with the same static checks as eval.
+                    // Reuse the parsed tree and retain its independent digest.
+                    let verdict = if config
+                        .engines
+                        .iter()
+                        .any(|spec| spec.kind == HarnessEngineKind::ExternalCommand)
+                    {
+                        match crate::checked_syntax_tree(&fixture.source, goal, Some(tree)) {
+                            Ok(_) => "ok",
+                            Err(error) if error.exception_name == Some("SyntaxError") => {
+                                "syntax_error"
+                            }
+                            Err(_) => "error",
+                        }
+                    } else {
+                        "ok"
+                    };
+                    (EngineObservation::Hash(hash), Some(verdict.to_string()))
                 }
                 Err(error) => {
                     allocation_estimate = 1;
@@ -2199,6 +2216,61 @@ mod tests {
         assert_eq!(config.engines.len(), 2);
         assert_eq!(config.engines[0].engine_id, "franken_canonical");
         assert_eq!(config.engines[1].engine_id, "fixture_expected_hash");
+    }
+
+    #[test]
+    fn canonical_runtime_verdict_checks_early_errors_and_preserves_grammar_hash() {
+        let grammar = MultiEngineHarnessConfig::with_defaults(7);
+        let mut runtime = grammar.clone();
+        runtime.engines[1] = HarnessEngineSpec {
+            engine_id: "node".to_string(),
+            display_name: "Node.js".to_string(),
+            kind: HarnessEngineKind::ExternalCommand,
+            version_pin: "node@22.11.0".to_string(),
+            command: Some("node".to_string()),
+            args: vec!["scripts/lockstep_runtime_adapter_node.mjs".to_string()],
+        };
+        let catalog: HarnessFixtureCatalog = serde_json::from_str(include_str!(
+            "../tests/fixtures/parser_phase0_semantic_fixtures.json"
+        ))
+        .expect("phase-0 fixture catalog");
+        let mut fixture = catalog
+            .fixtures
+            .into_iter()
+            .find(|f| f.id == "module_export_named")
+            .expect("undeclared local export fixture");
+        let observe = |config: &MultiEngineHarnessConfig, fixture: &HarnessFixtureSpec, goal| {
+            execute_engine(
+                &config.engines[0],
+                fixture,
+                goal,
+                config.seed,
+                config,
+                &SourceTelemetryStats::from_source(&fixture.source),
+            )
+            .expect("canonical observation")
+        };
+        for (config, verdict) in [(&grammar, "ok"), (&runtime, "syntax_error")] {
+            let result = observe(config, &fixture, ParseGoal::Module);
+            assert_eq!(result.parse_verdict.as_deref(), Some(verdict));
+            assert_eq!(
+                result.observation,
+                EngineObservation::Hash(fixture.expected_hash.clone())
+            );
+        }
+        for (goal, source, expected) in [
+            (ParseGoal::Module, "export { missing as x }", "syntax_error"),
+            (ParseGoal::Module, "export { a as b }; const a = 1;", "ok"),
+            (ParseGoal::Module, "export { a } from 'pkg';", "ok"),
+            (ParseGoal::Script, "x; let x = 1;", "ok"),
+            (ParseGoal::Script, "const x = 1; x = 2;", "ok"),
+        ] {
+            fixture.goal = goal.as_str().to_string();
+            fixture.source = source.to_string();
+            let result = observe(&runtime, &fixture, goal);
+            assert_eq!(result.parse_verdict.as_deref(), Some(expected), "{source}");
+            assert!(matches!(result.observation, EngineObservation::Hash(_)));
+        }
     }
 
     #[test]

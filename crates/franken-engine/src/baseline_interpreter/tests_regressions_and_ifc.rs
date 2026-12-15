@@ -204,6 +204,29 @@ const missing = read();
     }
 
     #[test]
+    fn implicit_array_link_respects_a_detached_array_prototype() {
+        let source = r#"
+const a = [];
+const sub = Object.create(a);
+const state = obj => ["hasOwnProperty" in obj, typeof obj.hasOwnProperty,
+  "constructor" in obj, typeof obj.constructor, typeof obj.map].join(":");
+const p = Array.prototype;
+delete p.constructor;
+const before = state(sub);
+Object.setPrototypeOf(p, null);
+const detached = [state(a), state(sub), state(p)].join("|");
+Object.setPrototypeOf(p, Object.prototype);
+[before, detached, state(sub)].join("|");
+"#;
+        assert_eq!(
+            eval(source),
+            "true:function:true:function:function|false:undefined:false:undefined:function|\
+             false:undefined:false:undefined:function|false:undefined:false:undefined:function|\
+             true:function:true:function:function"
+        );
+    }
+
+    #[test]
     fn inherited_virtual_methods_and_misses_cross_proxy_boundary_once() {
         let source = r#"
 const target = Object.create(Map.prototype);

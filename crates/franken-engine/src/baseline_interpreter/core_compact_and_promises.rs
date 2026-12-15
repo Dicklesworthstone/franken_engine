@@ -6621,10 +6621,9 @@ impl InterpreterCore {
     /// The [[Prototype]] link user code observes (bd-9vouw.34). Ordinary
     /// objects and arrays are allocated without a stored link. Unless that
     /// link was explicitly nulled, it is the realm's %Array.prototype%
-    /// (arrays) or %Object.prototype%, which ends every chain. Only
-    /// intrinsics that already exist are followed: one never allocated holds
-    /// no properties to find, and [`Self::chain_reaches_object_prototype`]
-    /// answers membership without allocating.
+    /// (arrays) or %Object.prototype%. Only allocated intrinsics are
+    /// followed. On a missing link, the terminal object's null flag
+    /// distinguishes a detached chain from an implicit default prototype.
     pub(super) fn observable_prototype_link(
         &self,
         object: &HeapObject,
@@ -6687,26 +6686,6 @@ impl InterpreterCore {
             // unallocated %Object.prototype% is pristine, an explicit null
             // ends the chain without the accessor.
             match self.observable_prototype_link(object, current) {
-                Some(next) => current = next,
-                None => return !object.is_null_prototype,
-            }
-        }
-        false
-    }
-
-    /// Whether `id`'s chain ends at %Object.prototype%, allocated or not; an
-    /// explicit null link ends it before.
-    pub(super) fn chain_reaches_object_prototype(&self, id: ObjectId) -> bool {
-        let object_prototype = self.builtin_prototypes.get("Object").copied();
-        let mut current = id;
-        for _ in 0..MAX_PROTOTYPE_CHAIN_DEPTH {
-            if Some(current) == object_prototype {
-                return true;
-            }
-            let Some(object) = self.heap.get(current.0 as usize) else {
-                return false;
-            };
-            match object.prototype {
                 Some(next) => current = next,
                 None => return !object.is_null_prototype,
             }
@@ -6848,20 +6827,6 @@ impl InterpreterCore {
         })
     }
 
-    // The main walk already tested each canonical prototype for the key.
-    // Only implicit collection and Object members remain (bd-9vouw.252).
-    fn chain_has_virtual_builtin_property(&self, object_id: ObjectId, key: &str) -> bool {
-        if key == "size"
-            && let Some(owner) = self.collection_size_owner(object_id)
-            && !self.canonical_virtual_name_deleted(owner, key)
-        {
-            return true;
-        }
-        (key == "constructor" || Self::object_prototype_method(key).is_some())
-            && self.chain_reaches_object_prototype(object_id)
-            && !self.canonical_virtual_name_deleted("Object", key)
-    }
-
     /// Walk the prototype chain to find a property value.
     pub(super) fn prototype_chain_get(
         &mut self,
@@ -6916,11 +6881,11 @@ impl InterpreterCore {
             }
         }
 
-        let mut current = Some(object_id);
+        let mut id = object_id;
         let mut depth = initial_depth;
         let mut visited = ChainGuard::default();
 
-        while let Some(id) = current {
+        let ends_with_default_link = loop {
             if depth >= MAX_PROTOTYPE_CHAIN_DEPTH || !visited.insert(id) {
                 match self.config.witness_mode {
                     crate::deterministic_replay::WitnessMode::BoundaryOnly => {}
@@ -7027,9 +6992,14 @@ impl InterpreterCore {
                 self.capture_property_resolution_found(key, id, depth + 1);
                 return Ok(val);
             }
-            current = self.observable_prototype_link(object, id);
             depth += 1;
-        }
+            let Some(next) = self.observable_prototype_link(object, id) else {
+                // An array's implicit link may have led to a detached
+                // Array.prototype. Only the actual last link decides.
+                break !object.is_null_prototype;
+            };
+            id = next;
+        };
 
         // The walk above already checked materialized iterator owners.
         // URLSearchParams also has an implicit native receiver (bd-9vouw.126).
@@ -7129,8 +7099,8 @@ impl InterpreterCore {
         // A pristine %Object.prototype% can still be implicit. The walk
         // already resolved every materialized constructor at its owner.
         if key_text == "constructor"
-            && self.chain_reaches_object_prototype(object_id)
-            && !self.canonical_virtual_property_deleted("Object", key)
+            && ends_with_default_link
+            && !self.builtin_prototypes.contains_key("Object")
         {
             return Ok(Value::BuiltinFunction(
                 BuiltinFunction::standard_constructor("Object"),
@@ -7192,9 +7162,9 @@ impl InterpreterCore {
         // Object.prototype: `Object.create(null)` dictionaries have no
         // `toString` / `hasOwnProperty` (a key like "toString" read a builtin
         // function), matching the `in` check's rule.
-        if let Some(builtin) = Self::object_prototype_method(key_text)
-            && self.chain_reaches_object_prototype(object_id)
-            && !self.canonical_virtual_property_deleted("Object", key)
+        if ends_with_default_link
+            && let Some(builtin) = Self::object_prototype_method(key_text)
+            && !self.builtin_prototypes.contains_key("Object")
         {
             return Ok(Value::BuiltinFunction(builtin));
         }
@@ -10920,9 +10890,9 @@ impl InterpreterCore {
             if self.active_inline_callback_context_label.is_some() {
                 self.reflect_observe_selected_property(object_id, key)?;
             }
-            let mut current = Some(object_id);
+            let mut id = object_id;
             let mut depth = depth;
-            while let Some(id) = current {
+            let ends_with_default_link = loop {
                 if depth >= MAX_PROTOTYPE_CHAIN_DEPTH {
                     return Err(InterpreterError::StackOverflow {
                         depth: depth as usize,
@@ -10959,9 +10929,12 @@ impl InterpreterCore {
                 {
                     return Ok(true);
                 }
-                current = self.observable_prototype_link(object, id);
                 depth += 1;
-            }
+                let Some(next) = self.observable_prototype_link(object, id) else {
+                    break !object.is_null_prototype;
+                };
+                id = next;
+            };
             if matches!(
                 key,
                 RuntimePropertyKey::Symbol(symbol) if *symbol == WellKnownSymbol::Iterator.id()
@@ -10969,9 +10942,17 @@ impl InterpreterCore {
                 return Ok(self.url_search_params.contains_key(&object_id)
                     && !self.canonical_virtual_property_deleted("URLSearchParams", key));
             }
-            return Ok(key
-                .as_str()
-                .is_some_and(|key| self.chain_has_virtual_builtin_property(object_id, key)));
+            let Some(name) = key.as_str() else {
+                return Ok(false);
+            };
+            if name == "size" {
+                return Ok(self
+                    .collection_size_owner(object_id)
+                    .is_some_and(|owner| !self.canonical_virtual_property_deleted(owner, key)));
+            }
+            return Ok(ends_with_default_link
+                && (name == "constructor" || Self::object_prototype_method(name).is_some())
+                && !self.builtin_prototypes.contains_key("Object"));
         };
 
         if let Some(result) = self.invoke_proxy_trap(

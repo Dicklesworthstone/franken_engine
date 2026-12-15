@@ -11,6 +11,9 @@ use frankenengine_engine::security_conformance::{
     SecurityWorkloadObservation, default_observation_from_label, evaluate_security_conformance,
     load_security_labels, validate_corpus_manifest,
 };
+use frankenengine_engine::workspace_locator::{
+    maybe_handle_build_fingerprint_flag, resolve_engine_asset,
+};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
@@ -24,8 +27,9 @@ struct CliArgs {
     fail_on_gate_failure: bool,
 }
 
-fn default_labels_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/security_conformance")
+fn default_labels_root(workspace_root: Option<&Path>) -> Result<PathBuf, String> {
+    resolve_engine_asset(workspace_root, "tests/security_conformance")
+        .map_err(|err| err.to_string())
 }
 
 fn default_output_root() -> PathBuf {
@@ -33,7 +37,8 @@ fn default_output_root() -> PathBuf {
 }
 
 fn parse_args() -> Result<CliArgs, String> {
-    let mut labels_root = default_labels_root();
+    let mut labels_root: Option<PathBuf> = None;
+    let mut workspace_root: Option<PathBuf> = None;
     let mut observations_jsonl = None;
     let mut output_root = default_output_root();
     let mut policy_snapshot_hash = digest_hex(b"security-conformance-policy-v1");
@@ -47,7 +52,13 @@ fn parse_args() -> Result<CliArgs, String> {
                 let value = args
                     .next()
                     .ok_or_else(|| "--labels-root requires a value".to_string())?;
-                labels_root = PathBuf::from(value);
+                labels_root = Some(PathBuf::from(value));
+            }
+            "--workspace-root" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| "--workspace-root requires a value".to_string())?;
+                workspace_root = Some(PathBuf::from(value));
             }
             "--observations-jsonl" => {
                 let value = args
@@ -73,13 +84,18 @@ fn parse_args() -> Result<CliArgs, String> {
                 fail_on_gate_failure = true;
             }
             "--help" | "-h" => {
-                return Err("usage: franken_security_conformance_runner [--labels-root <path>] [--observations-jsonl <path>] [--output-root <path>] [--policy-snapshot-hash <hex>] [--allow-small-corpus] [--fail-on-gate-failure]".to_string());
+                return Err("usage: franken_security_conformance_runner [--labels-root <path>] [--workspace-root <path>] [--observations-jsonl <path>] [--output-root <path>] [--policy-snapshot-hash <hex>] [--allow-small-corpus] [--fail-on-gate-failure]".to_string());
             }
             other => {
                 return Err(format!("unknown argument: {other}"));
             }
         }
     }
+
+    let labels_root = match labels_root {
+        Some(path) => path,
+        None => default_labels_root(workspace_root.as_deref())?,
+    };
 
     Ok(CliArgs {
         labels_root,
@@ -194,6 +210,13 @@ struct SecurityWorkloadLine {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(payload) =
+        maybe_handle_build_fingerprint_flag("franken_security_conformance_runner", &raw_args)
+    {
+        println!("{payload}");
+        return Ok(());
+    }
     let args =
         parse_args().map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
 

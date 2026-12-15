@@ -17962,6 +17962,19 @@ impl InterpreterCore {
             }
 
             "builtin:Eval" => {
+                if self.conformance_eval.is_some() {
+                    if args.count == 0 {
+                        return Ok(Value::Undefined);
+                    }
+                    let arg0 = self.read_reg(args.start)?;
+                    return match arg0 {
+                        Value::Str(code) => {
+                            let source = code.as_utf8_projection().to_owned();
+                            self.evaluate_conformance_eval_script(&source)
+                        }
+                        other => Ok(other),
+                    };
+                }
                 // The inert `eval` value (bd-9vouw.191): kept and compared as
                 // a function, never a compiler. Every call (indirect eval,
                 // `(0, eval)(src)`, a stored copy) fails closed with a

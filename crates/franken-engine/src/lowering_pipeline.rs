@@ -188,6 +188,7 @@ fn commonjs_wrapper_sentinel(name: &str) -> String {
 }
 
 const FORBID_DYNAMIC_CODEGEN_SENTINEL: &str = "\0lexical\0\0forbid-dynamic-codegen";
+const CONFORMANCE_EVAL_SENTINEL: &str = "\0lexical\0\0conformance-eval";
 
 fn global_object_alias_sentinel(name: &str) -> String {
     format!("{LEXICAL_BINDING_SENTINEL_PREFIX}\0global-object-alias\0{name}")
@@ -1041,7 +1042,7 @@ pub fn lower_ir0_to_ir3(
     ir0: &Ir0Module,
     context: &LoweringContext,
 ) -> Result<LoweringPipelineOutput, LoweringPipelineError> {
-    match lower_ir0_to_ir3_unit(ir0, context, false) {
+    match lower_ir0_to_ir3_unit(ir0, context, false, false) {
         // bd-j8f7q: an opaque local import raises the unit's ceiling to
         // TopSecret, so every value computed by imported code is refused at a
         // console sink. Retry assuming each local import yields at most
@@ -1051,10 +1052,23 @@ pub fn lower_ir0_to_ir3(
         Err(refusal @ LoweringPipelineError::UnauthorizedFlow { .. })
             if ir0_has_bounded_import(ir0) =>
         {
-            lower_ir0_to_ir3_unit(ir0, context, true).map_err(|_| refusal)
+            lower_ir0_to_ir3_unit(ir0, context, true, false).map_err(|_| refusal)
         }
         result => result,
     }
+}
+
+/// Crate-private Test262 conformance lowering entrypoint enabling isolated
+/// `ConformanceEval` (`EffectKind::Eval` only; zero FS/net/process/env authority).
+/// Requires a crate-private [`crate::baseline_interpreter::ConformanceEvalToken`]
+/// so production execution paths (`frankenctl run`, `agent-sandbox`,
+/// `ExecutionOrchestrator`) cannot enable dynamic eval at compile time.
+pub(crate) fn lower_ir0_to_ir3_with_conformance_eval(
+    ir0: &Ir0Module,
+    context: &LoweringContext,
+    _token: crate::baseline_interpreter::ConformanceEvalToken,
+) -> Result<LoweringPipelineOutput, LoweringPipelineError> {
+    lower_ir0_to_ir3_unit(ir0, context, false, true)
 }
 
 /// Lower a module that an importer under the bounded-imports contract loads
@@ -1071,7 +1085,7 @@ pub fn lower_bounded_import_ir0_to_ir3(
     context: &LoweringContext,
 ) -> Result<LoweringPipelineOutput, LoweringPipelineError> {
     if ir0_has_bounded_import(ir0) {
-        lower_ir0_to_ir3_unit(ir0, context, true)
+        lower_ir0_to_ir3_unit(ir0, context, true, false)
     } else {
         lower_ir0_to_ir3(ir0, context)
     }
@@ -1128,6 +1142,7 @@ fn lower_ir0_to_ir3_unit(
     ir0: &Ir0Module,
     context: &LoweringContext,
     bounded_imports: bool,
+    conformance_eval: bool,
 ) -> Result<LoweringPipelineOutput, LoweringPipelineError> {
     let mut events = Vec::<LoweringEvent>::new();
 
@@ -1146,6 +1161,7 @@ fn lower_ir0_to_ir3_unit(
         runtime_module_loads,
         true,
         context.forbid_dynamic_codegen,
+        conformance_eval,
         context.typed_hostcall_annotations.as_deref(),
     ) {
         Ok(result) => {
@@ -1497,6 +1513,7 @@ fn lower_ir0_to_ir1_with_ambient_grant(
         RuntimeModuleLoadPreservation::None,
         false,
         false,
+        false,
         None,
     )
 }
@@ -1521,6 +1538,7 @@ fn lower_ir0_to_ir1_with_authenticated_runtime_bindings(
     preserve_runtime_module_loads: RuntimeModuleLoadPreservation,
     allow_fs_module_object: bool,
     forbid_dynamic_codegen: bool,
+    conformance_eval: bool,
     typed_hostcall_annotations: Option<&[TypedHostcallAnnotation]>,
 ) -> Result<LoweringPassResult<Ir1Module>, LoweringPipelineError> {
     crate::parser::run_with_provisioned_stack(
@@ -1537,6 +1555,7 @@ fn lower_ir0_to_ir1_with_authenticated_runtime_bindings(
                 preserve_runtime_module_loads,
                 allow_fs_module_object,
                 forbid_dynamic_codegen,
+                conformance_eval,
                 typed_hostcall_annotations,
             )
         },
@@ -1552,6 +1571,7 @@ fn lower_ir0_to_ir1_on_current_stack(
     preserve_runtime_module_loads: RuntimeModuleLoadPreservation,
     allow_fs_module_object: bool,
     forbid_dynamic_codegen: bool,
+    conformance_eval: bool,
     typed_hostcall_annotations: Option<&[TypedHostcallAnnotation]>,
 ) -> Result<LoweringPassResult<Ir1Module>, LoweringPipelineError> {
     let preserve_all_runtime_module_loads =
@@ -1705,6 +1725,9 @@ fn lower_ir0_to_ir1_on_current_stack(
     }
     if forbid_dynamic_codegen {
         binding_lookup.insert(FORBID_DYNAMIC_CODEGEN_SENTINEL.to_string(), 0);
+    }
+    if conformance_eval && !forbid_dynamic_codegen {
+        binding_lookup.insert(CONFORMANCE_EVAL_SENTINEL.to_string(), 0);
     }
     // ESM alias recognizers have no require callee on which to check the
     // sentinel. Keep their source declarations as runtime imports too.
@@ -17247,11 +17270,15 @@ fn ambient_authority_profile_for_scope(
     binding_lookup: &BTreeMap<String, BindingId>,
 ) -> EffectSet {
     let _ = scope_id; // unit-uniform grant today (see doc above)
-    if binding_lookup.contains_key(TRUSTED_PROCESS_SHAPE_GRANT_SENTINEL) {
+    let mut effects = if binding_lookup.contains_key(TRUSTED_PROCESS_SHAPE_GRANT_SENTINEL) {
         AmbientAuthorityGrant::TrustedProcessShape.root_effect_set()
     } else {
         AmbientAuthorityGrant::DenyAll.root_effect_set()
+    };
+    if binding_lookup.contains_key(CONFORMANCE_EVAL_SENTINEL) {
+        effects.insert(EffectKind::Eval);
     }
+    effects
 }
 
 /// Check whether the lowering-time ambient-authority profile for `scope_id`

@@ -1197,7 +1197,7 @@ fn build_environment(
         schema_version: SCHEMA_VERSION.to_string(),
         repo_root: repo_root.display().to_string(),
         asupersync_root: asupersync_root.display().to_string(),
-        manifest_dir: PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        manifest_dir: crate::workspace_locator::discover_engine_crate_dir_or_cwd()
             .display()
             .to_string(),
         cwd: std::env::current_dir()
@@ -1320,11 +1320,7 @@ fn release_index(
 }
 
 fn repo_root_from_manifest_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .unwrap_or_else(|| Path::new("."))
-        .to_path_buf()
+    crate::workspace_locator::discover_workspace_root_or_cwd()
 }
 
 fn compute_matrix_hash(matrix: &AsupersyncContractCompatMatrix) -> String {

@@ -110,6 +110,9 @@ pub enum S1RefusalReason {
         reg: Reg,
         frame_size: u32,
     },
+    /// ADR-0010 owner authorization is missing, still `proposed`, lacks a
+    /// configured trusted owner key, or failed strict Ed25519 verification.
+    Adr0010Unapproved { reason: String },
 }
 
 /// Classification of an admitted S1 region.
@@ -2898,6 +2901,171 @@ pub mod capsule_bridge {
             retirement_receipt,
         })
     }
+}
+
+/// Schema version for ADR-0010 owner Ed25519 authorization verification
+/// (`bd-9vouw.11` / `bd-rc-2026-12-14-bridge-kbhh6.15`).
+pub const ADR_0010_AUTHORIZATION_SCHEMA_V1: &str = "franken-engine.adr-0010-owner-authorization.v1";
+
+/// Cryptographically verified ADR-0010 owner authorization evidence bundle
+/// gating live Tier-B S1 native capsule execution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Adr0010OwnerApprovalBundle {
+    /// Raw UTF-8 JSON of `docs/adr/native_code_capsule_decision_v1.json`.
+    pub decision_json: String,
+    /// Raw UTF-8 JSON of `docs/adr/native_code_capsule_owner_trust_root_v1.json`.
+    pub trust_root_json: String,
+    /// Canonical preimage bytes signed by the owner's Ed25519 private key.
+    pub canonical_preimage: Vec<u8>,
+    /// 64-byte raw Ed25519 detached signature over `canonical_preimage`.
+    pub ed25519_signature: Vec<u8>,
+    /// 32-byte raw Ed25519 public key claiming to have signed `canonical_preimage`.
+    pub signer_public_key: Vec<u8>,
+}
+
+/// Verified ADR-0010 authorization receipt returned ONLY when `--safe-mode` is
+/// inactive AND strict RFC-8032 Ed25519 signature verification passes against
+/// an externally anchored owner trust root with `status == "accepted"` and
+/// `implementation_authorized == true`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Adr0010AuthorizationReceipt {
+    pub schema_version: String,
+    pub decision_id: String,
+    pub contract_marker: String,
+    pub preimage_sha256: ContentHash,
+    pub signer_public_key_sha256: ContentHash,
+}
+
+/// Fail-closed runtime gate for Tier-B S1 native capsule execution per ADR-0010.
+///
+/// Refuses execution unless ALL of the following hold:
+/// 1. `config.safe_mode == false` (deterministic `--safe-mode` kill switch),
+/// 2. `decision_json` parses cleanly with `decision_id == "ADR-0010"`,
+///    `status == "accepted"`, and `implementation_authorized == true`,
+/// 3. `trust_root_json` parses cleanly with `status == "configured"`,
+/// 4. `trusted_owner_keys` is non-empty and contains `signer_public_key` (32 bytes),
+/// 5. `ed25519_signature` (64 bytes) passes strict RFC-8032 `verify_strict`
+///    via [`crate::crypto_ed25519::ed25519_verify`] over `canonical_preimage`.
+pub fn authorize_tier_b_s1_native_execution(
+    config: &TierBS1Config,
+    bundle: &Adr0010OwnerApprovalBundle,
+    trusted_owner_keys: &[[u8; 32]],
+) -> Result<Adr0010AuthorizationReceipt, S1RefusalReason> {
+    if config.safe_mode {
+        return Err(S1RefusalReason::SafeModeDisabled);
+    }
+
+    let decision: serde_json::Value =
+        serde_json::from_str(&bundle.decision_json).map_err(|err| {
+            S1RefusalReason::Adr0010Unapproved {
+                reason: format!("malformed ADR-0010 decision JSON: {err}"),
+            }
+        })?;
+    let decision_id = decision
+        .get("decision_id")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    if decision_id != "ADR-0010" {
+        return Err(S1RefusalReason::Adr0010Unapproved {
+            reason: format!("unexpected decision_id `{decision_id}` (expected ADR-0010)"),
+        });
+    }
+    let status = decision
+        .get("status")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    if status != "accepted" {
+        return Err(S1RefusalReason::Adr0010Unapproved {
+            reason: format!(
+                "ADR-0010 status is `{status}` (must be `accepted` with signed owner approval)"
+            ),
+        });
+    }
+    let authorized_flag = decision
+        .get("implementation_authorized")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    if !authorized_flag {
+        return Err(S1RefusalReason::Adr0010Unapproved {
+            reason: "ADR-0010 `implementation_authorized` is false".to_string(),
+        });
+    }
+
+    let trust_root: serde_json::Value =
+        serde_json::from_str(&bundle.trust_root_json).map_err(|err| {
+            S1RefusalReason::Adr0010Unapproved {
+                reason: format!("malformed ADR-0010 owner trust root JSON: {err}"),
+            }
+        })?;
+    let trust_status = trust_root
+        .get("status")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    if trust_status != "configured" {
+        return Err(S1RefusalReason::Adr0010Unapproved {
+            reason: format!(
+                "ADR-0010 owner trust root status is `{trust_status}` (must be `configured`)"
+            ),
+        });
+    }
+
+    if trusted_owner_keys.is_empty() {
+        return Err(S1RefusalReason::Adr0010Unapproved {
+            reason: "external trusted owner key anchor set is empty".to_string(),
+        });
+    }
+
+    let signer_pk: [u8; 32] = bundle
+        .signer_public_key
+        .as_slice()
+        .try_into()
+        .map_err(|_| S1RefusalReason::Adr0010Unapproved {
+            reason: format!(
+                "signer public key must be 32 raw Ed25519 bytes, got {}",
+                bundle.signer_public_key.len()
+            ),
+        })?;
+    if !trusted_owner_keys.iter().any(|k| k == &signer_pk) {
+        return Err(S1RefusalReason::Adr0010Unapproved {
+            reason: "signer public key is not anchored in trusted_owner_keys".to_string(),
+        });
+    }
+    if bundle.ed25519_signature.len() != 64 {
+        return Err(S1RefusalReason::Adr0010Unapproved {
+            reason: format!(
+                "Ed25519 signature must be 64 bytes, got {}",
+                bundle.ed25519_signature.len()
+            ),
+        });
+    }
+    if bundle.canonical_preimage.is_empty() {
+        return Err(S1RefusalReason::Adr0010Unapproved {
+            reason: "canonical preimage is empty".to_string(),
+        });
+    }
+    if !crate::crypto_ed25519::ed25519_verify(
+        &signer_pk,
+        &bundle.canonical_preimage,
+        &bundle.ed25519_signature,
+    ) {
+        return Err(S1RefusalReason::Adr0010Unapproved {
+            reason: "strict RFC-8032 Ed25519 signature verification failed".to_string(),
+        });
+    }
+
+    let contract_marker = decision
+        .get("contract_marker")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("NCC-ADR-0010-V1")
+        .to_string();
+
+    Ok(Adr0010AuthorizationReceipt {
+        schema_version: ADR_0010_AUTHORIZATION_SCHEMA_V1.to_string(),
+        decision_id: decision_id.to_string(),
+        contract_marker,
+        preimage_sha256: ContentHash::compute(&bundle.canonical_preimage),
+        signer_public_key_sha256: ContentHash::compute(&signer_pk),
+    })
 }
 
 #[cfg(test)]

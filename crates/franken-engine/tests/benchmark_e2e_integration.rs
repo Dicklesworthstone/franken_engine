@@ -2347,6 +2347,7 @@ fn benchmark_comparison_runner_executes_mock_runtimes_and_preserves_runner_contr
             category: BenchmarkCategory::Micro,
             program_path: program.clone(),
             args: vec![],
+            resource_envelope: None,
         }],
     };
     validate_benchmark_comparison_manifest(&manifest).unwrap();
@@ -2437,6 +2438,7 @@ fn benchmark_comparison_artifacts_capture_environment_and_evidence_metadata() {
             category: BenchmarkCategory::Micro,
             program_path: program.clone(),
             args: vec![],
+            resource_envelope: None,
         }],
     };
     validate_benchmark_comparison_manifest(&manifest).unwrap();
@@ -2604,6 +2606,7 @@ fn benchmark_comparison_runner_records_behavioral_differences_on_output_mismatch
             category: BenchmarkCategory::Micro,
             program_path: program,
             args: vec![],
+            resource_envelope: None,
         }],
     };
 
@@ -2672,6 +2675,7 @@ fn benchmark_comparison_runner_times_out_fail_closed_without_shell_timeout_wrapp
             category: BenchmarkCategory::Micro,
             program_path: program,
             args: vec![],
+            resource_envelope: None,
         }],
     };
 
@@ -2729,6 +2733,7 @@ fn benchmark_comparison_runner_strips_timing_footer_from_failure_stderr() {
             category: BenchmarkCategory::Micro,
             program_path: program,
             args: vec![],
+            resource_envelope: None,
         }],
     };
 
@@ -2794,6 +2799,7 @@ fn benchmark_comparison_runner_fails_closed_on_warmup_failures() {
             category: BenchmarkCategory::Micro,
             program_path: program,
             args: vec![],
+            resource_envelope: None,
         }],
     };
 
@@ -2975,6 +2981,7 @@ fn benchmark_comparison_manifest_rejects_case_args_until_forwarding_is_supported
             category: BenchmarkCategory::Micro,
             program_path: PathBuf::from("fixture.js"),
             args: vec!["--iterations=10".to_string()],
+            resource_envelope: None,
         }],
     };
 
@@ -3003,6 +3010,7 @@ fn benchmark_comparison_runner_rejects_unreadable_program_paths() {
             category: BenchmarkCategory::Micro,
             program_path: missing_program.clone(),
             args: vec![],
+            resource_envelope: None,
         }],
     };
 

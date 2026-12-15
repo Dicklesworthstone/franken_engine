@@ -21,6 +21,9 @@ use std::process;
 
 use frankenengine_engine::test262_harness::{Test262Harness, Test262HarnessError};
 use frankenengine_engine::test262_release_gate::{Test262PinSet, Test262Profile};
+use frankenengine_engine::workspace_locator::{
+    discover_engine_crate_dir_or_cwd, maybe_handle_build_fingerprint_flag, resolve_engine_asset,
+};
 
 #[derive(Debug)]
 struct CliArgs {
@@ -36,6 +39,13 @@ const CANONICAL_CASE_VECTORS_RELATIVE: &str = "tests/test262_case_vectors.jsonl"
 const SAMPLE_ONLY_CANONICAL_ERROR: &str = "sample-only Test262 generation cannot write the canonical test262_case_vectors.jsonl; pass --test262-repo for real vectors or choose a scratch --output path";
 
 fn main() {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(payload) =
+        maybe_handle_build_fingerprint_flag("franken_test262_generator", &raw_args)
+    {
+        println!("{payload}");
+        return;
+    }
     let args = parse_args().unwrap_or_else(|err| {
         eprintln!("Error: {}", err);
         eprintln!();
@@ -77,7 +87,8 @@ where
     let mut test262_repo_path = PathBuf::from("./test262");
     let mut pins_path = PathBuf::from("tests/test262_conformance_pins.toml");
     let mut profile_path = PathBuf::from("tests/test262_es2020_profile.toml");
-    let mut output_path = default_case_vectors_path();
+    let mut output_path: Option<PathBuf> = None;
+    let mut workspace_root: Option<PathBuf> = None;
     let mut sample_only = false;
     let mut sample_count = 50;
 
@@ -98,7 +109,11 @@ where
             }
             "--output" => {
                 let value = args.next().ok_or("--output requires a value")?;
-                output_path = PathBuf::from(value);
+                output_path = Some(PathBuf::from(value));
+            }
+            "--workspace-root" => {
+                let value = args.next().ok_or("--workspace-root requires a value")?;
+                workspace_root = Some(PathBuf::from(value));
             }
             "--sample-only" => {
                 sample_only = true;
@@ -118,6 +133,12 @@ where
             }
         }
     }
+
+    let output_path = match output_path {
+        Some(path) => path,
+        None => resolve_engine_asset(workspace_root.as_deref(), CANONICAL_CASE_VECTORS_RELATIVE)
+            .map_err(|err| err.to_string())?,
+    };
 
     Ok(CliArgs {
         test262_repo_path,
@@ -217,7 +238,7 @@ fn load_profile(path: &std::path::Path) -> Result<Test262Profile, Box<dyn std::e
 }
 
 fn default_case_vectors_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(CANONICAL_CASE_VECTORS_RELATIVE)
+    discover_engine_crate_dir_or_cwd().join(CANONICAL_CASE_VECTORS_RELATIVE)
 }
 
 fn output_path_is_canonical_case_vectors(path: &Path) -> bool {

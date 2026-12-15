@@ -1542,11 +1542,7 @@ pub mod differential_testing {
 
     #[allow(dead_code)]
     fn default_repo_root() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .and_then(Path::parent)
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("."))
+        crate::workspace_locator::discover_workspace_root_or_cwd()
     }
 
     /// Comprehensive differential testing report.

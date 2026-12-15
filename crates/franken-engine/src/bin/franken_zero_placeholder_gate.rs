@@ -7,14 +7,17 @@ use std::path::{Path, PathBuf};
 
 use frankenengine_engine::hash_tiers::ContentHash;
 use frankenengine_engine::security_epoch::SecurityEpoch;
+use frankenengine_engine::workspace_locator::{
+    maybe_handle_build_fingerprint_flag, resolve_engine_asset,
+};
 use frankenengine_engine::zero_placeholder_gate::{
     GateReport, GateVerdict, PlaceholderEntry, PlaceholderKind, PlaceholderSeverity, ScanResult,
     Subsystem, Waiver, WaiverStatus, evaluate_gate, summarize_report, validate_waiver,
 };
 use frankenengine_engine::zero_placeholder_scan::{
-    ZeroPlaceholderFinding, ZeroPlaceholderInventory, ZeroPlaceholderSeverity,
-    ZeroPlaceholderStatus, ZeroPlaceholderSubsystem, scan_production_source_placeholders,
-    zero_placeholder_scan_inventory,
+    PORTABILITY_MANIFEST_DIR_RULE_CODE, ZeroPlaceholderFinding, ZeroPlaceholderInventory,
+    ZeroPlaceholderSeverity, ZeroPlaceholderStatus, ZeroPlaceholderSubsystem,
+    scan_production_source_placeholders, zero_placeholder_scan_inventory,
 };
 use serde::{Deserialize, Serialize};
 
@@ -34,6 +37,7 @@ enum CliAction {
         out_dir: PathBuf,
         waivers_path: Option<PathBuf>,
         scan_src: Option<PathBuf>,
+        workspace_root: Option<PathBuf>,
         epoch: SecurityEpoch,
     },
 }
@@ -193,7 +197,13 @@ fn main() {
 
 fn run() -> Result<(), String> {
     let args: Vec<String> = env::args().collect();
-    let (out_dir, waivers_path, scan_src, epoch) = match parse_args(&args[1..])? {
+    if let Some(payload) =
+        maybe_handle_build_fingerprint_flag("franken_zero_placeholder_gate", &args[1..])
+    {
+        println!("{payload}");
+        return Ok(());
+    }
+    let (out_dir, waivers_path, scan_src, workspace_root, epoch) = match parse_args(&args[1..])? {
         CliAction::Help => {
             println!("{}", help_text());
             return Ok(());
@@ -202,8 +212,9 @@ fn run() -> Result<(), String> {
             out_dir,
             waivers_path,
             scan_src,
+            workspace_root,
             epoch,
-        } => (out_dir, waivers_path, scan_src, epoch),
+        } => (out_dir, waivers_path, scan_src, workspace_root, epoch),
     };
 
     let effective_scan_src = match scan_src {
@@ -216,10 +227,7 @@ fn run() -> Result<(), String> {
             }
             path
         }
-        None => default_production_src_root().ok_or_else(|| {
-            "zero-placeholder gate failed closed: no production source root found; pass --scan-src <DIR>"
-                .to_string()
-        })?,
+        None => default_production_src_root(workspace_root.as_deref())?,
     };
     let artifacts = write_zero_placeholder_gate_bundle_with_src(
         &out_dir,
@@ -258,9 +266,17 @@ fn enforce_gate_verdict(verdict: GateVerdict, blocked_count: usize) -> Result<()
     Ok(())
 }
 
-fn default_production_src_root() -> Option<PathBuf> {
-    let manifest_src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
-    manifest_src.is_dir().then_some(manifest_src)
+fn default_production_src_root(workspace_root: Option<&Path>) -> Result<PathBuf, String> {
+    let candidate = resolve_engine_asset(workspace_root, "src").map_err(|error| {
+        format!("zero-placeholder gate failed closed: {error}; or pass --scan-src <DIR>")
+    })?;
+    if !candidate.is_dir() {
+        return Err(format!(
+            "zero-placeholder gate failed closed: resolved production source root `{}` is not an existing directory; pass --scan-src <DIR> or --workspace-root <PATH>",
+            candidate.display()
+        ));
+    }
+    Ok(candidate)
 }
 
 fn parse_args(args: &[String]) -> Result<CliAction, String> {
@@ -271,6 +287,7 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
     let mut out_dir: Option<PathBuf> = None;
     let mut waivers_path: Option<PathBuf> = None;
     let mut scan_src: Option<PathBuf> = None;
+    let mut workspace_root: Option<PathBuf> = None;
     let mut epoch = default_evaluation_epoch();
     let mut index = 0usize;
     while index < args.len() {
@@ -297,6 +314,13 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                 scan_src = Some(PathBuf::from(value));
                 index += 2;
             }
+            "--workspace-root" => {
+                let Some(value) = args.get(index + 1) else {
+                    return Err("--workspace-root requires a directory path".to_string());
+                };
+                workspace_root = Some(PathBuf::from(value));
+                index += 2;
+            }
             "--epoch" => {
                 let Some(value) = args.get(index + 1) else {
                     return Err("--epoch requires an integer".to_string());
@@ -321,13 +345,14 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
             out_dir,
             waivers_path,
             scan_src,
+            workspace_root,
             epoch,
         })
         .ok_or_else(|| format!("missing required --out-dir\n\n{}", help_text()))
 }
 
 fn help_text() -> String {
-    "Usage: franken_zero_placeholder_gate --out-dir <DIR> [--waivers <FILE>] [--scan-src <DIR>] [--epoch <U64>]"
+    "Usage: franken_zero_placeholder_gate --out-dir <DIR> [--waivers <FILE>] [--scan-src <DIR>] [--workspace-root <DIR>] [--epoch <U64>]"
         .to_string()
 }
 
@@ -554,6 +579,7 @@ fn write_zero_placeholder_gate_bundle_with_src(
             )
         })?;
         for hit in live_hits {
+            let is_portability_hit = hit.pattern == PORTABILITY_MANIFEST_DIR_RULE_CODE;
             let finding_id = format!(
                 "live_source_placeholder::{}::L{}::{}",
                 hit.relative_path, hit.line, hit.pattern
@@ -564,17 +590,33 @@ fn write_zero_placeholder_gate_bundle_with_src(
                 status: ZeroPlaceholderStatus::OpenPlaceholder,
                 severity: ZeroPlaceholderSeverity::High,
                 owner: "runtime_core".to_string(),
-                owner_bead_id: "bd-rc-2026-11-11-epic-g2vrp.7".to_string(),
-                subject_area: format!("live production `{}` macro invocation", hit.pattern),
+                owner_bead_id: if is_portability_hit {
+                    "bd-rc-2026-12-14-bridge-kbhh6.1".to_string()
+                } else {
+                    "bd-rc-2026-11-11-epic-g2vrp.7".to_string()
+                },
+                subject_area: if is_portability_hit {
+                    "compile-time CARGO_MANIFEST_DIR portability violation".to_string()
+                } else {
+                    format!("live production `{}` macro invocation", hit.pattern)
+                },
                 source_reference: format!("{}:{}", hit.relative_path, hit.line),
-                diagnostic_code: Some("FE-ZPG-LIVE-MACRO".to_string()),
+                diagnostic_code: Some(if is_portability_hit {
+                    PORTABILITY_MANIFEST_DIR_RULE_CODE.to_string()
+                } else {
+                    "FE-ZPG-LIVE-MACRO".to_string()
+                }),
                 observed_behavior: format!(
                     "production source `{}:{}` contains `{}`",
                     hit.relative_path, hit.line, hit.pattern
                 ),
-                required_behavior:
+                required_behavior: if is_portability_hit {
+                    "resolve workspace assets at runtime via crate::workspace_locator instead of compile-time CARGO_MANIFEST_DIR"
+                        .to_string()
+                } else {
                     "replace placeholder macro with real implementation or fail-closed typed error"
-                        .to_string(),
+                        .to_string()
+                },
             });
         }
     }

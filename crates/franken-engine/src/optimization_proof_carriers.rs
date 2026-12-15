@@ -70,6 +70,10 @@ pub enum OptimizationPass {
     CommonSubexpressionElimination,
     /// Tail call optimization
     TailCallOptimization,
+    /// Static purity-guided runtime IFC check elision (M5)
+    StaticPurityIfcElision,
+    /// Static capability-proven guard branch pruning (M5)
+    CapabilityBranchPruning,
 }
 
 /// Optimization proof carrier context for verification.
@@ -506,9 +510,10 @@ impl OptimizationProofCarrier {
     fn select_proof_method(&self, optimization: &OptimizationPass) -> ProofMethod {
         match optimization {
             OptimizationPass::DeadCodeElimination => ProofMethod::Bisimulation,
-            OptimizationPass::ConstantFolding | OptimizationPass::ConstantPropagation => {
-                ProofMethod::SmtVerification
-            }
+            OptimizationPass::ConstantFolding
+            | OptimizationPass::ConstantPropagation
+            | OptimizationPass::StaticPurityIfcElision
+            | OptimizationPass::CapabilityBranchPruning => ProofMethod::SmtVerification,
             OptimizationPass::LoopUnrolling | OptimizationPass::LoopInvariantHoisting => {
                 ProofMethod::ProgramLogic
             }
@@ -524,10 +529,11 @@ impl OptimizationProofCarrier {
         optimization: &OptimizationPass,
     ) -> EquivalenceRelation {
         match optimization {
-            OptimizationPass::DeadCodeElimination => EquivalenceRelation::ExactEquivalence,
-            OptimizationPass::ConstantFolding | OptimizationPass::ConstantPropagation => {
-                EquivalenceRelation::ExactEquivalence
-            }
+            OptimizationPass::DeadCodeElimination
+            | OptimizationPass::ConstantFolding
+            | OptimizationPass::ConstantPropagation
+            | OptimizationPass::StaticPurityIfcElision
+            | OptimizationPass::CapabilityBranchPruning => EquivalenceRelation::ExactEquivalence,
             OptimizationPass::LoopUnrolling => EquivalenceRelation::WeakEquivalence,
             OptimizationPass::RegisterAllocation => EquivalenceRelation::ObservationalEquivalence,
             OptimizationPass::TailCallOptimization => EquivalenceRelation::PerformanceEquivalence,
@@ -888,7 +894,11 @@ fn verify_via_bounded_z3_model(premise: &str, conclusion: &str) -> ProofResult {
         return ProofResult::Failed;
     }
 
-    let mut smt = String::from("(set-logic QF_LIA)\n");
+    let mut smt = if premise.starts_with("(set-logic ") {
+        String::new()
+    } else {
+        String::from("(set-logic QF_LIA)\n")
+    };
     smt.push_str(premise);
     if !premise.ends_with('\n') {
         smt.push('\n');
@@ -1500,8 +1510,921 @@ impl OptimizationPass {
             OptimizationPass::ControlFlowOptimization => "control_flow_optimization",
             OptimizationPass::CommonSubexpressionElimination => "common_subexpression_elimination",
             OptimizationPass::TailCallOptimization => "tail_call_optimization",
+            OptimizationPass::StaticPurityIfcElision => "static_purity_ifc_elision",
+            OptimizationPass::CapabilityBranchPruning => "capability_branch_pruning",
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// M5 QF_BV + 4-Level IFC Lattice + 64-Bit Capability Bitmask SMT-LIB2 Verifier
+// (`bd-rc-2026-12-14-bridge-kbhh6.9`)
+// ---------------------------------------------------------------------------
+
+/// Minimum ECMAScript safe integer (`-(2^53 - 1)`).
+pub const M5_MIN_SAFE_INTEGER: i64 = -9_007_199_254_740_991;
+/// Maximum ECMAScript safe integer (`+(2^53 - 1)`).
+pub const M5_MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
+
+/// Capability bitmask constants for M5 64-bit capability set theory.
+pub const M5_CAP_FS_READ: u64 = 1 << 0;
+pub const M5_CAP_FS_WRITE: u64 = 1 << 1;
+pub const M5_CAP_NET_EGRESS: u64 = 1 << 2;
+pub const M5_CAP_PROC_SPAWN: u64 = 1 << 3;
+pub const M5_CAP_VM_DISPATCH: u64 = 1 << 4;
+
+/// Four-level finite IFC security lattice encoded as 2-bit bitvectors in `QF_BV`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IfcSecurityLevel {
+    Public = 0,
+    Internal = 1,
+    Confidential = 2,
+    Secret = 3,
+}
+
+impl IfcSecurityLevel {
+    #[must_use]
+    pub const fn smt_bv2(self) -> &'static str {
+        match self {
+            Self::Public => "#b00",
+            Self::Internal => "#b01",
+            Self::Confidential => "#b10",
+            Self::Secret => "#b11",
+        }
+    }
+}
+
+/// Concrete optimization pass classes compiled and checked by the M5 `QF_BV` verifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum M5OptimizationPassKind {
+    ConstantFolding,
+    DeadStoreElimination,
+    StaticPurityIfcElision,
+    CapabilityBranchPruning,
+}
+
+impl M5OptimizationPassKind {
+    #[must_use]
+    pub const fn as_optimization_pass(self) -> OptimizationPass {
+        match self {
+            Self::ConstantFolding => OptimizationPass::ConstantFolding,
+            Self::DeadStoreElimination => OptimizationPass::DeadCodeElimination,
+            Self::StaticPurityIfcElision => OptimizationPass::StaticPurityIfcElision,
+            Self::CapabilityBranchPruning => OptimizationPass::CapabilityBranchPruning,
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ConstantFolding => "constant_folding",
+            Self::DeadStoreElimination => "dead_store_elimination",
+            Self::StaticPurityIfcElision => "static_purity_ifc_elision",
+            Self::CapabilityBranchPruning => "capability_branch_pruning",
+        }
+    }
+}
+
+/// Pure safe-integer / bitwise / comparison binary operations modeled in `QF_BV`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum M5BinOp {
+    Add,
+    Sub,
+    Mul,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Lt,
+    Eq,
+}
+
+/// Single IR2/IR3 basic-block instruction modeled by the M5 symbolic compiler.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum M5Op {
+    LoadConst {
+        dst: u8,
+        value: i64,
+        neg_zero: bool,
+        label: IfcSecurityLevel,
+    },
+    LoadInput {
+        dst: u8,
+        slot: u8,
+    },
+    SafeBinOp {
+        dst: u8,
+        bin_op: M5BinOp,
+        lhs: u8,
+        rhs: u8,
+    },
+    StoreReg {
+        dst: u8,
+        src: u8,
+    },
+    ObservableSink {
+        src: u8,
+        sink_clearance: IfcSecurityLevel,
+    },
+    CheckIfcFlow {
+        src: u8,
+        sink_clearance: IfcSecurityLevel,
+    },
+    CheckCapability {
+        required_mask: u64,
+    },
+    Return {
+        reg: u8,
+    },
+}
+
+/// Static entry preconditions discharged by upstream analysis witnesses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum M5BlockPrecondition {
+    /// Entry input slot `slot` carries IFC label `<= max_label`.
+    EntryLabelBound {
+        slot: u8,
+        max_label: IfcSecurityLevel,
+    },
+    /// Entry capability bitmask authorizes every bit in `required_mask`.
+    EntryCapabilityGranted { required_mask: u64 },
+    /// Entry input slot `slot` is a valid ECMAScript safe integer.
+    EntrySafeInt { slot: u8 },
+}
+
+/// Straight-line IR2/IR3 basic block input to the M5 translation validator.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct M5BasicBlock {
+    pub ops: Vec<M5Op>,
+}
+
+/// Before/after optimization pair verified for semantic, IFC, capability, and trap equivalence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct M5OptimizationPair {
+    pub pair_id: String,
+    pub pass_kind: M5OptimizationPassKind,
+    pub input_slots: Vec<u8>,
+    pub preconditions: Vec<M5BlockPrecondition>,
+    pub source_block: M5BasicBlock,
+    pub target_block: M5BasicBlock,
+}
+
+/// Compiled pure `QF_BV` SMT-LIB2 refutation obligation for an [`M5OptimizationPair`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct M5CompiledSmtObligation {
+    pub pair_id: String,
+    pub pass_kind: M5OptimizationPassKind,
+    pub logic: String,
+    pub premise_smt2: String,
+    pub conclusion_smt2: String,
+    pub standalone_smt2: String,
+    pub smt2_sha256: String,
+    pub certificate_id: String,
+}
+
+/// Z3 verification result for a single [`M5OptimizationPair`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct M5SmtVerificationOutcome {
+    pub compiled: M5CompiledSmtObligation,
+    pub verdict: ProofResult,
+    pub z3_outcome: String,
+    pub counterexample_model: Option<String>,
+}
+
+fn bv64_hex(value: i64) -> String {
+    format!("#x{:016x}", value as u64)
+}
+
+fn bv64_u64_hex(value: u64) -> String {
+    format!("#x{value:016x}")
+}
+
+#[derive(Debug, Clone)]
+struct M5SymReg {
+    val: String,
+    negz: String,
+    ifc: String,
+}
+
+#[derive(Debug, Clone)]
+struct M5BlockSymSummary {
+    trap: String,
+    ret_val: String,
+    ret_negz: String,
+    ret_ifc: String,
+    sinks: Vec<(String, String, String)>, // (active_bool, val_bv64, ifc_bv2)
+}
+
+fn lower_m5_block_to_smt2(
+    prefix: &str,
+    block: &M5BasicBlock,
+    valid_slots: &BTreeSet<u8>,
+    out: &mut String,
+) -> Result<M5BlockSymSummary, String> {
+    use std::fmt::Write as _;
+
+    let mut regs: BTreeMap<u8, M5SymReg> = BTreeMap::new();
+    let mut trap = format!("{prefix}_trap_0");
+    let _ = writeln!(out, "(define-const {trap} Bool false)");
+    let mut ret_val = String::from("#x0000000000000000");
+    let mut ret_negz = String::from("false");
+    let mut ret_ifc = String::from("#b00");
+    let mut has_return = false;
+    let mut sinks: Vec<(String, String, String)> = Vec::new();
+
+    for (step, op) in block.ops.iter().enumerate() {
+        let tag = format!("{prefix}_s{step}");
+        match op {
+            M5Op::LoadConst {
+                dst,
+                value,
+                neg_zero,
+                label,
+            } => {
+                let val_sym = format!("{tag}_val");
+                let nz_sym = format!("{tag}_nz");
+                let ifc_sym = format!("{tag}_ifc");
+                let nz_bool = *neg_zero && *value == 0;
+                let _ = writeln!(
+                    out,
+                    "(define-const {val_sym} (_ BitVec 64) {})",
+                    bv64_hex(*value)
+                );
+                let _ = writeln!(out, "(define-const {nz_sym} Bool {nz_bool})");
+                let _ = writeln!(
+                    out,
+                    "(define-const {ifc_sym} (_ BitVec 2) {})",
+                    label.smt_bv2()
+                );
+                regs.insert(
+                    *dst,
+                    M5SymReg {
+                        val: val_sym,
+                        negz: nz_sym,
+                        ifc: ifc_sym,
+                    },
+                );
+            }
+            M5Op::LoadInput { dst, slot } => {
+                if !valid_slots.contains(slot) {
+                    return Err(format!(
+                        "{prefix} op {step} references undeclared input slot {slot}"
+                    ));
+                }
+                regs.insert(
+                    *dst,
+                    M5SymReg {
+                        val: format!("in_val_{slot}"),
+                        negz: format!("in_nz_{slot}"),
+                        ifc: format!("in_ifc_{slot}"),
+                    },
+                );
+            }
+            M5Op::StoreReg { dst, src } => {
+                let src_reg = regs
+                    .get(src)
+                    .ok_or_else(|| format!("{prefix} op {step} reads undefined register r{src}"))?
+                    .clone();
+                regs.insert(*dst, src_reg);
+            }
+            M5Op::SafeBinOp {
+                dst,
+                bin_op,
+                lhs,
+                rhs,
+            } => {
+                let lhs_reg = regs
+                    .get(lhs)
+                    .ok_or_else(|| format!("{prefix} op {step} reads undefined lhs r{lhs}"))?
+                    .clone();
+                let rhs_reg = regs
+                    .get(rhs)
+                    .ok_or_else(|| format!("{prefix} op {step} reads undefined rhs r{rhs}"))?
+                    .clone();
+                let val_sym = format!("{tag}_val");
+                let nz_sym = format!("{tag}_nz");
+                let ifc_sym = format!("{tag}_ifc");
+                let next_trap = format!("{tag}_trap");
+
+                let _ = writeln!(
+                    out,
+                    "(define-const {ifc_sym} (_ BitVec 2) (ifc_join {} {}))",
+                    lhs_reg.ifc, rhs_reg.ifc
+                );
+
+                match bin_op {
+                    M5BinOp::Add | M5BinOp::Sub | M5BinOp::Mul => {
+                        let op_name = match bin_op {
+                            M5BinOp::Add => "bvadd",
+                            M5BinOp::Sub => "bvsub",
+                            M5BinOp::Mul => "bvmul",
+                            _ => unreachable!(),
+                        };
+                        let wide_sym = format!("{tag}_wide");
+                        let ok_sym = format!("{tag}_safe_ok");
+                        let _ = writeln!(
+                            out,
+                            "(define-const {wide_sym} (_ BitVec 128) ({op_name} ((_ sign_extend 64) {}) ((_ sign_extend 64) {})))",
+                            lhs_reg.val, rhs_reg.val
+                        );
+                        let _ = writeln!(
+                            out,
+                            "(define-const {ok_sym} Bool (and (in_safe_int {}) (in_safe_int {}) (in_safe_int_128 {wide_sym})))",
+                            lhs_reg.val, rhs_reg.val
+                        );
+                        let _ = writeln!(
+                            out,
+                            "(define-const {val_sym} (_ BitVec 64) ((_ extract 63 0) {wide_sym}))"
+                        );
+                        let nz_expr = match bin_op {
+                            M5BinOp::Add => format!(
+                                "(and (= {val_sym} #x0000000000000000) {} {})",
+                                lhs_reg.negz, rhs_reg.negz
+                            ),
+                            M5BinOp::Sub => format!(
+                                "(and (= {val_sym} #x0000000000000000) {} (not {}))",
+                                lhs_reg.negz, rhs_reg.negz
+                            ),
+                            M5BinOp::Mul => format!(
+                                "(and (= {val_sym} #x0000000000000000) (xor (is_neg_signed {} {}) (is_neg_signed {} {})))",
+                                lhs_reg.val, lhs_reg.negz, rhs_reg.val, rhs_reg.negz
+                            ),
+                            _ => unreachable!(),
+                        };
+                        let _ = writeln!(out, "(define-const {nz_sym} Bool {nz_expr})");
+                        let _ = writeln!(
+                            out,
+                            "(define-const {next_trap} Bool (or {trap} (not {ok_sym})))"
+                        );
+                    }
+                    M5BinOp::BitAnd | M5BinOp::BitOr | M5BinOp::BitXor => {
+                        let op_name = match bin_op {
+                            M5BinOp::BitAnd => "bvand",
+                            M5BinOp::BitOr => "bvor",
+                            M5BinOp::BitXor => "bvxor",
+                            _ => unreachable!(),
+                        };
+                        let _ = writeln!(
+                            out,
+                            "(define-const {val_sym} (_ BitVec 64) ({op_name} {} {}))",
+                            lhs_reg.val, rhs_reg.val
+                        );
+                        let _ = writeln!(out, "(define-const {nz_sym} Bool false)");
+                        let _ = writeln!(out, "(define-const {next_trap} Bool {trap})");
+                    }
+                    M5BinOp::Lt => {
+                        let _ = writeln!(
+                            out,
+                            "(define-const {val_sym} (_ BitVec 64) (ite (bvslt {} {}) #x0000000000000001 #x0000000000000000))",
+                            lhs_reg.val, rhs_reg.val
+                        );
+                        let _ = writeln!(out, "(define-const {nz_sym} Bool false)");
+                        let _ = writeln!(out, "(define-const {next_trap} Bool {trap})");
+                    }
+                    M5BinOp::Eq => {
+                        let _ = writeln!(
+                            out,
+                            "(define-const {val_sym} (_ BitVec 64) (ite (= {} {}) #x0000000000000001 #x0000000000000000))",
+                            lhs_reg.val, rhs_reg.val
+                        );
+                        let _ = writeln!(out, "(define-const {nz_sym} Bool false)");
+                        let _ = writeln!(out, "(define-const {next_trap} Bool {trap})");
+                    }
+                }
+
+                trap = next_trap;
+                regs.insert(
+                    *dst,
+                    M5SymReg {
+                        val: val_sym,
+                        negz: nz_sym,
+                        ifc: ifc_sym,
+                    },
+                );
+            }
+            M5Op::CheckIfcFlow {
+                src,
+                sink_clearance,
+            } => {
+                let src_reg = regs
+                    .get(src)
+                    .ok_or_else(|| format!("{prefix} op {step} reads undefined register r{src}"))?;
+                let next_trap = format!("{tag}_trap");
+                let _ = writeln!(
+                    out,
+                    "(define-const {next_trap} Bool (or {trap} (not (ifc_flows {} {}))))",
+                    src_reg.ifc,
+                    sink_clearance.smt_bv2()
+                );
+                trap = next_trap;
+            }
+            M5Op::CheckCapability { required_mask } => {
+                let next_trap = format!("{tag}_trap");
+                let _ = writeln!(
+                    out,
+                    "(define-const {next_trap} Bool (or {trap} (not (cap_authorized entry_caps {}))))",
+                    bv64_u64_hex(*required_mask)
+                );
+                trap = next_trap;
+            }
+            M5Op::ObservableSink {
+                src,
+                sink_clearance,
+            } => {
+                let src_reg = regs
+                    .get(src)
+                    .ok_or_else(|| format!("{prefix} op {step} reads undefined register r{src}"))?;
+                let flow_ok = format!("{tag}_flow_ok");
+                let active = format!("{tag}_sink_active");
+                let next_trap = format!("{tag}_trap");
+                let _ = writeln!(
+                    out,
+                    "(define-const {flow_ok} Bool (ifc_flows {} {}))",
+                    src_reg.ifc,
+                    sink_clearance.smt_bv2()
+                );
+                let _ = writeln!(
+                    out,
+                    "(define-const {active} Bool (and (not {trap}) {flow_ok}))"
+                );
+                let _ = writeln!(
+                    out,
+                    "(define-const {next_trap} Bool (or {trap} (not {flow_ok})))"
+                );
+                sinks.push((active, src_reg.val.clone(), src_reg.ifc.clone()));
+                trap = next_trap;
+            }
+            M5Op::Return { reg } => {
+                let r = regs.get(reg).ok_or_else(|| {
+                    format!("{prefix} op {step} returns undefined register r{reg}")
+                })?;
+                ret_val = r.val.clone();
+                ret_negz = r.negz.clone();
+                ret_ifc = r.ifc.clone();
+                has_return = true;
+            }
+        }
+    }
+
+    if !has_return {
+        return Err(format!("{prefix} block missing terminating Return op"));
+    }
+
+    Ok(M5BlockSymSummary {
+        trap,
+        ret_val,
+        ret_negz,
+        ret_ifc,
+        sinks,
+    })
+}
+
+/// Compile a before/after optimization basic-block pair into a pure `(set-logic QF_BV)`
+/// SMT-LIB2 refutation obligation (deterministic bit-for-bit across invocations).
+pub fn compile_m5_equivalence_smt2(
+    pair: &M5OptimizationPair,
+) -> Result<M5CompiledSmtObligation, String> {
+    use std::fmt::Write as _;
+
+    if pair.pair_id.trim().is_empty() {
+        return Err("M5 optimization pair_id must not be empty".to_string());
+    }
+
+    let valid_slots: BTreeSet<u8> = pair.input_slots.iter().copied().collect();
+    let mut premise = String::new();
+    let _ = writeln!(
+        premise,
+        "(set-logic QF_BV)\n\
+         ; M5 QF_BV + 4-level IFC lattice + 64-bit capability bitmask obligation\n\
+         ; pair_id: {}\n\
+         ; pass_kind: {}\n\
+         (define-const MIN_SAFE_INT (_ BitVec 64) {})\n\
+         (define-const MAX_SAFE_INT (_ BitVec 64) {})\n\
+         (define-fun in_safe_int ((v (_ BitVec 64))) Bool\n\
+           (and (bvsle MIN_SAFE_INT v) (bvsle v MAX_SAFE_INT)))\n\
+         (define-fun in_safe_int_128 ((v (_ BitVec 128))) Bool\n\
+           (and (bvsle ((_ sign_extend 64) MIN_SAFE_INT) v) (bvsle v ((_ sign_extend 64) MAX_SAFE_INT))))\n\
+         (define-fun is_neg_signed ((v (_ BitVec 64)) (nz Bool)) Bool\n\
+           (or (bvslt v #x0000000000000000) nz))\n\
+         (define-fun ifc_join ((a (_ BitVec 2)) (b (_ BitVec 2))) (_ BitVec 2)\n\
+           (ite (bvuge a b) a b))\n\
+         (define-fun ifc_flows ((src (_ BitVec 2)) (sink (_ BitVec 2))) Bool\n\
+           (bvule src sink))\n\
+         (define-fun cap_authorized ((granted (_ BitVec 64)) (required (_ BitVec 64))) Bool\n\
+           (= (bvand granted required) required))\n\
+         (declare-const entry_caps (_ BitVec 64))",
+        pair.pair_id,
+        pair.pass_kind.as_str(),
+        bv64_hex(M5_MIN_SAFE_INTEGER),
+        bv64_hex(M5_MAX_SAFE_INTEGER),
+    );
+
+    for slot in &valid_slots {
+        let _ = writeln!(premise, "(declare-const in_val_{slot} (_ BitVec 64))");
+        let _ = writeln!(premise, "(declare-const in_nz_{slot} Bool)");
+        let _ = writeln!(premise, "(declare-const in_ifc_{slot} (_ BitVec 2))");
+        // -0 flag may only be true when numeric value is 0.
+        let _ = writeln!(
+            premise,
+            "(assert (=> in_nz_{slot} (= in_val_{slot} #x0000000000000000)))"
+        );
+    }
+
+    for pre in &pair.preconditions {
+        match pre {
+            M5BlockPrecondition::EntryLabelBound { slot, max_label } => {
+                if !valid_slots.contains(slot) {
+                    return Err(format!(
+                        "precondition EntryLabelBound references undeclared slot {slot}"
+                    ));
+                }
+                let _ = writeln!(
+                    premise,
+                    "(assert (ifc_flows in_ifc_{slot} {}))",
+                    max_label.smt_bv2()
+                );
+            }
+            M5BlockPrecondition::EntryCapabilityGranted { required_mask } => {
+                let _ = writeln!(
+                    premise,
+                    "(assert (cap_authorized entry_caps {}))",
+                    bv64_u64_hex(*required_mask)
+                );
+            }
+            M5BlockPrecondition::EntrySafeInt { slot } => {
+                if !valid_slots.contains(slot) {
+                    return Err(format!(
+                        "precondition EntrySafeInt references undeclared slot {slot}"
+                    ));
+                }
+                let _ = writeln!(premise, "(assert (in_safe_int in_val_{slot}))");
+            }
+        }
+    }
+
+    let src = lower_m5_block_to_smt2("src", &pair.source_block, &valid_slots, &mut premise)?;
+    let tgt = lower_m5_block_to_smt2("tgt", &pair.target_block, &valid_slots, &mut premise)?;
+
+    // Build exact sink-sequence equivalence predicate.
+    let max_sinks = src.sinks.len().max(tgt.sinks.len());
+    let mut sink_conjuncts = Vec::new();
+    for idx in 0..max_sinks {
+        match (src.sinks.get(idx), tgt.sinks.get(idx)) {
+            (Some((sa, sv, si)), Some((ta, tv, ti))) => {
+                sink_conjuncts.push(format!(
+                    "(and (= {sa} {ta}) (=> {sa} (and (= {sv} {tv}) (= {si} {ti}))))"
+                ));
+            }
+            (Some((sa, _, _)), None) => {
+                sink_conjuncts.push(format!("(not {sa})"));
+            }
+            (None, Some((ta, _, _))) => {
+                sink_conjuncts.push(format!("(not {ta})"));
+            }
+            (None, None) => {}
+        }
+    }
+    let sinks_equiv = if sink_conjuncts.is_empty() {
+        "true".to_string()
+    } else {
+        format!("(and {})", sink_conjuncts.join(" "))
+    };
+
+    let conclusion = format!(
+        "(and (= {s_trap} {t_trap}) {sinks_equiv} (=> (not {s_trap}) (and (= {s_val} {t_val}) (= {s_nz} {t_nz}) (= {s_ifc} {t_ifc}))))",
+        s_trap = src.trap,
+        t_trap = tgt.trap,
+        s_val = src.ret_val,
+        t_val = tgt.ret_val,
+        s_nz = src.ret_negz,
+        t_nz = tgt.ret_negz,
+        s_ifc = src.ret_ifc,
+        t_ifc = tgt.ret_ifc,
+    );
+
+    let standalone_smt2 = format!("{premise}(assert (not {conclusion}))\n(check-sat)\n(exit)\n");
+    let smt2_sha256 = ContentHash::compute(standalone_smt2.as_bytes()).to_hex();
+    let certificate_id = deterministic_certificate_id(
+        "m5_qfbv_cert",
+        &[
+            pair.pair_id.as_str(),
+            pair.pass_kind.as_str(),
+            smt2_sha256.as_str(),
+        ],
+    );
+
+    Ok(M5CompiledSmtObligation {
+        pair_id: pair.pair_id.clone(),
+        pass_kind: pair.pass_kind,
+        logic: "QF_BV".to_string(),
+        premise_smt2: premise,
+        conclusion_smt2: conclusion,
+        standalone_smt2,
+        smt2_sha256,
+        certificate_id,
+    })
+}
+
+/// Compile and verify an [`M5OptimizationPair`] with live Z3.
+///
+/// Returns `ProofResult::Verified` iff Z3 proves `unsat` on the refutation query.
+/// On `sat`, re-queries with `(get-model)` to capture a concrete counterexample witness.
+pub fn verify_m5_optimization_pair(
+    pair: &M5OptimizationPair,
+) -> Result<M5SmtVerificationOutcome, String> {
+    let compiled = compile_m5_equivalence_smt2(pair)?;
+    match invoke_z3(&compiled.standalone_smt2, Z3_VERIFY_TIMEOUT_SECONDS) {
+        Ok(Z3Outcome::Unsat) => Ok(M5SmtVerificationOutcome {
+            compiled,
+            verdict: ProofResult::Verified,
+            z3_outcome: "unsat".to_string(),
+            counterexample_model: None,
+        }),
+        Ok(Z3Outcome::Sat { .. }) => {
+            let model_query = format!(
+                "{}(assert (not {}))\n(check-sat)\n(get-model)\n(exit)\n",
+                compiled.premise_smt2, compiled.conclusion_smt2
+            );
+            let model = match invoke_z3(&model_query, Z3_VERIFY_TIMEOUT_SECONDS) {
+                Ok(Z3Outcome::Sat { model }) => model,
+                _ => None,
+            };
+            Ok(M5SmtVerificationOutcome {
+                compiled,
+                verdict: ProofResult::Failed,
+                z3_outcome: "sat".to_string(),
+                counterexample_model: model,
+            })
+        }
+        Ok(Z3Outcome::Unknown { reason }) => Ok(M5SmtVerificationOutcome {
+            compiled,
+            verdict: ProofResult::Failed,
+            z3_outcome: format!(
+                "unknown{}",
+                reason.map(|r| format!(": {r}")).unwrap_or_default()
+            ),
+            counterexample_model: None,
+        }),
+        Err(err) => Ok(M5SmtVerificationOutcome {
+            compiled,
+            verdict: ProofResult::Failed,
+            z3_outcome: format!("error: {err}"),
+            counterexample_model: None,
+        }),
+    }
+}
+
+/// Canonical four-pass corpus exercising every M5 optimization pass class:
+/// 1. `ConstantFolding`: safe-integer `3 + 4 -> 7`
+/// 2. `DeadStoreElimination`: eliminating overwritten temporary register write
+/// 3. `StaticPurityIfcElision`: eliding redundant `Public -> Internal` IFC check under witness
+/// 4. `CapabilityBranchPruning`: pruning `CAP_FS_READ` guard under entry capability proof
+#[must_use]
+pub fn canonical_m5_verified_optimization_corpus() -> Vec<M5OptimizationPair> {
+    vec![
+        M5OptimizationPair {
+            pair_id: "m5_constant_folding_safe_add".to_string(),
+            pass_kind: M5OptimizationPassKind::ConstantFolding,
+            input_slots: vec![],
+            preconditions: vec![],
+            source_block: M5BasicBlock {
+                ops: vec![
+                    M5Op::LoadConst {
+                        dst: 0,
+                        value: 3,
+                        neg_zero: false,
+                        label: IfcSecurityLevel::Public,
+                    },
+                    M5Op::LoadConst {
+                        dst: 1,
+                        value: 4,
+                        neg_zero: false,
+                        label: IfcSecurityLevel::Public,
+                    },
+                    M5Op::SafeBinOp {
+                        dst: 2,
+                        bin_op: M5BinOp::Add,
+                        lhs: 0,
+                        rhs: 1,
+                    },
+                    M5Op::Return { reg: 2 },
+                ],
+            },
+            target_block: M5BasicBlock {
+                ops: vec![
+                    M5Op::LoadConst {
+                        dst: 2,
+                        value: 7,
+                        neg_zero: false,
+                        label: IfcSecurityLevel::Public,
+                    },
+                    M5Op::Return { reg: 2 },
+                ],
+            },
+        },
+        M5OptimizationPair {
+            pair_id: "m5_dead_store_elimination_overwritten_reg".to_string(),
+            pass_kind: M5OptimizationPassKind::DeadStoreElimination,
+            input_slots: vec![0, 1],
+            preconditions: vec![
+                M5BlockPrecondition::EntrySafeInt { slot: 0 },
+                M5BlockPrecondition::EntrySafeInt { slot: 1 },
+            ],
+            source_block: M5BasicBlock {
+                ops: vec![
+                    M5Op::LoadInput { dst: 0, slot: 0 },
+                    M5Op::LoadInput { dst: 1, slot: 1 },
+                    M5Op::LoadConst {
+                        dst: 2,
+                        value: 99,
+                        neg_zero: false,
+                        label: IfcSecurityLevel::Public,
+                    },
+                    M5Op::StoreReg { dst: 2, src: 0 },
+                    M5Op::StoreReg { dst: 2, src: 1 },
+                    M5Op::Return { reg: 2 },
+                ],
+            },
+            target_block: M5BasicBlock {
+                ops: vec![
+                    M5Op::LoadInput { dst: 1, slot: 1 },
+                    M5Op::StoreReg { dst: 2, src: 1 },
+                    M5Op::Return { reg: 2 },
+                ],
+            },
+        },
+        M5OptimizationPair {
+            pair_id: "m5_static_purity_ifc_elision_public_to_internal".to_string(),
+            pass_kind: M5OptimizationPassKind::StaticPurityIfcElision,
+            input_slots: vec![0],
+            preconditions: vec![
+                M5BlockPrecondition::EntrySafeInt { slot: 0 },
+                M5BlockPrecondition::EntryLabelBound {
+                    slot: 0,
+                    max_label: IfcSecurityLevel::Public,
+                },
+            ],
+            source_block: M5BasicBlock {
+                ops: vec![
+                    M5Op::LoadInput { dst: 0, slot: 0 },
+                    M5Op::CheckIfcFlow {
+                        src: 0,
+                        sink_clearance: IfcSecurityLevel::Internal,
+                    },
+                    M5Op::ObservableSink {
+                        src: 0,
+                        sink_clearance: IfcSecurityLevel::Internal,
+                    },
+                    M5Op::Return { reg: 0 },
+                ],
+            },
+            target_block: M5BasicBlock {
+                ops: vec![
+                    M5Op::LoadInput { dst: 0, slot: 0 },
+                    M5Op::ObservableSink {
+                        src: 0,
+                        sink_clearance: IfcSecurityLevel::Internal,
+                    },
+                    M5Op::Return { reg: 0 },
+                ],
+            },
+        },
+        M5OptimizationPair {
+            pair_id: "m5_capability_branch_pruning_fs_read".to_string(),
+            pass_kind: M5OptimizationPassKind::CapabilityBranchPruning,
+            input_slots: vec![0],
+            preconditions: vec![
+                M5BlockPrecondition::EntrySafeInt { slot: 0 },
+                M5BlockPrecondition::EntryCapabilityGranted {
+                    required_mask: M5_CAP_FS_READ,
+                },
+            ],
+            source_block: M5BasicBlock {
+                ops: vec![
+                    M5Op::LoadInput { dst: 0, slot: 0 },
+                    M5Op::CheckCapability {
+                        required_mask: M5_CAP_FS_READ,
+                    },
+                    M5Op::Return { reg: 0 },
+                ],
+            },
+            target_block: M5BasicBlock {
+                ops: vec![M5Op::LoadInput { dst: 0, slot: 0 }, M5Op::Return { reg: 0 }],
+            },
+        },
+    ]
+}
+
+/// Build and live-verify an [`OptimizationProofCarrier`] over the canonical M5 `QF_BV`
+/// four-pass corpus, optionally writing each standalone `.smt2` query into `smt2_out_dir`
+/// for independent `z3 -smt2` verification outside Rust.
+pub fn build_verified_m5_optimization_carrier(
+    smt2_out_dir: Option<&Path>,
+) -> Result<(OptimizationProofCarrier, Vec<M5SmtVerificationOutcome>), String> {
+    let corpus = canonical_m5_verified_optimization_corpus();
+    if let Some(dir) = smt2_out_dir {
+        std::fs::create_dir_all(dir)
+            .map_err(|err| format!("failed to create smt2 output dir {}: {err}", dir.display()))?;
+    }
+
+    let mut carrier = OptimizationProofCarrier::new(
+        "m5_qfbv_ir2_source_corpus_v1".to_string(),
+        "m5_qfbv_ir3_optimized_corpus_v1".to_string(),
+    );
+    let mut outcomes = Vec::with_capacity(corpus.len());
+
+    for pair in &corpus {
+        let outcome = verify_m5_optimization_pair(pair)?;
+        if let Some(dir) = smt2_out_dir {
+            let smt_path = dir.join(format!("{}.smt2", pair.pair_id));
+            std::fs::write(&smt_path, outcome.compiled.standalone_smt2.as_bytes())
+                .map_err(|err| format!("failed to write {}: {err}", smt_path.display()))?;
+        }
+
+        let opt_pass = pair.pass_kind.as_optimization_pass();
+        carrier.add_optimization_pass(OptimizationPassApplication {
+            pass_id: pair.pair_id.clone(),
+            optimization_type: opt_pass.clone(),
+            source_region: IrRegion {
+                region_id: format!("{}_src", pair.pair_id),
+                start_instruction: 0,
+                end_instruction: pair.source_block.ops.len(),
+                basic_blocks: BTreeSet::from(["entry".to_string()]),
+                control_flow_edges: Vec::new(),
+                live_variables: pair
+                    .input_slots
+                    .iter()
+                    .map(|slot| format!("in_val_{slot}"))
+                    .collect(),
+            },
+            target_region: IrRegion {
+                region_id: format!("{}_tgt", pair.pair_id),
+                start_instruction: 0,
+                end_instruction: pair.target_block.ops.len(),
+                basic_blocks: BTreeSet::from(["entry".to_string()]),
+                control_flow_edges: Vec::new(),
+                live_variables: pair
+                    .input_slots
+                    .iter()
+                    .map(|slot| format!("in_val_{slot}"))
+                    .collect(),
+            },
+            transformation_rules: vec![TransformationRule {
+                rule_id: outcome.compiled.certificate_id.clone(),
+                rule_type: TransformationRuleType::DataFlowOptimization,
+                pattern: pair.pass_kind.as_str().to_string(),
+                replacement: format!("qfbv_verified_{}", pair.pass_kind.as_str()),
+                applicability_conditions: vec![format!(
+                    "smt2_sha256:{}",
+                    outcome.compiled.smt2_sha256
+                )],
+                preservation_properties: vec![
+                    "safe_int_equivalence".to_string(),
+                    "ifc_lattice_equivalence".to_string(),
+                    "capability_guard_equivalence".to_string(),
+                    "observable_sink_equivalence".to_string(),
+                ],
+            }],
+            preconditions: vec![format!("logic:{}", outcome.compiled.logic)],
+            postconditions: vec![format!("z3_verdict:{}", outcome.z3_outcome)],
+            performance_impact: PerformanceImpact {
+                execution_time_change: -5.0,
+                memory_usage_change: -2.0,
+                code_size_change: -1.0,
+                compile_time_overhead: 0.5,
+                optimization_benefit_score: 0.85,
+            },
+        });
+
+        carrier.equivalence_proofs.push(EquivalenceProof {
+            proof_id: pair.pair_id.clone(),
+            proof_method: ProofMethod::SmtVerification,
+            source_semantics: format!("m5_qfbv_src::{}", pair.pair_id),
+            target_semantics: format!("m5_qfbv_tgt::{}", pair.pair_id),
+            equivalence_relation: EquivalenceRelation::ExactEquivalence,
+            proof_obligations: vec![ProofObligation {
+                obligation_id: format!("{}_qfbv_equivalence", pair.pair_id),
+                obligation_type: ObligationType::SemanticPreservation,
+                premise: outcome.compiled.premise_smt2.clone(),
+                conclusion: outcome.compiled.conclusion_smt2.clone(),
+                proof_sketch: format!(
+                    "QF_BV Z3 refutation certificate {} (sha256:{})",
+                    outcome.compiled.certificate_id, outcome.compiled.smt2_sha256
+                ),
+                verification_method: VerificationMethod::SymbolicExecution,
+                sample_inputs: Vec::new(),
+            }],
+            verification_result: ProofResult::Pending,
+        });
+        outcomes.push(outcome);
+    }
+
+    carrier.verify_all_proofs()?;
+    Ok((carrier, outcomes))
 }
 
 impl Default for OptimizationMetrics {

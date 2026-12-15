@@ -675,6 +675,560 @@ fn compare_leaves(
 }
 
 // ---------------------------------------------------------------------------
+// M6 Covered-Cone Merkle Recertification Graph (`bd-rc-2026-12-14-bridge-kbhh6.5`)
+// ---------------------------------------------------------------------------
+
+/// Domain tag mixed into every M6 covered-cone Merkle digest so cone hashes are
+/// canonically separated from all other hashes in the repository.
+pub const COVERED_CONE_DOMAIN: &str = "franken-cone-v1";
+
+/// Schema version for unified Truth Oracle matrix evaluations.
+pub const MATRIX_TRUTH_ORACLE_SCHEMA: &str = "franken-engine.matrix-truth-oracle.v1";
+
+/// Content-addressed Merkle digest over a claim's deterministic covered-cone set $S(c)$.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoveredConeDigest {
+    pub domain: String,
+    pub merkle_root: String,
+    pub file_count: usize,
+    pub env_digest: String,
+    pub recipe_digest: String,
+    pub files: std::collections::BTreeMap<String, String>,
+}
+
+/// M6 recertification verdict for a single OBSERVED claim.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ClaimRecertStatus {
+    /// Covered-cone Merkle root, primary artifact hash, `repro.lock` hash, and time backstop all hold.
+    FreshVerified,
+    /// One or more files inside $S(c)$ changed (or disappeared) since the receipt was stamped.
+    StaleConeDrift {
+        changed_paths: Vec<String>,
+        missing_paths: Vec<String>,
+    },
+    /// Covered cone matches, but the freshness time backstop elapsed.
+    StaleTimeBackstop { age_days: u64, max_days: u64 },
+    /// Primary artifact or `repro.lock` digest mismatch, corruption, or missing required lock.
+    FailClosedTamper { reason: String },
+}
+
+impl ClaimRecertStatus {
+    #[must_use]
+    pub const fn as_code(&self) -> &'static str {
+        match self {
+            Self::FreshVerified => "FRESH_VERIFIED",
+            Self::StaleConeDrift { .. } => "STALE_CONE_DRIFT",
+            Self::StaleTimeBackstop { .. } => "STALE_TIME_BACKSTOP",
+            Self::FailClosedTamper { .. } => "FAIL_CLOSED_TAMPER",
+        }
+    }
+}
+
+/// Per-claim M6 covered-cone evaluation produced by the unified Truth Oracle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimConeEvaluation {
+    pub claim_id: String,
+    pub allowed_state: String,
+    pub status: ClaimRecertStatus,
+    pub live_cone_root: Option<String>,
+    pub recorded_cone_root: Option<String>,
+    pub covered_file_count: usize,
+    pub primary_artifact_path: Option<String>,
+    pub primary_artifact_sha256: Option<String>,
+    pub repro_lock_sha256: Option<String>,
+    pub exit_code: i32,
+}
+
+/// Unified Truth Oracle verdict over all OBSERVED claims in `docs/claim_to_proof_matrix_v1.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MatrixTruthEvaluation {
+    pub schema_version: String,
+    pub mode: String,
+    pub env_digest: String,
+    pub as_of_unix: i64,
+    pub observed_total: usize,
+    pub fresh_count: usize,
+    pub stale_count: usize,
+    pub tamper_count: usize,
+    pub mmr_committed_ok: Option<bool>,
+    pub verdict: String,
+    pub exit_code: i32,
+    pub claims: Vec<ClaimConeEvaluation>,
+}
+
+fn collect_cone_files_deterministic(
+    repo_root: &Path,
+    rel: &str,
+    files: &mut std::collections::BTreeMap<String, String>,
+    missing: &mut Vec<String>,
+) -> Result<(), LedgerError> {
+    let normalized = rel.trim().trim_start_matches("./").replace('\\', "/");
+    if normalized.is_empty() {
+        return Ok(());
+    }
+    let full = repo_root.join(&normalized);
+    if !full.exists() {
+        missing.push(normalized);
+        return Ok(());
+    }
+    if full.is_file() {
+        let bytes = std::fs::read(&full)
+            .map_err(|err| LedgerError::Io(format!("read {}: {err}", full.display())))?;
+        files.insert(normalized, sha256_hex(&bytes));
+        return Ok(());
+    }
+    if full.is_dir() {
+        let mut stack = vec![full];
+        while let Some(dir) = stack.pop() {
+            let mut entries: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
+                .map_err(|err| LedgerError::Io(format!("read_dir {}: {err}", dir.display())))?
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .collect();
+            entries.sort();
+            for path in entries {
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.is_file() {
+                    let rel_child = path
+                        .strip_prefix(repo_root)
+                        .unwrap_or(&path)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    let bytes = std::fs::read(&path).map_err(|err| {
+                        LedgerError::Io(format!("read {}: {err}", path.display()))
+                    })?;
+                    files.insert(rel_child, sha256_hex(&bytes));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Compute the deterministic M6 covered-cone Merkle digest:
+/// `SHA256("franken-cone-v1" || count || sort(S(c)) (len(p)||p||len(h_p)||h_p) || len(H_env)||H_env || len(H_recipe)||H_recipe)`.
+///
+/// Order-independent over `relative_paths`: shuffling input paths produces the
+/// exact same bit-for-bit `merkle_root`.
+pub fn compute_covered_cone_merkle_root(
+    repo_root: &Path,
+    relative_paths: &[String],
+    env_digest: &str,
+    recipe_text: &str,
+) -> Result<(CoveredConeDigest, Vec<String>), LedgerError> {
+    let mut files = std::collections::BTreeMap::<String, String>::new();
+    let mut missing = Vec::<String>::new();
+    for rel in relative_paths {
+        collect_cone_files_deterministic(repo_root, rel, &mut files, &mut missing)?;
+    }
+    missing.sort();
+    missing.dedup();
+
+    let recipe_digest = sha256_hex(recipe_text.as_bytes());
+    let mut preimage = Vec::new();
+    push_len_prefixed(&mut preimage, COVERED_CONE_DOMAIN.as_bytes());
+    push_count(&mut preimage, files.len());
+    for (path, hash) in &files {
+        push_len_prefixed(&mut preimage, path.as_bytes());
+        push_len_prefixed(&mut preimage, hash.as_bytes());
+    }
+    push_len_prefixed(&mut preimage, env_digest.as_bytes());
+    push_len_prefixed(&mut preimage, recipe_digest.as_bytes());
+
+    let mut hasher = Sha256::new();
+    hasher.update(&preimage);
+    let merkle_root = hex::encode(hasher.finalize());
+
+    Ok((
+        CoveredConeDigest {
+            domain: COVERED_CONE_DOMAIN.to_string(),
+            merkle_root,
+            file_count: files.len(),
+            env_digest: env_digest.to_string(),
+            recipe_digest,
+            files,
+        },
+        missing,
+    ))
+}
+
+fn parse_rfc3339_unix_seconds(ts: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(ts.trim())
+        .ok()
+        .map(|dt| dt.timestamp())
+}
+
+/// Evaluate a single OBSERVED claim's `repro.lock`, primary artifact digest,
+/// M6 covered-cone Merkle root, and freshness time backstop.
+#[must_use]
+pub fn evaluate_claim_covered_cone(
+    repo_root: &Path,
+    claim_id: &str,
+    allowed_state: &str,
+    max_freshness_days: u64,
+    as_of_unix: i64,
+    env_digest: &str,
+) -> ClaimConeEvaluation {
+    let evidence_dir = repo_root.join("docs/evidence").join(claim_id);
+    let lock_path = evidence_dir.join("repro.lock");
+    let manifest_path = evidence_dir.join("manifest.json");
+
+    let fail_tamper = |reason: String,
+                       primary_path: Option<String>,
+                       primary_sha: Option<String>,
+                       lock_sha: Option<String>| ClaimConeEvaluation {
+        claim_id: claim_id.to_string(),
+        allowed_state: allowed_state.to_string(),
+        status: ClaimRecertStatus::FailClosedTamper { reason },
+        live_cone_root: None,
+        recorded_cone_root: None,
+        covered_file_count: 0,
+        primary_artifact_path: primary_path,
+        primary_artifact_sha256: primary_sha,
+        repro_lock_sha256: lock_sha,
+        exit_code: 2,
+    };
+
+    let Ok(lock_bytes) = std::fs::read(&lock_path) else {
+        return fail_tamper(
+            format!("missing required repro.lock at {}", lock_path.display()),
+            None,
+            None,
+            None,
+        );
+    };
+    let live_lock_sha = sha256_hex(&lock_bytes);
+    let Ok(lock_val) = serde_json::from_slice::<serde_json::Value>(&lock_bytes) else {
+        return fail_tamper(
+            format!("malformed JSON in {}", lock_path.display()),
+            None,
+            None,
+            Some(live_lock_sha),
+        );
+    };
+
+    // 1. Check primary artifact digest binding (catches FE-CLAIM-008 class corruption immediately).
+    let primary_path = lock_val
+        .pointer("/inputs/primary_artifact/path")
+        .and_then(serde_json::Value::as_str)
+        .map(ToString::to_string);
+    let expected_primary_hash = lock_val
+        .pointer("/inputs/primary_artifact/hash")
+        .and_then(serde_json::Value::as_str)
+        .map(|s| s.trim_start_matches("sha256:").to_string());
+    let mut live_primary_hash = None;
+
+    if let (Some(rel_primary), Some(expected_hash)) =
+        (primary_path.as_deref(), expected_primary_hash.as_deref())
+    {
+        let full_primary = repo_root.join(rel_primary);
+        match std::fs::read(&full_primary) {
+            Ok(bytes) => {
+                let actual = sha256_hex(&bytes);
+                if actual != expected_hash {
+                    return fail_tamper(
+                        format!(
+                            "primary artifact fingerprint mismatch for `{rel_primary}` (expected {expected_hash}, live {actual})"
+                        ),
+                        primary_path,
+                        Some(actual),
+                        Some(live_lock_sha),
+                    );
+                }
+                live_primary_hash = Some(actual);
+            }
+            Err(err) => {
+                return fail_tamper(
+                    format!("primary artifact `{rel_primary}` unreadable: {err}"),
+                    primary_path,
+                    None,
+                    Some(live_lock_sha),
+                );
+            }
+        }
+    }
+
+    // 2. Read optional manifest.json and verify repro_lock_sha256 if bound.
+    let manifest_val = std::fs::read(&manifest_path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+    if let Some(expected_lock_sha) = manifest_val
+        .as_ref()
+        .and_then(|m| m.get("repro_lock_sha256"))
+        .and_then(serde_json::Value::as_str)
+        && expected_lock_sha != live_lock_sha
+    {
+        return fail_tamper(
+            format!(
+                "manifest.json repro_lock_sha256 mismatch (recorded {expected_lock_sha}, live {live_lock_sha})"
+            ),
+            primary_path,
+            live_primary_hash,
+            Some(live_lock_sha),
+        );
+    }
+
+    // 3. Collect covered-cone paths S(c) from repro.lock inputs + toolchain/Cargo.lock.
+    let mut cone_paths: Vec<String> = Vec::new();
+    for pointer in ["/inputs/source_files", "/inputs/dependencies"] {
+        if let Some(arr) = lock_val
+            .pointer(pointer)
+            .and_then(serde_json::Value::as_array)
+        {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    cone_paths.push(s.to_string());
+                }
+            }
+        }
+    }
+    if let Some(rel_primary) = &primary_path {
+        cone_paths.push(rel_primary.clone());
+    }
+    for pinned in ["rust-toolchain.toml", "Cargo.lock"] {
+        if repo_root.join(pinned).is_file() {
+            cone_paths.push(pinned.to_string());
+        }
+    }
+
+    let recipe_text = lock_val
+        .pointer("/commands/verification")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+
+    let (live_cone, missing_paths) =
+        match compute_covered_cone_merkle_root(repo_root, &cone_paths, env_digest, recipe_text) {
+            Ok(pair) => pair,
+            Err(err) => {
+                return fail_tamper(
+                    format!("failed computing covered-cone Merkle root: {err}"),
+                    primary_path,
+                    live_primary_hash,
+                    Some(live_lock_sha),
+                );
+            }
+        };
+
+    let recorded_cone_root = lock_val
+        .get("covered_cone_merkle_root")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| {
+            manifest_val
+                .as_ref()
+                .and_then(|m| m.get("covered_cone_merkle_root"))
+                .and_then(serde_json::Value::as_str)
+        })
+        .map(ToString::to_string);
+
+    let recorded_file_hashes: std::collections::BTreeMap<String, String> = lock_val
+        .get("covered_cone_file_hashes")
+        .or_else(|| {
+            manifest_val
+                .as_ref()
+                .and_then(|m| m.get("covered_cone_file_hashes"))
+        })
+        .and_then(serde_json::Value::as_object)
+        .map(|obj| {
+            obj.iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut changed_paths: Vec<String> = Vec::new();
+    for (path, live_hash) in &live_cone.files {
+        if let Some(rec_hash) = recorded_file_hashes.get(path)
+            && rec_hash != live_hash
+        {
+            changed_paths.push(path.clone());
+        }
+    }
+    for path in recorded_file_hashes.keys() {
+        if !live_cone.files.contains_key(path) && !missing_paths.contains(path) {
+            changed_paths.push(path.clone());
+        }
+    }
+    changed_paths.sort();
+    changed_paths.dedup();
+
+    if !missing_paths.is_empty()
+        || recorded_cone_root.as_deref() != Some(live_cone.merkle_root.as_str())
+    {
+        if changed_paths.is_empty() && missing_paths.is_empty() && recorded_cone_root.is_none() {
+            changed_paths.push("<unrecorded_covered_cone_merkle_root>".to_string());
+        }
+        return ClaimConeEvaluation {
+            claim_id: claim_id.to_string(),
+            allowed_state: allowed_state.to_string(),
+            status: ClaimRecertStatus::StaleConeDrift {
+                changed_paths,
+                missing_paths,
+            },
+            live_cone_root: Some(live_cone.merkle_root),
+            recorded_cone_root,
+            covered_file_count: live_cone.file_count,
+            primary_artifact_path: primary_path,
+            primary_artifact_sha256: live_primary_hash,
+            repro_lock_sha256: Some(live_lock_sha),
+            exit_code: 1,
+        };
+    }
+
+    // 4. Time backstop check.
+    let generated_unix = lock_val
+        .get("generated_at_utc")
+        .and_then(serde_json::Value::as_str)
+        .and_then(parse_rfc3339_unix_seconds)
+        .or_else(|| {
+            manifest_val
+                .as_ref()
+                .and_then(|m| m.get("generated_at_utc"))
+                .and_then(serde_json::Value::as_str)
+                .and_then(parse_rfc3339_unix_seconds)
+        });
+    if let Some(ts) = generated_unix {
+        let age_secs = as_of_unix.saturating_sub(ts).max(0) as u64;
+        let age_days = age_secs / 86_400;
+        if age_days > max_freshness_days {
+            return ClaimConeEvaluation {
+                claim_id: claim_id.to_string(),
+                allowed_state: allowed_state.to_string(),
+                status: ClaimRecertStatus::StaleTimeBackstop {
+                    age_days,
+                    max_days: max_freshness_days,
+                },
+                live_cone_root: Some(live_cone.merkle_root),
+                recorded_cone_root,
+                covered_file_count: live_cone.file_count,
+                primary_artifact_path: primary_path,
+                primary_artifact_sha256: live_primary_hash,
+                repro_lock_sha256: Some(live_lock_sha),
+                exit_code: 1,
+            };
+        }
+    }
+
+    ClaimConeEvaluation {
+        claim_id: claim_id.to_string(),
+        allowed_state: allowed_state.to_string(),
+        status: ClaimRecertStatus::FreshVerified,
+        live_cone_root: Some(live_cone.merkle_root),
+        recorded_cone_root,
+        covered_file_count: live_cone.file_count,
+        primary_artifact_path: primary_path,
+        primary_artifact_sha256: live_primary_hash,
+        repro_lock_sha256: Some(live_lock_sha),
+        exit_code: 0,
+    }
+}
+
+/// Unified Truth Oracle evaluator over `docs/claim_to_proof_matrix_v1.json`.
+///
+/// Evaluates every `observed` claim using M6 covered-cone Merkle verification,
+/// checks the committed RFC-6962 MMR commitment if present, and returns a single
+/// canonical `(verdict, exit_code)` consumed by CLI and shell gates alike.
+pub fn evaluate_claim_matrix_truth(
+    repo_root: &Path,
+    matrix_path: &Path,
+    mode: &str,
+    as_of_unix: i64,
+    env_digest: &str,
+) -> Result<MatrixTruthEvaluation, LedgerError> {
+    let raw = std::fs::read_to_string(matrix_path)
+        .map_err(|err| LedgerError::Io(format!("read {}: {err}", matrix_path.display())))?;
+    let matrix: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|err| LedgerError::Malformed(format!("parse {}: {err}", matrix_path.display())))?;
+
+    let default_max_days = matrix
+        .get("max_observed_freshness_days")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(30);
+    let claims_arr = matrix
+        .get("claims")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| LedgerError::Malformed("matrix missing `claims` array".to_string()))?;
+
+    let mut evaluations = Vec::new();
+    let mut fresh_count = 0usize;
+    let mut stale_count = 0usize;
+    let mut tamper_count = 0usize;
+
+    for row in claims_arr {
+        let allowed_state = row
+            .get("allowed_state")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("hypothesis");
+        if allowed_state != "observed" {
+            continue;
+        }
+        let claim_id = row
+            .get("claim_id")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("UNKNOWN");
+        let max_days = row
+            .get("freshness_days")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(default_max_days);
+        let eval = evaluate_claim_covered_cone(
+            repo_root,
+            claim_id,
+            allowed_state,
+            max_days,
+            as_of_unix,
+            env_digest,
+        );
+        match eval.status {
+            ClaimRecertStatus::FreshVerified => fresh_count += 1,
+            ClaimRecertStatus::StaleConeDrift { .. }
+            | ClaimRecertStatus::StaleTimeBackstop { .. } => stale_count += 1,
+            ClaimRecertStatus::FailClosedTamper { .. } => tamper_count += 1,
+        }
+        evaluations.push(eval);
+    }
+
+    let mmr_committed_ok = if repo_root.join(LEDGER_ROOT_FILE).is_file() {
+        Some(
+            verify_against_committed(matrix_path, repo_root, None)
+                .map(|v| v.ok())
+                .unwrap_or(false),
+        )
+    } else {
+        None
+    };
+
+    let (verdict, exit_code) = if tamper_count > 0 {
+        ("FAIL_CLOSED_TAMPER".to_string(), 2)
+    } else if stale_count > 0 {
+        if mode == "release" {
+            ("STALE_DRIFT_BLOCKED".to_string(), 1)
+        } else {
+            ("STALE_DRIFT".to_string(), 1)
+        }
+    } else if mmr_committed_ok == Some(false) {
+        ("FAIL_CLOSED_MMR_MISMATCH".to_string(), 2)
+    } else {
+        ("PASS".to_string(), 0)
+    };
+
+    Ok(MatrixTruthEvaluation {
+        schema_version: MATRIX_TRUTH_ORACLE_SCHEMA.to_string(),
+        mode: mode.to_string(),
+        env_digest: env_digest.to_string(),
+        as_of_unix,
+        observed_total: evaluations.len(),
+        fresh_count,
+        stale_count,
+        tamper_count,
+        mmr_committed_ok,
+        verdict,
+        exit_code,
+        claims: evaluations,
+    })
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 

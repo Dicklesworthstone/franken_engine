@@ -974,6 +974,14 @@ impl Default for BenchmarkComparisonRuntimeCommands {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BenchmarkResourceEnvelope {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_heap_objects: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instruction_budget: Option<u64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BenchmarkComparisonCase {
     pub benchmark_id: String,
@@ -982,6 +990,8 @@ pub struct BenchmarkComparisonCase {
     pub program_path: PathBuf,
     #[serde(default)]
     pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_envelope: Option<BenchmarkResourceEnvelope>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2095,12 +2105,22 @@ pub fn run_benchmark_comparison_suite(
         for (runtime, runtime_bin) in runtime_specs {
             let runtime_args = match runtime {
                 RuntimeId::FrankenEngine => {
-                    let mut args = Vec::with_capacity(5);
+                    let mut args = Vec::with_capacity(9);
                     args.push("run".to_string());
                     args.push("--input".to_string());
                     args.push(resolved_program_display.clone());
                     args.push("--extension-id".to_string());
                     args.push(format!("bench-{}-{}", case.benchmark_id, runtime.as_str()));
+                    if let Some(envelope) = case.resource_envelope {
+                        if let Some(max_heap_objects) = envelope.max_heap_objects {
+                            args.push("--max-heap-objects".to_string());
+                            args.push(max_heap_objects.to_string());
+                        }
+                        if let Some(instruction_budget) = envelope.instruction_budget {
+                            args.push("--instruction-budget".to_string());
+                            args.push(instruction_budget.to_string());
+                        }
+                    }
                     args
                 }
                 RuntimeId::NodeLts | RuntimeId::BunStable => {
@@ -3655,6 +3675,7 @@ mod tests {
                 category: BenchmarkCategory::Micro,
                 program_path: PathBuf::from("fixture.js"),
                 args: Vec::new(),
+                resource_envelope: None,
             }],
         };
         let resolved_programs = BTreeMap::from([(

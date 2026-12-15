@@ -9472,6 +9472,139 @@ impl InterpreterCore {
         }
     }
 
+    /// Execute a Test262 conformance `eval(source)` script in the current realm.
+    ///
+    /// Strictly gated by the crate-private [`ConformanceEvalToken`] installed only
+    /// by `HybridRouter::eval_test262_with_setup_cache`. Production runs, `frankenctl run`,
+    /// `frankenctl agent-sandbox`, and `ExecutionOrchestrator` never possess the token
+    /// and fail closed with `EvalError`.
+    pub(super) fn evaluate_conformance_eval_script(
+        &mut self,
+        source: &str,
+    ) -> Result<Value, InterpreterError> {
+        const MAX_CONFORMANCE_EVAL_DEPTH: u8 = 32;
+
+        let Some(token) = self.conformance_eval else {
+            return Err(self.throw_js_error(
+                "EvalError",
+                "code generation from strings is not permitted: eval requires the runtime.eval effect"
+                    .to_string(),
+            ));
+        };
+        if self.conformance_eval_depth >= MAX_CONFORMANCE_EVAL_DEPTH {
+            return Err(self.throw_js_error(
+                "RangeError",
+                "Maximum conformance eval recursion depth exceeded".to_string(),
+            ));
+        }
+        if source.trim().is_empty() {
+            return Ok(Value::Undefined);
+        }
+
+        let syntax_tree = crate::parser::CanonicalEs2020Parser
+            .parse_module_file_with_options(
+                source,
+                crate::ast::ParseGoal::Script,
+                &self.config.module_parser_options,
+            )
+            .map_err(|err| self.throw_js_error("SyntaxError", err.to_string()))?;
+
+        if let Some(static_error) = crate::static_semantics::analyze(&syntax_tree)
+            .errors
+            .into_iter()
+            .find(|error| {
+                !matches!(
+                    error.kind,
+                    crate::static_semantics::StaticErrorKind::TemporalDeadZone
+                        | crate::static_semantics::StaticErrorKind::AssignmentToConst
+                )
+            })
+        {
+            return Err(self.throw_js_error(
+                "SyntaxError",
+                format!(
+                    "{} ({})",
+                    static_error.message,
+                    static_error.kind.diagnostic_code()
+                ),
+            ));
+        }
+
+        if syntax_tree.body.is_empty() {
+            return Ok(Value::Undefined);
+        }
+
+        self.conformance_eval_seq = self.conformance_eval_seq.saturating_add(1);
+        let specifier = format!("<conformance-eval:{}>", self.conformance_eval_seq);
+        let ir0 = crate::ir_contract::Ir0Module::from_syntax_tree_with_source(
+            syntax_tree,
+            specifier.as_str(),
+            source,
+        );
+        let lowering_context = crate::lowering_pipeline::LoweringContext::new(
+            "conformance-eval",
+            "conformance-eval",
+            "policy-test262-conformance-eval",
+        )
+        .with_host_io_exception_provenance(
+            frankenengine_extension_host::host_io::HostIoExceptionProvenance::ProviderInternal,
+        )
+        .with_script_realm_lexicals();
+
+        let mut ir3 = crate::lowering_pipeline::lower_ir0_to_ir3_with_conformance_eval(
+            &ir0,
+            &lowering_context,
+            token,
+        )
+        .map_err(|err| match err {
+            crate::lowering_pipeline::LoweringPipelineError::SemanticViolation(msg) => {
+                self.throw_js_error("SyntaxError", msg.to_string())
+            }
+            other => self.throw_js_error("EvalError", other.to_string()),
+        })?
+        .ir3;
+        crate::patch_eval_completion_value(&mut ir3);
+        crate::ir_contract::verify_ir3_specialization(&ir3).map_err(|err| {
+            InterpreterError::TypeError {
+                expected: "a structurally valid conformance eval IR3 script".to_string(),
+                got: err.to_string(),
+            }
+        })?;
+
+        let snapshot = self.snapshot_module_execution()?;
+        let previous_cjs_context = self.active_cjs_context.take();
+        if let Err(err) = self
+            .ensure_module_record(&ir3, &specifier)
+            .and_then(|_| self.prepare_script_frame(&specifier, true))
+        {
+            self.active_cjs_context = previous_cjs_context;
+            self.restore_module_execution(snapshot, false);
+            return Err(err);
+        }
+        let pushed_caller_stack = self.push_suspended_caller_stack_from_snapshot(&snapshot);
+        self.conformance_eval_depth = self.conformance_eval_depth.saturating_add(1);
+        let eval_result = self.run_loop_labeled(&ir3);
+        self.conformance_eval_depth = self.conformance_eval_depth.saturating_sub(1);
+        if pushed_caller_stack {
+            self.pop_suspended_caller_stack();
+        }
+        let unit_result = eval_result.as_ref().map(|_| ()).map_err(Clone::clone);
+        let thrown = self.take_nested_module_throw(&unit_result);
+        self.restore_module_execution(snapshot, true);
+        self.active_cjs_context = previous_cjs_context;
+        self.rearm_nested_module_throw(thrown)?;
+        match eval_result {
+            Ok(ret) => {
+                if ret.label != Label::Public {
+                    self.pending_hostcall_result_label = Some(ret.label);
+                }
+                Ok(ret.value)
+            }
+            Err(InterpreterError::Halted) => Ok(Value::Undefined),
+            Err(err) => Err(err),
+        }
+    }
+
     /// Arm a deterministic interpreter-state capture at the given
     /// nondeterminism tick (trace event count) for the next `execute` run
     /// (bd-fqlfw.3.5.5 / E3.T5d). The capture fires at the first
@@ -10084,6 +10217,7 @@ impl InterpreterCore {
         self.native_hole_reads.set(0);
         self.tier_i_instructions_executed = 0;
         self.tier_i_specialized_instructions_executed = 0;
+        self.fast_path_bailout_state.clear();
         self.nondeterminism_trace = NondeterminismTrace::new(&self.trace_id);
         // Clear per-run telemetry and console state that a prior failed
         // `execute()` left un-drained when `finish_execution_result` returned

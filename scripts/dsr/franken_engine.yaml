@@ -1,0 +1,56 @@
+# dsr configuration for FrankenEngine (canonical source: scripts/dsr/franken_engine.yaml;
+# synced to ~/.config/dsr/repos.d/franken_engine.yaml).
+# FrankenEngine NEVER uses GitHub Actions — ONLY /dsr + RCH (AGENTS.md).
+
+tool_name: franken_engine
+
+repo: Dicklesworthstone/franken_engine
+local_path: /data/projects/franken_engine
+language: rust
+binary_name: frankenctl
+toolchain_file: rust-toolchain.toml
+pinned_toolchain: nightly-2026-09-21
+
+targets:
+  - linux/amd64
+
+build_cmd: >-
+  RCH_REQUIRE_REMOTE=1 rch exec -- cargo build --release --locked
+  -p frankenengine-engine
+  --bin frankenctl
+  --bin franken_test262_runner
+  --bin franken_lockstep_runner
+  --bin franken_zero_placeholder_gate
+  --bin franken_signature_drift_gate
+  --bin franken_red_team_harness_gate
+  --bin franken-decision-demo
+  --bin franken-quarantine-mesh-demo
+
+workflow: null
+
+checks:
+  - cargo fmt --all -- --check
+  - git diff --check
+  - cargo metadata --manifest-path Cargo.toml --locked --format-version 1 >/dev/null
+  - bash scripts/e2e/readme_cli_workflow_smoke.sh
+  - bash scripts/run_replay_coverage_metric_gate.sh ci
+  - bash scripts/run_claim_to_proof_matrix_gate.sh ci
+  - bash scripts/run_execution_truth_ledger_gate.sh check
+  - bash scripts/run_executable_output_truth_gate.sh ci
+  - bash scripts/run_test262_es2020_gate.sh ci
+  - bash scripts/run_fe_claim_016_021_promotion_gate.sh ci
+  - bash scripts/run_dsr_claim_recert.sh --all --verify-only
+  - python3 scripts/check_evidence_drift.py --fail-on-drift
+  - bash scripts/e2e/run_all_canonical_demos_offline.sh
+  - RCH_REQUIRE_REMOTE=1 RCH_BUILD_TIMEOUT_SEC=3600 rch exec -- cargo check --locked --workspace --all-targets
+  - RCH_REQUIRE_REMOTE=1 RCH_BUILD_TIMEOUT_SEC=3600 rch exec -- cargo clippy --locked --workspace --all-targets -- -D warnings
+  - RCH_REQUIRE_REMOTE=1 RCH_TEST_TIMEOUT_SEC=3600 rch exec -- cargo test --locked -p frankenengine-engine --test m1_check_run_soundness_integration --test fs_direct_calls --test default_host_effect_guardplane_bd_9vouw_7
+
+artifact_naming: "${name}-${version}-${os}-${arch}"
+archive_format:
+  linux: tar.gz
+
+include_files:
+  - README.md
+  - LICENSE
+  - rust-toolchain.toml

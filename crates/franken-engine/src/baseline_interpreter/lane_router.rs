@@ -2235,6 +2235,9 @@ pub(super) fn execute_lane_with_provisioned_stack(
         if async_completion.is_some() {
             core.enable_test262_async_completion();
         }
+        if let Some(token) = diagnostics.and_then(|obs| obs.conformance_eval) {
+            core.enable_conformance_eval(token);
+        }
         let execution = if let Some(setup) = diagnostics.and_then(|obs| obs.setup.as_ref()) {
             core.execute_ephemeral_with_test262_setup(
                 &module,

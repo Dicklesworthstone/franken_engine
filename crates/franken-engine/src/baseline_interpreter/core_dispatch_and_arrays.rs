@@ -55,6 +55,56 @@ pub(super) struct RegExpTestFastCache {
 }
 
 impl InterpreterCore {
+    /// M2-A per-IP Markov deopt hysteresis check (`bd-rc-2026-12-14-bridge-kbhh6.13`).
+    ///
+    /// Byte encoding per IP: `0xFF` = quarantined for remainder of run;
+    /// otherwise high 5 bits = cooldown steps remaining, low 3 bits = consecutive
+    /// bailout strikes (`0..=7`). Pure performance guard: skipping fast-path
+    /// dispatch falls through to exact Tier-R baseline semantics.
+    #[inline]
+    pub(super) fn fast_path_allowed_at_ip(&mut self, ip: usize) -> bool {
+        let Some(slot) = self.fast_path_bailout_state.get_mut(ip) else {
+            return true;
+        };
+        let state = *slot;
+        if state == 0xFF {
+            return false;
+        }
+        let cooldown = state >> 3;
+        if cooldown > 0 {
+            *slot = ((cooldown - 1) << 3) | (state & 0x07);
+            return false;
+        }
+        true
+    }
+
+    /// Update M2-A Markov hysteresis state after a fast-path probe at `ip`.
+    #[inline]
+    pub(super) fn record_fast_path_outcome(&mut self, ip: usize, succeeded: bool) {
+        if succeeded {
+            if let Some(slot) = self.fast_path_bailout_state.get_mut(ip) {
+                *slot = 0;
+            }
+            return;
+        }
+        if ip >= self.fast_path_bailout_state.len() {
+            self.fast_path_bailout_state.resize(ip + 1, 0);
+        }
+        let state = self.fast_path_bailout_state[ip];
+        if state == 0xFF {
+            return;
+        }
+        let strikes = ((state & 0x07) + 1).min(7);
+        self.fast_path_bailout_state[ip] = if strikes >= 7 {
+            0xFF
+        } else if strikes >= 2 {
+            let cooldown = (1u8 << (strikes - 1).min(4)).min(31);
+            (cooldown << 3) | strikes
+        } else {
+            strikes
+        };
+    }
+
     /// Zero-allocation fast path for `RegExp.prototype.test(str)` on a cached,
     /// non-global, non-sticky, zero-capture-group automaton RegExp with a
     /// well-formed flat `JsString` argument and unmodified `RegExp.prototype.exec`.
@@ -13607,9 +13657,9 @@ impl InterpreterCore {
                 });
             }
 
-            // [Waves 1-3] Hoisted FastOp Tarjan SCC loop-header quantum with
-            // per-IP inline caches (globals, plain own properties, dense arrays,
-            // object literals, and scalar ops).
+            // [Waves 1-3 + M2-A] Hoisted FastOp Tarjan SCC loop-header quantum
+            // guarded by per-IP Markov deopt hysteresis so repeatedly-bailing
+            // non-fast sites (e.g. closures/Map/Set calls) do not ping-pong.
             if self.all_register_labels_public
                 && self.profiling_data.is_none()
                 && self.state_capture_tick.is_none()
@@ -13617,19 +13667,24 @@ impl InterpreterCore {
                 && !self.gc_safe_point_due()
                 && let Some(program) = compact_tier1
                 && let Some(quantum) = program.fast_dispatch_quantum_at(self.ip)
-                && self.execute_hoisted_fast_tarjan_quantum(
-                    module,
-                    program,
-                    quantum,
-                    checkpoint_guard,
-                )
             {
-                continue;
+                let entry_ip = self.ip;
+                if self.fast_path_allowed_at_ip(entry_ip) {
+                    let progressed = self.execute_hoisted_fast_tarjan_quantum(
+                        module,
+                        program,
+                        quantum,
+                        checkpoint_guard,
+                    );
+                    self.record_fast_path_outcome(entry_ip, progressed);
+                    if progressed {
+                        continue;
+                    }
+                }
             }
 
-            // [RC-1210-4A] Direct hoisted fast-call quantum over contiguous
-            // pre-allocated `Vec<TaggedVal>` stack for non-loop recursive calls
-            // (e.g., `fib(28)`) and deep closure call chains.
+            // [RC-1210-4A + M2-A] Direct hoisted fast-call / fast-method-chain
+            // quantum guarded by per-IP Markov deopt hysteresis.
             if self.all_register_labels_public
                 && self.profiling_data.is_none()
                 && self.state_capture_tick.is_none()
@@ -13637,17 +13692,27 @@ impl InterpreterCore {
                 && !self.gc_safe_point_due()
                 && let Some(program) = compact_tier1
                 && let Some(&op) = program.fast_ops_slice().get(self.ip)
-                && match op.opcode {
-                    compact_fast_paths::FastOpcode::Call => {
-                        self.execute_hoisted_fast_call_quantum(module, program, checkpoint_guard)
-                    }
-                    compact_fast_paths::FastOpcode::CallMethod => {
-                        self.execute_fast_method_chain(module, program, op, checkpoint_guard)
-                    }
-                    _ => false,
-                }
+                && matches!(
+                    op.opcode,
+                    compact_fast_paths::FastOpcode::Call
+                        | compact_fast_paths::FastOpcode::CallMethod
+                )
             {
-                continue;
+                let entry_ip = self.ip;
+                if self.fast_path_allowed_at_ip(entry_ip) {
+                    let progressed = match op.opcode {
+                        compact_fast_paths::FastOpcode::Call => self
+                            .execute_hoisted_fast_call_quantum(module, program, checkpoint_guard),
+                        compact_fast_paths::FastOpcode::CallMethod => {
+                            self.execute_fast_method_chain(module, program, op, checkpoint_guard)
+                        }
+                        _ => false,
+                    };
+                    self.record_fast_path_outcome(entry_ip, progressed);
+                    if progressed {
+                        continue;
+                    }
+                }
             }
 
             // [RC-E1 / g2vrp.15] Tarjan SCC loop-header AARA iteration hoisting:

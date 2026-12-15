@@ -1052,6 +1052,223 @@ pub fn total_compile_time_micros(report: &BatchReport) -> u64 {
 }
 
 // ---------------------------------------------------------------------------
+// Real Persisted Tier-A `.rco` Compiled-Module Snapshots (`bd-rc-2026-12-14-bridge-kbhh6.15`)
+// ---------------------------------------------------------------------------
+
+/// Binary framing magic prefix for persisted Tier-A `.rco` snapshots.
+pub const RCO_SNAPSHOT_MAGIC: &[u8; 6] = b"FRCO\x00\x01";
+
+/// Schema identifier embedded inside every persisted `.rco` snapshot.
+pub const RCO_SNAPSHOT_SCHEMA_V1: &str = "franken-engine.tier-a-rco-snapshot.v1";
+
+/// Persisted, integrity-checked Tier-A compiled module snapshot (`.rco`).
+///
+/// Unlike the historical planning-only `compile_module` records, a
+/// [`TierARcoSnapshot`] contains a REAL lowered [`crate::ir_contract::Ir3Module`],
+/// a real wall-clock compile measurement, and a SHA-256 commitment over the
+/// serialized `Ir3Module` bytes. Reloading via [`load_and_verify_rco_snapshot`]
+/// and executing via [`execute_rco_snapshot`] runs directly on
+/// [`crate::baseline_interpreter::InterpreterCore`] without re-parsing or
+/// re-lowering the JavaScript source.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TierARcoSnapshot {
+    pub schema_version: String,
+    pub specifier: String,
+    pub source_hash: ContentHash,
+    pub engine_version: String,
+    pub policy_revision: u64,
+    pub compile_epoch: SecurityEpoch,
+    pub compile_time_micros: u64,
+    pub ir3_payload_sha256: ContentHash,
+    pub ir3_payload_bytes: usize,
+    pub ir3: crate::ir_contract::Ir3Module,
+}
+
+/// Errors returned while compiling, saving, loading, or executing a real `.rco` snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RcoSnapshotError {
+    ParseFailed(String),
+    LoweringFailed(String),
+    VerificationFailed(String),
+    Io(String),
+    InvalidMagic,
+    CorruptPayload(String),
+    DigestMismatch {
+        expected: ContentHash,
+        actual: ContentHash,
+    },
+    SourceHashMismatch {
+        expected: ContentHash,
+        actual: ContentHash,
+    },
+    EngineVersionMismatch {
+        expected: String,
+        actual: String,
+    },
+    ExecutionFailed(String),
+}
+
+impl fmt::Display for RcoSnapshotError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ParseFailed(detail) => write!(f, "rco parse failed: {detail}"),
+            Self::LoweringFailed(detail) => write!(f, "rco lowering failed: {detail}"),
+            Self::VerificationFailed(detail) => write!(f, "rco ir3 verification failed: {detail}"),
+            Self::Io(detail) => write!(f, "rco io error: {detail}"),
+            Self::InvalidMagic => f.write_str("rco snapshot has invalid magic header"),
+            Self::CorruptPayload(detail) => write!(f, "rco payload corrupt: {detail}"),
+            Self::DigestMismatch { expected, actual } => write!(
+                f,
+                "rco ir3 digest mismatch: expected {}, got {}",
+                expected.to_hex(),
+                actual.to_hex()
+            ),
+            Self::SourceHashMismatch { expected, actual } => write!(
+                f,
+                "rco source hash mismatch: expected {}, got {}",
+                expected.to_hex(),
+                actual.to_hex()
+            ),
+            Self::EngineVersionMismatch { expected, actual } => write!(
+                f,
+                "rco engine version mismatch: expected `{expected}`, got `{actual}`"
+            ),
+            Self::ExecutionFailed(detail) => write!(f, "rco execution failed: {detail}"),
+        }
+    }
+}
+
+impl std::error::Error for RcoSnapshotError {}
+
+/// Compile real JavaScript source into a verified Tier-A `.rco` snapshot
+/// containing a genuine lowered [`crate::ir_contract::Ir3Module`].
+pub fn compile_source_to_rco_snapshot(
+    specifier: &str,
+    source: &str,
+    goal: crate::ast::ParseGoal,
+    config: &CompileConfig,
+    epoch: SecurityEpoch,
+) -> Result<TierARcoSnapshot, RcoSnapshotError> {
+    use crate::parser::{CanonicalEs2020Parser, Es2020Parser};
+
+    let started = std::time::Instant::now();
+    let parser = CanonicalEs2020Parser;
+    let syntax_tree = parser
+        .parse(source, goal)
+        .map_err(|err| RcoSnapshotError::ParseFailed(err.to_string()))?;
+    let ir0 = crate::ir_contract::Ir0Module::from_syntax_tree(syntax_tree, specifier);
+    let lowering_ctx = crate::lowering_pipeline::LoweringContext::new(
+        "aot-rco-compile",
+        "aot-rco-compile",
+        format!("policy-rev-{}", config.policy_revision),
+    );
+    let ir3 = crate::lowering_pipeline::lower_ir0_to_ir3(&ir0, &lowering_ctx)
+        .map_err(|err| RcoSnapshotError::LoweringFailed(err.to_string()))?
+        .ir3;
+    crate::ir_contract::verify_ir3_specialization(&ir3)
+        .map_err(|err| RcoSnapshotError::VerificationFailed(err.to_string()))?;
+
+    let ir3_bytes = serde_json::to_vec(&ir3)
+        .map_err(|err| RcoSnapshotError::CorruptPayload(err.to_string()))?;
+    let ir3_payload_sha256 = ContentHash::compute(&ir3_bytes);
+    let compile_time_micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+
+    Ok(TierARcoSnapshot {
+        schema_version: RCO_SNAPSHOT_SCHEMA_V1.to_string(),
+        specifier: specifier.to_string(),
+        source_hash: ContentHash::compute(source.as_bytes()),
+        engine_version: config.engine_version.clone(),
+        policy_revision: config.policy_revision,
+        compile_epoch: epoch,
+        compile_time_micros: compile_time_micros.max(1),
+        ir3_payload_sha256,
+        ir3_payload_bytes: ir3_bytes.len(),
+        ir3,
+    })
+}
+
+/// Serialize a [`TierARcoSnapshot`] with binary magic header `FRCO\x00\x01`
+/// and write it to `path`.
+pub fn write_rco_snapshot(
+    snapshot: &TierARcoSnapshot,
+    path: &std::path::Path,
+) -> Result<usize, RcoSnapshotError> {
+    let body = serde_json::to_vec(snapshot)
+        .map_err(|err| RcoSnapshotError::CorruptPayload(err.to_string()))?;
+    let mut framed = Vec::with_capacity(RCO_SNAPSHOT_MAGIC.len() + body.len());
+    framed.extend_from_slice(RCO_SNAPSHOT_MAGIC);
+    framed.extend_from_slice(&body);
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|err| RcoSnapshotError::Io(err.to_string()))?;
+    }
+    std::fs::write(path, &framed).map_err(|err| RcoSnapshotError::Io(err.to_string()))?;
+    Ok(framed.len())
+}
+
+/// Load a persisted `.rco` snapshot from disk, failing closed on bad magic,
+/// corrupt JSON, tampered `Ir3Module` bytes, mismatched `source_hash`, or
+/// mismatched `engine_version`.
+pub fn load_and_verify_rco_snapshot(
+    path: &std::path::Path,
+    expected_source_hash: &ContentHash,
+    expected_engine_version: &str,
+) -> Result<TierARcoSnapshot, RcoSnapshotError> {
+    let raw = std::fs::read(path).map_err(|err| RcoSnapshotError::Io(err.to_string()))?;
+    if !raw.starts_with(RCO_SNAPSHOT_MAGIC) {
+        return Err(RcoSnapshotError::InvalidMagic);
+    }
+    let snapshot: TierARcoSnapshot = serde_json::from_slice(&raw[RCO_SNAPSHOT_MAGIC.len()..])
+        .map_err(|err| RcoSnapshotError::CorruptPayload(err.to_string()))?;
+    if snapshot.schema_version != RCO_SNAPSHOT_SCHEMA_V1 {
+        return Err(RcoSnapshotError::CorruptPayload(format!(
+            "unsupported schema `{}`",
+            snapshot.schema_version
+        )));
+    }
+    if snapshot.engine_version != expected_engine_version {
+        return Err(RcoSnapshotError::EngineVersionMismatch {
+            expected: expected_engine_version.to_string(),
+            actual: snapshot.engine_version,
+        });
+    }
+    if snapshot.source_hash != *expected_source_hash {
+        return Err(RcoSnapshotError::SourceHashMismatch {
+            expected: *expected_source_hash,
+            actual: snapshot.source_hash,
+        });
+    }
+    let recomputed_bytes = serde_json::to_vec(&snapshot.ir3)
+        .map_err(|err| RcoSnapshotError::CorruptPayload(err.to_string()))?;
+    let recomputed_digest = ContentHash::compute(&recomputed_bytes);
+    if recomputed_digest != snapshot.ir3_payload_sha256 {
+        return Err(RcoSnapshotError::DigestMismatch {
+            expected: snapshot.ir3_payload_sha256,
+            actual: recomputed_digest,
+        });
+    }
+    crate::ir_contract::verify_ir3_specialization(&snapshot.ir3)
+        .map_err(|err| RcoSnapshotError::VerificationFailed(err.to_string()))?;
+    Ok(snapshot)
+}
+
+/// Execute a verified [`TierARcoSnapshot`] directly on
+/// [`crate::baseline_interpreter::InterpreterCore`] WITHOUT re-parsing or
+/// re-lowering the JavaScript source.
+pub fn execute_rco_snapshot(
+    snapshot: &TierARcoSnapshot,
+    interpreter_config: crate::baseline_interpreter::InterpreterConfig,
+) -> Result<crate::baseline_interpreter::ExecutionResult, RcoSnapshotError> {
+    let mut core = crate::baseline_interpreter::InterpreterCore::new(
+        interpreter_config,
+        format!("rco-exec:{}", snapshot.specifier),
+    );
+    core.execute(&snapshot.ir3)
+        .map_err(|err| RcoSnapshotError::ExecutionFailed(err.to_string()))
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 

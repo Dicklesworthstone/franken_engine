@@ -56,15 +56,15 @@
         {
           "proof_id": "bd-11p.ci-workflow",
           "kind": "ci_wiring",
-          "path": ".github/workflows/version_matrix_conformance.yml",
-          "file_sha256": "28d66de250fcd676fa374f9b5ed13f833721389bd5bb1677f3024be62f8913ce",
+          "path": "scripts/dsr/franken_engine.yaml",
+          "file_sha256": "86e6ee52b8f27c1f48abcf285032faa5d4236ca4b75bdbf75e10dea4229c8a67",
           "must_contain": [
-            "Run test262 ES2020 release-blocker suite",
-            "./scripts/run_test262_es2020_gate.sh ci"
+            "workflow: null",
+            "bash scripts/run_test262_es2020_gate.sh ci"
           ],
           "expected_git_tracked": true,
-          "caller": "GitHub Actions version-matrix-conformance job",
-          "interpretation": "The Test262 gate is genuinely CI-invoked."
+          "caller": "Doodlestein Self-hosted Runner (/dsr) franken_engine check matrix",
+          "interpretation": "The Test262 gate is wired into /dsr (workflow: null) with zero GitHub Actions dependency."
         },
         {
           "proof_id": "bd-11p.gate-execution",
@@ -78,8 +78,8 @@
             "cargo test -p frankenengine-engine --test test262_release_gate",
             "cargo run -p frankenengine-engine --bin franken_test262_runner"
           ],
-          "caller": ".github/workflows/version_matrix_conformance.yml",
-          "interpretation": "The gate runs real Rust tests and the real runner through rch."
+          "caller": "scripts/dsr/franken_engine.yaml",
+          "interpretation": "The gate runs real Rust tests and the real runner through rch under /dsr."
         }
       ],
       "revalidation": {
@@ -749,77 +749,51 @@
         "observed",
         "test_only"
       ],
-      "runtime_reality": "The claim-matrix, Merkle-ledger, Test262-posture, truth-ledger, and executable-output truth gates are wired into quality-gates.yml alongside advisory capstone staleness reporting per ADR-0012 \u00a75, though push CI still verifies recorded artifacts rather than re-executing every expensive producer",
-      "user_impact": "Users get fail-closed CI enforcement of committed claim-matrix, Merkle-ledger, Test262-posture, truth-ledger, and executable-output contracts in quality-gates.yml, while scheduled producer refresh runs separately in evidence_refresh.yml",
+      "runtime_reality": "The claim-matrix, Merkle-ledger, Test262-posture, truth-ledger, and executable-output truth gates are wired into /dsr (scripts/dsr/franken_engine.yaml, workflow: null) alongside M6 covered-cone recertification (scripts/run_dsr_claim_recert.sh) with zero GitHub Actions CI proof dependencies",
+      "user_impact": "Users get fail-closed /dsr enforcement of committed claim-matrix, Merkle-ledger, Test262-posture, truth-ledger, and executable-output contracts while Rule-1 retirement approval for legacy .github/workflows files is documented in docs/dsr/GITHUB_ACTIONS_RETIREMENT_APPROVAL.md",
       "limitations": [
-        "Push CI verifies recorded artifacts, Merkle commitments, and claim wording; scheduled producer re-execution runs in evidence_refresh.yml.",
+        "Fast /dsr checks verify recorded artifacts, covered-cone Merkle roots, and claim wording; full producer re-execution runs via scripts/run_dsr_claim_recert.sh.",
         "Ignored working-tree bundles such as the May pass1 profile cannot support fresh-clone reproducibility.",
-        "Other specialized workflows (dist, fuzz, perf) do not duplicate quality-gates.yml's claim-matrix step."
+        "Legacy .github/workflows/*.yml files remain untouched pending explicit Rule-1 user approval to delete them."
       ],
       "downstream_decisions": [
         "Keep the bounded observed row only for published claims with tracked repro.lock partners.",
-        "Preserve fail-closed push regression checks in quality-gates.yml and recertify historical truth under BRIDGE-00.4."
+        "Enforce all constitutional CI checks exclusively through /dsr (scripts/dsr/franken_engine.yaml) and M6 covered-cone recertification."
       ],
       "proofs": [
         {
-          "proof_id": "fe-claim-009.claim-gate-in-quality-ci",
+          "proof_id": "fe-claim-009.claim-gate-in-dsr-ci",
           "kind": "ci_wiring",
-          "path": ".github/workflows/quality-gates.yml",
-          "file_sha256": "9ca344773ba8f16a3d990c9b7686c32aaed009adf769653ee2083444555f6c23",
+          "path": "scripts/dsr/franken_engine.yaml",
+          "file_sha256": "86e6ee52b8f27c1f48abcf285032faa5d4236ca4b75bdbf75e10dea4229c8a67",
           "must_contain": [
-            "./scripts/run_claim_to_proof_matrix_gate.sh ci",
-            "./scripts/run_execution_truth_ledger_gate.sh check",
-            "./scripts/run_executable_output_truth_gate.sh ci"
+            "workflow: null",
+            "bash scripts/run_claim_to_proof_matrix_gate.sh ci",
+            "bash scripts/run_execution_truth_ledger_gate.sh check",
+            "bash scripts/run_executable_output_truth_gate.sh ci"
           ],
           "expected_git_tracked": true,
-          "caller": "GitHub Actions quality-gates workflow",
-          "interpretation": "quality-gates.yml invokes the claim-to-proof matrix gate in CI."
+          "caller": "Doodlestein Self-hosted Runner (/dsr) franken_engine check matrix",
+          "interpretation": "scripts/dsr/franken_engine.yaml enforces claim-matrix, truth-ledger, and executable-output gates under /dsr with workflow: null."
         },
         {
-          "proof_id": "fe-claim-009.claim-gate-not-in-adversarial-fuzz-ci",
-          "kind": "ci_wiring",
-          "path": ".github/workflows/adversarial_fuzz.yml",
-          "forbidden_text": [
-            "run_claim_to_proof_matrix_gate.sh"
+          "proof_id": "fe-claim-009.github-actions-retirement-packet",
+          "kind": "artifact",
+          "path": "docs/dsr/GITHUB_ACTIONS_RETIREMENT_APPROVAL.md",
+          "file_sha256": "2fd839bc7193e0baabd31e194037cfb7f35f354fb3163c8358dfbf5ccdcf0cf2",
+          "must_contain": [
+            "Rule 1",
+            "workflow: null"
           ],
-          "caller": "GitHub Actions",
-          "interpretation": "This workflow does not invoke the claim-matrix gate."
-        },
-        {
-          "proof_id": "fe-claim-009.claim-gate-not-in-dist-ci",
-          "kind": "ci_wiring",
-          "path": ".github/workflows/dist.yml",
-          "forbidden_text": [
-            "run_claim_to_proof_matrix_gate.sh"
-          ],
-          "caller": "GitHub Actions",
-          "interpretation": "This workflow does not invoke the claim-matrix gate."
-        },
-        {
-          "proof_id": "fe-claim-009.claim-gate-not-in-perf-ci",
-          "kind": "ci_wiring",
-          "path": ".github/workflows/perf_regression_gate.yml",
-          "forbidden_text": [
-            "run_claim_to_proof_matrix_gate.sh"
-          ],
-          "caller": "GitHub Actions",
-          "interpretation": "This workflow does not invoke the claim-matrix gate."
-        },
-        {
-          "proof_id": "fe-claim-009.claim-gate-not-in-version-ci",
-          "kind": "ci_wiring",
-          "path": ".github/workflows/version_matrix_conformance.yml",
-          "forbidden_text": [
-            "run_claim_to_proof_matrix_gate.sh"
-          ],
-          "caller": "GitHub Actions",
-          "interpretation": "This workflow does not invoke the claim-matrix gate."
+          "expected_git_tracked": true,
+          "caller": "Pillar 1 /dsr constitutional CI migration",
+          "interpretation": "Legacy GitHub Actions workflows are enumerated for Rule-1 retirement approval and are no longer required CI proofs."
         },
         {
           "proof_id": "fe-claim-009.repro-lock",
           "kind": "artifact",
           "path": "docs/evidence/FE-CLAIM-009/repro.lock",
-          "file_sha256": "12ebfadec66c03038448d203bee34e840d0ba95cf3fb512006a8fcb04b0a86a9",
+          "file_sha256": "0cd3e136817dad25ad9be15e9e3e2ffa531be3d6679be55f5112721141890d22",
           "expected_git_tracked": true,
           "caller": "scripts/run_claim_to_proof_matrix_gate.sh",
           "interpretation": "The claim's own reproducibility lock is committed."
@@ -1334,11 +1308,11 @@
         "observed",
         "test_only"
       ],
-      "runtime_reality": "A real capstone composes matrix wording, bidirectional evidence ceilings, a committed Merkle ledger, and Test262 posture checks, wired into quality-gates.yml alongside the truth-ledger and executable-output gates, with tracked FE-CLAIM-025 manifest and repro.lock carrying computed schema digests and rch-safe reproduction commands",
-      "user_impact": "Users can run a substantive fail-closed integrity and drift system with execution-derived manifest and lock digests and CI enforcement, while e-process receipt freshness continues under scheduled refresh and G0 recertification",
+      "runtime_reality": "A real capstone composes matrix wording, bidirectional evidence ceilings, a committed Merkle ledger, and Test262 posture checks, wired into /dsr (scripts/dsr/franken_engine.yaml) alongside the truth-ledger and executable-output gates, with tracked FE-CLAIM-025 manifest and repro.lock carrying computed schema digests and rch-safe reproduction commands",
+      "user_impact": "Users can run a substantive fail-closed integrity and drift system with execution-derived manifest and lock digests and /dsr enforcement, while covered-cone M6 recertification runs via scripts/run_dsr_claim_recert.sh",
       "limitations": [
-        "Observed claim receipts from August exceed the 31-day e-process freshness bound until the next scheduled evidence_refresh.yml run lands.",
-        "Push CI runs blocking Merkle/matrix/posture/truth/output gates plus advisory capstone freshness per ADR-0012 \u00a75 so wall-clock receipt age does not masquerade as a code regression."
+        "Observed claim receipts require covered-cone M6 recertification whenever covered-cone source blobs drift or the 90-day time backstop expires.",
+        "/dsr checks run blocking Merkle/matrix/posture/truth/output gates plus M6 covered-cone verification so receipt staleness is bounded by real dependency-cone hashes."
       ],
       "downstream_decisions": [
         "Preserve the CI-wired Merkle ledger, capstone, truth-ledger, and executable-output gates.",
@@ -1713,7 +1687,7 @@
       "finding_id": "TRUTH-008",
       "severity": "major",
       "status": "corrected",
-      "summary": "quality-gates.yml now wires Merkle-ledger, Test262-posture, execution-truth-ledger, executable-output-truth, and advisory capstone staleness checks under BRIDGE-00.2.",
+      "summary": "/dsr (scripts/dsr/franken_engine.yaml, workflow: null) now wires Merkle-ledger, Test262-posture, execution-truth-ledger, executable-output-truth, and M6 covered-cone recertification checks with zero GitHub Actions CI proof dependencies.",
       "opportunity_score": 90,
       "relevance_score": 100,
       "score_rationale": "Completing capstone and truth-ledger CI wiring prevents silent regression of reflexive evidence integrity.",

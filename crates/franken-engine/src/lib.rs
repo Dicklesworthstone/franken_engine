@@ -45,7 +45,6 @@ pub mod allocation_elision_gate;
 #[cfg(feature = "governance-surfaces")]
 pub mod ambient_authority;
 pub mod anti_entropy;
-#[cfg(feature = "governance-surfaces")]
 pub mod aot_entrygraph_compiler;
 pub mod architecture_inventory;
 #[cfg(feature = "governance-surfaces")]
@@ -163,7 +162,6 @@ pub mod claim_entitlement;
 #[cfg(feature = "governance-surfaces")]
 pub mod claim_envelope_contract;
 pub mod claim_evidence_lattice;
-#[cfg(feature = "governance-surfaces")]
 pub mod claim_evidence_ledger;
 #[cfg(feature = "governance-surfaces")]
 pub mod claim_integrity_flow;
@@ -630,6 +628,7 @@ pub mod parser_frontier_evidence;
 pub mod parser_gap_inventory;
 pub mod parser_multi_engine_harness;
 pub mod parser_oracle;
+pub mod perf_eprocess_gate;
 #[cfg(feature = "governance-surfaces")]
 pub mod performance_regression_gate;
 #[cfg(feature = "governance-surfaces")]
@@ -869,7 +868,6 @@ pub mod session_hostcall_channel;
 pub mod session_signing_batch;
 #[cfg(feature = "governance-surfaces")]
 pub mod shadow_ablation_engine;
-#[cfg(feature = "governance-surfaces")]
 pub mod shadow_adoption_gates;
 #[cfg(feature = "governance-surfaces")]
 pub mod shadow_decision_composer;
@@ -877,6 +875,7 @@ pub mod shadow_decision_composer;
 pub mod shadow_evidence_journal;
 #[cfg(feature = "governance-surfaces")]
 pub mod shadow_handoff_contracts;
+pub mod shadow_promotion_controller;
 #[cfg(all(test, feature = "governance-surfaces"))]
 pub mod shadow_replay_fixtures;
 #[cfg(feature = "governance-surfaces")]
@@ -981,7 +980,6 @@ pub mod third_party_verifier;
 pub mod threshold_signing;
 #[cfg(feature = "governance-surfaces")]
 pub mod throughput_disruptive_floor_metric_gate;
-#[cfg(feature = "governance-surfaces")]
 pub mod tier_b_s1_lowering;
 #[cfg(feature = "governance-surfaces")]
 pub mod tier_eligibility_substrate;
@@ -1066,6 +1064,7 @@ pub mod workload_policy_manifold;
 pub mod workload_preflight_doctor;
 #[cfg(feature = "governance-surfaces")]
 pub mod workload_transfer_prior;
+pub mod workspace_locator;
 pub mod zero_placeholder_gate;
 pub mod zero_placeholder_scan;
 
@@ -2737,6 +2736,7 @@ pub(crate) struct EvalObservation {
     exception_name: EvalExceptionSink,
     async_completion: Option<AsyncCompletionSink>,
     setup: Option<std::sync::Arc<Test262Setup>>,
+    conformance_eval: Option<baseline_interpreter::ConformanceEvalToken>,
 }
 
 #[derive(Debug)]
@@ -2947,6 +2947,8 @@ fn eval_observed_with_diagnostics(
         helpers: &[],
         cache: None,
     });
+    let conformance_eval_token =
+        is_test262.then(baseline_interpreter::ConformanceEvalToken::mint_for_test262_harness);
     let setup = if helpers.is_empty() {
         None
     } else {
@@ -2963,7 +2965,7 @@ fn eval_observed_with_diagnostics(
             let mut input = prepare_eval_input(script, scope, Some(ParseGoal::Script), true)
                 .map_err(|failure| test262_setup_error(&label, failure.error))?;
             let module = std::sync::Arc::new(
-                lower_prepared_eval(&mut input, &label, true)
+                lower_prepared_eval(&mut input, &label, true, conformance_eval_token)
                     .map_err(|failure| test262_setup_error(&label, failure.error))?,
             );
             if let Some(cache) = cache.as_deref_mut() {
@@ -2996,7 +2998,8 @@ fn eval_observed_with_diagnostics(
         };
         (lane, reason)
     };
-    let prepared = compile_prepared_eval_detailed(source, reason, setup.is_some())?;
+    let prepared =
+        compile_prepared_eval_detailed(source, reason, setup.is_some(), conformance_eval_token)?;
     let captured = EvalExceptionSink::default();
     let output = execute_prepared_eval(
         &prepared,
@@ -3011,6 +3014,7 @@ fn eval_observed_with_diagnostics(
             exception_name: captured.clone(),
             async_completion: async_completion.clone(),
             setup: setup.clone(),
+            conformance_eval: conformance_eval_token,
         }),
     );
     if let Some(setup) = setup
@@ -3114,13 +3118,15 @@ fn compile_prepared_eval_source(
     prepared: PreparedEvalSource,
     route_reason: RouteReason,
 ) -> EvalResult<PreparedHybridEval> {
-    compile_prepared_eval_detailed(prepared, route_reason, false).map_err(|failure| failure.error)
+    compile_prepared_eval_detailed(prepared, route_reason, false, None)
+        .map_err(|failure| failure.error)
 }
 
 fn lower_prepared_eval(
     prepared: &mut PreparedEvalSource,
     label: &str,
     script_realm: bool,
+    conformance_eval: Option<baseline_interpreter::ConformanceEvalToken>,
 ) -> Result<Ir3Module, Box<EvalDiagnostic>> {
     let syntax_tree = checked_syntax_tree(
         &prepared.prepared_source,
@@ -3175,16 +3181,23 @@ fn lower_prepared_eval(
     } else {
         Ir0Module::from_syntax_tree_with_source(syntax_tree, label, &prepared.prepared_source)
     };
-    let lowering_output = lower_ir0_to_ir3(&ir0, &lowering_context)
-        .map_err(map_lowering_error)
-        .map_err(|error| {
-            attach_eval_correlation(
-                error,
-                prepared.trace_id.as_str(),
-                prepared.decision_id.as_str(),
-                prepared.policy_id.as_str(),
-            )
-        })?;
+    let lowering_output = match conformance_eval {
+        Some(token) => lowering_pipeline::lower_ir0_to_ir3_with_conformance_eval(
+            &ir0,
+            &lowering_context,
+            token,
+        ),
+        None => lower_ir0_to_ir3(&ir0, &lowering_context),
+    }
+    .map_err(map_lowering_error)
+    .map_err(|error| {
+        attach_eval_correlation(
+            error,
+            prepared.trace_id.as_str(),
+            prepared.decision_id.as_str(),
+            prepared.policy_id.as_str(),
+        )
+    })?;
 
     Ok(lowering_output.ir3)
 }
@@ -3193,8 +3206,9 @@ fn compile_prepared_eval_detailed(
     mut prepared: PreparedEvalSource,
     route_reason: RouteReason,
     script_realm: bool,
+    conformance_eval: Option<baseline_interpreter::ConformanceEvalToken>,
 ) -> Result<PreparedHybridEval, Box<EvalDiagnostic>> {
-    let mut ir3 = lower_prepared_eval(&mut prepared, "<eval>", script_realm)?;
+    let mut ir3 = lower_prepared_eval(&mut prepared, "<eval>", script_realm, conformance_eval)?;
     // Eval completion semantics: the last expression statement's value should
     // be the return value, but the lowering pipeline inserts Pop (no-op Move)
     // after expression statements. Patch the IR3 so the completion value ends
@@ -3227,16 +3241,25 @@ fn execute_prepared_eval(
         .as_ref()
         .and_then(|obs| obs.setup.as_ref())
         .map_or(&[][..], |setup| setup.scripts.as_slice());
-    let mut lane_router = eval_lane_router_for_ir3(&prepared.ir3, setup, budgets, lane)
-        .map_err(map_interpreter_error)
-        .map_err(|error| {
-            attach_eval_correlation(
-                error,
-                prepared.trace_id.as_str(),
-                prepared.decision_id.as_str(),
-                prepared.policy_id.as_str(),
-            )
-        })?;
+    let conformance_eval_enabled = observation
+        .as_ref()
+        .is_some_and(|obs| obs.conformance_eval.is_some());
+    let mut lane_router = eval_lane_router_for_ir3(
+        &prepared.ir3,
+        setup,
+        budgets,
+        lane,
+        conformance_eval_enabled,
+    )
+    .map_err(map_interpreter_error)
+    .map_err(|error| {
+        attach_eval_correlation(
+            error,
+            prepared.trace_id.as_str(),
+            prepared.decision_id.as_str(),
+            prepared.policy_id.as_str(),
+        )
+    })?;
     if let Some(observation) = observation {
         lane_router.set_eval_observation(observation);
     }
@@ -3347,11 +3370,18 @@ fn eval_lane_router_for_ir3(
     setup: &[std::sync::Arc<Ir3Module>],
     budgets: EngineEvalBudgets,
     lane: LaneChoice,
+    conformance_eval_enabled: bool,
 ) -> Result<LaneRouter, InterpreterError> {
     let mut granted_capabilities = std::collections::BTreeSet::from([
         RuntimeCapability::VmDispatch,
         RuntimeCapability::HeapAllocate,
     ]);
+    if conformance_eval_enabled {
+        // Test262 conformance scripts evaluated dynamically via `ConformanceEval`
+        // may reference pure ES2020 intrinsics not statically visible in the outer script;
+        // FS, network, process, and env authorities remain strictly ungranted.
+        granted_capabilities.insert(RuntimeCapability::Builtin);
+    }
 
     let modules = std::iter::once(ir3).chain(setup.iter().map(std::sync::Arc::as_ref));
     for capability in modules
@@ -3523,7 +3553,7 @@ pub(crate) fn reserve_eval_register_capacity(
 /// that writes to a register other than 0, then patch only the main return to
 /// use that register. Deferred function bodies live in the same flat
 /// instruction stream, so their returns must be left intact.
-fn patch_eval_completion_value(ir3: &mut Ir3Module) {
+pub(crate) fn patch_eval_completion_value(ir3: &mut Ir3Module) {
     let Some(main) = ir3.function_table.first() else {
         return;
     };

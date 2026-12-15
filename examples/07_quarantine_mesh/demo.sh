@@ -11,13 +11,30 @@ RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-nightly-2026-09-21}"
 CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}"
 CARGO_TARGET_DIR="${QUARANTINE_MESH_DEMO_CARGO_TARGET_DIR:-${repo_root}/target_rch_quarantine_mesh_demo}"
 
-EXEC_MODE="rch"
-if command -v "$RCH_BIN" >/dev/null 2>&1; then
+PREBUILT_QMESH_BIN=""
+if [[ "${FRANKEN_DEMO_FORCE_REBUILD:-0}" != "1" ]]; then
+  if [[ -n "${FRANKEN_QUARANTINE_DEMO_BIN:-}" ]]; then
+    if [[ ! -x "${FRANKEN_QUARANTINE_DEMO_BIN}" ]]; then
+      echo "FRANKEN_QUARANTINE_DEMO_BIN is not executable: ${FRANKEN_QUARANTINE_DEMO_BIN}" >&2
+      exit 2
+    fi
+    PREBUILT_QMESH_BIN="${FRANKEN_QUARANTINE_DEMO_BIN}"
+  elif [[ -x "${repo_root}/target/release/franken-quarantine-mesh-demo" ]]; then
+    PREBUILT_QMESH_BIN="${repo_root}/target/release/franken-quarantine-mesh-demo"
+  elif [[ -x "${repo_root}/target/debug/franken-quarantine-mesh-demo" ]]; then
+    PREBUILT_QMESH_BIN="${repo_root}/target/debug/franken-quarantine-mesh-demo"
+  fi
+fi
+
+EXEC_MODE="prebuilt"
+if [[ -n "${PREBUILT_QMESH_BIN}" ]]; then
+  EXEC_MODE="prebuilt"
+elif command -v "$RCH_BIN" >/dev/null 2>&1; then
   EXEC_MODE="rch"
-elif [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+elif [[ "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
   EXEC_MODE="local"
 else
-  echo "Required rch binary not found: $RCH_BIN (set FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1 or run under GITHUB_ACTIONS=true for local execution)" >&2
+  echo "Required prebuilt franken-quarantine-mesh-demo or rch binary not found: $RCH_BIN (build target/release/franken-quarantine-mesh-demo or set FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1)" >&2
   exit 2
 fi
 
@@ -33,7 +50,9 @@ remote_env=(
 if [[ -n "$CARGO_TARGET_DIR" ]]; then
   remote_env+=("CARGO_TARGET_DIR=$CARGO_TARGET_DIR")
 fi
-if [[ "$EXEC_MODE" == "rch" ]]; then
+if [[ "$EXEC_MODE" == "prebuilt" ]]; then
+  "${PREBUILT_QMESH_BIN}" > "$json_path" 2> "$log_path"
+elif [[ "$EXEC_MODE" == "rch" ]]; then
   "$RCH_BIN" exec -- env \
     "${remote_env[@]}" \
     cargo run --quiet -p frankenengine-engine --bin franken-quarantine-mesh-demo > "$json_path" 2> "$log_path"

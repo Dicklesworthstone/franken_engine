@@ -9,6 +9,9 @@ use frankenengine_engine::jsx_tsx_parser::{JsxNode, JsxParserConfig, JsxRuntimeM
 use frankenengine_engine::react_jsx_lowering::{
     BuildMode, ReactLoweringConfig, ReactLoweringResult, lower_jsx_to_react,
 };
+use frankenengine_engine::workspace_locator::{
+    maybe_handle_build_fingerprint_flag, resolve_engine_asset,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -21,9 +24,33 @@ struct ReactCompilationFixture {
 }
 
 fn main() {
-    let manifest_dir = env!("CARGO_MANIFEST_DIR");
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(payload) = maybe_handle_build_fingerprint_flag("generate_react_goldens", &raw_args)
+    {
+        println!("{payload}");
+        return;
+    }
+    let mut workspace_root: Option<PathBuf> = None;
+    let mut idx = 0usize;
+    while idx < raw_args.len() {
+        if raw_args[idx] == "--workspace-root" {
+            if let Some(val) = raw_args.get(idx + 1) {
+                workspace_root = Some(PathBuf::from(val));
+                idx += 2;
+                continue;
+            }
+            eprintln!("--workspace-root requires a path");
+            std::process::exit(1);
+        }
+        idx += 1;
+    }
     // bd-ub6x8.6.2: migrated from tests/goldens/react_compilation/ to tests/golden/react_compilation/.
-    let goldens_dir = PathBuf::from(manifest_dir).join("tests/golden/react_compilation");
+    let goldens_dir =
+        resolve_engine_asset(workspace_root.as_deref(), "tests/golden/react_compilation")
+            .unwrap_or_else(|err| {
+                eprintln!("{err}");
+                std::process::exit(1);
+            });
     fs::create_dir_all(&goldens_dir).expect("Failed to create goldens directory");
 
     // Generate all fixtures

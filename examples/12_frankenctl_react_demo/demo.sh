@@ -16,13 +16,30 @@ export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${repo_root}/target_react_demo}"
 
 cd "${repo_root}"
 
-EXEC_MODE="rch"
-if command -v "${RCH_BIN}" >/dev/null 2>&1; then
+PREBUILT_FRANKENCTL=""
+if [[ "${FRANKEN_DEMO_FORCE_REBUILD:-0}" != "1" ]]; then
+  if [[ -n "${FRANKENCTL_BIN:-}" ]]; then
+    if [[ ! -x "${FRANKENCTL_BIN}" ]]; then
+      echo "FRANKENCTL_BIN is not executable: ${FRANKENCTL_BIN}" >&2
+      exit 2
+    fi
+    PREBUILT_FRANKENCTL="${FRANKENCTL_BIN}"
+  elif [[ -x "${repo_root}/target/release/frankenctl" ]]; then
+    PREBUILT_FRANKENCTL="${repo_root}/target/release/frankenctl"
+  elif [[ -x "${repo_root}/target/debug/frankenctl" ]]; then
+    PREBUILT_FRANKENCTL="${repo_root}/target/debug/frankenctl"
+  fi
+fi
+
+EXEC_MODE="prebuilt"
+if [[ -n "${PREBUILT_FRANKENCTL}" ]]; then
+  EXEC_MODE="prebuilt"
+elif command -v "${RCH_BIN}" >/dev/null 2>&1; then
   EXEC_MODE="rch"
-elif [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+elif [[ "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
   EXEC_MODE="local"
 else
-  echo "Required rch binary not found: ${RCH_BIN} (set FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1 or run under GITHUB_ACTIONS=true for local execution)" >&2
+  echo "Required prebuilt frankenctl or rch binary not found: ${RCH_BIN} (build target/release/frankenctl or set FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1)" >&2
   exit 2
 fi
 
@@ -56,8 +73,12 @@ run_rch_cargo_build() {
   fi
 }
 
-run_rch_cargo_build
-frankenctl_bin="${CARGO_TARGET_DIR}/debug/frankenctl"
+if [[ -n "${PREBUILT_FRANKENCTL}" ]]; then
+  frankenctl_bin="${PREBUILT_FRANKENCTL}"
+else
+  run_rch_cargo_build
+  frankenctl_bin="${CARGO_TARGET_DIR}/debug/frankenctl"
+fi
 
 set +e
 "${frankenctl_bin}" react compile \

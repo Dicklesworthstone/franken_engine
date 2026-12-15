@@ -139,11 +139,23 @@ const CARGO_BUILD_DEBUG_INFO: &str = env!("FRANKENENGINE_CARGO_DEBUG_INFO");
 // Inputs
 // ---------------------------------------------------------------------------
 
+/// Optional per-case resource envelope declared in
+/// `benchmarks/runtime_comparison/manifest.json` (`bd-rc-2026-12-14-bridge-kbhh6.13`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PerfResourceEnvelope {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_heap_objects: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instruction_budget: Option<u64>,
+}
+
 /// One corpus case: an id plus the exact JS source every runtime evaluates.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PerfCorpusCase {
     pub case_id: String,
     pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_envelope: Option<PerfResourceEnvelope>,
 }
 
 impl PerfCorpusCase {
@@ -151,7 +163,29 @@ impl PerfCorpusCase {
         Self {
             case_id: case_id.into(),
             source: source.into(),
+            resource_envelope: None,
         }
+    }
+
+    pub fn with_resource_envelope(mut self, envelope: PerfResourceEnvelope) -> Self {
+        self.resource_envelope = Some(envelope);
+        self
+    }
+
+    pub fn effective_instruction_budget(&self, default_budget: u64) -> u64 {
+        self.resource_envelope
+            .and_then(|envelope| envelope.instruction_budget)
+            .map_or(default_budget, |budget| budget.max(default_budget))
+    }
+
+    pub fn effective_memory_budget(&self) -> Option<crate::EngineMemoryBudget> {
+        self.resource_envelope
+            .and_then(|envelope| envelope.max_heap_objects)
+            .map(|max_heap_objects| {
+                crate::differential_oracle::engine_memory_budget_from_heap_objects(u64::from(
+                    max_heap_objects,
+                ))
+            })
     }
 }
 
@@ -1327,7 +1361,16 @@ fn run_external_perf_case(
     }
 }
 
+#[cfg(test)]
 fn run_engine_perf_case(source: &str, config: &PerfArmConfig) -> PerfBackendCaseResult {
+    run_engine_perf_case_with_envelope(source, None, config)
+}
+
+fn run_engine_perf_case_with_envelope(
+    source: &str,
+    resource_envelope: Option<PerfResourceEnvelope>,
+    config: &PerfArmConfig,
+) -> PerfBackendCaseResult {
     let preparation_started = Instant::now();
     let prepared = HybridRouter::prepare_eval(source);
     let preparation_ns =
@@ -1371,9 +1414,24 @@ fn run_engine_perf_case(source: &str, config: &PerfArmConfig) -> PerfBackendCase
         };
         for _ in 0..count {
             let mut router = HybridRouter::default();
+            let effective_budget = resource_envelope
+                .and_then(|envelope| envelope.instruction_budget)
+                .map_or(config.engine_instruction_budget, |budget| {
+                    budget.max(config.engine_instruction_budget)
+                });
+            let effective_memory = resource_envelope
+                .and_then(|envelope| envelope.max_heap_objects)
+                .map(|max_heap_objects| {
+                    crate::differential_oracle::engine_memory_budget_from_heap_objects(u64::from(
+                        max_heap_objects,
+                    ))
+                });
             let started = Instant::now();
-            let outcome = router
-                .eval_prepared_with_instruction_budget(&prepared, config.engine_instruction_budget);
+            let outcome = router.eval_prepared_with_budgets(
+                &prepared,
+                Some(effective_budget),
+                effective_memory,
+            );
             let elapsed = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
             match outcome {
                 Ok(outcome) => {
@@ -1543,14 +1601,21 @@ fn measured_lifecycle_equivalence(
 /// FrankenEngine must share one canonical structured-value group. FrankenCore
 /// membership is ignored — the denominator claim is about Node and Bun.
 fn check_behavior_equivalence(case: &PerfCorpusCase, config: &PerfArmConfig) -> (bool, String) {
+    let effective_budget = case.effective_instruction_budget(config.engine_instruction_budget);
     let mut input = DifferentialOracleInput::new(case.case_id.clone(), case.source.clone())
         .with_timeout_ms(config.case_timeout_ms.max(1))
-        .with_engine_instruction_budget(config.engine_instruction_budget)
+        .with_engine_instruction_budget(effective_budget)
         .with_selected_backends([
             DifferentialBackend::NodeLts,
             DifferentialBackend::BunStable,
             DifferentialBackend::FrankenEngine,
         ]);
+    if let Some(max_heap_objects) = case
+        .resource_envelope
+        .and_then(|envelope| envelope.max_heap_objects)
+    {
+        input = input.with_engine_memory_budget(u64::from(max_heap_objects));
+    }
     input.node = config.node.clone();
     input.bun = config.bun.clone();
     let report = run_differential_oracle(&input);
@@ -2441,7 +2506,11 @@ pub fn run_differential_perf(
     let mut case_results = Vec::new();
     for case in corpus {
         let (behavior_equivalent, equivalence_detail) = check_behavior_equivalence(case, config);
-        let engine = run_engine_perf_case(case.source.as_str(), config);
+        let engine = run_engine_perf_case_with_envelope(
+            case.source.as_str(),
+            case.resource_envelope,
+            config,
+        );
         let node = run_external_perf_case(&config.node, case.source.as_str(), config);
         let bun = run_external_perf_case(&config.bun, case.source.as_str(), config);
         let (measured_lifecycle_equivalent, measured_lifecycle_detail) =
@@ -2556,6 +2625,8 @@ pub fn run_differential_perf(
 struct ComparisonManifestCase {
     benchmark_id: String,
     program_path: String,
+    #[serde(default)]
+    resource_envelope: Option<PerfResourceEnvelope>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2585,7 +2656,11 @@ pub fn load_runtime_comparison_corpus(manifest_path: &Path) -> Result<Vec<PerfCo
         let program = base.join(&case.program_path);
         let source = fs::read_to_string(&program)
             .map_err(|error| format!("failed to read {}: {error}", program.display()))?;
-        corpus.push(PerfCorpusCase::new(case.benchmark_id, source));
+        let mut corpus_case = PerfCorpusCase::new(case.benchmark_id, source);
+        if let Some(envelope) = case.resource_envelope {
+            corpus_case = corpus_case.with_resource_envelope(envelope);
+        }
+        corpus.push(corpus_case);
     }
     Ok(corpus)
 }

@@ -7,6 +7,9 @@ use std::path::PathBuf;
 use frankenengine_engine::conformance_harness::{
     ConformanceEvidenceCollector, ConformanceRunner, ConformanceWaiverSet,
 };
+use frankenengine_engine::workspace_locator::{
+    maybe_handle_build_fingerprint_flag, resolve_engine_asset,
+};
 use serde_json::Value;
 
 #[derive(Debug, Clone)]
@@ -16,9 +19,12 @@ struct CliArgs {
     waiver_path: Option<PathBuf>,
 }
 
-fn default_manifest_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/conformance/ifc_corpus/ifc_conformance_assets.json")
+fn default_manifest_path(workspace_root: Option<&std::path::Path>) -> Result<PathBuf, String> {
+    resolve_engine_asset(
+        workspace_root,
+        "tests/conformance/ifc_corpus/ifc_conformance_assets.json",
+    )
+    .map_err(|err| err.to_string())
 }
 
 fn default_output_root() -> PathBuf {
@@ -26,7 +32,8 @@ fn default_output_root() -> PathBuf {
 }
 
 fn parse_args() -> Result<CliArgs, String> {
-    let mut manifest_path = default_manifest_path();
+    let mut manifest_path: Option<PathBuf> = None;
+    let mut workspace_root: Option<PathBuf> = None;
     let mut output_root = default_output_root();
     let mut waiver_path = None;
 
@@ -37,7 +44,13 @@ fn parse_args() -> Result<CliArgs, String> {
                 let value = args
                     .next()
                     .ok_or_else(|| "--manifest requires a value".to_string())?;
-                manifest_path = PathBuf::from(value);
+                manifest_path = Some(PathBuf::from(value));
+            }
+            "--workspace-root" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| "--workspace-root requires a value".to_string())?;
+                workspace_root = Some(PathBuf::from(value));
             }
             "--output-root" => {
                 let value = args
@@ -53,7 +66,7 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "--help" | "-h" => {
                 return Err(
-                    "usage: franken_ifc_conformance_runner [--manifest <path>] [--output-root <path>] [--waivers <path>]".to_string(),
+                    "usage: franken_ifc_conformance_runner [--manifest <path>] [--workspace-root <path>] [--output-root <path>] [--waivers <path>]".to_string(),
                 );
             }
             other => {
@@ -61,6 +74,11 @@ fn parse_args() -> Result<CliArgs, String> {
             }
         }
     }
+
+    let manifest_path = match manifest_path {
+        Some(path) => path,
+        None => default_manifest_path(workspace_root.as_deref())?,
+    };
 
     Ok(CliArgs {
         manifest_path,
@@ -127,6 +145,13 @@ fn read_ifc_summary_metrics(
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(payload) =
+        maybe_handle_build_fingerprint_flag("franken_ifc_conformance_runner", &raw_args)
+    {
+        println!("{payload}");
+        return Ok(());
+    }
     let args =
         parse_args().map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
 

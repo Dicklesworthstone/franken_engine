@@ -760,11 +760,10 @@ impl PolicyTheoremEngine {
             SmtLogic::QF_UF => "QF_UF",
             SmtLogic::QF_ABV => "QF_ABV",
             SmtLogic::UFLIA => "UFLIA",
-            // ALL is the broadest logic Z3 accepts; quantifier-free `QF_*`
-            // would reject the `forall` shape the NI/monotonicity theorems
-            // use. The engine theorem corpus needs first-order quantifiers,
-            // so the default `UF` is the right floor.
-            SmtLogic::ALL => "UF",
+            // ALL enables quantifiers + bitvectors + uninterpreted functions so
+            // IFC lattice, decision monotonicity, and 64-bit capability bitmask
+            // attenuation proofs are checked in a single decidable Z3 context.
+            SmtLogic::ALL => "ALL",
         };
         declarations.push(format!("(set-logic {logic_name})"));
 
@@ -811,8 +810,12 @@ impl PolicyTheoremEngine {
         declarations.push("(declare-fun monotonic (Output) Bool)".to_string());
         declarations.push("(declare-fun policy_transform (Input) Output)".to_string());
         declarations.push("(declare-fun policy_eval (Decision) Decision)".to_string());
+        declarations.push("(declare-fun input_decision (Input) Decision)".to_string());
+        declarations.push("(declare-fun output_decision (Output) Decision)".to_string());
         declarations.push("(declare-fun influences (Input Output) Bool)".to_string());
         declarations.push("(declare-fun permits (Capability Operation) Bool)".to_string());
+        declarations.push("(declare-fun cap_mask (Capability) (_ BitVec 64))".to_string());
+        declarations.push("(declare-fun op_req (Operation) (_ BitVec 64))".to_string());
         declarations.push("(declare-fun observe (Context Input) Output)".to_string());
         declarations.push("(declare-fun equal (Output Output) Bool)".to_string());
 
@@ -822,6 +825,20 @@ impl PolicyTheoremEngine {
         if self.smt_context.axioms.is_empty() {
             for axiom in default_engine_axioms() {
                 declarations.push(format!("(assert {axiom})"));
+            }
+            // Encode each configured capability-attenuation hierarchy edge
+            // `(parent -> child)` as a 64-bit bitmask restriction
+            // `cap_mask(child) = bvand(cap_mask(parent), atten_mask)`.
+            for (parent, children) in &self.capability_hierarchy {
+                let p = parent.replace(' ', "_");
+                for child in children {
+                    let c = child.replace(' ', "_");
+                    let mask_name = format!("atten_mask_{p}_{c}");
+                    declarations.push(format!("(declare-const {mask_name} (_ BitVec 64))"));
+                    declarations.push(format!(
+                        "(assert (= (cap_mask {c}) (bvand (cap_mask {p}) {mask_name})))"
+                    ));
+                }
             }
         } else {
             for axiom in &self.smt_context.axioms {
@@ -894,8 +911,15 @@ fn default_engine_axioms() -> Vec<String> {
         "(forall ((x Decision) (y Decision) (z Decision)) \
          (=> (and (le x y) (le y z)) (le x z)))"
             .to_string(),
-        // policy_eval is monotonic on the Decision lattice.
+        // policy_eval is monotonic on the Decision lattice; valid inputs map
+        // through policy_eval via policy_transform preserving monotonicity.
         "(forall ((x Decision) (y Decision)) (=> (le x y) (le (policy_eval x) (policy_eval y))))"
+            .to_string(),
+        "(forall ((i Input)) (=> (valid i) (le (input_decision i) (policy_eval (input_decision i)))))"
+            .to_string(),
+        "(forall ((i Input)) (= (output_decision (policy_transform i)) (policy_eval (input_decision i))))"
+            .to_string(),
+        "(forall ((o Output)) (= (monotonic o) (exists ((d Decision)) (and (le d (output_decision o)) (= (output_decision o) (policy_eval d))))))"
             .to_string(),
         // Frame condition: `influences` is bounded by the security lattice —
         // an input at level h can only influence outputs at levels h dominates.
@@ -906,6 +930,11 @@ fn default_engine_axioms() -> Vec<String> {
         "(forall ((i Input) (o Output) (h SecurityLevel) (l SecurityLevel)) \
          (=> (and (influences i o) (security_level_input i h) (security_level_output o l)) \
          (le_level h l)))"
+            .to_string(),
+        // An observer running in a clearance-`l` context produces an output
+        // classified at level `l`.
+        "(forall ((c Context) (i Input) (l SecurityLevel)) \
+         (=> (security_level_context c l) (security_level_output (observe c i) l)))"
             .to_string(),
         // `equal` is reflexive (NI indistinguishability needs this when the
         // two high inputs do not influence the low context's observation).
@@ -918,6 +947,11 @@ fn default_engine_axioms() -> Vec<String> {
          (=> (and (not (influences i1 (observe c i1))) \
                   (not (influences i2 (observe c i2)))) \
          (equal (observe c i1) (observe c i2))))"
+            .to_string(),
+        // 64-bit bitmask capability permission semantics: a capability permits
+        // an operation iff every required bit of `op_req(op)` is set in `cap_mask(c)`.
+        "(forall ((c Capability) (op Operation)) \
+         (= (permits c op) (= (bvand (cap_mask c) (op_req op)) (op_req op))))"
             .to_string(),
     ]
 }

@@ -74,6 +74,52 @@ fn profile_directory_from_out_dir(out_dir: &std::path::Path) -> Option<String> {
         .map(|name| name.to_string_lossy().into_owned())
 }
 
+fn hex_encode_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+fn compute_build_fingerprint(
+    native_facade_digest: &[u8; 32],
+    abi_version: &str,
+) -> std::io::Result<String> {
+    let mut digest = Sha256::new();
+    digest.update(b"franken-engine.build-fingerprint.v1");
+    let pkg_version = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".to_string());
+    digest.update((pkg_version.len() as u64).to_le_bytes());
+    digest.update(pkg_version.as_bytes());
+    digest.update((abi_version.len() as u64).to_le_bytes());
+    digest.update(abi_version.as_bytes());
+    digest.update(native_facade_digest);
+
+    for rel_path in ["Cargo.toml", "src/bin/frankenctl.rs"] {
+        let path = Path::new(rel_path);
+        println!("cargo:rerun-if-changed={rel_path}");
+        let bytes = std::fs::read(path)?;
+        digest.update((rel_path.len() as u64).to_le_bytes());
+        digest.update(rel_path.as_bytes());
+        digest.update((bytes.len() as u64).to_le_bytes());
+        digest.update(&bytes);
+    }
+
+    println!("cargo:rerun-if-env-changed=FRANKENENGINE_GIT_SHA");
+    if let Ok(git_sha) = std::env::var("FRANKENENGINE_GIT_SHA") {
+        let trimmed = git_sha.trim();
+        if !trimmed.is_empty() {
+            digest.update(b"git-sha");
+            digest.update((trimmed.len() as u64).to_le_bytes());
+            digest.update(trimmed.as_bytes());
+        }
+    }
+
+    let final_bytes: [u8; 32] = digest.finalize().into();
+    Ok(hex_encode_lower(&final_bytes))
+}
+
 fn main() {
     // Keep test fixtures outside the build inputs.
     println!("cargo:rerun-if-changed=build.rs");
@@ -83,6 +129,10 @@ fn main() {
     let out = std::env::var_os("OUT_DIR").expect("Cargo build output directory");
     std::fs::write(Path::new(&out).join("native-facades.sha256"), digest)
         .expect("write native facade cache identity");
+
+    let sibling_abi_version = "v1";
+    let build_fingerprint = compute_build_fingerprint(&digest, sibling_abi_version)
+        .expect("compute deterministic sibling build fingerprint");
 
     let profile_class = std::env::var("PROFILE").unwrap_or_else(|_| "unknown".to_string());
     let opt_level = std::env::var("OPT_LEVEL").unwrap_or_else(|_| "unknown".to_string());
@@ -94,4 +144,6 @@ fn main() {
     println!("cargo:rustc-env=FRANKENENGINE_CARGO_PROFILE_DIRECTORY={profile_directory}");
     println!("cargo:rustc-env=FRANKENENGINE_CARGO_OPT_LEVEL={opt_level}");
     println!("cargo:rustc-env=FRANKENENGINE_CARGO_DEBUG_INFO={debug_info}");
+    println!("cargo:rustc-env=FRANKENENGINE_SIBLING_CLI_ABI_VERSION={sibling_abi_version}");
+    println!("cargo:rustc-env=FRANKENENGINE_BUILD_FINGERPRINT={build_fingerprint}");
 }

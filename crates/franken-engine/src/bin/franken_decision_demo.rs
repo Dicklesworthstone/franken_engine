@@ -201,10 +201,17 @@ fn verify_emitted_receipt(receipt: &serde_json::Value) -> Result<(), String> {
 }
 
 fn main() {
-    if std::env::args()
-        .skip(1)
-        .any(|arg| arg == "--help" || arg == "-h")
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(payload) =
+        frankenengine_engine::workspace_locator::maybe_handle_build_fingerprint_flag(
+            "franken-decision-demo",
+            &raw_args,
+        )
     {
+        println!("{payload}");
+        return;
+    }
+    if raw_args.iter().any(|arg| arg == "--help" || arg == "-h") {
         print_usage();
         return;
     }

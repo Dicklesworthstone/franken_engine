@@ -212,7 +212,11 @@
       "benchmark_id": "memory-allocation-pressure",
       "category": "memory",
       "program_path": "programs/memory_allocation_pressure.js",
-      "args": []
+      "args": [],
+      "resource_envelope": {
+        "max_heap_objects": 524288,
+        "instruction_budget": 50000000
+      }
     },
     {
       "benchmark_id": "throughput-queue-sim",

@@ -196,6 +196,16 @@ fn default_runtime_enabled() -> bool {
 }
 
 fn main() {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(payload) =
+        frankenengine_engine::workspace_locator::maybe_handle_build_fingerprint_flag(
+            "franken_lockstep_runner",
+            &raw_args,
+        )
+    {
+        println!("{payload}");
+        return;
+    }
     match run() {
         Ok(exit_code) => std::process::exit(exit_code),
         Err(error) => {

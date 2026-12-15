@@ -255,6 +255,16 @@ struct FleetConvergence {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(payload) =
+        frankenengine_engine::workspace_locator::maybe_handle_build_fingerprint_flag(
+            "franken-quarantine-mesh-demo",
+            &raw_args,
+        )
+    {
+        println!("{payload}");
+        return Ok(());
+    }
     let config = GossipConfig::default();
     let authority_id = FleetAuthorityId::from_provisioned_bytes(
         *ContentHash::compute(ZONE.as_bytes()).as_bytes(),

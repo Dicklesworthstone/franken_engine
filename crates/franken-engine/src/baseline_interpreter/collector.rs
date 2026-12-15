@@ -2230,6 +2230,9 @@ impl InterpreterCore {
             // Configuration, providers and hooks hold no heap references.
             config: _,
             test262_async_completion: _,
+            conformance_eval: _,
+            conformance_eval_depth: _,
+            conformance_eval_seq: _,
             hook: _,
             pruned_hostcall_dispatch: _,
             codegen_caller_grants: _,
@@ -2302,6 +2305,7 @@ impl InterpreterCore {
             virtual_clock_instruction_mark: _,
             tier_i_instructions_executed: _,
             tier_i_specialized_instructions_executed: _,
+            fast_path_bailout_state: _,
             // Evidence and telemetry records name ids but never dereference
             // them.
             witness_events: _,

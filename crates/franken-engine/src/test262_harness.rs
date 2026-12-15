@@ -535,6 +535,32 @@ impl Test262Harness {
         Ok(())
     }
 
+    /// Parse a single Test262 `.js` file into metadata (`flags`, `features`,
+    /// `includes`, `negative`, `es_clause`, `description`) without requiring a
+    /// full harness checkout or profile filter (`bd-rc-2026-12-14-bridge-kbhh6.7`).
+    pub fn parse_test_file_standalone(
+        file_path: &Path,
+        relative_path: String,
+    ) -> Result<Test262TestCase, Test262HarnessError> {
+        let harness = Self {
+            test262_path: PathBuf::new(),
+            pins: Test262PinSet {
+                schema_version: String::new(),
+                source_repo: String::new(),
+                es_profile: String::new(),
+                test262_commit: String::new(),
+            },
+            profile: Test262Profile {
+                schema_version: String::new(),
+                profile_name: String::new(),
+                es_profile: String::new(),
+                includes: Vec::new(),
+                excludes: Vec::new(),
+            },
+        };
+        harness.parse_test_file(file_path, relative_path)
+    }
+
     /// Parse a single Test262 .js test file.
     fn parse_test_file(
         &self,
@@ -746,13 +772,80 @@ impl Test262Harness {
                 while let Some(ch) = chars.next() {
                     if ch == '\\' {
                         match chars.next() {
-                            Some('n') => out.push('\n'),
-                            Some('r') => out.push('\r'),
-                            Some('t') => out.push('\t'),
-                            Some('"') => out.push('"'),
-                            Some('\\') => out.push('\\'),
-                            Some('/') => out.push('/'),
                             Some('0') => out.push('\0'),
+                            Some('a') => out.push('\x07'),
+                            Some('b') => out.push('\x08'),
+                            Some('t') | Some('\t') => out.push('\t'),
+                            Some('n') => out.push('\n'),
+                            Some('v') => out.push('\x0B'),
+                            Some('f') => out.push('\x0C'),
+                            Some('r') => out.push('\r'),
+                            Some('e') => out.push('\x1B'),
+                            Some(' ') => out.push(' '),
+                            Some('"') => out.push('"'),
+                            Some('/') => out.push('/'),
+                            Some('\\') => out.push('\\'),
+                            Some('N') => out.push('\u{0085}'),
+                            Some('_') => out.push('\u{00A0}'),
+                            Some('L') => out.push('\u{2028}'),
+                            Some('P') => out.push('\u{2029}'),
+                            Some('x') => {
+                                let hex: String = chars.by_ref().take(2).collect();
+                                if hex.len() != 2 {
+                                    return Err(Test262HarnessError::ParseError(
+                                        "truncated \\x escape in frontmatter scalar".to_string(),
+                                    ));
+                                }
+                                let code = u32::from_str_radix(&hex, 16).map_err(|_| {
+                                    Test262HarnessError::ParseError(format!(
+                                        "invalid \\x{hex} escape in frontmatter scalar"
+                                    ))
+                                })?;
+                                let decoded = char::from_u32(code).ok_or_else(|| {
+                                    Test262HarnessError::ParseError(format!(
+                                        "invalid Unicode scalar \\x{hex} in frontmatter"
+                                    ))
+                                })?;
+                                out.push(decoded);
+                            }
+                            Some('u') => {
+                                let hex: String = chars.by_ref().take(4).collect();
+                                if hex.len() != 4 {
+                                    return Err(Test262HarnessError::ParseError(
+                                        "truncated \\u escape in frontmatter scalar".to_string(),
+                                    ));
+                                }
+                                let code = u32::from_str_radix(&hex, 16).map_err(|_| {
+                                    Test262HarnessError::ParseError(format!(
+                                        "invalid \\u{hex} escape in frontmatter scalar"
+                                    ))
+                                })?;
+                                let decoded = char::from_u32(code).ok_or_else(|| {
+                                    Test262HarnessError::ParseError(format!(
+                                        "invalid Unicode scalar \\u{hex} in frontmatter"
+                                    ))
+                                })?;
+                                out.push(decoded);
+                            }
+                            Some('U') => {
+                                let hex: String = chars.by_ref().take(8).collect();
+                                if hex.len() != 8 {
+                                    return Err(Test262HarnessError::ParseError(
+                                        "truncated \\U escape in frontmatter scalar".to_string(),
+                                    ));
+                                }
+                                let code = u32::from_str_radix(&hex, 16).map_err(|_| {
+                                    Test262HarnessError::ParseError(format!(
+                                        "invalid \\U{hex} escape in frontmatter scalar"
+                                    ))
+                                })?;
+                                let decoded = char::from_u32(code).ok_or_else(|| {
+                                    Test262HarnessError::ParseError(format!(
+                                        "invalid Unicode scalar \\U{hex} in frontmatter"
+                                    ))
+                                })?;
+                                out.push(decoded);
+                            }
                             Some(other) => {
                                 out.push('\\');
                                 out.push(other);

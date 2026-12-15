@@ -20,6 +20,9 @@ use frankenengine_engine::outcome_capability_narrowing::{
     BoundaryOutcome, CapabilityToken, NarrowingViolation,
 };
 use frankenengine_engine::security_epoch::SecurityEpoch;
+use frankenengine_engine::workspace_locator::{
+    discover_workspace_root_or_cwd, maybe_handle_build_fingerprint_flag,
+};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
@@ -280,6 +283,12 @@ fn main() {
 
 fn run() -> Result<(), String> {
     let args: Vec<String> = env::args().collect();
+    if let Some(payload) =
+        maybe_handle_build_fingerprint_flag("franken_control_plane_policy_diagnostics", &args[1..])
+    {
+        println!("{payload}");
+        return Ok(());
+    }
     let (out_dir, epoch) = match parse_args(&args[1..])? {
         CliAction::Help => {
             println!("{}", help_text());
@@ -630,7 +639,7 @@ fn write_bundle(
         "policy_id": POLICY_ID,
         "bead_id": BEAD_ID,
         "epoch_raw": epoch.as_u64(),
-        "workspace_root": env!("CARGO_MANIFEST_DIR"),
+        "workspace_root": discover_workspace_root_or_cwd().display().to_string(),
         "os": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
         "toolchain": std::env::var("RUSTUP_TOOLCHAIN").unwrap_or_else(|_| "unknown".to_string()),

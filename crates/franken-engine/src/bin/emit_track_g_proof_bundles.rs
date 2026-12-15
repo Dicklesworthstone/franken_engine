@@ -29,11 +29,23 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use frankenengine_engine::optimization_proof_carriers::{
+    OptimizationVerificationStatus, build_verified_m5_optimization_carrier,
+};
 use frankenengine_engine::policy_theorem_engine::{
     PolicyProperty, PolicyRule, PolicyTheoremEngine, SmtLogic, SmtSolver,
 };
+use frankenengine_engine::workspace_locator::maybe_handle_build_fingerprint_flag;
 
 fn main() -> ExitCode {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(payload) =
+        maybe_handle_build_fingerprint_flag("emit_track_g_proof_bundles", &raw_args)
+    {
+        println!("{payload}");
+        return ExitCode::SUCCESS;
+    }
+
     let bundle_dir: PathBuf = std::env::var("TRACK_G_BUNDLE_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("artifacts/rgc_theorem_backed_compiler_inputs"));
@@ -119,6 +131,61 @@ fn main() -> ExitCode {
             bundle.path.display()
         );
     }
+
+    // M5 QF_BV + IFC/capability lattice optimizer proof bundles (FE-CLAIM-019 & FE-CLAIM-020).
+    let smt2_dir = bundle_dir.join("smt2");
+    eprintln!(
+        "[track-g] verifying M5 QF_BV optimization corpus with Z3 (smt2 dir: {})...",
+        smt2_dir.display()
+    );
+    let (opt_carrier, opt_outcomes) = match build_verified_m5_optimization_carrier(Some(&smt2_dir))
+    {
+        Ok(res) => res,
+        Err(e) => {
+            eprintln!("[track-g] M5 optimization carrier verification failed: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    for outcome in &opt_outcomes {
+        eprintln!(
+            "[track-g] m5 pair={} pass={} verdict={:?} z3={} cert={}",
+            outcome.compiled.pair_id,
+            outcome.compiled.pass_kind.as_str(),
+            outcome.verdict,
+            outcome.z3_outcome,
+            outcome.compiled.certificate_id,
+        );
+    }
+    if opt_carrier.verification_status != OptimizationVerificationStatus::FullyVerified {
+        eprintln!(
+            "[track-g] M5 optimization corpus did not reach FullyVerified ({:?}) — refusing to emit FE-CLAIM-019/020",
+            opt_carrier.verification_status
+        );
+        return ExitCode::from(1);
+    }
+    let opt_emitted = match opt_carrier.emit_fe_claim_019_020_proof_bundles(&bundle_dir) {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("[track-g] emit_fe_claim_019_020_proof_bundles failed: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    if opt_emitted.len() != 2 {
+        eprintln!(
+            "[track-g] expected 2 optimization proof bundles (FE-CLAIM-019/020), emitted {}",
+            opt_emitted.len()
+        );
+        return ExitCode::from(1);
+    }
+    for bundle in &opt_emitted {
+        eprintln!(
+            "[track-g] emitted {} ({} theorems) -> {}",
+            bundle.claim_id,
+            bundle.theorem_count,
+            bundle.path.display()
+        );
+    }
+
     eprintln!(
         "[track-g] done. Recheck with: ./scripts/run_fe_claim_016_021_promotion_gate.sh ci {}",
         bundle_dir.display()

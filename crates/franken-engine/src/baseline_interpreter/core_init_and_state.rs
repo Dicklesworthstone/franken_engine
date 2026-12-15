@@ -1245,6 +1245,10 @@ impl InterpreterCore {
         self.test262_async_completion = Some(Test262AsyncCompletion::Pending);
     }
 
+    pub(super) fn enable_conformance_eval(&mut self, token: ConformanceEvalToken) {
+        self.conformance_eval = Some(token);
+    }
+
     pub(super) fn test262_async_completion(&self) -> Option<Test262AsyncCompletion> {
         self.test262_async_completion
     }
@@ -1267,6 +1271,9 @@ impl InterpreterCore {
         let mut core = Self {
             config,
             test262_async_completion: None,
+            conformance_eval: None,
+            conformance_eval_depth: 0,
+            conformance_eval_seq: 0,
             hook: None,
             pruned_hostcall_dispatch: None,
             codegen_caller_grants: Vec::new(),
@@ -1322,6 +1329,7 @@ impl InterpreterCore {
             native_hole_reads: Cell::new(0),
             tier_i_instructions_executed: 0,
             tier_i_specialized_instructions_executed: 0,
+            fast_path_bailout_state: Vec::new(),
             witness_events: Vec::new(),
             timer_callback_witness: None,
             microtask_enqueue_witness: None,

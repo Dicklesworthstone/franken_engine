@@ -27,6 +27,16 @@ use frankenengine_engine::translation_validation_proof_carrier::live_producer::{
 };
 
 fn main() {
+    let raw_args: Vec<String> = env::args().skip(1).collect();
+    if let Some(payload) =
+        frankenengine_engine::workspace_locator::maybe_handle_build_fingerprint_flag(
+            "franken_translation_validation_producer",
+            &raw_args,
+        )
+    {
+        println!("{payload}");
+        return;
+    }
     match run() {
         Ok(code) => process::exit(code),
         Err(err) => {

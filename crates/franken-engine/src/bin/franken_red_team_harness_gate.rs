@@ -810,6 +810,16 @@ fn run() -> Result<ExitCode, String> {
 }
 
 fn main() -> ExitCode {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(payload) =
+        frankenengine_engine::workspace_locator::maybe_handle_build_fingerprint_flag(
+            "franken_red_team_harness_gate",
+            &raw_args,
+        )
+    {
+        println!("{payload}");
+        return ExitCode::SUCCESS;
+    }
     match run() {
         Ok(exit_code) => exit_code,
         Err(error) => {

@@ -8,6 +8,9 @@ use frankenengine_engine::control_plane_mock_inventory::{
     AmbientMockGuardReport, ambient_mock_guard_exit_code, render_bundle_command_lines,
     write_ambient_mock_guard_bundle_in_root,
 };
+use frankenengine_engine::workspace_locator::{
+    maybe_handle_build_fingerprint_flag, resolve_workspace_root,
+};
 use serde::Serialize;
 
 const OUTPUT_SCHEMA_VERSION: &str = "franken-engine.franken_ambient_mock_guard.v1";
@@ -56,6 +59,12 @@ fn main() {
 
 fn run() -> Result<i32, String> {
     let args: Vec<String> = env::args().collect();
+    if let Some(payload) =
+        maybe_handle_build_fingerprint_flag("franken_ambient_mock_guard", &args[1..])
+    {
+        println!("{payload}");
+        return Ok(0);
+    }
     let (out_dir, workspace_root) = match parse_args(&args[1..])? {
         CliAction::Help => {
             println!("{}", help_text());
@@ -66,8 +75,9 @@ fn run() -> Result<i32, String> {
             workspace_root,
         } => (out_dir, workspace_root),
     };
-    let workspace_root =
-        workspace_root.unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."));
+    let workspace_root = resolve_workspace_root(workspace_root.as_deref())
+        .map_err(|error| error.to_string())?
+        .root;
     let command_lines =
         render_bundle_command_lines(&args, "franken_ambient_mock_guard", &workspace_root);
 

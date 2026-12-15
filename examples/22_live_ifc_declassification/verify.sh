@@ -28,10 +28,10 @@ live_artifacts_dir="${artifact_dir}/live"
 EXEC_MODE="rch"
 if command -v "${RCH_BIN}" >/dev/null 2>&1; then
     EXEC_MODE="rch"
-elif [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+elif [[ "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
     EXEC_MODE="local"
 else
-    echo "Required rch binary not found: ${RCH_BIN} (set FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1 or run under GITHUB_ACTIONS=true for local execution)" >&2
+    echo "Required rch binary not found: ${RCH_BIN} (set FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1 for local execution)" >&2
     exit 2
 fi
 
@@ -59,7 +59,7 @@ cargo_args=(
     "CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG}"
     "CARGO_TARGET_DIR=${target_dir}"
     "IFC_DECLASSIFICATION_OUTPUT_DIR=${live_artifacts_dir}"
-    cargo run -p frankenengine-engine --example live_ifc_declassification_example --no-default-features # rch-cargo-allow: wrapped by rch exec unless GITHUB_ACTIONS=true or FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1
+    cargo run -p frankenengine-engine --example live_ifc_declassification_example --no-default-features # rch-cargo-allow: wrapped by rch exec unless FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1
 )
 
 if [[ "${EXEC_MODE}" == "rch" ]]; then

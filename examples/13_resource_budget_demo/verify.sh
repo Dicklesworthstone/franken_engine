@@ -12,13 +12,30 @@ EVIDENCE_DIR="${RESOURCE_BUDGET_DEMO_EVIDENCE_DIR:-${repo_root}/artifacts/resour
 
 echo "Running live resource budget escalation demo and verifying subsystem evidence..."
 
+PREBUILT_BUDGET_BIN=""
+if [[ "${FRANKEN_DEMO_FORCE_REBUILD:-0}" != "1" ]]; then
+  if [[ -n "${FRANKEN_RESOURCE_BUDGET_DEMO_BIN:-}" ]]; then
+    if [[ ! -x "${FRANKEN_RESOURCE_BUDGET_DEMO_BIN}" ]]; then
+      echo "FRANKEN_RESOURCE_BUDGET_DEMO_BIN is not executable: ${FRANKEN_RESOURCE_BUDGET_DEMO_BIN}" >&2
+      exit 2
+    fi
+    PREBUILT_BUDGET_BIN="${FRANKEN_RESOURCE_BUDGET_DEMO_BIN}"
+  elif [[ -x "${repo_root}/target/release/franken_resource_budget_demo" ]]; then
+    PREBUILT_BUDGET_BIN="${repo_root}/target/release/franken_resource_budget_demo"
+  elif [[ -x "${repo_root}/target/debug/franken_resource_budget_demo" ]]; then
+    PREBUILT_BUDGET_BIN="${repo_root}/target/debug/franken_resource_budget_demo"
+  fi
+fi
+
 use_rch=0
-if command -v "$RCH_BIN" >/dev/null 2>&1; then
+if [[ -n "${PREBUILT_BUDGET_BIN}" ]]; then
+  use_rch=0
+elif command -v "$RCH_BIN" >/dev/null 2>&1; then
   use_rch=1
-elif [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+elif [[ "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
   use_rch=0
 else
-  echo "Required rch binary not found: $RCH_BIN" >&2
+  echo "Required prebuilt franken_resource_budget_demo or rch binary not found: $RCH_BIN (set FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1 for local cargo)" >&2
   exit 2
 fi
 
@@ -31,7 +48,9 @@ run_resource_budget_demo() {
   set +e
   (
     cd "${repo_root}"
-    if [[ "${use_rch}" -eq 1 ]]; then
+    if [[ -n "${PREBUILT_BUDGET_BIN}" ]]; then
+      "${PREBUILT_BUDGET_BIN}" "demo:budget-exhaustion"
+    elif [[ "${use_rch}" -eq 1 ]]; then
       "$RCH_BIN" exec --require-remote -- env \
         "RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN}" \
         "CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}" \

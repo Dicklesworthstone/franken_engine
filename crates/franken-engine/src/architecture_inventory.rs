@@ -160,19 +160,17 @@ pub fn discover_repo_root_from(start: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Resolve the repository root to inventory (bd-yetou).
+/// Resolve the repository root to inventory (bd-yetou / bd-rc-2026-12-14-bridge-kbhh6.1).
 ///
-/// Prefer discovery from the current working directory so a prebuilt binary
-/// inventories the tree it is *run in*, not the tree it was *compiled in* —
-/// `env!("CARGO_MANIFEST_DIR")` is resolved at compile time and permanently
-/// points a binary built from a worktree/snapshot at that stale tree, exiting 0
-/// with a plausible-but-wrong inventory. Fall back to the compile-time path
-/// only when discovery fails (e.g. run from outside any franken-engine tree).
+/// Resolves via runtime `workspace_locator` (`FRANKEN_ENGINE_WORKSPACE_ROOT`,
+/// packaged share directory, or upward ancestor walk from `current_dir()`) and
+/// falls back to `current_dir()` if outside any checkout so `collect_workspace_inventory`
+/// fails closed cleanly instead of referencing an ephemeral compile-time manifest dir.
 pub fn default_repo_root() -> PathBuf {
     std::env::current_dir()
         .ok()
         .and_then(|cwd| discover_repo_root_from(&cwd))
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."))
+        .unwrap_or_else(crate::workspace_locator::discover_workspace_root_or_cwd)
 }
 
 pub fn collect_workspace_inventory(

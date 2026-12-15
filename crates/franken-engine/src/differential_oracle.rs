@@ -1282,7 +1282,7 @@ const ENGINE_MEMORY_BUDGET_MIN_BYTES: u64 = 64 * 1024 * 1024;
 /// at the containment default) so the `--engine-memory-budget` flag is a single,
 /// self-consistent lever rather than two coupled numbers the operator must keep
 /// in sync.
-fn engine_memory_budget_from_heap_objects(max_heap_objects: u64) -> EngineMemoryBudget {
+pub(crate) fn engine_memory_budget_from_heap_objects(max_heap_objects: u64) -> EngineMemoryBudget {
     EngineMemoryBudget {
         max_heap_objects: u32::try_from(max_heap_objects).unwrap_or(u32::MAX),
         max_total_memory_bytes: max_heap_objects

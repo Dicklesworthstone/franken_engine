@@ -689,6 +689,17 @@ struct ClaimsArgs {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ClaimsMode {
     Explain(ClaimsExplainArgs),
+    EvaluateMatrix(ClaimsEvaluateMatrixArgs),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ClaimsEvaluateMatrixArgs {
+    matrix: Option<PathBuf>,
+    workspace_root: Option<PathBuf>,
+    mode: String,
+    env_digest: Option<String>,
+    json: bool,
+    out: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1009,10 +1020,13 @@ enum GatesMode {
         out_dir: PathBuf,
         waivers: Option<PathBuf>,
         scan_src: Option<PathBuf>,
+        workspace_root: Option<PathBuf>,
+        allow_sibling_skew: bool,
     },
     SignatureDrift {
         out_dir: PathBuf,
         config: Option<PathBuf>,
+        allow_sibling_skew: bool,
     },
     CompoundingRedTeam {
         out_dir: PathBuf,
@@ -1057,10 +1071,14 @@ enum TestMode {
     Test262 {
         out_dir: PathBuf,
         suite_path: Option<PathBuf>,
+        workspace_root: Option<PathBuf>,
+        allow_sibling_skew: bool,
     },
     Lockstep {
         config: Option<PathBuf>,
         out: Option<PathBuf>,
+        workspace_root: Option<PathBuf>,
+        allow_sibling_skew: bool,
     },
 }
 
@@ -1088,8 +1106,14 @@ struct OrchestrateArgs {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum OrchestrateMode {
-    ContextRefactor { out: Option<PathBuf> },
-    TailLatency { input: PathBuf, out_dir: PathBuf },
+    ContextRefactor {
+        out: Option<PathBuf>,
+        workspace_root: Option<PathBuf>,
+    },
+    TailLatency {
+        input: PathBuf,
+        out_dir: PathBuf,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2304,9 +2328,93 @@ fn main() {
     std::process::exit(code);
 }
 
+#[derive(Debug, Clone, Default)]
+struct CliRuntimeOverrides {
+    workspace_root: Option<PathBuf>,
+    allow_sibling_skew: bool,
+}
+
+thread_local! {
+    static CLI_RUNTIME_OVERRIDES: std::cell::RefCell<CliRuntimeOverrides> =
+        std::cell::RefCell::new(CliRuntimeOverrides::default());
+}
+
+fn current_global_workspace_root() -> Option<PathBuf> {
+    CLI_RUNTIME_OVERRIDES.with(|cell| cell.borrow().workspace_root.clone())
+}
+
+fn current_allow_sibling_skew(local_flag: bool) -> bool {
+    local_flag
+        || CLI_RUNTIME_OVERRIDES.with(|cell| cell.borrow().allow_sibling_skew)
+        || frankenengine_engine::workspace_locator::env_allows_sibling_skew()
+}
+
+fn extract_global_cli_overrides(
+    raw_args: &[String],
+) -> Result<(CliRuntimeOverrides, Vec<String>), String> {
+    let mut overrides = CliRuntimeOverrides::default();
+    let mut index = 0usize;
+    while index < raw_args.len() {
+        match raw_args[index].as_str() {
+            "--workspace-root" => {
+                let value = raw_args
+                    .get(index + 1)
+                    .ok_or_else(|| "missing value after --workspace-root".to_string())?;
+                overrides.workspace_root = Some(PathBuf::from(value));
+                index += 2;
+            }
+            "--allow-sibling-skew" => {
+                overrides.allow_sibling_skew = true;
+                index += 1;
+            }
+            _ => break,
+        }
+    }
+    Ok((overrides, raw_args[index..].to_vec()))
+}
+
+fn apply_workspace_root_env(cmd: &mut Command, explicit_root: Option<&Path>) {
+    if let Some(root) = explicit_root {
+        cmd.env(
+            frankenengine_engine::workspace_locator::WORKSPACE_ROOT_ENV_VAR,
+            root,
+        );
+    } else if let Ok(resolved) =
+        frankenengine_engine::workspace_locator::resolve_workspace_root(None)
+    {
+        cmd.env(
+            frankenengine_engine::workspace_locator::WORKSPACE_ROOT_ENV_VAR,
+            &resolved.root,
+        );
+    }
+}
+
 fn run(raw_args: Vec<String>) -> Result<i32, String> {
+    if let Some(payload) =
+        frankenengine_engine::workspace_locator::maybe_handle_build_fingerprint_flag(
+            "frankenctl",
+            &raw_args,
+        )
+    {
+        println!("{payload}");
+        return Ok(0);
+    }
+
     let invocation_trace_id = default_run_id("frankenctl");
-    let command = parse_command(&raw_args).map_err(|error| {
+    let (overrides, subcommand_args) =
+        extract_global_cli_overrides(&raw_args).map_err(|error| {
+            format_cli_error(
+                invocation_trace_id.as_str(),
+                "parse",
+                error.as_str(),
+                "Run `frankenctl --help` for full command usage and required arguments.",
+            )
+        })?;
+    CLI_RUNTIME_OVERRIDES.with(|cell| {
+        *cell.borrow_mut() = overrides;
+    });
+
+    let command = parse_command(&subcommand_args).map_err(|error| {
         format_cli_error(
             invocation_trace_id.as_str(),
             "parse",
@@ -3693,8 +3801,56 @@ fn parse_claims_command(args: &[String]) -> Result<CommandSpec, String> {
     match args[0].as_str() {
         "help" | "--help" | "-h" => Ok(CommandSpec::HelpTopic(HelpTopic::Claims)),
         "explain" => parse_claims_explain_command(&args[1..]),
+        "evaluate-matrix" => parse_claims_evaluate_matrix_command(&args[1..]),
         other => Err(format!("unknown claims subcommand `{other}`")),
     }
+}
+
+fn parse_claims_evaluate_matrix_command(args: &[String]) -> Result<CommandSpec, String> {
+    let mut matrix: Option<PathBuf> = None;
+    let mut workspace_root: Option<PathBuf> = None;
+    let mut mode = "ci".to_string();
+    let mut env_digest: Option<String> = None;
+    let mut json = false;
+    let mut out: Option<PathBuf> = None;
+
+    let mut index = 0usize;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--matrix" => matrix = Some(PathBuf::from(next_arg(args, &mut index, "--matrix")?)),
+            "--workspace-root" => {
+                workspace_root = Some(PathBuf::from(next_arg(
+                    args,
+                    &mut index,
+                    "--workspace-root",
+                )?))
+            }
+            "--mode" => {
+                mode = next_arg(args, &mut index, "--mode")?;
+                if !matches!(mode.as_str(), "ci" | "release") {
+                    return Err(format!(
+                        "invalid claims evaluate-matrix --mode `{mode}` (expected ci|release)"
+                    ));
+                }
+            }
+            "--env-digest" => env_digest = Some(next_arg(args, &mut index, "--env-digest")?),
+            "--json" => json = true,
+            "--out" => out = Some(PathBuf::from(next_arg(args, &mut index, "--out")?)),
+            flag => return Err(format!("unknown claims evaluate-matrix flag `{flag}`")),
+        }
+        index += 1;
+    }
+
+    Ok(CommandSpec::Claims(ClaimsArgs {
+        mode: ClaimsMode::EvaluateMatrix(ClaimsEvaluateMatrixArgs {
+            matrix,
+            workspace_root,
+            mode,
+            env_digest,
+            json,
+            out,
+        }),
+    }))
 }
 
 fn parse_claims_explain_command(args: &[String]) -> Result<CommandSpec, String> {
@@ -4967,6 +5123,8 @@ fn parse_gates_command(args: &[String]) -> Result<CommandSpec, String> {
             let mut out_dir: Option<PathBuf> = None;
             let mut waivers: Option<PathBuf> = None;
             let mut scan_src: Option<PathBuf> = None;
+            let mut workspace_root: Option<PathBuf> = None;
+            let mut allow_sibling_skew = false;
 
             let mut index = 1; // Skip "zero-placeholder"
             while index < args.len() {
@@ -4980,6 +5138,14 @@ fn parse_gates_command(args: &[String]) -> Result<CommandSpec, String> {
                     "--scan-src" => {
                         scan_src = Some(PathBuf::from(next_arg(args, &mut index, "--scan-src")?))
                     }
+                    "--workspace-root" => {
+                        workspace_root = Some(PathBuf::from(next_arg(
+                            args,
+                            &mut index,
+                            "--workspace-root",
+                        )?))
+                    }
+                    "--allow-sibling-skew" => allow_sibling_skew = true,
                     flag => return Err(format!("unknown zero-placeholder flag `{flag}`")),
                 }
                 index += 1;
@@ -4993,12 +5159,15 @@ fn parse_gates_command(args: &[String]) -> Result<CommandSpec, String> {
                     out_dir,
                     waivers,
                     scan_src,
+                    workspace_root,
+                    allow_sibling_skew,
                 },
             }))
         }
         "signature-drift" => {
             let mut out_dir: Option<PathBuf> = None;
             let mut config: Option<PathBuf> = None;
+            let mut allow_sibling_skew = false;
 
             let mut index = 1; // Skip "signature-drift"
             while index < args.len() {
@@ -5009,6 +5178,7 @@ fn parse_gates_command(args: &[String]) -> Result<CommandSpec, String> {
                     "--config" => {
                         config = Some(PathBuf::from(next_arg(args, &mut index, "--config")?))
                     }
+                    "--allow-sibling-skew" => allow_sibling_skew = true,
                     flag => return Err(format!("unknown signature-drift flag `{flag}`")),
                 }
                 index += 1;
@@ -5017,7 +5187,11 @@ fn parse_gates_command(args: &[String]) -> Result<CommandSpec, String> {
             let out_dir = out_dir
                 .ok_or_else(|| "gates signature-drift requires --out-dir <dir>".to_string())?;
             Ok(CommandSpec::Gates(GatesArgs {
-                mode: GatesMode::SignatureDrift { out_dir, config },
+                mode: GatesMode::SignatureDrift {
+                    out_dir,
+                    config,
+                    allow_sibling_skew,
+                },
             }))
         }
         "compounding-red-team" => {
@@ -5177,6 +5351,8 @@ fn parse_test_command(args: &[String]) -> Result<CommandSpec, String> {
 
             let mut out_dir: Option<PathBuf> = None;
             let mut suite_path: Option<PathBuf> = None;
+            let mut workspace_root: Option<PathBuf> = None;
+            let mut allow_sibling_skew = false;
 
             let mut index = 1; // Skip "test262"
             while index < args.len() {
@@ -5188,6 +5364,14 @@ fn parse_test_command(args: &[String]) -> Result<CommandSpec, String> {
                         suite_path =
                             Some(PathBuf::from(next_arg(args, &mut index, "--suite-path")?))
                     }
+                    "--workspace-root" => {
+                        workspace_root = Some(PathBuf::from(next_arg(
+                            args,
+                            &mut index,
+                            "--workspace-root",
+                        )?))
+                    }
+                    "--allow-sibling-skew" => allow_sibling_skew = true,
                     flag => return Err(format!("unknown test262 flag `{flag}`")),
                 }
                 index += 1;
@@ -5200,12 +5384,16 @@ fn parse_test_command(args: &[String]) -> Result<CommandSpec, String> {
                 mode: TestMode::Test262 {
                     out_dir,
                     suite_path,
+                    workspace_root,
+                    allow_sibling_skew,
                 },
             }))
         }
         "lockstep" => {
             let mut config: Option<PathBuf> = None;
             let mut out: Option<PathBuf> = None;
+            let mut workspace_root: Option<PathBuf> = None;
+            let mut allow_sibling_skew = false;
 
             let mut index = 1; // Skip "lockstep"
             while index < args.len() {
@@ -5214,13 +5402,26 @@ fn parse_test_command(args: &[String]) -> Result<CommandSpec, String> {
                         config = Some(PathBuf::from(next_arg(args, &mut index, "--config")?))
                     }
                     "--out" => out = Some(PathBuf::from(next_arg(args, &mut index, "--out")?)),
+                    "--workspace-root" => {
+                        workspace_root = Some(PathBuf::from(next_arg(
+                            args,
+                            &mut index,
+                            "--workspace-root",
+                        )?))
+                    }
+                    "--allow-sibling-skew" => allow_sibling_skew = true,
                     flag => return Err(format!("unknown lockstep flag `{flag}`")),
                 }
                 index += 1;
             }
 
             Ok(CommandSpec::Test(TestArgs {
-                mode: TestMode::Lockstep { config, out },
+                mode: TestMode::Lockstep {
+                    config,
+                    out,
+                    workspace_root,
+                    allow_sibling_skew,
+                },
             }))
         }
         other => Err(format!("unknown test subcommand `{other}`")),
@@ -5308,18 +5509,29 @@ fn parse_orchestrate_command(args: &[String]) -> Result<CommandSpec, String> {
         "help" | "--help" | "-h" => Ok(CommandSpec::HelpTopic(HelpTopic::Orchestrate)),
         "context-refactor" => {
             let mut out: Option<PathBuf> = None;
+            let mut workspace_root: Option<PathBuf> = None;
 
             let mut index = 1; // Skip "context-refactor"
             while index < args.len() {
                 match args[index].as_str() {
                     "--out" => out = Some(PathBuf::from(next_arg(args, &mut index, "--out")?)),
+                    "--workspace-root" => {
+                        workspace_root = Some(PathBuf::from(next_arg(
+                            args,
+                            &mut index,
+                            "--workspace-root",
+                        )?))
+                    }
                     flag => return Err(format!("unknown context-refactor flag `{flag}`")),
                 }
                 index += 1;
             }
 
             Ok(CommandSpec::Orchestrate(OrchestrateArgs {
-                mode: OrchestrateMode::ContextRefactor { out },
+                mode: OrchestrateMode::ContextRefactor {
+                    out,
+                    workspace_root,
+                },
             }))
         }
         "tail-latency" => {
@@ -8571,6 +8783,7 @@ impl CliExitDisposition {
 /// evidence records it as `hook_requested_action`; the run-level
 /// `containment_action` alone cannot tell, because it is also computed for
 /// runs that completed.
+#[cfg(test)]
 fn agent_sandbox_exit_code<'a>(hook_requested_actions: impl IntoIterator<Item = &'a str>) -> i32 {
     CliExitDisposition::from_hook_requested_actions(hook_requested_actions).exit_code()
 }
@@ -9052,7 +9265,61 @@ fn render_runtime_explain_summary(bundle: &RuntimeExplainBundle, input: &Path) -
 fn execute_claims(args: ClaimsArgs) -> Result<i32, String> {
     match args.mode {
         ClaimsMode::Explain(args) => execute_claims_explain(args),
+        ClaimsMode::EvaluateMatrix(args) => execute_claims_evaluate_matrix(args),
     }
+}
+
+fn execute_claims_evaluate_matrix(args: ClaimsEvaluateMatrixArgs) -> Result<i32, String> {
+    let effective_root = args.workspace_root.or_else(current_global_workspace_root);
+    let resolution =
+        frankenengine_engine::workspace_locator::resolve_workspace_root(effective_root.as_deref())
+            .map_err(|e| e.to_string())?;
+    let matrix_path = args
+        .matrix
+        .unwrap_or_else(|| resolution.root.join("docs/claim_to_proof_matrix_v1.json"));
+    let env_digest = args.env_digest.unwrap_or_else(|| {
+        format!(
+            "sha256:{}",
+            frankenengine_engine::workspace_locator::BUILD_FINGERPRINT
+        )
+    });
+    let as_of_unix = Utc::now().timestamp();
+    let eval = frankenengine_engine::claim_evidence_ledger::evaluate_claim_matrix_truth(
+        &resolution.root,
+        &matrix_path,
+        &args.mode,
+        as_of_unix,
+        &env_digest,
+    )
+    .map_err(|e| e.to_string())?;
+
+    if let Some(out_path) = &args.out {
+        write_json_file(out_path, &eval)?;
+    }
+    if args.json {
+        print_json(&eval)?;
+    } else {
+        println!(
+            "verdict={} mode={} observed={} fresh={} stale={} tamper={} mmr_ok={:?}",
+            eval.verdict,
+            eval.mode,
+            eval.observed_total,
+            eval.fresh_count,
+            eval.stale_count,
+            eval.tamper_count,
+            eval.mmr_committed_ok
+        );
+        for claim in &eval.claims {
+            println!(
+                "  {} status={} covered_files={} exit={}",
+                claim.claim_id,
+                claim.status.as_code(),
+                claim.covered_file_count,
+                claim.exit_code
+            );
+        }
+    }
+    Ok(eval.exit_code)
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -17852,30 +18119,36 @@ fn execute_gates(args: GatesArgs) -> Result<i32, String> {
             out_dir,
             waivers,
             scan_src,
+            workspace_root,
+            allow_sibling_skew,
         } => {
-            let binary = resolve_sibling_binary("franken_zero_placeholder_gate")?;
+            let effective_root = workspace_root.or_else(current_global_workspace_root);
+            let resolved_scan_src = match scan_src {
+                Some(path) => path,
+                None => frankenengine_engine::workspace_locator::resolve_engine_asset(
+                    effective_root.as_deref(),
+                    "src",
+                )
+                .map_err(|e| e.to_string())?,
+            };
+            let binary = resolve_sibling_binary_checked(
+                "franken_zero_placeholder_gate",
+                current_allow_sibling_skew(allow_sibling_skew),
+            )?;
             std::fs::create_dir_all(&out_dir)
                 .map_err(|e| format!("Failed to create output directory: {e}"))?;
 
-            let resolved_scan_src = match scan_src {
-                Some(path) => Some(path),
-                None => {
-                    let cwd_src = PathBuf::from("crates/franken-engine/src");
-                    cwd_src.is_dir().then_some(cwd_src)
-                }
-            };
-
             let mut cmd = Command::new(&binary);
+            apply_workspace_root_env(&mut cmd, effective_root.as_deref());
             cmd.arg("--out-dir")
                 .arg(path_to_str(&out_dir)?)
                 .arg("--epoch")
-                .arg("100");
+                .arg("100")
+                .arg("--scan-src")
+                .arg(path_to_str(&resolved_scan_src)?);
 
             if let Some(waivers_path) = &waivers {
                 cmd.arg("--waivers").arg(path_to_str(waivers_path)?);
-            }
-            if let Some(src_path) = &resolved_scan_src {
-                cmd.arg("--scan-src").arg(path_to_str(src_path)?);
             }
 
             let status = cmd
@@ -17893,7 +18166,11 @@ fn execute_gates(args: GatesArgs) -> Result<i32, String> {
                 ))
             }
         }
-        GatesMode::SignatureDrift { out_dir, config } => {
+        GatesMode::SignatureDrift {
+            out_dir,
+            config,
+            allow_sibling_skew,
+        } => {
             use frankenengine_engine::signature_drift_gate::DriftGateConfig;
 
             if let Some(config_path) = &config {
@@ -17913,10 +18190,14 @@ fn execute_gates(args: GatesArgs) -> Result<i32, String> {
 
             // Delegate to the canonical RGC gate binary (same crate, built
             // alongside frankenctl) so there is exactly one implementation.
-            let binary = resolve_sibling_binary("franken_signature_drift_gate")?;
+            let binary = resolve_sibling_binary_checked(
+                "franken_signature_drift_gate",
+                current_allow_sibling_skew(allow_sibling_skew),
+            )?;
             std::fs::create_dir_all(&out_dir)
                 .map_err(|e| format!("Failed to create output directory: {e}"))?;
             let mut cmd = Command::new(&binary);
+            apply_workspace_root_env(&mut cmd, current_global_workspace_root().as_deref());
             cmd.arg("--out-dir").arg(path_to_str(&out_dir)?);
             if let Some(config_path) = &config {
                 cmd.arg("--config").arg(path_to_str(config_path)?);
@@ -18167,14 +18448,24 @@ fn execute_test(args: TestArgs) -> Result<i32, String> {
         TestMode::Test262 {
             out_dir,
             suite_path,
+            workspace_root,
+            allow_sibling_skew,
         } => {
-            let binary = resolve_sibling_binary("franken_test262_runner")?;
+            let effective_root = workspace_root.or_else(current_global_workspace_root);
+            let binary = resolve_sibling_binary_checked(
+                "franken_test262_runner",
+                current_allow_sibling_skew(allow_sibling_skew),
+            )?;
             std::fs::create_dir_all(&out_dir)
                 .map_err(|e| format!("Failed to create output directory: {e}"))?;
 
             let mut cmd = Command::new(&binary);
+            apply_workspace_root_env(&mut cmd, effective_root.as_deref());
             cmd.arg("--output-root").arg(path_to_str(&out_dir)?);
 
+            if let Some(root) = &effective_root {
+                cmd.arg("--workspace-root").arg(path_to_str(root)?);
+            }
             if let Some(suite) = &suite_path {
                 cmd.arg("--suite-path").arg(path_to_str(suite)?);
             }
@@ -18192,13 +18483,23 @@ fn execute_test(args: TestArgs) -> Result<i32, String> {
                 Err(format!("Test262 runner failed with exit code: {code}"))
             }
         }
-        TestMode::Lockstep { config, out } => {
+        TestMode::Lockstep {
+            config,
+            out,
+            workspace_root,
+            allow_sibling_skew,
+        } => {
             // Delegate to the canonical lockstep harness binary (same
             // crate) so there is exactly one lockstep implementation;
             // `--config` maps to the runner's primary `--runtime-specs`
             // input.
-            let binary = resolve_sibling_binary("franken_lockstep_runner")?;
+            let effective_root = workspace_root.or_else(current_global_workspace_root);
+            let binary = resolve_sibling_binary_checked(
+                "franken_lockstep_runner",
+                current_allow_sibling_skew(allow_sibling_skew),
+            )?;
             let mut cmd = Command::new(&binary);
+            apply_workspace_root_env(&mut cmd, effective_root.as_deref());
             if let Some(config_path) = &config {
                 cmd.arg("--runtime-specs").arg(path_to_str(config_path)?);
             }
@@ -18219,20 +18520,38 @@ fn execute_test(args: TestArgs) -> Result<i32, String> {
     }
 }
 
-/// Resolve an internal operator binary that ships in the same crate as
-/// `frankenctl`. Prefers a sibling of the running executable (the cargo
-/// target layout), then falls back to `PATH` lookup. The error names the
-/// build command so an operator can fix the environment instead of
-/// receiving a silent placeholder.
-fn resolve_sibling_binary(name: &str) -> Result<PathBuf, String> {
+/// Resolve and build-fingerprint-verify an internal operator binary that ships
+/// in the same crate as `frankenctl`. Prefers a sibling of the running
+/// executable (the cargo target layout), then falls back to `PATH` lookup.
+/// Fails closed with `SiblingBinarySkewError` if the sibling binary does not
+/// match `frankenctl`'s `FRANKENENGINE_BUILD_FINGERPRINT` and CLI ABI version,
+/// unless `allow_skew` is explicitly set.
+fn resolve_sibling_binary_checked(name: &str, allow_skew: bool) -> Result<PathBuf, String> {
+    let candidate = locate_sibling_binary_path(name)?;
+    let verification = frankenengine_engine::workspace_locator::verify_sibling_binary_fingerprint(
+        "frankenctl",
+        name,
+        &candidate,
+        frankenengine_engine::workspace_locator::BUILD_FINGERPRINT,
+        frankenengine_engine::workspace_locator::SIBLING_CLI_ABI_VERSION,
+        allow_skew,
+    )
+    .map_err(|err| err.to_string())?;
+    if verification.skew_overridden {
+        eprintln!("WARNING: {}", verification.diagnostic_event);
+    }
+    Ok(candidate)
+}
+
+fn locate_sibling_binary_path(name: &str) -> Result<PathBuf, String> {
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
         && let Some(path) = sibling_in_dir(dir, name)
     {
         return Ok(path);
     }
-    if which_on_path(name) {
-        return Ok(PathBuf::from(name));
+    if let Some(path) = which_on_path_resolved(name) {
+        return Ok(path);
     }
     Err(format!(
         "required operator binary `{name}` was not found next to frankenctl or on PATH; \
@@ -18247,14 +18566,13 @@ fn sibling_in_dir(dir: &Path, name: &str) -> Option<PathBuf> {
 }
 
 /// `PATH`-only lookup for an executable name (no current-dir fallback).
-fn which_on_path(name: &str) -> bool {
-    std::env::var_os("PATH")
-        .map(|paths| {
-            std::env::split_paths(&paths)
-                .filter(|dir| !dir.as_os_str().is_empty())
-                .any(|dir| dir.join(name).is_file())
-        })
-        .unwrap_or(false)
+fn which_on_path_resolved(name: &str) -> Option<PathBuf> {
+    std::env::var_os("PATH").and_then(|paths| {
+        std::env::split_paths(&paths)
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .map(|dir| dir.join(name))
+            .find(|candidate| candidate.is_file())
+    })
 }
 
 fn execute_synth(args: SynthArgs) -> Result<i32, String> {
@@ -18344,13 +18662,23 @@ fn execute_synth(args: SynthArgs) -> Result<i32, String> {
 
 fn execute_orchestrate(args: OrchestrateArgs) -> Result<i32, String> {
     match args.mode {
-        OrchestrateMode::ContextRefactor { out } => {
+        OrchestrateMode::ContextRefactor {
+            out,
+            workspace_root,
+        } => {
             use frankenengine_engine::control_plane_mock_inventory::{
-                evaluate_orchestrator_context_refactor, orchestrator_context_refactor_exit_code,
+                evaluate_orchestrator_context_refactor_in_root,
+                orchestrator_context_refactor_exit_code,
             };
 
-            let (contract, report) = evaluate_orchestrator_context_refactor()
-                .map_err(|e| format!("context refactor evaluation failed: {e}"))?;
+            let effective_root = workspace_root.or_else(current_global_workspace_root);
+            let resolution = frankenengine_engine::workspace_locator::resolve_workspace_root(
+                effective_root.as_deref(),
+            )
+            .map_err(|e| format!("context refactor workspace resolution failed: {e}"))?;
+            let (contract, report) =
+                evaluate_orchestrator_context_refactor_in_root(&resolution.root)
+                    .map_err(|e| format!("context refactor evaluation failed: {e}"))?;
             let exit_code = orchestrator_context_refactor_exit_code(&report);
             let bundle = serde_json::json!({
                 "schema_version": report.schema_version,
@@ -19503,6 +19831,9 @@ fn command_label(command: &CommandSpec) -> &'static str {
         CommandSpec::Claims(ClaimsArgs {
             mode: ClaimsMode::Explain(_),
         }) => "claims-explain",
+        CommandSpec::Claims(ClaimsArgs {
+            mode: ClaimsMode::EvaluateMatrix(_),
+        }) => "claims-evaluate-matrix",
         CommandSpec::Doctor(_) => "doctor",
         CommandSpec::Verify(_) => "verify",
         CommandSpec::Benchmark(_) => "benchmark",

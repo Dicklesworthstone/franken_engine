@@ -165,13 +165,16 @@ fn direct_lowering_does_not_relax_secret_to_filesystem_flow_checks() {
         "secret-write.js",
         ParseGoal::Script,
     );
-    assert_ne!(report.outcome(), CheckOutcome::Clean);
+    assert_eq!(
+        report.outcome(),
+        CheckOutcome::FindingsPresent,
+        "secret flow must surface as structured FE-CAP-0002 finding: {report:?}"
+    );
     assert!(
-        report
-            .fail_closed_reason
-            .as_deref()
-            .is_some_and(|reason| { reason.contains("unauthorized flow") }),
-        "the original IFC gate must refuse the secret flow: {report:?}"
+        report.findings.iter().any(|finding| {
+            finding.error_code == "FE-CAP-0002" && finding.message.contains("unauthorized flow")
+        }),
+        "the original IFC gate must refuse the secret flow with FE-CAP-0002: {report:?}"
     );
 }
 

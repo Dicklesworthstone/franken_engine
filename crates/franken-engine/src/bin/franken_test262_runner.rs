@@ -21,6 +21,10 @@ use frankenengine_engine::test262_release_gate::{
     Test262Outcome, Test262PinSet, Test262Profile, Test262RunnerConfig, Test262WaiverSet,
     next_high_water_mark,
 };
+use frankenengine_engine::workspace_locator::{
+    WorkspaceRootResolution, maybe_handle_build_fingerprint_flag, resolve_asset_in_resolution,
+    resolve_workspace_root,
+};
 use frankenengine_engine::{
     EvalDiagnostic, EvalError, EvalErrorClass, HybridRouter, Test262HelperCache,
     validate_javascript,
@@ -72,32 +76,18 @@ struct CliArgs {
     acknowledge_pass_regression: bool,
 }
 
-fn default_pins_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/test262_conformance_pins.toml")
-}
-
-fn default_profile_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/test262_es2020_profile.toml")
-}
-
-fn default_waivers_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/test262_conformance_waivers.toml")
-}
-
-fn default_case_vectors_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/test262_case_vectors.jsonl")
-}
-
-fn default_observed_results_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/test262_observed_results.jsonl")
-}
+const DEFAULT_PINS_REL: &str = "tests/test262_conformance_pins.toml";
+const DEFAULT_PROFILE_REL: &str = "tests/test262_es2020_profile.toml";
+const DEFAULT_WAIVERS_REL: &str = "tests/test262_conformance_waivers.toml";
+const DEFAULT_CASE_VECTORS_REL: &str = "tests/test262_case_vectors.jsonl";
+const DEFAULT_OBSERVED_RESULTS_REL: &str = "tests/test262_observed_results.jsonl";
 
 fn default_output_root() -> PathBuf {
     PathBuf::from("artifacts/test262_es2020_gate")
 }
 
 fn usage() -> &'static str {
-    "usage: franken_test262_runner [--pins <path>] [--profile <path>] [--waivers <path>] [--case-vectors <path>] [--suite-path <test262-checkout>] [--sample-count <n>] [--single-test-id <id>] [--node-builtins node22|node24|node26] [--observed-results <path> --allow-precomputed-observed] [--output-root <path>] [--high-water-mark <path>] [--run-date <YYYY-MM-DD>] [--worker-count <n>] [--trace-prefix <prefix>] [--policy-id <id>] [--acknowledge-pass-regression]"
+    "usage: franken_test262_runner [--workspace-root <path>] [--pins <path>] [--profile <path>] [--waivers <path>] [--case-vectors <path>] [--suite-path <test262-checkout>] [--sample-count <n>] [--single-test-id <id>] [--node-builtins node22|node24|node26] [--observed-results <path> --allow-precomputed-observed] [--output-root <path>] [--high-water-mark <path>] [--run-date <YYYY-MM-DD>] [--worker-count <n>] [--trace-prefix <prefix>] [--policy-id <id>] [--acknowledge-pass-regression]"
 }
 
 fn parse_args() -> Result<CliArgs, String> {
@@ -108,10 +98,11 @@ fn parse_args_from<I>(raw_args: I) -> Result<CliArgs, String>
 where
     I: IntoIterator<Item = String>,
 {
-    let mut pins_path = default_pins_path();
-    let mut profile_path = default_profile_path();
-    let mut waivers_path = default_waivers_path();
-    let mut case_vectors_path = default_case_vectors_path();
+    let mut workspace_root: Option<PathBuf> = None;
+    let mut pins_path: Option<PathBuf> = None;
+    let mut profile_path: Option<PathBuf> = None;
+    let mut waivers_path: Option<PathBuf> = None;
+    let mut case_vectors_path: Option<PathBuf> = None;
     let mut suite_path = None;
     let mut sample_count = None;
     let mut observed_results_path = None;
@@ -129,29 +120,35 @@ where
     let mut args = raw_args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--workspace-root" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| "--workspace-root requires a value".to_string())?;
+                workspace_root = Some(PathBuf::from(value));
+            }
             "--pins" => {
                 let value = args
                     .next()
                     .ok_or_else(|| "--pins requires a value".to_string())?;
-                pins_path = PathBuf::from(value);
+                pins_path = Some(PathBuf::from(value));
             }
             "--profile" => {
                 let value = args
                     .next()
                     .ok_or_else(|| "--profile requires a value".to_string())?;
-                profile_path = PathBuf::from(value);
+                profile_path = Some(PathBuf::from(value));
             }
             "--waivers" => {
                 let value = args
                     .next()
                     .ok_or_else(|| "--waivers requires a value".to_string())?;
-                waivers_path = PathBuf::from(value);
+                waivers_path = Some(PathBuf::from(value));
             }
             "--case-vectors" => {
                 let value = args
                     .next()
                     .ok_or_else(|| "--case-vectors requires a value".to_string())?;
-                case_vectors_path = PathBuf::from(value);
+                case_vectors_path = Some(PathBuf::from(value));
             }
             "--suite-path" => {
                 let value = args
@@ -263,8 +260,35 @@ where
         );
     }
 
+    let needs_default_asset = pins_path.is_none()
+        || profile_path.is_none()
+        || waivers_path.is_none()
+        || case_vectors_path.is_none()
+        || (allow_precomputed_observed && observed_results_path.is_none());
+    let resolved_workspace: Option<WorkspaceRootResolution> =
+        if needs_default_asset || workspace_root.is_some() {
+            Some(resolve_workspace_root(workspace_root.as_deref()).map_err(|err| err.to_string())?)
+        } else {
+            None
+        };
+
+    let resolve_default = |rel: &str| -> PathBuf {
+        resolve_asset_in_resolution(
+            resolved_workspace
+                .as_ref()
+                .expect("workspace resolved whenever any default asset is requested"),
+            Path::new(rel),
+        )
+    };
+
+    let pins_path = pins_path.unwrap_or_else(|| resolve_default(DEFAULT_PINS_REL));
+    let profile_path = profile_path.unwrap_or_else(|| resolve_default(DEFAULT_PROFILE_REL));
+    let waivers_path = waivers_path.unwrap_or_else(|| resolve_default(DEFAULT_WAIVERS_REL));
+    let case_vectors_path =
+        case_vectors_path.unwrap_or_else(|| resolve_default(DEFAULT_CASE_VECTORS_REL));
+
     if allow_precomputed_observed && observed_results_path.is_none() {
-        observed_results_path = Some(default_observed_results_path());
+        observed_results_path = Some(resolve_default(DEFAULT_OBSERVED_RESULTS_REL));
     }
     if allow_precomputed_observed && (suite_path.is_some() || single_test_id.is_some()) {
         return Err("precomputed observations cannot select a live suite or test".into());
@@ -1167,7 +1191,77 @@ fn write_case_execution_artifacts(
     Ok(Some(case_execution_path))
 }
 
+fn run_extract_metadata_jsonl(suite_root: &Path) -> Result<(), Box<dyn Error>> {
+    let test_root = if suite_root.join("test").is_dir() {
+        suite_root.join("test")
+    } else {
+        suite_root.to_path_buf()
+    };
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    fn collect_js(dir: &Path, base: &Path, out: &mut Vec<(String, PathBuf)>) -> io::Result<()> {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let ft = entry.file_type()?;
+            if ft.is_dir() {
+                collect_js(&path, base, out)?;
+            } else if ft.is_file() && path.extension().is_some_and(|e| e == "js") {
+                let rel = path
+                    .strip_prefix(base)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if rel.contains("_FIXTURE") {
+                    continue;
+                }
+                out.push((rel, path));
+            }
+        }
+        Ok(())
+    }
+    collect_js(&test_root, &test_root, &mut files)?;
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let stdout = io::stdout();
+    let mut handle = io::BufWriter::new(stdout.lock());
+    use std::io::Write as _;
+    for (rel, path) in files {
+        match Test262Harness::parse_test_file_standalone(&path, rel.clone()) {
+            Ok(tc) => {
+                let record = serde_json::json!({
+                    "test_id": tc.file_path,
+                    "flags": tc.flags,
+                    "features": tc.features,
+                    "includes": tc.includes,
+                    "negative_phase": tc.negative.as_ref().map(|n| n.phase.as_str()),
+                    "negative_type": tc.negative.as_ref().map(|n| n.error_type.as_str()),
+                    "parse_error": serde_json::Value::Null,
+                });
+                writeln!(handle, "{record}")?;
+            }
+            Err(err) => {
+                let record = serde_json::json!({
+                    "test_id": rel,
+                    "parse_error": err.to_string(),
+                });
+                writeln!(handle, "{record}")?;
+            }
+        }
+    }
+    handle.flush()?;
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(payload) = maybe_handle_build_fingerprint_flag("franken_test262_runner", &raw_args)
+    {
+        println!("{payload}");
+        return Ok(());
+    }
+    if raw_args.len() == 2 && raw_args[0] == "--extract-metadata-jsonl" {
+        return run_extract_metadata_jsonl(Path::new(&raw_args[1]));
+    }
     let args =
         parse_args().map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
 

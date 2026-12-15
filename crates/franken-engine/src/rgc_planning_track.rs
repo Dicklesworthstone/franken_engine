@@ -1238,11 +1238,7 @@ fn compute_bundle_hash(bundle: &PlanningTrackContractBundle) -> String {
 }
 
 fn repo_root_from_manifest_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .unwrap_or_else(|| Path::new("."))
-        .to_path_buf()
+    crate::workspace_locator::discover_workspace_root_or_cwd()
 }
 
 fn json_pretty_bytes<T: Serialize>(

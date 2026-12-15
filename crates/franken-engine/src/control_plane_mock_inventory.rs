@@ -3694,7 +3694,7 @@ fn relative_path_from(root: &Path, path: &Path) -> String {
 }
 
 fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+    crate::workspace_locator::discover_workspace_root_or_cwd()
 }
 
 fn shell_quote_argument(arg: &str) -> String {

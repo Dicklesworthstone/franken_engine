@@ -19782,9 +19782,31 @@ pub enum Test262AsyncCompletion {
     Duplicate,
 }
 
+/// Crate-private capability token authorizing isolated ES2020 `eval()` strictly
+/// inside the Test262 conformance harness (`bd-rc-2026-12-14-bridge-kbhh6.7`).
+///
+/// The private unit field and `pub(crate)` constructor guarantee at compile time
+/// that production execution paths (`frankenctl run`, `frankenctl agent-sandbox`,
+/// `ExecutionOrchestrator`, and all external crates) can never mint or grant
+/// `ConformanceEval`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ConformanceEvalToken {
+    _private: (),
+}
+
+impl ConformanceEvalToken {
+    #[must_use]
+    pub(crate) const fn mint_for_test262_harness() -> Self {
+        Self { _private: () }
+    }
+}
+
 pub struct InterpreterCore {
     config: InterpreterConfig,
     test262_async_completion: Option<Test262AsyncCompletion>,
+    conformance_eval: Option<ConformanceEvalToken>,
+    conformance_eval_depth: u8,
+    conformance_eval_seq: u64,
     hook: Option<Arc<dyn InterpreterHook>>,
     /// Precomputed capability-pruned hostcall dispatch metadata (E9.T4,
     /// bd-fqlfw.9.4). `None` = live classification on every call; installed
@@ -19978,6 +20000,9 @@ pub struct InterpreterCore {
     /// current execution.
     tier_i_instructions_executed: u64,
     tier_i_specialized_instructions_executed: u64,
+    /// M2-A per-IP Markov deopt hysteresis state (packed: high 5 bits = cooldown,
+    /// low 3 bits = consecutive bailout strikes; `0xFF` = quarantined for run).
+    fast_path_bailout_state: Vec<u8>,
     /// Witness events.
     witness_events: Vec<WitnessEvent>,
     /// Ordered timer callback commitment (count, SHA-256), sealed into one

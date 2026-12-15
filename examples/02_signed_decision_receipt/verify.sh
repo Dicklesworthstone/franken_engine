@@ -21,13 +21,30 @@ mkdir -p "${run_dir}"
 : >"${events_path}"
 printf './examples/02_signed_decision_receipt/verify.sh\n' >"${commands_path}"
 
-EXEC_MODE="rch"
-if command -v "$RCH_BIN" >/dev/null 2>&1; then
+PREBUILT_DECISION_BIN=""
+if [[ "${FRANKEN_DEMO_FORCE_REBUILD:-0}" != "1" ]]; then
+  if [[ -n "${FRANKEN_DECISION_DEMO_BIN:-}" ]]; then
+    if [[ ! -x "${FRANKEN_DECISION_DEMO_BIN}" ]]; then
+      echo "FRANKEN_DECISION_DEMO_BIN is not executable: ${FRANKEN_DECISION_DEMO_BIN}" >&2
+      exit 2
+    fi
+    PREBUILT_DECISION_BIN="${FRANKEN_DECISION_DEMO_BIN}"
+  elif [[ -x "${repo_root}/target/release/franken-decision-demo" && ! "${repo_root}/crates/franken-engine/src/bin/franken_decision_demo.rs" -nt "${repo_root}/target/release/franken-decision-demo" ]]; then
+    PREBUILT_DECISION_BIN="${repo_root}/target/release/franken-decision-demo"
+  elif [[ -x "${repo_root}/target/debug/franken-decision-demo" && ! "${repo_root}/crates/franken-engine/src/bin/franken_decision_demo.rs" -nt "${repo_root}/target/debug/franken-decision-demo" ]]; then
+    PREBUILT_DECISION_BIN="${repo_root}/target/debug/franken-decision-demo"
+  fi
+fi
+
+EXEC_MODE="prebuilt"
+if [[ -n "${PREBUILT_DECISION_BIN}" ]]; then
+  EXEC_MODE="prebuilt"
+elif command -v "$RCH_BIN" >/dev/null 2>&1; then
   EXEC_MODE="rch"
-elif [[ "${GITHUB_ACTIONS:-false}" == "true" || "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
+elif [[ "${FRANKEN_ENGINE_ALLOW_LOCAL_CARGO:-0}" == "1" ]]; then
   EXEC_MODE="local"
 else
-  echo "Required rch binary not found: $RCH_BIN (set FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1 or run under GITHUB_ACTIONS=true for local execution)" >&2
+  echo "Required prebuilt franken-decision-demo or rch binary not found: $RCH_BIN (build target/release/franken-decision-demo or set FRANKEN_ENGINE_ALLOW_LOCAL_CARGO=1)" >&2
   exit 2
 fi
 
@@ -43,7 +60,13 @@ run_decision_demo() {
   local receipt_output="$1"
   local stderr_output="$2"
 
-  if [[ "$EXEC_MODE" == "rch" ]]; then
+  if [[ "$EXEC_MODE" == "prebuilt" ]]; then
+    printf '%q\n' "${PREBUILT_DECISION_BIN}" >>"${commands_path}"
+    (
+      cd "${repo_root}"
+      "${PREBUILT_DECISION_BIN}"
+    ) >"${receipt_output}" 2>"${stderr_output}"
+  elif [[ "$EXEC_MODE" == "rch" ]]; then
     printf 'rch exec --require-remote -- env RUSTUP_TOOLCHAIN=%q CARGO_BUILD_JOBS=%q CARGO_TARGET_DIR=%q cargo run --bin franken-decision-demo\n' \
       "$RUSTUP_TOOLCHAIN" "$CARGO_BUILD_JOBS" "$CARGO_TARGET_DIR" >>"${commands_path}"
 

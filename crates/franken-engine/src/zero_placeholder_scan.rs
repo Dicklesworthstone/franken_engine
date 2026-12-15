@@ -303,9 +303,13 @@ pub struct SourcePlaceholderHit {
     pub pattern: String,
 }
 
+/// Diagnostic code emitted when non-test production source code references
+/// compile-time `CARGO_MANIFEST_DIR`, breaking relocated and RCH-built binaries.
+pub const PORTABILITY_MANIFEST_DIR_RULE_CODE: &str = "FE-PORTABILITY-0001";
+
 /// Live source-tree scanner that strips Rust comments, string literals, and trailing
-/// `#[cfg(test)] mod ...` blocks, returning any production `todo!()` or `unimplemented!()`
-/// macro invocations under `src_root`.
+/// `#[cfg(test)] mod ... {` blocks, returning any production `todo!()` or `unimplemented!()`
+/// macro invocations or `FE-PORTABILITY-0001` compile-time manifest-dir references under `src_root`.
 pub fn scan_production_source_placeholders(
     src_root: &Path,
 ) -> Result<Vec<SourcePlaceholderHit>, io::Error> {
@@ -333,8 +337,130 @@ pub fn scan_production_source_placeholders(
                 }
             }
         }
+        if !is_test_or_build_only_rel_path(&rel) {
+            let comment_stripped =
+                strip_comments_preserving_strings(truncate_at_cfg_test_mod(&source));
+            for (idx, line) in comment_stripped.lines().enumerate() {
+                if contains_compile_time_manifest_dir_macro(line) {
+                    hits.push(SourcePlaceholderHit {
+                        relative_path: rel.clone(),
+                        line: idx + 1,
+                        pattern: PORTABILITY_MANIFEST_DIR_RULE_CODE.to_string(),
+                    });
+                }
+            }
+        }
     }
     Ok(hits)
+}
+
+fn is_test_or_build_only_rel_path(rel: &str) -> bool {
+    rel.ends_with("inline_tests.rs")
+        || rel == "build.rs"
+        || rel.ends_with("/build.rs")
+        || rel.starts_with("tests/")
+        || rel.contains("/tests/")
+        || rel.starts_with("benches/")
+        || rel.contains("/benches/")
+}
+
+fn contains_compile_time_manifest_dir_macro(line: &str) -> bool {
+    for macro_name in ["env!", "option_env!"] {
+        let mut search_from = 0usize;
+        while let Some(pos) = line[search_from..].find(macro_name) {
+            let abs = search_from + pos;
+            let prev_ok = abs == 0
+                || !line[..abs]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_');
+            if prev_ok {
+                let rest = line[abs + macro_name.len()..].trim_start();
+                if let Some(after_open) = rest.strip_prefix('(') {
+                    let arg = after_open.trim_start();
+                    if arg.starts_with("\"CARGO_MANIFEST_DIR\"") {
+                        return true;
+                    }
+                }
+            }
+            search_from = abs + macro_name.len();
+        }
+    }
+    false
+}
+
+fn strip_comments_preserving_strings(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let mut out = String::with_capacity(source.len());
+    let mut i = 0usize;
+    let mut block_comment_depth = 0usize;
+    let mut in_line_comment = false;
+    let mut in_string = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_line_comment {
+            if b == b'\n' {
+                in_line_comment = false;
+                out.push('\n');
+            } else {
+                out.push(' ');
+            }
+            i += 1;
+            continue;
+        }
+        if block_comment_depth > 0 {
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                block_comment_depth += 1;
+                out.push_str("  ");
+                i += 2;
+            } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                block_comment_depth -= 1;
+                out.push_str("  ");
+                i += 2;
+            } else {
+                out.push(if b == b'\n' { '\n' } else { ' ' });
+                i += 1;
+            }
+            continue;
+        }
+        if in_string {
+            if b == b'\\' && i + 1 < bytes.len() {
+                out.push(b as char);
+                out.push(bytes[i + 1] as char);
+                i += 2;
+            } else if b == b'"' {
+                in_string = false;
+                out.push('"');
+                i += 1;
+            } else {
+                out.push(b as char);
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            in_line_comment = true;
+            out.push_str("  ");
+            i += 2;
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            block_comment_depth = 1;
+            out.push_str("  ");
+            i += 2;
+            continue;
+        }
+        if b == b'"' {
+            in_string = true;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        out.push(b as char);
+        i += 1;
+    }
+    out
 }
 
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), io::Error> {
@@ -448,12 +574,22 @@ fn truncate_at_cfg_test_mod(source: &str) -> &str {
     let mut offset = 0usize;
     for idx in 0..lines.len() {
         let trimmed = lines[idx].trim();
-        if trimmed == "#[cfg(test)]"
-            && lines
-                .get(idx + 1)
-                .is_some_and(|next| next.trim_start().starts_with("mod "))
-        {
-            return &source[..offset];
+        if trimmed == "#[cfg(test)]" {
+            let mut next_idx = idx + 1;
+            while let Some(next_line) = lines.get(next_idx) {
+                let next_trimmed = next_line.trim();
+                if next_trimmed.is_empty()
+                    || next_trimmed.starts_with("#[")
+                    || next_trimmed.starts_with("//")
+                {
+                    next_idx += 1;
+                    continue;
+                }
+                if next_trimmed.starts_with("mod ") && !next_trimmed.ends_with(';') {
+                    return &source[..offset];
+                }
+                break;
+            }
         }
         offset += lines[idx].len();
         if source[offset..].starts_with("\r\n") {
@@ -1287,7 +1423,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+    crate::workspace_locator::discover_workspace_root_or_cwd()
 }
 
 fn map_parser_status(status: ParserGapRemediationStatus) -> ZeroPlaceholderStatus {

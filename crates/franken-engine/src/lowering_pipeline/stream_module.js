@@ -501,60 +501,84 @@
   }
 
   // ---- buffer list ----
-  // Circular storage reuses consumed slots even when a live stream never
-  // empties. Both ends are amortized O(1); prepend never shifts the backlog.
-  // Growth is geometric and clear releases the backing after a full drain.
+  // Keep the first chunk directly on the list. Only a backlog needs the
+  // circular array, which then owns every chunk until the next full drain.
+  // Both ends are amortized O(1); prepend never shifts the backlog.
   function BufferList() {
     this.chunks = [];
+    this.single = undefined;
     this.index = 0;
     this.length = 0;
   }
-  function growBufferList(list) {
-    const old = list.chunks;
-    const capacity = old.length === 0 ? 8 : old.length * 2;
-    const chunks = new Array(capacity);
-    let index = list.index;
-    for (let i = 0; i < list.length; i++) {
-      chunks[i] = old[index];
-      index += 1;
-      if (index === old.length) index = 0;
+  function growBufferList(list, old) {
+    const chunks = new Array(old.length === 0 ? 8 : old.length * 2);
+    if (old.length === 0) {
+      chunks[0] = list.single;
+      list.single = undefined;
+    } else {
+      let index = list.index;
+      for (let i = 0; i < list.length; i++) {
+        chunks[i] = old[index];
+        index += 1;
+        if (index === old.length) index = 0;
+      }
     }
     list.chunks = chunks;
     list.index = 0;
+    return chunks;
   }
   BufferList.prototype.size = function () { return this.length; };
   BufferList.prototype.push = function (chunk) {
-    if (this.length === this.chunks.length) growBufferList(this);
-    let index = this.index + this.length;
-    if (index >= this.chunks.length) index -= this.chunks.length;
-    this.chunks[index] = chunk;
-    this.length += 1;
+    let chunks = this.chunks;
+    const length = this.length;
+    if (length >= chunks.length) {
+      if (length === 0) {
+        this.single = chunk;
+        this.length = 1;
+        return;
+      }
+      chunks = growBufferList(this, chunks);
+    }
+    let index = this.index + length;
+    if (index >= chunks.length) index -= chunks.length;
+    chunks[index] = chunk;
+    this.length = length + 1;
   };
   BufferList.prototype.unshift = function (chunk) {
-    if (this.length === this.chunks.length) growBufferList(this);
-    this.index = this.index === 0 ? this.chunks.length - 1 : this.index - 1;
-    this.chunks[this.index] = chunk;
+    if (this.length === 0) return this.push(chunk);
+    let chunks = this.chunks;
+    if (this.length >= chunks.length) chunks = growBufferList(this, chunks);
+    this.index = this.index === 0 ? chunks.length - 1 : this.index - 1;
+    chunks[this.index] = chunk;
     this.length += 1;
   };
   BufferList.prototype.first = function () {
-    return this.length === 0 ? undefined : this.chunks[this.index];
+    return this.chunks.length === 0 ? this.single : this.chunks[this.index];
   };
   BufferList.prototype.shift = function () {
-    if (this.length === 0) return undefined;
-    const chunk = this.chunks[this.index];
-    this.chunks[this.index] = null;
-    this.index += 1;
-    if (this.index === this.chunks.length) this.index = 0;
+    const chunks = this.chunks;
+    if (chunks.length === 0) {
+      const value = this.single;
+      this.single = undefined;
+      this.length = 0;
+      return value;
+    }
+    const index = this.index;
+    const chunk = chunks[index];
+    chunks[index] = null;
+    this.index = index + 1 === chunks.length ? 0 : index + 1;
     this.length -= 1;
     if (this.length === 0) this.clear();
     return chunk;
   };
   BufferList.prototype.clear = function () {
-    this.chunks = [];
+    if (this.chunks.length === 0) this.single = undefined;
+    else this.chunks = [];
     this.index = 0;
     this.length = 0;
   };
   BufferList.prototype.all = function () {
+    if (this.chunks.length === 0) return this.length === 0 ? [] : [this.single];
     const chunks = new Array(this.length);
     let index = this.index;
     for (let i = 0; i < this.length; i++) {
@@ -568,43 +592,38 @@
   BufferList.prototype.consume = function (n, hasStrings) {
     const first = this.first();
     if (n < first.length) {
-      this.chunks[this.index] = first.slice(n);
+      if (this.chunks.length === 0) this.single = first.slice(n);
+      else this.chunks[this.index] = first.slice(n);
       return first.slice(0, n);
     }
     if (n === first.length) return this.shift();
-    if (hasStrings) {
-      let out = '';
-      while (n > 0) {
-        const chunk = this.first();
-        if (n >= chunk.length) {
-          out += chunk;
-          n -= chunk.length;
-          this.shift();
-        } else {
-          out += chunk.slice(0, n);
-          this.chunks[this.index] = chunk.slice(n);
-          n = 0;
-        }
-      }
-      return out;
-    }
-    const parts = [];
-    let total = 0;
+    // A read spanning chunks necessarily uses the ring. Walk it once and
+    // leave the unread suffix in its original slot, including at wraparound.
+    const chunks = this.chunks;
+    let text = '';
+    const parts = hasStrings ? null : [];
+    const total = n;
+    let index = this.index;
     while (n > 0) {
-      const chunk = this.first();
-      if (n >= chunk.length) {
-        parts.push(chunk);
-        total += chunk.length;
-        n -= chunk.length;
-        this.shift();
-      } else {
-        parts.push(chunk.slice(0, n));
-        total += n;
-        this.chunks[this.index] = chunk.slice(n);
-        n = 0;
+      const chunk = chunks[index];
+      const length = chunk.length;
+      const piece = n < length ? chunk.slice(0, n) : chunk;
+      // Coerce a raw buffer prepended to a decoded stream in queue order.
+      if (hasStrings) text += piece;
+      else parts.push(piece);
+      if (n < length) {
+        chunks[index] = chunk.slice(n);
+        break;
       }
+      n -= length;
+      chunks[index] = null;
+      index++;
+      if (index === chunks.length) index = 0;
+      this.index = index;
+      this.length--;
     }
-    return Buffer.concat(parts, total);
+    if (this.length === 0) this.clear();
+    return hasStrings ? text : Buffer.concat(parts, total);
   };
 
   // ---- Readable ----
@@ -902,22 +921,16 @@
   };
   function fromList(n, state) {
     if (state.length === 0) return null;
-    let ret;
-    if (state.objectMode) {
-      ret = state.buffer.shift();
-    } else if (!n || n >= state.length) {
-      const chunks = state.buffer.all();
-      if (state.decoder) {
-        ret = chunks.join('');
-      } else if (chunks.length === 1) {
-        ret = chunks[0];
-      } else {
-        ret = Buffer.concat(chunks, state.length);
-      }
-      state.buffer.clear();
-    } else {
-      ret = state.buffer.consume(n, !!state.decoder);
+    const buffer = state.buffer;
+    if (n < state.length) return buffer.consume(n, !!state.decoder);
+    // unshift can prepend a raw Buffer to a decoded stream. In that case
+    // even a single chunk still needs the ordinary string conversion.
+    if (buffer.length === 1 && (!state.decoder || typeof buffer.first() === 'string')) {
+      return buffer.shift();
     }
+    const chunks = buffer.all();
+    const ret = state.decoder ? chunks.join('') : Buffer.concat(chunks, state.length);
+    buffer.clear();
     return ret;
   }
   function onEofChunk(stream, state) {

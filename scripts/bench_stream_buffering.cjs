@@ -41,6 +41,32 @@ async function drainEach(stream) {
   await tick();
   return sum;
 }
+async function drainObjects(stream) {
+  const r = new stream.Readable({ objectMode: true, read() {} });
+  let sum = 0;
+  for (let i = 0; i < 200000; i++) {
+    r.push(i);
+    sum += r.read();
+  }
+  assert.equal(r.readableLength, 0);
+  r.destroy();
+  await tick();
+  return sum;
+}
+async function fragmentedRead(stream, text) {
+  const r = new stream.Readable({ encoding: text ? 'utf8' : undefined, read() {} });
+  const fragment = text ? 'a\ud83d\ude00Z' : Buffer.from('abcd');
+  for (let i = 0; i < 16384; i++) r.push(fragment);
+  const prefix = r.read(65534);
+  const suffix = r.read();
+  assert.equal(text ? prefix : prefix.toString(), text
+    ? fragment.repeat(16383) + 'a\ud83d' : 'abcd'.repeat(16383) + 'ab');
+  assert.equal(text ? suffix : suffix.toString(), text ? '\ude00Z' : 'cd');
+  assert.equal(r.readableLength, 0);
+  r.destroy();
+  await tick();
+  return prefix.length + suffix.length;
+}
 async function steady(stream) {
   const r = new stream.Readable({ objectMode: true, highWaterMark: 16, read() {} });
   for (let i = 0; i < 64; i++) r.push(i);
@@ -126,6 +152,9 @@ const cases = [
   ['construct_1000', construction, 1000],
   ['single_item_1000', singleItem, 499500],
   ['drain_each_buffer_200000', drainEach, 400000],
+  ['drain_each_object_200000', drainObjects, 19999900000],
+  ['fragmented_text_16384', stream => fragmentedRead(stream, true), 65536],
+  ['fragmented_bytes_16384', stream => fragmentedRead(stream, false), 65536],
   ['steady_fifo_200000', steady, 19987104096],
   ['prepend_drain_65536', prepend, 2147450880],
   ['buffered_writes_65536', stream => writes(stream, false), 2147450880],

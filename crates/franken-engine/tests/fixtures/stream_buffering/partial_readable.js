@@ -1,4 +1,30 @@
 const stream = require('stream');
+// Split a single chunk, then promote the remaining view into a wrapped queue.
+// The prefix and suffix must still alias the input until coalesced.
+const one = new stream.Readable({ read() {} });
+const bytes = Buffer.from([1, 2, 3, 4]);
+one.push(bytes);
+const first = one.read(2);
+bytes[0] = 9;
+bytes[2] = 8;
+if (first[0] !== 9) throw new Error('partial read lost the shared view');
+one.unshift(Buffer.from([0]));
+one.push(Buffer.from([5, 6]));
+if (one.read(4).toString('hex') !== '00080405' || one.read()[0] !== 6) {
+  throw new Error('wrapped read lost the updated suffix');
+}
+one.push(bytes);
+if (one.read() !== bytes || one.readableLength !== 0) throw new Error('single chunk identity');
+one.destroy();
+
+const decoded = new stream.Readable({ encoding: 'latin1', read() {} });
+decoded.unshift(Buffer.from([0xc2, 0xa3]));
+if (decoded.read() !== '\u00a3') throw new Error('raw prepend on decoded stream');
+decoded.unshift(Buffer.from([0xc2, 0xa3]));
+decoded.push('xy');
+if (decoded.read(3) !== '\u00a3x' || decoded.read() !== 'y') throw new Error('mixed partial read');
+decoded.destroy();
+
 const r = new stream.Readable({ encoding: 'utf8', read() {} });
 let reference = '';
 let checksum = 0;

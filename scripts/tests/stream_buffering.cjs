@@ -116,6 +116,45 @@ function queueOf(stream) {
   return new stream.Readable({ objectMode: true, read() {} })._readableState.buffer;
 }
 function checkQueue(stream) {
+  // A reader keeping up with its producer should never grow a ring,
+  // allocate a snapshot per read, or retain the last chunk after draining.
+  for (const mode of ['object', 'text', 'bytes']) {
+    const r = new stream.Readable({ objectMode: mode === 'object',
+      encoding: mode === 'text' ? 'utf8' : undefined, read() {} });
+    const q = r.readableBuffer;
+    const backing = q.chunks;
+    let snapshots = 0;
+    const all = q.all;
+    q.all = function () { snapshots++; return all.call(this); };
+    for (let i = 0; i < 128; i++) {
+      const value = mode === 'object' ? (i % 3 ? { i } : undefined)
+        : mode === 'text' ? 'ab' : Buffer.from([i, 42]);
+      if (i % 2) r.push(value);
+      else r.unshift(value);
+      assert.equal(q.size(), 1);
+      assert.equal(q.first(), value);
+      assert.equal(r.read(), value);
+      assert.equal(q.size(), 0);
+      assert.equal(q.first(), undefined);
+      assert.equal(q.chunks, backing, 'a one-chunk drain replaced its backing');
+      assert.deepEqual(q.chunks, []);
+      if (value !== undefined) assert(!Object.values(q).includes(value));
+    }
+    assert.equal(snapshots, 0, 'unnecessary single-chunk snapshots');
+    r.destroy();
+  }
+  // A read can end halfway through the second chunk, even when the
+  // remaining request happens to equal the number of buffered chunks.
+  const decoded = new stream.Readable({ read() {} });
+  decoded.push(Buffer.from('A'));
+  decoded.setEncoding('utf8');
+  decoded.push('x\ud83d\ude04y');
+  assert.equal(decoded.read(3), 'Ax\ud83d');
+  assert.equal(decoded.readableLength, 2);
+  assert.equal(decoded.read(), '\ude04y');
+  assert.equal(decoded.readableLength, 0);
+  decoded.destroy();
+
   let operations = 0;
   for (let seed = 1; seed <= 8; seed++) {
     const q = queueOf(stream);

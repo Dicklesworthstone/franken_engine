@@ -1,0 +1,308 @@
+"""Exercise the release CLI with real files, Node and Bun. Retain reports for replay.
+
+Run after the DSR release build with python3 -m unittest scripts.tests.test_release_cli.
+"""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[2]
+SETTLEMENT = """const parcels = [
+  {route: 'coast', boxes: 7, cents: 245, cancelled: false},
+  {route: 'ridge', boxes: 3, cents: 130, cancelled: true},
+  {route: 'city', boxes: 12, cents: 165, cancelled: false}
+];
+const active = parcels.filter(parcel => !parcel.cancelled);
+const total = active.reduce((sum, parcel) => sum + parcel.boxes * parcel.cents, 0);
+console.log(active.map(parcel => parcel.route).join(',') + ':' + total);
+"""
+
+
+def digest(text):
+    return "sha256:" + hashlib.sha256(text.encode()).hexdigest()
+
+
+class ReleaseCLI(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        release = ROOT / os.environ.get("CARGO_TARGET_DIR", "target") / "release/frankenctl"
+        cls.binary = Path(os.environ.get("FRANKENCTL_BIN") or release).resolve(strict=True)
+        cls.work = Path(tempfile.mkdtemp(prefix="frankenctl-release-"))
+        print(f"Release CLI reports in {cls.work}", flush=True)
+
+    def setUp(self):
+        self.cwd = self.work / self._testMethodName
+        self.cwd.mkdir()
+
+    def write(self, name, data):
+        with (self.cwd / name).open("x", encoding="utf-8") as out:
+            out.write(data if isinstance(data, str) else json.dumps(data))
+
+    def read(self, name):
+        return json.loads((self.cwd / name).read_bytes())
+
+    def invoke(self, *args, status=0, error=None):
+        proc = subprocess.run(
+            [self.binary, *args], cwd=self.cwd, capture_output=True, text=True,
+            env={"PATH": os.environ["PATH"], "HOME": str(self.cwd), "TMPDIR": str(self.cwd)},
+            timeout=45,
+        )
+        self.assertEqual(proc.returncode, status, f"{args} in {self.cwd}\n{proc.stderr}\n{proc.stdout[-800:]}")
+        if error is not None:
+            self.assertIn(error, proc.stderr)
+        return proc.stdout
+
+    def execute(self, name="settlement.js", source=SETTLEMENT, *args, goal="script", **expected):
+        self.write(name, source)
+        report = name + ".json"
+        stdout = self.invoke("run", "--goal", goal, "--extension-id", "warehouse-closing",
+                             "--input", name, "--out", report, *args, **expected)
+        result = self.read(report)
+        self.assertEqual(result, json.loads(stdout))
+        return result
+
+    def check_output(self, report, message):
+        self.assertEqual(report["containment_action"], "allow")
+        self.assertEqual(report["dropped_console_entries"], 0)
+        self.assertEqual([(e["level"], e["message"]) for e in report["console_output"]], [("Log", message)])
+
+    def test_javascript_batch(self):
+        report = self.execute()
+        self.check_output(report, "coast,city:3695")
+        self.assertEqual(report["replay_input"]["source"], SETTLEMENT)
+        self.assertEqual(report["source_ingestion"]["original_source_hash"], digest(SETTLEMENT))
+        self.write("unfinished.js", SETTLEMENT + "const returns = [;")
+        self.invoke("run", "--input", "unfinished.js", "--out", "invalid.json",
+                    "--extension-id", "warehouse-closing", status=2, error="parse:")
+        self.assertFalse((self.cwd / "invalid.json").exists())
+
+    def test_compile_binding(self):
+        self.write("settlement.js", SETTLEMENT)
+        self.invoke("compile", "--input", "settlement.js", "--goal", "script", "--out", "compiled.json")
+        artifact = self.read("compiled.json")
+        self.assertEqual(artifact["source_ingestion"]["original_source_hash"], digest(SETTLEMENT))
+        verify = ("verify", "compile-artifact", "--input")
+        receipt = json.loads(self.invoke(*verify, "compiled.json"))
+        self.assertTrue(receipt["passed"])
+        self.assertEqual(receipt["errors"], [])
+        artifact["hashes"]["parse_event_ir"] = artifact["hashes"]["ir3"]
+        self.write("misbound.json", artifact)
+        denial = json.loads(self.invoke(*verify, "misbound.json", status=25))
+        self.assertFalse(denial["passed"])
+        self.assertIn("parse_event_ir hash mismatch", " ".join(denial["errors"]))
+
+    def test_strict_reexecution(self):
+        original = self.execute()
+        revised = self.execute("revised.js", SETTLEMENT.replace("245", "250"))
+        self.check_output(original, "coast,city:3695")
+        self.check_output(revised, "coast,city:3730")
+        replay = ("replay", "run", "--mode", "strict", "--trace")
+        self.invoke(*replay, "settlement.js.json", "--out", "strict.json")
+        report = self.read("strict.json")
+        self.assertEqual(report["replay_kind"], "reexecution")
+        self.assertEqual(report["session_id"], original["trace_id"])
+        self.assertEqual(report["divergence_count"], 0)
+        for key in ("complete", "ir3_hash_match", "unsigned_execution_content_match",
+                    "randomness_transcript_match", "decisions_match"):
+            self.assertIs(report[key], True, key)
+        original["replay_input"]["source"] = revised["replay_input"]["source"]
+        self.write("spliced.json", original)
+        self.invoke(*replay, "spliced.json", status=2, error="strict re-execution divergence")
+
+    def test_budget_exhaustion(self):
+        complete = self.execute("full.js", SETTLEMENT, "--instruction-budget", "10000")
+        self.check_output(complete, "coast,city:3695")
+        self.assertGreater(complete["instructions_executed"], 10)
+        limited = self.execute("limited.js", SETTLEMENT, "--instruction-budget", "10",
+                               status=2, error="instruction budget exhausted")
+        self.assertEqual(limited["classification"], "execution_failed")
+        self.assertIn("instruction budget exhausted: 10/10", limited["error"])
+        self.assertNotIn("execution_value", limited)
+
+    def test_dispatch_authority(self):
+        self.write("dispatch.csv", "coast,7,245\ncity,12,165\n")
+        self.write("dispatch.js", "const fs=require('fs');console.log(fs.readFileSync('dispatch.csv','utf8'));")
+        self.write("grants.json", dict(
+            schema_version="franken-engine.agent-sandbox-manifest.v1", agent_id="courier",
+            host_io_root=str(self.cwd), trust_level="trusted",
+            tool_grants=[dict(tool_name="runtime", capability_tag="builtin"),
+                         dict(tool_name="reader", capability_tag="fs_read")],
+        ))
+        self.write("contract.json", dict(
+            schema_version="franken-engine.data-contract.v1", contract_id="warehouse-closing",
+            extension_id="courier", allowed_purposes=["runtime_execution"],
+            input_bindings=[dict(binding_id="dispatch-script", object_ref="object://dispatch",
+                                 path="dispatch.js", label="Public", owner="shipping", role="run_input",
+                                 allowed_purposes=["runtime_execution"])],
+            allowed_capabilities=["VmDispatch", "HeapAllocate", "FsRead", "Console", "Builtin"],
+            allowed_sinks=[dict(sink_id="dispatch-log", clearance="AuditedSink",
+                                location="ledger://dispatch", allowed_labels=["Public"])],
+            requested_output_claims=[dict(claim_type="capability_not_used",
+                                          claim_id="no-writes", capability="FsWrite")],
+        ))
+        sandbox = ("agent-sandbox", "--manifest", "grants.json", "--input")
+        read = (*sandbox, "dispatch.js", "--data-contract", "contract.json", "--purpose")
+        self.invoke(*read, "runtime_execution", "--out", "allowed.json")
+        allowed = self.read("allowed.json")
+        self.check_output(allowed["replay"], "coast,7,245\ncity,12,165\n")
+        self.assertEqual(allowed["report"]["host_effects"], 1)
+        self.assertEqual(allowed["data_contract"]["purpose"], "runtime_execution")
+        self.assertEqual(allowed["data_contract"]["run_input_path"], "dispatch.js")
+        self.invoke(*read, "marketing", status=2, error="does not allow purpose `marketing`")
+        self.write("update.js", "require('fs').writeFileSync('receipts.csv','delivered');")
+        self.invoke(*sandbox, "update.js", "--out", "denied.json", status=2, error="capability denied: fs:write")
+        self.assertEqual(self.read("denied.json")["classification"], "capability_denied")
+        self.assertFalse((self.cwd / "receipts.csv").exists())
+
+    def test_typed_records(self):
+        source = ("interface Parcel { route: string; boxes: number; cents: number; cancelled: boolean; }\n"
+                  + SETTLEMENT.replace("parcels =", "parcels: Parcel[] =").replace("total =", "total: number ="))
+        report = self.execute("settlement.ts", source)
+        self.check_output(report, "coast,city:3695")
+        ingestion = report["source_ingestion"]
+        self.assertEqual(ingestion["source_language"], "typescript")
+        self.assertTrue(ingestion["normalization_applied"])
+        self.assertEqual(ingestion["original_source_hash"], digest(source))
+        self.assertNotEqual(ingestion["normalized_source_hash"], digest(source))
+        self.write("invalid.ts", source + "const overdue: number = ;")
+        self.invoke("run", "--input", "invalid.ts", "--extension-id", "warehouse-closing",
+                    status=2, error="parse:")
+
+    def test_stream_pipeline(self):
+        source = """const {Readable, Transform, Writable, pipeline} = require('node:stream');
+const parcels = [];
+const normalize = new Transform({
+  objectMode: true,
+  transform(row, encoding, done) {
+    if (!row.boxes) return done(new Error('missing quantity: ' + row.route));
+    done(null, row.route + '=' + row.boxes);
+  }
+});
+const sink = new Writable({
+  objectMode: true, highWaterMark: 1,
+  write(chunk, encoding, done) {
+    process.nextTick(() => { parcels.push(chunk); done(); });
+  }
+});
+pipeline(Readable.from([{route:'coast', boxes:7},{route:'city', boxes:12}]), normalize, sink,
+  error => console.log(error ? error.message : parcels.join(';')));
+"""
+        self.check_output(self.execute("routes.cjs", source, goal="commonjs"), "coast=7;city=12")
+        broken = source.replace("boxes:12", "boxes:0")
+        self.check_output(self.execute("incomplete.cjs", broken, goal="commonjs"), "missing quantity: city")
+
+    def test_explanation_links(self):
+        run = self.execute("settlement.js", SETTLEMENT, "--explain", "--explain-out", "index.json")
+        self.invoke("explain", "index.json", "--emit-bundle", "views")
+        index = self.read("index.json")
+        self.assertEqual(self.read("views/explain.json"), index)
+        decision = index["artifacts"]["action-decision"]
+        self.assertEqual(decision["stable_ref"]["key"], run["decision_id"])
+        self.assertEqual(decision["metadata"]["chosen_action"], run["containment_action"])
+        lock = self.read("views/repro.lock")
+        self.assertEqual(lock["run_id"], run["trace_id"])
+        hashes = {item["artifact_id"]: item["content_hash"] for item in lock["artifacts"]}
+        self.assertEqual(hashes, {name: "content:" + bytes(item["content_hash"]).hex()
+                                  for name, item in index["artifacts"].items()})
+        narrative = (self.cwd / "views/explain.md").read_text()
+        self.assertIn(lock["bundle_content_hash"], narrative)
+        self.assertIn("chose **allow**", narrative)
+        del decision["content_hash"]
+        self.write("damaged.json", index)
+        self.invoke("explain", "damaged.json", "--emit-bundle", "damaged",
+                    status=2, error="missing field `content_hash`")
+        self.assertFalse((self.cwd / "damaged/repro.lock").exists())
+
+    def test_jsx_module(self):
+        source = ('export function Shipment({route, boxes}) { return <article data-route={route}>'
+                  '<b>{route}</b><span>{boxes + " boxes"}</span></article>; }\n')
+        self.write("Shipment.jsx", source)
+        compile_jsx = ("react", "compile", "--source-form", "jsx", "--runtime", "automatic",
+                       "--mode", "production", "--sourcemap", "--input")
+        self.invoke(*compile_jsx, "Shipment.jsx", "--out", "module.json")
+        report = self.read("module.json")
+        self.assertFalse(report["blocked"])
+        code = report["compilation"]["generated_code"]
+        self.assertIn("react/jsx-runtime", code)
+        self.assertIn("export function Shipment", code)
+        self.assertIn('boxes + " boxes"', code)
+        self.assertNotIn("<article", code)
+        mapping = json.loads(report["compilation"]["source_map"])
+        self.assertEqual(mapping["version"], 3)
+        self.assertEqual(mapping["sources"], ["Shipment.jsx"])
+        self.assertEqual(mapping["sourcesContent"], [source])
+        self.write("unclosed.jsx", source.replace("</article>", "</section>"))
+        self.invoke(*compile_jsx, "unclosed.jsx", status=2, error="UnmatchedClosingTag")
+
+    def test_live_performance_comparison(self):
+        self.write("settlement.js", SETTLEMENT)
+        self.write("runtime.js", 'console.log(typeof Bun === "undefined" ? "standard" : "alternate");')
+        self.write("cases.json", {"cases": [
+            dict(benchmark_id="closing", program_path="settlement.js"),
+            dict(benchmark_id="runtime", program_path="runtime.js"),
+        ]})
+        # Check the measured outputs and the exclusion, never a noisy speed threshold.
+        summary = json.loads(self.invoke("differential-oracle", "perf", "--manifest", "cases.json",
+                                         "--out", "perf.json", "--warmup", "1", "--samples", "5",
+                                         "--case-timeout-ms", "7000"))
+        cases = {case["case_id"]: case for case in self.read("perf.json")["cases"]}
+        self.assertEqual(set(cases), {"closing", "runtime"})
+        for case in cases.values():
+            for name in ("engine", "node", "bun"):
+                lane = case[name]
+                self.assertEqual(lane["status"], "measured", lane)
+                self.assertTrue(lane["observations_complete"])
+                self.assertEqual(len(lane["measured_ns"]), 5)
+                self.assertTrue(all(ns > 0 for ns in lane["measured_ns"]))
+                self.assertEqual(len(lane["measured_observation_sha256"]), 5)
+        matched = cases["closing"]
+        self.assertTrue(matched["behavior_equivalent"])
+        self.assertTrue(matched["measured_lifecycle_equivalent"])
+        for name in ("node", "bun"):
+            self.assertEqual(matched["engine"]["measured_observation_sha256"],
+                             matched[name]["measured_observation_sha256"])
+        mismatch = cases["runtime"]
+        self.assertNotEqual(mismatch["node"]["measured_observation_sha256"],
+                            mismatch["bun"]["measured_observation_sha256"])
+        self.assertFalse(mismatch["behavior_equivalent"])
+        self.assertFalse(mismatch["admitted"])
+        self.assertNotIn("runtime", summary["admitted_case_ids"])
+
+    def test_lockstep_parser(self):
+        # Run the release helper in a private workspace with the shipped runtime
+        # specs and adapters. Supply both goals in the catalog the CLI reads.
+        fixtures = Path("crates/franken-engine/tests/fixtures")
+        (self.cwd / fixtures).mkdir(parents=True)
+        (self.cwd / "scripts").mkdir()
+        for path in (fixtures / "lockstep_runtimes.toml", fixtures / "lockstep_canon_rules.toml",
+                     "scripts/lockstep_runtime_adapter_node.mjs", "scripts/lockstep_runtime_adapter_bun.mjs"):
+            shutil.copyfile(ROOT / path, self.cwd / path)
+        sources = {"script": SETTLEMENT, "module": SETTLEMENT + "export { active, total };\n"}
+        self.write(fixtures / "parser_phase0_semantic_fixtures.json", dict(
+            schema_version="franken-engine.parser-phase0.semantic-fixtures.v1", parser_mode="scalar_reference",
+            fixtures=[dict(id=goal, family_id="statement.expression", goal=goal,
+                           source=source, expected_hash=digest(source)) for goal, source in sources.items()],
+        ))
+        self.invoke("test", "lockstep", "--out", "comparison.json")
+        comparison = self.read("comparison.json")
+        self.assertEqual(comparison["summary"]["equivalent_fixtures"], len(sources))
+        self.assertCountEqual([row["fixture_id"] for row in comparison["fixture_results"]], sources)
+        for row in comparison["fixture_results"]:
+            source_hash = digest(sources[row["fixture_id"]])
+            self.assertEqual(row["source_hash"], source_hash)
+            self.assertTrue(row["equivalent_across_engines"])
+            self.assertCountEqual([r["engine_id"] for r in row["engine_results"]],
+                                  ["franken_canonical", "node", "bun"])
+            for engine in row["engine_results"]:
+                for run in ("first_run", "second_run"):
+                    observation = engine[run]
+                    self.assertEqual(observation["parse_verdict"], "ok", (row["goal"], engine["engine_id"]))
+                    if engine["engine_id"] in ("node", "bun"):
+                        self.assertEqual(observation["value"], source_hash, (row["goal"], engine["engine_id"]))

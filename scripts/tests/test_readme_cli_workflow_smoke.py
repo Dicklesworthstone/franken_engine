@@ -26,7 +26,8 @@ EXPECTED_STEPS = [
 class ReadmeWorkflowSmoke(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.binary = Path(os.environ["FRANKENCTL_BIN"]).resolve()
+        release = ROOT / os.environ.get("CARGO_TARGET_DIR", "target") / "release/frankenctl"
+        cls.binary = Path(os.environ.get("FRANKENCTL_BIN") or release).resolve()
         if not cls.binary.is_file() or not os.access(cls.binary, os.X_OK):
             raise RuntimeError(f"FRANKENCTL_BIN is not executable: {cls.binary}")
         parent = ROOT / "artifacts/readme_cli_workflow_smoke_tests"
@@ -65,8 +66,7 @@ class ReadmeWorkflowSmoke(unittest.TestCase):
         # Only the wrapper's clock process is faulted; proof tooling still uses
         # the real interpreter, and the runtime binary is never substituted.
         return ("python3", "import os, sys\n"
-                "if len(sys.argv) > 2 and sys.argv[1] == '-c' and "
-                "'time.monotonic_ns' in sys.argv[2]:\n" + action +
+                "if '-c' in sys.argv and 'time.monotonic_ns' in sys.argv[-1]:\n" + action +
                 f"os.execv({sys.executable!r}, [{sys.executable!r}] + sys.argv[1:])\n")
 
     def test_complete_real_workflow_and_corrupt_artifact(self):
@@ -83,6 +83,10 @@ class ReadmeWorkflowSmoke(unittest.TestCase):
                 events = [json.loads(line) for line in (run / "events.jsonl").read_text().splitlines()]
                 self.assertEqual([event["step_name"] for event in events], EXPECTED_STEPS)
                 self.assertEqual(manifest["steps"], events)
+                self.assertEqual(events[3]["args"], [
+                    "compile", "--input", "./demo.js", "--out", "./artifacts/demo.compile.json", "--goal", "script"
+                ])
+                self.assertEqual(ROOT / events[3]["artifact_path"], run / "workspace/artifacts/demo.compile.json")
                 self.assertIsInstance(events[-1]["readme_line"], int)
                 self.assertEqual(events[-1]["readme_section"], "README.md#navigating-a-trace-with-the-replay-debugger")
                 self.assertEqual(events[-2]["readme_section"], "README.md#quick-start")

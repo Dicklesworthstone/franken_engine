@@ -1,0 +1,116 @@
+{
+ "out": "/data/tmp/fe-suite-PlumHare.MUpvtubA/trial-one-results",
+ "runs": 3,
+ "breaks": [
+  {
+   "id": "module-as-script",
+   "file": "scripts/lockstep_runtime_adapter_node.mjs",
+   "claim": "A module export must be parsed using the requested module goal.",
+   "tripwire": true,
+   "tripwire_at_top_level": false,
+   "void": false,
+   "tests": {
+    "test_lockstep_parser": {
+     "reading": "NOTICED",
+     "failed": 3,
+     "runs": 3,
+     "reached": true,
+     "message": "E AssertionError: 2 != 0 : ('test', 'lockstep', '--out', 'comparison.json') in /data/tmp/fe-suite-PlumHare.MUpvtubA/frankenctl-release-ip5ku"
+    }
+   },
+   "suite": {
+    "report": true,
+    "noticed": [
+     "scripts.tests.test_release_cli.ReleaseCLI::test_lockstep_parser"
+    ],
+    "gone": [],
+    "reached": true,
+    "real": [
+     "scripts.tests.test_release_cli.ReleaseCLI::test_lockstep_parser"
+    ]
+   },
+   "left_behind": null,
+   "withdrawn": []
+  },
+  {
+   "id": "digest-trims-newline",
+   "file": "scripts/lockstep_runtime_adapter_node.mjs",
+   "claim": "The adapter must fingerprint the entire source, including its terminating newline.",
+   "tripwire": true,
+   "tripwire_at_top_level": false,
+   "void": false,
+   "tests": {
+    "test_lockstep_parser": {
+     "reading": "NOTICED",
+     "failed": 3,
+     "runs": 3,
+     "reached": true,
+     "message": "E AssertionError: 2 != 0 : ('test', 'lockstep', '--out', 'comparison.json') in /data/tmp/fe-suite-PlumHare.MUpvtubA/frankenctl-release-by1r2"
+    }
+   },
+   "suite": {
+    "report": true,
+    "noticed": [
+     "scripts.tests.test_release_cli.ReleaseCLI::test_lockstep_parser"
+    ],
+    "gone": [],
+    "reached": true,
+    "real": [
+     "scripts.tests.test_release_cli.ReleaseCLI::test_lockstep_parser"
+    ]
+   },
+   "left_behind": null,
+   "withdrawn": []
+  }
+ ],
+ "baseline": {
+  "test_lockstep_parser": {
+   "status": "ok",
+   "failed": 0,
+   "runs": 3
+  },
+  "suite": {
+   "pass": 11,
+   "fail": 0,
+   "skip": 0,
+   "passed_both_runs": 11,
+   "left_out": [],
+   "match_real": 11
+  }
+ },
+ "final": {
+  "named_not_passing": {},
+  "suite_not_passing": []
+ },
+ "restored": true,
+ "left_behind_listed": null,
+ "reading": {
+  "unguarded_breaks": [],
+  "breaks_no_test_ran": [],
+  "breaks_unsettled": [],
+  "breaks_no_test_failed": [],
+  "test_lockstep_parser": {
+   "tags": [],
+   "noticed": [
+    "module-as-script",
+    "digest-trims-newline"
+   ],
+   "noticed_sometimes": [],
+   "failed_without_running_it": [],
+   "invalid": [],
+   "ran_and_missed": [],
+   "reach_unknown": [],
+   "never_ran": [],
+   "alone_on": [],
+   "a_real_test_also_failed_on": [],
+   "only_other_tests_failed_on": [],
+   "covered_by": {}
+  },
+  "suite_sole_detectors": {
+   "scripts.tests.test_release_cli.ReleaseCLI::test_lockstep_parser": [
+    "module-as-script",
+    "digest-trims-newline"
+   ]
+  }
+ }
+}

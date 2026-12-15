@@ -1,0 +1,114 @@
+{
+  "purpose": "FrankenEngine runs JavaScript and TypeScript for developers and extension hosts with bounded execution, explicit permissions and independently inspectable results.",
+  "scope": "Release CLI checks in scripts/dsr/franken_engine.yaml. Use purpose_gate.py with a fresh report. A passing example alone does not establish fault detection.",
+  "maintenance": "The release smoke previously ran a debug binary. Recheck the CLI entry points and effects when commands change. Retire the map and fault report when the release suite stops using this selection.",
+  "sources": [
+    "README.md, Quick Start, Lifecycle of a frankenctl run, Security Model and Deterministic Replay",
+    "docs/plans/PLAN_TO_CREATE_FRANKEN_ENGINE.md",
+    "frankenctl help and release command walkthrough, 2026-12-15",
+    "README.md, cross-runtime syntax comparison and installed operator commands",
+    "Owner review requested, unconfirmed"
+  ],
+  "flows": [
+    {
+      "id": "F1", "priority": "critical", "name": "Execute a JavaScript workload",
+      "door": "frankenctl run --goal script", "real_inputs": "A program processing a batch of records with branches and callbacks",
+      "effects": "Read the computed output and completion status from the run report. Invalid source must fail.",
+      "tests": [
+        {"id": "scripts/tests/test_release_cli.py::ReleaseCLI::test_javascript_batch", "read_on": "2026-12-15"}
+      ]
+    },
+    {
+      "id": "F2", "priority": "critical", "name": "Compile and verify a source artifact",
+      "door": "frankenctl compile and verify compile-artifact", "real_inputs": "An application source file and its emitted versioned artifact",
+      "effects": "Verify the artifact in a separate process and reject an altered binding.",
+      "tests": [
+        {"id": "scripts/tests/test_release_cli.py::ReleaseCLI::test_compile_binding", "read_on": "2026-12-15"},
+        {"id": "scripts/tests/test_readme_cli_workflow_smoke.py::ReadmeWorkflowSmoke::test_complete_real_workflow_and_corrupt_artifact", "read_on": "2026-12-15"}
+      ]
+    },
+    {
+      "id": "F3", "priority": "critical", "name": "Replay a recorded execution",
+      "door": "frankenctl replay run --mode strict", "real_inputs": "The stored report from an actual execution and a divergent run",
+      "effects": "Read back deterministic agreement on the original and a mismatch on changed execution.",
+      "tests": [
+        {"id": "scripts/tests/test_release_cli.py::ReleaseCLI::test_strict_reexecution", "read_on": "2026-12-15"}
+      ]
+    },
+    {
+      "id": "F4", "priority": "critical", "name": "Bound execution of an extension",
+      "door": "frankenctl run --instruction-budget", "real_inputs": "The same batch computation under adequate and inadequate budgets",
+      "effects": "Confirm the normal output and a bounded failure without a successful result on exhaustion.",
+      "tests": [
+        {"id": "scripts/tests/test_release_cli.py::ReleaseCLI::test_budget_exhaustion", "read_on": "2026-12-15"}
+      ]
+    },
+    {
+      "id": "F5", "priority": "critical", "name": "Enforce extension authority and information flow",
+      "door": "frankenctl agent-sandbox", "real_inputs": "An extension manifest, its tool requests and a data contract",
+      "effects": "A permitted operation completes. A restricted operation is refused without producing the forbidden effect.",
+      "tests": [
+        {"id": "scripts/tests/test_release_cli.py::ReleaseCLI::test_dispatch_authority", "read_on": "2026-12-15"}
+      ],
+      "gap": "This checks file grants and purpose binding. It does not certify non-use or prove all label propagation."
+    },
+    {
+      "id": "F6", "priority": "important", "name": "Execute typed source",
+      "door": "frankenctl run with a TypeScript input", "real_inputs": "Typed records, declarations and runtime expressions",
+      "effects": "Read the computed result and normalization evidence. Reject invalid syntax.",
+      "tests": [
+        {"id": "scripts/tests/test_release_cli.py::ReleaseCLI::test_typed_records", "read_on": "2026-12-15"}
+      ]
+    },
+    {
+      "id": "F7", "priority": "important", "name": "Load Node modules and process a stream",
+      "door": "frankenctl run --goal commonjs", "real_inputs": "A CommonJS program using stream transforms and a backpressured sink",
+      "effects": "Observe the ordered output, completion and propagation of a failed transform.",
+      "tests": [
+        {"id": "scripts/tests/test_release_cli.py::ReleaseCLI::test_stream_pipeline", "read_on": "2026-12-15"}
+      ]
+    },
+    {
+      "id": "F8", "priority": "important", "name": "Inspect and validate execution evidence",
+      "door": "frankenctl run --explain-out and explain", "real_inputs": "An explanation bundle emitted for a completed run",
+      "effects": "Read the explanation and its binding to the original decision and detect damaged evidence.",
+      "tests": [
+        {"id": "scripts/tests/test_release_cli.py::ReleaseCLI::test_explanation_links", "read_on": "2026-12-15"}
+      ],
+      "gap": "Checks links, artifact hashes and malformed input. The explain command projects a supplied index and does not authenticate it."
+    },
+    {
+      "id": "F9", "priority": "important", "name": "Compile a React application",
+      "door": "frankenctl react compile", "real_inputs": "A JSX component with data-dependent rendering",
+      "effects": "Inspect the emitted component output and require diagnostics for malformed source.",
+      "tests": [
+        {"id": "scripts/tests/test_release_cli.py::ReleaseCLI::test_jsx_module", "read_on": "2026-12-15"}
+      ]
+    },
+    {
+      "id": "F10", "priority": "important", "name": "Compare engine behavior and performance with an incumbent",
+      "door": "frankenctl differential-oracle perf", "real_inputs": "A workload manifest with runnable programs and a live incumbent",
+      "effects": "Read matching workload outputs, paired measurements and refusal to count mismatched results.",
+      "tests": [
+        {"id": "scripts/tests/test_release_cli.py::ReleaseCLI::test_live_performance_comparison", "read_on": "2026-12-15"}
+      ]
+    },
+    {
+      "id": "F11", "priority": "important", "name": "Compare parser results with Node and Bun",
+      "door": "frankenctl test lockstep", "real_inputs": "Script and module sources in the public parser fixture catalog with the shipped compile-only adapters",
+      "effects": "Read both observations for every engine and verify their syntax verdicts and the reported agreement.",
+      "tests": [
+        {
+          "id": "scripts/tests/test_release_cli.py::ReleaseCLI::test_lockstep_parser",
+          "read_on": "2026-12-15",
+          "proof": {
+            "breaks": ["module-as-script", "digest-trims-newline"],
+            "caught": ["module-as-script", "digest-trims-newline"],
+            "report": "suite-sabotage.json",
+            "name": "test_lockstep_parser"
+          }
+        }
+      ]
+    }
+  ]
+}

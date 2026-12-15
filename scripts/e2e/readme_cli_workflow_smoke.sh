@@ -35,7 +35,8 @@ require_tool() {
 
 monotonic_milliseconds() {
   local value
-  if ! value="$(python3 -c 'import time; print(time.monotonic_ns() // 1000000)')"; then
+  # This runs twice per command. The built-in clock needs no site packages.
+  if ! value="$(python3 -I -S -c 'import time; print(time.monotonic_ns() // 1000000)')"; then
     echo "README workflow smoke could not read the monotonic clock" >&2
     return 1
   fi
@@ -69,11 +70,7 @@ sha256_text() {
 }
 
 json_args() {
-  if [[ "$#" -eq 0 ]]; then
-    printf '[]'
-  else
-    printf '%s\n' "$@" | jq -R . | jq -s .
-  fi
+  jq -nc --args '$ARGS.positional' -- "$@"
 }
 
 readme_line_for() {
@@ -84,7 +81,6 @@ readme_line_for() {
   fi
   # Normalize the needle's internal whitespace to single spaces so the contract
   # match is independent of how the README formats the command.
-  needle="$(printf '%s' "$needle" | tr -s '[:space:]' ' ')"
   # Normalize the README the same way before searching: join trailing-backslash
   # continuation lines into one logical line (keyed to the first physical line
   # number) and collapse runs of whitespace. The README documents each CLI
@@ -95,12 +91,13 @@ readme_line_for() {
   # form the README actually ships.
   # ENVIRON preserves literal backslashes in commands such as printf.
   README_NEEDLE="$needle" awk -v heading="$heading" '
+    BEGIN { needle=ENVIRON["README_NEEDLE"]; gsub(/[[:space:]]+/, " ", needle) }
     function flush() {
       if (!have) return
       gsub(/[ \t]+/, " ", buf)
       sub(/^ +/, "", buf)
       sub(/ +$/, "", buf)
-      if (!found && buf == ENVIRON["README_NEEDLE"]) { print start; found=1 }
+      if (!found && buf == needle) { print start; found=1 }
       have=0
       buf=""
     }
@@ -135,13 +132,13 @@ assert_readme_contains() {
 resolve_frankenctl_bin() {
   local candidate="${FRANKENCTL_BIN:-}"
   if [[ -z "$candidate" ]]; then
-    candidate="$(resolve_cargo_target_dir)/debug/frankenctl"
+    candidate="$(resolve_cargo_target_dir)/release/frankenctl"
   fi
   if [[ ! -x "$candidate" ]]; then
     cat >&2 <<EOF
 frankenctl binary is not executable: ${candidate}
 Set FRANKENCTL_BIN=/path/to/frankenctl or build it first, for example:
-  rch exec -- env CARGO_TARGET_DIR=/tmp/rch_target_franken_engine_readme_cli_workflow cargo build -p frankenengine-engine --bin frankenctl
+  RCH_REQUIRE_REMOTE=1 rch exec -- cargo build --release --locked -p frankenengine-engine --bin frankenctl
 EOF
     exit 4
   fi
@@ -389,7 +386,7 @@ run_step() {
   if [[ "$executable" == "$frankenctl_bin" ]]; then
     command_name="frankenctl"
   else
-    command_name="$(basename "$executable")"
+    command_name="${executable##*/}"
   fi
   args_as_json="$(json_args "${exec_args[@]}")"
   readme_line="$(readme_line_for "$readme_command")"
@@ -440,10 +437,12 @@ run_step() {
   elif [[ -d "$artifact_path" ]]; then
     artifact_sha256="$(printf '%s' "directory:${artifact_path}" | sha256_text)"
   fi
-  artifact_path_for_event="$(proof_contract_repo_relative_path "$artifact_path")"
-  stdout_path_for_event="$(proof_contract_repo_relative_path "$stdout_path")"
-  stderr_path_for_event="$(proof_contract_repo_relative_path "$stderr_path")"
-  workspace_dir_for_event="$(proof_contract_repo_relative_path "$workspace_dir")"
+  # All four paths are children of the fresh run directory. Strip the known
+  # checkout prefix once per path, leaving external artifact roots intact.
+  artifact_path_for_event="${artifact_path#"$root_dir"/}"
+  stdout_path_for_event="${stdout_path#"$root_dir"/}"
+  stderr_path_for_event="${stderr_path#"$root_dir"/}"
+  workspace_dir_for_event="${workspace_dir#"$root_dir"/}"
   link_signature="$(
     printf '%s' "${workflow_id}|${step_name}|${readme_section}|${readme_line}|${artifact_path_for_event}|${artifact_sha256}" \
       | sha256_text

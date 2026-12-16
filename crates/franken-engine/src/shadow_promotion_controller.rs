@@ -31,6 +31,9 @@
 
 #![forbid(unsafe_code)]
 
+use std::num::NonZeroU128;
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -364,13 +367,7 @@ impl DeterministicBocpdDetector {
 
         let total_weight: u128 = raw_weights.iter().map(|(w, _, _)| *w).sum();
         let mut next_slots = Vec::with_capacity(raw_weights.len());
-        if total_weight == 0 {
-            next_slots.push(BocpdRunSlot {
-                mass_ppm: SHADOW_PPM,
-                alpha: self.prior_alpha,
-                beta: self.prior_beta,
-            });
-        } else {
+        if let Some(total_weight) = NonZeroU128::new(total_weight) {
             let mut allocated: u64 = 0;
             let mut max_idx = 0usize;
             let mut max_val = 0u64;
@@ -394,6 +391,12 @@ impl DeterministicBocpdDetector {
             {
                 slot.mass_ppm = slot.mass_ppm.saturating_add(deficit);
             }
+        } else {
+            next_slots.push(BocpdRunSlot {
+                mass_ppm: SHADOW_PPM,
+                alpha: self.prior_alpha,
+                beta: self.prior_beta,
+            });
         }
 
         self.slots = next_slots;
@@ -527,7 +530,8 @@ pub enum ShadowStepOutcome {
         empirical_miscoverage_ppm: u64,
         bocpd_changepoint_mass_ppm: u64,
     },
-    RolledBack(SignedRollbackReceipt),
+    /// Every subsequent observation returns the original, immutable receipt.
+    RolledBack(Arc<SignedRollbackReceipt>),
 }
 
 /// End-to-end M4 Shadow Daemon burn-in, BOCPD monitoring, graduation, and
@@ -544,7 +548,7 @@ pub struct ShadowPromotionController {
     semantic_divergences: u64,
     saw_mock_observation: bool,
     evidence_chain_head: ContentHash,
-    rollback_receipt: Option<SignedRollbackReceipt>,
+    rollback_receipt: Option<Arc<SignedRollbackReceipt>>,
     graduation_certificate: Option<BurnInGraduationCertificate>,
 }
 
@@ -586,7 +590,7 @@ impl ShadowPromotionController {
 
     #[must_use]
     pub fn rollback_receipt(&self) -> Option<&SignedRollbackReceipt> {
-        self.rollback_receipt.as_ref()
+        self.rollback_receipt.as_deref()
     }
 
     #[must_use]
@@ -612,7 +616,7 @@ impl ShadowPromotionController {
         &mut self,
         sequence: u64,
         reason: ShadowRollbackReason,
-    ) -> SignedRollbackReceipt {
+    ) -> Arc<SignedRollbackReceipt> {
         self.state = ShadowLifecycleState::RolledBack;
         let reason_json = serde_json::to_string(&reason).unwrap_or_default();
         let mut preimage = Sha256::new();
@@ -629,7 +633,7 @@ impl ShadowPromotionController {
         receipt_hasher.update(signing_preimage_sha256.as_bytes());
         let receipt_sha256 = ContentHash::compute(&receipt_hasher.finalize());
 
-        let receipt = SignedRollbackReceipt {
+        let receipt = Arc::new(SignedRollbackReceipt {
             schema_version: SHADOW_PROMOTION_SCHEMA_V1.to_string(),
             epoch: self.epoch,
             triggering_sequence: sequence,
@@ -637,8 +641,8 @@ impl ShadowPromotionController {
             evidence_chain_head: self.evidence_chain_head,
             receipt_sha256,
             signing_preimage_sha256,
-        };
-        self.rollback_receipt = Some(receipt.clone());
+        });
+        self.rollback_receipt = Some(Arc::clone(&receipt));
         receipt
     }
 
@@ -1007,14 +1011,26 @@ mod tests {
         }
         let mut bad = clean_obs(20, 1000, 1010);
         bad.shadow_output_sha256 = "bbbb".to_string();
-        let out2 = ctrl2.observe(&bad);
+        let outcome = ctrl2.observe(&bad);
+        let ShadowStepOutcome::RolledBack(first) = &outcome else {
+            panic!("semantic divergence must roll back");
+        };
         assert!(matches!(
-            out2,
-            ShadowStepOutcome::RolledBack(SignedRollbackReceipt {
-                reason: ShadowRollbackReason::SemanticOrGuardplaneDivergence { .. },
-                ..
-            })
+            first.reason,
+            ShadowRollbackReason::SemanticOrGuardplaneDivergence { .. }
         ));
+        let ShadowStepOutcome::RolledBack(later) = ctrl2.observe(&clean_obs(21, 1000, 1000)) else {
+            panic!("clean observation after rollback must retain the receipt");
+        };
+        assert!(Arc::ptr_eq(first, &later));
+        assert_eq!(first.triggering_sequence, 20);
+        assert_eq!(ctrl2.rollback_receipt(), Some(first.as_ref()));
+        let wire = serde_json::json!({"RolledBack": first.as_ref()});
+        assert_eq!(serde_json::to_value(&outcome).unwrap(), wire);
+        assert_eq!(
+            serde_json::from_value::<ShadowStepOutcome>(wire).unwrap(),
+            outcome
+        );
         let mut gates = ShadowAdoptionGates::with_default_gates();
         ctrl2.apply_to_adoption_gates(&mut gates);
         assert_eq!(

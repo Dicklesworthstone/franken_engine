@@ -16,7 +16,7 @@ use frankenengine_engine::security_epoch::SecurityEpoch;
 use frankenengine_engine::shadow_adoption_gates::{GateStatus, ShadowAdoptionGates};
 use frankenengine_engine::shadow_promotion_controller::{
     ShadowBurnInConfig, ShadowLifecycleState, ShadowObservation, ShadowPromotionController,
-    ShadowRollbackReason, ShadowStepOutcome, SignedRollbackReceipt,
+    ShadowRollbackReason, ShadowStepOutcome,
 };
 
 fn run_real_paired_js(seq: u64, source: &str) -> ShadowObservation {
@@ -158,7 +158,7 @@ fn bocpd_changepoint_burst_and_semantic_fault_halt_burn_in_with_signed_rollback_
     }
 
     // Inject sudden severe latency regression regime (+100% overhead > 25% cap).
-    let mut rolled_back_receipt: Option<SignedRollbackReceipt> = None;
+    let mut rolled_back_receipt = None;
     for seq in 30..=40u64 {
         let obs = ShadowObservation {
             sequence: seq,

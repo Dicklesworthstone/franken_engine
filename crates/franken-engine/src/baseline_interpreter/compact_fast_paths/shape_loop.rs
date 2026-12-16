@@ -51,6 +51,11 @@ mod array_loop;
 #[cfg(test)]
 pub(super) use array_loop::ARRAY_BATCH_TRIPS;
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static GUARDED_GLOBAL_TRIPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 const SLOTS: usize = u64::BITS as usize;
 const MAX_STEPS: usize = 32;
 const MAX_PROP_SLOTS: usize = 16;
@@ -1132,9 +1137,24 @@ fn attempt_globals(
     limits: Limits<'_>,
 ) -> AttemptOutcome {
     use integer_loop::WINDOW;
-    let lo = quantum.scc_lo as usize;
-    let Some(ops) = program.fast_ops_slice().get(lo..core.ip + 3) else {
-        return AttemptOutcome::Ineligible;
+    let path = if quantum.scc_contiguous_len == 0 {
+        let Some(path) =
+            super::branch_loop::GuardedPath::prepare(core, program, quantum.header_scc_id)
+        else {
+            return AttemptOutcome::Ineligible;
+        };
+        Some(path)
+    } else {
+        None
+    };
+    let (lo, ops) = if let Some(path) = &path {
+        (path.body, path.ops())
+    } else {
+        let lo = quantum.scc_lo as usize;
+        let Some(ops) = program.fast_ops_slice().get(lo..core.ip + 3) else {
+            return AttemptOutcome::Ineligible;
+        };
+        (lo, ops)
     };
     let [body @ .., load, update, store, test, compare, jump] = ops else {
         return AttemptOutcome::Ineligible;
@@ -1208,6 +1228,12 @@ fn attempt_globals(
         return AttemptOutcome::Ineligible;
     }
     let registers = &core.registers.value[base..base + width];
+    let result_copy = path.as_ref().and_then(|path| path.result).map(usize::from);
+    if result_copy
+        .is_some_and(|dst| dst >= width || !InterpreterCore::static_register_value(&registers[dst]))
+    {
+        return AttemptOutcome::Ineligible;
+    }
     let mut frame: [Value; WINDOW] = std::array::from_fn(|_| Value::Undefined);
     for (i, value) in registers.iter().enumerate() {
         if matches!(value, Value::Int(_) | Value::Float(_)) {
@@ -1252,7 +1278,8 @@ fn attempt_globals(
         }
         match op.opcode {
             Op::LoadName | Op::PutName => {
-                let Some(cache) = ic_table.slots.get(lo + ip) else {
+                let site = path.as_ref().map_or(lo + ip, |path| path.sites[ip]);
+                let Some(cache) = ic_table.slots.get(site) else {
                     return AttemptOutcome::Ineligible;
                 };
                 // In a conditional body a cold arm may use a binding that's
@@ -1504,7 +1531,7 @@ fn attempt_globals(
     code[body.len() + 1] = replace_temp(compare, test.dst);
     code[body.len() + 2] = *jump;
     let extra_ticks = 2 * reads + 4 * stores as u64;
-    let ticks = ops.len() as u64 + extra_ticks;
+    let ticks = ops.len() as u64 + extra_ticks + path.as_ref().map_or(0, |p| p.omitted_ticks);
     // Remove forwarded function and receiver loads. Each one still
     // contributes to the original SCC length, write count and read witness.
     let mut len = body.len() + 3;
@@ -1600,6 +1627,17 @@ fn attempt_globals(
         let Some(window) = limits.window(core, ticks) else {
             return limits.defer();
         };
+        let cap = if let Some(path) = &path {
+            let Some(cap) = path.cap(&frame[..end], projected, window.cap) else {
+                return AttemptOutcome::Ineligible;
+            };
+            if cap < MIN_TRIPS {
+                return limits.defer();
+            }
+            cap
+        } else {
+            window.cap
+        };
         let mut cancelled = false;
         let projected_ticks = projected.len() as u64;
         let result = integer_loop::attempt(
@@ -1609,7 +1647,7 @@ fn attempt_globals(
                 body: lo,
                 header: lo + len - 2,
             },
-            window.cap,
+            cap,
             window.first_interval.saturating_mul(projected_ticks),
             window.interval.saturating_mul(projected_ticks),
             || {
@@ -1645,6 +1683,14 @@ fn attempt_globals(
         frame[usize::from(load.dst)] = Value::Int(last - stride);
     }
     frame[usize::from(update.dst)] = frame[usize::from(counter)].clone();
+    if let Some(dst) = result_copy {
+        frame[dst] = frame[usize::from(counter)].clone();
+        written |= 1 << dst;
+    }
+    #[cfg(test)]
+    if path.is_some() {
+        GUARDED_GLOBAL_TRIPS.with(|total| total.set(total.get() + iterations));
+    }
     let mut dirty_end = base;
     while written != 0 {
         let i = written.trailing_zeros() as usize;
@@ -1680,10 +1726,13 @@ fn attempt_globals(
         (
             leaf.as_ref().map_or(ticks * iterations, |b| b.ticks),
             extra_ticks * iterations,
-            leaf.as_ref()
-                .map_or((ops.len() as u64 - 1 + stores as u64) * iterations, |b| {
-                    b.writes
-                }),
+            leaf.as_ref().map_or(
+                (ops.len() as u64 - 1
+                    + stores as u64
+                    + path.as_ref().map_or(0, |p| p.omitted_writes))
+                    * iterations,
+                |b| b.writes,
+            ),
         )
     };
     AttemptOutcome::Ran(Batch {
@@ -1714,6 +1763,17 @@ pub(super) fn attempt(
     let lo = quantum.scc_lo as usize;
     let header = core.ip;
     let length = quantum.scc_contiguous_len as usize;
+    if length == 0 {
+        return attempt_globals(
+            core,
+            module,
+            ic_table,
+            program,
+            quantum,
+            det_witness,
+            limits,
+        );
+    }
     if !(3..=MAX_STEPS).contains(&length) {
         return AttemptOutcome::Ineligible;
     }

@@ -13,6 +13,254 @@ const SLOTS: usize = u64::BITS as usize;
 pub(super) const MAX_BODY: usize = 32;
 const MIN_TRIPS: u64 = 8;
 
+// A cold exit (including a throw) can leave holes in an otherwise simple
+// numeric loop. Project only the path that returns to the header. Each
+// surviving instruction retains its real IC site; the skipped control
+// instructions still cost ticks, and every temporary still costs a write.
+pub(super) struct GuardedPath {
+    pub body: usize,
+    pub sites: [usize; MAX_BODY],
+    code: [FastOp; MAX_BODY],
+    len: usize,
+    pub omitted_ticks: u64,
+    pub omitted_writes: u64,
+    pub result: Option<u16>,
+    exit: Option<CounterExit>,
+}
+
+struct CounterExit {
+    equal: i64,
+    period: Option<(i64, bool)>,
+}
+
+impl CounterExit {
+    fn before(&self, start: i64, stride: i64) -> Option<u64> {
+        if let Some((period, remainder)) = self.period {
+            // A mask gives the Euclidean residue even for negative i.
+            // JS remainder does not. Stop at zero when walking backwards.
+            if remainder && start < 0 {
+                return None;
+            }
+            let mut n = ((self.equal - start.rem_euclid(period)) * stride).rem_euclid(period);
+            if remainder && stride < 0 {
+                n = n.min(start + 1);
+            }
+            Some(n as u64)
+        } else {
+            // Both are safe JS integers, so the difference fits i64.
+            Some(u64::try_from((self.equal - start) * stride).unwrap_or(u64::MAX))
+        }
+    }
+}
+
+impl GuardedPath {
+    pub fn ops(&self) -> &[FastOp] {
+        &self.code[..self.len]
+    }
+
+    fn push(&mut self, ip: usize, op: FastOp) -> Option<()> {
+        *self.code.get_mut(self.len)? = op;
+        self.sites[self.len] = ip;
+        self.len += 1;
+        Some(())
+    }
+
+    pub fn prepare(
+        core: &InterpreterCore,
+        program: &super::CompactTier1Program,
+        tag: u32,
+    ) -> Option<Self> {
+        let ops = program.fast_ops_slice();
+        let membership = program.fast_loop_scc_ids_slice();
+        let header = core.ip;
+        let &[test, compare, back] = ops.get(header..header.checked_add(3)?)? else {
+            return None;
+        };
+        let body = usize::try_from(back.payload).ok()?;
+        if test.opcode != Op::LoadName
+            || !matches!(back.opcode, Op::JumpIf | Op::JumpIfNot)
+            || !(1..=4 * MAX_BODY).contains(&header.checked_sub(body)?)
+            || tag == 0
+            || membership.get(header..header + 3)? != [tag; 3]
+        {
+            return None;
+        }
+        let invariant = |r: u16| {
+            let i = usize::from(r);
+            if i >= core.register_width
+                || i >= core.config.max_registers as usize
+                || ops[body..=header + 1].iter().any(|op| op.dst == r)
+            {
+                return None;
+            }
+            match core
+                .registers
+                .value
+                .get(core.register_base.checked_add(i)?)?
+            {
+                Value::Int(x) if (MIN_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(x) => Some(*x),
+                _ => None,
+            }
+        };
+        let mut path = Self {
+            body,
+            sites: [0; MAX_BODY],
+            code: [FastOp::BASELINE; MAX_BODY],
+            len: 0,
+            omitted_ticks: 0,
+            omitted_writes: 0,
+            result: None,
+            exit: None,
+        };
+        let mut depth = 0usize;
+        let mut ip = body;
+        while ip < header {
+            if membership.get(ip) != Some(&tag) {
+                return None;
+            }
+            let op = ops[ip];
+            match op.opcode {
+                // There is no exceptional edge inside a successfully
+                // projected integer prefix. Unbalanced paths, finally
+                // handlers and the first failing trip all remain scalar.
+                Op::BeginTry if op.flags == 0 => depth += 1,
+                Op::EndTry => depth = depth.checked_sub(1)?,
+                Op::Jump => {
+                    let target = usize::try_from(op.payload).ok()?;
+                    if target <= ip || target > header {
+                        return None;
+                    }
+                    path.omitted_ticks += 1;
+                    ip = target;
+                    continue;
+                }
+                Op::Eq | Op::NotEq | Op::StrictEq | Op::StrictNotEq if path.exit.is_none() => {
+                    // The guard is the first computation of the trip. Keep
+                    // its counter load (and witness) in the projected code.
+                    let (load, filter) = match path.ops() {
+                        &[load] => (load, None),
+                        &[load, filter] if filter.dst == load.dst && filter.lhs == load.dst => {
+                            (load, Some(filter))
+                        }
+                        _ => return None,
+                    };
+                    let branch = ops[ip + 1];
+                    let target = usize::try_from(branch.payload).ok()?;
+                    if load.opcode != Op::LoadName
+                        || load.payload != test.payload
+                        || op.lhs != load.dst
+                        || op.dst != load.dst
+                        || membership.get(ip + 1) != Some(&tag)
+                        || !matches!(branch.opcode, Op::JumpIf | Op::JumpIfNot)
+                        || branch.lhs != op.dst
+                        || (branch.opcode == Op::JumpIf)
+                            != matches!(op.opcode, Op::NotEq | Op::StrictNotEq)
+                        || target <= ip + 1
+                        || target >= header
+                        // No read may observe the elided Boolean.
+                        || ops[target].opcode != Op::LoadName
+                        || ops[target].dst != op.dst
+                    {
+                        return None;
+                    }
+                    let equal = invariant(op.rhs)?;
+                    let period = if let Some(filter) = filter {
+                        let operand = invariant(filter.rhs)?;
+                        let p = match filter.opcode {
+                            Op::BitAnd
+                                if (0..=i64::from(i32::MAX)).contains(&operand)
+                                    && (operand + 1).count_ones() == 1 =>
+                            {
+                                operand + 1
+                            }
+                            Op::Mod if operand > 0 => operand,
+                            _ => return None,
+                        };
+                        if !(0..p).contains(&equal) {
+                            return None;
+                        }
+                        path.len -= 1;
+                        path.omitted_ticks += 1;
+                        path.omitted_writes += 1;
+                        Some((p, filter.opcode == Op::Mod))
+                    } else {
+                        None
+                    };
+                    path.exit = Some(CounterExit { equal, period });
+                    path.omitted_ticks += 2;
+                    path.omitted_writes += 1;
+                    ip = target;
+                    continue;
+                }
+                Op::LoadName
+                | Op::PutName
+                | Op::Move
+                | Op::Add
+                | Op::Sub
+                | Op::Mul
+                | Op::Mod
+                | Op::BitAnd
+                | Op::BitOr
+                | Op::BitXor
+                | Op::Shl
+                | Op::Shr
+                | Op::Ushr
+                | Op::Inc
+                | Op::Dec => {
+                    path.push(ip, op)?;
+                    ip += 1;
+                    continue;
+                }
+                _ => return None,
+            }
+            path.omitted_ticks += 1;
+            ip += 1;
+        }
+        if depth != 0 {
+            return None;
+        }
+        // A statement completion value may copy the updated counter
+        // after PutName. It must not be a carried input anywhere.
+        if let [prior @ .., store, copy] = path.ops()
+            && copy.opcode == Op::Move
+            && store.opcode == Op::PutName
+            && copy.lhs == store.lhs
+        {
+            let dst = copy.dst;
+            if prior.iter().chain([&compare]).any(|op| match op.opcode {
+                Op::LoadName => false,
+                Op::Move | Op::PutName | Op::Inc | Op::Dec => op.lhs == dst,
+                _ => op.lhs == dst || op.rhs == dst,
+            }) || dst == copy.lhs
+                || dst == test.dst
+            {
+                return None;
+            }
+            path.result = Some(dst);
+            path.len -= 1;
+            path.omitted_ticks += 1;
+            path.omitted_writes += 1;
+        }
+        path.push(header, test)?;
+        path.push(header + 1, compare)?;
+        path.push(header + 2, back)?;
+        Some(path)
+    }
+
+    pub fn cap(&self, registers: &[Value], projected: &[FastOp], limit: u64) -> Option<u64> {
+        let Some(exit) = &self.exit else {
+            return Some(limit);
+        };
+        let (stride, count) =
+            super::super::integer_loop::projected_range(registers, projected, self.body, limit)?;
+        let update = projected.get(projected.len().checked_sub(3)?)?;
+        let Value::Int(start) = registers.get(usize::from(update.dst))? else {
+            return None;
+        };
+        Some(count.min(exit.before(*start, stride)?))
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct Edge {
     next: u8,

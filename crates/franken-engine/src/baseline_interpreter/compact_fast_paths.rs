@@ -5244,14 +5244,23 @@ impl InterpreterCore {
                 if !linear
                     && ip == header_ip
                     && !shape_loop_ineligible
-                    && quantum.scc_contiguous_len >= 3
+                    && (scc_contiguous_len >= 3
+                        || (scc_contiguous_len == 0
+                            && fast_ops
+                                .get(header_ip)
+                                .is_some_and(|op| op.opcode == Op::LoadName)
+                            && fast_ops.len().saturating_sub(header_ip) >= 3))
                     && (!gc_safe_at_depth
                         || (self.heap.value.live_len() < gc_trigger_objects
                             && est_mem < gc_trigger_bytes))
                 {
-                    let backedge_ip = (quantum.scc_lo as usize)
-                        .saturating_add(quantum.scc_contiguous_len as usize)
-                        .saturating_sub(1);
+                    // A noncontiguous projection verifies the full
+                    // LoadName/compare/branch header before committing.
+                    let backedge_ip = if scc_contiguous_len == 0 {
+                        header_ip + 2
+                    } else {
+                        scc_lo + scc_contiguous_len - 1
+                    };
                     let current_backedges = if tracked_backedge_ip == backedge_ip {
                         tracked_backedge_base.wrapping_add(tracked_backedge_delta)
                     } else {
@@ -18436,13 +18445,13 @@ mod tests {
         ] {
             let source =
                 format!("var n=0,i=0;while(i<157){{var o={{{fields}}};n+=o.a+o.b;i++;}}n;");
-            assert_literal_budgets(&source, 157 * 157);
+            assert_quantum_budgets(&source, 157 * 157);
         }
     }
 
     #[test]
     fn fast_tarjan_literal_partial_execution_keeps_heap_hooks_and_witness() {
-        assert_literal_budgets(
+        assert_quantum_budgets(
             "var n=0,i=0; while(i<132) {
                 var k=i===75?'overflow':'ok';
                 var o={x:i,y:i+2,z:k}; n+=o.x+o.y+o.z.length; i++;
@@ -18451,7 +18460,7 @@ mod tests {
         );
     }
 
-    fn assert_literal_budgets(source: &str, answer: i64) {
+    fn assert_quantum_budgets(source: &str, answer: i64) {
         // Sweep through a warmed iteration, then let the loop finish.
         let module = lower_script(source);
         let program = CompactTier1Program::compile(&module).unwrap();
@@ -18460,7 +18469,7 @@ mod tests {
                 let mut config = InterpreterConfig::quickjs_defaults();
                 config.granted_capabilities = test_capabilities();
                 config.instruction_budget = budget;
-                let mut core = InterpreterCore::new(config, "literal-prefix");
+                let mut core = InterpreterCore::new(config, "quantum-prefix");
                 core.jit_hot_threshold = 16;
                 let hook = budgeted_hooks();
                 core.hook = Some(hook.clone());
@@ -18486,6 +18495,21 @@ mod tests {
             assert_eq!(fast.register_labels, ordinary.register_labels);
             assert_eq!(fast.register_dirty_end, ordinary.register_dirty_end);
             assert!(fast.heap.value == ordinary.heap.value, "heap at {budget}");
+            let handlers = |core: &InterpreterCore| {
+                core.catch_frames
+                    .iter()
+                    .map(|f| {
+                        (
+                            f.catch_target,
+                            f.finally_target,
+                            f.call_depth,
+                            f.finally_frame_depth,
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(handlers(&fast), handlers(&ordinary), "handlers at {budget}");
+            assert_eq!(fast.finally_frames.len(), ordinary.finally_frames.len());
             assert_eq!(
                 fast.pending_hostcall_result_label,
                 ordinary.pending_hostcall_result_label
@@ -18634,7 +18658,7 @@ mod tests {
             total;
         "#;
         super::JOINED_NAME_READS.set(0);
-        assert_literal_budgets(source, 2230);
+        assert_quantum_budgets(source, 2230);
         assert!(super::JOINED_NAME_READS.get() >= 2);
     }
 
@@ -18661,7 +18685,7 @@ mod tests {
                     .all(|op| op.lhs == ops[0].dst && op.rhs != ops[0].dst)
         }));
         assert_fast_matches_tier_r(source, Value::Int(5721), 100_000);
-        assert_literal_budgets(source, 5721);
+        assert_quantum_budgets(source, 5721);
     }
 
     #[test]
@@ -18818,7 +18842,7 @@ mod tests {
         assert_literal_quantum_prefix(
             "var k='',i=0,n=0;while(i<1000){var o={[k]:i,v:i+1};n+=o.v;i++;} n;",
         );
-        assert_literal_budgets(short, 1_000_000);
+        assert_quantum_budgets(short, 1_000_000);
         for width in [0, 1, 63, 64, 65, 128, 129] {
             let source = short
                 .replace("'p'", &format!("'{}'", "x".repeat(width)))
@@ -18892,6 +18916,59 @@ mod tests {
         }
     }
 
+    const GUARDED_GLOBAL_CASES: &[(&str, i64)] = &[
+        (
+            "var i=0,s=0;while(i<1024){try{if((i&127)===0)throw i;s=s+i;}catch(e){s=s+e+1;}i=i+1;} s;",
+            523_784,
+        ),
+        (
+            "var i=799,s=0;while(i>=0){try{if(i%49===21)throw i;s=s+3;}catch(e){s=s+e+1;}i=i-1;} s;",
+            8_584,
+        ),
+        (
+            "var i=0,s=11;while(i<719){try{if(i===241)throw i;s=s+i;}catch(e){s=7-e;}i=i+1;} s;",
+            228_726,
+        ),
+        (
+            "var i=0,s=0;while(i<500){try{if((i&63)===51)throw i;s=s+i;}catch(e){s=s-3-e;}i=i+1;} s;",
+            120_326,
+        ),
+    ];
+
+    #[test]
+    fn fast_tarjan_guarded_global_runs_end_before_the_throw() {
+        assert_batched_state_in_all_modes(
+            GUARDED_GLOBAL_CASES,
+            &super::shape_loop::GUARDED_GLOBAL_TRIPS,
+        );
+        for &(src, answer) in GUARDED_GLOBAL_CASES {
+            assert_quantum_budgets(src, answer);
+        }
+    }
+
+    #[test]
+    fn fast_tarjan_guarded_global_runs_leave_dynamic_filters_and_finally_to_dispatch() {
+        use super::shape_loop::GUARDED_GLOBAL_TRIPS;
+        for (src, answer) in [
+            (
+                "var i=0,s=0;while(i<511){try{if((i&95)===2)throw 7;s=s+1;}catch(e){s=s+e;}i=i+1;}s;",
+                559,
+            ),
+            (
+                "var i=0,s=0,x=49;while(i<700){try{if(i%x===5)throw 7;s=s+1;}catch(e){s=s+e;x=x-1;}i=i+1;}s;",
+                886,
+            ),
+            (
+                "var i=0,s=0;while(i<300){try{if(i===99)throw i;s=s+1;}catch(e){s=s+e;}finally{s=s+2;}i=i+1;}s;",
+                998,
+            ),
+        ] {
+            GUARDED_GLOBAL_TRIPS.with(|total| total.set(0));
+            assert_quantum_budgets(src, answer);
+            assert_eq!(GUARDED_GLOBAL_TRIPS.with(|total| total.replace(0)), 0);
+        }
+    }
+
     const PACKED_EDIT_CASES: &[(&str, i64)] = &[
         (
             "var q=[],i=0;while(i<307){q.push(i);q.push(i+1);q.pop();i=i+1;} q.length+q[155]+q[306];",
@@ -18918,14 +18995,21 @@ mod tests {
     #[test]
     fn fast_tarjan_global_array_commit_matches_partial_instructions_and_hooks() {
         for &(src, answer) in PACKED_EDIT_CASES {
-            assert_literal_budgets(src, answer);
+            assert_quantum_budgets(src, answer);
         }
     }
 
     #[test]
     fn fast_tarjan_global_array_batches_execute_in_all_witness_modes() {
-        use super::{WitnessMode, shape_loop::ARRAY_BATCH_TRIPS};
-        for &(src, answer) in PACKED_EDIT_CASES {
+        assert_batched_state_in_all_modes(PACKED_EDIT_CASES, &super::shape_loop::ARRAY_BATCH_TRIPS);
+    }
+
+    fn assert_batched_state_in_all_modes(
+        cases: &[(&str, i64)],
+        trips: &'static std::thread::LocalKey<std::cell::Cell<u64>>,
+    ) {
+        use super::WitnessMode;
+        for &(src, answer) in cases {
             let module = lower_script(src);
             let program = CompactTier1Program::compile(&module).unwrap();
             for mode in [
@@ -18940,7 +19024,7 @@ mod tests {
                     config.instruction_budget = 100_000;
                     config.witness_mode = mode;
                     config.checkpoint_density = 64;
-                    let mut core = InterpreterCore::new(config, "array-edits");
+                    let mut core = InterpreterCore::new(config, "batched-state");
                     core.jit_hot_threshold = 16;
                     let result = core
                         .execute_with_trace_handoff(&module, plan, TraceHandoff::RetainInCore)
@@ -18948,15 +19032,17 @@ mod tests {
                     assert_eq!(result.value, Value::Int(answer), "{mode:?} {src}");
                     core
                 };
-                ARRAY_BATCH_TRIPS.with(|total| total.set(0));
+                trips.with(|total| total.set(0));
                 let fast = run(Some(&program));
-                let actual = ARRAY_BATCH_TRIPS.with(|total| total.replace(0));
+                let actual = trips.with(|total| total.replace(0));
                 assert!(
                     actual > 200,
                     "only {actual} trips batched in {mode:?} {src}"
                 );
                 let ordinary = run(None);
-                assert_eq!(ARRAY_BATCH_TRIPS.with(|total| total.get()), 0);
+                assert_eq!(trips.with(|total| total.get()), 0);
+                assert!(fast.catch_frames.is_empty() && ordinary.catch_frames.is_empty());
+                assert!(fast.finally_frames.is_empty() && ordinary.finally_frames.is_empty());
                 assert_eq!(
                     fast.instructions_executed, ordinary.instructions_executed,
                     "{mode:?} {src}"
@@ -19296,7 +19382,7 @@ mod tests {
         let packed = "var i=0,n=0;while(i<1000){var o={0:i,1:i+1,2:i+2};n+=o[0]+o[1]+o[2];i++;} n;";
         assert_literal_quantum_prefix(primary);
         assert_literal_quantum_prefix(packed);
-        assert_literal_budgets(primary, 1_000_000);
+        assert_quantum_budgets(primary, 1_000_000);
         for (src, answer) in [
             (packed, Value::Int(1_501_500)),
             (
@@ -19343,7 +19429,7 @@ mod tests {
             "var i=0,n=0;while(i<1000){var o={id:i,edges:[]};n+=o.id+o.edges.length;i++;} n;";
         assert_literal_quantum_prefix(empty);
         assert_literal_quantum_prefix(nested);
-        assert_literal_budgets(empty, 499_500);
+        assert_quantum_budgets(empty, 499_500);
         for (src, answer) in [
             (nested, Value::Int(499_500)),
             (
@@ -19379,7 +19465,7 @@ mod tests {
     fn fast_tarjan_array_literals_keep_element_order_lengths_and_widening() {
         let packed = "var i=0,n=0;while(i<1000){var a=[i,i+1,i+2];n+=a[0]+a[2]+a.length;i++;} n;";
         assert_literal_quantum_prefix(packed);
-        assert_literal_budgets(packed, 1_004_000);
+        assert_quantum_budgets(packed, 1_004_000);
         for (src, answer) in [
             (
                 "var i=0,n=0;while(i<100){var a=[i,i+0.5,i+1,null,'ab'];n+=a[1]*2+a[2]+a.length;i++;} n;",

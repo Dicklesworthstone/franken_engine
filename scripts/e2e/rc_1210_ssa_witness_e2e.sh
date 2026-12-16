@@ -286,6 +286,8 @@ with (
                         assert proof["event_count"] == (0 if name == "boundary-only" else full_events[bname])
                         assert digests.setdefault(name, proof) == proof, (bname, name, iteration)
                         current = (doc["ir4_witness_hash"], doc["instructions_executed"])
+                        row.update(ir4_witness_hash=current[0], witness_mode=name,
+                                   deterministic_witness=proof)
                         if plan is None:
                             plan = current
                         assert current == plan, f"{bname}: {name} changed the IR4 hash or fuel"

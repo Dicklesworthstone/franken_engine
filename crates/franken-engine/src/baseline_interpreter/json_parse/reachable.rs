@@ -293,10 +293,21 @@ fn visit_data_objects(
     };
     // The GC can scan the side tables separately. Here each *live* reference
     // belongs at its actual position, even when two slots point to one object.
-    if let DenseElems::PackedVal(packed) = &properties.dense_elems {
-        for &tag in &packed.values {
-            follow(tag, &packed.overflow)?;
+    match &properties.dense_elems {
+        DenseElems::InlineVal { len, tags } => {
+            for &tag in &tags[..usize::from(*len)] {
+                follow(tag, &[])?;
+            }
         }
+        DenseElems::PackedVal(packed) => {
+            for &tag in &packed.values {
+                follow(tag, &packed.overflow)?;
+            }
+        }
+        DenseElems::Empty
+        | DenseElems::Sparse
+        | DenseElems::PackedSmi(..)
+        | DenseElems::PackedF64(..) => {}
     }
     let (slots, overflow): (&[TaggedVal], &[Value]) = match &properties.ordinary {
         OrdinaryProps::Empty => return Ok(()),

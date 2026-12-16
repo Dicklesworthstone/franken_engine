@@ -290,6 +290,46 @@ fn graph(core: &mut InterpreterCore, seed: u32) -> ObjectId {
 }
 
 #[test]
+fn inline_array_walk_preserves_duplicates_and_interruption_across_spill() {
+    let mut props = ObjectProperties::new();
+    let a = ObjectId(17);
+    let b = ObjectId(31);
+    for (index, id) in [a, b, a].into_iter().enumerate() {
+        props.insert_index(index as u32, Value::Object(id));
+    }
+    assert!(matches!(props.dense_elems, DenseElems::InlineVal { .. }));
+    let check = |props: &ObjectProperties, ids: &[ObjectId]| {
+        for stop in 0..=ids.len() {
+            let mut observed = Vec::new();
+            let result = visit_data_objects(props, |node| {
+                if observed.len() == stop {
+                    return Err(InterpreterError::Cancelled);
+                }
+                observed.push(node);
+                Ok(())
+            });
+            assert_eq!(observed.len(), stop);
+            for (node, id) in observed.iter().zip(ids) {
+                assert_eq!(*node, ReachableNode::Object(*id));
+            }
+            if stop < ids.len() {
+                assert_eq!(result, Err(InterpreterError::Cancelled));
+            } else {
+                result.unwrap();
+            }
+            assert!(!props.is_materialized_view_cached());
+        }
+    };
+    check(&props, &[a, b, a]);
+    assert_eq!(props.shift_dense_index_values(3), Some(Value::Object(a)));
+    check(&props, &[b, a]);
+    props.insert_index(2, Value::str("a string in overflow"));
+    assert!(matches!(props.dense_elems, DenseElems::PackedVal(_)));
+    props.insert_index(3, Value::Object(b));
+    check(&props, &[b, a, b]);
+}
+
+#[test]
 fn packed_data_walk_reads_live_slots_without_materializing_their_maps() {
     let mut core = core();
     let a = core.alloc_object_with_prototype(None).unwrap();

@@ -452,6 +452,12 @@ fn append_packed_json_prefix(
         return from;
     }
     let consumed = match dense {
+        DenseElems::InlineVal { tags, .. } => {
+            let entries = tags[from as usize..len as usize]
+                .iter()
+                .map(|&tag| (None, tag));
+            append_json_scalar_prefix(out, emitted, limit, entries, &[])
+        }
         DenseElems::PackedVal(data) => {
             if data.values[from as usize].as_object_id().is_some() {
                 return from;
@@ -2926,6 +2932,47 @@ mod tests {
             );
             assert_accounted(&core);
         }
+    }
+
+    #[test]
+    fn plain_json_inline_arrays_preserve_aliases_escapes_and_child_labels() {
+        let mut core = core();
+        let child = core
+            .alloc_array_from_values(&[
+                Value::str("a\""),
+                Value::Undefined,
+                Value::Float(Float64::new(-0.0)),
+            ])
+            .unwrap();
+        let parent = core
+            .alloc_array_from_values(&[
+                Value::Object(child),
+                Value::Bool(false),
+                Value::Object(child),
+            ])
+            .unwrap();
+        for id in [child, parent] {
+            assert!(matches!(
+                core.heap[id.0 as usize].properties.dense_elems,
+                DenseElems::InlineVal { len: 3, .. }
+            ));
+        }
+        let input = Value::Object(parent);
+        let expected = Value::str(r#"[["a\"",null,0],false,["a\"",null,0]]"#);
+        let before = core.instructions_executed;
+        assert_eq!(
+            core.try_fast_json_stringify_plain(&input).unwrap(),
+            Some(expected.clone())
+        );
+        assert_eq!(core.instructions_executed, before + 4);
+        assert_accounted(&core);
+        core.join_direct_object_mutation_label(child, &Label::Secret)
+            .unwrap();
+        assert_eq!(core.try_fast_json_stringify_plain(&input).unwrap(), None);
+        core.seed_register(0, input).unwrap();
+        assert_eq!(stringify(&mut core).unwrap(), expected);
+        assert_eq!(core.pending_hostcall_result_label, Some(Label::Secret));
+        assert_accounted(&core);
     }
 
     #[test]

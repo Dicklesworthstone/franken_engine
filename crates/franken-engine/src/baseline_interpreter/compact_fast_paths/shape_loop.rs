@@ -5,8 +5,8 @@
 //! Runs any straight-line post-test loop (with a 2-op `Cmp+Branch` header or a
 //! 3-op `GetProperty+Cmp+Branch` header such as `for (i < arr.length)`) whose
 //! body performs exact safe-integer register operations, monomorphic (or
-//! per-call-invariant polymorphic) reads and SMI writes to shaped `ShapeSlots`
-//! (`ShapedInline` or `ShapedOverflow`), and/or zero-copy bounds-checked reads
+//! per-call-invariant polymorphic) reads from ordinary objects and user functions,
+//! SMI writes to shaped `ShapeSlots`, and/or zero-copy bounds-checked reads
 //! from verified `DenseElems::PackedSmi` arrays on loop-invariant receivers.
 //!
 //! Soundness & rollback contract (`#![forbid(unsafe_code)]`):
@@ -39,7 +39,7 @@ use super::super::shape_ic::{
 };
 use super::{
     CompactLoopQuantum, CompactTier1Program, FastOpcode as Op, FastScalar, InterpreterCore,
-    Ir3Module, MAX_SAFE_INTEGER, MIN_SAFE_INTEGER, ObjectId, Value, fast_js_int_add,
+    Ir3Module, JsString, MAX_SAFE_INTEGER, MIN_SAFE_INTEGER, ObjectId, Value, fast_js_int_add,
     fast_js_int_mod, fast_js_int_mul, fast_js_int_sub,
 };
 
@@ -111,6 +111,80 @@ struct PropSlotBinding {
     oid: ObjectId,
     shape_id: u32,
     slot: usize,
+}
+
+// Receiver and key registers must be invariant for the whole batch. No guest
+// calls or descriptor changes are admitted between this check and write-back.
+// As in scalar dispatch the property witness names the current backing, even
+// when another receiver with the same shape populated the cache.
+fn bind_read(
+    core: &InterpreterCore,
+    module: &Ir3Module,
+    receiver: &Value,
+    expected_key: &JsString,
+    cache: &IpIcSlot,
+    mode: WitnessMode,
+    (words, len): (&mut [u64], &mut usize),
+) -> Option<(PropSlotBinding, i32)> {
+    let oid = match receiver {
+        Value::Object(id) => *id,
+        Value::Function(_) | Value::Closure(_) => {
+            core.fast_function_read_owner(module, receiver, expected_key)?
+        }
+        _ => return None,
+    };
+    let (shape_id, obj) = core.heap.value.get_with_shape(oid.0 as usize)?;
+    if shape_id == SHAPE_ID_UNVERIFIED {
+        return None;
+    }
+    let (slot, cached) = match cache {
+        IpIcSlot::PropRead {
+            shape_id: cached_shape,
+            key,
+            slot,
+            last_obj_id,
+            witness,
+        } if *cached_shape == shape_id && key == expected_key => {
+            (*slot as usize, (*last_obj_id == oid).then_some(witness))
+        }
+        IpIcSlot::PolyPropRead(entries) => {
+            let entry = entries
+                .iter()
+                .find(|e| e.shape_id == shape_id && &e.key == expected_key)?;
+            (entry.slot, None)
+        }
+        _ => return None,
+    };
+    let smi = if obj.properties.is_shaped() {
+        obj.properties.get_ordinary_slot_tagged(slot)?.as_smi()?
+    } else if matches!(receiver, Value::Function(_) | Value::Closure(_)) {
+        // The non-default descriptors on length and name can leave a function
+        // in dictionary storage. Read the verified data slot directly. Writes
+        // still require an ordinary object with shaped storage.
+        i32::try_from(obj.properties.get_ordinary_slot_int(slot)?).ok()?
+    } else {
+        return None;
+    };
+    if mode != WitnessMode::BoundaryOnly {
+        let computed;
+        let witness = if let Some(witness) = cached {
+            witness
+        } else {
+            computed = PropertyWitnessWords::for_own_string_mode(mode, expected_key.as_str()?, oid);
+            &computed
+        };
+        if !witness.append_mix_words_into(mode, words, len) {
+            return None;
+        }
+    }
+    Some((
+        PropSlotBinding {
+            oid,
+            shape_id,
+            slot,
+        },
+        smi,
+    ))
 }
 
 #[derive(Clone, Copy)]
@@ -606,28 +680,22 @@ pub(super) fn attempt(
     let mut witness_word_len = 0usize;
     let mut step_word_ranges = [(0u8, 0u8); MAX_STEPS];
 
-    let intern_prop = |oid: ObjectId,
-                       shape_id: u32,
-                       slot: usize,
+    let intern_prop = |binding: PropSlotBinding,
                        smi: i32,
                        bindings: &mut [PropSlotBinding; MAX_PROP_SLOTS],
                        slots_arr: &mut [i32; MAX_PROP_SLOTS],
                        len: &mut usize|
      -> Option<u8> {
         for (idx, existing) in bindings[..*len].iter().enumerate() {
-            if existing.oid == oid && existing.slot == slot {
-                return (existing.shape_id == shape_id).then_some(idx as u8);
+            if existing.oid == binding.oid && existing.slot == binding.slot {
+                return (existing.shape_id == binding.shape_id).then_some(idx as u8);
             }
         }
         if *len >= MAX_PROP_SLOTS {
             return None;
         }
         let idx = *len;
-        bindings[idx] = PropSlotBinding {
-            oid,
-            shape_id,
-            slot,
-        };
+        bindings[idx] = binding;
         slots_arr[idx] = smi;
         *len += 1;
         Some(idx as u8)
@@ -647,9 +715,6 @@ pub(super) fn attempt(
         {
             return AttemptOutcome::Ineligible;
         }
-        let Value::Object(oid) = registers[h_obj_reg] else {
-            return AttemptOutcome::Ineligible;
-        };
         invariant_regs |= 1u64 << h_obj_reg;
         let expected_key = if is_static {
             let Some(k) = module.constant_pool.get(hp.payload as usize) else {
@@ -666,53 +731,22 @@ pub(super) fn attempt(
         let Some(ic_slot) = ic_table.slots.get(header) else {
             return AttemptOutcome::Ineligible;
         };
-        let Some((cur_shape, obj)) = heap.get_with_shape(oid.0 as usize) else {
-            return AttemptOutcome::Ineligible;
-        };
-        if !obj.properties.is_shaped() {
-            return AttemptOutcome::Ineligible;
+        if matches!(ic_slot, IpIcSlot::Empty) {
+            return AttemptOutcome::Defer;
         }
-        let (matched_shape, matched_slot, matched_key, cached_witness) = match ic_slot {
-            IpIcSlot::PropRead {
-                shape_id,
-                key,
-                slot,
-                last_obj_id,
-                witness,
-            } => {
-                if key != expected_key || cur_shape != *shape_id {
-                    return AttemptOutcome::Ineligible;
-                }
-                (
-                    *shape_id,
-                    *slot as usize,
-                    key,
-                    (*last_obj_id == oid).then_some(witness),
-                )
-            }
-            IpIcSlot::PolyPropRead(entries) => {
-                let Some(entry) = entries
-                    .iter()
-                    .find(|e| e.shape_id == cur_shape && &e.key == expected_key)
-                else {
-                    return AttemptOutcome::Ineligible;
-                };
-                (entry.shape_id, entry.slot, &entry.key, None)
-            }
-            IpIcSlot::Empty => return AttemptOutcome::Defer,
-            _ => return AttemptOutcome::Ineligible,
-        };
-        let Some(smi) = obj
-            .properties
-            .get_ordinary_slot_tagged(matched_slot)
-            .and_then(|tv| tv.as_smi())
-        else {
+        let Some((binding, smi)) = bind_read(
+            core,
+            module,
+            &registers[h_obj_reg],
+            expected_key,
+            ic_slot,
+            limits.witness_mode,
+            (&mut witness_words, &mut witness_word_len),
+        ) else {
             return AttemptOutcome::Ineligible;
         };
         let Some(prop_idx) = intern_prop(
-            oid,
-            matched_shape,
-            matched_slot,
+            binding,
             smi,
             &mut prop_bindings,
             &mut prop_slots,
@@ -720,30 +754,7 @@ pub(super) fn attempt(
         ) else {
             return AttemptOutcome::Ineligible;
         };
-        if limits.witness_mode != WitnessMode::BoundaryOnly {
-            if let Some(witness) = cached_witness {
-                if !witness.append_mix_words_into(
-                    limits.witness_mode,
-                    &mut witness_words,
-                    &mut witness_word_len,
-                ) {
-                    return AttemptOutcome::Ineligible;
-                }
-            } else if let Some(k) = matched_key.as_str() {
-                let computed =
-                    PropertyWitnessWords::for_own_string_mode(limits.witness_mode, k, oid);
-                if !computed.append_mix_words_into(
-                    limits.witness_mode,
-                    &mut witness_words,
-                    &mut witness_word_len,
-                ) {
-                    return AttemptOutcome::Ineligible;
-                }
-            } else {
-                return AttemptOutcome::Ineligible;
-            }
-            header_witness_len = witness_word_len;
-        }
+        header_witness_len = witness_word_len;
         prop_reads_per_iter += 1;
         header_prop = Some((h_dst as u8, prop_idx));
     }
@@ -900,12 +911,12 @@ pub(super) fn attempt(
                 {
                     return AttemptOutcome::Ineligible;
                 }
-                let Value::Object(oid) = registers[obj_reg] else {
-                    return AttemptOutcome::Ineligible;
-                };
                 invariant_regs |= 1u64 << obj_reg;
                 if !is_static && (defined & (1u64 << key_reg)) != 0 {
                     // Indexed read on a verified `DenseElems::PackedSmi` receiver.
+                    let Value::Object(oid) = registers[obj_reg] else {
+                        return AttemptOutcome::Ineligible;
+                    };
                     let Some((cur_shape, obj)) = heap.get_with_shape(oid.0 as usize) else {
                         return AttemptOutcome::Ineligible;
                     };
@@ -957,53 +968,23 @@ pub(super) fn attempt(
                 let Some(ic_slot) = ic_table.slots.get(op_ip) else {
                     return AttemptOutcome::Ineligible;
                 };
-                let Some((cur_shape, obj)) = heap.get_with_shape(oid.0 as usize) else {
-                    return AttemptOutcome::Ineligible;
-                };
-                if !obj.properties.is_shaped() {
-                    return AttemptOutcome::Ineligible;
+                if matches!(ic_slot, IpIcSlot::Empty) {
+                    return AttemptOutcome::Defer;
                 }
-                let (matched_shape, matched_slot, matched_key, cached_witness) = match ic_slot {
-                    IpIcSlot::PropRead {
-                        shape_id,
-                        key,
-                        slot,
-                        last_obj_id,
-                        witness,
-                    } => {
-                        if key != expected_key || cur_shape != *shape_id {
-                            return AttemptOutcome::Ineligible;
-                        }
-                        (
-                            *shape_id,
-                            *slot as usize,
-                            key,
-                            (*last_obj_id == oid).then_some(witness),
-                        )
-                    }
-                    IpIcSlot::PolyPropRead(entries) => {
-                        let Some(entry) = entries
-                            .iter()
-                            .find(|e| e.shape_id == cur_shape && &e.key == expected_key)
-                        else {
-                            return AttemptOutcome::Ineligible;
-                        };
-                        (entry.shape_id, entry.slot, &entry.key, None)
-                    }
-                    IpIcSlot::Empty => return AttemptOutcome::Defer,
-                    _ => return AttemptOutcome::Ineligible,
-                };
-                let Some(smi) = obj
-                    .properties
-                    .get_ordinary_slot_tagged(matched_slot)
-                    .and_then(|tv| tv.as_smi())
-                else {
+                let word_start = witness_word_len;
+                let Some((binding, smi)) = bind_read(
+                    core,
+                    module,
+                    &registers[obj_reg],
+                    expected_key,
+                    ic_slot,
+                    limits.witness_mode,
+                    (&mut witness_words, &mut witness_word_len),
+                ) else {
                     return AttemptOutcome::Ineligible;
                 };
                 let Some(prop_idx) = intern_prop(
-                    oid,
-                    matched_shape,
-                    matched_slot,
+                    binding,
                     smi,
                     &mut prop_bindings,
                     &mut prop_slots,
@@ -1011,31 +992,7 @@ pub(super) fn attempt(
                 ) else {
                     return AttemptOutcome::Ineligible;
                 };
-                if limits.witness_mode != WitnessMode::BoundaryOnly {
-                    let word_start = witness_word_len;
-                    if let Some(witness) = cached_witness {
-                        if !witness.append_mix_words_into(
-                            limits.witness_mode,
-                            &mut witness_words,
-                            &mut witness_word_len,
-                        ) {
-                            return AttemptOutcome::Ineligible;
-                        }
-                    } else if let Some(k) = matched_key.as_str() {
-                        let computed =
-                            PropertyWitnessWords::for_own_string_mode(limits.witness_mode, k, oid);
-                        if !computed.append_mix_words_into(
-                            limits.witness_mode,
-                            &mut witness_words,
-                            &mut witness_word_len,
-                        ) {
-                            return AttemptOutcome::Ineligible;
-                        }
-                    } else {
-                        return AttemptOutcome::Ineligible;
-                    }
-                    step_word_ranges[step_len] = (word_start as u8, witness_word_len as u8);
-                }
+                step_word_ranges[step_len] = (word_start as u8, witness_word_len as u8);
                 steps[step_len] = Step::GetProp {
                     dst: dst as u8,
                     prop_idx,
@@ -1111,9 +1068,11 @@ pub(super) fn attempt(
                     return AttemptOutcome::Ineligible;
                 };
                 let Some(prop_idx) = intern_prop(
-                    oid,
-                    *shape_id,
-                    *slot,
+                    PropSlotBinding {
+                        oid,
+                        shape_id: *shape_id,
+                        slot: *slot,
+                    },
                     smi,
                     &mut prop_bindings,
                     &mut prop_slots,

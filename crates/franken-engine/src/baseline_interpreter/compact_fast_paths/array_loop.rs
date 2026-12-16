@@ -685,8 +685,9 @@ pub(super) fn attempt(
     // Even an empty module specifier carries the base string charge.
     // Allow every method destination to be live at once, then require
     // exactly the same charged register set at the next loop header.
-    let temporary_bytes = count(plan.method_destinations & !plan.builtin_registers)
-        * InterpreterCore::estimate_string_bytes("");
+    let temporary_bytes =
+        u64::from((plan.method_destinations & !plan.builtin_registers).count_ones())
+            * InterpreterCore::estimate_string_bytes("");
     let Some(available) = limits.heap_headroom.checked_sub(temporary_bytes) else {
         return AttemptOutcome::Ineligible;
     };

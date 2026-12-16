@@ -11,13 +11,15 @@ use super::{
     fast_js_int_sub, fold_own_index_property_found_mode, fold_witness_words_repeated, integer,
 };
 use crate::baseline_interpreter::{
-    BuiltinFunction, Float64, RuntimePropertyKey,
+    BuiltinFunction, Float64, RuntimePropertyKey, TaggedVal,
     dense_elems::{DENSE_INDEX_LIMIT, try_encode_lossless_inline_tagged},
 };
 use std::ops::Range;
 
 const WIDTH: usize = 64;
 const STAGED: usize = 1024;
+#[path = "array_rows.rs"]
+mod array_rows;
 
 // Keep simple invariant-index reductions on the existing constant-folded
 // path. This plan handles branches, two named bounds and indirect rows.
@@ -48,6 +50,8 @@ pub(super) fn is_indexed_scan(ops: &[FastOp], header: usize) -> bool {
 enum Cell {
     Unknown,
     Array(ObjectId),
+    Fresh(ObjectId),
+    Inline(TaggedVal),
     Integer(i64),
     Float(Float64),
     Boolean(bool),
@@ -85,8 +89,10 @@ impl Cell {
 
     fn value(self) -> Value {
         match self {
-            Self::Unknown => unreachable!("only observed writes are published"),
-            Self::Array(id) => Value::Object(id),
+            Self::Unknown | Self::Inline(_) => {
+                unreachable!("only observed static writes are published")
+            }
+            Self::Array(id) | Self::Fresh(id) => Value::Object(id),
             Self::Integer(n) => Value::Int(n),
             Self::Float(n) => Value::Float(n),
             Self::Boolean(b) => Value::Bool(b),
@@ -300,6 +306,10 @@ impl Plan {
         }
         let registers = core.registers.value.get(base..base + regs)?;
         let scan = ops.iter().any(|op| op.opcode == Op::GetProperty);
+        let rows = ops.iter().any(|op| op.opcode == Op::NewObject);
+        if rows && scan {
+            return None;
+        }
         if scan
             && ops.iter().any(|op| {
                 matches!(
@@ -338,6 +348,10 @@ impl Plan {
                 Value::Object(id) if scan || Some(*id) == array => Cell::Array(*id),
                 Value::Int(n) => Cell::Integer(*n),
                 Value::Float(n) if scan => Cell::Float(*n),
+                Value::Str(s) if rows && s.len() <= 6 => s
+                    .as_str()
+                    .and_then(TaggedVal::from_inline_str)
+                    .map_or(Cell::Unknown, Cell::Inline),
                 Value::Bool(b) => Cell::Boolean(*b),
                 Value::BuiltinFunction(b) if b.module_specifier.is_empty() => {
                     builtin_registers |= 1u64 << i;
@@ -434,6 +448,7 @@ impl Plan {
                     }
                 }
                 Op::GetProperty | Op::GetPropertyStatic => reads |= bit,
+                Op::CreateDataProperty | Op::NewObject if rows => {}
                 Op::CallMethod => calls |= bit,
                 Op::SetProperty | Op::SetPropertySloppy => stores |= bit,
                 Op::JumpIf | Op::JumpIfNot => {
@@ -481,7 +496,7 @@ impl Plan {
                 || target.rare.is_some()
                 || target.is_null_prototype
                 || !core.object_is_free_of_host_tables(array)
-                || target.properties.packed_smi_slice()?.len() != target.cached_dense_length? as usize
+                || (!rows && target.properties.packed_smi_slice()?.len() != target.cached_dense_length? as usize)
                 // A super home object carries an explicit context even
                 // when its label is Public, as in scalar method dispatch.
                 || calls != 0 && (stores != 0 || core.call_stack.super_label_winner().is_some())
@@ -927,8 +942,10 @@ pub(super) fn attempt(
     };
     // Empty IC entries become available on the first ordinary traversal.
     if ops.iter().enumerate().any(|(i, op)| {
-        matches!(op.opcode, Op::LoadName | Op::PutName)
-            && matches!(ic.slots.get(lo + i), Some(IpIcSlot::Empty))
+        matches!(
+            op.opcode,
+            Op::LoadName | Op::PutName | Op::CreateDataProperty
+        ) && matches!(ic.slots.get(lo + i), Some(IpIcSlot::Empty))
     }) {
         return limits.defer();
     }
@@ -943,6 +960,14 @@ pub(super) fn attempt(
     let Some(edit) = plan.edit else {
         return plan.scan(core, &limits, window, witness);
     };
+    if ops.iter().any(|op| op.opcode == Op::NewObject) {
+        let Some(caches) = ic.slots.get(lo..lo + ops.len()) else {
+            return AttemptOutcome::Ineligible;
+        };
+        return plan
+            .append_rows(core, program, caches, &limits, window, witness)
+            .unwrap_or(AttemptOutcome::Ineligible);
+    }
     let source = core
         .heap
         .value
@@ -1073,4 +1098,5 @@ pub(super) fn attempt(
 thread_local! {
     pub(in crate::baseline_interpreter::compact_fast_paths) static ARRAY_BATCH_TRIPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     pub(in crate::baseline_interpreter::compact_fast_paths) static ARRAY_SCAN_TRIPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    pub(in crate::baseline_interpreter::compact_fast_paths) static ARRAY_ROW_TRIPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }

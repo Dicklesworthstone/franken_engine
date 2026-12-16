@@ -51,6 +51,8 @@ mod array_loop;
 #[cfg(test)]
 pub(super) use array_loop::ARRAY_BATCH_TRIPS;
 #[cfg(test)]
+pub(super) use array_loop::ARRAY_ROW_TRIPS;
+#[cfg(test)]
 pub(super) use array_loop::ARRAY_SCAN_TRIPS;
 #[path = "literal_loop.rs"]
 mod literal_loop;
@@ -1931,6 +1933,7 @@ pub(super) fn attempt(
     if header.checked_add(2) == Some(scc_end)
         && let Some(scc) = ops.get(lo..scc_end)
         && scc.iter().any(|op| op.opcode == Op::NewObject)
+        && !scc.iter().any(|op| op.opcode == Op::CallMethod)
     {
         return literal_loop::attempt_registers(
             core,

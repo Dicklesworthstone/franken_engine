@@ -2767,6 +2767,57 @@ impl ObjectProperties {
         value: &Value,
         available: u64,
     ) -> Option<u64> {
+        let (length, elems) = self.packed_append_target(index)?;
+        let delta = match (elems, value) {
+            (DenseElems::PackedSmi(values, head), Value::Int(n))
+                if available >= 4
+                    && values.len().checked_sub(*head as usize) == Some(index as usize) =>
+            {
+                values.push(i32::try_from(*n).ok()?);
+                4
+            }
+            (DenseElems::PackedVal(packed), value)
+                if available >= 8 && packed.values.len() == index as usize =>
+            {
+                let tag = match value {
+                    Value::Object(id) => TaggedVal::from_object_id(*id),
+                    Value::Int(n) => TaggedVal::from_smi(i32::try_from(*n).ok()?),
+                    _ => return None,
+                };
+                packed.values.push_back(tag);
+                8
+            }
+            _ => return None,
+        };
+        *length = TaggedVal::from_smi((index + 1) as i32);
+        self.invalidate_view();
+        Some(delta)
+    }
+
+    /// Append the identities of a precharged run of fresh literal rows.
+    /// A sparse receiver or a representation change needs scalar admission.
+    pub(super) fn append_packed_objects(&mut self, index: u32, ids: Range<u32>) -> Option<u64> {
+        let count = ids.end.checked_sub(ids.start)?;
+        let after = index.checked_add(count)?;
+        if count == 0 || after > DENSE_INDEX_LIMIT {
+            return None;
+        }
+        let (length, DenseElems::PackedVal(packed)) = self.packed_append_target(index)? else {
+            return None;
+        };
+        if packed.values.len() != index as usize {
+            return None;
+        }
+        packed
+            .values
+            .extend(ids.map(|id| TaggedVal::from_object_id(super::ObjectId(id))));
+        *length = TaggedVal::from_smi(after as i32);
+        self.invalidate_view();
+        Some(u64::from(count) * size_of::<TaggedVal>() as u64)
+    }
+
+    #[inline]
+    fn packed_append_target(&mut self, index: u32) -> Option<(&mut TaggedVal, &mut DenseElems)> {
         let OrdinaryProps::ShapedInline {
             shape,
             slots: ShapeWords::Inline { len: 1, tags },
@@ -2789,30 +2840,7 @@ impl ObjectProperties {
         {
             return None;
         }
-        let delta = match (&mut self.dense_elems, value) {
-            (DenseElems::PackedSmi(values, head), Value::Int(n))
-                if available >= 4
-                    && values.len().checked_sub(*head as usize) == Some(index as usize) =>
-            {
-                values.push(i32::try_from(*n).ok()?);
-                4
-            }
-            (DenseElems::PackedVal(packed), value)
-                if available >= 8 && packed.values.len() == index as usize =>
-            {
-                let tag = match value {
-                    Value::Object(id) => TaggedVal::from_object_id(*id),
-                    Value::Int(n) => TaggedVal::from_smi(i32::try_from(*n).ok()?),
-                    _ => return None,
-                };
-                packed.values.push_back(tag);
-                8
-            }
-            _ => return None,
-        };
-        tags[0] = TaggedVal::from_smi((index + 1) as i32);
-        self.invalidate_view();
-        Some(delta)
+        Some((&mut tags[0], &mut self.dense_elems))
     }
 
     /// Publish an already admitted edit of a packed numeric array. All

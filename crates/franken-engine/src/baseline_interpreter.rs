@@ -10309,15 +10309,53 @@ impl Heap {
         available: u64,
         dense_shape: u32,
     ) -> Option<u64> {
+        self.grow_packed_array(index, elem_index, dense_shape, 1, |props| {
+            props.append_packed_same_kind(elem_index, value, available)
+        })
+    }
+
+    /// Publish an admitted run of fresh records without ever invoking guest
+    /// code or a collection between claiming the IDs and filling their slots.
+    fn append_packed_literal_rows(
+        &mut self,
+        index: usize,
+        before: u32,
+        dense_shape: u32,
+        shape: &Arc<ShapeDescriptor>,
+        rows: &[TaggedVal],
+    ) -> Option<std::ops::Range<u32>> {
+        let count = u32::try_from(rows.len().checked_div(shape.len())?).ok()?;
+        if !rows.len().is_multiple_of(shape.len()) {
+            return None;
+        }
+        let first = u32::try_from(self.len()).ok()?;
+        let ids = first..first.checked_add(count)?;
+        self.grow_packed_array(index, before, dense_shape, count, |props| {
+            props.append_packed_objects(before, ids.clone())
+        })?;
+        for fields in rows.chunks_exact(shape.len()) {
+            self.push_plain_literal(None, Arc::clone(shape), fields);
+        }
+        Some(ids)
+    }
+
+    #[inline]
+    fn grow_packed_array(
+        &mut self,
+        index: usize,
+        elem_index: u32,
+        dense_shape: u32,
+        count: u32,
+        append: impl FnOnce(&mut ObjectProperties) -> Option<u64>,
+    ) -> Option<u64> {
         let slot = HeapChunk::slot_mut(&mut self.chunks, index)?;
         if !slot.editable_dense_array(elem_index, dense_shape) {
             return None;
         }
         let object = &mut slot.object;
-        let delta = object
-            .properties
-            .append_packed_same_kind(elem_index, value, available)?;
-        object.cached_dense_length = Some(elem_index + 1);
+        let after = elem_index.checked_add(count)?;
+        let delta = append(&mut object.properties)?;
+        object.cached_dense_length = Some(after);
         if !slot.dirty.get() {
             slot.measured_bytes
                 .set(slot.measured_bytes.get().saturating_add(delta));

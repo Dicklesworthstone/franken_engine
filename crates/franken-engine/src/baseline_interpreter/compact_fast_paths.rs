@@ -18607,42 +18607,45 @@ mod tests {
                 415,
             ),
         ] {
-            for goal in [ParseGoal::Script, ParseGoal::Module] {
-                let module = lower_with_goal(src, goal);
-                let program = CompactTier1Program::compile(&module).unwrap();
-                let run = |plan| {
-                    let mut config = InterpreterConfig::quickjs_defaults();
-                    config.granted_capabilities = test_capabilities();
-                    config.instruction_budget = 100_000;
-                    let mut core = InterpreterCore::new(config, "regexp-decline");
-                    core.jit_hot_threshold = 16;
-                    let result = core
-                        .execute_with_trace_handoff(&module, plan, TraceHandoff::RetainInCore)
-                        .unwrap();
-                    assert_eq!(result.value, Value::Int(answer), "{src}");
-                    core
-                };
-                REGEXP_BATCH_TRIPS.with(|total| total.set(0));
-                let fast = run(Some(&program));
-                assert_eq!(REGEXP_BATCH_TRIPS.with(|total| total.get()), 0, "{src}");
-                let ordinary = run(None);
-                assert_eq!(
-                    fast.instructions_executed, ordinary.instructions_executed,
-                    "{src}"
-                );
-                assert_eq!(
-                    fast.legacy_regexp_generation, ordinary.legacy_regexp_generation,
-                    "{src}"
-                );
-                assert_eq!(
-                    fast.legacy_regexp_match, ordinary.legacy_regexp_match,
-                    "{src}"
-                );
-                assert_eq!(
-                    fast.nondeterminism_trace, ordinary.nondeterminism_trace,
-                    "{src}"
-                );
-            }
+            assert_declines_in_both_goals(src, answer, &REGEXP_BATCH_TRIPS);
+        }
+    }
+
+    fn assert_declines_in_both_goals(
+        src: &str,
+        answer: i64,
+        trips: &'static std::thread::LocalKey<std::cell::Cell<u64>>,
+    ) {
+        for goal in [ParseGoal::Script, ParseGoal::Module] {
+            let module = lower_with_goal(src, goal);
+            let program = CompactTier1Program::compile(&module).unwrap();
+            let run = |plan| {
+                let mut config = InterpreterConfig::quickjs_defaults();
+                config.granted_capabilities = test_capabilities();
+                config.instruction_budget = 100_000;
+                let mut core = InterpreterCore::new(config, "batch-decline");
+                core.jit_hot_threshold = 16;
+                let result = core
+                    .execute_with_trace_handoff(&module, plan, TraceHandoff::RetainInCore)
+                    .unwrap();
+                assert_eq!(result.value, Value::Int(answer), "{src}");
+                core
+            };
+            trips.set(0);
+            let fast = run(Some(&program));
+            assert_eq!(trips.get(), 0, "{src}");
+            let ordinary = run(None);
+            assert_call_state(&fast, &ordinary);
+            assert_eq!(fast.events, ordinary.events);
+            assert!(fast.heap.value == ordinary.heap.value, "{src}");
+            assert_eq!(
+                fast.legacy_regexp_generation, ordinary.legacy_regexp_generation,
+                "{src}"
+            );
+            assert_eq!(
+                fast.legacy_regexp_match, ordinary.legacy_regexp_match,
+                "{src}"
+            );
         }
     }
 
@@ -19334,29 +19337,66 @@ mod tests {
                 1833,
             ),
         ] {
-            for goal in [ParseGoal::Script, ParseGoal::Module] {
-                let module = lower_with_goal(src, goal);
-                let program = CompactTier1Program::compile(&module).unwrap();
-                let run = |plan| {
-                    let mut config = InterpreterConfig::quickjs_defaults();
-                    config.granted_capabilities = test_capabilities();
-                    config.instruction_budget = 100_000;
-                    let mut core = InterpreterCore::new(config, "index-decline");
-                    core.jit_hot_threshold = 16;
-                    let result = core
-                        .execute_with_trace_handoff(&module, plan, TraceHandoff::RetainInCore)
-                        .unwrap();
-                    assert_eq!(result.value, Value::Int(answer), "{src}");
-                    core
-                };
-                ARRAY_SCAN_TRIPS.set(0);
-                let fast = run(Some(&program));
-                assert_eq!(ARRAY_SCAN_TRIPS.get(), 0, "{src}");
-                let ordinary = run(None);
-                assert_call_state(&fast, &ordinary);
-                assert_eq!(fast.events, ordinary.events);
-                assert!(fast.heap.value == ordinary.heap.value, "{src}");
+            assert_declines_in_both_goals(src, answer, &ARRAY_SCAN_TRIPS);
+        }
+    }
+
+    const APPENDED_ROW_CASES: &[(&str, i64)] = &[
+        (
+            "var a=[],i=0;while(i<653){a.push({num:i,key:'r'+i});i=i+1;}a[0].num=33;a[0].num+a[1].num+a[652].num+a[10].key.length+a[652].key.length+a.length;",
+            1346,
+        ),
+        (
+            "var a=[],b=a,i=551;while(i>0){b.push({x:i-1,y:i+2,k:i+'px'});i=i-1;}a[0].x+a[550].y+a[2].k.length+a.length;",
+            1109,
+        ),
+        (
+            "var q=[],i=0;while(i<623){q.push({seq:i,x:i%7,v:i+2});i=i+1;}q[0].seq=70;q[0].seq+q[622].v+q[513].x+q.length;",
+            1319,
+        ),
+    ];
+
+    #[test]
+    fn fast_tarjan_array_rows_keep_real_identities_aliases_and_tagged_fields() {
+        for goal in [ParseGoal::Script, ParseGoal::Module] {
+            assert_batched_state_with_goal(
+                APPENDED_ROW_CASES,
+                &super::shape_loop::ARRAY_ROW_TRIPS,
+                goal,
+            );
+            for &(src, answer) in APPENDED_ROW_CASES {
+                assert_budgets_with_goal(src, answer, goal);
             }
+            // This run crosses the inline string boundary mid-loop.
+            assert_budgets_with_goal(
+                "var a=[],i=0;while(i<519){a.push({i:i,v:'abc'+(i+600)});i=i+1;}a.length+a[399].v.length+a[400].v.length+a[518].i;",
+                1050,
+                goal,
+            );
+        }
+    }
+
+    #[test]
+    fn fast_tarjan_array_rows_decline_spills_overrides_and_frozen_targets() {
+        for (src, answer) in [
+            (
+                "var q=[],i=0;while(i<411){q.push({i:i,v:'prefix'+i});i=i+1;}q.length+q[99].v.length;",
+                419,
+            ),
+            (
+                "var a=[],i=0;while(i<318){a.push({i:i,k:'😀'+i});i=i+1;}a[204].k.length+a.length;",
+                323,
+            ),
+            (
+                "var a=[],i=0,n=0;a.push=function(r){n=n+r.i+1;};while(i<421){a.push({i:i,k:'a'+i});i=i+1;}a.length+n;",
+                88831,
+            ),
+            (
+                "var a=[],i=0;try{Object.freeze(a);while(i<500){a.push({n:i,k:'x'+i});i=i+1;}}catch(e){i=i+50;}i+a.length;",
+                50,
+            ),
+        ] {
+            assert_declines_in_both_goals(src, answer, &super::shape_loop::ARRAY_ROW_TRIPS);
         }
     }
 
@@ -19470,6 +19510,31 @@ mod tests {
     }
 
     fn assert_commit_headroom(source: &str, required: u64, slots: u64) {
+        assert_projection_headroom(source, required, slots, required, 8);
+    }
+
+    #[test]
+    fn fast_tarjan_array_rows_reserve_temporary_strings_and_every_record_before_commit() {
+        // Two fields, one array entry and six physical destinations plus
+        // the synthetic counter. Five name reads and one method lookup.
+        let retained = (super::MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES + 3 * 8) * 8;
+        let temporary = 7 * (InterpreterCore::estimate_string_bytes("") + 6);
+        assert_projection_headroom(
+            APPENDED_ROW_CASES[0].0,
+            retained + temporary,
+            8,
+            retained,
+            6,
+        );
+    }
+
+    fn assert_projection_headroom(
+        source: &str,
+        required: u64,
+        slots: u64,
+        retained: u64,
+        reads: u64,
+    ) {
         use super::{InterpreterError, ModuleIcKey, WitnessMode, shape_loop};
         use crate::checkpoint::{CancellationToken, CheckpointGuard, DensityConfig, LoopSite};
         let module = lower_script(source);
@@ -19570,11 +19635,11 @@ mod tests {
             assert_eq!(fast.heap.value.estimated_bytes(), bytes);
         } else {
             assert_eq!(batch.iterations, slots);
-            assert_eq!(batch.heap_delta, required as i64);
-            assert_eq!(fast.heap.value.estimated_bytes(), bytes + required);
+            assert_eq!(batch.heap_delta, retained as i64);
+            assert_eq!(fast.heap.value.estimated_bytes(), bytes + retained);
             assert_eq!(
                 batch.det_witness.event_count,
-                witness.event_count + 8 * slots
+                witness.event_count + reads * slots
             );
             for index in initial_heap.len()..fast.heap.value.len() {
                 assert!(

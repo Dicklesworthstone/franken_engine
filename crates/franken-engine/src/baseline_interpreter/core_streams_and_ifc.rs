@@ -10431,6 +10431,7 @@ impl InterpreterCore {
         self.next_timer_id = 0;
         self.active_timers.clear();
         self.pending_timer_tasks.clear();
+        self.signal_timer_registrations.clear();
         self.unref_timer_ids.clear();
         self.atomics_async_waiters.clear();
         self.wasm_runtime.clear();

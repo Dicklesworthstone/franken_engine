@@ -2043,7 +2043,7 @@ impl InterpreterCore {
                 // re-scheduling, and timers/promises fulfillment all live
                 // there. Dispatched BEFORE the raw-closure path so the
                 // sentinel handler of a promise timer is never invoked.
-                if let Some(task) = self.pending_timer_tasks.remove(&macrotask.registration_seq) {
+                if let Some(task) = self.take_pending_timer_task(macrotask.registration_seq) {
                     return self.execute_pending_timer_task(task, module);
                 }
 
@@ -2382,6 +2382,7 @@ impl InterpreterCore {
                 promise,
                 value,
                 label,
+                ..
             } => {
                 self.active_timers.remove(&task.timer_id);
                 self.unref_timer_ids.remove(&task.timer_id);
@@ -2837,6 +2838,184 @@ impl InterpreterCore {
         Ok(Value::Undefined)
     }
 
+    pub(super) fn dispatch_promise_timer(
+        &mut self,
+        module: Option<&Ir3Module>,
+        args: RegRange,
+        immediate: bool,
+    ) -> Result<Value, InterpreterError> {
+        // No receiver slot. setImmediate(value, options) omits the delay.
+        let delay = if immediate {
+            None
+        } else {
+            self.builtin_arg(args, 0)?
+        };
+        let index = u32::from(!immediate);
+        let value = self.builtin_arg(args, index)?.unwrap_or(Value::Undefined);
+        let mut label = self.join_arg_range_label(args)?;
+        let options = match self.builtin_arg(args, index + 1)? {
+            None | Some(Value::Undefined) => PromiseTimerOptions::default(),
+            Some(options) => match self.promise_timer_options(module, options, &mut label) {
+                Ok(options) => options,
+                // The same IfAbruptRejectPromise conversion used for iterable
+                // acquisition preserves thrown values and propagates hard
+                // capability, memory, cancellation and execution refusals.
+                Err(error) => return self.reject_promise_combinator_input(error, label),
+            },
+        };
+        self.timers_promises_schedule_from_values(delay, value, immediate, label, options)
+    }
+
+    fn promise_timer_options(
+        &mut self,
+        module: Option<&Ir3Module>,
+        options: Value,
+        label: &mut Label,
+    ) -> Result<PromiseTimerOptions, InterpreterError> {
+        fn invalid(core: &mut InterpreterCore, message: &str) -> InterpreterError {
+            core.throw_buffer_node_error("TypeError", "ERR_INVALID_ARG_TYPE", message.to_string())
+        }
+        let id = match options {
+            Value::Object(id) if !self.generic_is_array(id)? => id,
+            _ => return Err(invalid(self, "The \"options\" argument must be an object")),
+        };
+        *label = self.join_value_intrinsic_ifc_label(
+            std::mem::replace(label, Label::Public),
+            &Value::Object(id),
+        )?;
+        let read = |core: &mut InterpreterCore, key: &str, label: &mut Label| {
+            let key = RuntimePropertyKey::String(JsString::from(key));
+            let property = core.runtime_property_label(id, &key);
+            *label = core.join_owned_label_with_temporary_budget(
+                std::mem::replace(label, Label::Public),
+                &property,
+            )?;
+            core.clear_pending_hostcall_result_label();
+            let value =
+                core.proxy_aware_get_runtime_property(module, id, &key, Value::Object(id), 0)?;
+            if let Some(observed) = core.take_pending_hostcall_result_label() {
+                *label = core.join_owned_label_with_temporary_budget(
+                    std::mem::replace(label, Label::Public),
+                    &observed,
+                )?;
+            }
+            *label = core
+                .join_value_intrinsic_ifc_label(std::mem::replace(label, Label::Public), &value)?;
+            Ok::<_, InterpreterError>(value)
+        };
+        let signal =
+            |core: &mut InterpreterCore, label: &mut Label| match read(core, "signal", label)? {
+                Value::Undefined => Ok(None),
+                Value::Object(id) if core.is_abort_signal(id) => Ok(Some(id)),
+                _ => Err(invalid(
+                    core,
+                    "The \"options.signal\" property must be an AbortSignal",
+                )),
+            };
+        let unref = |core: &mut InterpreterCore, label: &mut Label| match read(core, "ref", label)?
+        {
+            Value::Undefined => Ok(false),
+            Value::Bool(referenced) => Ok(!referenced),
+            _ => Err(invalid(
+                core,
+                "The \"options.ref\" property must be a boolean",
+            )),
+        };
+        // Node probes for each option before validation, then reads both for
+        // use. Accessors and proxies can observe every read or throw midway.
+        if !matches!(read(self, "signal", label)?, Value::Undefined) {
+            signal(self, label)?;
+        }
+        if !matches!(read(self, "ref", label)?, Value::Undefined) {
+            unref(self, label)?;
+        }
+        let signal = signal(self, label)?;
+        let unref = match signal {
+            Some(id) => {
+                self.with_gc_nested_request(vec![Value::Object(id)], |core| unref(core, label))?
+            }
+            None => unref(self, label)?,
+        };
+        Ok(PromiseTimerOptions { signal, unref })
+    }
+
+    fn promise_timer_abort_error(
+        &mut self,
+        signal: ObjectId,
+        label: &Label,
+    ) -> Result<crate::object_model::JsValue, InterpreterError> {
+        let prototype = self.ensure_builtin_prototype("Error")?;
+        let error = self.alloc_object_with_prototype(Some(prototype))?;
+        self.initialize_error_like_object(error, "AbortError", "The operation was aborted".into())?;
+        self.set_object_property(error, "code".into(), Value::str("ABORT_ERR"))?;
+        self.set_object_property(error, "cause".into(), self.abort_signal_reason(signal))?;
+        self.hide_internal_slots(error, &["cause"])?;
+        if label != &Label::Public {
+            self.join_object_mutation_label(error, label)?;
+        }
+        Ok(Self::value_to_js_value(&Value::Object(error)))
+    }
+
+    /// Detach the jobs in one pass over the timer lanes, then reject in
+    /// registration order before guest listeners run. Even if constructing
+    /// a rejection fails, release all the detached payloads and references.
+    pub(super) fn abort_promise_timers(
+        &mut self,
+        signal: ObjectId,
+        abort_label: &Label,
+    ) -> Result<(), InterpreterError> {
+        let registrations = (signal, 0)..=(signal, u64::MAX);
+        if self
+            .signal_timer_registrations
+            .range(registrations.clone())
+            .next()
+            .is_none()
+        {
+            return Ok(());
+        }
+        self.unschedule_pending_timer_tasks(Some(signal));
+        let mut result = Ok(());
+        while let Some(&(_, sequence)) = self
+            .signal_timer_registrations
+            .range(registrations.clone())
+            .next()
+        {
+            let Some(task) = self.take_pending_timer_task(sequence) else {
+                return Err(InterpreterError::InternalError {
+                    details: "signal lost its pending Promise timer".to_string(),
+                });
+            };
+            self.estimated_memory_bytes = self
+                .estimated_memory_bytes
+                .saturating_sub(Self::estimate_pending_timer_task_bytes(&task));
+            self.active_timers.remove(&task.timer_id);
+            self.unref_timer_ids.remove(&task.timer_id);
+            let (promise, label) = match task.kind {
+                PendingTimerTaskKind::PromiseResolve {
+                    promise,
+                    label,
+                    signal: Some(owner),
+                    ..
+                } if owner == signal => (promise, label),
+                _ => {
+                    return Err(InterpreterError::InternalError {
+                        details: "signal does not own its pending Promise timer".to_string(),
+                    });
+                }
+            };
+            result = result.and_then(|()| {
+                self.check_event_job_cancellation()?;
+                let label = self.join_owned_label_with_temporary_budget(label, abort_label)?;
+                let label = self.join_value_intrinsic_ifc_label(label, &Value::Object(signal))?;
+                let label =
+                    self.join_value_intrinsic_ifc_label(label, &Value::Promise(promise.0))?;
+                let reason = self.promise_timer_abort_error(signal, &label)?;
+                self.reject_promise(promise, reason, label)
+            });
+        }
+        result
+    }
+
     /// bd-suwvw: timers/promises setTimeout/setImmediate core — a pending
     /// promise fulfilled with `value` when the scheduled task fires. The
     /// macrotask handler is an inert sentinel; `execute_pending_timer_task`
@@ -2847,6 +3026,7 @@ impl InterpreterCore {
         value: Value,
         immediate: bool,
         registration_label: Label,
+        options: PromiseTimerOptions,
     ) -> Result<Value, InterpreterError> {
         let delay_ms = if immediate {
             0
@@ -2861,6 +3041,14 @@ impl InterpreterCore {
             label = self.join_owned_label_with_temporary_budget(label, exec_ctx)?;
         }
         label = self.join_value_intrinsic_ifc_label(label, &value)?;
+        if let Some(signal) = options.signal {
+            label = self.join_value_intrinsic_ifc_label(label, &Value::Object(signal))?;
+            if self.abort_signal_is_aborted(signal) {
+                let reason = self.promise_timer_abort_error(signal, &label)?;
+                let rejected = self.create_rejected_promise(reason, label)?;
+                return Ok(Value::Promise(rejected.0));
+            }
+        }
         let timer_id = self.next_timer_id;
         let promise = self.create_promise()?;
         if label != Label::Public
@@ -2875,6 +3063,7 @@ impl InterpreterCore {
                 promise,
                 value,
                 label,
+                signal: options.signal,
             },
         };
         self.active_timers.insert(
@@ -2889,6 +3078,9 @@ impl InterpreterCore {
             self.active_timers.remove(&timer_id);
             self.rollback_fresh_promise(promise);
             return Err(error);
+        }
+        if options.unref {
+            self.unref_timer_ids.insert(timer_id);
         }
         self.next_timer_id = self.next_timer_id.wrapping_add(1);
         self.emit_witness(

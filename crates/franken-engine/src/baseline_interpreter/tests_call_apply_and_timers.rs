@@ -8304,6 +8304,89 @@ mod numeric_error_message_tests {
 mod event_loop_timer_microtask_tests {
 
     #[test]
+    fn timer_promises_real_module_observes_cancellation_liveness_and_option_reads() {
+        use crate::ir_contract::Ir0Module;
+        use crate::lowering_pipeline::{LoweringContext, lower_ir0_to_ir3};
+
+        // Node and Bun agree on the first two programs. In the third,
+        // follow Node's getter order and rejected (not thrown) marker.
+        let cases: [(&str, &[&str]); 3] = [
+            (
+                r#"
+                const timers = require('node:timers/promises');
+                const c = new AbortController();
+                const reason = {id: 57};
+                const p = timers.scheduler.wait(60000, {signal:c.signal});
+                p.then(() => console.log('late'), e => console.log(e.name, e.code, e.cause === reason, e instanceof Error));
+                const never = timers.setTimeout(60000, 'too late', {ref:false});
+                never.then(v => console.log(v));
+                queueMicrotask(() => { c.abort(reason); c.abort(null); });
+                "#,
+                &["AbortError ABORT_ERR true true"],
+            ),
+            (
+                r#"
+                const timers = require('node:timers/promises');
+                const c = new AbortController();
+                const why = new Error('stop');
+                c.abort(why);
+                timers.setImmediate('late', {signal:c.signal}).catch(e => console.log(e.name, e.code, e.cause === why));
+                timers.setTimeout(1, 'bad', {ref: 0}).catch(e => console.log(e.name, e.code));
+                timers.scheduler.wait(1, {signal:{}}).catch(e => console.log(e.name, e.code));
+                timers.setImmediate('good').then(v=>console.log(v));
+                "#,
+                &[
+                    "AbortError ABORT_ERR true",
+                    "TypeError ERR_INVALID_ARG_TYPE",
+                    "TypeError ERR_INVALID_ARG_TYPE",
+                    "good",
+                ],
+            ),
+            (
+                r#"
+                const {setTimeout: wait} = require('node:timers/promises');
+                const reads = [];
+                const marker = {};
+                const c = new AbortController();
+                wait(1, 'done', {
+                    get signal() { reads.push('signal'); return c.signal; },
+                    get ref() { reads.push('ref'); return true; }
+                }).then(v=>console.log(v,reads.join(',')));
+                wait(1,'lost',{get ref(){throw marker;}}).catch(e=>console.log('getter',e===marker));
+                "#,
+                &["getter true", "done signal,signal,ref,ref,signal,ref"],
+            ),
+        ];
+        for (source, expected) in cases {
+            let tree = crate::parser_api_stability::parse_script(source).unwrap();
+            let module = lower_ir0_to_ir3(
+                &Ir0Module::from_syntax_tree(tree, "timer-options.cjs"),
+                &LoweringContext::new("timer-options", "cancellation", "builtin-only")
+                    .with_authenticated_commonjs_runtime_bindings(),
+            )
+            .unwrap()
+            .ir3;
+            for mut config in [
+                InterpreterConfig::quickjs_defaults(),
+                InterpreterConfig::v8_defaults(),
+            ] {
+                config.granted_capabilities = RuntimeCapability::ALL.into_iter().collect();
+                config.commonjs_entry = true;
+                let mut core = InterpreterCore::new(config, "timer-options");
+                let result = core.execute(&module).unwrap();
+                let messages = result
+                    .console_output
+                    .iter()
+                    .map(|line| line.message.as_str())
+                    .collect::<Vec<_>>();
+                assert_eq!(messages, expected);
+                assert!(core.signal_timer_registrations.is_empty());
+                assert!(core.event_loop.clock.now_ms() < 60_000);
+            }
+        }
+    }
+
+    #[test]
     fn timer_promise_getter_keeps_unrelated_caller_snapshot_roots() {
         use crate::ir_contract::Ir0Module;
         use crate::lowering_pipeline::{LoweringContext, lower_ir0_to_ir3};
@@ -8348,6 +8431,7 @@ mod event_loop_timer_microtask_tests {
                     Value::Int(0),
                     immediate,
                     Label::Public,
+                    PromiseTimerOptions::default(),
                 )
                 .unwrap();
                 let before = core.gc_stats().collections;
@@ -8370,6 +8454,7 @@ mod event_loop_timer_microtask_tests {
                         value,
                         immediate,
                         Label::Public,
+                        PromiseTimerOptions::default(),
                     )
                     .unwrap();
                 core.write_reg(61, promise).unwrap();
@@ -8462,11 +8547,13 @@ mod event_loop_timer_microtask_tests {
                         promise,
                         value,
                         label,
+                        signal,
                     } = &task.kind
                     else {
                         panic!("timer promises dispatch must retain a resolution task");
                     };
                     assert_eq!(*promise, handle);
+                    assert!(signal.is_none());
                     assert_eq!(value, expected);
                     assert_eq!(label, &Label::Secret);
                     let scheduled = core.event_loop.macrotasks.iter_pending().next().unwrap();
@@ -8529,6 +8616,7 @@ mod event_loop_timer_microtask_tests {
                     value.clone(),
                     immediate,
                     label.clone(),
+                    PromiseTimerOptions::default(),
                 )
                 .unwrap();
             let registration_bytes = probe.estimated_memory_bytes() - probe_baseline;
@@ -8558,6 +8646,7 @@ mod event_loop_timer_microtask_tests {
                         value.clone(),
                         immediate,
                         label.clone(),
+                        PromiseTimerOptions::default(),
                     ),
                     Err(InterpreterError::MemoryBudgetExceeded { .. })
                 ));
@@ -8582,6 +8671,7 @@ mod event_loop_timer_microtask_tests {
                         value.clone(),
                         immediate,
                         label.clone(),
+                        PromiseTimerOptions::default(),
                     )
                     .expect("retry at the exact scheduling budget"),
                     expected_promise
@@ -8612,6 +8702,7 @@ mod event_loop_timer_microtask_tests {
                     )),
                     immediate,
                     Label::Secret,
+                    PromiseTimerOptions::default(),
                 )
                 .unwrap()
             else {

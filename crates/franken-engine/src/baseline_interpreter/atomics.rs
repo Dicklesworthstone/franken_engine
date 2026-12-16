@@ -629,6 +629,7 @@ impl InterpreterCore {
                     promise,
                     value: Value::str("timed-out"),
                     label: Label::Public,
+                    signal: None,
                 },
             };
             self.active_timers.insert(

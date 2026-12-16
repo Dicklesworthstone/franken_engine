@@ -2808,6 +2808,12 @@ struct PendingTimerTask {
     kind: PendingTimerTaskKind,
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+struct PromiseTimerOptions {
+    signal: Option<ObjectId>,
+    unref: bool,
+}
+
 /// A filesystem Promise settles in the same I/O lane as the facade's callback.
 /// The map retains both values until adoption/rejection finishes, including
 /// observable thenable lookup on a returned Buffer.
@@ -2859,6 +2865,7 @@ enum PendingTimerTaskKind {
         promise: crate::promise_model::PromiseHandle,
         value: Value,
         label: Label,
+        signal: Option<ObjectId>,
     },
 }
 
@@ -20825,6 +20832,9 @@ pub struct InterpreterCore {
     /// (see [`PendingTimerTask`]). Entries are drained when their macrotask
     /// fires, so the map only holds in-flight timers.
     pending_timer_tasks: BTreeMap<u64, PendingTimerTask>,
+    /// Ordered, non-owning index of cancellable one-shot Promise timers.
+    /// Its entries are charged to the matching pending tasks.
+    signal_timer_registrations: BTreeSet<(ObjectId, u64)>,
     /// bd-suwvw: timer ids whose handles were `unref()`'d. The idle event
     /// loop drain exits when every pending macrotask is an unref'd (or
     /// cancelled) timer, matching Node's "unref'd timers don't keep the

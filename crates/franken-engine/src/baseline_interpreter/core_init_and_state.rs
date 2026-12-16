@@ -1508,6 +1508,7 @@ impl InterpreterCore {
             next_timer_id: 0,
             active_timers: BTreeMap::new(),
             pending_timer_tasks: BTreeMap::new(),
+            signal_timer_registrations: BTreeSet::new(),
             unref_timer_ids: BTreeSet::new(),
             atomics_async_waiters: Vec::new(),
             wasm_runtime: wasm_global::WasmRuntimeState::default(),

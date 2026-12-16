@@ -18243,34 +18243,8 @@ impl InterpreterCore {
                 Ok(Value::Undefined)
             }
 
-            "builtin:TimersPromisesSetTimeout" => {
-                // require('timers/promises').setTimeout(ms[, value]) —
-                // returns a promise fulfilled with `value` after `ms`
-                // (bd-suwvw). Slot-0 convention (no receiver placeholder).
-                let delay_val = if args.count > 0 {
-                    Some(self.read_reg(args.start)?)
-                } else {
-                    None
-                };
-                let value = if args.count > 1 {
-                    self.read_reg(args.start + 1)?
-                } else {
-                    Value::Undefined
-                };
-                let label = self.join_arg_range_label(args)?;
-                self.timers_promises_schedule_from_values(delay_val, value, false, label)
-            }
-
-            "builtin:TimersPromisesSetImmediate" => {
-                // require('timers/promises').setImmediate([value]) (bd-suwvw).
-                let value = if args.count > 0 {
-                    self.read_reg(args.start)?
-                } else {
-                    Value::Undefined
-                };
-                let label = self.join_arg_range_label(args)?;
-                self.timers_promises_schedule_from_values(None, value, true, label)
-            }
+            "builtin:TimersPromisesSetTimeout" | "builtin:TimersPromisesSetImmediate" => self
+                .dispatch_promise_timer(module, args, cap == "builtin:TimersPromisesSetImmediate"),
 
             "builtin:TimersPromisesSetInterval" => {
                 // require('timers/promises').setInterval([ms[, value]]) —

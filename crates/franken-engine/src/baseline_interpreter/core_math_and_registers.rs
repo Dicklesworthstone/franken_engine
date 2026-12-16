@@ -4309,11 +4309,19 @@ impl InterpreterCore {
                 .saturating_add(Self::estimate_value_bytes(callback))
                 .saturating_add(Self::estimate_value_vec_bytes(args))
                 .saturating_add(Self::estimate_label_bytes(label)),
-            PendingTimerTaskKind::PromiseResolve { value, label, .. } => {
-                MEMORY_ESTIMATE_MAP_ENTRY_BYTES
-                    .saturating_add(Self::estimate_value_bytes(value))
-                    .saturating_add(Self::estimate_label_bytes(label))
-            }
+            PendingTimerTaskKind::PromiseResolve {
+                value,
+                label,
+                signal,
+                ..
+            } => MEMORY_ESTIMATE_MAP_ENTRY_BYTES
+                .saturating_add(Self::estimate_value_bytes(value))
+                .saturating_add(Self::estimate_label_bytes(label))
+                .saturating_add(if signal.is_some() {
+                    MEMORY_ESTIMATE_MAP_ENTRY_BYTES + std::mem::size_of::<(ObjectId, u64)>() as u64
+                } else {
+                    0
+                }),
         }
     }
 
@@ -4365,12 +4373,31 @@ impl InterpreterCore {
                 self.estimated_memory_bytes.saturating_sub(retained_bytes);
             return Err(error);
         }
+        if let PendingTimerTaskKind::PromiseResolve {
+            signal: Some(signal),
+            ..
+        } = &task.kind
+        {
+            self.signal_timer_registrations.insert((*signal, sequence));
+        }
         self.pending_timer_tasks.insert(sequence, task);
         Ok(sequence)
     }
 
+    pub(super) fn take_pending_timer_task(&mut self, sequence: u64) -> Option<PendingTimerTask> {
+        let task = self.pending_timer_tasks.remove(&sequence)?;
+        if let PendingTimerTaskKind::PromiseResolve {
+            signal: Some(signal),
+            ..
+        } = &task.kind
+        {
+            self.signal_timer_registrations.remove(&(*signal, sequence));
+        }
+        Some(task)
+    }
+
     pub(super) fn cancel_pending_timer_registration(&mut self, sequence: u64) {
-        if let Some(task) = self.pending_timer_tasks.remove(&sequence) {
+        if let Some(task) = self.take_pending_timer_task(sequence) {
             self.estimated_memory_bytes = self
                 .estimated_memory_bytes
                 .saturating_sub(Self::estimate_pending_timer_task_bytes(&task));
@@ -4384,11 +4411,31 @@ impl InterpreterCore {
             .saturating_sub(released_promise_bytes);
     }
 
+    /// Detach the timer jobs together. Callers retire the matching payloads
+    /// and references synchronously, before any guest code can run again.
+    pub(super) fn unschedule_pending_timer_tasks(&mut self, signal: Option<ObjectId>) {
+        let before = self.event_loop.estimated_memory_bytes();
+        let pending = &self.pending_timer_tasks;
+        let index = &self.signal_timer_registrations;
+        self.event_loop
+            .macrotasks
+            .cancel_timers_matching(|seq| match signal {
+                Some(id) => index.contains(&(id, seq)),
+                None => pending.contains_key(&seq),
+            });
+        let released = before.saturating_sub(self.event_loop.estimated_memory_bytes());
+        self.estimated_memory_bytes = self.estimated_memory_bytes.saturating_sub(released);
+    }
+
     pub(super) fn cancel_all_pending_timer_tasks(&mut self) {
-        let pending_sequences = self.pending_timer_tasks.keys().copied().collect::<Vec<_>>();
-        for sequence in pending_sequences {
-            self.cancel_pending_timer_registration(sequence);
+        if !self.pending_timer_tasks.is_empty() {
+            self.unschedule_pending_timer_tasks(None);
+            self.estimated_memory_bytes = self
+                .estimated_memory_bytes
+                .saturating_sub(self.pending_timer_tasks_memory_bytes());
+            self.pending_timer_tasks.clear();
         }
+        self.signal_timer_registrations.clear();
         self.active_timers.clear();
         self.unref_timer_ids.clear();
     }

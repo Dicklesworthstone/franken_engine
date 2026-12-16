@@ -2496,6 +2496,7 @@ impl InterpreterCore {
             next_timer_id: _,
             active_timers,
             pending_timer_tasks,
+            signal_timer_registrations: _,
             unref_timer_ids: _,
             atomics_async_waiters,
             wasm_runtime,
@@ -2785,9 +2786,17 @@ impl InterpreterCore {
                     m.value(callback);
                     args.iter().for_each(|value| m.value(value));
                 }
-                PendingTimerTaskKind::PromiseResolve { promise, value, .. } => {
+                PendingTimerTaskKind::PromiseResolve {
+                    promise,
+                    value,
+                    signal,
+                    ..
+                } => {
                     m.promise(promise.0);
                     m.value(value);
+                    if let Some(id) = signal {
+                        m.object(*id);
+                    }
                 }
             }
         }

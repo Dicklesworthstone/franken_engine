@@ -2330,16 +2330,28 @@ impl MacrotaskLane {
     /// Entries are moved into a temporary vector and rebuilt into a heap so
     /// cancellation neither clones retained labels nor violates heap order.
     fn remove_registration(&mut self, registration_seq: u64) -> Option<Macrotask> {
-        let mut entries = std::mem::take(&mut self.heap).into_vec();
-        let removed = entries
+        let index = self
+            .heap
+            .as_slice()
             .iter()
-            .position(|entry| entry.task.registration_seq == registration_seq)
-            .map(|index| entries.swap_remove(index).task);
+            .position(|entry| entry.task.registration_seq == registration_seq)?;
+        let mut entries = std::mem::take(&mut self.heap).into_vec();
+        let removed = entries.swap_remove(index).task;
         self.heap = BinaryHeap::from(entries);
-        if let Some(task) = &removed {
-            self.release(task);
-        }
-        removed
+        self.release(&removed);
+        Some(removed)
+    }
+
+    fn cancel_matching(&mut self, cancel: &mut impl FnMut(u64) -> bool) {
+        self.heap.retain(|entry| {
+            if !cancel(entry.task.registration_seq) {
+                return true;
+            }
+            self.label_bytes = self
+                .label_bytes
+                .saturating_sub(estimate_label_memory_bytes(&entry.task.label));
+            false
+        });
     }
 
     fn memory_bytes(&self) -> u64 {
@@ -2516,6 +2528,13 @@ impl MacrotaskQueue {
             .chain(self.timer_tasks.heap.iter())
             .chain(self.io_completion_tasks.heap.iter())
             .map(|entry| &entry.task)
+    }
+
+    /// Cancel a group of timers with one pass over each affected lane.
+    /// Registration ordinals are never reused here, unlike launch rollback.
+    pub(crate) fn cancel_timers_matching(&mut self, mut cancel: impl FnMut(u64) -> bool) {
+        self.immediate_tasks.cancel_matching(&mut cancel);
+        self.timer_tasks.cancel_matching(&mut cancel);
     }
 
     /// Remove and return one pending task by registration sequence.
@@ -3869,6 +3888,59 @@ mod tests {
         assert_eq!(cancelled.label, label);
         assert_eq!(event_loop.estimated_memory_bytes(), 0);
         assert!(event_loop.cancel_registration(registration_seq).is_none());
+    }
+
+    #[test]
+    fn batch_timer_cancellation_preserves_unrelated_lanes_ties_and_charges() {
+        let mut batched = EventLoop::new();
+        let mut removed = Vec::new();
+        let mut timers = 0;
+        for id in 0..257 {
+            let handler = ClosureHandle(id);
+            let label = Label::Custom {
+                name: format!("origin-{id}"),
+                level: 2,
+            };
+            let seq = match id % 4 {
+                0 => batched.set_immediate(handler, label),
+                1 => batched.set_timeout(handler, u64::from(id % 7), label),
+                2 => batched.schedule_io_completion(handler, label),
+                _ => batched.schedule_message_channel(handler, label),
+            };
+            if id % 4 < 2 {
+                timers += 1;
+                if id % 3 != 0 {
+                    removed.push(seq);
+                }
+            }
+        }
+        let mut reference = batched.clone();
+        for seq in removed {
+            reference.cancel_registration(seq).unwrap();
+        }
+        let mut visits = 0;
+        batched.macrotasks.cancel_timers_matching(|seq| {
+            visits += 1;
+            seq % 3 != 0
+        });
+        assert_eq!(visits, timers);
+        assert_eq!(
+            batched.estimated_memory_bytes(),
+            reference.estimated_memory_bytes()
+        );
+        assert_eq!(
+            batched.set_timeout(ClosureHandle(300), 1, Label::Public),
+            257
+        );
+        assert_eq!(
+            reference.set_timeout(ClosureHandle(300), 1, Label::Public),
+            257
+        );
+        while let Some(task) = reference.macrotasks.dequeue_ready(u64::MAX) {
+            assert_eq!(batched.macrotasks.dequeue_ready(u64::MAX), Some(task));
+        }
+        assert!(batched.macrotasks.is_empty());
+        assert_eq!(batched.estimated_memory_bytes(), 0);
     }
 
     #[test]

@@ -1034,6 +1034,7 @@ impl InterpreterCore {
         signal: ObjectId,
         label: &Label,
     ) -> Result<(), InterpreterError> {
+        self.abort_promise_timers(signal, label)?;
         // No guest code runs while these records are removed. Detach the
         // snapshot first so removing N listeners does not repeatedly rebuild
         // this signal's abort list. The target lists retain live records until
@@ -1690,13 +1691,13 @@ impl InterpreterCore {
             .is_some_and(|object| object.event_slots().is_some())
     }
 
-    fn is_abort_signal(&self, id: ObjectId) -> bool {
+    pub(super) fn is_abort_signal(&self, id: ObjectId) -> bool {
         self.heap
             .get(id.0 as usize)
             .is_some_and(|object| object.abort_signal_slots().is_some())
     }
 
-    fn abort_signal_is_aborted(&self, id: ObjectId) -> bool {
+    pub(super) fn abort_signal_is_aborted(&self, id: ObjectId) -> bool {
         self.heap
             .get(id.0 as usize)
             .and_then(HeapObject::abort_signal_slots)
@@ -1734,7 +1735,7 @@ impl InterpreterCore {
         }
     }
 
-    fn abort_signal_reason(&self, id: ObjectId) -> Value {
+    pub(super) fn abort_signal_reason(&self, id: ObjectId) -> Value {
         self.heap
             .get(id.0 as usize)
             .and_then(HeapObject::abort_signal_slots)
@@ -2046,6 +2047,206 @@ mod abort_graph_tests {
             iterator_handle: None,
             bound_object: None,
         }
+    }
+
+    #[test]
+    fn promise_timers_abort_in_order_without_dropping_an_unrelated_signal_or_its_roots() {
+        use crate::promise_model::{PromiseHandle, PromiseState};
+
+        let (mut core, module) = runtime();
+        core.config
+            .granted_capabilities
+            .insert(RuntimeCapability::Timer);
+        let first = core.alloc_abort_signal().unwrap();
+        let other = core.alloc_abort_signal().unwrap();
+        let mut handles = Vec::new();
+        for (signal, immediate, unref) in [
+            (first, false, false),
+            (other, true, true),
+            (first, true, true),
+        ] {
+            let Value::Promise(id) = core
+                .timers_promises_schedule_from_values(
+                    Some(Value::Int(60_000)),
+                    Value::str("unused"),
+                    immediate,
+                    Label::Public,
+                    PromiseTimerOptions {
+                        signal: Some(signal),
+                        unref,
+                    },
+                )
+                .unwrap()
+            else {
+                panic!("expected timer promise");
+            };
+            handles.push(PromiseHandle(id));
+        }
+        assert_eq!(core.signal_timer_registrations.len(), 3);
+        assert_eq!(core.unref_timer_ids.len(), 2);
+        assert!(!core.only_unref_or_cancelled_timers_pending());
+
+        // No register retains these signals. Both must remain reachable
+        // through their timer tasks until the tasks leave the queue.
+        let before = core.gc_stats().collections;
+        core.set_gc_stress_interval(Some(1));
+        core.gc_arm_event_loop(None);
+        core.gc_event_loop_safe_point();
+        core.gc_disarm_event_loop();
+        core.set_gc_stress_interval(None);
+        assert!(core.gc_stats().collections > before);
+        assert!(core.is_abort_signal(first));
+        assert!(core.is_abort_signal(other));
+        let reason = Value::Object(core.alloc_object_with_prototype(None).unwrap());
+        core.abort_signal(&module, first, reason.clone(), &Label::Secret)
+            .unwrap();
+        core.abort_signal(&module, first, Value::Undefined, &Label::Public)
+            .unwrap();
+        let mut errors = Vec::new();
+        for handle in [handles[0], handles[2]] {
+            let record = core.promise_store.get(handle).unwrap();
+            assert_eq!(record.label, Label::Secret);
+            let PromiseState::Rejected(value) = &record.state else {
+                panic!("aborted timer did not reject");
+            };
+            let Value::Object(error) = core.js_value_to_value(value) else {
+                panic!("expected AbortError");
+            };
+            let properties = &core.heap[error.0 as usize].properties;
+            assert_eq!(properties.get("code"), Some(&Value::str("ABORT_ERR")));
+            assert_eq!(properties.get("cause"), Some(&reason));
+            errors.push(error);
+        }
+        assert_ne!(errors[0], errors[1]);
+        assert_eq!(
+            core.promise_store.get(handles[1]).unwrap().state,
+            PromiseState::Pending
+        );
+        assert_eq!(core.signal_timer_registrations.len(), 1);
+        assert_eq!(core.pending_timer_tasks.len(), 1);
+        assert_eq!(core.active_timers.len(), 1);
+        assert_eq!(core.unref_timer_ids.len(), 1);
+        assert!(core.only_unref_or_cancelled_timers_pending());
+        core.cancel_all_pending_timer_tasks();
+        assert!(core.signal_timer_registrations.is_empty());
+        assert!(!core.event_loop.has_pending_work());
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+    }
+
+    #[test]
+    fn promise_timer_abort_budget_failure_retires_only_the_detached_jobs() {
+        let (mut core, module) = runtime();
+        core.config
+            .granted_capabilities
+            .insert(RuntimeCapability::Timer);
+        let first = core.alloc_abort_signal().unwrap();
+        let other = core.alloc_abort_signal().unwrap();
+        for id in 0..33 {
+            core.timers_promises_schedule_from_values(
+                Some(Value::Int(100)),
+                Value::Int(id),
+                id % 2 == 0,
+                Label::Public,
+                PromiseTimerOptions {
+                    signal: Some(if id == 17 { other } else { first }),
+                    unref: id != 17,
+                },
+            )
+            .unwrap();
+        }
+        let limit = core.config.max_total_memory_bytes;
+        core.config.max_total_memory_bytes = 0;
+        assert!(matches!(
+            core.abort_promise_timers(first, &Label::Secret),
+            Err(InterpreterError::MemoryBudgetExceeded { .. })
+        ));
+        core.config.max_total_memory_bytes = limit;
+        assert_eq!(core.signal_timer_registrations.len(), 1);
+        assert_eq!(core.signal_timer_registrations.first().unwrap().0, other);
+        assert_eq!(core.pending_timer_tasks.len(), 1);
+        assert_eq!(core.active_timers.len(), 1);
+        assert!(core.unref_timer_ids.is_empty());
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+        core.run_event_loop_until_idle_with_module(Some(&module))
+            .unwrap();
+        assert!(core.signal_timer_registrations.is_empty());
+        assert!(!core.event_loop.has_pending_work());
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+    }
+
+    #[test]
+    fn promise_timer_index_obeys_registration_budget_and_disappears_before_settlement() {
+        use crate::promise_model::{PromiseHandle, PromiseState};
+
+        let schedule = |core: &mut InterpreterCore, signal| {
+            core.timers_promises_schedule_from_values(
+                Some(Value::Int(5)),
+                Value::Int(42),
+                false,
+                Label::Secret,
+                PromiseTimerOptions {
+                    signal: Some(signal),
+                    unref: false,
+                },
+            )
+        };
+        let (mut probe, _) = runtime();
+        probe
+            .config
+            .granted_capabilities
+            .insert(RuntimeCapability::Timer);
+        let signal = probe.alloc_abort_signal().unwrap();
+        schedule(&mut probe, signal).unwrap();
+        let exact = probe.estimated_memory_bytes();
+        assert_eq!(exact, probe.recompute_estimated_memory_bytes());
+        let (mut core, module) = runtime();
+        core.config
+            .granted_capabilities
+            .insert(RuntimeCapability::Timer);
+        let signal = core.alloc_abort_signal().unwrap();
+        let initial = core.estimated_memory_bytes();
+        let next = core.next_timer_id;
+        core.config.max_total_memory_bytes = exact - 1;
+        assert!(matches!(
+            schedule(&mut core, signal),
+            Err(InterpreterError::MemoryBudgetExceeded { .. })
+        ));
+        assert_eq!(core.next_timer_id, next);
+        assert_eq!(core.estimated_memory_bytes(), initial);
+        assert!(core.signal_timer_registrations.is_empty());
+        assert!(core.active_timers.is_empty());
+        assert!(!core.event_loop.has_pending_work());
+        core.config.max_total_memory_bytes = exact;
+        let Value::Promise(id) = schedule(&mut core, signal).unwrap() else {
+            panic!("expected admitted timer");
+        };
+        assert_eq!(core.signal_timer_registrations.len(), 1);
+        assert_eq!(core.estimated_memory_bytes(), exact);
+        core.config.max_total_memory_bytes = probe.config.max_total_memory_bytes;
+        core.run_event_loop_until_idle_with_module(Some(&module))
+            .unwrap();
+        assert!(core.signal_timer_registrations.is_empty());
+        core.abort_signal(&module, signal, Value::Undefined, &Label::Public)
+            .unwrap();
+        let record = core.promise_store.get(PromiseHandle(id)).unwrap();
+        assert_eq!(record.label, Label::Secret);
+        assert_eq!(
+            record.state,
+            PromiseState::Fulfilled(crate::object_model::JsValue::Int(42))
+        );
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
     }
 
     #[test]

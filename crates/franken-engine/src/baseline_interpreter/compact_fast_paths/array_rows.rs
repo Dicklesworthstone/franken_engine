@@ -6,7 +6,7 @@ use super::super::TripWindow;
 use super::{
     AttemptOutcome, Batch, Cell, CompactTier1Program, DENSE_INDEX_LIMIT, DeterministicEventWitness,
     Edit, InterpreterCore, IpIcSlot, Limits, MAX_PROP_SLOTS, MIN_TRIPS, ObjectId, Op, Plan, STAGED,
-    TaggedVal, Value, fast_js_int_add, fast_js_int_sub, integer,
+    TaggedVal, fast_js_int_add, fast_js_int_sub, integer,
 };
 use crate::baseline_interpreter::{
     MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES, compact_fast_paths::LITERAL_INLINE_LIMIT,

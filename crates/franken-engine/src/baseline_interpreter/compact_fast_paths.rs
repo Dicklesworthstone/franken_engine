@@ -3495,6 +3495,42 @@ impl InterpreterCore {
         Some(steps)
     }
 
+    /// Revalidate the actual constructor backing, including a replacement
+    /// prototype that left the backing's shape intact.
+    #[inline]
+    fn cached_constructor<'a>(
+        &self,
+        slot: &'a IpIcSlot,
+        closure: Option<u32>,
+        function: u32,
+    ) -> Option<&'a ConstructSiteIc> {
+        let IpIcSlot::ConstructSite(site) = slot else {
+            return None;
+        };
+        if site.closure_id != closure
+            || site.func_idx != function
+            || self.heap.value.slot_shape_id(site.prototype.0 as usize) != Some(site.proto_shape_id)
+        {
+            return None;
+        }
+        match site.backing_id {
+            Some(id) => {
+                let (shape, backing) = self.heap.value.get_with_shape(id.0 as usize)?;
+                if shape != site.backing_shape_id
+                    || site.backing_proto_slot.is_some_and(|p| {
+                        backing.properties.get_ordinary_slot(p)
+                            != Some(&Value::Object(site.prototype))
+                    })
+                {
+                    return None;
+                }
+            }
+            None if self.function_prototypes.contains_key(&site.own_prop_key) => return None,
+            None => {}
+        }
+        Some(site)
+    }
+
     /// Populate a monomorphic `ConstructSite` IC slot for a plain base user
     /// constructor (`Value::Function` or `Value::Closure`) whose default
     /// prototype is already materialized, non-derived, free of class instance
@@ -5310,6 +5346,8 @@ impl InterpreterCore {
                         shape_loop::Limits {
                             iterations: iters_left,
                             new_objects,
+                            calls_remaining: unsampled_calls_remaining,
+                            dirty_end: max_reg_written_end,
                             heap_headroom: if gc_safe_at_depth {
                                 max_base_mem.min(gc_trigger_bytes.saturating_sub(1))
                             } else {
@@ -5353,11 +5391,19 @@ impl InterpreterCore {
                             for &oid in batch.written_oids() {
                                 note_remembered!(oid);
                             }
-                            if let Some((function, calls)) = batch.calls {
-                                tracked_call_fn_idx = function;
-                                tracked_call_delta = calls;
+                            if let Some(calls) = batch.calls {
+                                // CallMethod and Construct consume hook allowance
+                                // but only a bare Call heats the direct-call site.
+                                let calls = match calls {
+                                    shape_loop::Calls::Direct(function, calls) => {
+                                        tracked_call_fn_idx = function;
+                                        tracked_call_delta = calls;
+                                        calls
+                                    }
+                                    shape_loop::Calls::Receiver(calls) => calls,
+                                };
                                 if call_hooks_enabled {
-                                    unsampled_calls_consumed = calls;
+                                    unsampled_calls_consumed += calls;
                                 }
                                 break;
                             }
@@ -6187,35 +6233,9 @@ impl InterpreterCore {
 
                     // Resolve verified plain base constructor prototype via per-IP IC.
                     let ic_slot = &mut ic_table.slots[ip];
-                    let hit_proto =
-                        match ic_slot {
-                            IpIcSlot::ConstructSite(site)
-                                if site.closure_id == callee_closure_id
-                                    && site.func_idx == func_idx
-                                    && self.heap.value.slot_shape_id(site.prototype.0 as usize)
-                                        == Some(site.proto_shape_id) =>
-                            {
-                                let backing_ok =
-                                    match (site.backing_id, site.backing_proto_slot) {
-                                        (Some(bid), Some(pslot)) => {
-                                            self.heap.value.slot_shape_id(bid.0 as usize)
-                                                == Some(site.backing_shape_id)
-                                                && self.heap.value.get(bid.0 as usize).and_then(
-                                                    |b| b.properties.get_ordinary_slot(pslot),
-                                                ) == Some(&Value::Object(site.prototype))
-                                        }
-                                        (Some(bid), None) => {
-                                            self.heap.value.slot_shape_id(bid.0 as usize)
-                                                == Some(site.backing_shape_id)
-                                        }
-                                        (None, _) => !self
-                                            .function_prototypes
-                                            .contains_key(&site.own_prop_key),
-                                    };
-                                backing_ok.then_some((site.prototype, site.instance_shape_id))
-                            }
-                            _ => None,
-                        };
+                    let hit_proto = self
+                        .cached_constructor(ic_slot, callee_closure_id, func_idx)
+                        .map(|site| (site.prototype, site.instance_shape_id));
                     let (prototype, instance_shape_id) = if let Some(pair) = hit_proto {
                         pair
                     } else {
@@ -14051,8 +14071,16 @@ mod tests {
         let setup = run(&script(0), None).1.tripwire_stats().unwrap();
         let module = script(4099);
         let program = CompactTier1Program::compile(&module).unwrap();
+        let trips = &super::shape_loop::INSTANCE_BATCH_TRIPS;
+        trips.with(|count| count.set(0));
         let (fast, observed, actual) = run(&module, Some(&program));
+        let projected = trips.with(|count| count.replace(0));
+        assert!(
+            projected > 200 && projected < 4099,
+            "{projected} projected trips"
+        );
         let (slow, reference, expected) = run(&module, None);
+        assert_eq!(trips.with(|count| count.get()), 0);
         assert_eq!(actual.value, Value::Int(4099 * 4100 / 2));
         assert_eq!(actual.value, expected.value);
         assert_eq!(actual.instructions_executed, expected.instructions_executed);
@@ -14064,6 +14092,9 @@ mod tests {
         let stats = observed.tripwire_stats().unwrap();
         assert_eq!(stats.allocations, setup.allocations + 4099);
         assert_eq!(stats.calls, setup.calls + 2 * 4099);
+        assert_eq!(fast.registers.value, slow.registers.value);
+        assert_eq!(fast.register_dirty_end, slow.register_dirty_end);
+        assert!(fast.heap.value == slow.heap.value);
         assert_eq!(observed.tripwire_stats(), reference.tripwire_stats());
         assert_eq!(observed.decision_records(), reference.decision_records());
         // The loop must resume after each sample, including the fourth.
@@ -14964,6 +14995,8 @@ mod tests {
                         shape_loop::Limits {
                             iterations: trips,
                             new_objects: 0,
+                            calls_remaining: 0,
+                            dirty_end: core.register_dirty_end,
                             heap_headroom: 0,
                             leaf: Some(super::leaf_loop::Limits {
                                 iterations: trips,
@@ -18649,6 +18682,63 @@ mod tests {
         }
     }
 
+    const INSTANCE_CASES: &[(&str, i64)] = &[
+        (
+            "class T{constructor(x){this.n=x;} bump(){this.n=this.n+1;return this.n;}}var i=0,s=0;while(i<379){var c=new T(i);s=s+c.bump();i=i+1;}s+c.n;",
+            72389,
+        ),
+        (
+            "class Point{constructor(x){this.x=x;} read(){return this.x;}}var i=520,s=0;while(i>0){var c=new Point(i);s=s+c.read();i=i-1;}s+c.x;",
+            135461,
+        ),
+        (
+            "class Box{constructor(x){this.field=x;} shifted(){return this.field-11;}}var i=0,s=0;while(i<417){var box=new Box(i);s=s+box.shifted();i=i+1;}s+box.field;",
+            82565,
+        ),
+    ];
+
+    #[test]
+    fn fast_tarjan_instance_calls_keep_all_objects_fields_and_final_frames() {
+        for goal in [ParseGoal::Script, ParseGoal::Module] {
+            assert_batched_state_with_goal(
+                INSTANCE_CASES,
+                &super::shape_loop::INSTANCE_BATCH_TRIPS,
+                goal,
+            );
+            for &(source, answer) in INSTANCE_CASES {
+                assert_budgets_with_goal(source, answer, goal);
+            }
+        }
+    }
+
+    #[test]
+    fn fast_tarjan_instance_calls_leave_effectful_stores_and_prototype_edits_to_dispatch() {
+        for (src, answer) in [
+            (
+                "class T{constructor(x){this.n=x;} bump(){return this.n*2;}}var i=0,s=0;while(i<379){var c=new T(i);s=s+c.bump();i=i+1;}s+c.n;",
+                143640,
+            ),
+            (
+                "class A{constructor(x){this.n=x;} }class B extends A{bump(){return this.n+1;}}var i=0,s=0;while(i<328){var x=new B(i);s=s+x.bump();i=i+1;}s;",
+                53956,
+            ),
+            (
+                "class T{constructor(x){this.n=x;} bump(){this.n=this.n+1;return this.n;}}var i=0,s=0;while(i<395){var t=new T(i);s=s+t.bump();if(i===100) T.prototype.bump=function(){return this.n+3;};i=i+1;}s+t.n;",
+                79192,
+            ),
+            (
+                "class T{constructor(x){this.n=x;} bump(){return this.n+1;}}var i=0,s=0;while(i<383){var t=new T(i+2147483647);s=s+t.bump();i=i+1;}s;",
+                822486310337,
+            ),
+            (
+                "class T{constructor(x){this.n=x;} bump(){return this.n+1;}}var seen=0;Object.defineProperty(T.prototype,'n',{get(){return seen;},set(x){seen=x+2;}});var i=0,s=0;while(i<338){var t=new T(i);s=s+t.bump();i=i+1;}s+seen;",
+                58306,
+            ),
+        ] {
+            assert_declines_in_both_goals(src, answer, &super::shape_loop::INSTANCE_BATCH_TRIPS);
+        }
+    }
+
     #[test]
     fn fast_tarjan_fresh_literal_keeps_every_id_field_and_property_read() {
         assert_batched_state_in_all_modes(
@@ -18777,11 +18867,11 @@ mod tests {
             assert!(fast.heap.value == ordinary.heap.value, "heap at {budget}");
             assert_eq!(
                 fast.legacy_regexp_generation, ordinary.legacy_regexp_generation,
-                "{src} at {budget}"
+                "{source} at {budget}"
             );
             assert_eq!(
                 fast.legacy_regexp_match, ordinary.legacy_regexp_match,
-                "{src} at {budget}"
+                "{source} at {budget}"
             );
             let handlers = |core: &InterpreterCore| {
                 core.catch_frames
@@ -19586,6 +19676,8 @@ mod tests {
                 shape_loop::Limits {
                     iterations: 32,
                     new_objects: objects,
+                    calls_remaining: u64::MAX,
+                    dirty_end: core.register_dirty_end,
                     heap_headroom: bytes,
                     leaf: None,
                     checkpoint,

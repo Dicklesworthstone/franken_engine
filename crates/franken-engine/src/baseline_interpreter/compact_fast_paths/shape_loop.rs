@@ -57,7 +57,7 @@ pub(super) use array_loop::ARRAY_SCAN_TRIPS;
 #[path = "literal_loop.rs"]
 mod literal_loop;
 #[cfg(test)]
-pub(super) use literal_loop::LITERAL_BATCH_TRIPS;
+pub(super) use literal_loop::{INSTANCE_BATCH_TRIPS, LITERAL_BATCH_TRIPS};
 #[path = "regexp_loop.rs"]
 mod regexp_loop;
 #[cfg(test)]
@@ -80,6 +80,10 @@ pub(super) struct Limits<'a> {
     /// Bytes available before either an allocation or GC boundary.
     pub heap_headroom: u64,
     pub new_objects: u64,
+    // A cold constructor can warm after the first trip of this quantum.
+    // Use the live cursor for sequential method frames and hook allowance.
+    pub calls_remaining: u64,
+    pub dirty_end: usize,
     pub leaf: Option<leaf_loop::Limits<'a>>,
     pub checkpoint: Option<&'a CheckpointGuard>,
     pub ticks: u64,
@@ -89,11 +93,16 @@ pub(super) struct Limits<'a> {
     pub witness_mode: WitnessMode,
 }
 
+pub(super) enum Calls {
+    Direct(u32, u64),
+    Receiver(u64),
+}
+
 pub(super) struct Batch {
     pub iterations: u64,
     pub allocations: u64,
     pub heap_delta: i64,
-    pub calls: Option<(u32, u64)>,
+    pub calls: Option<Calls>,
     #[cfg(test)]
     pub reduced: u64,
     pub ticks: u64,
@@ -1224,8 +1233,9 @@ fn attempt_globals(
     // Both loads name the counter. The test immediately overwrites its
     // scratch register. Postfix updates may keep both the old and new value.
     let calls = body.iter().any(|op| op.opcode == Op::Call);
-    let literal = body.iter().any(|op| op.opcode == Op::NewObject);
-    let testing = body.iter().any(|op| op.opcode == Op::CallMethod);
+    let constructing = body.iter().any(|op| op.opcode == Op::Construct);
+    let literal = constructing || body.iter().any(|op| op.opcode == Op::NewObject);
+    let testing = !constructing && body.iter().any(|op| op.opcode == Op::CallMethod);
     let branching = body
         .iter()
         .any(|op| matches!(op.opcode, Op::JumpIf | Op::JumpIfNot));
@@ -1522,6 +1532,7 @@ fn attempt_globals(
                 code[ip] = FastOp::new(Op::Move, 0, dst, src, src, 0);
             }
             Op::NewObject | Op::CreateDataProperty if literal => code[ip] = op,
+            Op::CallMethod | Op::Construct if constructing => code[ip] = op,
             Op::CallMethod | Op::GetPropertyStatic if testing => code[ip] = op,
             Op::GetPropertyStatic if literal => {
                 name_ranges[ip] = (word_len, reads as usize);
@@ -1667,6 +1678,9 @@ fn attempt_globals(
             return AttemptOutcome::Ineligible;
         };
         let input = literal_loop::Projection {
+            program,
+            ic_table,
+            dirty_end: limits.dirty_end,
             registers,
             frame: &frame[..end],
             written,
@@ -1679,13 +1693,19 @@ fn attempt_globals(
         else {
             return AttemptOutcome::Ineligible;
         };
-        end += plan.fields();
+        end = plan.extend_frame(&mut frame, end);
         Some(plan)
     } else {
         None
     };
-    let extra_ticks = 2 * reads + 4 * stores as u64;
-    let ticks = ops.len() as u64 + extra_ticks + path.as_ref().map_or(0, |p| p.omitted_ticks);
+    let (callee_ticks, observations, record_writes) = records
+        .as_ref()
+        .map_or((0, 0, 0), literal_loop::Plan::overhead);
+    let extra_ticks = 2 * reads + 4 * stores as u64 + observations;
+    let ticks = ops.len() as u64
+        + callee_ticks
+        + extra_ticks
+        + path.as_ref().map_or(0, |p| p.omitted_ticks);
     // Remove forwarded function and receiver loads. Each one still
     // contributes to the original SCC length, write count and read witness.
     let mut len = body.len() + 3;
@@ -1811,9 +1831,11 @@ fn attempt_globals(
     // Both executors have already checked the exact integer counter.
     // Postfix temporaries keep the value before the final Inc or Dec.
     let mut heap_delta = 0;
+    let mut callee_end = 0;
     if let Some(records) = records {
         heap_delta = (records.bytes() * iterations) as i64;
-        let writes = (ops.len() as u64 - 1 + records.fields() as u64) * iterations;
+        callee_end = records.callee_end();
+        let writes = (ops.len() as u64 - 1 + record_writes) * iterations;
         branch_cost = Some((ticks * iterations, extra_ticks * iterations, writes));
         records.publish(
             core,
@@ -1887,13 +1909,17 @@ fn attempt_globals(
         iterations,
         allocations: if literal { iterations } else { 0 },
         heap_delta,
-        calls: leaf.as_ref().map(|b| (b.function, b.calls)),
+        calls: if constructing {
+            Some(Calls::Receiver(2 * iterations))
+        } else {
+            leaf.as_ref().map(|b| Calls::Direct(b.function, b.calls))
+        },
         #[cfg(test)]
         reduced,
         ticks,
         extra_ticks,
         writes,
-        dirty_end: leaf.map_or(dirty_end, |b| b.dirty_end),
+        dirty_end: leaf.map_or(dirty_end.max(callee_end), |b| b.dirty_end),
         det_witness: witness,
         written_oids,
         written_oid_len,
@@ -1932,12 +1958,14 @@ pub(super) fn attempt(
     let ops = program.fast_ops_slice();
     if header.checked_add(2) == Some(scc_end)
         && let Some(scc) = ops.get(lo..scc_end)
-        && scc.iter().any(|op| op.opcode == Op::NewObject)
-        && !scc.iter().any(|op| op.opcode == Op::CallMethod)
+        && (scc.iter().any(|op| op.opcode == Op::Construct)
+            || (scc.iter().any(|op| op.opcode == Op::NewObject)
+                && !scc.iter().any(|op| op.opcode == Op::CallMethod)))
     {
         return literal_loop::attempt_registers(
             core,
             module,
+            program,
             ic_table,
             lo,
             scc,

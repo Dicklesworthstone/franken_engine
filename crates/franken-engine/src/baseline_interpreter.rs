@@ -11089,12 +11089,22 @@ impl Heap {
         shape: Arc<ShapeDescriptor>,
         tags: &[TaggedVal],
     ) {
+        self.push_plain_record(prototype, None, shape, tags);
+    }
+
+    fn push_plain_record(
+        &mut self,
+        prototype: Option<ObjectId>,
+        constructor: Option<u32>,
+        shape: Arc<ShapeDescriptor>,
+        tags: &[TaggedVal],
+    ) {
         let bytes = MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES + std::mem::size_of_val(tags) as u64;
         self.push_slot_with(|| {
             let id = shape.id;
             let properties = ObjectProperties::from_inline_tags(shape, tags);
             HeapSlot::plain(
-                HeapObject::new_plain(properties, prototype, None, false),
+                HeapObject::new_plain(properties, prototype, constructor, false),
                 id,
                 bytes,
             )

@@ -5,14 +5,18 @@ use std::sync::Arc;
 
 use super::super::LITERAL_INLINE_LIMIT;
 use super::{
-    AttemptOutcome, Batch, DeterministicEventWitness, FastOp, InterpreterCore, IpIcSlot, Ir3Module,
-    Limits, MAX_PROP_SLOTS, MAX_STEPS, MIN_TRIPS, ModuleIcTable, ObjectId, Op, Value, WitnessMode,
-    fold_witness_words_repeated, integer_loop,
+    AttemptOutcome, Batch, Calls, CompactTier1Program, DeterministicEventWitness, FastOp,
+    InterpreterCore, IpIcSlot, Ir3Module, Limits, MAX_PROP_SLOTS, MAX_STEPS, MIN_TRIPS,
+    ModuleIcTable, ObjectId, Op, Value, WitnessMode, fold_witness_words_repeated, integer_loop,
 };
 use crate::baseline_interpreter::{
     MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES, ShapeDescriptor, TaggedVal,
     shape_ic::fold_own_string_property_found_mode,
 };
+
+#[path = "instance_loop.rs"]
+mod instance_loop;
+use instance_loop::Instance;
 
 /// An integral expression in the incoming loop counter. Arithmetic in the
 /// projected register program must independently pass the JS number checks.
@@ -23,6 +27,20 @@ struct Series {
 }
 
 impl Series {
+    fn bound(&mut self, stride: i64, count: u64) -> Option<()> {
+        self.slope = self.slope.checked_mul(stride)?;
+        let last = self
+            .first
+            .checked_add(self.slope.checked_mul(count as i64 - 1)?)?;
+        i32::try_from(self.first).ok()?;
+        i32::try_from(last).ok()?;
+        Some(())
+    }
+
+    fn at(self, i: u64) -> i64 {
+        self.first + self.slope * i as i64
+    }
+
     fn combine(self, op: Op, other: Self) -> Option<Self> {
         let combine = match op {
             Op::Add => i64::checked_add,
@@ -54,12 +72,15 @@ impl Input {
 
 #[derive(Clone, Copy, Default)]
 struct Read {
-    slot: usize,
+    slot: Option<usize>,
     words: usize,
     names: u64,
 }
 
 pub(super) struct Projection<'a> {
+    pub program: &'a CompactTier1Program,
+    pub ic_table: &'a ModuleIcTable,
+    pub dirty_end: usize,
     pub registers: &'a [Value],
     pub frame: &'a [Value],
     pub written: u32,
@@ -69,6 +90,7 @@ pub(super) struct Projection<'a> {
 }
 
 pub(super) struct Plan {
+    instance: Option<Instance>,
     shape: Arc<ShapeDescriptor>,
     fields: [Series; LITERAL_INLINE_LIMIT],
     reads: [Read; LITERAL_INLINE_LIMIT],
@@ -88,27 +110,43 @@ impl Plan {
         let [body @ .., update, compare, _] = code else {
             return None;
         };
-        let alloc = body.iter().position(|op| op.opcode == Op::NewObject)?;
+        let alloc = body
+            .iter()
+            .position(|op| matches!(op.opcode, Op::NewObject | Op::Construct))?;
         let new = body[alloc];
-        let count = usize::try_from(new.payload).ok()?;
+        let constructing = new.opcode == Op::Construct;
+        let count = if constructing {
+            0
+        } else {
+            usize::try_from(new.payload).ok()?
+        };
         let temp = input.frame.len();
-        if count > LITERAL_INLINE_LIMIT || temp + count > integer_loop::WINDOW {
+        if count > LITERAL_INLINE_LIMIT
+            || temp + if constructing { 2 } else { count } > integer_loop::WINDOW
+        {
             return None;
         }
         let fields = alloc + 1..alloc + 1 + count;
-        let entries = body.get(fields.clone())?;
-        if entries.iter().any(|op| input.written & (1 << op.lhs) != 0) {
-            return None;
-        }
-        let shape = core.cached_literal_shape(
-            input.empty_shape,
-            new.dst,
-            input.registers,
-            entries,
-            input.caches.get(fields.clone())?,
-        )?;
+        let (shape, instance) = if constructing {
+            let (shape, call) = Instance::prepare(core, module, &input, body, alloc)?;
+            (shape, Some(call))
+        } else {
+            let entries = body.get(fields.clone())?;
+            if entries.iter().any(|op| input.written & (1 << op.lhs) != 0) {
+                return None;
+            }
+            let shape = core.cached_literal_shape(
+                input.empty_shape,
+                new.dst,
+                input.registers,
+                entries,
+                input.caches.get(fields.clone())?,
+            )?;
+            (Arc::clone(shape), None)
+        };
         let mut plan = Self {
-            shape: Arc::clone(shape),
+            shape,
+            instance,
             fields: [Series::default(); LITERAL_INLINE_LIMIT],
             reads: [Read::default(); LITERAL_INLINE_LIMIT],
             read_count: 0,
@@ -138,7 +176,8 @@ impl Plan {
                 }));
             } else if reg >= width
                 || !body.iter().any(|op| {
-                    usize::from(op.dst) == reg && matches!(op.opcode, Op::Move | Op::NewObject)
+                    usize::from(op.dst) == reg
+                        && matches!(op.opcode, Op::Move | Op::NewObject | Op::Construct)
                 })
             {
                 // A carried number may affect a reduction, never the fields.
@@ -151,6 +190,17 @@ impl Plan {
             let lhs = sources[usize::from(op.lhs)];
             let rhs = sources[usize::from(op.rhs)];
             let value = match op.opcode {
+                Op::Construct if ip == alloc => {
+                    if op.dst == counter {
+                        return None;
+                    }
+                    let initial = rhs.number()??;
+                    plan.instance.as_mut()?.initial = initial;
+                    sources[usize::from(op.dst)] = Input::Fresh;
+                    plan.objects |= 1 << op.dst;
+                    *op = copy(temp as u16, op.rhs);
+                    Input::Number(Some(initial))
+                }
                 Op::NewObject if ip == alloc => Input::Fresh,
                 Op::CreateDataProperty if fields.contains(&ip) => {
                     let slot = ip - fields.start;
@@ -158,6 +208,38 @@ impl Plan {
                     plan.fields[slot] = field;
                     *op = copy((temp + slot) as u16, op.rhs);
                     Input::Number(Some(field))
+                }
+                Op::GetPropertyStatic if constructing && matches!(lhs, Input::Fresh) => {
+                    let call = plan.instance.as_ref()?;
+                    if ip != call.lookup || op.dst == counter || op.dst == compare.dst {
+                        return None;
+                    }
+                    let (words, names) = input.name_prefixes[ip];
+                    for index in 0..=call.reads {
+                        *plan.reads.get_mut(index)? = Read {
+                            slot: (index > 0).then_some(0),
+                            words,
+                            names: names as u64,
+                        };
+                    }
+                    plan.read_count = call.reads + 1;
+                    sources[usize::from(op.dst)] = Input::Unavailable;
+                    plan.objects &= !(1 << op.dst);
+                    *op = FastOp::BASELINE;
+                    continue;
+                }
+                Op::CallMethod if matches!(lhs, Input::Fresh) => {
+                    let call = plan.instance.as_mut()?;
+                    if ip != call.lookup + 1 || plan.read_count == 0 {
+                        return None;
+                    }
+                    *op = call.inline(op.dst, temp as u16)?;
+                    plan.fields[0] = if call.stored {
+                        call.result
+                    } else {
+                        call.initial
+                    };
+                    Input::Number(Some(call.result))
                 }
                 Op::GetPropertyStatic if matches!(lhs, Input::Fresh) => {
                     let IpIcSlot::PropRead {
@@ -170,15 +252,15 @@ impl Plan {
                         return None;
                     };
                     let slot = *slot as usize;
-                    if *shape_id != shape.id
+                    if *shape_id != plan.shape.id
                         || key != module.constant_pool.get(op.payload as usize)?
-                        || shape.key_at(slot)? != key.as_str()?
+                        || plan.shape.key_at(slot)? != key.as_str()?
                     {
                         return None;
                     }
                     let (words, names) = input.name_prefixes[ip];
                     *plan.reads.get_mut(plan.read_count)? = Read {
-                        slot,
+                        slot: Some(slot),
                         words,
                         names: names as u64,
                     };
@@ -219,8 +301,23 @@ impl Plan {
         MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES + (self.shape.len() * size_of::<TaggedVal>()) as u64
     }
 
-    pub(super) fn fields(&self) -> usize {
-        self.shape.len()
+    pub(super) fn extend_frame(&self, frame: &mut [Value], end: usize) -> usize {
+        if let Some(call) = &self.instance {
+            frame[end + 1] = Value::Int(i64::from(call.constant));
+            end + 2
+        } else {
+            end + self.shape.len()
+        }
+    }
+
+    pub(super) fn overhead(&self) -> (u64, u64, u64) {
+        self.instance
+            .as_ref()
+            .map_or((0, 0, self.shape.len() as u64), |call| call.cost)
+    }
+
+    pub(super) fn callee_end(&self) -> usize {
+        self.instance.as_ref().map_or(0, |call| call.end)
     }
 
     /// Keep a full-trip margin before a GC safepoint or sampled hook.
@@ -233,20 +330,24 @@ impl Plan {
         lo: usize,
         cap: u64,
     ) -> Option<u64> {
-        let room = cap
+        let (room, stack) = if let Some(call) = &self.instance {
+            (cap.min(limits.calls_remaining / 2), call.stack)
+        } else {
+            (cap, 0)
+        };
+        let room = room
             .min(limits.new_objects)
-            .min(limits.heap_headroom / self.bytes());
+            .min(limits.heap_headroom.checked_sub(stack)? / self.bytes());
         let (stride, count) = integer_loop::projected_range(frame, code, lo, room)?;
         if count == 0 {
             return None;
         }
+        if let Some(call) = &mut self.instance {
+            call.initial.bound(stride, count)?;
+            call.result.bound(stride, count)?;
+        }
         for field in &mut self.fields[..self.shape.len()] {
-            field.slope = field.slope.checked_mul(stride)?;
-            let end = field
-                .first
-                .checked_add(field.slope.checked_mul(count as i64 - 1)?)?;
-            i32::try_from(field.first).ok()?;
-            i32::try_from(end).ok()?;
+            field.bound(stride, count)?;
         }
         Some(count)
     }
@@ -264,13 +365,16 @@ impl Plan {
         let fields = &self.fields[..self.shape.len()];
         let first = core.heap.value.len() as u32;
         let reads = &self.reads[..self.read_count];
+        let proto = self.instance.as_ref().map(|call| call.prototype);
+        let constructor = self.instance.as_ref().map(|call| call.constructor);
         for i in 0..iterations {
             let id = ObjectId(first + i as u32);
             for (tag, field) in tags.iter_mut().zip(fields) {
-                *tag = TaggedVal::from_smi((field.first + field.slope * i as i64) as i32);
+                *tag = TaggedVal::from_smi(field.at(i) as i32);
             }
-            core.heap.value.push_plain_literal(
-                None,
+            core.heap.value.push_plain_record(
+                proto,
+                constructor,
                 Arc::clone(&self.shape),
                 &tags[..fields.len()],
             );
@@ -285,11 +389,19 @@ impl Plan {
                         read.names - count,
                         1,
                     );
-                    let key = self
-                        .shape
-                        .key_at(read.slot)
-                        .expect("validated own data property");
-                    fold_own_string_property_found_mode(mode, witness, key, id);
+                    if let Some(slot) = read.slot {
+                        let key = self
+                            .shape
+                            .key_at(slot)
+                            .expect("validated own data property");
+                        fold_own_string_property_found_mode(mode, witness, key, id);
+                    } else {
+                        self.instance
+                            .as_ref()
+                            .expect("validated prototype read")
+                            .witness
+                            .fold_into_mode(mode, witness);
+                    }
                     cursor = read.words;
                     count = read.names;
                 }
@@ -305,8 +417,19 @@ impl Plan {
             output[reg] = Value::Object(ObjectId(first + iterations as u32 - 1));
             objects &= objects - 1;
         }
-        #[cfg(test)]
-        LITERAL_BATCH_TRIPS.with(|total| total.set(total.get() + iterations));
+        if let Some(call) = self.instance {
+            call.publish(
+                core,
+                output,
+                iterations - 1,
+                ObjectId(first + iterations as u32 - 1),
+            );
+            #[cfg(test)]
+            INSTANCE_BATCH_TRIPS.with(|total| total.set(total.get() + iterations));
+        } else {
+            #[cfg(test)]
+            LITERAL_BATCH_TRIPS.with(|total| total.set(total.get() + iterations));
+        }
     }
 }
 
@@ -315,16 +438,13 @@ impl Plan {
 pub(super) fn attempt_registers(
     core: &mut InterpreterCore,
     module: &Ir3Module,
+    program: &CompactTier1Program,
     ic_table: &ModuleIcTable,
     lo: usize,
     ops: &[FastOp],
     mut witness: DeterministicEventWitness,
     limits: Limits<'_>,
 ) -> AttemptOutcome {
-    let ticks = ops.len() as u64;
-    let Some(mut window) = limits.window(core, ticks) else {
-        return limits.defer();
-    };
     let Some(caches) = ic_table.slots.get(lo..lo + ops.len()) else {
         return AttemptOutcome::Ineligible;
     };
@@ -373,6 +493,9 @@ pub(super) fn attempt_registers(
         }
     }
     let input = Projection {
+        program,
+        ic_table,
+        dirty_end: limits.dirty_end,
         registers,
         frame: &frame[..width],
         written,
@@ -383,7 +506,12 @@ pub(super) fn attempt_registers(
     let Some(mut plan) = Plan::project(core, module, input, &mut code[..ops.len()]) else {
         return AttemptOutcome::Ineligible;
     };
-    let end = width + plan.fields();
+    let (callee_ticks, extra, record_writes) = plan.overhead();
+    let ticks = ops.len() as u64 + callee_ticks + extra;
+    let Some(mut window) = limits.window(core, ticks) else {
+        return limits.defer();
+    };
+    let end = plan.extend_frame(&mut frame, width);
     let mut len = 0;
     for ip in 0..ops.len() {
         if code[ip].opcode != Op::Baseline {
@@ -405,7 +533,8 @@ pub(super) fn attempt_registers(
     };
     let iterations = batch.iterations;
     let heap_delta = (plan.bytes() * iterations) as i64;
-    let writes = (ticks - 1 + plan.fields() as u64) * iterations;
+    let writes = (ops.len() as u64 - 1 + record_writes) * iterations;
+    let callee_end = plan.callee_end();
     plan.publish(
         core,
         &mut frame[..end],
@@ -425,13 +554,13 @@ pub(super) fn attempt_registers(
         iterations,
         allocations: iterations,
         heap_delta,
-        calls: None,
+        calls: (callee_end != 0).then_some(Calls::Receiver(2 * iterations)),
         #[cfg(test)]
         reduced: batch.reduced,
         ticks: ticks * iterations,
-        extra_ticks: 0,
+        extra_ticks: extra * iterations,
         writes,
-        dirty_end,
+        dirty_end: dirty_end.max(callee_end),
         det_witness: witness,
         written_oids: [ObjectId(0); MAX_PROP_SLOTS],
         written_oid_len: 0,
@@ -444,5 +573,6 @@ fn copy(dst: u16, src: u16) -> FastOp {
 
 #[cfg(test)]
 thread_local! {
+    pub(in crate::baseline_interpreter::compact_fast_paths) static INSTANCE_BATCH_TRIPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     pub(in crate::baseline_interpreter::compact_fast_paths) static LITERAL_BATCH_TRIPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Driver and real macro-workload regressions, not engine performance evidence."""
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
@@ -475,8 +476,9 @@ class PairedColdTests(unittest.TestCase):
 
     @unittest.skipUnless(importlib.util.find_spec("scipy"), "cold bootstrap requires SciPy")
     def test_live_state_reset_budget_and_missing_peer(self):
+        names = ("frankenengine", "node", "bun")
         binaries = {name: shutil.which(os.getenv("FRANKENCTL_BIN", "frankenctl")
-                                      if name == "frankenengine" else name) for name in bench.COLD_NAMES}
+                                       if name == "frankenengine" else name) for name in names}
         if not all(binaries.values()):
             self.skipTest("requires FRANKENCTL_BIN, Node and Bun")
         root = Path(tempfile.mkdtemp(prefix="cold-pair-"))
@@ -489,19 +491,31 @@ class PairedColdTests(unittest.TestCase):
         manifest.write_text(json.dumps({"runtime_pins": pins, "fairness_policy": {},
                                         "cases": [{"benchmark_id": "state", "program_path": source.name,
                                                    "resource_envelope": envelope}]}))
-        flags = ["--manifest", str(manifest), "--paired-cold", "--samples", "3", "--warmups", "1"]
+        driver = Path(__file__).resolve().with_name("compare_external_runtimes.py")
+        flags = [sys.executable, str(driver), "--paired-cold", "--samples", "3", "--warmups", "1"]
         for name, binary in binaries.items():
-            flags.extend(["--" + name, binary, "--" + name + "-sha256", bench.digest_file(Path(binary))])
+            with Path(binary).open("rb") as stream:
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            flags.extend(["--" + name, str(Path(binary).absolute()), "--" + name + "-sha256", digest])
 
-        def run(label, *extra):
+        def run(label, *extra, corpus=manifest):
             out = root / label
-            with contextlib.redirect_stdout(io.StringIO()):
-                code = bench.main([*flags, "--out", str(out), *extra])
+            proc = subprocess.run([*flags, "--manifest", str(corpus), "--out", str(out), *extra], cwd=root,
+                                  text=True, capture_output=True, timeout=90)
+            self.assertIn(proc.returncode, (0, 2), proc.stderr)
+            self.assertTrue((out / "report.json").is_file(), proc.stderr)
             report = json.loads((out / "report.json").read_text())
             self.assertFalse(report["publication_allowed"])
             self.assertNotIn("summary", report)
-            self.assertEqual(code, 0 if report["status"] == "complete" else 2)
-            return report["cases"][0]
+            self.assertEqual(proc.returncode, 0 if report["status"] == "complete" else 2, proc.stderr)
+            row, = report["cases"]
+            printed = json.loads(proc.stdout)
+            self.assertEqual(printed["case"], row["benchmark_id"])
+            self.assertEqual(printed["status"], row["status"])
+            self.assertEqual(printed["paired"], row.get("paired_estimates"))
+            events = (out / "samples.jsonl").read_text().splitlines()
+            self.assertEqual([json.loads(line) for line in events], row["samples"])
+            return row
 
         row = run("state")
         self.assertIn(row["status"], {"comparable", "noisy"})
@@ -513,7 +527,12 @@ class PairedColdTests(unittest.TestCase):
             else:
                 self.assertEqual(len(sample["command"]), 2)
         self.assertEqual(len({s["pid"] for s in row["samples"]}), 15)
-        self.assertEqual({s["observable_sha256"] for s in row["samples"]}, {bench.output_digest(b"1\n", b"")})
+        self.assertEqual({(s["observable_stdout"], s["observable_stderr"]) for s in row["samples"]},
+                         {("1\n", "")})
+        expected = hashlib.sha256((2).to_bytes(8, "big") + b"1\n").hexdigest()
+        self.assertEqual({s["observable_sha256"] for s in row["samples"]}, {expected})
+        for name in ("node", "bun"):
+            self.assertEqual(row["paired_estimates"][name]["independent_pairs"], 3)
         for label, args, expected in (("budget", ["--instruction-budget", "1"], "exit_error"),
                                       ("missing", ["--bun", str(root / "absent")], "unavailable")):
             failed = run(label, *args)
@@ -521,8 +540,21 @@ class PairedColdTests(unittest.TestCase):
                 self.assertEqual(failed["frankenengine_limits"]["instruction_budget"], 1)
             self.assertEqual(failed["status"], "not_comparable")
             self.assertNotIn("paired_estimates", failed)
-            self.assertEqual({s["runtime"] for s in failed["samples"]}, set(bench.COLD_NAMES))
+            self.assertEqual({s["runtime"] for s in failed["samples"]}, set(names))
             self.assertEqual({s["status"] for s in failed["samples"]}, {"ok", expected})
+
+        source = root / "mismatch.js"
+        source.write_text("console.log(typeof Bun === 'undefined' ? 'standard' : 'alternate');\n")
+        mismatch = root / "mismatch.json"
+        mismatch.write_text(json.dumps({"runtime_pins": pins, "fairness_policy": {},
+                                        "cases": [{"benchmark_id": "mismatch", "program_path": source.name}]}))
+        refused = run("disagree", corpus=mismatch)
+        self.assertEqual(refused["status"], "not_comparable")
+        self.assertNotIn("paired_estimates", refused)
+        self.assertEqual({s["phase"] for s in refused["samples"]}, {"preflight"})
+        self.assertEqual({s["status"] for s in refused["samples"]}, {"ok", "behavior_mismatch"})
+        self.assertEqual({s["runtime"]: s["observable_stdout"] for s in refused["samples"]},
+                         {"frankenengine": "standard\n", "node": "standard\n", "bun": "alternate\n"})
 
 
 if __name__ == "__main__":

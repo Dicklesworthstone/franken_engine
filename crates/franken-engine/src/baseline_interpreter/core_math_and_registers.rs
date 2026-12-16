@@ -16030,19 +16030,13 @@ impl InterpreterCore {
         for value in values {
             // The v1 argument frame contains the length of the externally
             // tagged serde value, followed by its exact compact JSON. Borrow
-            // a contiguous unescaped payload directly. The serializer owns
-            // all escaping, rope traversal and exact UTF-16 wire maps.
+            // a contiguous payload directly, escaping only bounded windows.
+            // The serializer still owns ropes and exact UTF-16 wire maps.
             if let Value::Str(text) = value
                 && text.concat_parts().nodes == 0
                 && let Some(s) = text.as_str()
-                && Self::plain_json_argument(s.as_bytes())
             {
-                const OPEN: &[u8] = b"{\"Str\":\"";
-                const CLOSE: &[u8] = b"\"}";
-                digest.update(((OPEN.len() + s.len() + CLOSE.len()) as u64).to_le_bytes());
-                digest.update(OPEN);
-                digest.update(s.as_bytes());
-                digest.update(CLOSE);
+                Self::hash_flat_hostcall_string(&mut digest, s.as_bytes(), &mut scratch);
                 continue;
             }
             scratch.clear();
@@ -16053,6 +16047,63 @@ impl InterpreterCore {
             digest.update(&scratch);
         }
         ContentHash::from_bytes(digest.finalize().into())
+    }
+
+    /// The frame length precedes the bytes. For a quoted document, count the
+    /// expansion before streaming its body so a large string never needs an
+    /// equally large temporary serialization. Only ASCII bytes can expand,
+    /// so splitting the input in the middle of a UTF-8 scalar is harmless.
+    pub(super) fn hash_flat_hostcall_string(
+        digest: &mut Sha256,
+        bytes: &[u8],
+        scratch: &mut Vec<u8>,
+    ) {
+        const OPEN: &[u8] = b"{\"Str\":\"";
+        const CLOSE: &[u8] = b"\"}";
+        const WINDOW: usize = 4096;
+        let frame_len = bytes.len() as u64 + (OPEN.len() + CLOSE.len()) as u64;
+        if Self::plain_json_argument(bytes) {
+            digest.update(frame_len.to_le_bytes());
+            digest.update(OPEN);
+            digest.update(bytes);
+            digest.update(CLOSE);
+            return;
+        }
+
+        // A quotation mark, backslash or short control spelling adds one
+        // byte. The other control codes become six-byte lowercase escapes.
+        // Accumulate at most 32 * 5 in each narrow reduction.
+        let extra = |&byte: &u8| match byte {
+            b'"' | b'\\' | 8..=10 | 12..=13 => 1_u8,
+            0..=31 => 5,
+            _ => 0,
+        };
+        let (blocks, tail) = bytes.as_chunks::<32>();
+        let mut expansion = u64::from(tail.iter().map(extra).sum::<u8>());
+        for block in blocks {
+            expansion += u64::from(block.iter().map(extra).sum::<u8>());
+        }
+        digest.update((frame_len + expansion).to_le_bytes());
+        digest.update(OPEN);
+        scratch.clear();
+        let width = bytes.len().min(WINDOW);
+        scratch.reserve_exact(width + expansion.min((width * 5) as u64) as usize);
+        for window in bytes.chunks(WINDOW) {
+            if window.len() == WINDOW && Self::plain_json_argument(window) {
+                digest.update(window);
+                continue;
+            }
+            scratch.clear();
+            for &byte in window {
+                if matches!(byte, 0..=31 | b'"' | b'\\') {
+                    scratch.extend_from_slice(json_stringify::json_byte_escape(byte, &mut [0; 6]));
+                } else {
+                    scratch.push(byte);
+                }
+            }
+            digest.update(&*scratch);
+        }
+        digest.update(CLOSE);
     }
 
     fn plain_json_argument(bytes: &[u8]) -> bool {

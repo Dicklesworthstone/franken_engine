@@ -1866,7 +1866,7 @@ impl InterpreterCore {
 }
 
 #[inline]
-fn json_byte_escape(byte: u8, scratch: &mut [u8; 6]) -> &[u8] {
+pub(super) fn json_byte_escape(byte: u8, scratch: &mut [u8; 6]) -> &[u8] {
     match byte {
         b'"' => b"\\\"",
         b'\\' => b"\\\\",

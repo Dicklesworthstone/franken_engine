@@ -59,6 +59,18 @@ fn hostcall_arguments_hash_matches_the_complete_serde_frame_at_all_boundaries() 
     for len in [0, 1, 7, 31, 32, 33, 63, 64, 65, 257, 786432] {
         check(&[Value::Str("a".repeat(len).into()), Value::str("hex")]);
     }
+    // Straddle SHA-256 blocks and escaping windows inside a Unicode scalar.
+    // Neighbouring nonstrings share the same scratch vector.
+    for len in [60, 63, 64, 4092, 4093, 4094, 4095, 4096, 4097, 8191, 8192] {
+        let text = format!("{}💎\n\"\\\u{1b}/{}", "x".repeat(len), "é".repeat(4103));
+        check(&[
+            Value::Int(-9),
+            Value::Str(text.into()),
+            Value::str(""),
+            Value::str("embedded\0control"),
+            Value::Bool(false),
+        ]);
+    }
     // Exercise every control character, quote and slash in each SIMD lane,
     // as well as a scalar tail and adjacent ordinary bytes.
     for byte in (0u8..=32).chain([b'"', b'/', b'\\', 127]) {
@@ -81,6 +93,34 @@ fn hostcall_arguments_hash_matches_the_complete_serde_frame_at_all_boundaries() 
             core.hostcall_arguments_hash(RegRange { start, count }),
             invalid
         );
+    }
+}
+
+#[test]
+fn hostcall_string_frame_has_bounded_scratch_for_large_escaped_arguments() {
+    let mut scratch = Vec::new();
+    for (text, escaped) in [
+        ("平文/💎".repeat(40960), false),
+        ("\u{1f}".repeat(8193), true),
+        ("\0".repeat(256 * 1024 + 17), true),
+        ("{\"key\":\"line\\two\"}\n".repeat(16384), true),
+        (
+            format!("{}\t{}", "z".repeat(65535), "a".repeat(65537)),
+            true,
+        ),
+    ] {
+        let mut actual = Sha256::new();
+        InterpreterCore::hash_flat_hostcall_string(&mut actual, text.as_bytes(), &mut scratch);
+        let wire = serde_json::to_vec(&Value::Str(text.into())).unwrap();
+        let mut reference = Sha256::new();
+        reference.update((wire.len() as u64).to_le_bytes());
+        reference.update(wire);
+        assert_eq!(actual.finalize(), reference.finalize());
+        if escaped {
+            assert!(scratch.capacity() <= 4096 * 6);
+        } else {
+            assert_eq!(scratch.capacity(), 0);
+        }
     }
 }
 

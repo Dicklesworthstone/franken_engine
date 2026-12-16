@@ -14349,6 +14349,7 @@ fn module_and_commonjs_bindings_shadow_immutable_global_names() {
             RuntimeModuleLoadPreservation::None,
             false,
             false,
+            false,
             None,
         )
         .expect("lower authenticated CommonJS");

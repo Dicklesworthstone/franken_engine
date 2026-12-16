@@ -3822,8 +3822,9 @@ mod tests {
     fn source_eval_builtin_admission_requires_a_realm_name_reference() {
         for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
             let module = builtin_admission_probe(false, "builtin:MathAbs");
-            let router = eval_lane_router_for_ir3(&module, &[], EngineEvalBudgets::default(), lane)
-                .expect("construct restricted router");
+            let router =
+                eval_lane_router_for_ir3(&module, &[], EngineEvalBudgets::default(), lane, false)
+                    .expect("construct restricted router");
             let error = router
                 .execute(&module, "unadmitted-builtin", Some(lane))
                 .expect_err("unused Object constant must not grant Builtin");
@@ -3833,8 +3834,9 @@ mod tests {
             );
 
             let module = builtin_admission_probe(true, "builtin:MathAbs");
-            let router = eval_lane_router_for_ir3(&module, &[], EngineEvalBudgets::default(), lane)
-                .expect("construct source-eval router");
+            let router =
+                eval_lane_router_for_ir3(&module, &[], EngineEvalBudgets::default(), lane, false)
+                    .expect("construct source-eval router");
             let result = router
                 .execute(&module, "admitted-builtin", Some(lane))
                 .expect("canonical Object reference admits the pure builtin class");
@@ -3875,9 +3877,14 @@ mod tests {
                 module
                     .required_capabilities
                     .push(ir_contract::CapabilityTag(requested_authority.to_string()));
-                let router =
-                    eval_lane_router_for_ir3(&module, &[], EngineEvalBudgets::default(), lane)
-                        .expect("construct source-eval router");
+                let router = eval_lane_router_for_ir3(
+                    &module,
+                    &[],
+                    EngineEvalBudgets::default(),
+                    lane,
+                    false,
+                )
+                .expect("construct source-eval router");
                 let error = router
                     .execute(&module, "unadmitted-host-effect", Some(lane))
                     .expect_err("host effect must remain denied");
@@ -4483,8 +4490,9 @@ mod tests {
         assert_eq!(cache.bytes, 0);
         assert!(cache.entries.is_empty());
         let mut input = prepare_eval_input("42;", "hybrid", Some(ParseGoal::Script), true).unwrap();
-        let module =
-            std::sync::Arc::new(lower_prepared_eval(&mut input, "<test262:0:a.js>", true).unwrap());
+        let module = std::sync::Arc::new(
+            lower_prepared_eval(&mut input, "<test262:0:a.js>", true, None).unwrap(),
+        );
         for n in 0..=Test262HelperCache::MAX_ENTRIES {
             cache.insert("hybrid", &format!("42;//{n}"), &module);
         }

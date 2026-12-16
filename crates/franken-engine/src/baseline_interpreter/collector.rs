@@ -2285,6 +2285,8 @@ impl InterpreterCore {
             builtin_function_backings: _,
             virtual_property_deletions: _,
             builtin_prototypes,
+            // Membership bits derived from the registry above hold no references.
+            builtin_prototype_ids: _,
             seed_epoch: _,
             // Seeds hold their own heap copies; restoring one replaces the
             // whole heap.

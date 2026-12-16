@@ -33,6 +33,8 @@ ALL_NAMES = NAMES + OPTIONAL_NAMES
 COLD_NAMES = ("frankenengine", "node", "bun")
 COLD_CV_LIMIT = 0.15
 MAX_OUTPUT = 16 * 1024 * 1024
+LIMIT_MAX = {"instruction_budget": 2**64 - 1, "max_heap_objects": 2**32 - 1,
+             "max_heap_bytes": 2**64 - 1}
 
 
 def digest_file(path: Path) -> str:
@@ -233,6 +235,12 @@ def load_cases(manifest: Path, requested: list[str], categories: list[str]) -> l
             continue
         if case.get("args", []) != []:
             raise ValueError(f"{name}: guest arguments are not supported equally by all three CLIs")
+        envelope = case.get("resource_envelope", {})
+        if not isinstance(envelope, dict):
+            raise ValueError(f"{name}: resource_envelope must be an object")
+        for key, value in envelope.items():
+            if key not in LIMIT_MAX or type(value) is not int or not 1 <= value <= LIMIT_MAX[key]:
+                raise ValueError(f"{name}: invalid resource_envelope entry {key!r}={value!r}")
         source = (manifest.parent / case["program_path"]).resolve()
         if not source.is_relative_to(manifest.parent.resolve()) or not source.is_file():
             raise ValueError(f"{name}: source must be a file within the manifest directory")
@@ -245,15 +253,25 @@ def load_cases(manifest: Path, requested: list[str], categories: list[str]) -> l
     return admitted
 
 
-def command_for(name: str, spec: dict[str, Any], source: str, options: argparse.Namespace) -> list[str]:
+def engine_limits(case: dict[str, Any], options: argparse.Namespace) -> dict[str, int]:
+    """A manifest entry cannot relax a limit set for the whole run."""
+    declared = case.get("resource_envelope", {})
+    limits = {}
+    for key in LIMIT_MAX:
+        cap = getattr(options, key)
+        if key in declared:
+            cap = declared[key] if cap is None else min(cap, declared[key])
+        if cap is not None:
+            limits[key] = cap
+    return limits
+
+
+def command_for(name: str, spec: dict[str, Any], source: str, limits: dict[str, int]) -> list[str]:
     if name != "frankenengine":
         return [spec["binary"], source]
-    command = [spec["binary"], "run", "--input", source, "--extension-id", "runtime-comparison",
-               "--instruction-budget", str(options.instruction_budget)]
-    if options.max_heap_objects is not None:
-        command.extend(["--max-heap-objects", str(options.max_heap_objects)])
-    if options.max_heap_bytes is not None:
-        command.extend(["--max-heap-bytes", str(options.max_heap_bytes)])
+    command = [spec["binary"], "run", "--input", source, "--extension-id", "runtime-comparison"]
+    for key, value in limits.items():
+        command.extend(["--" + key.replace("_", "-"), str(value)])
     return command
 
 
@@ -303,9 +321,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--warmups", type=int, default=2)
     parser.add_argument("--samples", type=int)
     parser.add_argument("--timeout", type=float, default=30)
-    parser.add_argument("--instruction-budget", type=int, default=2_000_000_000)
-    parser.add_argument("--max-heap-objects", type=int)
-    parser.add_argument("--max-heap-bytes", type=int)
+    limits = parser.add_argument_group(
+        "FrankenEngine limits", "The stricter of each run limit and the case resource_envelope applies.")
+    limits.add_argument("--instruction-budget", type=int, default=2_000_000_000)
+    limits.add_argument("--max-heap-objects", type=int)
+    limits.add_argument("--max-heap-bytes", type=int)
     parser.add_argument("--cpu", type=int)
     args = parser.parse_args(argv)
     if args.samples is None:
@@ -320,10 +340,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             parser.error(f"--{name} and --{name}-sha256 must be provided together")
     if args.warmups < 0 or args.samples < 2 or not math.isfinite(args.timeout) or args.timeout <= 0:
         parser.error("warmups must be nonnegative, samples >= 2 and timeout finite and positive")
-    for name in ("instruction_budget", "max_heap_objects", "max_heap_bytes"):
+    for name, maximum in LIMIT_MAX.items():
         value = getattr(args, name)
-        if value is not None and value <= 0:
-            parser.error(name + " must be positive")
+        if value is not None and not 1 <= value <= maximum:
+            parser.error(f"{name} must be between 1 and {maximum}")
     return args
 
 
@@ -480,7 +500,8 @@ def main(argv: list[str] | None = None) -> int:
     save()
     with (args.out / "samples.jsonl").open("w") as events:
         for case in cases:
-            row: dict[str, Any] = dict(case, samples=[], status="running")
+            limits = engine_limits(case, args)
+            row: dict[str, Any] = dict(case, frankenengine_limits=limits, samples=[], status="running")
             report["cases"].append(row)
             if args.paired_cold:
                 row["started_at"] = datetime.now(timezone.utc).isoformat()
@@ -507,7 +528,8 @@ def main(argv: list[str] | None = None) -> int:
                         elif digest_file(source) != case["source_sha256"]:
                             sample = {"status": "source_changed"}
                         else:
-                            sample = decode_observable(name, execute(command_for(name, spec, str(source), args), args.timeout))
+                            command = command_for(name, spec, str(source), limits)
+                            sample = decode_observable(name, execute(command, args.timeout))
                         sample.update(runtime=name, phase=phase, iteration=iteration, benchmark_id=case["benchmark_id"])
                         if args.paired_cold:
                             sample.update(position=position, source_sha256=case["source_sha256"])

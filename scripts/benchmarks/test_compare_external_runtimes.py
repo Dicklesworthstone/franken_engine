@@ -144,6 +144,34 @@ class ComparisonTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 bench.load_cases(path, [], [])
 
+    def test_case_limits_are_local_and_cannot_raise_a_run_cap(self):
+        opts = SimpleNamespace(instruction_budget=2000, max_heap_objects=200, max_heap_bytes=None)
+        case = {"resource_envelope": {"instruction_budget": 1500, "max_heap_objects": 501,
+                                      "max_heap_bytes": 2048}}
+        limits = bench.engine_limits(case, opts)
+        self.assertEqual(limits, {"instruction_budget": 1500, "max_heap_objects": 200,
+                                  "max_heap_bytes": 2048})
+        spec = {"binary": "runtime"}
+        self.assertEqual(bench.command_for("frankenengine", spec, "work.js", limits),
+                         ["runtime", "run", "--input", "work.js", "--extension-id", "runtime-comparison",
+                          "--instruction-budget", "1500", "--max-heap-objects", "200",
+                          "--max-heap-bytes", "2048"])
+        for peer in ("node", "quickjs", "bun"):
+            self.assertEqual(bench.command_for(peer, spec, "work.js", limits), ["runtime", "work.js"])
+        self.assertEqual(bench.engine_limits({}, opts), {"instruction_budget": 2000, "max_heap_objects": 200})
+
+    def test_manifest_rejects_malformed_or_unrepresentable_case_limits(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for envelope in [None, [], {"max_heap_object": 12}, {"max_heap_objects": 2**32},
+                             {"max_heap_objects": True}, {"instruction_budget": 0},
+                             {"max_heap_bytes": -1}, {"instruction_budget": 1.5},
+                             {"max_heap_bytes": "10"}, {"instruction_budget": 2**64}]:
+                with self.subTest(envelope=envelope):
+                    path = self.manifest(Path(directory), [{"benchmark_id": "limits", "program_path": "work.js",
+                                                            "resource_envelope": envelope}])
+                    with self.assertRaisesRegex(ValueError, "resource_envelope"):
+                        bench.load_cases(path, [], [])
+
     def test_stats_never_mix_warmup_or_failure_with_measured_samples(self):
         rows = [{"runtime": "node", "phase": phase, "status": status, "elapsed_ns": value}
                 for phase, status, value in [("warmup", "ok", 99_000_000),
@@ -457,8 +485,10 @@ class PairedColdTests(unittest.TestCase):
         manifest = root / "manifest.json"
         pins = {key: subprocess.check_output([binaries[name], "--version"], text=True).strip().lstrip("v")
                 for name, key in [("node", "node_lts"), ("bun", "bun_stable")]}
+        envelope = {"max_heap_objects": 524288, "instruction_budget": 50000000}
         manifest.write_text(json.dumps({"runtime_pins": pins, "fairness_policy": {},
-                                        "cases": [{"benchmark_id": "state", "program_path": source.name}]}))
+                                        "cases": [{"benchmark_id": "state", "program_path": source.name,
+                                                   "resource_envelope": envelope}]}))
         flags = ["--manifest", str(manifest), "--paired-cold", "--samples", "3", "--warmups", "1"]
         for name, binary in binaries.items():
             flags.extend(["--" + name, binary, "--" + name + "-sha256", bench.digest_file(Path(binary))])
@@ -475,11 +505,20 @@ class PairedColdTests(unittest.TestCase):
 
         row = run("state")
         self.assertIn(row["status"], {"comparable", "noisy"})
+        self.assertEqual(row["frankenengine_limits"], envelope)
+        for sample in row["samples"]:
+            if sample["runtime"] == "frankenengine":
+                self.assertEqual(sample["command"][-4:], ["--instruction-budget", "50000000",
+                                                         "--max-heap-objects", "524288"])
+            else:
+                self.assertEqual(len(sample["command"]), 2)
         self.assertEqual(len({s["pid"] for s in row["samples"]}), 15)
         self.assertEqual({s["observable_sha256"] for s in row["samples"]}, {bench.output_digest(b"1\n", b"")})
         for label, args, expected in (("budget", ["--instruction-budget", "1"], "exit_error"),
                                       ("missing", ["--bun", str(root / "absent")], "unavailable")):
             failed = run(label, *args)
+            if label == "budget":
+                self.assertEqual(failed["frankenengine_limits"]["instruction_budget"], 1)
             self.assertEqual(failed["status"], "not_comparable")
             self.assertNotIn("paired_estimates", failed)
             self.assertEqual({s["runtime"] for s in failed["samples"]}, set(bench.COLD_NAMES))

@@ -9521,6 +9521,9 @@ struct HeapChunk {
     positions: Vec<u16>,
     /// Live values stay in object ID order across every sweep.
     slots: Vec<HeapSlot>,
+    /// Length of the prefix watched by the last plain JSON serialization.
+    /// Appends are disjoint, including writes to a newly allocated suffix.
+    json_prefix: Cell<usize>,
 }
 
 impl HeapChunk {
@@ -9530,6 +9533,7 @@ impl HeapChunk {
         Self {
             positions: Vec::with_capacity(capacity),
             slots: Vec::with_capacity(capacity),
+            json_prefix: Cell::new(0),
         }
     }
 
@@ -9551,6 +9555,11 @@ impl HeapChunk {
 
     #[inline(always)]
     fn get_mut(&mut self, offset: usize) -> Option<&mut HeapSlot> {
+        // All mutable slot access, including shaped and packed overwrites
+        // that preserve both shape and byte count, passes through here.
+        if offset < self.json_prefix.get() {
+            self.json_prefix.set(0);
+        }
         let row = self.position(offset);
         self.slots.get_mut(row)
     }
@@ -9663,6 +9672,7 @@ pub struct Heap {
     // Cloned with the slots, rebuilt by push on import. Like shape IDs this
     // is derived state, absent from equality, serialization and guest charges.
     storage_labels: HeapStorageLabels,
+    json_reuse: RefCell<json_stringify::PlainJsonReuse>,
 }
 
 #[inline(never)]
@@ -10999,6 +11009,8 @@ impl Heap {
     /// Remove the last slot, returning its object if it was live.
     pub fn pop(&mut self) -> Option<HeapObject> {
         let index = self.len.checked_sub(1)?;
+        // A rollback may reuse the same logical ID for a different object.
+        *self.json_reuse.get_mut() = Default::default();
         let chunk_index = index / HEAP_CHUNK_SLOTS;
         let chunk = self.chunks.get_mut(chunk_index)?;
         if chunk.is_none() {
@@ -11006,6 +11018,7 @@ impl Heap {
             *chunk = Some(HeapChunk {
                 positions: vec![HeapChunk::RECLAIMED; HEAP_CHUNK_SLOTS],
                 slots: Vec::new(),
+                json_prefix: Cell::new(0),
             });
         }
         let chunk = chunk.as_mut().expect("chunk was just made resident");
@@ -11071,6 +11084,7 @@ impl Heap {
         mut keep: impl FnMut(usize) -> bool,
         mut reclaimed: impl FnMut(&HeapObject, u64),
     ) {
+        *self.json_reuse.get_mut() = Default::default();
         let total = self.measured_bytes.get_mut();
         for (chunk_index, entry) in self.chunks.iter_mut().enumerate() {
             let Some(chunk) = entry else {

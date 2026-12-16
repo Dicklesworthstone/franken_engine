@@ -10,6 +10,91 @@ use super::*;
 
 mod output;
 
+/// One heap-local proof, with no strong reference to guest data. The weak
+/// allocation can outlive its last owner, so bound even that storage. Never
+/// carry the proof through a seed, checkpoint or heap clone.
+#[derive(Debug, Default)]
+pub(super) struct PlainJsonReuse(Option<RenderedGraph>);
+
+impl Clone for PlainJsonReuse {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PlainJsonRoot {
+    object: ObjectId,
+    object_proto: Option<ObjectId>,
+    array_proto: Option<ObjectId>,
+    max_string_size: usize,
+}
+
+#[derive(Debug)]
+struct RenderedGraph {
+    root: PlainJsonRoot,
+    chunks: usize,
+    work: u64,
+    scratch: u64,
+    text: std::sync::Weak<str>,
+}
+
+impl Heap {
+    fn live_json_render(&self, root: PlainJsonRoot) -> Option<(Arc<str>, u64, u64)> {
+        let reuse = self.json_reuse.borrow();
+        let saved = reuse.0.as_ref()?;
+        if saved.root != root {
+            return None;
+        }
+        let text = saved.text.upgrade()?;
+        // All reachable IDs belonged to the heap at render time. A chunk
+        // that was already absent cannot contain such an ID. A later sweep
+        // or pop drops the proof, and a mutable borrow clears the prefix.
+        self.chunks
+            .get(..saved.chunks)?
+            .iter()
+            .flatten()
+            .all(|chunk| chunk.json_prefix.get() != 0)
+            .then_some((text, saved.work, saved.scratch))
+    }
+
+    fn remember_json_render(
+        &self,
+        root: PlainJsonRoot,
+        rendered: String,
+        work: u64,
+        scratch: u64,
+    ) -> JsString {
+        // Avoid bookkeeping on tiny values and unbounded scans on large
+        // heaps. The proof covers *all* old slots, including aliased children.
+        if !(1024..=256 * 1024).contains(&rendered.len()) || self.chunks.len() > 1024 {
+            return JsString::from(rendered);
+        }
+        let mut reuse = self.json_reuse.borrow_mut();
+        if let Some(saved) = &reuse.0
+            && saved.root != root
+            && let Some(previous) = saved.text.upgrade()
+            && previous.as_ref() == rendered.as_str()
+        {
+            // A distinct graph was fully observed and emitted. Share only
+            // byte-identical text and keep the original graph's proof.
+            return JsString::from(previous);
+        }
+        let text = Arc::<str>::from(rendered);
+        for chunk in self.chunks.iter().flatten() {
+            chunk.json_prefix.set(chunk.positions.len());
+        }
+        reuse.0 = Some(RenderedGraph {
+            root,
+            chunks: self.chunks.len(),
+            work,
+            scratch,
+            text: Arc::downgrade(&text),
+        });
+        JsString::from(text)
+    }
+}
+
 #[derive(Default)]
 struct StringifyState {
     output: Vec<u16>,
@@ -1233,6 +1318,44 @@ impl InterpreterCore {
         // A successful fast traversal never runs guest code or installs
         // host state. Fall back to the full per-object test if any exists.
         let host_tables_empty = self.all_host_property_tables_empty();
+        let mut reusable = match input {
+            Value::Object(object)
+                if host_tables_empty
+                    && self.object_mutation_labels.is_empty()
+                    && self.mapped_argument_bindings.is_empty() =>
+            {
+                Some(PlainJsonRoot {
+                    object: *object,
+                    object_proto,
+                    array_proto,
+                    max_string_size,
+                })
+            }
+            _ => None,
+        };
+        // The public provenance walk and live prototype checks above always
+        // run. Scratch grows monotonically in this renderer. If the original
+        // peak plus the result no longer fits, use the normal path to keep
+        // the first failing allocation and its exact work position.
+        if let Some(root) = reusable
+            && let Some((text, work, scratch)) = self.heap.live_json_render(root)
+            && self.check_string_limit(text.len()).is_ok()
+            && self.json_reserve_temporary(scratch).is_ok()
+        {
+            let admitted = !self.memory_request_exceeds_budget(
+                self.estimated_memory_bytes
+                    .saturating_add(text.len() as u64),
+                self.config.max_total_memory_bytes,
+            );
+            self.json_release_temporary(scratch);
+            if admitted {
+                for _ in 0..work {
+                    self.json_charge_work()?;
+                }
+                return Ok(Some(Value::Str(JsString::from(text))));
+            }
+        }
+        let work_start = self.instructions_executed;
 
         let scalar_limit = |capacity: usize, last: usize| {
             capacity.min(max_string_size).min(last.saturating_add(255))
@@ -1451,6 +1574,11 @@ impl InterpreterCore {
                                     let Some(obj) = self.heap.get(oid.0 as usize) else {
                                         break;
                                     };
+                                    // In particular, a symbol tag can make a
+                                    // module namespace depend on non-heap state.
+                                    if !obj.has_no_rare_slots() {
+                                        reusable = None;
+                                    }
                                     let has_rare_blocker = !obj.has_no_rare_slots()
                                         && (obj.brand().is_some()
                                             || obj.primitive_value().is_some()
@@ -1829,7 +1957,18 @@ impl InterpreterCore {
                     Ok(None)
                 } else {
                     match String::from_utf8(out) {
-                        Ok(s) => Ok(Some(Value::Str(JsString::from(s)))),
+                        Ok(s) => {
+                            let text = match reusable {
+                                Some(root) => self.heap.remember_json_render(
+                                    root,
+                                    s,
+                                    self.instructions_executed - work_start,
+                                    charged,
+                                ),
+                                None => JsString::from(s),
+                            };
+                            Ok(Some(Value::Str(text)))
+                        }
                         Err(_) => Ok(None),
                     }
                 }
@@ -3150,6 +3289,204 @@ mod tests {
         );
         assert_eq!(core.instructions_executed, before + 7);
         assert_accounted(&core);
+    }
+
+    #[test]
+    fn plain_json_reuses_only_live_unchanged_graphs_across_chunk_boundaries() {
+        let mut core = core();
+        let leaf = core
+            .alloc_object_with_properties(&[("n", Value::Int(7))])
+            .unwrap();
+        for _ in 0..HEAP_CHUNK_SLOTS {
+            core.alloc_object_with_prototype(None).unwrap();
+        }
+        let values = vec![Value::Object(leaf); 160];
+        let array = core.alloc_array_from_values(&values).unwrap();
+        let input = Value::Object(array);
+        let before = core.instructions_executed;
+        let Some(Value::Str(first)) = core.try_fast_json_stringify_plain(&input).unwrap() else {
+            panic!("expected a plain array of records");
+        };
+        let work = core.instructions_executed - before;
+        let oracle = |n| format!("[{}]", vec![format!(r#"{{"n":{n}}}"#); 160].join(","));
+        assert_eq!(first.as_str(), Some(oracle(7).as_str()));
+        // Adding and then filling new objects leaves the old prefix intact.
+        let extra = core
+            .alloc_object_with_properties(&[("other", Value::Int(1))])
+            .unwrap();
+        core.set_object_property(extra, "other".into(), Value::Int(2))
+            .unwrap();
+        let before = core.instructions_executed;
+        let Some(Value::Str(second)) = core.try_fast_json_stringify_plain(&input).unwrap() else {
+            panic!("expected the same array of records");
+        };
+        assert!(std::ptr::eq(
+            first.as_str().unwrap(),
+            second.as_str().unwrap()
+        ));
+        assert_eq!(core.instructions_executed - before, work);
+        let saved = {
+            let guard = core.heap.json_reuse.borrow();
+            guard.0.as_ref().unwrap().text.clone()
+        };
+        let clone = core.heap.clone();
+        assert!(clone.json_reuse.borrow().0.is_none());
+        assert_eq!(clone, *core.heap);
+        assert_eq!(
+            serde_json::to_vec(&clone).unwrap(),
+            serde_json::to_vec(&*core.heap).unwrap()
+        );
+        // Low-level shape writes do not touch the object shape, its label,
+        // or its measured bytes. The cached text must still be invalidated.
+        core.mutate_heap(|heap| {
+            assert!(heap.overwrite_plain_ordinary_slot(leaf.0 as usize, 0, &Value::Int(8)));
+        });
+        assert_eq!(
+            core.try_fast_json_stringify_plain(&input).unwrap(),
+            Some(Value::str(oracle(8)))
+        );
+        drop(first);
+        drop(second);
+        assert!(saved.upgrade().is_none());
+        assert_accounted(&core);
+    }
+
+    #[test]
+    fn plain_json_revalidates_dense_overwrites_cycles_side_tables_and_rollbacks() {
+        let mut core = core();
+        let id = core
+            .alloc_array_from_values(&vec![Value::Int(7); 600])
+            .unwrap();
+        let input = Value::Object(id);
+        let first = core.try_fast_json_stringify_plain(&input).unwrap().unwrap();
+        let prefix = format!("[{}", "7,".repeat(599));
+        assert_eq!(first, Value::str(format!("{prefix}7]")));
+        assert!(core.heap.json_reuse.borrow().0.is_some());
+        core.object_mutation_labels.insert(id, Label::Secret);
+        assert_eq!(core.try_fast_json_stringify_plain(&input).unwrap(), None);
+        core.object_mutation_labels.remove(&id);
+        core.mutate_heap(|heap| {
+            assert!(heap.overwrite_plain_dense_index(id.0 as usize, 599, Value::Int(8)));
+        });
+        let next = core.try_fast_json_stringify_plain(&input).unwrap().unwrap();
+        assert_eq!(next, Value::str(format!("{prefix}8]")));
+        core.set_object_property(id, "599".into(), input.clone())
+            .unwrap();
+        assert_eq!(core.try_fast_json_stringify_plain(&input).unwrap(), None);
+        core.set_object_property(id, "599".into(), Value::Int(8))
+            .unwrap();
+        let restored = core.try_fast_json_stringify_plain(&input).unwrap().unwrap();
+        assert_eq!(restored, next);
+        core.mutate_heap(|heap| heap.sweep(|_| true, |_, _| {}));
+        assert!(core.heap.json_reuse.borrow().0.is_none());
+        assert_eq!(
+            core.try_fast_json_stringify_plain(&input).unwrap(),
+            Some(next.clone())
+        );
+        assert!(core.heap.json_reuse.borrow().0.is_some());
+        core.mutate_heap(|heap| {
+            let last = heap.pop().unwrap();
+            heap.push(last);
+        });
+        assert!(core.heap.json_reuse.borrow().0.is_none());
+        core.json_observe_label(Label::Secret).unwrap();
+        assert_eq!(core.try_fast_json_stringify_plain(&input).unwrap(), None);
+        assert_accounted(&core);
+    }
+
+    #[test]
+    fn plain_json_reuse_has_no_strong_owner_and_never_skips_provenance_or_prototypes() {
+        let mut core = core();
+        let proto = core.ensure_builtin_prototype("Object").unwrap();
+        let text = "λ".repeat(650);
+        let field = [("note", Value::str(text.clone()))];
+        let id = core.alloc_object_with_properties(&field).unwrap();
+        let input = Value::Object(id);
+        core.seed_register(0, input.clone()).unwrap();
+        let Value::Str(original) = stringify(&mut core).unwrap() else {
+            panic!("expected serialized object");
+        };
+        let expected = format!(r#"{{"note":"{text}"}}"#);
+        assert_eq!(original.as_str(), Some(expected.as_str()));
+        let equal = core.alloc_object_with_properties(&field).unwrap();
+        let Some(Value::Str(other)) = core
+            .try_fast_json_stringify_plain(&Value::Object(equal))
+            .unwrap()
+        else {
+            panic!("expected a distinct object with equal data");
+        };
+        assert!(std::ptr::eq(
+            original.as_str().unwrap(),
+            other.as_str().unwrap()
+        ));
+        drop(original);
+        drop(other);
+        {
+            let guard = core.heap.json_reuse.borrow();
+            let saved = guard.0.as_ref().unwrap();
+            assert_eq!(saved.root.object, id);
+            assert!(saved.text.upgrade().is_none());
+        }
+        let held = stringify(&mut core).unwrap();
+        assert_eq!(held, Value::str(expected));
+        core.set_object_property(proto, "toJSON".into(), Value::Undefined)
+            .unwrap();
+        assert_eq!(core.try_fast_json_stringify_plain(&input).unwrap(), None);
+        core.join_direct_object_mutation_label(id, &Label::Secret)
+            .unwrap();
+        assert_eq!(stringify(&mut core).unwrap(), held);
+        assert_eq!(core.pending_hostcall_result_label, Some(Label::Secret));
+        assert_accounted(&core);
+    }
+
+    #[test]
+    fn plain_json_live_text_preserves_poll_limits_cancellation_and_peak_memory() {
+        let mut core = core();
+        let id = core
+            .alloc_array_from_values(&vec![Value::Bool(true); 260])
+            .unwrap();
+        let input = Value::Object(id);
+        let start = core.instructions_executed;
+        let text = core.try_fast_json_stringify_plain(&input).unwrap().unwrap();
+        assert_eq!(text, Value::str(format!("[{}true]", "true,".repeat(259))));
+        // Initial poll, array admission and a poll per 52 true values.
+        assert_eq!(core.instructions_executed - start, 7);
+        let scratch = core.heap.json_reuse.borrow().0.as_ref().unwrap().scratch;
+        for remaining in 0..7 {
+            let before = core.instructions_executed;
+            core.config.instruction_budget = before + remaining;
+            assert!(matches!(
+                core.try_fast_json_stringify_plain(&input),
+                Err(InterpreterError::BudgetExhausted { executed, budget })
+                    if executed == before + remaining && budget == executed
+            ));
+            assert_accounted(&core);
+        }
+        core.config.instruction_budget += 7;
+        assert_eq!(
+            core.try_fast_json_stringify_plain(&input).unwrap(),
+            Some(text.clone())
+        );
+        assert_eq!(core.instructions_executed, core.config.instruction_budget);
+        let token = CancellationToken::new();
+        token.cancel();
+        core.config.cancellation_token = Some(token);
+        assert!(matches!(
+            core.try_fast_json_stringify_plain(&input),
+            Err(InterpreterError::Cancelled)
+        ));
+        core.config.cancellation_token = None;
+        core.config.instruction_budget += 100;
+        core.config.max_total_memory_bytes = core.estimated_memory_bytes() + scratch;
+        let start = core.instructions_executed;
+        assert_eq!(core.try_fast_json_stringify_plain(&input).unwrap(), None);
+        let rejected_work = core.instructions_executed - start;
+        *core.heap.json_reuse.borrow_mut() = PlainJsonReuse::default();
+        let start = core.instructions_executed;
+        assert_eq!(core.try_fast_json_stringify_plain(&input).unwrap(), None);
+        assert_eq!(core.instructions_executed - start, rejected_work);
+        assert_accounted(&core);
+        drop(text);
     }
 
     #[test]

@@ -345,26 +345,38 @@ impl Term {
     }
 }
 
-/// A chain of bitwise operations with invariant operands is a per-bit
-/// function: each output bit is constant, copied or inverted. Fold the
-/// chain into (word & keep) ^ flip. A preceding add/sub can use wrapping
-/// arithmetic only after proving the Number operation itself stays exact.
-struct WordRecurrence {
+/// The body has one carried integer. Copies can preserve earlier versions
+/// of its operands, so identify every arithmetic result by its definition.
+struct IntegerFold {
     accumulator: usize,
-    delta: u32,
-    stride: u32,
-    keep: u32,
-    flip: u32,
+    operation: FoldOperation,
 }
 
-impl WordRecurrence {
+#[derive(Clone, Copy)]
+enum FoldOperation {
+    AddWord {
+        delta: u32,
+        stride: u32,
+        keep: u32,
+        flip: u32,
+    },
+    XorCounter {
+        keep: u32,
+        flip: u32,
+    },
+    SumResidues {
+        divisor: i64,
+        sign: i64,
+    },
+}
+
+impl IntegerFold {
     #[inline(never)]
     fn prove(
         body: &[FastOp],
         induction: Induction,
         values: &[i64; WINDOW],
         carried: u32,
-        writes: u32,
         count: u64,
     ) -> Option<Self> {
         let accumulator = slot(body.last()?.dst);
@@ -372,21 +384,64 @@ impl WordRecurrence {
             return None;
         }
         let counter = slot(induction.counter);
-        let invariant = |r: usize| r != counter && writes & (1 << r) == 0;
+        // 0..WINDOW are the incoming slots. Every other live-in is
+        // invariant by the carried mask. Results start at WINDOW, even
+        // when they overwrite the same physical scratch register.
+        let invariant = |r: usize| r < WINDOW && r != counter && r != accumulator;
+        let mut origin: [usize; WINDOW] = std::array::from_fn(|i| i);
+        let mut steps = [(Op::Baseline, 0, 0); MAX_BODY];
+        let mut len = 0;
+        for op in body {
+            let lhs = origin[slot(op.lhs)];
+            let rhs = origin[slot(op.rhs)];
+            origin[slot(op.dst)] = if op.opcode == Op::Move {
+                lhs
+            } else {
+                steps[len] = (op.opcode, lhs, rhs);
+                len += 1;
+                WINDOW + len - 1
+            };
+        }
+        if len == 0 || origin[accumulator] != WINDOW + len - 1 {
+            return None;
+        }
+        let mut chain = &steps[..len];
+        if let &[(Op::Mod, index, fixed), (combine, left, right)] = chain
+            && index == counter
+            && invariant(fixed)
+        {
+            let sign = match (combine, left, right) {
+                (Op::Add, a, WINDOW) | (Op::Add, WINDOW, a) if a == accumulator => 1,
+                (Op::Sub, a, WINDOW) if a == accumulator => -1,
+                _ => return None,
+            };
+            let divisor = values[fixed].abs();
+            let end = induction.start + (count as i64 - 1) * induction.stride;
+            // A negative dividend at a multiple can produce -0. All
+            // admitted increments have one sign, so checking the full
+            // sum bounds every intermediate Number as well.
+            if divisor == 0 || induction.start.min(end) < 0 {
+                return None;
+            }
+            let operation = FoldOperation::SumResidues { divisor, sign };
+            operation.advance(values[accumulator], induction, 0, count)?;
+            return Some(Self {
+                accumulator,
+                operation,
+            });
+        }
         let mut source = accumulator;
         let (mut delta, mut stride) = (0_i64, 0_i64);
-        let mut chain = body;
-        if let [first, rest @ ..] = body
-            && matches!(first.opcode, Op::Add | Op::Sub)
-        {
-            let term = if slot(first.lhs) == accumulator {
-                slot(first.rhs)
-            } else if first.opcode == Op::Add && slot(first.rhs) == accumulator {
-                slot(first.lhs)
+        let mut xor_counter = false;
+        if let &[(opcode @ (Op::Add | Op::Sub), lhs, rhs), ref rest @ ..] = chain {
+            let term = if lhs == accumulator {
+                rhs
+            } else if opcode == Op::Add && rhs == accumulator {
+                lhs
             } else {
                 return None;
             };
-            let sign = if first.opcode == Op::Add { 1 } else { -1 };
+            let sign = if opcode == Op::Add { 1 } else { -1 };
             if term == counter {
                 delta = sign * induction.start;
                 stride = sign * induction.stride;
@@ -404,26 +459,33 @@ impl WordRecurrence {
             {
                 return None;
             }
-            source = slot(first.dst);
+            source = WINDOW;
             chain = rest;
         }
         if chain.is_empty() {
             return None;
         }
+        // Every subsequent per-bit operation copies, inverts or forces
+        // each bit. Keep one mask pair for the entire chain.
         let (mut keep, mut flip) = (u32::MAX, 0);
-        for op in chain {
-            let other = if slot(op.lhs) == source {
-                slot(op.rhs)
-            } else if slot(op.rhs) == source {
-                slot(op.lhs)
+        for &(opcode, lhs, rhs) in chain {
+            let other = if lhs == source {
+                rhs
+            } else if rhs == source {
+                lhs
             } else {
                 return None;
             };
+            if other == counter && source == accumulator && opcode == Op::BitXor {
+                xor_counter = true;
+                source = WINDOW;
+                continue;
+            }
             if !invariant(other) {
                 return None;
             }
             let bits = values[other] as u32;
-            match op.opcode {
+            match opcode {
                 Op::BitAnd => {
                     keep &= bits;
                     flip &= bits;
@@ -435,31 +497,85 @@ impl WordRecurrence {
                 Op::BitXor => flip ^= bits,
                 _ => return None,
             }
-            source = slot(op.dst);
+            source = if source == accumulator {
+                WINDOW
+            } else {
+                source + 1
+            };
         }
+        let operation = if xor_counter {
+            FoldOperation::XorCounter { keep, flip }
+        } else {
+            FoldOperation::AddWord {
+                delta: delta as u32,
+                stride: stride as u32,
+                keep,
+                flip,
+            }
+        };
         Some(Self {
             accumulator,
-            delta: delta as u32,
-            stride: stride as u32,
-            keep,
-            flip,
+            operation,
         })
     }
+}
 
-    #[inline]
-    fn advance(&self, seed: i64, from: u64, to: u64) -> i64 {
+impl FoldOperation {
+    fn advance(self, seed: i64, induction: Induction, from: u64, to: u64) -> Option<i64> {
         if from == to {
-            return seed;
+            return Some(seed);
         }
-        let mut word = seed as u32;
-        let mut term = self
-            .delta
-            .wrapping_add(self.stride.wrapping_mul(from as u32));
-        for _ in from..to {
-            word = (word.wrapping_add(term) & self.keep) ^ self.flip;
-            term = term.wrapping_add(self.stride);
-        }
-        i64::from(word as i32)
+        let first = induction.start + induction.stride * from as i64;
+        let last = induction.start + induction.stride * (to as i64 - 1);
+        let lo = first.min(last);
+        let end = first.max(last) + 1;
+        let word = match self {
+            Self::SumResidues { divisor, sign } => {
+                // Sum complete periods and the remaining triangular tail.
+                // The endpoints and modulus are safe integers, so all
+                // products (even for a huge start) fit in i128.
+                let d = i128::from(divisor);
+                let prefix = |n: i64| {
+                    let n = i128::from(n);
+                    let r = n % d;
+                    ((n - r) * (d - 1) + r * (r - 1)) / 2
+                };
+                let value = i128::from(seed) + i128::from(sign) * (prefix(end) - prefix(lo));
+                let value = i64::try_from(value).ok()?;
+                return (MIN_SAFE_INTEGER..=MAX_SAFE_INTEGER)
+                    .contains(&value)
+                    .then_some(value);
+            }
+            Self::XorCounter { keep, flip } => {
+                // XOR of 0..n. Each aligned group of four cancels,
+                // including a complete 32-bit wrap in either direction.
+                let prefix = |n: u32| match n & 3 {
+                    0 => 0,
+                    1 => n - 1,
+                    2 => 1,
+                    _ => n,
+                };
+                let indices = prefix(end as u32) ^ prefix(lo as u32);
+                let flips = if (to - from) & 1 == 0 { 0 } else { flip };
+                // Forced bits always have their last-trip value.
+                ((seed as u32 ^ indices ^ flips) & keep) | (flip & !keep)
+            }
+            Self::AddWord {
+                delta,
+                stride,
+                keep,
+                flip,
+            } => {
+                let mut word = seed as u32;
+                let mut term = delta.wrapping_add(stride.wrapping_mul(from as u32));
+                for _ in from..to {
+                    word = (word.wrapping_add(term) & keep) ^ flip;
+                    term = term.wrapping_add(stride);
+                }
+                word
+            }
+        };
+        Some(i64::from(word as i32))
     }
 }
 
@@ -823,17 +939,17 @@ pub(super) fn attempt(
     } else {
         None
     };
-    let word = if !numbers
+    let fold = if !numbers
         && count >= 64
         && body
-            .last()
-            .is_some_and(|op| matches!(op.opcode, Op::BitAnd | Op::BitOr | Op::BitXor))
+            .iter()
+            .any(|op| matches!(op.opcode, Op::BitAnd | Op::BitOr | Op::BitXor | Op::Mod))
     {
-        WordRecurrence::prove(body, induction, &values, inputs & writes, writes, count)
+        IntegerFold::prove(body, induction, &values, inputs & writes, count)
     } else {
         None
     };
-    let reduction = if !numbers && count >= 64 && word.is_none() {
+    let reduction = if !numbers && count >= 64 && fold.is_none() {
         Reduction::prove(body, induction, &values, inputs & writes, count)
     } else {
         None
@@ -848,11 +964,16 @@ pub(super) fn attempt(
                 execute_number_body(body, frame)?;
                 frame[slot(induction.counter)] += induction.stride as f64;
             }
-        } else if let Some(word) = &word {
+        } else if let Some(fold) = &fold {
             // Any poll may be the last one. Retain the seed for the
             // last trip, including when the first poll follows one trip.
-            let acc = word.accumulator;
-            values[acc] = word.advance(values[acc], iterations.saturating_sub(1), stop - 1);
+            let acc = fold.accumulator;
+            values[acc] = fold.operation.advance(
+                values[acc],
+                induction,
+                iterations.saturating_sub(1),
+                stop - 1,
+            )?;
         } else if reduction.is_none() {
             for _ in iterations..stop {
                 execute_body(body, &mut values)?;
@@ -869,7 +990,7 @@ pub(super) fn attempt(
         let elapsed = (ticks - first_checkpoint).checked_rem(density)?;
         next = ticks.saturating_add(density - elapsed);
     }
-    if reduction.is_some() || word.is_some() {
+    if reduction.is_some() || fold.is_some() {
         // Run the final body normally to reconstruct all live temporaries.
         if let Some(reduction) = &reduction {
             let acc = reduction.accumulator;
@@ -910,9 +1031,11 @@ pub(super) fn attempt(
         exited,
         dirty_end: usize::from(dirty) + 1,
         #[cfg(test)]
-        word_fused: word.is_some(),
+        word_fused: fold
+            .as_ref()
+            .is_some_and(|f| !matches!(f.operation, FoldOperation::SumResidues { .. })),
         #[cfg(test)]
-        reduced: if reduction.is_some() || word.is_some() {
+        reduced: if reduction.is_some() || fold.is_some() {
             iterations - 1
         } else {
             0
@@ -1304,6 +1427,168 @@ mod tests {
             assert_eq!(regs[0], Value::Int(x));
             assert_eq!(regs[3], Value::Bool(false));
         }
+    }
+
+    #[test]
+    fn integer_loop_copied_xor_and_residue_preserve_each_partial_trip() {
+        let count = 129_u64;
+        // Cross zero, a u32 wrap and the high end of the safe integer
+        // range. Copy both live-ins and keep a pre-operation version.
+        for (start, stride, operand, mask, seed, xor) in [
+            (-71_i64, 1_i64, 0x8000_0055_i64, -513_i64, -3_i64, true),
+            ((1_i64 << 32) + 77, -1, -3, 0xffff, 1 << 43, true),
+            (MAX_SAFE_INTEGER - 140, 1, 0, -1, 123, true),
+            (0, 1, 13, 0, -200, false),
+            (251, -1, -23, 0, 15, false),
+            (MAX_SAFE_INTEGER - 140, 1, 101, 0, 37, false),
+            (129, -1, MAX_SAFE_INTEGER, 0, -20, false),
+        ] {
+            let bound = start + stride * count as i64;
+            let mut ops = vec![
+                instruction(Op::Move, 6, 0, 0),
+                instruction(Op::Move, 7, 1, 1),
+                instruction(Op::Move, 8, 6, 6),
+            ];
+            if xor {
+                ops.extend([
+                    instruction(Op::BitXor, 6, 7, 6),
+                    instruction(Op::BitOr, 7, 4, 6),
+                    instruction(Op::BitAnd, 6, 7, 5),
+                    instruction(Op::BitXor, 6, 6, 4),
+                ]);
+            } else {
+                ops.extend([
+                    instruction(Op::Mod, 7, 7, 4),
+                    if stride > 0 {
+                        instruction(Op::Add, 6, 7, 6)
+                    } else {
+                        instruction(Op::Sub, 6, 6, 7)
+                    },
+                ]);
+            }
+            ops.extend([
+                instruction(Op::Move, 0, 6, 6),
+                instruction(if stride > 0 { Op::Inc } else { Op::Dec }, 1, 1, 0),
+                instruction(if stride > 0 { Op::Lt } else { Op::Gt }, 3, 1, 2),
+                instruction(Op::JumpIf, 0, 3, 0),
+            ]);
+            let width = ops.len() as u64;
+            let mut prior = seed;
+            for stop in 1..=count {
+                let i = start + stride * (stop as i64 - 1);
+                let (tmp, output) = if xor {
+                    let forced = (prior as i32 ^ i as i32) | operand as i32;
+                    (
+                        i64::from(forced),
+                        i64::from((forced & mask as i32) ^ operand as i32),
+                    )
+                } else {
+                    (i % operand, prior + stride * (i % operand))
+                };
+                let mut regs = [
+                    Value::Int(seed),
+                    Value::Int(start),
+                    Value::Int(bound),
+                    Value::Bool(true),
+                    Value::Int(operand),
+                    Value::Int(mask),
+                    Value::Undefined,
+                    Value::Undefined,
+                    Value::Undefined,
+                ];
+                let mut single = regs.clone();
+                let mut polls = 0;
+                let result = attempt(&mut regs, &ops, BODY_FIRST, count, width, width, || {
+                    polls += 1;
+                    polls == stop
+                })
+                .unwrap();
+                assert_eq!(polls, stop.min(count - 1));
+                assert_eq!(
+                    (result.iterations, result.reduced, result.word_fused),
+                    (stop, stop - 1, xor)
+                );
+                assert_eq!((result.dirty_end, result.exited), (9, stop == count));
+                assert_eq!(
+                    regs,
+                    [
+                        Value::Int(output),
+                        Value::Int(i + stride),
+                        Value::Int(bound),
+                        Value::Bool(stop != count),
+                        Value::Int(operand),
+                        Value::Int(mask),
+                        Value::Int(output),
+                        Value::Int(tmp),
+                        Value::Int(prior),
+                    ]
+                );
+                let batched = attempt(
+                    &mut single,
+                    &ops,
+                    BODY_FIRST,
+                    count,
+                    width * stop,
+                    width,
+                    || true,
+                )
+                .unwrap();
+                assert_eq!((batched.iterations, batched.reduced), (stop, stop - 1));
+                assert_eq!(single, regs, "single poll at {stop}, start {start}");
+                prior = output;
+            }
+        }
+    }
+
+    #[test]
+    fn integer_loop_copied_operands_reject_invalid_trajectory_or_stale_version() {
+        let mut ops = [
+            instruction(Op::Move, 5, 0, 0),
+            instruction(Op::Mod, 6, 1, 4),
+            instruction(Op::Add, 5, 5, 6),
+            instruction(Op::Move, 0, 5, 5),
+            instruction(Op::Inc, 1, 1, 0),
+            instruction(Op::Lt, 3, 1, 2),
+            instruction(Op::JumpIf, 0, 3, 0),
+        ];
+        for (start, divisor, seed) in [
+            (-20, 7, 0),                    // -0
+            (32, 0, 16),                    // NaN
+            (5, 64, MAX_SAFE_INTEGER - 21), // late rounding
+        ] {
+            let mut regs = [
+                Value::Int(seed),
+                Value::Int(start),
+                Value::Int(start + 129),
+                Value::Bool(true),
+                Value::Int(divisor),
+                Value::Undefined,
+                Value::Undefined,
+            ];
+            let initial = regs.clone();
+            assert!(advance(&mut regs, &ops, 129).is_none());
+            assert_eq!(regs, initial);
+        }
+        // The last copy deliberately bypasses the mask. Only the XOR
+        // survives the backedge, but the mask still writes scratch.
+        ops[1] = instruction(Op::BitXor, 6, 1, 5);
+        ops[2] = instruction(Op::BitAnd, 5, 6, 4);
+        ops[3] = instruction(Op::Move, 0, 6, 6);
+        let mut regs = [
+            Value::Int(519),
+            Value::Int(0),
+            Value::Int(129),
+            Value::Bool(true),
+            Value::Int(31),
+            Value::Undefined,
+            Value::Undefined,
+        ];
+        let result = advance(&mut regs, &ops, 129).unwrap();
+        assert_eq!(result.reduced, 0);
+        let expected = (0..129).fold(519, |a, b| a ^ b);
+        assert_eq!(regs[0], Value::Int(expected));
+        assert_eq!(regs[5], Value::Int(expected & 31));
+        assert_eq!(regs[6], Value::Int(expected));
     }
 
     #[test]

@@ -13692,7 +13692,22 @@ mod tests {
             (
                 "var i=0,s=0;while(i<300){s=(s+i)^57;i=i+1;}s;",
                 Value::Int(46194),
-                0,
+                112,
+            ),
+            (
+                "var i=0,s=-91;while(i<301){s=(s^i)&65535;i=i+1;}s;",
+                Value::Int(65161),
+                112,
+            ),
+            (
+                "var i=0,s=0;while(i<300){s=s+(i%7);i=i+1;}s;",
+                Value::Int(897),
+                112,
+            ),
+            (
+                "var i=301,s=7;while(i>0){s=s-(i%11);i=i-1;}s;",
+                Value::Int(-1488),
+                112,
             ),
             (
                 "var i=0,s=0.25;while(i<300){s=s+i*0.5/2.0;s=s*1.0-0.125;i=i+1;}s;",

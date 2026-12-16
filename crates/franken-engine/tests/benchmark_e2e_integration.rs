@@ -2223,16 +2223,19 @@ fn benchmark_comparison_sample_summary_reports_quantiles_and_cv() {
             wall_time_ns: 10,
             peak_rss_bytes: 1024,
             output_digest: ContentHash::compute(b"sample-a"),
+            observable_digest: None,
         },
         BenchmarkComparisonSample {
             wall_time_ns: 20,
             peak_rss_bytes: 2048,
             output_digest: ContentHash::compute(b"sample-b"),
+            observable_digest: None,
         },
         BenchmarkComparisonSample {
             wall_time_ns: 30,
             peak_rss_bytes: 4096,
             output_digest: ContentHash::compute(b"sample-c"),
+            observable_digest: None,
         },
     ]);
     assert_eq!(summary.sample_count, 3);
@@ -2261,6 +2264,7 @@ fn write_mock_runtime(path: &Path, sleep_seconds: &str) {
     fs::set_permissions(path, perms).unwrap();
 }
 
+#[cfg(unix)]
 fn write_mock_runtime_with_output(path: &Path, sleep_seconds: &str, stdout_text: &str) {
     fs::write(
         path,
@@ -2302,9 +2306,10 @@ fn write_mock_runtime_with_stderr_failure_after_runs(
     fs::write(
         path,
         format!(
-            "#!/usr/bin/env perl\nmy $counter_file = {};\nmy $count = 0;\nif (-f $counter_file) {{\n  open my $in, '<', $counter_file or die $!;\n  my $value = <$in>;\n  close $in;\n  $count = $value // 0;\n  chomp $count;\n}}\n$count++;\nopen my $out, '>', $counter_file or die $!;\nprint {{$out}} $count;\nclose $out;\nif ($count <= {}) {{\n  exit 0;\n}}\nprint STDERR {}, qq(\\n);\nexit {};\n",
+            "#!/usr/bin/env perl\nmy $counter_file = {};\nmy $count = 0;\nif (-f $counter_file) {{\n  open my $in, '<', $counter_file or die $!;\n  my $value = <$in>;\n  close $in;\n  $count = $value // 0;\n  chomp $count;\n}}\n$count++;\nopen my $out, '>', $counter_file or die $!;\nprint {{$out}} $count;\nclose $out;\nif ($count <= {}) {{\n  exec {}, @ARGV or die $!;\n}}\nprint STDERR {}, qq(\\n);\nexit {};\n",
             perl_single_quote_literal(counter_path.to_string_lossy().as_ref()),
             successful_runs_before_failure,
+            perl_single_quote_literal(env!("CARGO_BIN_EXE_frankenctl")),
             perl_single_quote_literal(stderr_text),
             exit_code
         ),
@@ -2325,9 +2330,11 @@ fn benchmark_comparison_runner_executes_mock_runtimes_and_preserves_runner_contr
     let program = root.join("fixture.js");
     fs::write(&program, "console.log('benchmark');\n").unwrap();
 
-    let frankenctl = PathBuf::from("/bin/true");
-    let node = PathBuf::from("/bin/true");
-    let bun = PathBuf::from("/bin/true");
+    let frankenctl = PathBuf::from(env!("CARGO_BIN_EXE_frankenctl"));
+    let node = root.join("mock-node");
+    let bun = root.join("mock-bun");
+    write_mock_runtime_with_output(&node, "0", "benchmark");
+    write_mock_runtime_with_output(&bun, "0", "benchmark");
 
     let manifest = BenchmarkComparisonManifest {
         schema_version: BENCHMARK_COMPARISON_MANIFEST_SCHEMA_VERSION.to_string(),
@@ -2416,9 +2423,11 @@ fn benchmark_comparison_artifacts_capture_environment_and_evidence_metadata() {
     let program = root.join("fixture.js");
     fs::write(&program, "console.log('benchmark');\n").unwrap();
 
-    let frankenctl = PathBuf::from("/bin/true");
-    let node = PathBuf::from("/bin/true");
-    let bun = PathBuf::from("/bin/true");
+    let frankenctl = PathBuf::from(env!("CARGO_BIN_EXE_frankenctl"));
+    let node = root.join("mock-node");
+    let bun = root.join("mock-bun");
+    write_mock_runtime_with_output(&node, "0", "benchmark");
+    write_mock_runtime_with_output(&bun, "0", "benchmark");
 
     let manifest = BenchmarkComparisonManifest {
         schema_version: BENCHMARK_COMPARISON_MANIFEST_SCHEMA_VERSION.to_string(),
@@ -2583,8 +2592,9 @@ fn benchmark_comparison_runner_records_behavioral_differences_on_output_mismatch
     let program = root.join("fixture.js");
     fs::write(&program, "console.log('benchmark');\n").unwrap();
 
-    let frankenctl = PathBuf::from("/bin/true");
-    let node = PathBuf::from("/bin/true");
+    let frankenctl = PathBuf::from(env!("CARGO_BIN_EXE_frankenctl"));
+    let node = root.join("mock-node");
+    write_mock_runtime_with_output(&node, "0", "benchmark");
     let bun = root.join("mock-bun");
     write_mock_runtime_with_output(&bun, "0", "divergent-output");
 

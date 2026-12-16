@@ -394,6 +394,67 @@ input.on("close", () => console.log(events.join(",")));
         self.assertFalse(mismatch["admitted"])
         self.assertNotIn("runtime", summary["admitted_case_ids"])
 
+    def test_comparison_compares_guest_streams_and_retains_receipt_hashes(self):
+        manifest = json.loads((ROOT / "benchmarks/runtime_comparison/manifest.json").read_bytes())
+        manifest["runtime_commands"] = {"frankenctl": str(self.binary)}
+        for peer, pin in (("node", "node_lts"), ("bun", "bun_stable")):
+            path = shutil.which(peer)
+            self.assertIsNotNone(path, f"release comparison requires {peer}")
+            manifest["runtime_commands"][peer] = path
+            manifest["runtime_pins"][pin] = subprocess.check_output(
+                [path, "--version"], text=True, timeout=10).strip().removeprefix("v")
+        manifest["fairness_policy"].update(warmup_runs=1, sample_count=3)
+        sources = {
+            "streams": 'console.log("one  "); console.warn("two"); console.info("three"); console.error("four");',
+            "silent": "42;",
+            "different": 'console.log(typeof Bun === "undefined" ? 1234 : 987);',
+        }
+        manifest["cases"] = []
+        for name, source in sources.items():
+            self.write(name + ".js", source + "\n")
+            manifest["cases"].append({"benchmark_id": name, "category": "micro",
+                                      "program_path": name + ".js", "args": []})
+        self.write("compare.json", manifest)
+        command = ("benchmark", "compare", "--run-date", "2026-12-16", "--run-id", "guest-streams")
+        result = json.loads(self.invoke(*command, "--manifest", "compare.json", "--out-dir", "reports"))
+        self.assertEqual((result["case_count"], result["runtime_result_count"]), (3, 9))
+        bundle = self.read("reports/comparison_evidence_bundle.json")
+        self.assertEqual({(v["workload_id"], v["target"]):
+                          (v["output_equivalent"], v["behavioral_differences"])
+                          for v in bundle["parity_verdicts"]},
+                         {(name, target): (False, 3) if (name, target) == ("different", "bun")
+                          else (True, 0) for name in sources for target in ("node_js", "bun")})
+        archive = self.read("reports/raw_results_archive.json")
+        self.assertEqual(len(archive["results"]), 9)
+        for row in archive["results"]:
+            stdout, stderr = {
+                "streams": (b"one  \nthree\n", b"two\nfour\n"),
+                "silent": (b"", b""),
+                "different": (b"987\n" if row["runtime"] == "bun_stable" else b"1234\n", b""),
+            }[row["benchmark_id"]]
+            expected = hashlib.sha256(b"".join(len(chunk).to_bytes(8, "little") + chunk
+                                               for chunk in (stdout, stderr))).digest()
+            self.assertEqual(len(row["raw_samples"]), 3)
+            for sample in row["raw_samples"]:
+                self.assertEqual(bytes(sample["observable_digest"]), expected)
+                if row["runtime"] == "franken_engine":
+                    self.assertNotEqual(bytes(sample["output_digest"]), expected)
+                elif stdout or stderr:
+                    self.assertEqual(bytes(sample["output_digest"]), expected)
+        summary = self.read("reports/benchmark_summary.json")["comparison"]
+        self.assertEqual(summary["total_samples"], 27)
+        self.assertEqual(summary["parity_failures"], 1)
+        self.assertEqual(summary["comparable_cases"], 0)  # Below the five-run minimum.
+        self.assertIsNone(summary["geometric_mean_vs_node"])
+        self.assertIsNone(summary["geometric_mean_vs_bun"])
+
+        # A zero exit status from a command with empty stdout is not a run receipt.
+        manifest["runtime_commands"]["frankenctl"] = str(Path("/bin/true").resolve(strict=True))
+        self.write("missing.json", manifest)
+        self.invoke(*command, "--manifest", "missing.json", "--out-dir", "missing", status=2,
+                    error="invalid frankenctl run report")
+        self.assertFalse((self.cwd / "missing/benchmark_summary.json").exists())
+
     def test_manifest_limits_bind_correctness_measurement_and_tier_control(self):
         source = ("var rows=[]; for (var i=0;i<100;i++){rows.push({v:i});}\n"
                   "console.log(rows.length);\n")

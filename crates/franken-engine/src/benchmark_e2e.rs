@@ -1052,8 +1052,18 @@ impl Default for BenchmarkComparisonManifest {
 pub struct BenchmarkComparisonSample {
     pub wall_time_ns: u64,
     pub peak_rss_bytes: u64,
+    /// Original process stdout and stderr, including the complete CLI report.
     #[serde(default = "empty_benchmark_comparison_output_digest")]
     pub output_digest: ContentHash,
+    /// Guest stdout and stderr. Historical captures have only the raw hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observable_digest: Option<ContentHash>,
+}
+
+impl BenchmarkComparisonSample {
+    fn observed_output(&self) -> ContentHash {
+        self.observable_digest.unwrap_or(self.output_digest)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1451,6 +1461,74 @@ fn benchmark_comparison_output_digest(stdout: &[u8], stderr: &[u8]) -> ContentHa
     ContentHash::from_bytes(hasher.finalize().into())
 }
 
+#[derive(Deserialize)]
+struct ComparisonRunOutput {
+    schema_version: String,
+    extension_id: String,
+    source_ingestion: ComparisonSourceIdentity,
+    containment_action: String,
+    dropped_console_entries: u64,
+    console_output: Vec<crate::baseline_interpreter::ConsoleEntry>,
+}
+
+#[derive(Deserialize)]
+struct ComparisonSourceIdentity {
+    original_source_hash: String,
+}
+
+/// The engine writes a run receipt on stdout. Node and Bun put their
+/// console streams directly on the pipes. Keep every guest byte and any
+/// additional process stderr, but don't compare run IDs or clocks.
+fn comparison_engine_streams(
+    case: &BenchmarkComparisonCase,
+    source_hash: ContentHash,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> Result<ContentHash, BenchmarkComparisonError> {
+    let invalid = |detail: String| BenchmarkComparisonError::CommandFailed {
+        benchmark_id: case.benchmark_id.clone(),
+        runtime: RuntimeId::FrankenEngine,
+        detail,
+    };
+    let report: ComparisonRunOutput = serde_json::from_slice(stdout)
+        .map_err(|error| invalid(format!("invalid frankenctl run report: {error}")))?;
+    if report.schema_version != "franken-engine.frankenctl.run.v2" {
+        return Err(invalid("unexpected frankenctl run schema".into()));
+    }
+    if report.extension_id
+        != format!(
+            "bench-{}-{}",
+            case.benchmark_id,
+            RuntimeId::FrankenEngine.as_str()
+        )
+        || report.source_ingestion.original_source_hash
+            != format!("sha256:{}", source_hash.to_hex())
+    {
+        return Err(invalid(
+            "run report does not match the benchmark and source".into(),
+        ));
+    }
+    if !matches!(report.containment_action.as_str(), "allow" | "challenge")
+        || report.dropped_console_entries != 0
+    {
+        return Err(invalid(format!(
+            "incomplete guest output: containment_action={}, dropped_console_entries={}",
+            report.containment_action, report.dropped_console_entries
+        )));
+    }
+    let (out, err) = crate::differential_oracle::render_console_streams(&report.console_output);
+    let mut err = err.into_bytes();
+    err.extend_from_slice(stderr);
+    Ok(benchmark_comparison_output_digest(out.as_bytes(), &err))
+}
+
+struct CapturedComparisonSample {
+    wall_time_ns: u64,
+    peak_rss_bytes: u64,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
 fn benchmark_comparison_program_content_hash(path: &Path) -> std::io::Result<ContentHash> {
     let mut file = fs::File::open(path)?;
     let mut hasher = Sha256::new();
@@ -1654,108 +1732,6 @@ fn disable_ansi_color_env(command: &mut Command) {
         .env("NODE_DISABLE_COLORS", "1");
 }
 
-fn run_benchmark_comparison_warmup(
-    case: &BenchmarkComparisonCase,
-    runtime: RuntimeId,
-    runtime_bin: &Path,
-    runtime_args: &[String],
-    case_timeout_ms: u64,
-) -> Result<(), BenchmarkComparisonError> {
-    let timeout = Duration::from_millis(case_timeout_ms);
-    let mut command = Command::new(runtime_bin);
-    disable_ansi_color_env(&mut command);
-    #[cfg(target_os = "linux")]
-    let mut warmup_stderr_memfd =
-        benchmark_comparison_create_capture_memfd("franken-bench-warmup-stderr").ok();
-    command.args(runtime_args).stdout(Stdio::null());
-    #[cfg(target_os = "linux")]
-    if let Some(file) = warmup_stderr_memfd.as_ref() {
-        match file.try_clone() {
-            Ok(child_file) => {
-                command.stderr(Stdio::from(child_file));
-            }
-            Err(_) => {
-                warmup_stderr_memfd = None;
-                command.stderr(Stdio::piped());
-            }
-        }
-    } else {
-        command.stderr(Stdio::piped());
-    }
-    #[cfg(not(target_os = "linux"))]
-    command.stderr(Stdio::piped());
-    #[cfg(unix)]
-    command.process_group(0);
-    let mut child = command
-        .spawn()
-        .map_err(|error| BenchmarkComparisonError::Io(error.to_string()))?;
-    #[cfg(target_os = "linux")]
-    let stderr_capture = if let Some(file) = warmup_stderr_memfd {
-        BenchmarkComparisonOutputCapture::Memfd(file)
-    } else {
-        BenchmarkComparisonOutputCapture::Pipe(benchmark_comparison_spawn_reader(
-            child.stderr.take().ok_or_else(|| {
-                BenchmarkComparisonError::Io("missing child stderr pipe".to_string())
-            })?,
-        ))
-    };
-    #[cfg(not(target_os = "linux"))]
-    let stderr_capture =
-        benchmark_comparison_spawn_reader(child.stderr.take().ok_or_else(|| {
-            BenchmarkComparisonError::Io("missing child stderr pipe".to_string())
-        })?);
-    let status = match benchmark_comparison_wait_for_exit(&mut child, timeout)
-        .map_err(|error| BenchmarkComparisonError::Io(error.to_string()))?
-    {
-        Some(status) => status,
-        None => {
-            let status = benchmark_comparison_force_terminate_child(&mut child)
-                .map_err(|error| BenchmarkComparisonError::Io(error.to_string()))?;
-            let stdout = Vec::new();
-            #[cfg(target_os = "linux")]
-            let stderr = stderr_capture.read()?;
-            #[cfg(not(target_os = "linux"))]
-            let stderr = benchmark_comparison_finish_reader(stderr_capture)?;
-            return Err(BenchmarkComparisonError::CommandFailed {
-                benchmark_id: case.benchmark_id.clone(),
-                runtime,
-                detail: format!(
-                    "warmup timed out after {case_timeout_ms}ms exit_code={:?} stdout=`{}` stderr=`{}`",
-                    status.code(),
-                    String::from_utf8_lossy(&stdout).trim(),
-                    String::from_utf8_lossy(&stderr).trim()
-                ),
-            });
-        }
-    };
-    if !status.success() {
-        let stdout = Vec::new();
-        #[cfg(target_os = "linux")]
-        let stderr = stderr_capture.read()?;
-        #[cfg(not(target_os = "linux"))]
-        let stderr = benchmark_comparison_finish_reader(stderr_capture)?;
-        return Err(BenchmarkComparisonError::CommandFailed {
-            benchmark_id: case.benchmark_id.clone(),
-            runtime,
-            detail: format!(
-                "warmup exit_code={:?} stdout=`{}` stderr=`{}`",
-                status.code(),
-                String::from_utf8_lossy(&stdout).trim(),
-                String::from_utf8_lossy(&stderr).trim()
-            ),
-        });
-    }
-    #[cfg(target_os = "linux")]
-    {
-        stderr_capture.discard()?;
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = benchmark_comparison_finish_reader(stderr_capture)?;
-    }
-    Ok(())
-}
-
 #[cfg(unix)]
 fn benchmark_comparison_signal_process_group(
     process_group_id: u32,
@@ -1793,7 +1769,7 @@ fn benchmark_comparison_parity_details(
     let digest_mismatches = baseline_samples
         .iter()
         .zip(runtime_samples.iter())
-        .filter(|(baseline, runtime)| baseline.output_digest != runtime.output_digest)
+        .filter(|(baseline, runtime)| baseline.observed_output() != runtime.observed_output())
         .count();
     let sample_count_delta = baseline_samples.len().abs_diff(runtime_samples.len());
     let behavioral_differences = digest_mismatches + sample_count_delta;
@@ -1815,10 +1791,16 @@ fn benchmark_comparison_parity_details(
     evidence_hasher.update((baseline_samples.len() as u64).to_le_bytes());
     for sample in baseline_samples {
         evidence_hasher.update(sample.output_digest.as_bytes());
+        if let Some(guest) = sample.observable_digest {
+            evidence_hasher.update(guest.as_bytes());
+        }
     }
     evidence_hasher.update((runtime_samples.len() as u64).to_le_bytes());
     for sample in runtime_samples {
         evidence_hasher.update(sample.output_digest.as_bytes());
+        if let Some(guest) = sample.observable_digest {
+            evidence_hasher.update(guest.as_bytes());
+        }
     }
 
     (
@@ -2175,25 +2157,44 @@ pub fn run_benchmark_comparison_suite(
                 fairness_policy.case_timeout_ms,
             ));
 
-            for _ in 0..fairness_policy.warmup_runs {
-                run_benchmark_comparison_warmup(
-                    case,
-                    runtime,
-                    runtime_launch.program.as_path(),
-                    &launch_args,
-                    fairness_policy.case_timeout_ms,
-                )?;
-            }
-
-            for _ in 0..fairness_policy.sample_count {
-                raw_samples.push(run_single_benchmark_comparison_sample(
+            let warmups = u64::from(fairness_policy.warmup_runs);
+            let mut first_output = None;
+            for iteration in 0..warmups + u64::from(fairness_policy.sample_count) {
+                let sample = run_single_benchmark_comparison_sample(
                     case,
                     runtime,
                     runtime_launch.program.as_path(),
                     &launch_args,
                     fairness_policy.case_timeout_ms,
                     measurement_mode,
-                )?);
+                    resolved_program_content_hash,
+                )
+                .map_err(|error| match error {
+                    BenchmarkComparisonError::CommandFailed {
+                        benchmark_id,
+                        runtime,
+                        detail,
+                    } if iteration < warmups => BenchmarkComparisonError::CommandFailed {
+                        benchmark_id,
+                        runtime,
+                        detail: format!("warmup {detail}"),
+                    },
+                    other => other,
+                })?;
+                let observed = sample.observed_output();
+                if *first_output.get_or_insert(observed) != observed {
+                    return Err(BenchmarkComparisonError::CommandFailed {
+                        benchmark_id: case.benchmark_id.clone(),
+                        runtime,
+                        detail: format!(
+                            "guest output changed between launches 1 and {}",
+                            iteration + 1
+                        ),
+                    });
+                }
+                if iteration >= warmups {
+                    raw_samples.push(sample);
+                }
             }
 
             let statistics = summarize_benchmark_comparison_samples(&raw_samples);
@@ -2279,7 +2280,7 @@ fn run_single_benchmark_comparison_sample_direct_linux(
     runtime_bin: &Path,
     runtime_args: &[String],
     case_timeout_ms: u64,
-) -> Result<BenchmarkComparisonSample, BenchmarkComparisonError> {
+) -> Result<CapturedComparisonSample, BenchmarkComparisonError> {
     let timeout = Duration::from_millis(case_timeout_ms);
     let mut command = Command::new(runtime_bin);
     disable_ansi_color_env(&mut command);
@@ -2376,15 +2377,11 @@ fn run_single_benchmark_comparison_sample_direct_linux(
     }
     let stdout = stdout_capture.read()?;
     let stderr = stderr_capture.read()?;
-    let output_digest = if stdout.is_empty() && stderr.is_empty() {
-        empty_benchmark_comparison_output_digest()
-    } else {
-        benchmark_comparison_output_digest(&stdout, &stderr)
-    };
-    Ok(BenchmarkComparisonSample {
+    Ok(CapturedComparisonSample {
         wall_time_ns,
         peak_rss_bytes: resuse.rusage.maxrss,
-        output_digest,
+        stdout,
+        stderr,
     })
 }
 
@@ -2403,16 +2400,6 @@ enum BenchmarkComparisonOutputCapture {
 
 #[cfg(target_os = "linux")]
 impl BenchmarkComparisonOutputCapture {
-    fn discard(self) -> Result<(), BenchmarkComparisonError> {
-        match self {
-            Self::Memfd(_) => Ok(()),
-            Self::Pipe(handle) => {
-                let _ = benchmark_comparison_finish_reader(handle)?;
-                Ok(())
-            }
-        }
-    }
-
     fn read(self) -> Result<Vec<u8>, BenchmarkComparisonError> {
         match self {
             Self::Memfd(mut file) => {
@@ -2442,7 +2429,7 @@ fn run_single_benchmark_comparison_sample_time_wrapper(
     runtime_bin: &Path,
     runtime_args: &[String],
     case_timeout_ms: u64,
-) -> Result<BenchmarkComparisonSample, BenchmarkComparisonError> {
+) -> Result<CapturedComparisonSample, BenchmarkComparisonError> {
     let timing_marker = benchmark_comparison_timing_marker();
     let timeout = Duration::from_millis(case_timeout_ms);
     let mut command = Command::new("/usr/bin/time");
@@ -2518,10 +2505,11 @@ fn run_single_benchmark_comparison_sample_time_wrapper(
         stderr,
         &timing_marker,
     )?;
-    Ok(BenchmarkComparisonSample {
+    Ok(CapturedComparisonSample {
         wall_time_ns: elapsed_ns,
         peak_rss_bytes,
-        output_digest: benchmark_comparison_output_digest(&stdout, &stderr),
+        stdout,
+        stderr,
     })
 }
 
@@ -2532,8 +2520,9 @@ fn run_single_benchmark_comparison_sample(
     runtime_args: &[String],
     case_timeout_ms: u64,
     measurement_mode: BenchmarkComparisonMeasurementMode,
+    source_hash: ContentHash,
 ) -> Result<BenchmarkComparisonSample, BenchmarkComparisonError> {
-    match measurement_mode {
+    let captured = match measurement_mode {
         #[cfg(target_os = "linux")]
         BenchmarkComparisonMeasurementMode::DirectLinuxWait4 => {
             run_single_benchmark_comparison_sample_direct_linux(
@@ -2557,7 +2546,36 @@ fn run_single_benchmark_comparison_sample(
                 case_timeout_ms,
             )
         }
-    }
+    }?;
+    let CapturedComparisonSample {
+        wall_time_ns,
+        peak_rss_bytes,
+        stdout,
+        stderr,
+    } = captured;
+    let framed_digest = benchmark_comparison_output_digest(&stdout, &stderr);
+    // Preserve the historical digest of a completely silent direct process.
+    let output_digest = if matches!(
+        measurement_mode,
+        BenchmarkComparisonMeasurementMode::DirectLinuxWait4
+    ) && stdout.is_empty()
+        && stderr.is_empty()
+    {
+        empty_benchmark_comparison_output_digest()
+    } else {
+        framed_digest
+    };
+    let observable_digest = if runtime == RuntimeId::FrankenEngine {
+        comparison_engine_streams(case, source_hash, &stdout, &stderr)?
+    } else {
+        framed_digest
+    };
+    Ok(BenchmarkComparisonSample {
+        wall_time_ns,
+        peak_rss_bytes,
+        output_digest,
+        observable_digest: Some(observable_digest),
+    })
 }
 
 fn current_unix_timestamp_ns() -> u128 {
@@ -3183,6 +3201,7 @@ pub fn write_benchmark_comparison_artifacts(
         environment: environment_summary,
         runtimes: ["franken_engine", "node_lts", "bun_stable"],
         evidence_bundle_status: result.evidence_bundle.status.as_str(),
+        comparison: benchmark_comparison_summary(&result.manifest, &result.results),
     };
     write_json_pretty_file(&summary_path, &summary)?;
 
@@ -3351,6 +3370,7 @@ struct BenchmarkComparisonSummaryArtifact<'a> {
     environment: BenchmarkComparisonArtifactEnvironmentSummary<'a>,
     runtimes: [&'static str; 3],
     evidence_bundle_status: &'static str,
+    comparison: ComparisonBenchmarkSummary,
 }
 
 #[derive(Serialize)]
@@ -3441,12 +3461,18 @@ struct BenchmarkComparisonArtifactResultRef<'a> {
 }
 
 /// Summary statistics for a comparison benchmark run.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ComparisonBenchmarkSummary {
     /// Total number of benchmark cases executed.
     pub total_cases: usize,
     /// Total number of samples collected across all runtimes.
     pub total_samples: usize,
+    /// Complete cases with stable timings and equal output on every sample.
+    #[serde(default)]
+    pub comparable_cases: usize,
+    /// Cases missing guest output evidence or with unequal streams.
+    #[serde(default)]
+    pub parity_failures: usize,
     /// Number of cases where FrankenEngine was fastest.
     pub franken_wins: usize,
     /// Number of cases where Node.js was fastest.
@@ -3454,9 +3480,9 @@ pub struct ComparisonBenchmarkSummary {
     /// Number of cases where Bun was fastest.
     pub bun_wins: usize,
     /// Overall geometric mean speedup vs Node.js (>1.0 = faster, <1.0 = slower).
-    pub geometric_mean_vs_node: f64,
+    pub geometric_mean_vs_node: Option<f64>,
     /// Overall geometric mean speedup vs Bun (>1.0 = faster, <1.0 = slower).
-    pub geometric_mean_vs_bun: f64,
+    pub geometric_mean_vs_bun: Option<f64>,
 }
 
 /// Comparison benchmark runner that executes JavaScript files across multiple engines.
@@ -3522,96 +3548,98 @@ impl ComparisonBenchmarkRunner {
         )?;
 
         // Compute summary statistics
-        let summary_stats = self.compute_summary_statistics(&suite_result);
+        let summary_stats =
+            benchmark_comparison_summary(&suite_result.manifest, &suite_result.results);
 
         Ok(ComparisonBenchmarkOutput {
             suite_result,
             summary_stats,
         })
     }
+}
 
-    /// Compute summary statistics from the suite results.
-    fn compute_summary_statistics(
-        &self,
-        suite_result: &BenchmarkComparisonSuiteResult,
-    ) -> ComparisonBenchmarkSummary {
-        let total_cases = suite_result.manifest.cases.len();
-        let total_samples = suite_result.results.len();
-
-        // Group results by benchmark ID to find winners
-        let mut benchmark_results: BTreeMap<String, Vec<&BenchmarkComparisonRuntimeResult>> =
-            BTreeMap::new();
-        for result in &suite_result.results {
-            benchmark_results
-                .entry(result.benchmark_id.clone())
-                .or_default()
-                .push(result);
-        }
-
-        let mut franken_wins = 0;
-        let mut node_wins = 0;
-        let mut bun_wins = 0;
-        let mut node_speedups = Vec::new();
-        let mut bun_speedups = Vec::new();
-
-        for (_, results) in benchmark_results {
-            // Find the fastest runtime for this benchmark (lowest median)
-            if let Some(fastest) = results.iter().min_by_key(|r| r.statistics.median_ns) {
-                match fastest.runtime {
-                    RuntimeId::FrankenEngine => franken_wins += 1,
-                    RuntimeId::NodeLts => node_wins += 1,
-                    RuntimeId::BunStable => bun_wins += 1,
-                }
-            }
-
-            // Compute speedups relative to FrankenEngine
-            let franken_median = results
-                .iter()
-                .find(|r| r.runtime == RuntimeId::FrankenEngine)
-                .map(|r| r.statistics.median_ns);
-
-            if let Some(franken_median) = franken_median
-                && franken_median > 0
-            {
-                if let Some(node_result) = results.iter().find(|r| r.runtime == RuntimeId::NodeLts)
-                {
-                    let speedup = node_result.statistics.median_ns as f64 / franken_median as f64;
-                    node_speedups.push(speedup);
-                }
-
-                if let Some(bun_result) = results.iter().find(|r| r.runtime == RuntimeId::BunStable)
-                {
-                    let speedup = bun_result.statistics.median_ns as f64 / franken_median as f64;
-                    bun_speedups.push(speedup);
-                }
-            }
-        }
-
-        // Compute geometric means of speedups
-        let geometric_mean_vs_node = if node_speedups.is_empty() {
-            1.0
-        } else {
-            let log_sum: f64 = node_speedups.iter().map(|x| x.ln()).sum();
-            (log_sum / node_speedups.len() as f64).exp()
-        };
-
-        let geometric_mean_vs_bun = if bun_speedups.is_empty() {
-            1.0
-        } else {
-            let log_sum: f64 = bun_speedups.iter().map(|x| x.ln()).sum();
-            (log_sum / bun_speedups.len() as f64).exp()
-        };
-
-        ComparisonBenchmarkSummary {
-            total_cases,
-            total_samples,
-            franken_wins,
-            node_wins,
-            bun_wins,
-            geometric_mean_vs_node,
-            geometric_mean_vs_bun,
-        }
+/// Count a fastest median only when all three runtimes returned the same
+/// guest streams and satisfied the evidence bundle's sampling policy.
+/// These are descriptive statistics for independent cold launches.
+fn benchmark_comparison_summary(
+    manifest: &BenchmarkComparisonManifest,
+    results: &[BenchmarkComparisonRuntimeResult],
+) -> ComparisonBenchmarkSummary {
+    use crate::benchmark_evidence_bundle::{MAX_CV_MILLIONTHS, MIN_RUNS_PER_WORKLOAD};
+    let mut groups = BTreeMap::<&str, Vec<&BenchmarkComparisonRuntimeResult>>::new();
+    for row in results {
+        groups.entry(&row.benchmark_id).or_default().push(row);
     }
+    let mut summary = ComparisonBenchmarkSummary {
+        total_cases: manifest.cases.len(),
+        total_samples: results.iter().map(|row| row.raw_samples.len()).sum(),
+        ..Default::default()
+    };
+    let mut log_node = 0.0;
+    let mut log_bun = 0.0;
+    for case in &manifest.cases {
+        let Some(rows) = groups.get(case.benchmark_id.as_str()) else {
+            continue;
+        };
+        let find = |runtime| rows.iter().copied().find(|row| row.runtime == runtime);
+        let (Some(engine), Some(node), Some(bun)) = (
+            find(RuntimeId::FrankenEngine),
+            find(RuntimeId::NodeLts),
+            find(RuntimeId::BunStable),
+        ) else {
+            continue;
+        };
+        if rows.len() != 3
+            || rows
+                .iter()
+                .any(|row| row.raw_samples.len() != manifest.fairness_policy.sample_count as usize)
+        {
+            continue;
+        }
+        let expected = engine
+            .raw_samples
+            .first()
+            .and_then(|sample| sample.observable_digest);
+        if expected.is_none()
+            || rows
+                .iter()
+                .flat_map(|row| &row.raw_samples)
+                .any(|sample| sample.observable_digest != expected)
+        {
+            summary.parity_failures += 1;
+            continue;
+        }
+        if rows.iter().any(|row| {
+            row.raw_samples.len() < MIN_RUNS_PER_WORKLOAD
+                || row.statistics.cv_millionths > MAX_CV_MILLIONTHS
+                || row
+                    .raw_samples
+                    .iter()
+                    .any(|sample| sample.wall_time_ns == 0)
+                || row.statistics.median_ns == 0
+        }) {
+            continue;
+        }
+        summary.comparable_cases += 1;
+        let fe = engine.statistics.median_ns;
+        let js = node.statistics.median_ns;
+        let jsc = bun.statistics.median_ns;
+        if fe < js.min(jsc) {
+            summary.franken_wins += 1;
+        } else if js < fe.min(jsc) {
+            summary.node_wins += 1;
+        } else if jsc < fe.min(js) {
+            summary.bun_wins += 1;
+        }
+        log_node += (js as f64 / fe as f64).ln();
+        log_bun += (jsc as f64 / fe as f64).ln();
+    }
+    if summary.comparable_cases != 0 {
+        let count = summary.comparable_cases as f64;
+        summary.geometric_mean_vs_node = Some((log_node / count).exp());
+        summary.geometric_mean_vs_bun = Some((log_bun / count).exp());
+    }
+    summary
 }
 
 impl Default for ComparisonBenchmarkRunner {
@@ -3692,6 +3720,157 @@ mod tests {
         assert!((BenchmarkFamily::AdversarialNoiseUnderLoad.default_weight() - 0.15).abs() < 1e-9);
     }
 
+    fn comparison_test_case() -> BenchmarkComparisonCase {
+        BenchmarkComparisonCase {
+            benchmark_id: "micro-1".to_string(),
+            category: BenchmarkCategory::Micro,
+            program_path: PathBuf::from("fixture.js"),
+            args: Vec::new(),
+            resource_envelope: None,
+        }
+    }
+
+    #[test]
+    fn benchmark_comparison_validates_receipt_before_comparing_streams() {
+        let case = comparison_test_case();
+        let source = ContentHash::compute(b"console.log('hello')");
+        let report = serde_json::json!({
+            "schema_version": "franken-engine.frankenctl.run.v2",
+            "extension_id": "bench-micro-1-franken_engine",
+            "source_ingestion": {"original_source_hash": format!("sha256:{}", source.to_hex())},
+            "containment_action": "allow",
+            "dropped_console_entries": 0,
+            "console_output": [
+                {"level":"Log", "message":"hello", "instruction_index":1},
+                {"level":"Warn", "message":"oops\n", "instruction_index":2},
+            ],
+        });
+        let bytes = serde_json::to_vec(&report).unwrap();
+        let guest = comparison_engine_streams(&case, source, &bytes, b"").unwrap();
+        assert_eq!(
+            guest,
+            benchmark_comparison_output_digest(b"hello\n", b"oops\n\n")
+        );
+        let warning = comparison_engine_streams(&case, source, &bytes, b"external\n").unwrap();
+        assert_ne!(guest, warning);
+        assert_eq!(
+            warning,
+            benchmark_comparison_output_digest(b"hello\n", b"oops\n\nexternal\n")
+        );
+        assert!(
+            comparison_engine_streams(&case, ContentHash::compute(b"other"), &bytes, b"").is_err()
+        );
+        assert!(comparison_engine_streams(&case, source, b"", b"").is_err());
+        for (field, bad) in [
+            ("/schema_version", serde_json::json!("v0")),
+            ("/extension_id", serde_json::json!("another-case")),
+            ("/dropped_console_entries", serde_json::json!(1)),
+            ("/containment_action", serde_json::json!("terminate")),
+            ("/console_output/0/level", serde_json::json!("Unknown")),
+            ("/console_output/0/message", serde_json::Value::Null),
+        ] {
+            let mut changed = report.clone();
+            *changed.pointer_mut(field).unwrap() = bad;
+            let bytes = serde_json::to_vec(&changed).unwrap();
+            assert!(
+                comparison_engine_streams(&case, source, &bytes, b"").is_err(),
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn benchmark_comparison_summary_requires_parity_and_stable_complete_samples() {
+        let manifest = BenchmarkComparisonManifest {
+            schema_version: BENCHMARK_COMPARISON_MANIFEST_SCHEMA_VERSION.to_string(),
+            runtime_pins: BenchmarkRuntimePins::default(),
+            runtime_commands: BenchmarkComparisonRuntimeCommands::default(),
+            fairness_policy: BenchmarkFairnessPolicy {
+                warmup_runs: 1,
+                sample_count: 5,
+                case_timeout_ms: 100,
+            },
+            cases: vec![comparison_test_case()],
+        };
+        let row = |runtime: RuntimeId, wall_time_ns| {
+            let raw_samples = vec![
+                BenchmarkComparisonSample {
+                    wall_time_ns,
+                    peak_rss_bytes: 4096,
+                    output_digest: ContentHash::compute(runtime.as_str().as_bytes()),
+                    observable_digest: Some(ContentHash::compute(b"hello")),
+                };
+                5
+            ];
+            BenchmarkComparisonRuntimeResult {
+                benchmark_id: "micro-1".into(),
+                category: BenchmarkCategory::Micro,
+                runtime,
+                statistics: summarize_benchmark_comparison_samples(&raw_samples),
+                raw_samples,
+                benchmark_result: BenchmarkResult {
+                    benchmark_id: "micro-1".into(),
+                    category: BenchmarkCategory::Micro,
+                    runtime,
+                    wall_time_ns,
+                    memory_peak_bytes: 4096,
+                    run_count: 5,
+                    cv_millionths: 0,
+                },
+            }
+        };
+        let mut rows = [
+            row(RuntimeId::FrankenEngine, 100),
+            row(RuntimeId::NodeLts, 200),
+            row(RuntimeId::BunStable, 400),
+        ];
+        let summary = benchmark_comparison_summary(&manifest, &rows);
+        assert_eq!(
+            (
+                summary.total_samples,
+                summary.comparable_cases,
+                summary.franken_wins
+            ),
+            (15, 1, 1)
+        );
+        assert!((summary.geometric_mean_vs_node.unwrap() - 2.0).abs() < 1e-12);
+        assert!((summary.geometric_mean_vs_bun.unwrap() - 4.0).abs() < 1e-12);
+        rows[2].raw_samples[4].observable_digest = Some(ContentHash::compute(b"wrong"));
+        let mismatch = benchmark_comparison_summary(&manifest, &rows);
+        assert_eq!(
+            (
+                mismatch.parity_failures,
+                mismatch.comparable_cases,
+                mismatch.franken_wins
+            ),
+            (1, 0, 0)
+        );
+        assert!(
+            mismatch.geometric_mean_vs_node.is_none() && mismatch.geometric_mean_vs_bun.is_none()
+        );
+        rows[2] = row(RuntimeId::BunStable, 100);
+        let tie = benchmark_comparison_summary(&manifest, &rows);
+        assert_eq!(
+            (
+                tie.comparable_cases,
+                tie.franken_wins,
+                tie.node_wins,
+                tie.bun_wins
+            ),
+            (1, 0, 0, 0)
+        );
+        rows[2].raw_samples[0].wall_time_ns = 1_000;
+        rows[2].statistics = summarize_benchmark_comparison_samples(&rows[2].raw_samples);
+        assert_eq!(
+            benchmark_comparison_summary(&manifest, &rows).comparable_cases,
+            0
+        );
+        assert_eq!(
+            benchmark_comparison_summary(&manifest, &rows[..2]).comparable_cases,
+            0
+        );
+    }
+
     #[test]
     fn benchmark_comparison_evidence_bundle_matches_incremental_reference() {
         let manifest = BenchmarkComparisonManifest {
@@ -3703,13 +3882,7 @@ mod tests {
                 sample_count: 2,
                 case_timeout_ms: 100,
             },
-            cases: vec![BenchmarkComparisonCase {
-                benchmark_id: "micro-1".to_string(),
-                category: BenchmarkCategory::Micro,
-                program_path: PathBuf::from("fixture.js"),
-                args: Vec::new(),
-                resource_envelope: None,
-            }],
+            cases: vec![comparison_test_case()],
         };
         let resolved_programs = BTreeMap::from([(
             "micro-1".to_string(),
@@ -3725,11 +3898,13 @@ mod tests {
                 wall_time_ns: 10_000,
                 peak_rss_bytes: 4_096,
                 output_digest: shared_digest,
+                observable_digest: None,
             },
             BenchmarkComparisonSample {
                 wall_time_ns: 12_000,
                 peak_rss_bytes: 4_096,
                 output_digest: shared_digest,
+                observable_digest: None,
             },
         ];
         let node_samples = vec![
@@ -3737,11 +3912,13 @@ mod tests {
                 wall_time_ns: 20_000,
                 peak_rss_bytes: 8_192,
                 output_digest: shared_digest,
+                observable_digest: None,
             },
             BenchmarkComparisonSample {
                 wall_time_ns: 24_000,
                 peak_rss_bytes: 8_192,
                 output_digest: shared_digest,
+                observable_digest: None,
             },
         ];
         let results = vec![

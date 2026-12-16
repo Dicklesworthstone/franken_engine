@@ -1247,7 +1247,7 @@ fn run_external_backend(
 /// each terminated by a newline. This lets the in-process engine backend be
 /// compared against the subprocess runtimes on the same observable (their
 /// console stream) rather than on the engine's internal completion value.
-fn render_console_streams(
+pub(crate) fn render_console_streams(
     entries: &[crate::baseline_interpreter::ConsoleEntry],
 ) -> (String, String) {
     use crate::baseline_interpreter::ConsoleLevel;

@@ -10568,17 +10568,27 @@ pub(super) struct CellAliasGraph {
 }
 
 impl CellAliasGraph {
-    fn intern(&mut self, cell: CanonicalCell) -> u32 {
-        if let Some(&id) = self.cell_to_id.get(&cell) {
-            return id;
-        }
+    fn intern(&mut self, cell: CanonicalCell, labels: &BTreeMap<CanonicalCell, Label>) -> u32 {
+        let entry = match self.cell_to_id.entry(cell) {
+            std::collections::btree_map::Entry::Occupied(entry) => return *entry.get(),
+            std::collections::btree_map::Entry::Vacant(entry) => entry,
+        };
         let id =
             u32::try_from(self.id_to_cell.len()).expect("alias graph cell count exceeds u32::MAX");
-        self.cell_to_id.insert(cell, id);
+        entry.insert(id);
         self.id_to_cell.push(cell);
         self.contains.push(Vec::new());
         self.contained_by.push(Vec::new());
-        self.propagated_taint.push(None);
+        // Before the first edge, the mutation closure is exactly {cell}.
+        // A store has often already joined its RHS into this binding. Starting
+        // that alias at None would invalidate the entire component on every
+        // assignment. Missing bindings must stay None, even for Public: the
+        // simulator observes whether a mutation inserts a new binding.
+        let floor = labels.get(&cell).cloned();
+        if floor > self.max_propagated_taint {
+            self.max_propagated_taint.clone_from(&floor);
+        }
+        self.propagated_taint.push(floor);
         self.clamp_marks.push(0);
         self.visit_marks.push(0);
         id
@@ -10673,12 +10683,21 @@ impl CellAliasGraph {
         }
     }
 
-    pub(super) fn add_contains(&mut self, container: CanonicalCell, member: CanonicalCell) -> bool {
+    pub(super) fn add_contains(
+        &mut self,
+        container: CanonicalCell,
+        member: CanonicalCell,
+        labels: &BTreeMap<CanonicalCell, Label>,
+    ) -> bool {
         if container == member {
             return false;
         }
-        let c_id = self.intern(container);
-        let m_id = self.intern(member);
+        let c_id = self.intern(container, labels);
+        let m_id = self.intern(member, labels);
+        self.add_edge(c_id, m_id)
+    }
+
+    fn add_edge(&mut self, c_id: u32, m_id: u32) -> bool {
         if !self.edges.insert((c_id, m_id)) {
             return false;
         }
@@ -10688,9 +10707,19 @@ impl CellAliasGraph {
         true
     }
 
-    pub(super) fn add_exact_alias(&mut self, a: CanonicalCell, b: CanonicalCell) -> bool {
-        let ab = self.add_contains(a, b);
-        let ba = self.add_contains(b, a);
+    pub(super) fn add_exact_alias(
+        &mut self,
+        a: CanonicalCell,
+        b: CanonicalCell,
+        labels: &BTreeMap<CanonicalCell, Label>,
+    ) -> bool {
+        if a == b {
+            return false;
+        }
+        let a = self.intern(a, labels);
+        let b = self.intern(b, labels);
+        let ab = self.add_edge(a, b);
+        let ba = self.add_edge(b, a);
         ab || ba
     }
 
@@ -12322,7 +12351,9 @@ impl<'a> FlowSimEnv<'a> {
         let mut changed = false;
         for &container in containers {
             for &member in members {
-                changed |= self.alias_graph.add_contains(container, member);
+                changed |= self
+                    .alias_graph
+                    .add_contains(container, member, self.cell_labels);
             }
         }
         changed
@@ -12617,10 +12648,14 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                 }
                 if value.shape != FlowValueShape::Primitive {
                     for &src_cell in &value.origin_cells {
-                        bindings_changed |= env.alias_graph.add_exact_alias(dst_cell, src_cell);
+                        bindings_changed |=
+                            env.alias_graph
+                                .add_exact_alias(dst_cell, src_cell, env.cell_labels);
                     }
                     for &member_cell in &value.contained_cells {
-                        bindings_changed |= env.alias_graph.add_contains(dst_cell, member_cell);
+                        bindings_changed |=
+                            env.alias_graph
+                                .add_contains(dst_cell, member_cell, env.cell_labels);
                     }
                 }
                 binding_crypto_origins.insert(*binding_id, value.crypto_origin);
@@ -13246,10 +13281,18 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                     }
                     if rhs.shape != FlowValueShape::Primitive {
                         for &src_cell in &rhs.origin_cells {
-                            bindings_changed |= env.alias_graph.add_exact_alias(dst_cell, src_cell);
+                            bindings_changed |= env.alias_graph.add_exact_alias(
+                                dst_cell,
+                                src_cell,
+                                env.cell_labels,
+                            );
                         }
                         for &member_cell in &rhs.contained_cells {
-                            bindings_changed |= env.alias_graph.add_contains(dst_cell, member_cell);
+                            bindings_changed |= env.alias_graph.add_contains(
+                                dst_cell,
+                                member_cell,
+                                env.cell_labels,
+                            );
                         }
                     }
                 }
@@ -13986,7 +14029,9 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                 let dst_cell = env.resolve(*binding_id);
                 bindings_changed |= env.join_label(*binding_id, &label);
                 for &cell in &captured_cells {
-                    bindings_changed |= env.alias_graph.add_contains(dst_cell, cell);
+                    bindings_changed |=
+                        env.alias_graph
+                            .add_contains(dst_cell, cell, env.cell_labels);
                 }
                 binding_flow_shapes.insert(*binding_id, FlowValueShape::Callable);
                 binding_flow_shapes.set_returns_callable(*binding_id, returns_callable);
@@ -20864,15 +20909,54 @@ mod cell_alias_graph_tests {
     use super::*;
 
     #[test]
+    fn cell_alias_graph_joining_initialized_aliases_preserves_the_component_floor() {
+        let mut graph = CellAliasGraph::default();
+        let root = (0, 0);
+        let mut labels = BTreeMap::from([(root, Label::Internal)]);
+        let none = BTreeSet::new();
+        let mut previous = root;
+        // Model InitializeBinding, add_exact_alias, SetProperty for a chain
+        // of bindings to the same object. No earlier member needs a revisit.
+        for id in 1..=4096 {
+            let alias = (1, id);
+            assert!(join_cell_label(&mut labels, alias, &Label::Internal));
+            assert!(graph.add_exact_alias(alias, previous, &labels));
+            let target = BTreeSet::from([alias]);
+            assert!(!graph.taint_mutated_pair(&target, &none, &Label::Internal, &mut labels));
+            previous = alias;
+        }
+        assert_eq!(
+            graph.visit_stamp, 0,
+            "an equal write rewalked the component"
+        );
+        assert_eq!(graph.clamp_generation, 0);
+
+        // A newly attached, uninitialized observer really does need a
+        // write, and a later stronger label must still reach every alias.
+        let observer = (2, 0);
+        assert!(graph.add_contains(observer, previous, &labels));
+        let target = BTreeSet::from([root]);
+        assert!(graph.taint_mutated_pair(&target, &none, &Label::Internal, &mut labels));
+        assert_eq!(labels[&observer], Label::Internal);
+        assert!(graph.taint_mutated_pair(&target, &none, &Label::Confidential, &mut labels));
+        assert_eq!(labels.len(), 4098);
+        assert!(labels.values().all(|l| *l == Label::Confidential));
+    }
+
+    #[test]
     fn cell_alias_graph_clamp_rollover_after_an_unchanged_write() {
         let mut graph = CellAliasGraph::default();
         let (a, b, parent, later) = ((0, 0), (0, 1), (1, 0), (2, 0));
         let target = BTreeSet::from([a]);
         let none = BTreeSet::new();
-        let mut labels = BTreeMap::from([(parent, Label::Internal)]);
-        assert!(graph.add_exact_alias(a, b));
+        let mut labels = BTreeMap::new();
+        // A separate store raises this existing cell without establishing
+        // a mutation floor. A freshly interned parent would already have one.
+        graph.intern(parent, &labels);
+        labels.insert(parent, Label::Internal);
+        assert!(graph.add_exact_alias(a, b, &labels));
         assert!(graph.taint_mutated_pair(&target, &none, &Label::Internal, &mut labels));
-        assert!(graph.add_contains(parent, b));
+        assert!(graph.add_contains(parent, b, &labels));
         let a_id = graph.cell_to_id[&a] as usize;
         assert_eq!(graph.clamp_marks[a_id], 1);
         assert_eq!(graph.propagated_taint[a_id], None);
@@ -20882,7 +20966,7 @@ mod cell_alias_graph_tests {
         graph.clamp_generation = u32::MAX;
         assert!(!graph.taint_mutated_pair(&target, &none, &Label::Internal, &mut labels));
         assert_eq!(graph.propagated_taint[a_id], Some(Label::Internal));
-        assert!(graph.add_contains(later, b));
+        assert!(graph.add_contains(later, b, &labels));
         assert!(graph.taint_mutated_pair(&target, &none, &Label::Internal, &mut labels));
         assert_eq!(labels[&later], Label::Internal);
     }
@@ -20894,19 +20978,19 @@ mod cell_alias_graph_tests {
         let target = BTreeSet::from([child]);
         let none = BTreeSet::new();
         let mut labels = BTreeMap::new();
-        assert!(graph.add_exact_alias(left, right));
-        assert!(graph.add_exact_alias(child, peer));
+        assert!(graph.add_exact_alias(left, right, &labels));
+        assert!(graph.add_exact_alias(child, peer, &labels));
         assert!(graph.taint_mutated_pair(&target, &none, &Label::Secret, &mut labels));
         for owner in 2..130 {
-            assert!(graph.add_contains((owner, 0), left));
+            assert!(graph.add_contains((owner, 0), left, &labels));
         }
-        assert!(graph.add_contains(right, peer));
-        assert!(graph.add_contains((130, 0), right));
+        assert!(graph.add_contains(right, peer, &labels));
+        assert!(graph.add_contains((130, 0), right, &labels));
         assert!(graph.taint_mutated_pair(&target, &none, &Label::Secret, &mut labels));
         for owner in 2..=130 {
             assert_eq!(labels[&(owner, 0)], Label::Secret);
         }
-        assert!(graph.add_contains((131, 0), left));
+        assert!(graph.add_contains((131, 0), left, &labels));
         assert!(graph.taint_mutated_pair(&target, &none, &Label::Secret, &mut labels));
         assert_eq!(labels[&(131, 0)], Label::Secret);
     }

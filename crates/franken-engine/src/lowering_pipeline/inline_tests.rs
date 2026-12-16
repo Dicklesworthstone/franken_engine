@@ -17625,7 +17625,10 @@ fn cell_alias_graph_matches_naive_oracle_under_interleaved_edges_and_taints_bd_q
         let mut opt_labels = BTreeMap::new();
         let mut naive_labels = BTreeMap::new();
         let (c, m, k) = ((0, 1), (0, 2), (0, 3));
-        assert_eq!(opt.add_contains(m, k), naive.add_contains(m, k));
+        assert_eq!(
+            opt.add_contains(m, k, &opt_labels),
+            naive.add_contains(m, k)
+        );
         let k_only = BTreeSet::from([k]);
         let empty = BTreeSet::new();
         assert_eq!(
@@ -17633,7 +17636,10 @@ fn cell_alias_graph_matches_naive_oracle_under_interleaved_edges_and_taints_bd_q
             naive.taint_mutated_pair(&k_only, &empty, &Label::Public, &mut naive_labels),
         );
         assert_eq!(opt_labels, naive_labels);
-        assert_eq!(opt.add_contains(c, m), naive.add_contains(c, m));
+        assert_eq!(
+            opt.add_contains(c, m, &opt_labels),
+            naive.add_contains(c, m)
+        );
         // Mutating `k` again at Public MUST now taint `c` too!
         assert_eq!(
             opt.taint_mutated_pair(&k_only, &empty, &Label::Public, &mut opt_labels),
@@ -17643,8 +17649,8 @@ fn cell_alias_graph_matches_naive_oracle_under_interleaved_edges_and_taints_bd_q
         assert_eq!(opt_labels.get(&c), Some(&Label::Public));
     }
 
-    // 60 deterministic randomized trials with cycles, exact aliases,
-    // multi-origin mutations, and all Label lattice variants.
+    // Keep the 60 original trials, then repeat with independent binding
+    // stores before and after the first alias edge. Use all lattice variants.
     let mut rng: u64 = 0x5eed_cafe_beef_1234;
     let mut next_u32 = || -> u32 {
         rng = rng
@@ -17652,20 +17658,28 @@ fn cell_alias_graph_matches_naive_oracle_under_interleaved_edges_and_taints_bd_q
             .wrapping_add(1442695040888963407);
         (rng >> 32) as u32
     };
-    for trial in 0..60usize {
+    for trial in 0..120usize {
         let mut opt = CellAliasGraph::default();
         let mut naive = NaiveAliasGraph::default();
         let mut opt_labels = BTreeMap::new();
         let mut naive_labels = BTreeMap::new();
         let cell_count = 12u32;
         for step in 0..50usize {
+            if trial >= 60 {
+                let cell = ((next_u32() % 2) as usize, next_u32() % cell_count);
+                let label = &palette[(next_u32() as usize) % palette.len()];
+                assert_eq!(
+                    join_cell_label(&mut opt_labels, cell, label),
+                    join_cell_label(&mut naive_labels, cell, label)
+                );
+            }
             let op_kind = next_u32() % 5;
             match op_kind {
                 0 | 1 => {
                     let a = ((next_u32() % 2) as usize, next_u32() % cell_count);
                     let b = ((next_u32() % 2) as usize, next_u32() % cell_count);
                     assert_eq!(
-                        opt.add_contains(a, b),
+                        opt.add_contains(a, b, &opt_labels),
                         naive.add_contains(a, b),
                         "trial={trial} step={step} add_contains mismatch"
                     );
@@ -17674,7 +17688,7 @@ fn cell_alias_graph_matches_naive_oracle_under_interleaved_edges_and_taints_bd_q
                     let a = ((next_u32() % 2) as usize, next_u32() % cell_count);
                     let b = ((next_u32() % 2) as usize, next_u32() % cell_count);
                     assert_eq!(
-                        opt.add_exact_alias(a, b),
+                        opt.add_exact_alias(a, b, &opt_labels),
                         naive.add_exact_alias(a, b),
                         "trial={trial} step={step} add_exact_alias mismatch"
                     );

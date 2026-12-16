@@ -9048,6 +9048,19 @@ impl InterpreterCore {
                     break;
                 }
             }
+            // A tagged call normally runs to return. For a sustained loop,
+            // materialize its active frames once so the dispatcher can use
+            // the counted-loop executor. A test-first backedge lands in the
+            // body, so wait for the real header before yielding. This is the
+            // ordinary pre-op exit, with no synthetic jump or extra charge.
+            if tracked_backedge_delta == 32
+                && let Some(q) = program.fast_dispatch_quantum_at(ip)
+                && q.header_scc_id != 0
+                && (3..=32).contains(&q.scc_contiguous_len)
+                && q.scc_lo as usize + q.scc_contiguous_len as usize == tracked_backedge_ip + 1
+            {
+                break;
+            }
             let Some(&op) = fast_ops.get(ip) else {
                 break;
             };
@@ -12753,36 +12766,42 @@ mod tests {
         );
     }
 
+    fn at_fast_call(
+        module: &super::Ir3Module,
+        program: &CompactTier1Program,
+        opcode: super::FastOpcode,
+    ) -> InterpreterCore {
+        use super::InterpreterError;
+        let mut cfg = InterpreterConfig::quickjs_defaults();
+        cfg.granted_capabilities = test_capabilities();
+        cfg.instruction_budget = 1;
+        let mut core = InterpreterCore::new(cfg, "recursive-entry");
+        core.prepare_execution(module).unwrap();
+        // Both execution lanes use these verified widths at the public
+        // entry point. This test drives the lower-level dispatcher.
+        core.entry_frame_widths = Some((
+            crate::baseline_interpreter::EntryModuleIdentity::new(module, None),
+            CompactTier1Program::verified_frame_widths(module).unwrap(),
+        ));
+        loop {
+            assert!(matches!(
+                core.run_loop_labeled_with_compact_tier1(module, None),
+                Err(InterpreterError::BudgetExhausted { .. })
+            ));
+            if program.fast_ops_slice()[core.ip].opcode == opcode {
+                break core;
+            }
+            assert!(core.instructions_executed < 100);
+            core.config.instruction_budget = core.instructions_executed + 1;
+        }
+    }
+
     fn recursive_call_prefix(source: &str, opcode: super::FastOpcode) {
         use super::{FastOpcode, InterpreterError, Label};
         let module = lower_script(source);
         let program = CompactTier1Program::compile(&module).unwrap();
-        let at_call = || {
-            let mut cfg = InterpreterConfig::quickjs_defaults();
-            cfg.granted_capabilities = test_capabilities();
-            cfg.instruction_budget = 1;
-            let mut core = InterpreterCore::new(cfg, "recursive-entry");
-            core.prepare_execution(&module).unwrap();
-            // Both execution lanes use these verified widths at the public
-            // entry point. This test drives the lower-level dispatcher.
-            core.entry_frame_widths = Some((
-                crate::baseline_interpreter::EntryModuleIdentity::new(&module, None),
-                CompactTier1Program::verified_frame_widths(&module).unwrap(),
-            ));
-            loop {
-                assert!(matches!(
-                    core.run_loop_labeled_with_compact_tier1(&module, None),
-                    Err(InterpreterError::BudgetExhausted { .. })
-                ));
-                if program.fast_ops_slice()[core.ip].opcode == opcode {
-                    break core;
-                }
-                assert!(core.instructions_executed < 100);
-                core.config.instruction_budget = core.instructions_executed + 1;
-            }
-        };
-        let mut fast = at_call();
-        let mut slow = at_call();
+        let mut fast = at_fast_call(&module, &program, opcode);
+        let mut slow = at_fast_call(&module, &program, opcode);
         let start = (fast.ip, fast.instructions_executed, fast.seed_epoch);
         fast.config.instruction_budget = fast.instructions_executed + 1024;
         if opcode == FastOpcode::Call {
@@ -12827,6 +12846,17 @@ mod tests {
             slow.run_loop_labeled_with_compact_tier1(&module, None),
             Err(InterpreterError::BudgetExhausted { .. })
         ));
+        assert_call_state(&fast, &slow);
+        fast.config.instruction_budget = 100_000;
+        slow.config.instruction_budget = 100_000;
+        assert_eq!(
+            fast.run_loop_labeled(&module).unwrap(),
+            slow.run_loop_labeled(&module).unwrap()
+        );
+        assert_eq!(fast.instructions_executed, slow.instructions_executed);
+    }
+
+    fn assert_call_state(fast: &InterpreterCore, slow: &InterpreterCore) {
         assert_eq!(fast.instructions_executed, slow.instructions_executed);
         assert_eq!(fast.ip, slow.ip);
         assert_eq!(fast.seed_epoch, slow.seed_epoch);
@@ -12844,13 +12874,80 @@ mod tests {
             assert_eq!(a.function_index, b.function_index);
             assert_eq!(a.register_base, b.register_base);
         }
-        fast.config.instruction_budget = 100_000;
-        slow.config.instruction_budget = 100_000;
-        assert_eq!(
-            fast.run_loop_labeled(&module).unwrap(),
-            slow.run_loop_labeled(&module).unwrap()
+    }
+
+    #[test]
+    fn fast_call_windows_hand_off_only_sustained_loops_at_the_verified_header() {
+        use super::{FastOpcode, InterpreterError};
+        use crate::baseline_interpreter::integer_loop;
+
+        for n in [12, 10_000] {
+            let module = lower_script(&format!(
+                "function sum(n) {{
+                    let s=0;
+                    for(let i=0; i<n; i++) s+=i;
+                    return s;
+                 }}
+                 sum({n});"
+            ));
+            let program = CompactTier1Program::compile(&module).unwrap();
+            let start = || {
+                let mut core = at_fast_call(&module, &program, FastOpcode::Call);
+                core.jit_hot_threshold = 32;
+                core.config.instruction_budget = 100_000;
+                core
+            };
+            let mut fast = start();
+            let mut slow = start();
+            let catch_up = |fast: &InterpreterCore, slow: &mut InterpreterCore| {
+                slow.config.instruction_budget = fast.instructions_executed;
+                assert!(matches!(
+                    slow.run_loop_labeled_with_compact_tier1(&module, None),
+                    Err(InterpreterError::BudgetExhausted { .. })
+                ));
+                assert_call_state(fast, slow);
+                assert_eq!(fast.jit_function_call_counts, slow.jit_function_call_counts);
+                assert_eq!(fast.events, slow.events);
+                for ip in 0..module.instructions.len() {
+                    assert_eq!(
+                        fast.jit_loop_iteration_counts.get(ip),
+                        slow.jit_loop_iteration_counts.get(ip)
+                    );
+                }
+            };
+            assert!(fast.execute_hoisted_fast_call_quantum(&module, &program, &mut None));
+            catch_up(&fast, &mut slow);
+            if n == 12 {
+                assert!(fast.call_stack.is_empty());
+            } else {
+                assert_eq!(fast.call_stack.len(), 1);
+                let q = program.fast_loop_quantum_at(fast.ip).expect("loop header");
+                let edge = (q.scc_lo + q.scc_contiguous_len - 1) as usize;
+                assert_eq!(fast.jit_loop_iteration_counts.get(edge), 32);
+                integer_loop::PUBLISHED_ITERATIONS.set(0);
+                assert!(fast.execute_hoisted_fast_tarjan_quantum(&module, &program, q, &mut None));
+                assert_eq!(integer_loop::PUBLISHED_ITERATIONS.get(), 4096);
+                catch_up(&fast, &mut slow);
+            }
+            slow.config.instruction_budget = 100_000;
+            let completed = fast
+                .run_loop_labeled_with_compact_tier1(&module, Some(&program))
+                .unwrap();
+            assert_eq!(completed, slow.run_loop_labeled(&module).unwrap());
+            assert_eq!(completed.value, Value::Int(n * (n - 1) / 2));
+            assert_eq!(fast.instructions_executed, slow.instructions_executed);
+        }
+    }
+
+    #[test]
+    fn fast_call_windows_keep_nested_loop_hooks_and_partial_budgets() {
+        assert_leaf_accounting(
+            "function sum(n) { let s=0; for(let i=0; i<n; i++) s+=i; return s; }
+             function wrapped(n) { return sum(n) + 3; }
+             wrapped(10000);",
+            2,
+            49_995_003,
         );
-        assert_eq!(fast.instructions_executed, slow.instructions_executed);
     }
 
     #[test]

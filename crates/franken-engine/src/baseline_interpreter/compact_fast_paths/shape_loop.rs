@@ -1967,8 +1967,7 @@ pub(super) fn attempt(
             module,
             program,
             ic_table,
-            lo,
-            scc,
+            lo..scc_end,
             det_witness,
             limits,
         );

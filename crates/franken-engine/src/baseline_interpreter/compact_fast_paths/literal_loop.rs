@@ -440,12 +440,15 @@ pub(super) fn attempt_registers(
     module: &Ir3Module,
     program: &CompactTier1Program,
     ic_table: &ModuleIcTable,
-    lo: usize,
-    ops: &[FastOp],
+    span: std::ops::Range<usize>,
     mut witness: DeterministicEventWitness,
     limits: Limits<'_>,
 ) -> AttemptOutcome {
-    let Some(caches) = ic_table.slots.get(lo..lo + ops.len()) else {
+    let lo = span.start;
+    let (Some(ops), Some(caches)) = (
+        program.fast_ops_slice().get(span.clone()),
+        ic_table.slots.get(span),
+    ) else {
         return AttemptOutcome::Ineligible;
     };
     let width = ops

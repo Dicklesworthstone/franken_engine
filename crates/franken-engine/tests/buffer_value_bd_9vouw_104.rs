@@ -397,6 +397,68 @@ seen.join("|");
 }
 
 #[test]
+fn buffer_subarray_uses_the_copying_constructor_for_replacement_sources() {
+    let source = r#"
+const rows = [];
+const sub = Buffer.prototype.subarray;
+for (const value of [
+  undefined, null, 2, "2", false, {}, [5, 6, 259], Uint16Array.from([513, 255]),
+  {length: 2, 0: 19, 1: 20}, new Set([8, 10]), 1n, Symbol("x"), -1
+]) {
+  const x = Buffer.from("12345");
+  Object.defineProperty(x, "buffer", {get: () => value});
+  try {
+    const y = sub.call(x, 1, 2);
+    rows.push(Buffer.isBuffer(y)+":"+String(y.length)+":"+y.toString("hex"));
+  } catch(e) { rows.push(e.name); }
+}
+rows.join("|");
+"#;
+    assert_eq!(
+        eval(source),
+        "true:0:|true:0:|true:2:0000|true:2:0000|true:0:|true:0:|true:3:050603|\
+         true:2:01ff|true:2:1314|true:2:080a|TypeError|TypeError|RangeError"
+    );
+}
+
+#[test]
+fn buffer_slice_converts_offset_before_selecting_the_replacement_source() {
+    let source = r#"
+const receiver = Buffer.from([8, 9]);
+const seen = [];
+const sub = Buffer.prototype.subarray;
+const typed = Uint16Array.from([513, 255]);
+Object.defineProperty(typed, "length", {get() { throw new Error("length"); }});
+typed[Symbol.iterator] = function() { throw new Error("iterator"); };
+let source = typed;
+Object.defineProperty(receiver, "buffer", {get() { seen.push("backing"); return source; }});
+Object.defineProperty(receiver, "byteOffset", {get() {
+  seen.push("offset");
+  return {valueOf() { seen.push("value"); return 0; }};
+}});
+const copied = sub.call(receiver, 1, 2);
+copied[0] = 77;
+seen.push(typed[0], copied[1], Buffer.isBuffer(copied));
+source = {
+  get [Symbol.iterator]() { seen.push("method"); return null; },
+  get length() { seen.push("length"); return 2; },
+  get 0() { seen.push("zero"); return { valueOf() { seen.push("convert"); return 264; } }; },
+  get 1() { seen.push("one"); return 7; }
+};
+const copy = receiver.slice(0, 0);
+seen.push(Buffer.isBuffer(copy), copy.toString("hex"));
+source = { get [Symbol.iterator]() { throw new Error("abrupt"); }};
+try { sub.call(receiver); } catch (e) { seen.push(e.message); }
+seen.join("|");
+"#;
+    assert_eq!(
+        eval(source),
+        "backing|offset|value|513|255|true|backing|offset|value|method|length|zero|convert|one|\
+         true|0807|backing|offset|value|abrupt"
+    );
+}
+
+#[test]
 fn buffer_slices_track_resize_and_recheck_bounds_after_coercion() {
     let source = r#"
 const a = new ArrayBuffer(8, { maxByteLength: 16 });

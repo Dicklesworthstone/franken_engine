@@ -7277,16 +7277,29 @@ impl InterpreterCore {
         let base = self.coerce_runtime_primitive_with_hint(Some(module), base, "default")?;
         self.observe_scoped_callback_result()?;
         let offset = self.eval_add_values(Some(module), &base, &Value::Int(start as i64))?;
-        let Value::Object(buffer) = backing else {
-            // A missing backing on a borrowed Node 22 receiver constructs
-            // an empty view, just as new Uint8Array(undefined) does.
-            let length =
-                self.typed_array_index_from_value(TypedArrayKind::Uint8, "length", &backing)?;
-            self.checked_typed_array_byte_length(TypedArrayKind::Uint8, length)?;
-            return self
-                .alloc_fresh_buffer_object(length, None, 0)
-                .map(Value::Object);
+        let buffer = match &backing {
+            Value::Object(id)
+                if self
+                    .heap
+                    .get(id.0 as usize)
+                    .is_some_and(|object| object.array_buffer.is_some()) =>
+            {
+                *id
+            }
+            _ => {
+                // A getter can supply a typed array, iterable, array-like
+                // object or primitive. FastBuffer then takes the copying
+                // constructor path, after the observable offset addition.
+                return self
+                    .construct_fresh_typed_array(
+                        Some(module),
+                        super::core_math_and_registers::TypedArrayClass::Buffer,
+                        backing,
+                    )
+                    .map(Value::Object);
+            }
         };
+        self.observe_binary_source_object(buffer)?;
         let byte_offset =
             self.typed_array_index_from_value(TypedArrayKind::Uint8, "byteOffset", &offset)?;
         let length = end.saturating_sub(start);

@@ -491,6 +491,34 @@ pub(super) struct PreparedDataView {
     bounds: Option<ViewBounds>,
 }
 
+/// A fresh Buffer uses Uint8 conversions but needs its own prototype and
+/// backing/view admission from the start, even for an iterable source.
+#[derive(Clone, Copy)]
+pub(super) enum TypedArrayClass {
+    Ordinary(TypedArrayKind),
+    Buffer,
+}
+
+impl TypedArrayClass {
+    fn kind(self) -> TypedArrayKind {
+        match self {
+            Self::Ordinary(kind) => kind,
+            Self::Buffer => TypedArrayKind::Uint8,
+        }
+    }
+
+    fn allocate(
+        self,
+        core: &mut InterpreterCore,
+        length: usize,
+    ) -> Result<ObjectId, InterpreterError> {
+        match self {
+            Self::Ordinary(kind) => core.alloc_typed_array_with_fresh_buffer(kind, length),
+            Self::Buffer => core.alloc_fresh_buffer_object(length, None, 0),
+        }
+    }
+}
+
 impl InterpreterCore {
     /// Unified Math.random implementation - deterministic with proper [0,1) range.
     pub(super) fn math_random_impl(&mut self) -> Result<Value, InterpreterError> {
@@ -7628,6 +7656,15 @@ impl InterpreterCore {
         kind: TypedArrayKind,
         values: &[Value],
     ) -> Result<ObjectId, InterpreterError> {
+        self.alloc_typed_array_values_as(TypedArrayClass::Ordinary(kind), values)
+    }
+
+    fn alloc_typed_array_values_as(
+        &mut self,
+        class: TypedArrayClass,
+        values: &[Value],
+    ) -> Result<ObjectId, InterpreterError> {
+        let kind = class.kind();
         if kind.is_bigint()
             && values
                 .iter()
@@ -7655,7 +7692,7 @@ impl InterpreterCore {
                     )?;
                     prepared.push(value);
                 }
-                self.alloc_typed_array_from_values(kind, &prepared)
+                self.alloc_typed_array_values_as(class, &prepared)
             })();
             self.json_release_temporary(retained);
             return outcome;
@@ -7666,7 +7703,7 @@ impl InterpreterCore {
         for value in values {
             self.typed_array_prepare_value(kind, value.clone())?;
         }
-        let view = self.alloc_typed_array_with_fresh_buffer(kind, values.len())?;
+        let view = class.allocate(self, values.len())?;
         let buffer = self
             .heap
             .get(view.0 as usize)
@@ -7790,13 +7827,14 @@ impl InterpreterCore {
 
     /// Convert an admitted constructor list in place. Its carrier and any
     /// converted payload remain charged while later valueOf calls allocate.
-    pub(super) fn construct_typed_array_from_list(
+    fn construct_typed_array_from_list(
         &mut self,
         module: Option<&Ir3Module>,
-        kind: TypedArrayKind,
+        class: TypedArrayClass,
         mut values: Vec<Value>,
         retained: &mut u64,
     ) -> Result<ObjectId, InterpreterError> {
+        let kind = class.kind();
         self.gc_nested_request = None;
         for value in &mut values {
             let previous = Self::estimate_value_bytes(value);
@@ -7811,7 +7849,7 @@ impl InterpreterCore {
             }
             *value = converted;
         }
-        let view = self.alloc_typed_array_from_values(kind, &values)?;
+        let view = self.alloc_typed_array_values_as(class, &values)?;
         let label = self.json_parse_context_label()?;
         self.join_binary_storage_label(view, &label)?;
         Ok(view)
@@ -7846,36 +7884,47 @@ impl InterpreterCore {
         } else {
             self.read_reg(args.start)?
         };
-        if let Value::Object(object_id) = first_arg {
+        if let Value::Object(object_id) = first_arg
+            && self
+                .heap
+                .get(object_id.0 as usize)
+                .is_some_and(|object| object.array_buffer.is_some())
+        {
             self.observe_binary_source_object(object_id)?;
+            let (byte_offset, byte_length, length, bounds) =
+                self.typed_array_buffer_view_shape(module, kind, object_id, args)?;
+            self.observe_scoped_callback_result()?;
+            let view = self.alloc_typed_array_view_object(
+                kind,
+                object_id,
+                byte_offset,
+                byte_length,
+                length,
+            )?;
+            self.register_buffer_view(view, bounds)?;
+            return Ok(view);
         }
+        self.construct_fresh_typed_array(module, TypedArrayClass::Ordinary(kind), first_arg)
+    }
 
+    /// Constructor cases that allocate new storage. Once the first argument
+    /// is known not to be an ArrayBuffer, offset and length are ignored.
+    pub(super) fn construct_fresh_typed_array(
+        &mut self,
+        module: Option<&Ir3Module>,
+        class: TypedArrayClass,
+        first_arg: Value,
+    ) -> Result<ObjectId, InterpreterError> {
+        let kind = class.kind();
         if matches!(first_arg, Value::Undefined) {
-            let view = self.alloc_typed_array_with_fresh_buffer(kind, 0)?;
+            let view = class.allocate(self, 0)?;
             let label = self.json_parse_context_label()?;
             self.join_binary_storage_label(view, &label)?;
             return Ok(view);
         }
 
         if let Value::Object(object_id) = first_arg {
-            if self
-                .heap
-                .get(object_id.0 as usize)
-                .is_some_and(|object| object.array_buffer.is_some())
-            {
-                let (byte_offset, byte_length, length, bounds) =
-                    self.typed_array_buffer_view_shape(module, kind, object_id, args)?;
-                self.observe_scoped_callback_result()?;
-                let view = self.alloc_typed_array_view_object(
-                    kind,
-                    object_id,
-                    byte_offset,
-                    byte_length,
-                    length,
-                )?;
-                self.register_buffer_view(view, bounds)?;
-                return Ok(view);
-            }
+            self.observe_binary_source_object(object_id)?;
             // InitializeTypedArrayFromTypedArray precedes GetMethod. Neither
             // an own @@iterator nor a shadowing length participates. There
             // is no guest code between validation and copying the live bytes.
@@ -7883,7 +7932,7 @@ impl InterpreterCore {
                 Self::reject_out_of_bounds_typed_array(&source, "constructor")?;
                 self.typed_array_content_type_check(kind, &first_arg)?;
                 let label = self.json_parse_context_label()?;
-                let result = self.alloc_typed_array_with_fresh_buffer(kind, source.length)?;
+                let result = class.allocate(self, source.length)?;
                 let (_, target) =
                     self.typed_array_receiver_view(Value::Object(result), "constructor")?;
                 self.join_binary_storage_label(result, &label)?;
@@ -7903,7 +7952,7 @@ impl InterpreterCore {
             else {
                 return Ok(None);
             };
-            self.construct_typed_array_from_list(module, kind, values, &mut retained)
+            self.construct_typed_array_from_list(module, class, values, &mut retained)
                 .map(Some)
         })();
         self.json_release_temporary(retained);
@@ -7930,7 +7979,7 @@ impl InterpreterCore {
                 );
                 self.json_reserve_temporary(retained)?;
                 let outcome =
-                    self.construct_typed_array_from_list(module, kind, values, &mut retained);
+                    self.construct_typed_array_from_list(module, class, values, &mut retained);
                 self.json_release_temporary(retained);
                 return outcome;
             }
@@ -7939,7 +7988,7 @@ impl InterpreterCore {
             // any element is read), then Get and Set per index in order.
             let length = self.typed_array_source_length(module, &first_arg)?;
             self.observe_scoped_callback_result()?;
-            let view = self.alloc_typed_array_with_fresh_buffer(kind, length)?;
+            let view = class.allocate(self, length)?;
             // Guest code runs while native locals hold values: no
             // collection until this returns.
             self.gc_nested_request = None;
@@ -7964,7 +8013,7 @@ impl InterpreterCore {
         }
 
         let length = self.typed_array_index_from_value(kind, "length", &first_arg)?;
-        let view = self.alloc_typed_array_with_fresh_buffer(kind, length)?;
+        let view = class.allocate(self, length)?;
         let label = self.json_parse_context_label()?;
         self.join_binary_storage_label(view, &label)?;
         Ok(view)

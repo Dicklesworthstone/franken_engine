@@ -6,7 +6,7 @@
 //! 2. `StaticPurityWitness` derivation and fail-closed `IrVerifier` validation
 //!    (rejecting mutated effect, Secret taint, declassification, capability, or hash tampering).
 //! 3. Mazurkiewicz causal-cone `WitnessMode` (`CanonicalPropertyResolution`,
-//!    `BoundaryOnly`, `CompactDiagnosticTuple`) differential replay equivalence,
+//!    `BoundaryOnly`, `CompactDiagnosticTuple`, `ComposableV1`) differential replay equivalence,
 //!    Tier-I / Tier-R digest parity, counterfactual divergence detection, and
 //!    `--safe-mode` enforcement.
 
@@ -24,7 +24,7 @@ use frankenengine_engine::execution_orchestrator::{
 };
 use frankenengine_engine::ifc_artifacts::Label;
 use frankenengine_engine::ir_contract::{
-    CapabilityTag, EffectBoundary, FlowAnnotation, Ir0Module, IrErrorCode, IrVerifier,
+    CapabilityTag, EffectBoundary, FlowAnnotation, Ir0Module, Ir1Op, IrErrorCode, IrVerifier,
     derive_static_purity_witnesses, verify_static_purity_witness,
 };
 use frankenengine_engine::lowering_pipeline::{
@@ -69,6 +69,12 @@ fn build_reverse_chain_source(bindings: usize, with_nested_fn: bool) -> String {
         src.push_str(&format!("  b{i} = b{};\n", i - 1));
     }
     src.push_str("}\n");
+    // Both calls load the same console intrinsic. Only the data reaching
+    // the second one depends on the reverse chain.
+    src.push_str(&format!(
+        "console.log(0);\nconsole.log(b{});\n",
+        bindings - 1
+    ));
     if with_nested_fn {
         src.push_str(&format!("helper(b{});\n", bindings - 1));
     } else {
@@ -81,27 +87,31 @@ fn build_reverse_chain_source(bindings: usize, with_nested_fn: bool) -> String {
 fn sparse_direct_binding_flow_converges_on_large_flat_and_nested_reverse_chains() {
     // Regression: previously even 30 reverse bindings alongside a nested function
     // crashed compute_whole_program_flow_fixpoint with "exceeded its pass budget".
-    for &count in &[64usize, 512, 1500] {
-        let nested_src = build_reverse_chain_source(count, true);
-        let nested_out = lower_script(&nested_src, &format!("nested_chain_{count}.js"));
-        assert!(
-            !nested_out.ir2.ops.is_empty() && !nested_out.ir3.instructions.is_empty(),
-            "nested {count}-binding chain must lower cleanly"
-        );
-        // Verify taint actually propagated to the final binding b_{count-1} (not silently Public).
-        assert!(
-            nested_out.ir2.ops.iter().any(|op| {
-                op.flow
-                    .as_ref()
-                    .is_some_and(|flow| flow.data_label != Label::Public)
-            }),
-            "taint from Math.random() must propagate across {count}-binding nested chain"
-        );
+    for (count, nested) in [
+        (64, true),
+        (512, true),
+        (1000, true),
+        (1500, true),
+        (1500, false),
+        (5000, false),
+        (20000, false),
+    ] {
+        let label = format!("chain_{count}_nested_{nested}.js");
+        let src = build_reverse_chain_source(count, nested);
+        let out = lower_script(&src, &label);
+        assert!(!out.ir3.instructions.is_empty(), "{label}");
+        // The Math lookup already carries Internal. Checking for *any*
+        // non-public op would pass even with the whole chain disconnected.
+        let outputs: Vec<_> = out.ir2.ops.iter().filter(|op| {
+            matches!(&op.inner, Ir1Op::HostCall { capability, .. } if capability == "console:log")
+        }).map(|op| {
+            let flow = op.flow.as_ref().expect("console sink needs a flow annotation");
+            assert_eq!(flow.sink_clearance, Label::Internal, "{label}");
+            assert!(!flow.declassification_required, "{label}");
+            flow.data_label.clone()
+        }).collect();
+        assert_eq!(outputs, [Label::Public, Label::Internal], "{label}");
     }
-
-    let flat_src = build_reverse_chain_source(1500, false);
-    let flat_out = lower_script(&flat_src, "flat_chain_1500.js");
-    assert!(!flat_out.ir3.instructions.is_empty());
 }
 
 #[test]

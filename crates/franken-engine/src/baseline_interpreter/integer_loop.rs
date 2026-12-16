@@ -12,8 +12,8 @@
 use super::compact_fast_paths::{FastOp, FastOpcode as Op, bitwise_float};
 use super::{InterpreterCore, MAX_SAFE_INTEGER, MIN_SAFE_INTEGER, Value, js_number_to_value};
 
-const WINDOW: usize = 32;
-const MAX_BODY: usize = 8;
+pub(super) const WINDOW: usize = 32;
+const MAX_BODY: usize = 12;
 const MIN_BATCH: u64 = 8;
 
 /// Instructions are stored from the first arithmetic operation through
@@ -35,6 +35,8 @@ pub(super) struct Batch {
     pub(super) dirty_end: usize,
     #[cfg(test)]
     word_fused: bool,
+    #[cfg(test)]
+    pub(super) reduced: u64,
 }
 
 // The register interval is checked before running. Its width is at most
@@ -150,6 +152,7 @@ impl Induction {
 #[inline(always)]
 fn binary(op: Op, a: i64, b: i64) -> Option<i64> {
     let value = match op {
+        Op::Move => a,
         Op::Add => a + b,
         Op::Sub => a - b,
         Op::Mul => {
@@ -197,6 +200,7 @@ fn execute_number_body(body: &[FastOp], values: &mut [f64; WINDOW]) -> Option<()
         let lhs = values[slot(op.lhs)];
         let rhs = values[slot(op.rhs)];
         let value = match op.opcode {
+            Op::Move => lhs,
             Op::Add => lhs + rhs,
             Op::Sub => lhs - rhs,
             Op::Mul => lhs * rhs,
@@ -243,6 +247,9 @@ impl Term {
     }
 
     fn combine(self, op: Op, rhs: Self) -> Option<Self> {
+        if op == Op::Move {
+            return Some(self);
+        }
         let degree = self.degree.max(rhs.degree);
         let (carry, low, high, degree) = match op {
             Op::Add => (
@@ -724,6 +731,20 @@ pub(super) fn attempt(
         if usize::from(high - low) >= WINDOW {
             return None;
         }
+        // A projected name load/store is a copy, not a Number conversion.
+        // Arithmetic results are canonical. For a live-in copy preserve the
+        // exact tag, including Float(-0), or decline the entire batch.
+        if op.opcode == Op::Move {
+            if op.lhs != op.rhs {
+                return None;
+            }
+            if writes & (1 << slot(op.lhs)) == 0
+                && let Value::Float(value) = registers.get(usize::from(op.lhs))?
+                && !matches!(js_number_to_value(value.inner()), Value::Float(_))
+            {
+                return None;
+            }
+        }
         for src in [op.lhs, op.rhs] {
             let index = slot(src);
             if defined & (1 << index) == 0 {
@@ -814,7 +835,7 @@ pub(super) fn attempt(
     }
     if reduction.is_some() || word.is_some() {
         // Run the final body normally to reconstruct all live temporaries.
-        if let Some(reduction) = reduction {
+        if let Some(reduction) = &reduction {
             let acc = reduction.accumulator;
             values[acc] = reduction.after(values[acc], iterations - 1)?;
         }
@@ -854,6 +875,12 @@ pub(super) fn attempt(
         dirty_end: usize::from(dirty) + 1,
         #[cfg(test)]
         word_fused: word.is_some(),
+        #[cfg(test)]
+        reduced: if reduction.is_some() || word.is_some() {
+            iterations - 1
+        } else {
+            0
+        },
     })
 }
 
@@ -1624,6 +1651,29 @@ mod tests {
                 expected[6] = js_number_to_value(product);
                 assert_eq!(registers, expected, "prefix {n}");
             }
+        }
+    }
+
+    #[test]
+    fn integer_loop_copies_preserve_number_tags_or_leave_the_frame_untouched() {
+        let mut ops = sum();
+        ops[0] = instruction(Op::Move, 0, 4, 4);
+        for value in [-0.0, 0.125, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut regs = registers().to_vec();
+            regs.push(js_number_to_value(value));
+            let batch = advance(&mut regs, &ops, 64).unwrap();
+            assert_eq!(batch.iterations, 64);
+            let Value::Float(actual) = &regs[0] else {
+                panic!("lost float tag for {value:?}");
+            };
+            assert_eq!(actual.inner().to_bits(), value.to_bits());
+        }
+        for value in [0.0, 2.0, f64::NAN] {
+            let mut regs = registers().to_vec();
+            regs.push(Value::Float(super::super::Float64::new(value)));
+            let initial = regs.clone();
+            assert!(advance(&mut regs, &ops, 64).is_none());
+            assert_eq!(regs, initial);
         }
     }
 

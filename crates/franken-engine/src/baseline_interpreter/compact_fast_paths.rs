@@ -13549,7 +13549,10 @@ mod tests {
                 core.run_loop_labeled_with_compact_tier1(module, None),
                 Err(super::InterpreterError::BudgetExhausted { .. })
             ));
-            if program.fast_loop_quantum_at(core.ip).is_some() {
+            if program
+                .fast_loop_quantum_at(core.ip)
+                .is_some_and(|q| q.header_scc_id != 0)
+            {
                 return core;
             }
             assert!(core.instructions_executed < 400);
@@ -13683,8 +13686,47 @@ mod tests {
         }
     }
 
+    #[test]
+    fn global_number_batches_preserve_aliases_and_postfix_scratch() {
+        for (src, expected, reduced) in [
+            (
+                "var i=0,s=0;while(i<300){s=s+i;i=i+1;}s;",
+                Value::Int(44850),
+                112,
+            ),
+            (
+                "var i=300,s=2147483648;while(0<i){s=s+i;i=i-1;}s;",
+                Value::Int(2147528798),
+                112,
+            ),
+            (
+                "var s=0;for(var i=0;i<300;i++)s+=i;s;",
+                Value::Int(44850),
+                112,
+            ),
+            (
+                "var i=0,s=0;while(i<300){s=s+i;s=s+i;i=i+1;}s;",
+                Value::Int(89700),
+                112,
+            ),
+            (
+                "var i=0,s=0;while(i<300){s=(s+i)^57;i=i+1;}s;",
+                Value::Int(46194),
+                0,
+            ),
+            (
+                "var i=0,s=0.25;while(i<300){s=s+i*0.5/2.0;s=s*1.0-0.125;i=i+1;}s;",
+                Value::Float(Float64::new(11175.25)),
+                0,
+            ),
+        ] {
+            assert_fast_matches_tier_r(src, expected, 100_000);
+            assert_property_batch(src, 113, reduced, 1);
+        }
+    }
+
     fn assert_property_batch(src: &str, trips: u64, reduced: u64, stores: u64) {
-        use super::{InterpreterError, ModuleIcKey, WitnessMode, shape_loop};
+        use super::{FastOpcode as Op, InterpreterError, ModuleIcKey, WitnessMode, shape_loop};
         use crate::checkpoint::{CancellationToken, CheckpointGuard, DensityConfig, LoopSite};
 
         let module = lower_script(src);
@@ -13699,6 +13741,10 @@ mod tests {
             let header = fast.ip;
             let quantum = program.fast_loop_quantum_at(header).unwrap();
             let cost = u64::from(quantum.max_iter_cost);
+            let lo = quantum.scc_lo as usize;
+            let ops = &program.fast_ops_slice()[lo..lo + quantum.scc_contiguous_len as usize];
+            let names = ops.iter().filter(|op| op.opcode == Op::LoadName).count() as u64;
+            let extra_ticks = if names == 0 { 4 * stores } else { 2 * names };
             // Run one real trip to populate the property caches. Then
             // require the batch itself, so scalar fallback cannot pass.
             fast.config.instruction_budget = fast.instructions_executed + cost;
@@ -13710,25 +13756,28 @@ mod tests {
                 .ic_store
                 .take_or_create(ModuleIcKey::for_module(&module, mode));
             let witness = fast.nondeterminism_trace.deterministic_witness;
-            let attempt = |core: &mut InterpreterCore, checkpoint: Option<&CheckpointGuard>| {
-                shape_loop::attempt(
-                    core,
-                    &module,
-                    &program,
-                    &cache,
-                    quantum,
-                    witness,
-                    shape_loop::Limits {
-                        iterations: trips,
-                        checkpoint,
-                        ticks: 10_000,
-                        max_iter_cost: cost,
-                        ticks_until_checkpoint: 64,
-                        current_backedges: 0,
-                        witness_mode: mode,
-                    },
-                )
-            };
+            let attempt =
+                |core: &mut InterpreterCore,
+                 checkpoint: Option<&CheckpointGuard>,
+                 cache: &super::super::shape_ic::ModuleIcTable| {
+                    shape_loop::attempt(
+                        core,
+                        &module,
+                        &program,
+                        cache,
+                        quantum,
+                        witness,
+                        shape_loop::Limits {
+                            iterations: trips,
+                            checkpoint,
+                            ticks: 10_000,
+                            max_iter_cost: cost,
+                            ticks_until_checkpoint: 64,
+                            current_backedges: 0,
+                            witness_mode: mode,
+                        },
+                    )
+                };
             let token = CancellationToken::new();
             let guard = CheckpointGuard::new(
                 LoopSite::BytecodeDispatch,
@@ -13742,23 +13791,73 @@ mod tests {
             );
             fast.config.checkpoint_density = 64;
             let initial = fast.registers.value.clone();
+            let globals = |core: &InterpreterCore| {
+                ops.iter()
+                    .filter(|op| op.opcode == Op::PutName)
+                    .map(|op| {
+                        let id = core.name_resolving_global_object().unwrap();
+                        let key = module.constant_pool[op.payload as usize].as_str().unwrap();
+                        core.heap
+                            .get(id.0 as usize)
+                            .unwrap()
+                            .properties
+                            .get_value(key)
+                            .unwrap()
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let initial_globals = globals(&fast);
+            if names != 0 {
+                let store_ip = lo + ops.iter().position(|op| op.opcode == Op::PutName).unwrap();
+                for ip in [header, store_ip] {
+                    let mut stale = cache.clone();
+                    let super::IpIcSlot::GlobalName {
+                        scope_stamp,
+                        writable,
+                        ..
+                    } = &mut stale.slots[ip]
+                    else {
+                        panic!("expected warmed global binding at {ip}");
+                    };
+                    if ip == header {
+                        *scope_stamp ^= 1;
+                    } else {
+                        *writable = false;
+                    }
+                    assert!(matches!(
+                        attempt(&mut fast, None, &stale),
+                        shape_loop::AttemptOutcome::Ineligible
+                    ));
+                    assert_eq!(fast.registers.value, initial);
+                    assert_eq!(globals(&fast), initial_globals);
+                }
+            }
             token.cancel();
             token.reset();
             assert!(matches!(
-                attempt(&mut fast, Some(&guard)),
+                attempt(&mut fast, Some(&guard), &cache),
                 shape_loop::AttemptOutcome::CancelPending
             ));
             assert_eq!(fast.registers.value, initial);
+            assert_eq!(globals(&fast), initial_globals);
             assert_eq!(fast.nondeterminism_trace.deterministic_witness, witness);
-            let shape_loop::AttemptOutcome::Ran(batch) = attempt(&mut fast, None) else {
+            let shape_loop::AttemptOutcome::Ran(batch) = attempt(&mut fast, None, &cache) else {
                 panic!("property slots did not batch: {src} {mode:?}");
             };
             assert_eq!(batch.iterations, trips);
             assert_eq!(batch.reduced, reduced, "{src} {mode:?}");
             assert_eq!(
                 batch.ticks,
-                trips * (u64::from(quantum.scc_contiguous_len) + 4 * stores)
+                trips * (u64::from(quantum.scc_contiguous_len) + extra_ticks)
             );
+            assert_eq!(batch.extra_ticks, trips * extra_ticks);
+            if names != 0 {
+                assert_eq!(batch.writes, trips * (ops.len() as u64 - 1));
+                assert_eq!(
+                    batch.written_oids(),
+                    &[fast.name_resolving_global_object().unwrap()]
+                );
+            }
             assert_eq!(batch.written_oids().len() as u64, stores);
             slow.config.instruction_budget = fast.instructions_executed + batch.ticks;
             assert!(matches!(
@@ -13767,6 +13866,7 @@ mod tests {
             ));
             assert_eq!(slow.ip, header);
             assert_eq!(fast.registers.value, slow.registers.value);
+            assert_eq!(globals(&fast), globals(&slow));
             for id in batch.written_oids() {
                 let index = id.0 as usize;
                 assert_eq!(
@@ -16812,6 +16912,13 @@ mod tests {
     #[test]
     fn integer_loop_partial_budgets_and_promotions_match_scalar_execution() {
         for source in [
+            "var i=0,s=0;while(i<5031){s=s+i;i=i+1;}s;",
+            "var s=0;for(var i=0;i<5041;i++)s+=i;s;",
+            "var i=0,s=0.25;while(i<300){s=s+i*0.5/2.0;s=s*1.0-0.125;i=i+1;}s;",
+            "var s=9007199254740899,i=0;while(i<300){s=s+i;i=i+1;}s;",
+            "var i=0,s=0;while(i<300){s=(i-300)*0;i=i+1;}Object.is(s,-0);",
+            "var i=0,s=0;while(i<300){s=s+i;i=i+1;i=i+1;}s;",
+            "var i=0,s=0;while(i<300){s=s+i;if(i===150)Object.defineProperty(globalThis,'s',{writable:false});i=i+1;}s;",
             "let s=4; for(let i=0;i<5011;++i){if(i%3===0) s+=7; else s+=2;} s;",
             "let s=4; for(let i=5091;i>0;--i){if(2<i%5) s-=i; else s++;} s;",
             "let s=4; for(let i=0;i<5011;++i){if((i&5)===4) s+=i;} s;",

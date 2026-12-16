@@ -3,12 +3,14 @@
 //! (`RC-1210-4B`, `bd-rc-2026-12-10-epic-jjbob.16`).
 //!
 //! Runs any straight-line post-test loop (with a 2-op `Cmp+Branch` header or a
-//! 3-op `GetProperty+Cmp+Branch` header such as `for (i < arr.length)`) whose
+//! 3-op property or global name test such as `for (i < arr.length)`) whose
 //! body performs exact safe-integer register operations, monomorphic (or
 //! per-call-invariant polymorphic) reads from ordinary objects and user functions,
 //! guarded UTF-16 reads on invariant strings, SMI writes to shaped
 //! `ShapeSlots`, and/or zero-copy bounds-checked reads
 //! from verified `DenseElems::PackedSmi` arrays on loop-invariant receivers.
+//! A loop over numeric global bindings can instead run in the integer-loop
+//! executor after mapping the guarded own slots to private registers.
 //!
 //! Soundness & rollback contract (`#![forbid(unsafe_code)]`):
 //! - All execution runs on private stack arrays (`[i64; 64]` registers and
@@ -851,6 +853,326 @@ fn before_promotion(count: u64, threshold: u64) -> u64 {
     }
 }
 
+struct TripWindow {
+    cap: u64,
+    first_interval: u64,
+    interval: u64,
+}
+
+impl Limits<'_> {
+    fn window(&self, core: &InterpreterCore, ticks_per_trip: u64) -> Option<TripWindow> {
+        // Leave at least one full trip so ordinary dispatch observes the
+        // exact budget-exhaustion instruction or promotion backedge.
+        let reserve = self.max_iter_cost.max(ticks_per_trip).max(8);
+        let cap = self
+            .iterations
+            .min(self.ticks.saturating_sub(reserve) / ticks_per_trip)
+            .min(before_promotion(
+                self.current_backedges,
+                core.jit_hot_threshold,
+            ));
+        if cap < MIN_TRIPS {
+            return None;
+        }
+        let (first_interval, interval) = if let Some(guard) = self.checkpoint {
+            let full = core.config.checkpoint_density / ticks_per_trip;
+            if full == 0 {
+                return None;
+            }
+            let first = self.ticks_until_checkpoint / ticks_per_trip;
+            if first == 0 {
+                // Poll now if even one trip would cross the next checkpoint.
+                if guard.is_cancel_pending() {
+                    return None;
+                }
+                (full, full)
+            } else {
+                (first.min(full), full)
+            }
+        } else {
+            (cap, cap)
+        };
+        Some(TripWindow {
+            cap,
+            first_interval,
+            interval,
+        })
+    }
+
+    fn defer(&self) -> AttemptOutcome {
+        if self
+            .checkpoint
+            .is_some_and(CheckpointGuard::is_cancel_pending)
+        {
+            AttemptOutcome::CancelPending
+        } else {
+            AttemptOutcome::Defer
+        }
+    }
+}
+
+// A script-level var is an own property, even when every use is numeric.
+// Project each distinct warmed global slot onto one extra register. The
+// arithmetic executor then sees the same aliases, including store-to-load
+// forwarding. No guest calls, shape changes or scope mutations are admitted.
+#[inline(never)]
+fn attempt_globals(
+    core: &mut InterpreterCore,
+    module: &Ir3Module,
+    ic_table: &ModuleIcTable,
+    ops: &[FastOp],
+    lo: usize,
+    mut witness: DeterministicEventWitness,
+    limits: Limits<'_>,
+) -> AttemptOutcome {
+    use integer_loop::WINDOW;
+    let [body @ .., load, update, store, test, compare, jump] = ops else {
+        return AttemptOutcome::Ineligible;
+    };
+    // Both loads name the counter. The test immediately overwrites its
+    // scratch register. Postfix updates may keep both the old and new value.
+    if load.opcode != Op::LoadName
+        || test.opcode != Op::LoadName
+        || store.opcode != Op::PutName
+        || load.payload != test.payload
+        || store.payload != test.payload
+        || store.lhs != update.dst
+        || compare.dst != test.dst
+        || !matches!(update.opcode, Op::Add | Op::Sub | Op::Inc | Op::Dec)
+        || !matches!(compare.opcode, Op::Lt | Op::Lte | Op::Gt | Op::Gte)
+        || !matches!(jump.opcode, Op::JumpIf | Op::JumpIfNot)
+    {
+        return AttemptOutcome::Ineligible;
+    }
+    let Some(gid) = core.name_resolving_global_object() else {
+        return AttemptOutcome::Ineligible;
+    };
+    let Some((shape, object)) = core.heap.value.get_with_shape(gid.0 as usize) else {
+        return AttemptOutcome::Ineligible;
+    };
+    let Some(meta) = core.shape_table.meta(shape) else {
+        return AttemptOutcome::Ineligible;
+    };
+    if shape == SHAPE_ID_UNVERIFIED || meta.is_array || meta.is_builtin_prototype {
+        return AttemptOutcome::Ineligible;
+    }
+    let stamp = core.scope_chain.structural_stamp();
+    let base = core.register_base;
+    let width = ops
+        .iter()
+        .map(|op| usize::from(op.dst.max(op.lhs).max(op.rhs)) + 1)
+        .max()
+        .unwrap_or(WINDOW);
+    if width >= WINDOW
+        || width > core.config.max_registers as usize
+        || width > core.register_labels.len().saturating_sub(base)
+        || width > core.registers.value.len().saturating_sub(base)
+    {
+        return AttemptOutcome::Ineligible;
+    }
+    let registers = &core.registers.value[base..base + width];
+    let mut frame: [Value; WINDOW] = std::array::from_fn(|_| Value::Undefined);
+    for (i, value) in registers.iter().enumerate() {
+        if matches!(value, Value::Int(_) | Value::Float(_)) {
+            frame[i] = value.clone();
+        }
+    }
+    let mut slots = [0usize; WINDOW];
+    let mut end = width;
+    let mut written = 0u32;
+    let mut words = [0; MAX_WITNESS_WORDS];
+    let mut word_len = 0;
+    let mut reads = 0u64;
+    let mut code = [FastOp::BASELINE; MAX_STEPS];
+    let header = ops.len() - 3;
+    // The test executes first on every charged trip. Record its witness
+    // before those of the body, even though its IP is numerically higher.
+    for ip in std::iter::once(header).chain(0..header) {
+        let op = ops[ip];
+        if op.opcode != Op::PutName {
+            if !InterpreterCore::static_register_value(&registers[usize::from(op.dst)]) {
+                return AttemptOutcome::Ineligible;
+            }
+            written |= 1 << op.dst;
+        }
+        match op.opcode {
+            Op::LoadName | Op::PutName => {
+                let Some(cache) = ic_table.slots.get(lo + ip) else {
+                    return AttemptOutcome::Ineligible;
+                };
+                if matches!(cache, IpIcSlot::Empty) {
+                    return AttemptOutcome::Defer;
+                }
+                let IpIcSlot::GlobalName {
+                    global_id,
+                    global_shape_id,
+                    scope_stamp,
+                    closure_id: None,
+                    slot,
+                    writable,
+                    witness: name_witness,
+                } = cache
+                else {
+                    return AttemptOutcome::Ineligible;
+                };
+                let binding = module
+                    .constant_pool
+                    .get(op.payload as usize)
+                    .and_then(|key| key.as_str())
+                    .and_then(|key| meta.key_slots.get(key));
+                if *global_id != gid
+                    || *global_shape_id != shape
+                    || *scope_stamp != stamp
+                    || binding != Some(&(*slot, *writable))
+                    || (op.opcode == Op::PutName && !writable)
+                {
+                    return AttemptOutcome::Ineligible;
+                }
+                let reg = if let Some(index) = slots[width..end].iter().position(|s| s == slot) {
+                    width + index
+                } else {
+                    let Some(value @ (Value::Int(_) | Value::Float(_))) =
+                        object.properties.get_ordinary_slot_value(*slot)
+                    else {
+                        return AttemptOutcome::Ineligible;
+                    };
+                    // A side-table slot would require a dynamic memory delta.
+                    // Canonical Number results all fit in a plain static slot.
+                    if end == WINDOW
+                        || (object.properties.is_shaped()
+                            && object.properties.get_ordinary_slot_tagged(*slot).is_none())
+                    {
+                        return AttemptOutcome::Ineligible;
+                    }
+                    slots[end] = *slot;
+                    frame[end] = value;
+                    end += 1;
+                    end - 1
+                };
+                let (dst, src) = if op.opcode == Op::LoadName {
+                    if limits.witness_mode != WitnessMode::BoundaryOnly
+                        && !name_witness.append_mix_words_into(
+                            limits.witness_mode,
+                            &mut words,
+                            &mut word_len,
+                        )
+                    {
+                        return AttemptOutcome::Ineligible;
+                    }
+                    reads += 1;
+                    (op.dst, reg as u16)
+                } else {
+                    written |= 1 << reg;
+                    (reg as u16, op.lhs)
+                };
+                code[ip] = FastOp::new(Op::Move, 0, dst, src, src, 0);
+            }
+            Op::Inc | Op::Dec if ip == header - 2 => code[ip] = op,
+            Op::Add
+            | Op::Sub
+            | Op::Mul
+            | Op::Div
+            | Op::Mod
+            | Op::BitAnd
+            | Op::BitOr
+            | Op::BitXor
+            | Op::Shl
+            | Op::Shr
+            | Op::Ushr => code[ip] = op,
+            _ => return AttemptOutcome::Ineligible,
+        }
+    }
+    let counter = code[header].lhs;
+    let Value::Int(start) = frame[usize::from(counter)] else {
+        return AttemptOutcome::Ineligible;
+    };
+    // An elided tail scratch value cannot be a loop invariant or a
+    // carried input. The executor rejects reads before a body definition.
+    frame[usize::from(load.dst)] = Value::Undefined;
+    frame[usize::from(update.dst)] = Value::Undefined;
+    let replace_temp = |op: &FastOp, temp| FastOp {
+        lhs: if op.lhs == temp { counter } else { op.lhs },
+        rhs: if op.rhs == temp { counter } else { op.rhs },
+        ..*op
+    };
+    code[body.len()] = FastOp {
+        dst: counter,
+        ..replace_temp(update, load.dst)
+    };
+    code[body.len() + 1] = replace_temp(compare, test.dst);
+    code[body.len() + 2] = *jump;
+    let projected = &code[..body.len() + 3];
+    let ticks = ops.len() as u64 + 2 * reads;
+    let Some(window) = limits.window(core, ticks) else {
+        return limits.defer();
+    };
+    let mut cancelled = false;
+    let projected_ticks = projected.len() as u64;
+    let result = integer_loop::attempt(
+        &mut frame,
+        projected,
+        integer_loop::Entry {
+            body: lo,
+            header: lo + body.len() + 1,
+        },
+        window.cap,
+        window.first_interval.saturating_mul(projected_ticks),
+        window.interval.saturating_mul(projected_ticks),
+        || {
+            cancelled = limits
+                .checkpoint
+                .is_some_and(CheckpointGuard::is_cancel_pending);
+            cancelled
+        },
+    );
+    if cancelled
+        || limits
+            .checkpoint
+            .is_some_and(CheckpointGuard::is_cancel_pending)
+    {
+        return AttemptOutcome::CancelPending;
+    }
+    let Some(batch) = result else {
+        return AttemptOutcome::Ineligible;
+    };
+    let iterations = batch.iterations;
+    let Value::Int(last) = frame[usize::from(counter)] else {
+        return AttemptOutcome::Ineligible;
+    };
+    frame[usize::from(load.dst)] = Value::Int(last - (last - start).signum());
+    frame[usize::from(update.dst)] = Value::Int(last);
+    let mut dirty_end = base;
+    while written != 0 {
+        let i = written.trailing_zeros() as usize;
+        written &= written - 1;
+        if i < width {
+            core.registers.value[base + i] = frame[i].clone();
+            dirty_end = base + i + 1;
+        } else {
+            let ok = core.heap.value.overwrite_plain_ordinary_slot_with_shape(
+                gid.0 as usize,
+                shape,
+                slots[i],
+                &frame[i],
+            );
+            debug_assert_eq!(ok, Some(true), "verified numeric global write-back");
+        }
+    }
+    fold_witness_words_repeated(&mut witness, &words[..word_len], reads, iterations);
+    AttemptOutcome::Ran(Batch {
+        iterations,
+        #[cfg(test)]
+        reduced: batch.reduced,
+        ticks: ticks * iterations,
+        extra_ticks: 2 * reads * iterations,
+        writes: (ops.len() as u64 - 1) * iterations,
+        dirty_end,
+        det_witness: witness,
+        written_oids: [gid; MAX_PROP_SLOTS],
+        written_oid_len: 1,
+    })
+}
+
 pub(super) fn attempt(
     core: &mut InterpreterCore,
     module: &Ir3Module,
@@ -881,6 +1203,11 @@ pub(super) fn attempt(
         let Some(&hp) = ops.get(header) else {
             return AttemptOutcome::Ineligible;
         };
+        if hp.opcode == Op::LoadName
+            && let Some(scc) = ops.get(lo..scc_end)
+        {
+            return attempt_globals(core, module, ic_table, scc, lo, det_witness, limits);
+        }
         if !matches!(hp.opcode, Op::GetProperty | Op::GetPropertyStatic) {
             return AttemptOutcome::Ineligible;
         }
@@ -1534,39 +1861,13 @@ pub(super) fn attempt(
         .saturating_add(header_reg_writes)
         .saturating_add(2u64.saturating_mul(prop_writes_per_iter));
 
-    // Leave at least one full trip before `budget_limit` so ordinary dispatch
-    // observes the exact budget-exhaustion instruction.
-    let budget_reserve = limits.max_iter_cost.max(ticks_per_trip).max(8);
-    let usable_ticks = limits.ticks.saturating_sub(budget_reserve);
-    let cap = limits
-        .iterations
-        .min(usable_ticks / ticks_per_trip)
-        .min(before_promotion(
-            limits.current_backedges,
-            core.jit_hot_threshold,
-        ));
-    if cap < MIN_TRIPS {
-        return AttemptOutcome::Defer;
-    }
-
-    let (first_interval, interval) = if let Some(guard) = limits.checkpoint {
-        let full = core.config.checkpoint_density / ticks_per_trip;
-        if full == 0 {
-            return AttemptOutcome::Defer;
-        }
-        let first = limits.ticks_until_checkpoint / ticks_per_trip;
-        if first == 0 {
-            // Next checkpoint is less than one trip away: poll immediately so
-            // total ticks between polls never exceed `checkpoint_density`.
-            if guard.is_cancel_pending() {
-                return AttemptOutcome::CancelPending;
-            }
-            (full, full)
-        } else {
-            (first.min(full), full)
-        }
-    } else {
-        (cap, cap)
+    let Some(TripWindow {
+        cap,
+        first_interval,
+        interval,
+    }) = limits.window(core, ticks_per_trip)
+    else {
+        return limits.defer();
     };
 
     let jump_on_true = branch.opcode == Op::JumpIf;

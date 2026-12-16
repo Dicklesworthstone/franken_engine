@@ -309,9 +309,7 @@ fn inline_array_walk_preserves_duplicates_and_interruption_across_spill() {
                 Ok(())
             });
             assert_eq!(observed.len(), stop);
-            for (node, id) in observed.iter().zip(ids) {
-                assert_eq!(*node, ReachableNode::Object(*id));
-            }
+            assert_eq!(observed, ids[..stop]);
             if stop < ids.len() {
                 assert_eq!(result, Err(InterpreterError::Cancelled));
             } else {
@@ -359,7 +357,7 @@ fn packed_data_walk_reads_live_slots_without_materializing_their_maps() {
             .to_ordered_string_map()
             .all_data_values()
             .filter_map(|value| match value {
-                Value::Object(id) => Some(ReachableNode::Object(*id)),
+                Value::Object(id) => Some(*id),
                 _ => None,
             })
             .collect::<Vec<_>>();
@@ -383,7 +381,7 @@ fn packed_data_walk_reads_live_slots_without_materializing_their_maps() {
         Ok(())
     })
     .unwrap();
-    assert_eq!(ids, [b, a, a, b, a].map(ReachableNode::Object));
+    assert_eq!(ids, [b, a, a, b, a]);
 }
 
 #[test]
@@ -407,19 +405,13 @@ fn packed_data_walk_retains_fallback_edges_in_order_without_a_projection() {
             .all_data_values()
             .filter_map(|value| {
                 if let Value::Object(id) = value {
-                    Some(ReachableNode::Object(*id))
+                    Some(*id)
                 } else {
                     None
                 }
             })
             .collect::<Vec<_>>();
-        assert_eq!(
-            expected,
-            ids.iter()
-                .copied()
-                .map(ReachableNode::Object)
-                .collect::<Vec<_>>()
-        );
+        assert_eq!(expected, ids);
         for limit in 0..=expected.len() {
             let mut observed = Vec::new();
             let result = visit_data_objects(props, |node| {
@@ -458,6 +450,62 @@ fn packed_data_walk_retains_fallback_edges_in_order_without_a_projection() {
     props.remove_index(19);
     assert!(props.dense_elems.is_sparse());
     check(&props, &[a, c, b, a, b, c]);
+}
+
+#[test]
+fn packed_data_walk_observes_aliased_buffer_labels() -> Result<(), InterpreterError> {
+    fn setup(core: &mut InterpreterCore, kind: u8) -> Result<Value, InterpreterError> {
+        let buffer = core.alloc_array_buffer_object(8)?;
+        let view = match kind {
+            0 => buffer,
+            1 => core.alloc_typed_array_view_object(TypedArrayKind::Uint8, buffer, 1, 4, 4)?,
+            _ => core.alloc_data_view_object(buffer, 2, 4)?,
+        };
+        let tail = core.alloc_object_with_prototype(None)?;
+        let root = core.alloc_object_with_properties(&[
+            ("first", Value::Object(view)),
+            ("again", Value::Object(view)),
+            ("last", Value::Object(tail)),
+        ])?;
+        core.set_object_property(tail, "back".into(), Value::Object(root))?;
+        assert!(core.heap[root.0 as usize].has_no_rare_slots());
+        assert!(!core.object_mutation_labels.contains_key(&root));
+        assert!(core.all_host_property_tables_empty() && core.crypto_objects.is_empty());
+        // Change only the backing store after publishing both aliases.
+        core.join_binary_storage_label(buffer, &Label::Secret)?;
+        core.json_reserve_temporary(111)?;
+        Ok(Value::Object(root))
+    }
+
+    for kind in 0..3 {
+        for budget in 0..=8 {
+            let mut actual = core();
+            let mut expected = core();
+            let a = setup(&mut actual, kind)?;
+            let b = setup(&mut expected, kind)?;
+            for core in [&mut actual, &mut expected] {
+                core.config.instruction_budget = core.instructions_executed + budget;
+            }
+            let result = actual.json_observe_reachable_value(&a);
+            assert_eq!(result, expected.reference_observe(&b, ReachableEdges::Data));
+            assert_eq!(actual.instructions_executed, expected.instructions_executed);
+            assert_eq!(
+                actual.active_inline_callback_context_label,
+                expected.active_inline_callback_context_label
+            );
+            if budget == 8 {
+                result?;
+                assert_eq!(
+                    actual.active_inline_callback_context_label,
+                    Some(Label::Secret)
+                );
+            }
+            assert_accounted(&actual, 111);
+            actual.json_release_temporary(111);
+            assert_accounted(&actual, 0);
+        }
+    }
+    Ok(())
 }
 
 #[test]

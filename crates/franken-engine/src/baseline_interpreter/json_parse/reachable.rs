@@ -277,17 +277,17 @@ enum ReachableNode {
 /// interrupted walk must have the same frontier and charge the same work.
 fn visit_data_objects(
     properties: &ObjectProperties,
-    mut visit: impl FnMut(ReachableNode) -> Result<(), InterpreterError>,
+    mut visit: impl FnMut(ObjectId) -> Result<(), InterpreterError>,
 ) -> Result<(), InterpreterError> {
     use crate::baseline_interpreter::dense_elems::OrdinaryProps;
 
     let mut follow = |tag: TaggedVal, side: &[Value]| -> Result<(), InterpreterError> {
         if let Some(id) = tag.as_object_id() {
-            visit(ReachableNode::Object(id))?;
+            visit(id)?;
         } else if let Some(index) = tag.as_side_table()
             && let Some(Value::Object(child)) = side.get(index as usize)
         {
-            visit(ReachableNode::Object(*child))?;
+            visit(*child)?;
         }
         Ok(())
     };
@@ -321,7 +321,7 @@ fn visit_data_objects(
             debug_assert!(properties.dense_elems.is_dense_empty() || !map.has_index_keys());
             for value in map.all_data_values() {
                 if let Value::Object(child) = value {
-                    visit(ReachableNode::Object(*child))?;
+                    visit(*child)?;
                 }
             }
             return Ok(());
@@ -524,7 +524,9 @@ impl InterpreterCore {
             visit(ReachableNode::Object(url.search_params))?;
         }
         match edges {
-            ReachableEdges::Data => visit_data_objects(&heap_object.properties, visit)?,
+            ReachableEdges::Data => visit_data_objects(&heap_object.properties, |child| {
+                visit(ReachableNode::Object(child))
+            })?,
             ReachableEdges::Inspect => {
                 for value in heap_object.properties.all_data_values() {
                     if let Some(child) = self.inspected_reachable_node(module, value) {
@@ -654,6 +656,12 @@ impl InterpreterCore {
         let Some(root) = root else {
             return Ok(());
         };
+        // This walk never invokes guest code. In particular, stream tables
+        // must be empty globally: a label can come from a prototype even
+        // when there is no entry for the current object.
+        let data_without_hosts = edges == ReachableEdges::Data
+            && self.all_host_property_tables_empty()
+            && self.crypto_objects.is_empty();
         let mut pending = ReachablePending::default();
         let mut visited = ReachableVisited::default();
         // Promise handles and heap IDs have independent arenas. Reuse the
@@ -747,6 +755,30 @@ impl InterpreterCore {
                     continue;
                 }
                 let heap_object = self.heap.get(object.0 as usize);
+                // Ordinary data objects have just one kind of outgoing edge.
+                // Check the live backing and labels on *each* visit, including
+                // children of ordinary parents. Any private state takes the
+                // full path below. The pop charge and visited set are shared.
+                if data_without_hosts
+                    && !function_backing
+                    && let Some(obj) = heap_object
+                    && obj.has_no_rare_slots()
+                    && obj.array_buffer.is_none()
+                    && obj.typed_array.is_none()
+                    && obj.data_view.is_none()
+                    && !self.object_mutation_labels.contains_key(&object)
+                {
+                    let committed = pending.bytes;
+                    visit_data_objects(&obj.properties, |child| {
+                        pending.push(self, child, committed)
+                    })?;
+                    let growth = pending.bytes - committed;
+                    if growth != 0 {
+                        self.json_reserve_temporary(growth)?;
+                        charged += growth;
+                    }
+                    continue;
+                }
                 let label = if function_backing {
                     self.object_mutation_labels
                         .get(&object)

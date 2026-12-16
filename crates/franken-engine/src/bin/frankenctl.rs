@@ -350,6 +350,7 @@ struct CompileArgs {
     input: PathBuf,
     out: PathBuf,
     parse_goal: ParseGoal,
+    parser_options: ParserOptions,
     trace_id: String,
     decision_id: String,
     policy_id: String,
@@ -533,7 +534,7 @@ struct RunArgs {
     witness_mode: frankenengine_engine::deterministic_replay::WitnessMode,
 }
 
-/// Upper bound for `frankenctl run --parser-max-tokens`. The source-byte
+/// Upper bound for `--parser-max-tokens` in run and compile. The source-byte
 /// budget still applies, so this only keeps an operator typo from removing
 /// the bound.
 const MAX_RUN_PARSER_TOKEN_COUNT: u64 = 1 << 24;
@@ -571,13 +572,6 @@ impl ExecutionOverrides {
     /// Consume one shared execution flag and its value at `args[*index]`.
     fn parse_flag(&mut self, args: &[String], index: &mut usize) -> Result<bool, String> {
         let flag = args[*index].as_str();
-        let bounded = |value: u64, max: u64| {
-            if value > max {
-                Err(format!("{flag} must be at most {max}"))
-            } else {
-                Ok(value)
-            }
-        };
         match flag {
             "--node-builtins" => {
                 if self.node_builtins.is_some() {
@@ -596,22 +590,19 @@ impl ExecutionOverrides {
                 });
             }
             "--max-heap-objects" => {
-                let value = parse_positive_u64(&next_arg(args, index, flag)?, flag)?;
-                let value = bounded(value, u64::from(u32::MAX))?;
+                let value = next_bounded_limit(args, index, u64::from(u32::MAX))?;
                 self.max_heap_objects = Some(u32::try_from(value).unwrap_or(u32::MAX));
             }
             "--max-heap-bytes" => {
-                let value = parse_positive_u64(&next_arg(args, index, flag)?, flag)?;
-                self.max_heap_bytes = Some(bounded(value, MAX_RUN_HEAP_BYTES)?);
+                self.max_heap_bytes = Some(next_bounded_limit(args, index, MAX_RUN_HEAP_BYTES)?);
             }
             "--max-console-entries" => {
-                let value = parse_positive_u64(&next_arg(args, index, flag)?, flag)?;
-                let value = bounded(value, MAX_RUN_CONSOLE_ENTRIES)?;
+                let value = next_bounded_limit(args, index, MAX_RUN_CONSOLE_ENTRIES)?;
                 self.max_console_entries = Some(usize::try_from(value).unwrap_or(usize::MAX));
             }
             "--max-source-bytes" => {
-                let value = parse_positive_u64(&next_arg(args, index, flag)?, flag)?;
-                self.max_source_bytes = Some(bounded(value, MAX_RUN_SOURCE_BYTES)?);
+                self.max_source_bytes =
+                    Some(next_bounded_limit(args, index, MAX_RUN_SOURCE_BYTES)?);
             }
             _ => return Ok(false),
         }
@@ -2705,6 +2696,7 @@ fn parse_compile_command(args: &[String]) -> Result<CommandSpec, String> {
     let mut decision_id = "decision-frankenctl-compile".to_string();
     let mut policy_id = "frankenctl.compile.v1".to_string();
     let mut generated_unix_ns = None;
+    let mut parser_options = ParserOptions::default();
 
     let mut index = 0usize;
     while index < args.len() {
@@ -2715,6 +2707,14 @@ fn parse_compile_command(args: &[String]) -> Result<CommandSpec, String> {
             "--trace-id" => trace_id = next_arg(args, &mut index, "--trace-id")?,
             "--decision-id" => decision_id = next_arg(args, &mut index, "--decision-id")?,
             "--policy-id" => policy_id = next_arg(args, &mut index, "--policy-id")?,
+            "--parser-max-tokens" => {
+                parser_options.budget.max_token_count =
+                    next_bounded_limit(args, &mut index, MAX_RUN_PARSER_TOKEN_COUNT)?;
+            }
+            "--max-source-bytes" => {
+                parser_options.budget.max_source_bytes =
+                    next_bounded_limit(args, &mut index, MAX_RUN_SOURCE_BYTES)?;
+            }
             "--generated-unix-ns" => {
                 generated_unix_ns = Some(parse_u64(
                     &next_arg(args, &mut index, "--generated-unix-ns")?,
@@ -2733,6 +2733,7 @@ fn parse_compile_command(args: &[String]) -> Result<CommandSpec, String> {
         input,
         out,
         parse_goal: goal,
+        parser_options,
         trace_id,
         decision_id,
         policy_id,
@@ -3376,16 +3377,11 @@ fn parse_run_command(args: &[String]) -> Result<CommandSpec, String> {
                 instruction_budget = Some(parse_instruction_budget_flag(args, &mut index)?);
             }
             "--parser-max-tokens" => {
-                let tokens = parse_positive_u64(
-                    &next_arg(args, &mut index, "--parser-max-tokens")?,
-                    "--parser-max-tokens",
-                )?;
-                if tokens > MAX_RUN_PARSER_TOKEN_COUNT {
-                    return Err(format!(
-                        "--parser-max-tokens must be at most {MAX_RUN_PARSER_TOKEN_COUNT}"
-                    ));
-                }
-                parser_max_token_count = Some(tokens);
+                parser_max_token_count = Some(next_bounded_limit(
+                    args,
+                    &mut index,
+                    MAX_RUN_PARSER_TOKEN_COUNT,
+                )?);
             }
             "--data-contract" => {
                 data_contract = Some(PathBuf::from(next_arg(
@@ -5675,12 +5671,11 @@ fn execute_compile(args: CompileArgs) -> Result<i32, String> {
         args.policy_id.as_str(),
     )
     .map_err(|error| format!("source ingestion failed for `{source_label}`: {error}"))?;
-    let parser_options = ParserOptions::default();
     let parser = CanonicalEs2020Parser;
     let (parse_result, parse_event_ir) = parser.parse_with_event_ir(
         prepared.prepared_source.as_str(),
         args.parse_goal,
-        &parser_options,
+        &args.parser_options,
     );
     let syntax_tree = parse_result.map_err(|error| format!("parse failed: {error}"))?;
 
@@ -19391,6 +19386,15 @@ fn parse_positive_u64(value: &str, flag: &str) -> Result<u64, String> {
     Ok(parsed)
 }
 
+fn next_bounded_limit(args: &[String], index: &mut usize, max: u64) -> Result<u64, String> {
+    let flag = args[*index].as_str();
+    let value = parse_positive_u64(&next_arg(args, index, flag)?, flag)?;
+    if value > max {
+        return Err(format!("{flag} must be at most {max}"));
+    }
+    Ok(value)
+}
+
 fn parse_real_yyyy_mm_dd(value: &str, flag: &str) -> Result<String, String> {
     NaiveDate::parse_from_str(value, "%Y-%m-%d")
         .map(|_| value.to_string())
@@ -19738,6 +19742,7 @@ fn usage() -> String {
         "  frankenctl version",
         "  frankenctl help [command]",
         "  frankenctl compile --input <source.js> --out <artifact.json> [--goal script|module]",
+        "      [--parser-max-tokens <n>] [--max-source-bytes <n>]",
         "      [--trace-id <id>] [--decision-id <id>] [--policy-id <id>]",
         "  frankenctl check <source.js> [--goal script|module] [--format human|json] [--out <bundle-dir>]",
         "      # inferred per-span authority footprint + ambient-authority/IFC findings",
@@ -19935,6 +19940,7 @@ fn compile_usage() -> String {
     [
         "compile usage:",
         "  frankenctl compile --input <source.js> --out <artifact.json> [--goal script|module]",
+        "      [--parser-max-tokens <n>] [--max-source-bytes <n>]",
         "      [--trace-id <id>] [--decision-id <id>] [--policy-id <id>]",
         "      [--generated-unix-ns <u64>]  # fixed clock input for byte-identical proof runs",
     ]

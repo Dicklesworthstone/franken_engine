@@ -200,7 +200,7 @@ impl InterpreterCore {
                 true
             };
             if proto_ok {
-                let Some(opt_span) = compiled.find_single_span_at(text, 0, false)? else {
+                let Some(opt_span) = compiled.find_cached_test_span(text)? else {
                     return Ok(None);
                 };
                 return if let Some(span) = opt_span {

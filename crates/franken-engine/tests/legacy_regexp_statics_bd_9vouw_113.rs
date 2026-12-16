@@ -161,6 +161,40 @@ fn legacy_regexp_statics_match_node() {
 }
 
 #[test]
+fn cached_test_preserves_match_context_on_failure_and_recompile() {
+    let output = console_output(
+        r#"var pattern = /id\d+!/;
+pattern.lastIndex = 42;
+var subjects = ["id1!", "日id2!x", "id９!", "iiiiiiiiid3!z", "id45?id67!"];
+var hits = 0;
+for (var round = 0; round < 200; ++round) {
+    if (pattern.test(subjects[round % subjects.length])) ++hits;
+    if (round >= 195) console.log(RegExp.leftContext + "|" + RegExp.lastMatch + "|" + RegExp.rightContext);
+}
+console.log(hits, pattern.lastIndex);
+pattern.compile("[0-9]+1");
+console.log(pattern.test("x3212"), RegExp.lastMatch);
+pattern.compile("id(\\d+)!", "g");
+console.log(pattern.test("xid4!"), pattern.lastIndex, RegExp.$1);
+console.log(pattern.test("xid4!"), pattern.lastIndex, RegExp.$1);"#,
+    )
+    .expect("test through cached, ambiguous and stateful expressions");
+    // Both Node 22.13.1 and 26.15.0 preserve the previous context on a miss.
+    assert_eq!(
+        output,
+        "|id1!|
+日|id2!|x
+日|id2!|x
+iiiiiiii|id3!|z
+id45?|id67!|
+160 42
+true 321
+true 5 4
+false 0 4"
+    );
+}
+
+#[test]
 fn regexp_prototype_compile_matches_node_bd_9vouw_241() {
     let output = console_output(COMPILE_PROGRAM).expect("the program runs");
     for (index, (actual, expected)) in output.lines().zip(COMPILE_NODE_OUTPUT.lines()).enumerate() {

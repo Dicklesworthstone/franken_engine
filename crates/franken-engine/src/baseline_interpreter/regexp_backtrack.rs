@@ -2251,12 +2251,140 @@ impl std::ops::Deref for Wtf8RegexRef<'_> {
     }
 }
 
-/// Handles to a pattern share the two lazy decisions. Neither holds
-/// any subject text or per-match offsets.
+/// A greedy run of one ASCII range with optional literal delimiters. Derive
+/// this from the compiled pattern's translation, not from JS escape spelling.
+/// No alternate search may retain subject text or per-match offsets.
+struct AsciiRun {
+    before: Box<[u8]>,
+    after: Box<[u8]>,
+    low: u8,
+    width: u8,
+    min: usize,
+    max: usize,
+}
+
+impl AsciiRun {
+    fn compile(automaton: &AutomatonRegExp) -> Option<Box<Self>> {
+        use regex_syntax::hir::{Class, HirKind};
+
+        let source = automaton.utf8.as_str();
+        if automaton.cache_limits.is_none()
+            || source.len() > 256
+            || automaton.flags.contains(['i', 'v', 'g', 'y'])
+            || automaton.utf8.captures_len() != 1
+        {
+            return None;
+        }
+        let hir = regex_syntax::ParserBuilder::new()
+            .multi_line(automaton.flags.contains('m'))
+            .dot_matches_new_line(automaton.flags.contains('s'))
+            .build()
+            .parse(source)
+            .ok()?;
+        let parts = match hir.kind() {
+            HirKind::Concat(parts) => parts.as_slice(),
+            _ => std::slice::from_ref(&hir),
+        };
+        let (first, tail) = parts.split_first()?;
+        let (before, parts) = if let HirKind::Literal(lit) = first.kind() {
+            (lit.0.as_ref(), tail)
+        } else {
+            (&[][..], parts)
+        };
+        let (run, rest) = parts.split_first()?;
+        let HirKind::Repetition(rep) = run.kind() else {
+            return None;
+        };
+        let after = match rest {
+            [] => &[][..],
+            [last] => {
+                let HirKind::Literal(lit) = last.kind() else {
+                    return None;
+                };
+                lit.0.as_ref()
+            }
+            _ => return None,
+        };
+        if !rep.greedy
+            || (before.is_empty() && rep.min == 0)
+            || !before.is_ascii()
+            || !after.is_ascii()
+        {
+            return None;
+        }
+        let (low, high) = match rep.sub.kind() {
+            HirKind::Literal(lit) if lit.0.len() == 1 => (lit.0[0], lit.0[0]),
+            HirKind::Class(Class::Unicode(class)) if class.is_ascii() => {
+                let [range] = class.ranges() else { return None };
+                (range.start() as u8, range.end() as u8)
+            }
+            HirKind::Class(Class::Bytes(class)) if class.is_ascii() => {
+                let [range] = class.ranges() else { return None };
+                (range.start(), range.end())
+            }
+            _ => return None,
+        };
+        // If a suffix can start inside the run then a failed greedy match
+        // may succeed by giving a byte back. Leave that to the automaton.
+        if !high.is_ascii()
+            || after
+                .first()
+                .is_some_and(|byte| (low..=high).contains(byte))
+        {
+            return None;
+        }
+        Some(Box::new(Self {
+            before: before.into(),
+            after: after.into(),
+            low,
+            width: high - low,
+            min: rep.min as usize,
+            max: rep.max.map_or(usize::MAX, |n| n as usize),
+        }))
+    }
+
+    #[inline]
+    fn accepts(&self, byte: u8) -> bool {
+        byte.wrapping_sub(self.low) <= self.width
+    }
+
+    /// Outer None asks for a full search. Bound failed starts even for
+    /// overlapping prefixes and long, nearly matching class runs.
+    fn search(&self, text: &str) -> Option<Option<(usize, usize)>> {
+        let bytes = text.as_bytes();
+        let mut start = 0;
+        for _ in 0..8 {
+            let skip = if let Some(first) = self.before.first() {
+                bytes[start..].iter().position(|byte| byte == first)
+            } else {
+                bytes[start..].iter().position(|&byte| self.accepts(byte))
+            };
+            let Some(skip) = skip else { return Some(None) };
+            start += skip;
+            if let Some(rest) = bytes[start..].strip_prefix(self.before.as_ref()) {
+                let limit = rest.len().min(self.max);
+                let mut n = 0;
+                while n < limit && self.accepts(rest[n]) {
+                    n += 1;
+                }
+                if n >= self.min && rest[n..].starts_with(&self.after) {
+                    return Some(Some((
+                        start,
+                        start + self.before.len() + n + self.after.len(),
+                    )));
+                }
+            }
+            start += 1;
+        }
+        None
+    }
+}
+
 #[derive(Default)]
 struct AlternateMatchers {
     wtf8: std::cell::OnceCell<Result<regex::bytes::Regex, Wtf8CompileError>>,
     ascii_exec: std::cell::OnceCell<bool>,
+    test_run: std::cell::OnceCell<Option<Box<AsciiRun>>>,
 }
 
 /// Compiled `regex` automaton with an on-demand WTF-8 byte matcher for
@@ -2443,6 +2571,25 @@ impl CompiledRegExp {
             Self::Automaton(automaton) => Ok(automaton.utf8.is_match(text)),
             Self::Backtracking(regexp) => regexp.is_match(text).map_err(budget_error),
         }
+    }
+
+    /// Invoked only after a RegExp.test cache hit. The ordinary first use,
+    /// lastIndex, capture and encoded-input paths keep their existing search.
+    pub(super) fn find_cached_test_span(
+        &self,
+        text: &str,
+    ) -> Result<Option<Option<(usize, usize)>>, InterpreterError> {
+        if text.len() <= 256
+            && let Self::Automaton(automaton) = self
+            && let Some(run) = automaton
+                .alternate
+                .test_run
+                .get_or_init(|| AsciiRun::compile(automaton))
+            && let Some(span) = run.search(text)
+        {
+            return Ok(Some(span));
+        }
+        self.find_single_span_at(text, 0, false)
     }
 
     /// Fast zero-capture-group match at or after byte offset `start`.
@@ -2744,6 +2891,120 @@ mod tests {
 
     fn unbounded() -> RetentionBudget {
         RetentionBudget::new(u64::MAX)
+    }
+
+    #[test]
+    fn cached_test_span_matches_the_translated_automaton_at_every_start() {
+        let core = InterpreterCore::new(InterpreterConfig::quickjs_defaults(), "test-span");
+        for pattern in [
+            r"item:\d+;",
+            r"\d+",
+            r"[a-b]{1,3}0",
+            r"aa[0-9]*!",
+            r"0b+",
+            r"a[0-9]{2,4}b",
+            r"aa[0-9]+aa",
+            r"[0-9]+!",
+        ] {
+            let compiled = core.compile_regexp_pattern(pattern, "").unwrap();
+            let CompiledRegExp::Automaton(machine) = &compiled else {
+                panic!("unexpected backtracking for {pattern}");
+            };
+            assert!(machine.alternate.test_run.get().is_none());
+            let check = |text: &str| {
+                let expected = machine.utf8.find(text).map(|m| (m.start(), m.end()));
+                assert_eq!(
+                    compiled.find_cached_test_span(text).unwrap(),
+                    Some(expected),
+                    "/{pattern}/ on {text:?}"
+                );
+            };
+            for text in [
+                "",
+                "項item:１２;item:32;🦀",
+                "item:42xitem:81;",
+                "aa1aa2aa",
+                "aaa!",
+                "a12345ba1234b",
+                "00000000000000000!",
+                "a🙂2!",
+                "a\0b1!",
+            ] {
+                check(text);
+            }
+            let run = machine
+                .alternate
+                .test_run
+                .get()
+                .unwrap()
+                .as_ref()
+                .unwrap_or_else(|| panic!("missing projection for {pattern}"));
+            // Exhaust short strings, including overlapping starts and ends.
+            for mut word in 0..5_usize.pow(5) {
+                let mut bytes = [0; 5];
+                for byte in &mut bytes {
+                    *byte = b"ab01!"[word % 5];
+                    word /= 5;
+                }
+                let text = std::str::from_utf8(&bytes).unwrap();
+                let result = run.search(text).expect("short search must finish");
+                assert_eq!(
+                    result,
+                    machine.utf8.find(text).map(|m| (m.start(), m.end())),
+                    "/{pattern}/ on {text:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cached_test_span_bails_out_without_skipping_late_or_ambiguous_matches() {
+        let core = InterpreterCore::new(InterpreterConfig::quickjs_defaults(), "test-fallback");
+        for (pattern, flags, text) in [
+            (r"[0-9]+1", "", "321"),
+            (r"[0-9]+?", "", "421"),
+            (r"[0-9]*", "", ""),
+            (r"\w+", "", "__0"),
+            (r"^ab\d+$", "", "ab12"),
+            (r"ab(\d+)", "", "ab9"),
+            (r"ab\d+", "i", "AB2"),
+            (r"ab\d+", "y", "ab2"),
+            (r"ab\d+", "g", "ab2"),
+            (r"é[0-9]+!", "", "é9!"),
+            (r"[α-ω]+", "u", "βγ"),
+            (r"(a)\1", "", "aa"),
+        ] {
+            let compiled = core.compile_regexp_pattern(pattern, flags).unwrap();
+            assert_eq!(
+                compiled.find_cached_test_span(text).unwrap(),
+                compiled.find_single_span_at(text, 0, false).unwrap()
+            );
+            if let CompiledRegExp::Automaton(machine) = compiled {
+                assert!(
+                    matches!(machine.alternate.test_run.get(), Some(None)),
+                    "/{pattern}/{flags}"
+                );
+            }
+        }
+        let compiled = core.compile_regexp_pattern(r"id[0-9]+!", "u").unwrap();
+        let CompiledRegExp::Automaton(machine) = &compiled else {
+            panic!("expected automaton")
+        };
+        let long = format!("{}id2!", "x".repeat(253));
+        assert_eq!(
+            compiled.find_cached_test_span(&long).unwrap(),
+            Some(Some((253, 257)))
+        );
+        assert!(machine.alternate.test_run.get().is_none());
+        let late = "iiiiiiiiid2!";
+        assert_eq!(
+            compiled.find_cached_test_span(late).unwrap(),
+            Some(Some((8, 12)))
+        );
+        let run = machine.alternate.test_run.get().unwrap().as_ref().unwrap();
+        assert!(run.search(late).is_none());
+        assert_eq!(run.search("日id30!"), Some(Some((3, 8))));
+        assert_eq!(run.search("id９!"), Some(None));
     }
 
     /// exec at 0 as (match index in UTF-16 units, captured strings).

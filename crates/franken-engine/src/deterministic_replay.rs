@@ -214,6 +214,39 @@ impl std::fmt::Display for WitnessMode {
     }
 }
 
+/// Recording policies that retain the payload of every deterministic event.
+/// Prepared execution and matched measurements only accept this subset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FullWitnessMode {
+    #[default]
+    Canonical,
+    ComposableV1,
+}
+
+impl From<FullWitnessMode> for WitnessMode {
+    fn from(mode: FullWitnessMode) -> Self {
+        match mode {
+            FullWitnessMode::Canonical => Self::CanonicalPropertyResolution,
+            FullWitnessMode::ComposableV1 => Self::ComposableV1,
+        }
+    }
+}
+
+impl TryFrom<WitnessMode> for FullWitnessMode {
+    type Error = &'static str;
+
+    fn try_from(mode: WitnessMode) -> Result<Self, Self::Error> {
+        match mode {
+            WitnessMode::CanonicalPropertyResolution => Ok(Self::Canonical),
+            WitnessMode::ComposableV1 => Ok(Self::ComposableV1),
+            WitnessMode::BoundaryOnly | WitnessMode::CompactDiagnosticTuple => {
+                Err("a full witness requires canonical or composable-v1")
+            }
+        }
+    }
+}
+
 /// Constant-size witness over high-frequency decisions that are a pure
 /// function of the program and engine configuration (property resolution,
 /// array length-cache hits).

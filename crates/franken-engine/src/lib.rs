@@ -1810,6 +1810,15 @@ impl EvalOutcome {
     }
 }
 
+/// A prepared execution and its ordered deterministic event digest. The mode
+/// is required when the caller stores, replays or compares the digest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WitnessedEvalOutcome {
+    pub outcome: EvalOutcome,
+    pub witness_mode: deterministic_replay::FullWitnessMode,
+    pub deterministic_witness: deterministic_replay::DeterministicEventWitness,
+}
+
 #[allow(clippy::result_large_err)]
 pub trait JsEngine {
     fn kind(&self) -> EngineKind;
@@ -1867,8 +1876,8 @@ impl QuickJsInspiredNativeEngine {
         &mut self,
         prepared: &PreparedHybridEval,
         budgets: EngineEvalBudgets,
-    ) -> EvalResult<EvalOutcome> {
-        eval_prepared_with_lane(prepared, LaneChoice::QuickJs, budgets)
+    ) -> EvalResult<WitnessedEvalOutcome> {
+        eval_prepared_with_lane_and_witness(prepared, LaneChoice::QuickJs, budgets)
     }
 
     #[allow(clippy::result_large_err)]
@@ -1910,8 +1919,8 @@ impl V8InspiredNativeEngine {
         &mut self,
         prepared: &PreparedHybridEval,
         budgets: EngineEvalBudgets,
-    ) -> EvalResult<EvalOutcome> {
-        eval_prepared_with_lane(prepared, LaneChoice::V8, budgets)
+    ) -> EvalResult<WitnessedEvalOutcome> {
+        eval_prepared_with_lane_and_witness(prepared, LaneChoice::V8, budgets)
     }
 
     #[allow(clippy::result_large_err)]
@@ -1959,6 +1968,7 @@ struct EngineEvalBudgets {
     instruction_budget: Option<u64>,
     memory_budget: Option<EngineMemoryBudget>,
     node_builtins: runtime_config::NodeBuiltinTarget,
+    witness_mode: deterministic_replay::FullWitnessMode,
 }
 
 /// Internal prepared-execution dispatch control used by the matched Tier-I
@@ -1979,6 +1989,7 @@ pub(crate) enum PreparedTierDispatchPolicy {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PreparedTierDispatchObservation {
     pub outcome: EvalOutcome,
+    pub deterministic_witness: deterministic_replay::DeterministicEventWitness,
     pub tier_neutral_execution_artifact_sha256: String,
     /// Router/core execution elapsed time. Full artifact encoding and hashing
     /// happen after this interval so evidence collection cannot dilute the
@@ -1991,6 +2002,7 @@ pub struct HybridRouter {
     quickjs_lineage: QuickJsInspiredNativeEngine,
     v8_lineage: V8InspiredNativeEngine,
     node_builtins: runtime_config::NodeBuiltinTarget,
+    witness_mode: deterministic_replay::FullWitnessMode,
 }
 
 impl Default for HybridRouter {
@@ -2008,7 +2020,17 @@ impl HybridRouter {
             quickjs_lineage: QuickJsInspiredNativeEngine,
             v8_lineage: V8InspiredNativeEngine,
             node_builtins,
+            witness_mode: deterministic_replay::FullWitnessMode::Canonical,
         }
+    }
+
+    /// Select how this router folds complete deterministic event payloads.
+    /// This does not change compiled programs, authority or other routers.
+    /// Use [`Self::eval_prepared_with_witness`] to retain the selected
+    /// mode alongside the execution's digest.
+    pub fn with_witness_mode(mut self, mode: deterministic_replay::FullWitnessMode) -> Self {
+        self.witness_mode = mode;
+        self
     }
 
     fn settings(
@@ -2020,6 +2042,7 @@ impl HybridRouter {
             instruction_budget,
             memory_budget,
             node_builtins: self.node_builtins,
+            witness_mode: self.witness_mode,
         }
     }
 
@@ -2150,6 +2173,22 @@ impl HybridRouter {
         self.eval_prepared_routed(prepared, self.settings(instruction_budget, memory_budget))
     }
 
+    /// Execute in a fresh realm with the same budgets and production dispatch
+    /// as [`Self::eval_prepared_with_budgets`], retaining every deterministic
+    /// event in the witness. The digest alone does not authenticate a run.
+    #[allow(clippy::result_large_err)]
+    pub fn eval_prepared_with_witness(
+        &mut self,
+        prepared: &PreparedHybridEval,
+        instruction_budget: Option<u64>,
+        memory_budget: Option<EngineMemoryBudget>,
+    ) -> EvalResult<WitnessedEvalOutcome> {
+        self.eval_prepared_routed_with_witness(
+            prepared,
+            self.settings(instruction_budget, memory_budget),
+        )
+    }
+
     #[allow(clippy::result_large_err)]
     fn eval_routed(&mut self, source: &str, budgets: EngineEvalBudgets) -> EvalResult<EvalOutcome> {
         let prepared = Self::prepare_eval(source)?;
@@ -2162,6 +2201,16 @@ impl HybridRouter {
         prepared: &PreparedHybridEval,
         budgets: EngineEvalBudgets,
     ) -> EvalResult<EvalOutcome> {
+        self.eval_prepared_routed_with_witness(prepared, budgets)
+            .map(|evaluation| evaluation.outcome)
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn eval_prepared_routed_with_witness(
+        &mut self,
+        prepared: &PreparedHybridEval,
+        budgets: EngineEvalBudgets,
+    ) -> EvalResult<WitnessedEvalOutcome> {
         match prepared.route_reason {
             RouteReason::ContainsImportKeyword | RouteReason::ContainsAwaitKeyword => {
                 self.v8_lineage.eval_compiled_with_budget(prepared, budgets)
@@ -2619,23 +2668,29 @@ fn eval_prepared_with_lane(
     lane: LaneChoice,
     budgets: EngineEvalBudgets,
 ) -> EvalResult<EvalOutcome> {
-    eval_prepared_with_lane_and_dispatch_policy(
+    eval_prepared_with_lane_and_witness(prepared, lane, budgets)
+        .map(|evaluation| evaluation.outcome)
+}
+
+#[allow(clippy::result_large_err)]
+fn eval_prepared_with_lane_and_witness(
+    prepared: &PreparedHybridEval,
+    lane: LaneChoice,
+    budgets: EngineEvalBudgets,
+) -> EvalResult<WitnessedEvalOutcome> {
+    let output = execute_prepared_eval(
         prepared,
         lane,
         budgets,
         PreparedTierDispatchPolicy::Production,
-    )
-}
-
-#[allow(clippy::result_large_err)]
-fn eval_prepared_with_lane_and_dispatch_policy(
-    prepared: &PreparedHybridEval,
-    lane: LaneChoice,
-    budgets: EngineEvalBudgets,
-    dispatch_policy: PreparedTierDispatchPolicy,
-) -> EvalResult<EvalOutcome> {
-    let output = execute_prepared_eval(prepared, lane, budgets, dispatch_policy, false, None)?;
-    Ok(eval_outcome_from_native_output(prepared, lane, output))
+        false,
+        None,
+    )?;
+    Ok(WitnessedEvalOutcome {
+        witness_mode: budgets.witness_mode,
+        deterministic_witness: output.deterministic_witness,
+        outcome: eval_outcome_from_native_output(prepared, lane, output),
+    })
 }
 
 #[allow(clippy::result_large_err)]
@@ -2660,6 +2715,7 @@ fn eval_prepared_with_lane_and_dispatch_policy_observation(
     Ok(PreparedTierDispatchObservation {
         tier_neutral_execution_artifact_sha256,
         execution_duration_ns,
+        deterministic_witness: output.deterministic_witness,
         outcome: eval_outcome_from_native_output(prepared, lane, output),
     })
 }
@@ -2694,6 +2750,7 @@ fn engine_kind_for_lane(lane: LaneChoice) -> EngineKind {
 }
 
 struct NativeEvalOutput {
+    deterministic_witness: deterministic_replay::DeterministicEventWitness,
     value: String,
     completion_type: String,
     value_wtf16: Option<Vec<u16>>,
@@ -2910,7 +2967,7 @@ impl HybridRouter {
                 helpers: &sources.setup,
                 cache,
             }),
-            self.node_builtins,
+            self.settings(None, None),
         )?;
         Ok((
             outcome,
@@ -2936,7 +2993,7 @@ fn eval_observed_with_diagnostics(
     lane: Option<LaneChoice>,
     async_completion: Option<AsyncCompletionSink>,
     test262: Option<Test262Scripts<'_>>,
-    node_builtins: runtime_config::NodeBuiltinTarget,
+    budgets: EngineEvalBudgets,
 ) -> Result<EvalOutcome, Box<EvalDiagnostic>> {
     let scope = match lane {
         Some(LaneChoice::QuickJs) => "quickjs",
@@ -3005,10 +3062,7 @@ fn eval_observed_with_diagnostics(
     let output = execute_prepared_eval(
         &prepared,
         lane,
-        EngineEvalBudgets {
-            node_builtins,
-            ..Default::default()
-        },
+        budgets,
         PreparedTierDispatchPolicy::Production,
         false,
         Some(EvalObservation {
@@ -3314,7 +3368,7 @@ fn execute_prepared_eval(
             generated_code_audit,
             exit_code,
         } = &routed.result;
-        let artifact_bytes = serde_json::to_vec(&(
+        let mut artifact_bytes = serde_json::to_vec(&(
             value,
             completion_label,
             instructions_executed,
@@ -3336,6 +3390,16 @@ fn execute_prepared_eval(
                 format!("failed to encode tier-neutral execution artifacts: {error}"),
             )
         })?;
+        // Preserve the original canonical projection byte for byte. Bind
+        // non-default folding even when the program had no property events.
+        if budgets.witness_mode != deterministic_replay::FullWitnessMode::Canonical {
+            artifact_bytes.push(0);
+            artifact_bytes.extend_from_slice(
+                deterministic_replay::WitnessMode::from(budgets.witness_mode)
+                    .as_str()
+                    .as_bytes(),
+            );
+        }
         Some(ContentHash::compute(&artifact_bytes).to_hex())
     } else {
         None
@@ -3349,6 +3413,7 @@ fn execute_prepared_eval(
         _ => None,
     };
     Ok(NativeEvalOutput {
+        deterministic_witness: routed.result.nondeterminism_trace.deterministic_witness,
         value: routed.result.value.to_string(),
         completion_type,
         value_wtf16,
@@ -3469,10 +3534,12 @@ fn eval_lane_router_for_ir3(
 
     let mut quickjs_config = InterpreterConfig::quickjs_defaults();
     quickjs_config.node_builtins = budgets.node_builtins;
+    quickjs_config.witness_mode = budgets.witness_mode.into();
     quickjs_config.granted_capabilities = granted_capabilities.clone();
     quickjs_config.process_shape_read_allowed = true;
     let mut v8_config = InterpreterConfig::v8_defaults();
     v8_config.node_builtins = budgets.node_builtins;
+    v8_config.witness_mode = budgets.witness_mode.into();
     v8_config.granted_capabilities = granted_capabilities;
     v8_config.process_shape_read_allowed = true;
     if let Some(budget) = budgets.instruction_budget {
@@ -3921,6 +3988,113 @@ mod tests {
         assert_eq!(second, one_shot);
         assert_eq!(first.value, "2");
         assert_eq!(first.console_output.len(), 1);
+    }
+
+    #[test]
+    fn prepared_full_witness_is_per_realm_and_exact_across_dispatch_paths() {
+        use deterministic_replay::FullWitnessMode::{Canonical, ComposableV1};
+        for (prefix, engine) in [
+            ("", EngineKind::QuickJsInspiredNative),
+            (
+                "async function f() { await 0; }",
+                EngineKind::V8InspiredNative,
+            ),
+        ] {
+            let source = format!(
+                "{prefix} const p = {{ x: 7 }}; let s = 0; for (let i = 0; i < 8195; i++) s += p.x; s;"
+            );
+            let prepared = HybridRouter::prepare_eval(&source).unwrap();
+            let mut router = HybridRouter::default();
+            let budget = 1_000_000;
+            let original = router
+                .eval_prepared_with_witness(&prepared, Some(budget), None)
+                .unwrap();
+            assert_eq!(original.outcome.engine, engine);
+            assert_eq!(original.outcome.value, "57365");
+            assert_eq!(original.witness_mode, Canonical);
+            assert!(original.deterministic_witness.event_count >= 8195);
+            assert_eq!(
+                router
+                    .eval_with_instruction_budget(&source, budget)
+                    .unwrap(),
+                original.outcome
+            );
+            for mode in [ComposableV1, Canonical, ComposableV1] {
+                let mut selected = HybridRouter::default().with_witness_mode(mode);
+                let fuel = original.outcome.instructions_executed;
+                let failure = selected.eval_prepared_with_witness(&prepared, Some(fuel - 1), None);
+                assert_eq!(failure.unwrap_err().code, EvalErrorCode::RuntimeFault);
+                let result = selected
+                    .eval_prepared_with_witness(&prepared, Some(budget), None)
+                    .unwrap();
+                assert_eq!(result.witness_mode, mode);
+                assert_eq!(result.outcome, original.outcome);
+                assert_eq!(
+                    result.deterministic_witness.event_count,
+                    original.deterministic_witness.event_count
+                );
+                assert_eq!(
+                    result.deterministic_witness.digest == original.deterministic_witness.digest,
+                    mode == Canonical
+                );
+                let control = selected
+                    .eval_prepared_with_budgets_and_dispatch_policy(
+                        &prepared,
+                        budget,
+                        None,
+                        PreparedTierDispatchPolicy::ForceTierR,
+                    )
+                    .unwrap();
+                assert_eq!(control.outcome.instructions_executed, fuel);
+                assert_eq!(control.outcome.value, original.outcome.value);
+                assert_eq!(control.outcome.tier_i_instructions_executed, 0);
+                assert_eq!(control.deterministic_witness, result.deterministic_witness);
+            }
+            assert_eq!(
+                router
+                    .eval_prepared_with_witness(&prepared, Some(budget), None)
+                    .unwrap(),
+                original
+            );
+        }
+    }
+
+    #[test]
+    fn prepared_full_witness_binds_mode_even_without_property_events() {
+        use deterministic_replay::{FullWitnessMode, WitnessMode};
+        for reduced in [
+            WitnessMode::BoundaryOnly,
+            WitnessMode::CompactDiagnosticTuple,
+        ] {
+            assert!(FullWitnessMode::try_from(reduced).is_err());
+            assert!(
+                serde_json::from_value::<FullWitnessMode>(serde_json::to_value(reduced).unwrap())
+                    .is_err()
+            );
+        }
+        let prepared = HybridRouter::prepare_eval("1 + 2;").unwrap();
+        let observe = |mode| {
+            assert_eq!(FullWitnessMode::try_from(WitnessMode::from(mode)), Ok(mode));
+            HybridRouter::default()
+                .with_witness_mode(mode)
+                .eval_prepared_with_budgets_and_dispatch_policy(
+                    &prepared,
+                    1000,
+                    None,
+                    PreparedTierDispatchPolicy::Production,
+                )
+                .unwrap()
+        };
+        let plain = observe(FullWitnessMode::Canonical);
+        let composed = observe(FullWitnessMode::ComposableV1);
+        assert_eq!(plain.outcome.value, "3");
+        assert_eq!(plain.outcome, composed.outcome);
+        assert_eq!(plain.deterministic_witness.event_count, 0);
+        assert_eq!(plain.deterministic_witness, composed.deterministic_witness);
+        assert_ne!(
+            plain.tier_neutral_execution_artifact_sha256,
+            composed.tier_neutral_execution_artifact_sha256
+        );
     }
 
     #[test]

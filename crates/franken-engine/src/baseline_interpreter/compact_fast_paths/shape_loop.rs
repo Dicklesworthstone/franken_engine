@@ -33,12 +33,13 @@
 use crate::checkpoint::CheckpointGuard;
 use crate::deterministic_replay::{DeterministicEventWitness, WitnessMode};
 
+use super::super::integer_loop;
 use super::super::shape_ic::{
     IpIcSlot, ModuleIcTable, PropertyWitnessWords, SHAPE_ID_UNVERIFIED,
     fold_own_index_property_found_mode, fold_witness_words_repeated,
 };
 use super::{
-    CompactLoopQuantum, CompactTier1Program, FastOpcode as Op, FastScalar, InterpreterCore,
+    CompactLoopQuantum, CompactTier1Program, FastOp, FastOpcode as Op, FastScalar, InterpreterCore,
     Ir3Module, JsString, MAX_SAFE_INTEGER, MIN_SAFE_INTEGER, ObjectId, Value, fast_js_int_add,
     fast_js_int_mod, fast_js_int_mul, fast_js_int_sub,
 };
@@ -62,6 +63,8 @@ pub(super) struct Limits<'a> {
 
 pub(super) struct Batch {
     pub iterations: u64,
+    #[cfg(test)]
+    pub reduced: u64,
     pub ticks: u64,
     pub extra_ticks: u64,
     pub writes: u64,
@@ -383,6 +386,75 @@ fn eval_header_cond(
         _ => return None,
     };
     Some(cond == cond_spec.jump_on_true)
+}
+
+/// Project stable slots onto the integer loop proof. A store of the counter
+/// dominates all later reads of that slot, including reads through aliases.
+/// A read before that store would depend on the *previous* trip, so decline.
+/// The last taken trip always runs normally and reconstructs every dirty slot.
+#[inline(never)]
+fn reduce_property_prefix(
+    registers: &[Value],
+    ops: &[FastOp],
+    steps: &[Step],
+    slots: &[i32; MAX_PROP_SLOTS],
+    dirty: u16,
+    cap: u64,
+    scratch: &mut [i64; SLOTS],
+) -> Option<u64> {
+    let [body @ .., compare, branch] = ops else {
+        return None;
+    };
+    if body.len() != steps.len() || !(64..=4096).contains(&cap) {
+        return None;
+    }
+    let update = body.last()?;
+    if dirty != 0 {
+        // Every skipped store has to fit in the original SMI representation.
+        // The induction proof below also rejects any earlier counter change.
+        let stride = match update.opcode {
+            Op::Inc => 1,
+            Op::Dec => -1,
+            _ => return None,
+        };
+        let first = *scratch.get(usize::from(update.dst))?;
+        i32::try_from(first).ok()?;
+        i32::try_from(first + stride * (i64::try_from(cap).ok()? - 1)).ok()?;
+    }
+    let mut trace = [FastOp::BASELINE; MAX_STEPS];
+    let mut len = 0;
+    let mut stored = 0_u16;
+    for (&op, &step) in body.iter().zip(steps) {
+        let projected = match step {
+            Step::GetProp { dst, prop_idx } if dirty & (1 << prop_idx) == 0 => {
+                let value = i64::from(*slots.get(usize::from(prop_idx))?);
+                FastOp::new(Op::LoadInt, 0, u16::from(dst), 0, 0, value as u64)
+            }
+            Step::GetProp { dst, prop_idx } if stored & (1 << prop_idx) != 0 => {
+                FastOp::new(Op::Move, 0, u16::from(dst), update.dst, 0, 0)
+            }
+            Step::SetProp { prop_idx, val_reg } if u16::from(val_reg) == update.dst => {
+                stored |= 1 << prop_idx;
+                continue;
+            }
+            Step::GetProp { .. } | Step::SetProp { .. } | Step::GetDenseSmi { .. } => return None,
+            _ => op,
+        };
+        *trace.get_mut(len)? = projected;
+        len += 1;
+    }
+    let lo = usize::try_from(branch.payload).ok()?;
+    integer_loop::reduce_inlined_prefix(
+        registers,
+        trace.get(..len)?,
+        [*compare, *branch],
+        integer_loop::Entry {
+            body: lo,
+            header: lo.checked_add(body.len())?,
+        },
+        cap,
+        scratch,
+    )
 }
 
 #[inline]
@@ -1167,6 +1239,20 @@ pub(super) fn attempt(
     let init_regs = regs;
     let init_slots = prop_slots;
     let active_steps = &steps[..step_len];
+    let reduced = if cap >= 64 && prop_len != 0 && !has_header_prop && arr_len == 0 {
+        reduce_property_prefix(
+            registers,
+            &ops[lo..scc_end],
+            active_steps,
+            &prop_slots,
+            prop_dirty_mask,
+            cap,
+            &mut regs,
+        )
+        .unwrap_or(0)
+    } else {
+        0
+    };
     let use_witnessed_chunk = arr_len > 0 && limits.witness_mode != WitnessMode::BoundaryOnly;
     let witness_plan = WitnessPlan {
         mode: limits.witness_mode,
@@ -1187,6 +1273,9 @@ pub(super) fn attempt(
             interval
         };
         let wanted = chunk_limit.min(cap - iterations);
+        // Count the proven prefix at the same poll boundaries. Its reads
+        // remain part of the ordered witness and its writes still cost ticks.
+        let skipped = wanted.min(reduced.saturating_sub(iterations));
         let (completed, exit) = if use_witnessed_chunk {
             run_chunk_witnessed(
                 active_steps,
@@ -1203,7 +1292,7 @@ pub(super) fn attempt(
                 &mut regs,
                 &mut prop_slots,
                 &arr_slices,
-                wanted,
+                wanted - skipped,
                 cond_spec,
             )
         };
@@ -1213,7 +1302,7 @@ pub(super) fn attempt(
         {
             return AttemptOutcome::CancelPending;
         }
-        iterations += completed;
+        iterations += skipped + completed;
         match exit {
             ChunkExit::Completed => {}
             ChunkExit::LoopConditionFalse => {
@@ -1306,6 +1395,8 @@ pub(super) fn attempt(
 
     AttemptOutcome::Ran(Batch {
         iterations,
+        #[cfg(test)]
+        reduced,
         ticks: iterations.saturating_mul(ticks_per_trip),
         extra_ticks: iterations.saturating_mul(extra_ticks_per_trip),
         writes: iterations.saturating_mul(writes_per_trip),

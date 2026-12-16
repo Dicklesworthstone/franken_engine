@@ -13559,9 +13559,6 @@ mod tests {
 
     #[test]
     fn fast_function_own_reads_batch_both_header_and_body() {
-        use super::{InterpreterError, ModuleIcKey, WitnessMode, shape_loop};
-        use crate::checkpoint::{CancellationToken, CheckpointGuard, DensityConfig, LoopSite};
-
         for src in [
             "const f=function(){}; f.cost=7; f.limit=300; let sum=0;
              for(let i=0;i<f.limit;i++) sum += f.cost; sum;",
@@ -13569,87 +13566,149 @@ mod tests {
              for(let i=0;i<300;i++) sum += f[key]; sum;",
         ] {
             assert_fast_matches_tier_r(src, Value::Int(2100), 100_000);
-            let module = lower_script(src);
-            let program = CompactTier1Program::compile(&module).unwrap();
-            for mode in [
-                WitnessMode::CanonicalPropertyResolution,
-                WitnessMode::CompactDiagnosticTuple,
-                WitnessMode::BoundaryOnly,
-            ] {
-                let mut fast = at_read_loop_header(&module, &program, mode);
-                let mut slow = at_read_loop_header(&module, &program, mode);
-                let header = fast.ip;
-                let quantum = program.fast_loop_quantum_at(header).unwrap();
-                let cost = u64::from(quantum.max_iter_cost);
-                // Run one real trip to populate the property caches. Then
-                // require the batch itself, so scalar fallback cannot pass.
-                fast.config.instruction_budget = fast.instructions_executed + cost;
-                assert!(
-                    fast.execute_hoisted_fast_tarjan_quantum(&module, &program, quantum, &mut None)
-                );
-                assert_eq!(fast.ip, header);
-                let cache = fast
-                    .ic_store
-                    .take_or_create(ModuleIcKey::for_module(&module, mode));
-                let witness = fast.nondeterminism_trace.deterministic_witness;
-                let attempt = |core: &mut InterpreterCore, checkpoint: Option<&CheckpointGuard>| {
-                    shape_loop::attempt(
-                        core,
-                        &module,
-                        &program,
-                        &cache,
-                        quantum,
-                        witness,
-                        shape_loop::Limits {
-                            iterations: 37,
-                            checkpoint,
-                            ticks: 10_000,
-                            max_iter_cost: cost,
-                            ticks_until_checkpoint: 64,
-                            current_backedges: 0,
-                            witness_mode: mode,
-                        },
-                    )
-                };
-                let token = CancellationToken::new();
-                let guard = CheckpointGuard::new(
-                    LoopSite::BytecodeDispatch,
-                    "read-loop",
-                    "read-loop",
-                    DensityConfig {
-                        max_iterations: 64,
-                        max_total_iterations: 10_000,
+            assert_property_batch(src, 37, 0, 0);
+        }
+    }
+
+    #[test]
+    fn shape_loop_reduces_only_invariant_or_forwarded_reads() {
+        for (src, answer, reduced, stores) in [
+            (
+                "const f=x=>x; f.cost=7; let sum=0, key='cost';
+                 for(let i=0;i<300;i++) sum += f[key]; sum;",
+                2100,
+                112,
+                0,
+            ),
+            (
+                "const o={x:7,y:0}, alias=o; let sum=0;
+                 for(let i=0;i<300;++i){o.y=i; sum+=alias.y+o.x;} sum+o.y;",
+                47249,
+                112,
+                1,
+            ),
+            (
+                "const o={y:0}; let s=0;
+                 for(let i=300;i>0;--i){o.y=i; s+=o.y;} s+o.y;",
+                45151,
+                112,
+                1,
+            ),
+            (
+                "const o={y:0}; let s=0;
+                 for(let i=0;i<300;++i){s+=o.y; o.y=i;} s+o.y;",
+                44850,
+                0,
+                1,
+            ),
+            (
+                "const o={y:0}; let s=0;
+                 for(let i=0;i<300;++i){o.y=i+1; s+=o.y;} s+o.y;",
+                45450,
+                0,
+                1,
+            ),
+        ] {
+            assert_fast_matches_tier_r(src, Value::Int(answer), 100_000);
+            assert_property_batch(src, 113, reduced, stores);
+        }
+    }
+
+    fn assert_property_batch(src: &str, trips: u64, reduced: u64, stores: u64) {
+        use super::{InterpreterError, ModuleIcKey, WitnessMode, shape_loop};
+        use crate::checkpoint::{CancellationToken, CheckpointGuard, DensityConfig, LoopSite};
+
+        let module = lower_script(src);
+        let program = CompactTier1Program::compile(&module).unwrap();
+        for mode in [
+            WitnessMode::CanonicalPropertyResolution,
+            WitnessMode::CompactDiagnosticTuple,
+            WitnessMode::BoundaryOnly,
+        ] {
+            let mut fast = at_read_loop_header(&module, &program, mode);
+            let mut slow = at_read_loop_header(&module, &program, mode);
+            let header = fast.ip;
+            let quantum = program.fast_loop_quantum_at(header).unwrap();
+            let cost = u64::from(quantum.max_iter_cost);
+            // Run one real trip to populate the property caches. Then
+            // require the batch itself, so scalar fallback cannot pass.
+            fast.config.instruction_budget = fast.instructions_executed + cost;
+            assert!(
+                fast.execute_hoisted_fast_tarjan_quantum(&module, &program, quantum, &mut None)
+            );
+            assert_eq!(fast.ip, header);
+            let cache = fast
+                .ic_store
+                .take_or_create(ModuleIcKey::for_module(&module, mode));
+            let witness = fast.nondeterminism_trace.deterministic_witness;
+            let attempt = |core: &mut InterpreterCore, checkpoint: Option<&CheckpointGuard>| {
+                shape_loop::attempt(
+                    core,
+                    &module,
+                    &program,
+                    &cache,
+                    quantum,
+                    witness,
+                    shape_loop::Limits {
+                        iterations: trips,
+                        checkpoint,
+                        ticks: 10_000,
+                        max_iter_cost: cost,
+                        ticks_until_checkpoint: 64,
+                        current_backedges: 0,
+                        witness_mode: mode,
                     },
-                    token.clone(),
-                );
-                fast.config.checkpoint_density = 64;
-                let initial = fast.registers.value.clone();
-                token.cancel();
-                token.reset();
-                assert!(matches!(
-                    attempt(&mut fast, Some(&guard)),
-                    shape_loop::AttemptOutcome::CancelPending
-                ));
-                assert_eq!(fast.registers.value, initial);
-                assert_eq!(fast.nondeterminism_trace.deterministic_witness, witness);
-                let shape_loop::AttemptOutcome::Ran(batch) = attempt(&mut fast, None) else {
-                    panic!("function slots did not batch: {src} {mode:?}");
-                };
-                assert_eq!(batch.iterations, 37);
-                assert_eq!(batch.ticks, 37 * cost);
-                assert!(batch.written_oids().is_empty());
-                slow.config.instruction_budget = fast.instructions_executed + batch.ticks;
-                assert!(matches!(
-                    slow.run_loop_labeled_with_compact_tier1(&module, None),
-                    Err(InterpreterError::BudgetExhausted { .. })
-                ));
-                assert_eq!(slow.ip, header);
-                assert_eq!(fast.registers.value, slow.registers.value);
+                )
+            };
+            let token = CancellationToken::new();
+            let guard = CheckpointGuard::new(
+                LoopSite::BytecodeDispatch,
+                "read-loop",
+                "read-loop",
+                DensityConfig {
+                    max_iterations: 64,
+                    max_total_iterations: 10_000,
+                },
+                token.clone(),
+            );
+            fast.config.checkpoint_density = 64;
+            let initial = fast.registers.value.clone();
+            token.cancel();
+            token.reset();
+            assert!(matches!(
+                attempt(&mut fast, Some(&guard)),
+                shape_loop::AttemptOutcome::CancelPending
+            ));
+            assert_eq!(fast.registers.value, initial);
+            assert_eq!(fast.nondeterminism_trace.deterministic_witness, witness);
+            let shape_loop::AttemptOutcome::Ran(batch) = attempt(&mut fast, None) else {
+                panic!("property slots did not batch: {src} {mode:?}");
+            };
+            assert_eq!(batch.iterations, trips);
+            assert_eq!(batch.reduced, reduced, "{src} {mode:?}");
+            assert_eq!(
+                batch.ticks,
+                trips * (u64::from(quantum.scc_contiguous_len) + 4 * stores)
+            );
+            assert_eq!(batch.written_oids().len() as u64, stores);
+            slow.config.instruction_budget = fast.instructions_executed + batch.ticks;
+            assert!(matches!(
+                slow.run_loop_labeled_with_compact_tier1(&module, None),
+                Err(InterpreterError::BudgetExhausted { .. })
+            ));
+            assert_eq!(slow.ip, header);
+            assert_eq!(fast.registers.value, slow.registers.value);
+            for id in batch.written_oids() {
+                let index = id.0 as usize;
                 assert_eq!(
-                    batch.det_witness,
-                    slow.nondeterminism_trace.deterministic_witness
+                    fast.heap.get(index).unwrap().properties.get_value("y"),
+                    slow.heap.get(index).unwrap().properties.get_value("y")
                 );
             }
+            assert_eq!(
+                batch.det_witness,
+                slow.nondeterminism_trace.deterministic_witness
+            );
         }
     }
 
@@ -20427,6 +20486,27 @@ mod tests {
                         sum += o.a + o.b;
                     }
                     sum + o.a
+                "#,
+            ),
+            (
+                "forwarded_counter_crosses_smi_limit",
+                r#"
+                    const o = {k: 0};
+                    let sum = 0;
+                    for (let i = 2147483548; i < 2147483770; ++i) {
+                        o.k = i;
+                        sum += o.k;
+                    }
+                    sum + o.k
+                "#,
+            ),
+            (
+                "invariant_read_reaches_inexact_sum",
+                r#"
+                    const o = {k: 7};
+                    let sum = 9007199254740000;
+                    for (let i = 0; i < 300; ++i) sum += o.k;
+                    sum
                 "#,
             ),
             (

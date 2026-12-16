@@ -479,6 +479,101 @@ input.destroy();
 }
 
 #[test]
+fn native_stream_prefix_keeps_real_tripwire_samples_in_call_and_allocation_order() {
+    use crate::expected_loss_selector::LossMatrix;
+    use crate::guardplane_adapter::{GuardplaneAdapter, GuardplaneExtensionContext};
+    use crate::runtime_config::{NodeBuiltinTarget, RuntimeConfig};
+    use crate::security_epoch::SecurityEpoch;
+
+    // Shadowing consume with the very same function forces the ordinary
+    // path without changing its call arguments or creating another object.
+    // 768 reads cross two call samples and an allocation sample.
+    for (encoding, chunk) in [
+        ("encoding:'utf8',", "'ab'.repeat(2048)"),
+        ("", "Buffer.from('ab'.repeat(2048))"),
+    ] {
+        let run = |shadow: bool, compact: bool| {
+            let assignment = if shadow {
+                "queue.consume = queue.consume;"
+            } else {
+                ""
+            };
+            let src = format!(
+                "const name='node:stream';
+                 const streams=require(name);
+                 const input=new streams.Readable({{{encoding}read(){{}}}});
+                 input.push({chunk});
+                 input.push(null);
+                 const queue=input._readableState.buffer;
+                 {assignment}
+                 let n=0;
+                 while(n<768){{n+=input.read(1).length;}}
+                 console.log(n, input.readableLength, String(input.read(2)));
+                 input.destroy();"
+            );
+            let module = lower_entry(&src, ParseGoal::Script, true);
+            let plan = CompactTier1Program::compile(&module).unwrap();
+            let mut config = test_quickjs_config();
+            config.commonjs_entry = true;
+            config.node_builtins = NodeBuiltinTarget::Node26;
+            config.instruction_budget = 1_000_000;
+            crate::reserve_eval_register_capacity(
+                &mut config,
+                module
+                    .function_table
+                    .iter()
+                    .map(|f| f.frame_size)
+                    .max()
+                    .unwrap_or(0),
+            )
+            .unwrap();
+            let hook = Arc::new(GuardplaneAdapter::budgeted_tripwires_from_runtime_config(
+                GuardplaneExtensionContext::new("ext:read", Default::default(), Default::default()),
+                LossMatrix::balanced(),
+                &RuntimeConfig::default(),
+                SecurityEpoch::from_raw(1),
+            ));
+            let mut core = InterpreterCore::new(config, "stream-sampling");
+            core.set_hook(hook.clone());
+            let prefixes = || core_streams_and_ifc::READABLE_PREFIXES.with(|n| n.replace(0));
+            prefixes();
+            let execution = core
+                .execute_with_trace_handoff(
+                    &module,
+                    compact.then_some(&plan),
+                    TraceHandoff::RetainInCore,
+                )
+                .unwrap();
+            let hits = prefixes();
+            assert_eq!(execution.console_output[0].message, "768 3328 ab");
+            if shadow {
+                assert_eq!(hits, 0);
+            } else {
+                assert!(hits > 700 && hits < 768, "{chunk}: {hits} native reads");
+            }
+            let stats = hook.tripwire_stats().unwrap();
+            assert!(stats.calls > 2048 && stats.allocations > 1024, "{stats:?}");
+            let observed: Vec<_> = hook
+                .decision_records()
+                .into_iter()
+                .map(|r| (r.operation, r.action))
+                .collect();
+            (execution, hits, stats, observed)
+        };
+        let (fast, hits, stats, observed) = run(false, true);
+        let (reference, other_hits, other_stats, other_observed) = run(false, false);
+        assert_execution_semantics_equal(&fast, &reference);
+        assert_eq!(hits, other_hits);
+        assert_eq!(stats, other_stats);
+        assert_eq!(observed, other_observed);
+        let (ordinary, _, ordinary_stats, ordinary_observed) = run(true, false);
+        assert_eq!(ordinary_stats, stats);
+        assert_eq!(ordinary_observed, observed);
+        assert!(fast.instructions_executed < ordinary.instructions_executed);
+    }
+}
+
+#[test]
 fn native_stream_callbacks_use_their_own_plan_and_match_reference_exits() {
     // A token cancelled before require() can be observed while creating
     // the stream. To test a *hot* exit, also cancel from the first guest

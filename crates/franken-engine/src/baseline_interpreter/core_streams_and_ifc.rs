@@ -82,10 +82,16 @@ impl InterpreterCore {
         consume: &Value,
     ) -> Option<ReadablePrefix> {
         if size <= 0
+            // The ordinary JS path enters consumeReadable, builds the
+            // argument array for Reflect.apply and calls the captured
+            // BufferList.consume. A sampled event must see its real
+            // callee, arguments, allocation kind and instruction pointer.
+            || self.effective_call_depth().saturating_add(2) > self.config.max_call_depth
+            || self.ensure_heap_allocation_allowed().is_err()
             || self.hook.as_ref().is_some_and(|hook| {
                 hook.instruction_hooks_enabled()
-                    || hook.call_hooks_enabled()
-                    || hook.allocation_hooks_enabled()
+                    || (hook.call_hooks_enabled() && hook.neutral_calls_before_sample() < 2)
+                    || (hook.allocation_hooks_enabled() && hook.neutral_allocations_before_sample() == 0)
             })
             || !matches!(consume, Value::Closure(_) | Value::Function(_))
         {
@@ -325,12 +331,27 @@ impl InterpreterCore {
                 "ended",
                 "length",
                 "objectMode",
-                "buffer",
             ],
         )?;
+        // Account at the actual boundaries, including partial exits.
+        // No re-entrant lookup can consume the allowance between them.
+        if let Some(hook) = &self.hook
+            && hook.call_hooks_enabled()
+        {
+            hook.record_unsampled_neutral_calls(1);
+        }
+        self.observe_readable_fields(state, &["buffer"])?;
         self.generic_get(Some(module), buffer, &RuntimePropertyKey::from("consume"))?;
         self.observe_scoped_callback_result()?;
         self.observe_readable_fields(state, &["decoder"])?;
+        if let Some(hook) = &self.hook {
+            if hook.allocation_hooks_enabled() {
+                hook.record_unsampled_neutral_allocations(1);
+            }
+            if hook.call_hooks_enabled() {
+                hook.record_unsampled_neutral_calls(1);
+            }
+        }
         self.observe_readable_fields(buffer, &["chunks"])?;
         let length = RuntimePropertyKey::from("length");
         self.generic_get(Some(module), chunks, &length)?;

@@ -10392,16 +10392,19 @@ impl InterpreterCore {
         }
 
         match cap {
-            "builtin:StreamPreserveChunks" => {
+            "builtin:StreamPreserveChunks" | "builtin:StreamDeferIdleEof" => {
                 if args.count != 0 {
                     return Err(InterpreterError::TypeError {
                         expected: "zero stream target arguments".to_string(),
                         got: format!("{} arguments", args.count),
                     });
                 }
-                Ok(Value::Bool(
-                    self.config.node_builtins.preserve_readable_chunks(),
-                ))
+                let target = self.config.node_builtins;
+                Ok(Value::Bool(if cap == "builtin:StreamPreserveChunks" {
+                    target.preserve_readable_chunks()
+                } else {
+                    target.defer_idle_readable_eof()
+                }))
             }
             "builtin:LiteralMethodReceiver" => {
                 if args.count != 3 {

@@ -11867,9 +11867,9 @@ pub(super) fn hostcall_exception_is_operand_derived(
         // The authenticated EventEmitter constructor reference is a finite
         // engine-owned value with no guest operands or callbacks.
         "builtin:EventEmitterConstructorRef" => inputs.is_empty(),
-        // A private zero-argument query of the recorded execution target.
-        // It returns a boolean and has no access to the guest or host state.
-        "builtin:StreamPreserveChunks" => inputs.is_empty(),
+        // Private zero-argument queries of the recorded execution target.
+        // They return booleans and cannot read guest or host state.
+        "builtin:StreamPreserveChunks" | "builtin:StreamDeferIdleEof" => inputs.is_empty(),
         // Private abort registration checks native slots and callable identity,
         // then allocates a listener record. It never invokes the listener or
         // guest getters/coercions; argument labels still join the result and
@@ -12118,6 +12118,7 @@ fn hostcall_mutation_kind(capability: &str) -> HostcallMutationKind {
                 | "builtin:IsConsoleIntrinsic"
                 | "builtin:LiteralMethodReceiver"
                 | "builtin:StreamPreserveChunks"
+                | "builtin:StreamDeferIdleEof"
                 | "builtin:BufferIsBuffer"
                 | "builtin:ArrayIsArrayFunction"
                 | "builtin:BufferObjectToString"
@@ -14655,6 +14656,7 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                         "builtin:BufferIsBuffer"
                             | "builtin:IsConsoleIntrinsic"
                             | "builtin:StreamPreserveChunks"
+                            | "builtin:StreamDeferIdleEof"
                     )
                 {
                     result_shape = FlowValueShape::Primitive;

@@ -9,6 +9,7 @@
   // NodeBuiltinTarget::preserve_readable_chunks selects exactly Node26.
   // Capture this realm's target once, independently of the installed host.
   const node26Streams = __franken_stream_preserve_chunks();
+  const deferIdleEof = __franken_stream_defer_idle_eof();
   // The intrinsic queues a handler and its arguments. Keep user callbacks
   // as arguments so ordinary JS call semantics apply when the job runs.
   function deliverError(callback, error) { callback(error); }
@@ -969,7 +970,9 @@
     }
     state.ended = true;
     if (state.sync) {
-      emitReadable(stream);
+      // Current Node 24 and 26 wait for demand on an idle stream. An
+      // unconditional notification here races a later listener's own job.
+      if (!deferIdleEof || state.flowing || state.readableListening) emitReadable(stream);
     } else {
       state.needReadable = false;
       state.emittedReadable = true;
@@ -1146,12 +1149,16 @@
       if (state.flowing !== false) stream.resume();
     } else if (event === 'readable') {
       if (!state.endEmitted && !state.readableListening) {
+        const idleEof = deferIdleEof && state.ended && state.sync && !state.emittedReadable;
         state.readableListening = state.needReadable = true;
         state.flowing = false;
         state.emittedReadable = false;
         if (state.length) {
           emitReadable(stream);
         } else if (!state.reading) {
+          // With no buffered value the normal read(0) consumes EOF. Give
+          // the newly attached listener its notification before that read.
+          if (idleEof) emitReadable(stream);
           __franken_stream_next_tick(nReadingNextTick, stream);
         }
       }

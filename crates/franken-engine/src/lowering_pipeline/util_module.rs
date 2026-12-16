@@ -190,6 +190,7 @@ pub(super) fn intrinsic_capability(name: &str) -> Option<&'static str> {
         "%TimersPromisesSetInterval" => Some("builtin:TimersPromisesSetInterval"),
         "%StreamNextTick" => Some("builtin:ProcessNextTick"),
         "%StreamPreserveChunks" => Some("builtin:StreamPreserveChunks"),
+        "%StreamDeferIdleEof" => Some("builtin:StreamDeferIdleEof"),
         "%QuerystringModule" => Some("builtin:QuerystringModule"),
         "%CoreNamespace" => Some("builtin:CoreNamespace"),
         "%CoreFacade" => Some("builtin:CoreFacade"),
@@ -317,7 +318,7 @@ const EVENTS_PLACEHOLDERS: [(&str, &str); 2] = [
 
 // The events and string_decoder modules the stream module builds on (each
 // declared before it), and the process.nextTick queue.
-const STREAM_PLACEHOLDERS: [(&str, &str); 4] = [
+const STREAM_PLACEHOLDERS: [(&str, &str); 5] = [
     ("__franken_stream_events", EVENTS_MODULE_BINDING),
     (
         "__franken_stream_string_decoder",
@@ -325,6 +326,7 @@ const STREAM_PLACEHOLDERS: [(&str, &str); 4] = [
     ),
     ("__franken_stream_next_tick", "%StreamNextTick"),
     ("__franken_stream_preserve_chunks", "%StreamPreserveChunks"),
+    ("__franken_stream_defer_idle_eof", "%StreamDeferIdleEof"),
 ];
 
 // These are canonical private dependencies, not ambient require or host I/O.
@@ -2744,6 +2746,14 @@ mod tests {
         );
         assert_eq!(
             intrinsic_capability("__franken_stream_preserve_chunks"),
+            None
+        );
+        assert_eq!(
+            intrinsic_capability("%StreamDeferIdleEof"),
+            Some("builtin:StreamDeferIdleEof")
+        );
+        assert_eq!(
+            intrinsic_capability("__franken_stream_defer_idle_eof"),
             None
         );
     }

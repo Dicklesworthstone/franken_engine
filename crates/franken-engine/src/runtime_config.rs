@@ -102,6 +102,12 @@ impl NodeBuiltinTarget {
         matches!(self, Self::Node26)
     }
 
+    /// The Node 24.22 and 26.9 lines defer synchronous EOF notifications
+    /// until a non-flowing Readable has a listener. Node 22 queues eagerly.
+    pub(crate) fn defer_idle_readable_eof(self) -> bool {
+        matches!(self, Self::Node24 | Self::Node26)
+    }
+
     pub(crate) fn has_atomics_pause(self) -> bool {
         matches!(self, Self::Node24 | Self::Node26)
     }

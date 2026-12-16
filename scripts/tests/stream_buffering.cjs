@@ -17,11 +17,12 @@ const hostMajor = Number(process.versions.node.split('.')[0]);
 function compileStream(source, filename = defaultSource) {
   const factory = vm.runInThisContext(
     '(function (__franken_stream_events, __franken_stream_string_decoder, ' +
-    '__franken_stream_next_tick, __franken_stream_preserve_chunks, AbortSignal) { return ' +
+    '__franken_stream_next_tick, __franken_stream_preserve_chunks, ' +
+    '__franken_stream_defer_idle_eof, AbortSignal) { return ' +
     source + '; })',
     { filename });
   return (events, decoder, nextTick, signal = globalThis.AbortSignal, major = hostMajor) =>
-    factory(events, decoder, nextTick, () => major >= 26, signal);
+    factory(events, decoder, nextTick, () => major >= 26, () => major >= 24, signal);
 }
 function loadStream(filename = defaultSource) {
   return compileStream(fs.readFileSync(filename, 'utf8'), filename)(
@@ -37,6 +38,26 @@ async function destroyedFlowTrace(stream, initial) {
   events.push(r.readableFlowing, r.isPaused());
   assert.equal(r.resume(), r);
   events.push(r.readableFlowing, r.isPaused());
+  await tick();
+  return events;
+}
+
+async function lateReadableTrace(stream, buffered) {
+  const events = [];
+  const input = new stream.Readable({ read() {} });
+  if (buffered) {
+    input.push("ab");
+    input.push("cd");
+  }
+  input.push(null);
+  process.nextTick(() => events.push("queued"));
+  input.on("readable", () => {
+    events.push("ready");
+    let value;
+    while ((value = input.read()) !== null) events.push(String(value));
+  });
+  input.on("end", () => events.push("end"));
+  input.on("close", () => events.push("close"));
   await tick();
   return events;
 }
@@ -62,6 +83,16 @@ async function checkReadableTargets(filename) {
     assert.deepEqual(r.read(3), Buffer.from('abc'));
     assert.deepEqual(r.read(), Buffer.from('d'));
     r.destroy();
+
+    // Node 24.22 and 26.9 wait for a listener on an idle ended stream.
+    // Byte-read coalescing changes independently on the Node 26 target.
+    const bytes = major === 26 ? ['ab', 'cd'] : ['abcd'];
+    assert.deepEqual(await lateReadableTrace(stream, true), major === 22
+      ? ['ready', ...bytes, 'queued', 'ready', 'end', 'close']
+      : ['queued', 'ready', ...bytes, 'end', 'close']);
+    assert.deepEqual(await lateReadableTrace(stream, false), major === 22
+      ? ['ready', 'queued', 'end', 'close']
+      : ['queued', 'ready', 'end', 'close']);
 
     // Node 26.1 stopped changing flow on destroyed streams. An already
     // scheduled resume still runs in its original position before close.

@@ -250,6 +250,38 @@ pipeline(Readable.from([{route:'coast', boxes:7},{route:'city', boxes:12}]), nor
         broken = source.replace("boxes:12", "boxes:0")
         self.check_output(self.execute("incomplete.cjs", broken, goal="commonjs"), "missing quantity: city")
 
+    def test_readable_after_eof_uses_recorded_node_target(self):
+        source = """const stream = require("node:stream");
+const input = new stream.Readable({ read() {} });
+const events = [];
+input.push("ab");
+input.push("cd");
+input.push(null);
+process.nextTick(() => events.push("queued"));
+input.on("readable", () => {
+  events.push("ready");
+  let value;
+  while ((value = input.read()) !== null) events.push(String(value));
+});
+input.on("end", () => events.push("end"));
+input.on("close", () => console.log(events.join(",")));
+"""
+        for target, expected in (
+            ("node22", "ready,abcd,queued,ready,end"),
+            ("node24", "queued,ready,abcd,end"),
+            ("node26", "queued,ready,ab,cd,end"),
+        ):
+            with self.subTest(target=target):
+                name = target + ".cjs"
+                report = self.execute(name, source, "--node-builtins", target, goal="commonjs")
+                self.check_output(report, expected)
+                self.assertEqual(report["replay_input"]["node_builtins"], target)
+                replay = json.loads(self.invoke("replay", "run", "--mode", "strict", "--trace", name + ".json"))
+                self.assertEqual(replay["replay_kind"], "reexecution")
+                self.assertIs(replay["randomness_transcript_match"], True)
+                self.assertIs(replay["complete"], True)
+                self.assertEqual(replay["divergence_count"], 0)
+
     def test_explanation_links(self):
         run = self.execute("settlement.js", SETTLEMENT, "--explain", "--explain-out", "index.json")
         self.invoke("explain", "index.json", "--emit-bundle", "views")

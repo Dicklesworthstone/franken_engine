@@ -1941,6 +1941,7 @@ struct BinaryComparisons {
     window: CallbackWindow,
     op: FastOp,
     fields: Option<ComparisonFields>,
+    difference_operands: Option<std::cmp::Ordering>,
     ticks: u64,
     remaining: u64,
     completed: u64,
@@ -1949,7 +1950,7 @@ struct BinaryComparisons {
 }
 
 enum ComparisonResult {
-    IntegerDifference([i64; 2]),
+    IntegerDifference(i64, i64),
     Scalar([FastScalar; 2], FastScalar),
 }
 
@@ -2048,10 +2049,13 @@ impl BinaryComparisons {
                 remaining = remaining.min(hook.neutral_calls_before_sample());
             }
         }
+        let difference_operands =
+            (fields.is_none() && op.opcode == FastOpcode::Sub).then(|| op.lhs.cmp(&op.rhs));
         (remaining > 0).then_some(Self {
             window,
             op: *op,
             fields,
+            difference_operands,
             ticks: ticks_per_call,
             remaining,
             completed: 0,
@@ -2062,7 +2066,7 @@ impl BinaryComparisons {
 }
 
 impl SortCallbacks<'_> {
-    #[inline]
+    #[inline(always)]
     fn compare_binary(
         &mut self,
         module: Option<&Ir3Module>,
@@ -2080,24 +2084,36 @@ impl SortCallbacks<'_> {
         {
             return None;
         }
-        let op = pending.op;
         // A private merge observes only the sign. Subtraction is exact for
         // a safe-integer result and even the promoted difference cannot
         // change its sign. Publish the exact JS Number at the next flush.
-        // Admission proved both operand indices are in 0..2, including
-        // reversed operands and comparisons of an argument with itself.
-        if pending.fields.is_none()
-            && op.opcode == FastOpcode::Sub
+        // Admission proved both operands are argument 0 or 1. Select the
+        // order without spilling an array to index it twice on every pair.
+        if let Some(operands) = pending.difference_operands
             && let (Value::Int(x), Value::Int(y)) = (a, b)
         {
-            let pair = [*x, *y];
-            let order = pair[usize::from(op.lhs)].cmp(&pair[usize::from(op.rhs)]);
-            pending.last = ComparisonResult::IntegerDifference(pair);
+            let order = match operands {
+                std::cmp::Ordering::Less => x.cmp(y),
+                std::cmp::Ordering::Greater => y.cmp(x),
+                std::cmp::Ordering::Equal => std::cmp::Ordering::Equal,
+            };
+            pending.last = ComparisonResult::IntegerDifference(*x, *y);
             pending.remaining -= 1;
             pending.completed += 1;
             self.core.instructions_executed += pending.ticks;
             return Some(order);
         }
+        self.compare_scalars(module, a, b)
+    }
+
+    fn compare_scalars(
+        &mut self,
+        module: Option<&Ir3Module>,
+        a: &Value,
+        b: &Value,
+    ) -> Option<std::cmp::Ordering> {
+        let pending = self.pending.as_mut()?;
+        let op = pending.op;
         let args = [FastScalar::from_value(a)?, FastScalar::from_value(b)?];
         let numeric = |v| matches!(v, FastScalar::Int(_) | FastScalar::Float(_));
         let mut witness = self.core.nondeterminism_trace.deterministic_witness;
@@ -2172,7 +2188,8 @@ impl SortCallbacks<'_> {
         }
         let mut locals = [FastScalar::Undefined; CALLBACK_REGISTERS];
         let (args, value) = match run.last {
-            ComparisonResult::IntegerDifference(pair) => {
+            ComparisonResult::IntegerDifference(x, y) => {
+                let pair = [x, y];
                 let value =
                     fast_js_int_sub(pair[usize::from(run.op.lhs)], pair[usize::from(run.op.rhs)]);
                 (pair.map(FastScalar::Int), value)
@@ -16540,7 +16557,9 @@ mod tests {
         use crate::checkpoint::CancellationToken;
         use crate::ifc_artifacts::Label;
 
-        for expression in ["b-a", "a/b", "b*b", "a===b", "a<b", "a+a"] {
+        let floating = ["b-a", "a/b", "b*b", "a===b", "a<b", "a+a"].map(|expr| (expr, false));
+        let integers = ["a-b", "b-a", "a-a", "b-b"].map(|expr| (expr, true));
+        for (expression, integer_rhs) in floating.into_iter().chain(integers) {
             let module = lower_script(&format!(
                 "function cmp(a,b) {{ return {expression}; }} cmp;"
             ));
@@ -16592,8 +16611,14 @@ mod tests {
                             799 => Value::Int(MAX_SAFE_INTEGER),
                             _ => Value::Int(i - 55),
                         };
-                        let right =
-                            Value::Float(Float64::new(if i == 55 { -0.0 } else { i as f64 / 3.0 }));
+                        // Exercise the same admission and sampled exits with
+                        // integer pairs, including a promoted difference and
+                        // ties. Keep the original mixed Number trace too.
+                        let right = if integer_rhs {
+                            Value::Int(if i == 799 { -MAX_SAFE_INTEGER } else { 55 - i })
+                        } else {
+                            Value::Float(Float64::new(if i == 55 { -0.0 } else { i as f64 / 3.0 }))
+                        };
                         let actual = compare(&left, &right);
                         let expected = slow.charge_native_hole_read().and_then(|()| {
                             let order =
@@ -16628,6 +16653,8 @@ mod tests {
     #[test]
     fn public_callback_comparisons_recheck_samples_and_exact_budget_after_misses() {
         assert_comparison_budget_parity("function diff(a,b) { return b - a; } diff;", false);
+        assert_comparison_budget_parity("function diff(a,b) { return a - b; } diff;", false);
+        assert_comparison_budget_parity("function diff(a,b) { return b - b; } diff;", false);
     }
 
     #[test]

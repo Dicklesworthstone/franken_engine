@@ -39,9 +39,9 @@ use super::super::shape_ic::{
     fold_own_index_property_found_mode, fold_witness_words_repeated,
 };
 use super::{
-    CompactLoopQuantum, CompactTier1Program, FastOp, FastOpcode as Op, FastScalar, InterpreterCore,
-    Ir3Module, JsString, MAX_SAFE_INTEGER, MIN_SAFE_INTEGER, ObjectId, Value, fast_js_int_add,
-    fast_js_int_mod, fast_js_int_mul, fast_js_int_sub,
+    BuiltinFunctionKind, CompactLoopQuantum, CompactTier1Program, FastOp, FastOpcode as Op,
+    FastScalar, InterpreterCore, Ir3Module, JsString, MAX_SAFE_INTEGER, MIN_SAFE_INTEGER, ObjectId,
+    Value, fast_js_int_add, fast_js_int_mod, fast_js_int_mul, fast_js_int_sub,
 };
 
 const SLOTS: usize = u64::BITS as usize;
@@ -89,24 +89,92 @@ pub(super) enum AttemptOutcome {
 }
 
 #[derive(Clone, Copy)]
-enum Step {
-    LoadInt { dst: u8, val: i64 },
-    Move { dst: u8, src: u8 },
-    Inc { dst: u8, src: u8 },
-    Dec { dst: u8, src: u8 },
-    Add { dst: u8, lhs: u8, rhs: u8 },
-    Sub { dst: u8, lhs: u8, rhs: u8 },
-    Mul { dst: u8, lhs: u8, rhs: u8 },
-    Mod { dst: u8, lhs: u8, rhs: u8 },
-    BitAnd { dst: u8, lhs: u8, rhs: u8 },
-    BitOr { dst: u8, lhs: u8, rhs: u8 },
-    BitXor { dst: u8, lhs: u8, rhs: u8 },
-    Shl { dst: u8, lhs: u8, rhs: u8 },
-    Shr { dst: u8, lhs: u8, rhs: u8 },
-    Ushr { dst: u8, lhs: u8, rhs: u8 },
-    GetProp { dst: u8, prop_idx: u8 },
-    SetProp { prop_idx: u8, val_reg: u8 },
-    GetDenseSmi { dst: u8, arr_idx: u8, idx_reg: u8 },
+enum Step<'a> {
+    LoadInt {
+        dst: u8,
+        val: i64,
+    },
+    Move {
+        dst: u8,
+        src: u8,
+    },
+    Inc {
+        dst: u8,
+        src: u8,
+    },
+    Dec {
+        dst: u8,
+        src: u8,
+    },
+    Add {
+        dst: u8,
+        lhs: u8,
+        rhs: u8,
+    },
+    Sub {
+        dst: u8,
+        lhs: u8,
+        rhs: u8,
+    },
+    Mul {
+        dst: u8,
+        lhs: u8,
+        rhs: u8,
+    },
+    Mod {
+        dst: u8,
+        lhs: u8,
+        rhs: u8,
+    },
+    BitAnd {
+        dst: u8,
+        lhs: u8,
+        rhs: u8,
+    },
+    BitOr {
+        dst: u8,
+        lhs: u8,
+        rhs: u8,
+    },
+    BitXor {
+        dst: u8,
+        lhs: u8,
+        rhs: u8,
+    },
+    Shl {
+        dst: u8,
+        lhs: u8,
+        rhs: u8,
+    },
+    Shr {
+        dst: u8,
+        lhs: u8,
+        rhs: u8,
+    },
+    Ushr {
+        dst: u8,
+        lhs: u8,
+        rhs: u8,
+    },
+    GetProp {
+        dst: u8,
+        prop_idx: u8,
+    },
+    SetProp {
+        prop_idx: u8,
+        val_reg: u8,
+    },
+    GetDenseSmi {
+        dst: u8,
+        arr_idx: u8,
+        idx_reg: u8,
+    },
+    StringCode {
+        text: &'a JsString,
+        dst: u8,
+        index: u8,
+        point: bool,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -190,15 +258,70 @@ fn bind_read(
     ))
 }
 
+/// A prototype slot can be overwritten without a shape transition. Check
+/// the actual method that would be copied by the ordinary IC hit as well.
+fn stable_string_method(
+    core: &InterpreterCore,
+    cache: &IpIcSlot,
+    key: &JsString,
+    target: &Value,
+) -> bool {
+    let IpIcSlot::StringProtoMethod(method) = cache else {
+        return false;
+    };
+    if method.key != *key || method.proto_id != core.builtin_prototypes.get("String").copied() {
+        return false;
+    }
+    let Value::BuiltinFunction(builtin) = target else {
+        return false;
+    };
+    if builtin.bound_object.is_some()
+        || !matches!(
+            builtin.kind,
+            BuiltinFunctionKind::StringCharCodeAt | BuiltinFunctionKind::StringCodePointAt
+        )
+    {
+        return false;
+    }
+    if let Some(id) = method.proto_id {
+        let Some((shape, obj)) = core.heap.value.get_with_shape(id.0 as usize) else {
+            return false;
+        };
+        if shape == SHAPE_ID_UNVERIFIED || shape != method.proto_shape_id {
+            return false;
+        }
+        if let Some(slot) = method.proto_slot {
+            return obj.properties.get_ordinary_slot(slot) == Some(target);
+        }
+    }
+    method.value == *target
+}
+
+#[derive(Clone, Copy)]
+enum HeaderValue {
+    Slot(u8),
+    StringLength(i64),
+}
+
+impl HeaderValue {
+    #[inline(always)]
+    fn read(self, slots: &[i32; MAX_PROP_SLOTS]) -> i64 {
+        match self {
+            Self::Slot(index) => i64::from(slots[usize::from(index)]),
+            Self::StringLength(length) => length,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct LoopCond {
     op: Op,
     lhs: usize,
     rhs: usize,
     jump_on_true: bool,
-    /// Optional 3-op header shaped-property load `(dst_reg, prop_idx)` executed
+    /// Optional 3-op header property load executed
     /// before the comparison (e.g. `r_len = arr.length; cmp = i < r_len; jump`).
-    header_prop: Option<(u8, u8)>,
+    header_prop: Option<(u8, HeaderValue)>,
 }
 
 struct WitnessPlan<'a> {
@@ -226,7 +349,7 @@ fn integer(scalar: FastScalar) -> Option<i64> {
 
 #[inline(always)]
 fn exec_step(
-    step: Step,
+    step: Step<'_>,
     regs: &mut [i64; SLOTS],
     slots: &mut [i32; MAX_PROP_SLOTS],
     arr_slices: &[&[i32]; MAX_ARR_SLOTS],
@@ -338,6 +461,28 @@ fn exec_step(
             slots[usize::from(prop_idx)] = smi;
             true
         }
+        Step::StringCode {
+            text,
+            dst,
+            index,
+            point,
+        } => {
+            let Ok(i) = usize::try_from(regs[usize::from(index)]) else {
+                return false;
+            };
+            let code = if point {
+                text.code_point_at(i).map(i64::from)
+            } else {
+                text.code_unit_at(i).map(i64::from)
+            };
+            // NaN and undefined require the original instruction and its
+            // downstream coercions. Commit only the preceding complete trips.
+            let Some(code) = code else {
+                return false;
+            };
+            regs[usize::from(dst)] = code;
+            true
+        }
         Step::GetDenseSmi {
             dst,
             arr_idx,
@@ -362,8 +507,8 @@ fn eval_header_cond(
     slots: &[i32; MAX_PROP_SLOTS],
     cond_spec: LoopCond,
 ) -> Option<bool> {
-    let (a, b) = if let Some((dst, pidx)) = cond_spec.header_prop {
-        let v = i64::from(slots[usize::from(pidx)]);
+    let (a, b) = if let Some((dst, value)) = cond_spec.header_prop {
+        let v = value.read(slots);
         let a = if cond_spec.lhs == usize::from(dst) {
             v
         } else {
@@ -396,7 +541,7 @@ fn eval_header_cond(
 fn reduce_property_prefix(
     registers: &[Value],
     ops: &[FastOp],
-    steps: &[Step],
+    steps: &[Step<'_>],
     slots: &[i32; MAX_PROP_SLOTS],
     dirty: u16,
     cap: u64,
@@ -437,7 +582,10 @@ fn reduce_property_prefix(
                 stored |= 1 << prop_idx;
                 continue;
             }
-            Step::GetProp { .. } | Step::SetProp { .. } | Step::GetDenseSmi { .. } => return None,
+            Step::GetProp { .. }
+            | Step::SetProp { .. }
+            | Step::GetDenseSmi { .. }
+            | Step::StringCode { .. } => return None,
             _ => op,
         };
         *trace.get_mut(len)? = projected;
@@ -459,7 +607,7 @@ fn reduce_property_prefix(
 
 #[inline]
 fn run_chunk(
-    steps: &[Step],
+    steps: &[Step<'_>],
     regs: &mut [i64; SLOTS],
     slots: &mut [i32; MAX_PROP_SLOTS],
     arr_slices: &[&[i32]; MAX_ARR_SLOTS],
@@ -475,8 +623,8 @@ fn run_chunk(
         if !continue_loop {
             return (trips, ChunkExit::LoopConditionFalse);
         }
-        if let Some((dst, pidx)) = cond_spec.header_prop {
-            regs[usize::from(dst)] = i64::from(slots[usize::from(pidx)]);
+        if let Some((dst, value)) = cond_spec.header_prop {
+            regs[usize::from(dst)] = value.read(slots);
         }
         for &step in steps {
             if !exec_step(step, regs, slots, arr_slices) {
@@ -490,7 +638,7 @@ fn run_chunk(
 
 #[inline]
 fn run_chunk_witnessed(
-    steps: &[Step],
+    steps: &[Step<'_>],
     regs: &mut [i64; SLOTS],
     slots: &mut [i32; MAX_PROP_SLOTS],
     arr_slices: &[&[i32]; MAX_ARR_SLOTS],
@@ -507,8 +655,8 @@ fn run_chunk_witnessed(
         if !continue_loop {
             return (trips, ChunkExit::LoopConditionFalse);
         }
-        if let Some((dst, pidx)) = cond_spec.header_prop {
-            regs[usize::from(dst)] = i64::from(slots[usize::from(pidx)]);
+        if let Some((dst, value)) = cond_spec.header_prop {
+            regs[usize::from(dst)] = value.read(slots);
             if plan.header_word_len > 0 {
                 fold_witness_words_repeated(witness, &plan.words[..plan.header_word_len], 1, 1);
             }
@@ -559,7 +707,7 @@ fn run_chunk_witnessed(
 #[cold]
 #[inline(never)]
 fn replay_exact(
-    steps: &[Step],
+    steps: &[Step<'_>],
     init_regs: &[i64; SLOTS],
     init_slots: &[i32; MAX_PROP_SLOTS],
     regs: &mut [i64; SLOTS],
@@ -582,8 +730,8 @@ fn replay_exact(
         **target = init_witness;
     }
     for _ in 0..trips {
-        if let Some((dst, pidx)) = cond_spec.header_prop {
-            regs[usize::from(dst)] = i64::from(slots[usize::from(pidx)]);
+        if let Some((dst, value)) = cond_spec.header_prop {
+            regs[usize::from(dst)] = value.read(slots);
             if let Some((_, ref mut witness, plan)) = witness_replay
                 && plan.header_word_len > 0
             {
@@ -734,6 +882,10 @@ pub(super) fn attempt(
     let mut step_len = 0usize;
     let mut written = 0u64;
     let mut invariant_regs = 0u64;
+    // Warm receiver/method copies leave the exact same value in place.
+    // They still advance the seed and the dirty register range.
+    let mut stable_writes = 0u64;
+    let mut string_call = false;
     let mut prop_bindings = [PropSlotBinding {
         oid: ObjectId(0),
         shape_id: 0,
@@ -774,7 +926,7 @@ pub(super) fn attempt(
     };
 
     // Resolve optional 3-op header property read (e.g. `arr.length` in `for (i < arr.length)`).
-    let mut header_prop: Option<(u8, u8)> = None;
+    let mut header_prop = None;
     let mut header_witness_len = 0usize;
     if let Some(hp) = header_prop_op {
         let is_static = hp.opcode == Op::GetPropertyStatic;
@@ -800,35 +952,45 @@ pub(super) fn attempt(
             };
             k
         };
-        let Some(ic_slot) = ic_table.slots.get(header) else {
-            return AttemptOutcome::Ineligible;
-        };
-        if matches!(ic_slot, IpIcSlot::Empty) {
-            return AttemptOutcome::Defer;
+        if let Value::Str(text) = &registers[h_obj_reg] {
+            if expected_key.as_str() != Some("length") {
+                return AttemptOutcome::Ineligible;
+            }
+            header_prop = Some((
+                h_dst as u8,
+                HeaderValue::StringLength(text.utf16_len() as i64),
+            ));
+        } else {
+            let Some(ic_slot) = ic_table.slots.get(header) else {
+                return AttemptOutcome::Ineligible;
+            };
+            if matches!(ic_slot, IpIcSlot::Empty) {
+                return AttemptOutcome::Defer;
+            }
+            let Some((binding, smi)) = bind_read(
+                core,
+                module,
+                &registers[h_obj_reg],
+                expected_key,
+                ic_slot,
+                limits.witness_mode,
+                (&mut witness_words, &mut witness_word_len),
+            ) else {
+                return AttemptOutcome::Ineligible;
+            };
+            let Some(prop_idx) = intern_prop(
+                binding,
+                smi,
+                &mut prop_bindings,
+                &mut prop_slots,
+                &mut prop_len,
+            ) else {
+                return AttemptOutcome::Ineligible;
+            };
+            header_witness_len = witness_word_len;
+            prop_reads_per_iter += 1;
+            header_prop = Some((h_dst as u8, HeaderValue::Slot(prop_idx)));
         }
-        let Some((binding, smi)) = bind_read(
-            core,
-            module,
-            &registers[h_obj_reg],
-            expected_key,
-            ic_slot,
-            limits.witness_mode,
-            (&mut witness_words, &mut witness_word_len),
-        ) else {
-            return AttemptOutcome::Ineligible;
-        };
-        let Some(prop_idx) = intern_prop(
-            binding,
-            smi,
-            &mut prop_bindings,
-            &mut prop_slots,
-            &mut prop_len,
-        ) else {
-            return AttemptOutcome::Ineligible;
-        };
-        header_witness_len = witness_word_len;
-        prop_reads_per_iter += 1;
-        header_prop = Some((h_dst as u8, prop_idx));
     }
 
     let cmp_sources = (1u64 << cmp_lhs) | (1u64 << cmp_rhs);
@@ -865,6 +1027,39 @@ pub(super) fn attempt(
                 step_len += 1;
                 defined |= 1u64 << dst;
                 written |= 1u64 << dst;
+                reg_writes_per_iter += 1;
+            }
+            Op::Move | Op::LoadStr
+                if body.get(offset + 1).is_some_and(|next| {
+                    matches!(next.opcode, Op::GetProperty | Op::GetPropertyStatic)
+                        && next.lhs == op.dst
+                }) && (op.opcode == Op::LoadStr
+                    || matches!(registers.get(usize::from(op.lhs)), Some(Value::Str(_)))) =>
+            {
+                let dst = usize::from(op.dst);
+                let Some(current) = registers.get(dst) else {
+                    return AttemptOutcome::Ineligible;
+                };
+                let source = if op.opcode == Op::LoadStr {
+                    let Some(text) = module.constant_pool.get(op.payload as usize) else {
+                        return AttemptOutcome::Ineligible;
+                    };
+                    text
+                } else {
+                    let src = usize::from(op.lhs);
+                    let Some(Value::Str(text)) = registers.get(src) else {
+                        return AttemptOutcome::Ineligible;
+                    };
+                    invariant_regs |= 1u64 << src;
+                    text
+                };
+                if !matches!(current, Value::Str(text) if text == source
+                    && InterpreterCore::estimate_js_string_bytes(text) == InterpreterCore::estimate_js_string_bytes(source))
+                {
+                    return AttemptOutcome::Defer;
+                }
+                invariant_regs |= 1u64 << dst;
+                stable_writes |= 1u64 << dst;
                 reg_writes_per_iter += 1;
             }
             Op::Move | Op::Inc | Op::Dec => {
@@ -972,6 +1167,45 @@ pub(super) fn attempt(
                 written |= 1u64 << dst;
                 reg_writes_per_iter += 1;
             }
+            Op::CallMethod => {
+                let receiver = usize::from(op.lhs);
+                let callee = usize::from(op.rhs);
+                let dst = usize::from(op.dst);
+                let index = op.payload as u32 as usize;
+                if op.payload >> 32 != 1
+                    || receiver >= frame_limit
+                    || callee >= frame_limit
+                    || dst >= frame_limit
+                    || index >= frame_limit
+                    || defined & (1u64 << index) == 0
+                    || !core.inline_callback_start_probes.is_empty()
+                {
+                    return AttemptOutcome::Ineligible;
+                }
+                let start = base + index;
+                let Some((kind, text, _)) =
+                    core.quantum_string_position(base + callee, base + receiver, start..start + 1)
+                else {
+                    return AttemptOutcome::Ineligible;
+                };
+                let point = match kind {
+                    BuiltinFunctionKind::StringCharCodeAt => false,
+                    BuiltinFunctionKind::StringCodePointAt => true,
+                    _ => return AttemptOutcome::Ineligible,
+                };
+                invariant_regs |= (1u64 << receiver) | (1u64 << callee);
+                string_call = true;
+                steps[step_len] = Step::StringCode {
+                    text,
+                    dst: dst as u8,
+                    index: index as u8,
+                    point,
+                };
+                step_len += 1;
+                defined |= 1u64 << dst;
+                written |= 1u64 << dst;
+                reg_writes_per_iter += 1;
+            }
             Op::GetProperty | Op::GetPropertyStatic => {
                 let is_static = op.opcode == Op::GetPropertyStatic;
                 let dst = usize::from(op.dst);
@@ -1037,6 +1271,47 @@ pub(super) fn attempt(
                     };
                     k
                 };
+                if let Value::Str(text) = &registers[obj_reg] {
+                    if expected_key.as_str() == Some("length") {
+                        steps[step_len] = Step::LoadInt {
+                            dst: dst as u8,
+                            val: text.utf16_len() as i64,
+                        };
+                        step_len += 1;
+                        defined |= 1u64 << dst;
+                        written |= 1u64 << dst;
+                        reg_writes_per_iter += 1;
+                        continue;
+                    }
+                    let Some(ic_slot) = ic_table.slots.get(op_ip) else {
+                        return AttemptOutcome::Ineligible;
+                    };
+                    if matches!(ic_slot, IpIcSlot::Empty) {
+                        return AttemptOutcome::Defer;
+                    }
+                    let IpIcSlot::StringProtoMethod(method) = ic_slot else {
+                        return AttemptOutcome::Ineligible;
+                    };
+                    if !stable_string_method(core, ic_slot, expected_key, &registers[dst]) {
+                        return AttemptOutcome::Ineligible;
+                    }
+                    if let Some(witness) = &method.witness {
+                        if limits.witness_mode != WitnessMode::BoundaryOnly
+                            && !witness.append_mix_words_into(
+                                limits.witness_mode,
+                                &mut witness_words,
+                                &mut witness_word_len,
+                            )
+                        {
+                            return AttemptOutcome::Ineligible;
+                        }
+                        prop_reads_per_iter += 1;
+                    }
+                    invariant_regs |= 1u64 << dst;
+                    stable_writes |= 1u64 << dst;
+                    reg_writes_per_iter += 1;
+                    continue;
+                }
                 let Some(ic_slot) = ic_table.slots.get(op_ip) else {
                     return AttemptOutcome::Ineligible;
                 };
@@ -1164,6 +1439,12 @@ pub(super) fn attempt(
         }
     }
 
+    // A dense read needs interleaved witnesses. A store could change the
+    // prototype. Restrict string method hoisting to read-only batches.
+    if (string_call || stable_writes != 0) && (arr_len != 0 || prop_dirty_mask != 0) {
+        return AttemptOutcome::Ineligible;
+    }
+
     // Never allow `SetProp` to mutate any receiver whose `PackedSmi` elements
     // are read in the same loop (e.g. writing `arr.length` mid-loop).
     if arr_len > 0 && prop_dirty_mask != 0 {
@@ -1239,20 +1520,21 @@ pub(super) fn attempt(
     let init_regs = regs;
     let init_slots = prop_slots;
     let active_steps = &steps[..step_len];
-    let reduced = if cap >= 64 && prop_len != 0 && !has_header_prop && arr_len == 0 {
-        reduce_property_prefix(
-            registers,
-            &ops[lo..scc_end],
-            active_steps,
-            &prop_slots,
-            prop_dirty_mask,
-            cap,
-            &mut regs,
-        )
-        .unwrap_or(0)
-    } else {
-        0
-    };
+    let reduced =
+        if cap >= 64 && prop_len != 0 && !has_header_prop && arr_len == 0 && stable_writes == 0 {
+            reduce_property_prefix(
+                registers,
+                &ops[lo..scc_end],
+                active_steps,
+                &prop_slots,
+                prop_dirty_mask,
+                cap,
+                &mut regs,
+            )
+            .unwrap_or(0)
+        } else {
+            0
+        };
     let use_witnessed_chunk = arr_len > 0 && limits.witness_mode != WitnessMode::BoundaryOnly;
     let witness_plan = WitnessPlan {
         mode: limits.witness_mode,
@@ -1341,7 +1623,7 @@ pub(super) fn attempt(
     }
 
     // Commit written registers once.
-    let mut max_written_rel = 0usize;
+    let mut max_written_rel = SLOTS - stable_writes.leading_zeros() as usize;
     let mut mask = outputs;
     while mask != 0 {
         let i = mask.trailing_zeros() as usize;

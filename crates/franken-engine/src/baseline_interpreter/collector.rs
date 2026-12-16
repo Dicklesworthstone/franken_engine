@@ -5244,13 +5244,7 @@ mod tests {
             let constructor_function = (id % 3 == 1).then_some(id as u32);
             let is_array = id % 3 == 2;
             let shape = 1 + (id % 3) as u32;
-            fast.push_plain_empty_with_cap(
-                prototype,
-                constructor_function,
-                is_array,
-                shape,
-                id % 4,
-            );
+            fast.push_plain_empty(prototype, constructor_function, is_array, shape);
             owned.push(HeapObject {
                 prototype,
                 constructor_function,
@@ -5489,9 +5483,7 @@ mod tests {
         // whose size grew after `heap.get_mut`, keeping `estimated_memory_bytes`
         // synchronized so we prove exact reclamation across both paths.
         let clean_idx = core.heap.len();
-        core.heap
-            .value
-            .push_plain_empty_with_cap(None, None, false, 0, 2);
+        core.heap.value.push_plain_empty(None, None, false, 0);
         let key_arc = std::sync::Arc::new("shared_k".to_string());
         let val = Value::str("payload_clean");
         let clean_prop_bytes = InterpreterCore::estimate_property_entry_bytes(&key_arc, &val);

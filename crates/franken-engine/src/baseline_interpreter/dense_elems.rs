@@ -1682,6 +1682,24 @@ impl Clone for ObjectProperties {
 }
 
 impl ObjectProperties {
+    /// Direct construction after a literal's complete key sequence and
+    /// lossless, self-contained tags have been checked.
+    #[inline]
+    pub(super) fn from_inline_tags(shape: Arc<ShapeDescriptor>, tags: &[TaggedVal]) -> Self {
+        debug_assert_eq!(shape.len(), tags.len());
+        debug_assert!(
+            tags.iter()
+                .all(|tag| !tag.is_hole() && tag.as_side_table().is_none())
+        );
+        Self {
+            ordinary: OrdinaryProps::ShapedInline {
+                shape,
+                slots: ShapeWords::from_slice(tags),
+            },
+            ..Self::new()
+        }
+    }
+
     /// Install a complete sequence of already checked scalar JSON fields
     /// on a new object. As in push_shaped_slot, each inline tag costs
     /// exactly one word and has no reference into an overflow table.

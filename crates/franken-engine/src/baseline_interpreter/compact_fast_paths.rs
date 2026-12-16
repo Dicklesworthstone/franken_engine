@@ -4485,10 +4485,10 @@ impl InterpreterCore {
     }
 
     /// A warm CreateProp chain describes the exact insertion order and
-    /// attributes of a fresh plain literal. A miss at *any* slot must leave
-    /// the first CreateDataProperty as the next ordinary instruction.
+    /// attributes of a fresh plain literal. A miss at *any* slot leaves
+    /// even the allocation to ordinary dispatch.
     #[inline]
-    fn install_cached_literal(
+    fn push_cached_literal(
         &mut self,
         receiver: ObjectId,
         mut from: u32,
@@ -4500,6 +4500,7 @@ impl InterpreterCore {
         if !(2..=LITERAL_INLINE_LIMIT).contains(&ops.len())
             || caches.len() != ops.len()
             || from == SHAPE_ID_UNVERIFIED
+            || receiver.0 as usize != self.heap.value.len()
         {
             return None;
         }
@@ -4529,6 +4530,9 @@ impl InterpreterCore {
             };
             if op.opcode != FastOpcode::CreateDataProperty
                 || op.dst != dst
+                // NewObject overwrites this register before any field read.
+                || op.lhs == dst
+                || op.rhs == dst
                 || *from_shape_id != from
                 || *to_slot != index
                 || shape.key_at(index) != Some(key.as_str())
@@ -4547,17 +4551,10 @@ impl InterpreterCore {
             )?;
             from = *to_shape_id;
         }
-        let shape = Arc::clone(shape);
         self.heap
             .value
-            .extend_plain_shape(
-                receiver.0 as usize,
-                &tags[..ops.len()],
-                ops.len() - 1,
-                shape.id,
-                |properties, slots| properties.init_shaped_inline(shape, slots),
-            )
-            .ok()
+            .push_plain_literal(Arc::clone(shape), &tags[..ops.len()]);
+        Some(std::mem::size_of_val(&tags[..ops.len()]) as u64)
     }
 
     /// Hoisted Tarjan SCC fast loop quantum executor.
@@ -7467,14 +7464,53 @@ impl InterpreterCore {
                         break;
                     }
                     let empty_shape_id = self.shape_table.empty_plain_shape_id();
-                    self.heap.value.push_plain_empty_with_cap(
-                        None,
-                        None,
-                        false,
-                        empty_shape_id,
-                        op.payload as usize,
-                    );
-                    est_mem = next_mem;
+                    // This is the only point where the receiver is known
+                    // fresh. Keep an individual allocation on every miss,
+                    // including a checkpoint or a budget inside the fields.
+                    let count = op.payload as usize;
+                    let start = ip + 1;
+                    let end = start.saturating_add(count);
+                    let bytes = op
+                        .payload
+                        .saturating_mul(std::mem::size_of::<TaggedVal>() as u64);
+                    if count >= 2
+                        && !linear
+                        && fast_frames.is_empty()
+                        && exec_ticks.saturating_add(1 + op.payload)
+                            <= budget_limit.min(next_checkpoint_tick)
+                        && next_mem.saturating_add(bytes) <= max_base_mem
+                        && (!gc_safe_at_depth
+                            || (self.heap.value.live_len() + 1 < gc_trigger_objects
+                                && next_mem.saturating_add(bytes) < gc_trigger_bytes))
+                        && !(start..end).contains(&header_ip)
+                        && fast_sccs
+                            .get(start..end)
+                            .is_some_and(|ids| ids.iter().all(|&id| id == header_scc_id))
+                        && let Some(ops) = fast_ops.get(start..end)
+                        && let Some(caches) = ic_table.slots.get(start..end)
+                        && let Some(added) = self.push_cached_literal(
+                            ObjectId(id_u32),
+                            empty_shape_id,
+                            op.dst,
+                            base..base + frame_limit,
+                            ops,
+                            caches,
+                        )
+                    {
+                        debug_assert_eq!(added, bytes);
+                        est_mem = next_mem.saturating_add(added);
+                        note_remembered!(ObjectId(id_u32));
+                        // One label join and one heap write per property.
+                        total_writes += 2 * op.payload;
+                        exec_ticks += op.payload;
+                        ip = end;
+                    } else {
+                        self.heap
+                            .value
+                            .push_plain_empty(None, None, false, empty_shape_id);
+                        est_mem = next_mem;
+                        ip = start;
+                    }
                     if allocation_hooks_enabled {
                         if unsampled_allocs_remaining != u64::MAX {
                             unsampled_allocs_remaining -= 1;
@@ -7485,47 +7521,6 @@ impl InterpreterCore {
                     total_writes += 1;
                     write_object_reg!(dst, ObjectId(id_u32));
                     exec_ticks += 1;
-                    ip += 1;
-                    // This is the only point where the receiver is known
-                    // fresh. No user calls, branches, hooks or witnesses can
-                    // intervene between these public data definitions.
-                    let count = op.payload as usize;
-                    let end = ip.saturating_add(count);
-                    let bytes = op
-                        .payload
-                        .saturating_mul(std::mem::size_of::<TaggedVal>() as u64);
-                    if count >= 2
-                        && !linear
-                        && fast_frames.is_empty()
-                        && exec_ticks.saturating_add(op.payload)
-                            <= budget_limit.min(next_checkpoint_tick)
-                        && est_mem.saturating_add(bytes) <= max_base_mem
-                        && (!gc_safe_at_depth
-                            || (self.heap.value.live_len() < gc_trigger_objects
-                                && est_mem.saturating_add(bytes) < gc_trigger_bytes))
-                        && !(ip..end).contains(&header_ip)
-                        && fast_sccs
-                            .get(ip..end)
-                            .is_some_and(|ids| ids.iter().all(|&id| id == header_scc_id))
-                        && let Some(ops) = fast_ops.get(ip..end)
-                        && let Some(caches) = ic_table.slots.get(ip..end)
-                        && let Some(added) = self.install_cached_literal(
-                            ObjectId(id_u32),
-                            empty_shape_id,
-                            op.dst,
-                            base..base + frame_limit,
-                            ops,
-                            caches,
-                        )
-                    {
-                        debug_assert_eq!(added, bytes);
-                        est_mem = est_mem.saturating_add(added);
-                        note_remembered!(ObjectId(id_u32));
-                        // One label join and one heap write per property.
-                        total_writes += 2 * op.payload;
-                        exec_ticks += op.payload;
-                        ip = end;
-                    }
                 }
                 Op::NewArray => {
                     if allocation_hooks_enabled && unsampled_allocs_remaining == 0 {
@@ -18347,16 +18342,15 @@ mod tests {
 
         let mut core = InterpreterCore::new(InterpreterConfig::quickjs_defaults(), "literal");
         let empty = core.shape_table.empty_plain_shape_id();
+        let sentinel = core.heap.value.len();
+        core.heap.value.push_plain_empty(None, None, false, empty);
         let index = core.heap.value.len();
         let oid = ObjectId(u32::try_from(index).unwrap());
-        core.heap
-            .value
-            .push_plain_empty_with_cap(None, None, false, empty, 3);
         let before = core.heap.value.estimated_bytes();
         let mut shape = empty;
         let mut caches = Vec::new();
         let mut ops = Vec::new();
-        core.registers.value = vec![Value::Undefined, Value::Object(oid)];
+        core.registers.value = vec![Value::Undefined, Value::Object(ObjectId(sentinel as u32))];
         for (i, key) in ["x", "y", "z"].into_iter().enumerate() {
             let (to, _, slot) = core
                 .shape_table
@@ -18380,7 +18374,7 @@ mod tests {
                 .extend([Value::str(key), Value::Int(i as i64)]);
         }
         let attempt = |core: &mut InterpreterCore, end, ops: &[FastOp], caches: &[IpIcSlot]| {
-            core.install_cached_literal(oid, empty, 0, 1..end, ops, caches)
+            core.push_cached_literal(oid, empty, 0, 1..end, ops, caches)
         };
         let end = core.registers.value.len();
         for i in 0..ops.len() {
@@ -18391,8 +18385,17 @@ mod tests {
             core.registers.value[key_reg + 1] = Value::str("too long to inline");
             assert_eq!(attempt(&mut core, end, &ops, &caches), None);
             core.registers.value[key_reg + 1] = Value::Int(i as i64);
+            let mut self_ref = ops.clone();
+            self_ref[i].rhs = 0;
+            assert_eq!(attempt(&mut core, end, &self_ref, &caches), None);
+            self_ref[i] = ops[i];
+            self_ref[i].lhs = 0;
+            core.registers.value[1] = core.registers.value[key_reg].clone();
+            assert_eq!(attempt(&mut core, end, &self_ref, &caches), None);
+            core.registers.value[1] = Value::Object(ObjectId(sentinel as u32));
             assert_eq!(core.heap.value.estimated_bytes(), before);
-            let (id, object) = core.heap.value.get_with_shape(index).unwrap();
+            assert_eq!(core.heap.value.len(), index);
+            let (id, object) = core.heap.value.get_with_shape(sentinel).unwrap();
             assert_eq!(id, empty);
             assert!(object.properties.is_plain_empty());
         }
@@ -18407,14 +18410,34 @@ mod tests {
         assert_eq!(attempt(&mut core, end, &ops, &caches), None);
         caches.swap(0, 1);
         let added = std::mem::size_of::<[TaggedVal; 3]>() as u64;
+        assert_eq!(core.heap.value.len(), index);
+        assert_eq!(core.heap.value.estimated_bytes(), before);
         assert_eq!(attempt(&mut core, end, &ops, &caches), Some(added));
         assert_eq!(attempt(&mut core, end, &ops, &caches), None);
-        assert_eq!(core.heap.value.estimated_bytes(), before + added);
+        assert_eq!(core.heap.value.len(), index + 1);
+        assert_eq!(
+            core.heap.value.estimated_bytes(),
+            before + super::MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES + added
+        );
         let (id, object) = core.heap.value.get_with_shape(index).unwrap();
         assert_eq!(id, shape);
         assert_eq!(object.properties.get("x"), Some(&Value::Int(0)));
         assert_eq!(object.properties.get("y"), Some(&Value::Int(1)));
         assert_eq!(object.properties.get("z"), Some(&Value::Int(2)));
+    }
+
+    #[test]
+    fn fast_tarjan_literal_budget_matches_across_the_inline_tag_boundary() {
+        for fields in [
+            "a:i,b:i+1",
+            "a:i,b:i+1,c:'x'",
+            "a:i,b:i+1,c:'x',d:true",
+            "a:i,b:i+1,c:'x',d:true,e:null,f:1.75,g:i+2,h:i",
+        ] {
+            let source =
+                format!("var n=0,i=0;while(i<157){{var o={{{fields}}};n+=o.a+o.b;i++;}}n;");
+            assert_literal_budgets(&source, 157 * 157);
+        }
     }
 
     #[test]

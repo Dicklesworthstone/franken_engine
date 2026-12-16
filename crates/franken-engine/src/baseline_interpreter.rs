@@ -9632,6 +9632,18 @@ impl Clone for HeapSlot {
 }
 
 impl HeapSlot {
+    #[inline(always)]
+    fn plain(object: HeapObject, shape_id: u32, bytes: u64) -> Self {
+        debug_assert_eq!(InterpreterCore::estimate_heap_object_bytes(&object), bytes);
+        Self {
+            object,
+            measured_bytes: Cell::new(bytes),
+            dirty: Cell::new(false),
+            dense_moves_plain: Cell::new(None),
+            shape_id: Cell::new(shape_id),
+        }
+    }
+
     #[inline]
     fn editable_dense_array(&self, len: u32, dense_shape: u32) -> bool {
         let object = &self.object;
@@ -11009,7 +11021,7 @@ impl Heap {
     /// Append a freshly allocated empty plain object or array, bypassing
     /// redundant empty-map measurement (`MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES`)
     /// and stamping an already-verified `shape_id` (`0` = unverified).
-    #[inline]
+    #[inline(never)]
     pub(super) fn push_plain_empty(
         &mut self,
         prototype: Option<ObjectId>,
@@ -11017,36 +11029,30 @@ impl Heap {
         is_array: bool,
         shape_id: u32,
     ) {
-        self.push_plain_empty_with_cap(prototype, constructor_function, is_array, shape_id, 0);
-    }
-
-    #[inline(never)]
-    pub(super) fn push_plain_empty_with_cap(
-        &mut self,
-        prototype: Option<ObjectId>,
-        constructor_function: Option<u32>,
-        is_array: bool,
-        shape_id: u32,
-        ordinary_cap: usize,
-    ) {
         self.push_slot_with(|| {
-            let object = HeapObject::new_plain_empty(
-                ordinary_cap,
+            let object = HeapObject::new_plain(
+                ObjectProperties::new(),
                 prototype,
                 constructor_function,
                 is_array,
             );
-            debug_assert_eq!(
-                InterpreterCore::estimate_heap_object_bytes(&object),
-                MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES
-            );
-            HeapSlot {
-                object,
-                measured_bytes: Cell::new(MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES),
-                dirty: Cell::new(false),
-                dense_moves_plain: Cell::new(None),
-                shape_id: Cell::new(shape_id),
-            }
+            HeapSlot::plain(object, shape_id, MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES)
+        });
+    }
+
+    /// A complete literal has no empty intermediate row to look up,
+    /// invalidate or measure a second time. Occupied tags are one word
+    /// apiece, including a layout that outgrows the inline tag array.
+    fn push_plain_literal(&mut self, shape: Arc<ShapeDescriptor>, tags: &[TaggedVal]) {
+        let bytes = MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES + std::mem::size_of_val(tags) as u64;
+        self.push_slot_with(|| {
+            let id = shape.id;
+            let properties = ObjectProperties::from_inline_tags(shape, tags);
+            HeapSlot::plain(
+                HeapObject::new_plain(properties, None, None, false),
+                id,
+                bytes,
+            )
         });
     }
 
@@ -13079,14 +13085,14 @@ fn validate_heap_symbol_references(
 
 impl HeapObject {
     #[inline(always)]
-    fn new_plain_empty(
-        _ordinary_cap: usize,
+    fn new_plain(
+        properties: ObjectProperties,
         prototype: Option<ObjectId>,
         constructor_function: Option<u32>,
         is_array: bool,
     ) -> Self {
         Self {
-            properties: ObjectProperties::new(),
+            properties,
             prototype,
             constructor_function,
             is_derived_constructor: false,

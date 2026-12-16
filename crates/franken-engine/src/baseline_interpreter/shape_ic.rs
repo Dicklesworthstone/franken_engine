@@ -705,24 +705,26 @@ pub(super) fn fold_witness_words_repeated(
     if words.is_empty() || trips == 0 {
         return;
     }
+    // Keep the unshifted product across iterations. The final xor-shift
+    // is its own inverse, so it can also recover the product at entry.
+    // This lets the next word xor and the shift use the same input.
+    #[inline(always)]
+    fn step(product: u64, word: u64) -> u64 {
+        ((product ^ word) ^ (product >> 32)).wrapping_mul(WITNESS_MULTIPLIER)
+    }
     let (chunks, rem) = words.as_chunks::<8>();
-    let mut digest = witness.digest;
+    let mut product = witness.digest ^ (witness.digest >> 32);
     for _ in 0..trips {
         for chunk in chunks {
-            digest = witness_mix(digest, chunk[0]);
-            digest = witness_mix(digest, chunk[1]);
-            digest = witness_mix(digest, chunk[2]);
-            digest = witness_mix(digest, chunk[3]);
-            digest = witness_mix(digest, chunk[4]);
-            digest = witness_mix(digest, chunk[5]);
-            digest = witness_mix(digest, chunk[6]);
-            digest = witness_mix(digest, chunk[7]);
+            for &word in chunk {
+                product = step(product, word);
+            }
         }
         for &word in rem {
-            digest = witness_mix(digest, word);
+            product = step(product, word);
         }
     }
-    witness.digest = digest;
+    witness.digest = product ^ (product >> 32);
     witness.event_count = witness
         .event_count
         .saturating_add(trips.saturating_mul(events_per_trip));
@@ -1579,6 +1581,35 @@ impl InterpreterCore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_witness_preserves_the_scalar_digest_for_every_tail_and_seed() {
+        let words: [u64; 128] = std::array::from_fn(|i| {
+            (i as u64)
+                .wrapping_mul(WITNESS_MULTIPLIER)
+                .rotate_left(i as u32)
+        });
+        for seed in [0, 1, u64::MAX, 0x7fff_ffff_0000_0000, 0x2135_d7f9_ca6e_ab3c] {
+            for n in 0..=words.len() {
+                for count in [0, 1, 2, 7, 37] {
+                    let mut batch = DeterministicEventWitness {
+                        digest: seed,
+                        event_count: seed,
+                    };
+                    let events = if n == 0 { 0 } else { 3 };
+                    let mut single = batch;
+                    for _ in 0..count {
+                        for &word in &words[..n] {
+                            single.digest = witness_mix(single.digest, word);
+                        }
+                        single.event_count = single.event_count.saturating_add(events);
+                    }
+                    fold_witness_words_repeated(&mut batch, &words[..n], events, count);
+                    assert_eq!(batch, single, "{seed:x} {n} words {count} trips");
+                }
+            }
+        }
+    }
 
     #[test]
     fn property_witness_words_match_canonical_fold_bit_for_bit() {

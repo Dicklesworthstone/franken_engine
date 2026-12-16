@@ -377,26 +377,18 @@ fn write_u32_decimal(buf: &mut [u8], pos: usize, mut value: u32) -> usize {
         buf[pos + 1] = DEC_DIGITS_LUT[pair + 1];
         return pos + 2;
     }
-    let mut tmp = [0u8; 10];
-    let mut cur = 10usize;
-    while value >= 100 {
+    // Write directly into the witness payload. Working from the end
+    // preserves leading zeroes inside pairs without a variable-size copy.
+    let len = value.ilog10() as usize + 1;
+    let (leading, pairs) = buf[pos..pos + len].as_rchunks_mut::<2>();
+    for digits in pairs.iter_mut().rev() {
         let pair = ((value % 100) as usize) * 2;
         value /= 100;
-        cur -= 2;
-        tmp[cur] = DEC_DIGITS_LUT[pair];
-        tmp[cur + 1] = DEC_DIGITS_LUT[pair + 1];
+        *digits = [DEC_DIGITS_LUT[pair], DEC_DIGITS_LUT[pair + 1]];
     }
-    if value < 10 {
-        cur -= 1;
-        tmp[cur] = b'0' + value as u8;
-    } else {
-        let pair = (value as usize) * 2;
-        cur -= 2;
-        tmp[cur] = DEC_DIGITS_LUT[pair];
-        tmp[cur + 1] = DEC_DIGITS_LUT[pair + 1];
+    if let [digit] = leading {
+        *digit = b'0' + value as u8;
     }
-    let len = 10 - cur;
-    buf[pos..pos + len].copy_from_slice(&tmp[cur..]);
     pos + len
 }
 
@@ -2218,6 +2210,31 @@ mod tests {
                 BaselineSymbolProperty::Data(Label::Secret),
             );
         assert!(validate_heap_symbol_references(&symbols, &bad_sym).is_err());
+    }
+
+    #[test]
+    fn decimal_witness_fields_write_only_the_canonical_digits() {
+        let boundaries = (0..=9).flat_map(|exponent| {
+            let power = 10_u32.pow(exponent);
+            [power - 1, power, power + 1, power.saturating_mul(7)]
+        });
+        for value in (0..=10_000)
+            .chain(boundaries)
+            .chain([1_000_020_003, u32::MAX])
+        {
+            let expected = value.to_string();
+            let start = value as usize % 13;
+            let mut payload = [0xab; 24];
+            let end = super::write_u32_decimal(&mut payload, start, value);
+            assert_eq!(end, start + expected.len());
+            assert_eq!(&payload[start..end], expected.as_bytes());
+            assert!(
+                payload[..start]
+                    .iter()
+                    .chain(&payload[end..])
+                    .all(|&b| b == 0xab)
+            );
+        }
     }
 
     #[test]

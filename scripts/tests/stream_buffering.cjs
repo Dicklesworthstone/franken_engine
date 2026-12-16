@@ -196,8 +196,38 @@ function checkDecodedPartialReads(stream) {
     assert.deepEqual(q.all(), []);
   }
 }
+function partialReadTrace(stream, failure) {
+  const input = new stream.Readable({ read() {} });
+  const bytes = Buffer.from('abcde');
+  const order = [];
+  const stop = new Error('partial read');
+  bytes.slice = function (start, end) {
+    order.push([start, end, this === bytes]);
+    if (order.length === failure) throw stop;
+    return Buffer.prototype.slice.call(this, start, end);
+  };
+  input.push(bytes);
+  input.push(null);
+  if (failure) {
+    assert.throws(() => input.read(2), (error) => error === stop);
+    assert.equal(input.readableLength, 5);
+  }
+  const first = input.read(2);
+  first[1] = 90;
+  bytes[3] = 75;
+  const tail = input.read();
+  const result = [order, String(first), String(tail), String(bytes), input.readableLength];
+  input.destroy();
+  return result;
+}
+
 function checkQueue(stream) {
   checkDecodedPartialReads(stream);
+  for (const failure of [0, 1, 2]) {
+    const expected = partialReadTrace(require('node:stream'), failure);
+    assert.deepEqual(expected.slice(1), ['aZ', 'cKe', 'aZcKe', 0]);
+    assert.deepEqual(partialReadTrace(stream, failure), expected);
+  }
   // A reader keeping up with its producer should never grow a ring,
   // allocate a snapshot per read, or retain the last chunk after draining.
   for (const mode of ['object', 'text', 'bytes']) {

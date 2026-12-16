@@ -8268,7 +8268,8 @@ impl InterpreterCore {
     pub(super) fn buffer_prototype_method(key: &str) -> Option<BuiltinFunction> {
         let kind = match key {
             "toString" => BuiltinFunctionKind::BufferToString,
-            "slice" | "subarray" => BuiltinFunctionKind::BufferSharedSlice,
+            "slice" => BuiltinFunctionKind::BufferSharedSlice,
+            "subarray" => BuiltinFunctionKind::BufferSubarray,
             "indexOf" => BuiltinFunctionKind::BufferIndexOf,
             "includes" => BuiltinFunctionKind::BufferIncludes,
             "equals" => BuiltinFunctionKind::BufferEquals,

@@ -18,6 +18,41 @@ fn console_lines(source: &str) -> String {
 }
 
 #[test]
+fn partial_buffer_reads_keep_the_original_head_on_either_slice_error() {
+    let source = r#"
+const stream = require("node:stream");
+const native = Buffer.prototype.slice;
+for (const failure of [0, 1, 2]) {
+    const input = new stream.Readable({read() {}});
+    const bytes = Buffer.from("abcde");
+    const calls = [];
+    let raised = false;
+    bytes.slice = function(start, end) {
+        calls.push(start + ":" + String(end));
+        if (calls.length === failure) throw new Error("stop");
+        return native.call(this, start, end);
+    };
+    input.push(bytes);
+    input.push(null);
+    let first;
+    try { first = input.read(2); } catch (e) { raised = e.message === "stop"; }
+    const left = input.readableLength;
+    if (raised) first = input.read(2);
+    first[1] = 90;
+    bytes[3] = 75;
+    console.log(raised, left, calls.join(","), String(first), String(input.read()), String(bytes));
+    input.destroy();
+}
+"#;
+    assert_eq!(
+        console_lines(source),
+        "false 3 0:2,2:undefined aZ cKe aZcKe\n\
+         true 5 0:2,0:2,2:undefined aZ cKe aZcKe\n\
+         true 5 0:2,2:undefined,0:2,2:undefined aZ cKe aZcKe"
+    );
+}
+
+#[test]
 fn steady_readable_preserves_fifo_prepend_and_eof() {
     assert_eq!(
         console_lines(include_str!("fixtures/stream_buffering/steady_readable.js")),

@@ -4700,8 +4700,14 @@ impl InterpreterCore {
             BuiltinFunctionKind::BufferToString => {
                 self.buffer_to_string(receiver.unwrap_or(Value::Undefined), args)
             }
-            BuiltinFunctionKind::BufferSharedSlice => {
-                self.buffer_shared_slice(module, receiver.unwrap_or(Value::Undefined), args)
+            BuiltinFunctionKind::BufferSharedSlice | BuiltinFunctionKind::BufferSubarray => {
+                self.buffer_shared_slice(
+                    module,
+                    receiver.unwrap_or(Value::Undefined),
+                    receiver_register,
+                    args,
+                    builtin.kind == BuiltinFunctionKind::BufferSharedSlice,
+                )
             }
             BuiltinFunctionKind::BufferIndexOf => {
                 self.buffer_index_of(receiver.unwrap_or(Value::Undefined), args)

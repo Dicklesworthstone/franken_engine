@@ -3950,7 +3950,7 @@ pub enum BuiltinFunctionKind {
     /// backing bytes (bd-ys3f4). Buffer variants are appended at the true enum
     /// tail because the discriminant feeds deterministic register hashing.
     BufferToString,
-    /// Node Buffer `slice`/`subarray`: a shared view retaining Buffer identity.
+    /// Node Buffer `slice` delegates to the receiver's current `subarray`.
     BufferSharedSlice,
     /// `Buffer.prototype.indexOf` byte search.
     BufferIndexOf,
@@ -4584,6 +4584,8 @@ pub enum BuiltinFunctionKind {
     DisposalFulfilled,
     DisposalRejected,
     PromiseTry,
+    /// A shared Buffer view. Append only to preserve existing register hashes.
+    BufferSubarray,
 }
 
 /// Annex B B.2.2.2-14: each String HTML method's tag and attribute name.
@@ -6495,6 +6497,7 @@ impl BuiltinFunction {
             BuiltinFunctionKind::TypedArrayUnsupportedMethod => "unsupportedTypedArrayMethod",
             BuiltinFunctionKind::BufferToString => "toString",
             BuiltinFunctionKind::BufferSharedSlice => "slice",
+            BuiltinFunctionKind::BufferSubarray => "subarray",
             BuiltinFunctionKind::BufferIndexOf => "indexOf",
             BuiltinFunctionKind::BufferIncludes => "includes",
             BuiltinFunctionKind::BufferEquals => "equals",
@@ -7143,7 +7146,9 @@ impl BuiltinFunction {
             | K::Uint8FromHex
             | K::Uint8SetFromBase64
             | K::Uint8SetFromHex => Some(1),
-            K::MapGetOrInsert
+            K::BufferSharedSlice
+            | K::BufferSubarray
+            | K::MapGetOrInsert
             | K::MapGetOrInsertComputed
             | K::WeakMapGetOrInsert
             | K::WeakMapGetOrInsertComputed => Some(2),

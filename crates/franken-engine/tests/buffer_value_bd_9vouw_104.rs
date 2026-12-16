@@ -278,6 +278,146 @@ fn buffer_instances_link_to_buffer_prototype() {
     );
 }
 
+#[test]
+fn buffer_slice_observes_subarray_before_coercion_and_keeps_shared_bytes() {
+    let source = r#"
+const p = Buffer.prototype;
+const b = Buffer.from("abcde");
+const seen = [p.slice.name, p.subarray.name, p.slice === p.subarray,
+              p.slice.length, p.subarray.length];
+const bound = { valueOf() { seen.push("coerced"); return 1; } };
+const receiver = { get subarray() {
+  seen.push("get");
+  return function(start, end) {
+    seen.push(this === receiver, arguments.length, typeof start, typeof end);
+    return 17;
+  };
+}};
+seen.push(p.slice.call(receiver));
+b.subarray = function(left, right) {
+  seen.push(this === b, arguments.length, left === bound, right === undefined);
+  return this;
+};
+seen.push(b.slice(bound, undefined, "extra") === b);
+delete b.subarray;
+const part = b.slice(bound, -1);
+part[0] = 90;
+b[2] = 70;
+seen.push(Buffer.isBuffer(part), String(part), String(b));
+seen.join("|");
+"#;
+    assert_eq!(
+        eval(source),
+        "slice|subarray|false|2|2|get|true|2|undefined|undefined|17|true|2|true|true|true|coerced|true|ZFd|aZFde"
+    );
+}
+
+#[test]
+fn buffer_slice_rechecks_the_prototype_and_propagates_getter_failures() {
+    let source = r#"
+const b = Buffer.from('abc');
+const p = Buffer.prototype;
+const sub = p.subarray;
+const seen = [];
+const bound = { valueOf() { seen.push("coerce"); return 1; } };
+const read = () => b.slice(bound);
+seen.push(String(read()));
+p.subarray = function (a, z) {
+  seen.push(this === b, a === bound, arguments.length, z === undefined);
+  return "custom";
+};
+seen.push(read());
+p.subarray = 1;
+try { read(); } catch (e) { seen.push(e.name); }
+const stop = new Error("getter");
+Object.defineProperty(b, "subarray", { configurable: true, get() { throw stop; } });
+try { read(); } catch (e) { seen.push(e === stop); }
+delete b.subarray;
+p.subarray = sub;
+seen.push(String(read()));
+seen.join("|");
+"#;
+    assert_eq!(
+        eval(source),
+        "coerce|bc|true|true|2|true|custom|TypeError|true|coerce|bc"
+    );
+}
+
+#[test]
+fn buffer_subarray_reads_the_target_length_and_then_the_live_storage() {
+    use frankenengine_engine::runtime_config::NodeBuiltinTarget;
+    let source = r#"
+const bytes = Uint8Array.from([1, 2, 3, 4, 5, 6, 7, 8]);
+const view = new Uint16Array(bytes.buffer, 2, 3);
+const seen = [];
+const sub = Buffer.prototype.subarray;
+const start = { valueOf() { seen.push("s"); return 1; } };
+const end = { valueOf() { seen.push("e"); return -1; } };
+const shared = sub.call(view, 1, 3);
+shared[0] = 44;
+seen.push(Buffer.isBuffer(shared), shared.length, shared.byteOffset, bytes[3]);
+const borrowed = Buffer.prototype.slice.call(bytes, 2, 4);
+seen.push(Buffer.isBuffer(borrowed), borrowed.length, borrowed[1]);
+const receiver = {
+  get length() { seen.push("L"); return 3; },
+  get buffer() { seen.push("B"); return bytes.buffer; },
+  get byteOffset() { seen.push("O"); return 1; }
+};
+try {
+  const part = sub.call(receiver, start, end);
+  seen.push(part.length, part[0], part.byteOffset);
+} catch (e) { seen.push(e.name); }
+for (const k of ["length", "buffer", "byteOffset"]) {
+  Object.defineProperty(view, k, {configurable: true, get() { return receiver[k]; }});
+}
+const part = sub.call(view, start, end);
+seen.push(part.length, part[0], part.byteOffset);
+seen.join("|");
+"#;
+    for (target, expected) in [
+        (
+            NodeBuiltinTarget::Node22,
+            "true|2|3|44|false|2|44|L|s|e|B|O|1|3|2|L|s|e|B|O|1|3|2",
+        ),
+        (
+            NodeBuiltinTarget::Node24,
+            "true|2|3|44|false|2|44|TypeError|s|e|B|O|1|3|2",
+        ),
+        (
+            NodeBuiltinTarget::Node26,
+            "true|2|3|44|false|2|44|TypeError|s|e|B|O|1|3|2",
+        ),
+    ] {
+        let value = HybridRouter::with_node_builtins(target)
+            .eval(source)
+            .unwrap()
+            .value;
+        assert_eq!(value, expected, "{target:?}");
+    }
+}
+
+#[test]
+fn buffer_slices_track_resize_and_recheck_bounds_after_coercion() {
+    let source = r#"
+const a = new ArrayBuffer(8, { maxByteLength: 16 });
+const b = Buffer.from(a, 1, 6);
+const tail = b.slice(2, 5);
+tail[0] = 102; tail[2] = 89;
+const seen = [tail.length, tail[0], tail[2], b[2]];
+a.resize(4);
+seen.push(b.length, tail.length, tail.byteOffset, typeof tail[0]);
+a.resize(8);
+seen.push(b.length, tail.length, tail.byteOffset, tail[0], tail[2]);
+const bound = { valueOf() { a.resize(2); return 1; } };
+try { seen.push(b.subarray(bound, 4).length); } catch (e) { seen.push(e.name); }
+seen.join("|");
+"#;
+    assert_eq!(
+        eval(source),
+        "3|102|89|102|0|0|0|undefined|6|3|3|102|0|RangeError"
+    );
+}
+
 /// Buffer's own methods shadow %TypedArray.prototype%'s, and the inherited ones still work.
 #[test]
 fn buffer_buffer_methods_win() {

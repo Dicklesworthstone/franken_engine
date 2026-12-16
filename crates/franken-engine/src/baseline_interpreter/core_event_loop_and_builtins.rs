@@ -7156,22 +7156,149 @@ impl InterpreterCore {
         &mut self,
         module: &Ir3Module,
         receiver: Value,
+        receiver_register: Option<u32>,
+        args: RegRange,
+        delegate: bool,
+    ) -> Result<Value, InterpreterError> {
+        let end =
+            args.start
+                .checked_add(args.count)
+                .ok_or(InterpreterError::RegisterOutOfBounds {
+                    register: args.start,
+                    max: self.config.max_registers,
+                })?;
+        let saved =
+            self.begin_property_observation(receiver_register.into_iter().chain(args.start..end))?;
+        // Getters and bound conversions can run while the receiver or
+        // backing store exists only in native locals.
+        self.gc_nested_request = None;
+        let result = if delegate {
+            self.buffer_slice(module, receiver, args)
+        } else {
+            self.buffer_subarray(module, receiver, args)
+        };
+        self.finish_property_read_observation(saved, result)
+    }
+
+    /// Buffer.prototype.slice is generic. Resolve the method before
+    /// converting either bound and forward exactly two arguments, even
+    /// when a caller omitted one or both.
+    fn buffer_slice(
+        &mut self,
+        module: &Ir3Module,
+        receiver: Value,
         args: RegRange,
     ) -> Result<Value, InterpreterError> {
-        let (_, view) = self.buffer_receiver_view(receiver, "slice")?;
-        let (start, end) = self.typed_array_method_range(module, args, 0, 1, view.length)?;
-        let length = end.saturating_sub(start);
+        let method = self.get_v(
+            module,
+            &receiver,
+            &RuntimePropertyKey::String(JsString::from("subarray")),
+        )?;
+        self.observe_scoped_callback_result()?;
+        if matches!(&method, Value::BuiltinFunction(f)
+            if f.kind == BuiltinFunctionKind::BufferSubarray && f.bound_object.is_none())
+        {
+            // The live lookup found the intrinsic. It reads only the two
+            // bounds, so it can use the current registers directly.
+            return self.buffer_subarray(module, receiver, args);
+        }
+        if !method.is_callable() {
+            return Err(InterpreterError::TypeError {
+                expected: "callable subarray for Buffer.prototype.slice".to_owned(),
+                got: method.type_name().to_owned(),
+            });
+        }
+        let label = self
+            .join_arg_range_with_object_mutation_label(args)?
+            .join(&self.json_parse_context_label()?);
+        let bounds = [
+            self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined),
+            self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined),
+        ];
+        let (result, observed) = self.invoke_inline_method_call_with_argument_label(
+            Some(module),
+            method,
+            receiver,
+            bounds,
+            Some(label.clone()),
+        )?;
+        self.join_into_pending_hostcall_result_label(Some(label.join(&observed)))?;
+        Ok(result)
+    }
+
+    fn buffer_subarray(
+        &mut self,
+        module: &Ir3Module,
+        receiver: Value,
+        args: RegRange,
+    ) -> Result<Value, InterpreterError> {
+        // Node 22 reads the visible length. The newer targets use the
+        // typed array length getter, which rejects a borrowed plain object
+        // and ignores an own override. Offsets are bytes even on wider views.
+        let len = if self
+            .config
+            .node_builtins
+            .buffer_subarray_uses_typed_length()
+        {
+            let (id, view) = self.typed_array_receiver_view(receiver.clone(), "subarray")?;
+            self.observe_binary_source_object(id)?;
+            view.length
+        } else {
+            let value = self.buffer_from_property(
+                Some(module),
+                &receiver,
+                &RuntimePropertyKey::String(JsString::from("length")),
+            )?;
+            let length = self.object_to_number_primitive(Some(module), value)?;
+            self.observe_scoped_callback_result()?;
+            if matches!(length, Value::Symbol(_) | Value::BigInt(_)) {
+                return Err(InterpreterError::TypeError {
+                    expected: "numeric Buffer length".into(),
+                    got: length.type_name().into(),
+                });
+            }
+            Self::to_length_index(Self::coerce_to_float(&length).unwrap_or(f64::NAN))
+                .min(MAX_SAFE_INTEGER as usize)
+        };
+        let (start, end) = self.typed_array_method_range(module, args, 0, 1, len)?;
+        self.observe_scoped_callback_result()?;
+        // Read both properties after coercion. Either bound can resize or
+        // detach the source, or replace a property with a getter.
+        let backing = self.buffer_from_property(
+            Some(module),
+            &receiver,
+            &RuntimePropertyKey::String(JsString::from("buffer")),
+        )?;
+        let base = self.buffer_from_property(
+            Some(module),
+            &receiver,
+            &RuntimePropertyKey::String(JsString::from("byteOffset")),
+        )?;
+        let base = self.coerce_runtime_primitive_with_hint(Some(module), base, "default")?;
+        self.observe_scoped_callback_result()?;
+        let offset = self.eval_add_values(Some(module), &base, &Value::Int(start as i64))?;
+        let Value::Object(buffer) = backing else {
+            // A missing backing on a borrowed Node 22 receiver constructs
+            // an empty view, just as new Uint8Array(undefined) does.
+            let length =
+                self.typed_array_index_from_value(TypedArrayKind::Uint8, "length", &backing)?;
+            self.checked_typed_array_byte_length(TypedArrayKind::Uint8, length)?;
+            return self
+                .alloc_fresh_buffer_object(length, None, 0)
+                .map(Value::Object);
+        };
         let byte_offset =
-            view.byte_offset
-                .checked_add(start)
-                .ok_or_else(|| InterpreterError::RangeError {
-                    message: "Buffer slice byteOffset overflows host address space".to_string(),
-                })?;
-        Ok(Value::Object(self.alloc_buffer_view_object(
-            view.buffer,
+            self.typed_array_index_from_value(TypedArrayKind::Uint8, "byteOffset", &offset)?;
+        let length = end.saturating_sub(start);
+        let (_, _, _, bounds) = self.typed_array_view_shape_over(
+            TypedArrayKind::Uint8,
+            buffer,
             byte_offset,
-            length,
-        )?))
+            Some(length),
+        )?;
+        let result = self.alloc_buffer_view_object(buffer, byte_offset, length)?;
+        self.register_buffer_view(result, bounds)?;
+        Ok(Value::Object(result))
     }
 
     pub(super) fn buffer_search_needle(

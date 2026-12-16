@@ -102,6 +102,12 @@ impl NodeBuiltinTarget {
         matches!(self, Self::Node26)
     }
 
+    /// Node 24 and 26 use the typed array length getter in Buffer.subarray.
+    /// Node 22 reads the receiver's ordinary length property.
+    pub(crate) fn buffer_subarray_uses_typed_length(self) -> bool {
+        matches!(self, Self::Node24 | Self::Node26)
+    }
+
     /// The Node 24.22 and 26.9 lines defer synchronous EOF notifications
     /// until a non-flowing Readable has a listener. Node 22 queues eagerly.
     pub(crate) fn defer_idle_readable_eof(self) -> bool {

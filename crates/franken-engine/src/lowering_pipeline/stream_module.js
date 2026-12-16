@@ -613,6 +613,9 @@
     const start = this.offset;
     const end = start + n;
     if (end < first.length) {
+      // A Buffer may override slice. Read the prefix before asking for
+      // the suffix so a throw in either call leaves the head available.
+      const piece = first.slice(start, end);
       // Rebase at half length to bound both copying and retained text.
       if (typeof first === 'string' && end * 2 < first.length) {
         this.offset = end;
@@ -621,7 +624,7 @@
         else chunks[this.index] = first.slice(end);
         if (start) this.offset = 0;
       }
-      return first.slice(start, end);
+      return piece;
     }
     if (end === first.length) return this.shift();
     if (start) trimBufferHead(this);

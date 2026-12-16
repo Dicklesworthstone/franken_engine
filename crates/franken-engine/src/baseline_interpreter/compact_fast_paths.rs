@@ -13572,26 +13572,42 @@ mod tests {
 
     #[test]
     fn shape_loop_batches_string_units_points_and_lengths() {
-        for (src, answer) in [
-            ("const t='ABCDE'; let s=17; for(let i=0;i<300;++i) s+=t.charCodeAt(i%5); s;", 20117),
+        for (src, answer, reduced) in [
+            ("const t='ABCDE'; let s=17; for(let i=0;i<300;++i) s+=t.charCodeAt(i%5); s;", 20117, 112),
             (r"const t='A\uD83D\uDE00\uD800', key='codePointAt'; let s=0;
-              for(let i=0;i<300;i++) s+=t[key](i&3); s;", 18052875),
+              for(let i=0;i<300;i++) s+=t[key](i&3); s;", 18052875, 112),
             (r"const t='A\uD83D\uDE00\uD800'.repeat(80); let s=0;
-              for(let i=0;i<t.length;++i) s+=t.charCodeAt(i); s;", 13404000),
+              for(let i=0;i<t.length;++i) s+=t.charCodeAt(i); s;", 13404000, 0),
             ("const t='xy'; String.prototype.tag=42; let s=0;
-              for(let i=0;i<300;i++) s+=t.charCodeAt(i&1); s;", 36150),
+              for(let i=0;i<300;i++) s+=t.charCodeAt(i&1); s;", 36150, 112),
             ("const t='abc', saved=String.prototype.charCodeAt; String.prototype.charCodeAt=saved;
-              let s=0; for(let i=0;i<300;i++) s+=t.charCodeAt(i%3); s;", 29400),
-            ("const t='ab';let s=0;for(let i=0;i<300;i++)s+=t.charCodeAt(i%t.length);s;", 29250),
+              let s=0; for(let i=0;i<300;i++) s+=t.charCodeAt(i%3); s;", 29400, 112),
+            ("const t='ab';let s=0;for(let i=0;i<300;i++)s+=t.charCodeAt(i%t.length);s;", 29250, 112),
+            ("const t='ABCDE'; let s=17; for(let i=301;i>0;--i) s-=t.charCodeAt(i%5); s;", -20149, 112),
+            ("const t='ABCDE'; let s=17; for(let i=0;i<300;++i) s+=t.charCodeAt(i&4); s;", 20109, 0),
+            ("const t='ABCDE'; let s=0; for(let i=0;i<300;++i) s+=t.charCodeAt(i%(s%4+1)); s;", 19701, 0),
         ] {
             assert_fast_matches_tier_r(src, Value::Int(answer), 100_000);
-            assert_property_batch(src, 113, 0, 0);
+            assert_property_batch(src, 113, reduced, 0);
         }
     }
 
     #[test]
     fn shape_loop_string_out_of_range_and_method_changes_match_tier_r() {
+        assert_fast_matches_tier_r(
+            "const t='AB'; let s=9007199254731991; for(let i=0;i<300;++i) s+=t.charCodeAt(i%2); s;",
+            Value::Float(Float64::new(9_007_199_254_751_722.0)),
+            100_000,
+        );
         for (src, answer) in [
+            (
+                "const t='ABCDE'; let s=0; for(let i=0;i<300;++i) s+=t.charCodeAt(i%6); s!==s?1:0;",
+                1,
+            ),
+            (
+                "const t='ABCDE'; let s=0; for(let i=0;i<300;++i) s+=t.charCodeAt(i/2); s!==s?1:0;",
+                1,
+            ),
             (
                 "let s=0; for(let i=0;i<300;i++) s+='abc'.charCodeAt(i%3); s;",
                 29400,

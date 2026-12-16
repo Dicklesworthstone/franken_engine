@@ -119,6 +119,17 @@ struct StringCode<'a> {
     point: bool,
 }
 
+impl StringCode<'_> {
+    #[inline]
+    fn at(self, index: usize) -> Option<i64> {
+        if self.point {
+            self.text.code_point_at(index).map(i64::from)
+        } else {
+            self.text.code_unit_at(index).map(i64::from)
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct PropSlotBinding {
     oid: ObjectId,
@@ -403,26 +414,16 @@ fn exec_step(
             slots[usize::from(prop_idx)] = smi;
             true
         }
-        Step::StringCode(StringCode {
-            text,
-            dst,
-            index,
-            point,
-        }) => {
-            let Ok(i) = usize::try_from(regs[usize::from(index)]) else {
+        Step::StringCode(code) => {
+            let Ok(i) = usize::try_from(regs[usize::from(code.index)]) else {
                 return false;
-            };
-            let code = if point {
-                text.code_point_at(i).map(i64::from)
-            } else {
-                text.code_unit_at(i).map(i64::from)
             };
             // NaN and undefined require the original instruction and its
             // downstream coercions. Commit only the preceding complete trips.
-            let Some(code) = code else {
+            let Some(value) = code.at(i) else {
                 return false;
             };
-            regs[usize::from(dst)] = code;
+            regs[usize::from(code.dst)] = value;
             true
         }
         Step::GetDenseSmi {
@@ -473,6 +474,126 @@ fn eval_header_cond(
         _ => return None,
     };
     Some(cond == cond_spec.jump_on_true)
+}
+
+/// An exact sum of UTF-16 reads with a periodic index. For a nonnegative
+/// induction, % k and & (2^n - 1) visit all k positions in either direction.
+/// Check every position once, including lone/trailing surrogates. The partial
+/// sums are monotone, so checking the final sum proves all intermediate sums.
+#[inline(never)]
+fn reduce_string_prefix(
+    steps: &[Step<'_>],
+    cond: LoopCond,
+    outputs: u64,
+    cap: u64,
+    first_poll: u64,
+    regs: &mut [i64; SLOTS],
+) -> Option<u64> {
+    let [prefix @ .., Step::StringCode(code), combine, update] = steps else {
+        return None;
+    };
+    let (counter, stride) = match *update {
+        Step::Inc { dst, src } if dst == src => (dst, 1),
+        Step::Dec { dst, src } if dst == src => (dst, -1),
+        _ => return None,
+    };
+    let (acc, sign) = match *combine {
+        Step::Add { dst, lhs, rhs }
+            if (dst == lhs && rhs == code.dst) || (dst == rhs && lhs == code.dst) =>
+        {
+            (dst, 1)
+        }
+        Step::Sub { dst, lhs, rhs } if dst == lhs && rhs == code.dst => (dst, -1),
+        _ => return None,
+    };
+    let (scale, mask) = match *prefix.last()? {
+        Step::Mod { dst, lhs, rhs } if dst == code.index && lhs == counter => (rhs, false),
+        Step::BitAnd { dst, lhs, rhs } if dst == code.index && lhs == counter => (rhs, true),
+        Step::BitAnd { dst, lhs, rhs } if dst == code.index && rhs == counter => (lhs, true),
+        _ => return None,
+    };
+    // Both carried inputs survive the index calculation and method call.
+    // The optional literal is the loop-invariant length of a string.
+    if acc == counter
+        || [code.dst, code.index, scale]
+            .iter()
+            .any(|&r| r == counter || r == acc)
+    {
+        return None;
+    }
+    let divisor = match *prefix {
+        [_] if outputs & (1u64 << scale) == 0 => regs[usize::from(scale)],
+        [Step::LoadInt { dst, val }, _] if dst == scale => val,
+        _ => return None,
+    };
+    let period = if mask {
+        let period = u32::try_from(divisor).ok()?.checked_add(1)?;
+        if !period.is_power_of_two() {
+            return None;
+        }
+        u64::from(period)
+    } else {
+        u64::try_from(divisor).ok()?
+    };
+    if !(64..=4096).contains(&cap)
+        || period == 0
+        || period > first_poll.min(cap / 2)
+        || period > code.text.utf16_len() as u64
+    {
+        return None;
+    }
+    let counter = usize::from(counter);
+    let acc = usize::from(acc);
+    let bound = if cond.lhs == counter {
+        cond.rhs
+    } else if cond.rhs == counter {
+        cond.lhs
+    } else {
+        return None;
+    };
+    if cond.header_prop.is_some() || outputs & (1u64 << bound) != 0 {
+        return None;
+    }
+    // With a unit stride, an invariant bound, and a relational test, both
+    // endpoints passing proves that every skipped branch would be taken.
+    let skip = cap - 1;
+    let start = regs[counter];
+    let last = start + stride * skip as i64;
+    let mut end = *regs;
+    end[counter] = last;
+    let slots = [0; MAX_PROP_SLOTS];
+    if start.min(last) < 0
+        || last > MAX_SAFE_INTEGER
+        || !eval_header_cond(regs, &slots, cond)?
+        || !eval_header_cond(&end, &slots, cond)?
+    {
+        return None;
+    }
+    let mut position = start % period as i64;
+    let mut sum = 0;
+    let mut tail = 0;
+    let remainder = skip % period;
+    for i in 0..period {
+        let value = code.at(position as usize)?;
+        sum += value;
+        if i < remainder {
+            tail += value;
+        }
+        position += stride;
+        if position == period as i64 {
+            position = 0;
+        } else if position < 0 {
+            position = period as i64 - 1;
+        }
+    }
+    // At most 4095 Unicode scalars, each at most 0x10ffff, on a safe seed.
+    let value = regs[acc] + sign * (sum * (skip / period) as i64 + tail);
+    if !(MIN_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(&value) {
+        return None;
+    }
+    regs[acc] = value;
+    regs[counter] = last;
+    Some(skip)
 }
 
 /// Project stable slots onto the integer loop proof. A store of the counter
@@ -1459,21 +1580,30 @@ pub(super) fn attempt(
     let init_regs = regs;
     let init_slots = prop_slots;
     let active_steps = &steps[..step_len];
-    let reduced =
-        if cap >= 64 && prop_len != 0 && !has_header_prop && arr_len == 0 && stable_writes == 0 {
-            reduce_property_prefix(
-                registers,
-                &ops[lo..scc_end],
-                active_steps,
-                &prop_slots,
-                prop_dirty_mask,
-                cap,
-                &mut regs,
-            )
-            .unwrap_or(0)
-        } else {
-            0
-        };
+    let reduced = if string_call && cap >= 64 {
+        reduce_string_prefix(
+            active_steps,
+            cond_spec,
+            outputs,
+            cap,
+            first_interval,
+            &mut regs,
+        )
+        .unwrap_or(0)
+    } else if cap >= 64 && prop_len != 0 && !has_header_prop && arr_len == 0 && stable_writes == 0 {
+        reduce_property_prefix(
+            registers,
+            &ops[lo..scc_end],
+            active_steps,
+            &prop_slots,
+            prop_dirty_mask,
+            cap,
+            &mut regs,
+        )
+        .unwrap_or(0)
+    } else {
+        0
+    };
     let use_witnessed_chunk = arr_len > 0 && limits.witness_mode != WitnessMode::BoundaryOnly;
     let witness_plan = WitnessPlan {
         mode: limits.witness_mode,

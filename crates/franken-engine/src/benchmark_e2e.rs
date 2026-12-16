@@ -974,12 +974,41 @@ impl Default for BenchmarkComparisonRuntimeCommands {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Limits declared by a benchmark case, shared by subprocess and prepared
+/// comparisons. Reject misspelled or zero limits before launching any lane.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BenchmarkResourceEnvelope {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "positive_limit",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub max_heap_objects: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "positive_limit",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub max_heap_bytes: Option<u64>,
+    #[serde(
+        default,
+        deserialize_with = "positive_limit",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub instruction_budget: Option<u64>,
+}
+
+fn positive_limit<'de, T, D>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    T: Deserialize<'de> + Default + PartialEq,
+    D: serde::Deserializer<'de>,
+{
+    let value = T::deserialize(deserializer)?;
+    if value == T::default() {
+        return Err(serde::de::Error::custom("resource limit must be positive"));
+    }
+    Ok(Some(value))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2105,7 +2134,7 @@ pub fn run_benchmark_comparison_suite(
         for (runtime, runtime_bin) in runtime_specs {
             let runtime_args = match runtime {
                 RuntimeId::FrankenEngine => {
-                    let mut args = Vec::with_capacity(9);
+                    let mut args = Vec::with_capacity(11);
                     args.push("run".to_string());
                     args.push("--input".to_string());
                     args.push(resolved_program_display.clone());
@@ -2115,6 +2144,10 @@ pub fn run_benchmark_comparison_suite(
                         if let Some(max_heap_objects) = envelope.max_heap_objects {
                             args.push("--max-heap-objects".to_string());
                             args.push(max_heap_objects.to_string());
+                        }
+                        if let Some(max_heap_bytes) = envelope.max_heap_bytes {
+                            args.push("--max-heap-bytes".to_string());
+                            args.push(max_heap_bytes.to_string());
                         }
                         if let Some(instruction_budget) = envelope.instruction_budget {
                             args.push("--instruction-budget".to_string());

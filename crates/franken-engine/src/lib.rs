@@ -2118,19 +2118,20 @@ impl HybridRouter {
     }
 
     /// Crate-private matched-control counterpart of
-    /// [`Self::eval_prepared_with_instruction_budget`]. This does not expose a
+    /// [`Self::eval_prepared_with_budgets`]. This does not expose a
     /// second product execution mode: it is consumed only by the Tier-I
     /// diagnostic runner, and public callers always use production dispatch.
     #[allow(clippy::result_large_err)]
-    pub(crate) fn eval_prepared_with_instruction_budget_and_dispatch_policy(
+    pub(crate) fn eval_prepared_with_budgets_and_dispatch_policy(
         &mut self,
         prepared: &PreparedHybridEval,
         instruction_budget: u64,
+        memory_budget: Option<EngineMemoryBudget>,
         dispatch_policy: PreparedTierDispatchPolicy,
     ) -> EvalResult<PreparedTierDispatchObservation> {
         self.eval_prepared_routed_with_dispatch_policy(
             prepared,
-            self.settings(Some(instruction_budget), None),
+            self.settings(Some(instruction_budget), memory_budget),
             dispatch_policy,
         )
     }
@@ -3929,17 +3930,19 @@ mod tests {
 
         let mut production_router = HybridRouter::default();
         let production = production_router
-            .eval_prepared_with_instruction_budget_and_dispatch_policy(
+            .eval_prepared_with_budgets_and_dispatch_policy(
                 &prepared,
                 1_000_000,
+                None,
                 PreparedTierDispatchPolicy::Production,
             )
             .expect("production Tier-I execution");
         let mut control_router = HybridRouter::default();
         let control = control_router
-            .eval_prepared_with_instruction_budget_and_dispatch_policy(
+            .eval_prepared_with_budgets_and_dispatch_policy(
                 &prepared,
                 1_000_000,
+                None,
                 PreparedTierDispatchPolicy::ForceTierR,
             )
             .expect("forced Tier-R execution");
@@ -3970,17 +3973,19 @@ mod tests {
 
         let mut production_router = HybridRouter::default();
         let production_error = production_router
-            .eval_prepared_with_instruction_budget_and_dispatch_policy(
+            .eval_prepared_with_budgets_and_dispatch_policy(
                 &prepared,
                 5,
+                None,
                 PreparedTierDispatchPolicy::Production,
             )
             .expect_err("production budget must fail closed");
         let mut control_router = HybridRouter::default();
         let control_error = control_router
-            .eval_prepared_with_instruction_budget_and_dispatch_policy(
+            .eval_prepared_with_budgets_and_dispatch_policy(
                 &prepared,
                 5,
+                None,
                 PreparedTierDispatchPolicy::ForceTierR,
             )
             .expect_err("control budget must fail closed");
@@ -3988,9 +3993,10 @@ mod tests {
 
         let mut retry_router = HybridRouter::default();
         let retry = retry_router
-            .eval_prepared_with_instruction_budget_and_dispatch_policy(
+            .eval_prepared_with_budgets_and_dispatch_policy(
                 &prepared,
                 1_000_000,
+                None,
                 PreparedTierDispatchPolicy::Production,
             )
             .expect("control refusal must not poison the prepared compact plan");

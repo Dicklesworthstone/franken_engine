@@ -394,6 +394,51 @@ input.on("close", () => console.log(events.join(",")));
         self.assertFalse(mismatch["admitted"])
         self.assertNotIn("runtime", summary["admitted_case_ids"])
 
+    def test_manifest_limits_bind_correctness_measurement_and_tier_control(self):
+        source = ("var rows=[]; for (var i=0;i<100;i++){rows.push({v:i});}\n"
+                  "console.log(rows.length);\n")
+        self.write("rows.js", source)
+        envelopes = {
+            "fuel": {"instruction_budget": 5},
+            "objects": {"max_heap_objects": 30},
+            "bytes": {"max_heap_bytes": 1},
+            "within": {"instruction_budget": 300000, "max_heap_objects": 10000,
+                       "max_heap_bytes": 67108864},
+        }
+        self.write("limits.json", {"cases": [
+            {"benchmark_id": name, "program_path": "rows.js", "resource_envelope": envelope}
+            for name, envelope in envelopes.items()
+        ]})
+        command = ("differential-oracle", "perf", "--manifest", "limits.json",
+                   "--warmup", "1", "--samples", "5")
+        for tier in (False, True):
+            extra = ("--tier-control",) if tier else ()
+            for budget in (500000, 5):
+                out = f"limits-{tier}-{budget}.json"
+                selected = ("--case", "within") if budget == 5 else ()
+                self.invoke(*command, *extra, *selected, "--engine-budget", str(budget), "--out", out)
+                cases = self.read(out)["cases"]
+                self.assertEqual([c["case_id"] for c in cases],
+                                 ["within"] if selected else list(envelopes))
+                for case in cases:
+                    name = case["case_id"]
+                    allowed = name == "within" and budget == 500000
+                    if tier:
+                        lanes = [case["production"], case["control"]]
+                        self.assertEqual(case["equivalent"], allowed, case["equivalence_detail"])
+                    else:
+                        lanes = [case["engine"]]
+                        self.assertEqual(case["behavior_equivalent"], allowed, case["equivalence_detail"])
+                        self.assertEqual(case["measured_lifecycle_equivalent"], allowed)
+                    for lane in lanes:
+                        self.assertEqual(lane["status"], "measured" if allowed else "failed", lane)
+                        self.assertEqual(len(lane["measured_ns"]), 5 if allowed else 0)
+                    self.assertEqual(case["resource_envelope"], envelopes[name])
+                    self.assertEqual(case["effective_engine_limits"]["instruction_budget"],
+                                     min(envelopes[name].get("instruction_budget", budget), budget))
+                    if not allowed:
+                        self.assertFalse(case["admitted"])
+
     def test_memory_pressure_manifest_reaches_correctness_and_measured_runs(self):
         manifest = ROOT / "benchmarks/runtime_comparison/manifest.json"
         case_id = "memory-allocation-pressure"
@@ -405,6 +450,10 @@ input.on("close", () => console.log(events.join(",")));
         measured, = self.read("pressure.json")["cases"]
         self.assertEqual(measured["case_id"], case_id)
         self.assertEqual(measured["source_sha256"], hashlib.sha256(source).hexdigest())
+        self.assertEqual(measured["resource_envelope"], case["resource_envelope"])
+        self.assertEqual(measured["effective_engine_limits"], {
+            **case["resource_envelope"], "max_heap_bytes": 64 * 1024 * 1024,
+        })
         # 2,000 retained blocks of 200 objects. Compare the console and
         # completion of every invocation, independent of timing admission.
         observation = json.dumps(["400000\n", "", "undefined", "undefined"], separators=(",", ":"))

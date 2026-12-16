@@ -1003,6 +1003,21 @@ impl DifferentialOracleExecution {
 /// Execute the oracle and retain opaque candidates for a separate explicit
 /// waiver-approval step.
 pub fn review_differential_oracle(input: &DifferentialOracleInput) -> DifferentialOracleExecution {
+    review_differential_oracle_with_memory(
+        input,
+        input
+            .engine_memory_budget
+            .map(engine_memory_budget_from_heap_objects),
+    )
+}
+
+/// The perf runner has a two-dimensional object and byte envelope. Pass the
+/// resolved limits through the same correctness arm without deriving a
+/// different byte limit from the object count.
+pub(crate) fn review_differential_oracle_with_memory(
+    input: &DifferentialOracleInput,
+    memory: Option<EngineMemoryBudget>,
+) -> DifferentialOracleExecution {
     let timeout = Duration::from_millis(input.timeout_ms.max(1));
     // Emit lanes in canonical order regardless of the order the caller requested
     // them, so the report is stable across invocations. Unselected lanes are not
@@ -1026,14 +1041,14 @@ pub fn review_differential_oracle(input: &DifferentialOracleInput) -> Differenti
         executions.push(run_franken_engine_backend(
             input.source.as_str(),
             input.engine_instruction_budget,
-            input.engine_memory_budget,
+            memory,
         ));
     }
     if input.backend_selected(DifferentialBackend::FrankenCore) {
         executions.push(run_franken_core_backend(
             input.source.as_str(),
             input.engine_instruction_budget,
-            input.engine_memory_budget,
+            memory,
         ));
     }
 
@@ -1294,20 +1309,19 @@ pub(crate) fn engine_memory_budget_from_heap_objects(max_heap_objects: u64) -> E
 fn run_franken_engine_backend(
     source: &str,
     instruction_budget: Option<u64>,
-    memory_budget: Option<u64>,
+    memory_budget_override: Option<EngineMemoryBudget>,
 ) -> BackendExecution {
     let started = Instant::now();
     let mut router = HybridRouter::default();
-    let memory_budget_override = memory_budget.map(engine_memory_budget_from_heap_objects);
     let evaluated = router.eval_with_budgets(source, instruction_budget, memory_budget_override);
     let mut budget_diagnostics: Vec<String> = Vec::new();
     if let Some(budget) = instruction_budget {
         budget_diagnostics.push(format!("instruction_budget_override={budget}"));
     }
-    if let (Some(objects), Some(budget)) = (memory_budget, memory_budget_override) {
+    if let Some(budget) = memory_budget_override {
         budget_diagnostics.push(format!(
-            "memory_budget_override={objects} heap_objects / {} bytes",
-            budget.max_total_memory_bytes
+            "memory_budget_override={} heap_objects / {} bytes",
+            budget.max_heap_objects, budget.max_total_memory_bytes
         ));
     }
     match evaluated {
@@ -1382,21 +1396,20 @@ fn core_label_from_engine(label: crate::ifc_artifacts::Label) -> CoreIfcLabel {
 fn run_franken_core_backend(
     source: &str,
     instruction_budget: Option<u64>,
-    memory_budget: Option<u64>,
+    memory_budget_override: Option<EngineMemoryBudget>,
 ) -> BackendExecution {
     let started = Instant::now();
     // Mirror the franken-engine lane: surface whichever budget levers were
     // threaded so the receipt records that the secondary core lane honoured the
     // same `--engine-budget` / `--engine-memory-budget` flags (bd-v4oaz).
-    let memory_budget_override = memory_budget.map(engine_memory_budget_from_heap_objects);
     let mut budget_diagnostics: Vec<String> = Vec::new();
     if let Some(budget) = instruction_budget {
         budget_diagnostics.push(format!("instruction_budget_override={budget}"));
     }
-    if let (Some(objects), Some(budget)) = (memory_budget, memory_budget_override) {
+    if let Some(budget) = memory_budget_override {
         budget_diagnostics.push(format!(
-            "memory_budget_override={objects} heap_objects / {} bytes",
-            budget.max_total_memory_bytes
+            "memory_budget_override={} heap_objects / {} bytes",
+            budget.max_heap_objects, budget.max_total_memory_bytes
         ));
     }
     match eval_with_franken_core(source, instruction_budget, memory_budget_override) {
@@ -4004,8 +4017,12 @@ mod tests {
             without.stderr
         );
 
-        let with =
-            run_franken_engine_backend(OBJECT_LOOP, Some(2_000_000_000), Some(1_000_000)).receipt;
+        let with = run_franken_engine_backend(
+            OBJECT_LOOP,
+            Some(2_000_000_000),
+            Some(engine_memory_budget_from_heap_objects(1_000_000)),
+        )
+        .receipt;
         assert_eq!(with.status, DifferentialBackendStatus::Completed);
         assert_eq!(with.stdout, "110000\n");
         assert!(
@@ -4074,7 +4091,12 @@ mod tests {
         );
         assert_eq!(without.value.as_deref(), Some("0"));
 
-        let with = run_franken_core_backend(OBJECT_PROG, None, Some(2)).receipt;
+        let with = run_franken_core_backend(
+            OBJECT_PROG,
+            None,
+            Some(engine_memory_budget_from_heap_objects(2)),
+        )
+        .receipt;
         assert_eq!(with.status, DifferentialBackendStatus::Failed);
         assert!(
             with.stderr.to_lowercase().contains("memory budget"),

@@ -53,8 +53,8 @@ use serde::{Deserialize, Serialize};
 use crate::differential_oracle::{
     DifferentialBackend, DifferentialComparisonMode, DifferentialComparisonVerdict,
     DifferentialHostFacts, DifferentialOracleInput, ExternalRuntimeSpec, VersionProbe,
-    capture_external_version, capture_host_facts, current_unix_ns, run_command_with_timeout,
-    run_differential_oracle, sha256_hex,
+    capture_external_version, capture_host_facts, current_unix_ns,
+    review_differential_oracle_with_memory, run_command_with_timeout, sha256_hex,
 };
 use crate::{EngineKind, EvalOutcome, HybridRouter, PreparedTierDispatchPolicy, RouteReason};
 
@@ -139,15 +139,7 @@ const CARGO_BUILD_DEBUG_INFO: &str = env!("FRANKENENGINE_CARGO_DEBUG_INFO");
 // Inputs
 // ---------------------------------------------------------------------------
 
-/// Optional per-case resource envelope declared in
-/// `benchmarks/runtime_comparison/manifest.json` (`bd-rc-2026-12-14-bridge-kbhh6.13`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PerfResourceEnvelope {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_heap_objects: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub instruction_budget: Option<u64>,
-}
+pub use crate::benchmark_e2e::BenchmarkResourceEnvelope as PerfResourceEnvelope;
 
 /// One corpus case: an id plus the exact JS source every runtime evaluates.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -175,17 +167,61 @@ impl PerfCorpusCase {
     pub fn effective_instruction_budget(&self, default_budget: u64) -> u64 {
         self.resource_envelope
             .and_then(|envelope| envelope.instruction_budget)
-            .map_or(default_budget, |budget| budget.max(default_budget))
+            .map_or(default_budget, |budget| budget.min(default_budget))
     }
 
     pub fn effective_memory_budget(&self) -> Option<crate::EngineMemoryBudget> {
-        self.resource_envelope
-            .and_then(|envelope| envelope.max_heap_objects)
-            .map(|max_heap_objects| {
-                crate::differential_oracle::engine_memory_budget_from_heap_objects(u64::from(
+        let limits = self.resource_envelope?;
+        match (limits.max_heap_objects, limits.max_heap_bytes) {
+            (None, None) => return None,
+            (Some(max_heap_objects), Some(max_total_memory_bytes)) => {
+                return Some(crate::EngineMemoryBudget {
                     max_heap_objects,
-                ))
-            })
+                    max_total_memory_bytes,
+                });
+            }
+            _ => {}
+        }
+        // A manifest controls the two dimensions independently, just as
+        // `frankenctl run` does. An object override must never raise the byte
+        // ceiling. Classify the normalized source, as prepare_eval does. If
+        // normalization fails, preparation will refuse the case before use.
+        let route = crate::prepare_eval_source(&self.source, "hybrid", None)
+            .map(|source| HybridRouter::classify_source_route(&source.prepared_source));
+        let lane = match route {
+            Ok(
+                crate::RouteReason::ContainsImportKeyword
+                | crate::RouteReason::ContainsAwaitKeyword,
+            ) => crate::baseline_interpreter::InterpreterConfig::v8_defaults(),
+            _ => crate::baseline_interpreter::InterpreterConfig::quickjs_defaults(),
+        };
+        Some(crate::EngineMemoryBudget {
+            max_heap_objects: limits.max_heap_objects.unwrap_or(lane.max_heap_objects),
+            max_total_memory_bytes: limits.max_heap_bytes.unwrap_or(lane.max_total_memory_bytes),
+        })
+    }
+
+    fn limits(&self, instruction_budget: u64) -> PerfLimits {
+        PerfLimits {
+            instruction_budget: self.effective_instruction_budget(instruction_budget),
+            memory: self.effective_memory_budget(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PerfLimits {
+    instruction_budget: u64,
+    memory: Option<crate::EngineMemoryBudget>,
+}
+
+impl PerfLimits {
+    fn receipt(self) -> PerfResourceEnvelope {
+        PerfResourceEnvelope {
+            instruction_budget: Some(self.instruction_budget),
+            max_heap_objects: self.memory.map(|m| m.max_heap_objects),
+            max_heap_bytes: self.memory.map(|m| m.max_total_memory_bytes),
+        }
     }
 }
 
@@ -340,6 +376,10 @@ pub struct TierControlIterationEvent {
 pub struct TierControlCaseResult {
     pub case_id: String,
     pub source_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_envelope: Option<PerfResourceEnvelope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_engine_limits: Option<PerfResourceEnvelope>,
     pub preparation_ns: u64,
     pub production: TierControlArmResult,
     pub control: TierControlArmResult,
@@ -362,6 +402,8 @@ pub struct TierControlCaseResult {
 pub struct TierControlCaseIdentity {
     pub case_id: String,
     pub source_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_envelope: Option<PerfResourceEnvelope>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -529,6 +571,10 @@ pub struct PerfBackendCaseResult {
 pub struct PerfCaseResult {
     pub case_id: String,
     pub source_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_envelope: Option<PerfResourceEnvelope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_engine_limits: Option<PerfResourceEnvelope>,
     /// Correctness-arm precondition: Node, Bun, and FrankenEngine produced
     /// the same canonical structured value for this source.
     pub behavior_equivalent: bool,
@@ -1087,6 +1133,21 @@ fn corpus_sha256(corpus: &[PerfCorpusCase]) -> String {
         bytes.extend_from_slice(case.case_id.as_bytes());
         bytes.extend_from_slice(&(case.source.len() as u64).to_be_bytes());
         bytes.extend_from_slice(case.source.as_bytes());
+        // A length of u64::MAX cannot name an in-memory case ID. Bind
+        // explicit envelopes without changing historical no-override hashes.
+        if let Some(limits) = case.resource_envelope {
+            bytes.extend_from_slice(&u64::MAX.to_be_bytes());
+            for value in [
+                limits.instruction_budget,
+                limits.max_heap_objects.map(u64::from),
+                limits.max_heap_bytes,
+            ] {
+                bytes.push(u8::from(value.is_some()));
+                if let Some(value) = value {
+                    bytes.extend_from_slice(&value.to_be_bytes());
+                }
+            }
+        }
     }
     sha256_hex(&bytes)
 }
@@ -1363,12 +1424,19 @@ fn run_external_perf_case(
 
 #[cfg(test)]
 fn run_engine_perf_case(source: &str, config: &PerfArmConfig) -> PerfBackendCaseResult {
-    run_engine_perf_case_with_envelope(source, None, config)
+    run_engine_perf_case_with_limits(
+        source,
+        PerfLimits {
+            instruction_budget: config.engine_instruction_budget,
+            memory: None,
+        },
+        config,
+    )
 }
 
-fn run_engine_perf_case_with_envelope(
+fn run_engine_perf_case_with_limits(
     source: &str,
-    resource_envelope: Option<PerfResourceEnvelope>,
+    limits: PerfLimits,
     config: &PerfArmConfig,
 ) -> PerfBackendCaseResult {
     let preparation_started = Instant::now();
@@ -1414,23 +1482,11 @@ fn run_engine_perf_case_with_envelope(
         };
         for _ in 0..count {
             let mut router = HybridRouter::default();
-            let effective_budget = resource_envelope
-                .and_then(|envelope| envelope.instruction_budget)
-                .map_or(config.engine_instruction_budget, |budget| {
-                    budget.max(config.engine_instruction_budget)
-                });
-            let effective_memory = resource_envelope
-                .and_then(|envelope| envelope.max_heap_objects)
-                .map(|max_heap_objects| {
-                    crate::differential_oracle::engine_memory_budget_from_heap_objects(u64::from(
-                        max_heap_objects,
-                    ))
-                });
             let started = Instant::now();
             let outcome = router.eval_prepared_with_budgets(
                 &prepared,
-                Some(effective_budget),
-                effective_memory,
+                Some(limits.instruction_budget),
+                limits.memory,
             );
             let elapsed = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
             match outcome {
@@ -1600,25 +1656,22 @@ fn measured_lifecycle_equivalence(
 /// Output-equivalence precondition via the correctness arm: Node, Bun, and
 /// FrankenEngine must share one canonical structured-value group. FrankenCore
 /// membership is ignored — the denominator claim is about Node and Bun.
-fn check_behavior_equivalence(case: &PerfCorpusCase, config: &PerfArmConfig) -> (bool, String) {
-    let effective_budget = case.effective_instruction_budget(config.engine_instruction_budget);
+fn check_behavior_equivalence(
+    case: &PerfCorpusCase,
+    config: &PerfArmConfig,
+    limits: PerfLimits,
+) -> (bool, String) {
     let mut input = DifferentialOracleInput::new(case.case_id.clone(), case.source.clone())
         .with_timeout_ms(config.case_timeout_ms.max(1))
-        .with_engine_instruction_budget(effective_budget)
+        .with_engine_instruction_budget(limits.instruction_budget)
         .with_selected_backends([
             DifferentialBackend::NodeLts,
             DifferentialBackend::BunStable,
             DifferentialBackend::FrankenEngine,
         ]);
-    if let Some(max_heap_objects) = case
-        .resource_envelope
-        .and_then(|envelope| envelope.max_heap_objects)
-    {
-        input = input.with_engine_memory_budget(u64::from(max_heap_objects));
-    }
     input.node = config.node.clone();
     input.bun = config.bun.clone();
-    let report = run_differential_oracle(&input);
+    let report = review_differential_oracle_with_memory(&input, limits.memory).into_report();
     let comparison = report
         .canonicalization
         .comparisons
@@ -1768,7 +1821,7 @@ fn empty_tier_control_arm(arm: TierControlArm) -> TierControlArmResult {
 
 fn execute_tier_control_arm(
     prepared: &crate::PreparedHybridEval,
-    instruction_budget: u64,
+    limits: PerfLimits,
     policy: PreparedTierDispatchPolicy,
 ) -> (
     u64,
@@ -1776,9 +1829,10 @@ fn execute_tier_control_arm(
 ) {
     let mut router = HybridRouter::default();
     let started = Instant::now();
-    let outcome = router.eval_prepared_with_instruction_budget_and_dispatch_policy(
+    let outcome = router.eval_prepared_with_budgets_and_dispatch_policy(
         prepared,
-        instruction_budget,
+        limits.instruction_budget,
+        limits.memory,
         policy,
     );
     let outer_elapsed = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -1895,6 +1949,7 @@ fn run_tier_control_case(
     case: &PerfCorpusCase,
     config: &TierControlConfig,
 ) -> (TierControlCaseResult, Vec<TierControlIterationEvent>) {
+    let limits = case.limits(config.engine_instruction_budget);
     let preparation_started = Instant::now();
     let prepared = HybridRouter::prepare_eval(case.source.as_str());
     let preparation_ns =
@@ -1916,6 +1971,8 @@ fn run_tier_control_case(
                 TierControlCaseResult {
                     case_id: case.case_id.clone(),
                     source_sha256: sha256_hex(case.source.as_bytes()),
+                    resource_envelope: case.resource_envelope,
+                    effective_engine_limits: Some(limits.receipt()),
                     preparation_ns,
                     production,
                     control,
@@ -1942,18 +1999,10 @@ fn run_tier_control_case(
             let production_first = current_pair_sequence.is_multiple_of(2);
             pair_sequence = pair_sequence.saturating_add(1);
             let run_production = || {
-                execute_tier_control_arm(
-                    &prepared,
-                    config.engine_instruction_budget,
-                    PreparedTierDispatchPolicy::Production,
-                )
+                execute_tier_control_arm(&prepared, limits, PreparedTierDispatchPolicy::Production)
             };
             let run_control = || {
-                execute_tier_control_arm(
-                    &prepared,
-                    config.engine_instruction_budget,
-                    PreparedTierDispatchPolicy::ForceTierR,
-                )
+                execute_tier_control_arm(&prepared, limits, PreparedTierDispatchPolicy::ForceTierR)
             };
             let (production_run, control_run) = if production_first {
                 (run_production(), run_control())
@@ -2177,6 +2226,8 @@ fn run_tier_control_case(
         TierControlCaseResult {
             case_id: case.case_id.clone(),
             source_sha256: sha256_hex(case.source.as_bytes()),
+            resource_envelope: case.resource_envelope,
+            effective_engine_limits: Some(limits.receipt()),
             preparation_ns,
             production,
             control,
@@ -2225,6 +2276,7 @@ fn required_tier_control_case_identities() -> Vec<TierControlCaseIdentity> {
         .map(|(case_id, source_sha256)| TierControlCaseIdentity {
             case_id: (*case_id).to_string(),
             source_sha256: (*source_sha256).to_string(),
+            resource_envelope: None,
         })
         .collect()
 }
@@ -2235,6 +2287,7 @@ fn tier_control_case_identities(corpus: &[PerfCorpusCase]) -> Vec<TierControlCas
         .map(|case| TierControlCaseIdentity {
             case_id: case.case_id.clone(),
             source_sha256: sha256_hex(case.source.as_bytes()),
+            resource_envelope: case.resource_envelope,
         })
         .collect()
 }
@@ -2505,12 +2558,10 @@ pub fn run_differential_perf(
     let mut events = Vec::new();
     let mut case_results = Vec::new();
     for case in corpus {
-        let (behavior_equivalent, equivalence_detail) = check_behavior_equivalence(case, config);
-        let engine = run_engine_perf_case_with_envelope(
-            case.source.as_str(),
-            case.resource_envelope,
-            config,
-        );
+        let limits = case.limits(config.engine_instruction_budget);
+        let (behavior_equivalent, equivalence_detail) =
+            check_behavior_equivalence(case, config, limits);
+        let engine = run_engine_perf_case_with_limits(case.source.as_str(), limits, config);
         let node = run_external_perf_case(&config.node, case.source.as_str(), config);
         let bun = run_external_perf_case(&config.bun, case.source.as_str(), config);
         let (measured_lifecycle_equivalent, measured_lifecycle_detail) =
@@ -2576,6 +2627,8 @@ pub fn run_differential_perf(
         case_results.push(PerfCaseResult {
             case_id: case.case_id.clone(),
             source_sha256: sha256_hex(case.source.as_bytes()),
+            resource_envelope: case.resource_envelope,
+            effective_engine_limits: Some(limits.receipt()),
             behavior_equivalent,
             equivalence_detail,
             measured_lifecycle_equivalent,
@@ -2704,6 +2757,8 @@ mod tests {
         PerfCaseResult {
             case_id: case_id.to_string(),
             source_sha256: sha256_hex(case_id.as_bytes()),
+            resource_envelope: None,
+            effective_engine_limits: None,
             behavior_equivalent: true,
             equivalence_detail: "test".to_string(),
             measured_lifecycle_equivalent: true,
@@ -3177,6 +3232,165 @@ mod tests {
     }
 
     #[test]
+    fn case_envelope_applies_to_timed_evaluation_and_both_tier_arms() {
+        let source =
+            "var rows=[]; for(var i=0;i<100;i++){rows.push({v:i});} console.log(rows.length);";
+        let base = PerfCorpusCase::new("rows", source);
+        let prepared = HybridRouter::prepare_eval(source).expect("prepare object loop");
+        let config = PerfArmConfig {
+            warmup_iterations: 1,
+            measured_iterations: 5,
+            ..Default::default()
+        };
+        let control = TierControlConfig {
+            warmup_iterations: 1,
+            measured_iterations: 5,
+            ..Default::default()
+        };
+        let allowed = PerfResourceEnvelope {
+            max_heap_objects: Some(10_000),
+            max_heap_bytes: Some(64 * 1024 * 1024),
+            instruction_budget: Some(300_000),
+        };
+        let generous = base.clone().with_resource_envelope(allowed);
+        assert_eq!(generous.effective_instruction_budget(5), 5);
+        assert_eq!(generous.effective_instruction_budget(500_000), 300_000);
+        let baseline = run_engine_perf_case_with_limits(source, generous.limits(500_000), &config);
+        assert_eq!(
+            baseline.status,
+            PerfMeasurementStatus::Measured,
+            "{baseline:?}"
+        );
+
+        for (envelope, global) in [
+            (
+                PerfResourceEnvelope {
+                    instruction_budget: Some(5),
+                    ..allowed
+                },
+                500_000,
+            ),
+            (allowed, 5),
+            (
+                PerfResourceEnvelope {
+                    max_heap_objects: Some(30),
+                    ..allowed
+                },
+                500_000,
+            ),
+            (
+                PerfResourceEnvelope {
+                    max_heap_bytes: Some(1),
+                    ..allowed
+                },
+                500_000,
+            ),
+            (
+                PerfResourceEnvelope {
+                    max_heap_bytes: Some(1),
+                    ..Default::default()
+                },
+                500_000,
+            ),
+        ] {
+            let case = base.clone().with_resource_envelope(envelope);
+            let limits = case.limits(global);
+            let production =
+                execute_tier_control_arm(&prepared, limits, PreparedTierDispatchPolicy::Production)
+                    .1
+                    .expect_err("production should hit the tight limit");
+            let control_error =
+                execute_tier_control_arm(&prepared, limits, PreparedTierDispatchPolicy::ForceTierR)
+                    .1
+                    .expect_err("control should hit the same limit");
+            assert_eq!(control_error, production);
+            let mut router = HybridRouter::default();
+            let direct = router
+                .eval_with_budgets(source, Some(limits.instruction_budget), limits.memory)
+                .expect_err("the correctness arm should also refuse");
+            assert_eq!(production, direct);
+
+            let result = run_engine_perf_case_with_limits(source, limits, &config);
+            assert_eq!(result.status, PerfMeasurementStatus::Failed);
+            assert!(result.warmup_ns.is_empty() && result.measured_ns.is_empty());
+            assert!(result.stats.is_none());
+            let (pair, events) = run_tier_control_case(
+                &case,
+                &TierControlConfig {
+                    engine_instruction_budget: global,
+                    ..control.clone()
+                },
+            );
+            assert!(events.is_empty());
+            assert_eq!(pair.production.status, PerfMeasurementStatus::Failed);
+            assert_eq!(pair.control.status, PerfMeasurementStatus::Failed);
+            assert!(!pair.admitted && pair.paired_speedup.is_none());
+            assert_eq!(pair.resource_envelope, Some(envelope));
+            assert_eq!(pair.effective_engine_limits, Some(limits.receipt()));
+        }
+        let (pair, events) = run_tier_control_case(&generous, &control);
+        assert!(pair.equivalent, "{:?}", pair.equivalence_detail);
+        assert_eq!(pair.production.status, PerfMeasurementStatus::Measured);
+        assert_eq!(pair.control.status, PerfMeasurementStatus::Measured);
+        assert_eq!(pair.effective_engine_limits, Some(allowed));
+        assert_eq!(events.len(), 12);
+    }
+
+    #[test]
+    fn case_envelope_keeps_the_other_heap_limit_at_the_routed_default() {
+        for (src, objects, bytes) in [
+            ("console.log(1);", 100_000, 64 * 1024 * 1024),
+            ("await Promise.resolve(1);", 1_000_000, 512 * 1024 * 1024),
+        ] {
+            let case = PerfCorpusCase::new("one", src);
+            let by_count = case.clone().with_resource_envelope(PerfResourceEnvelope {
+                max_heap_objects: Some(524_288),
+                ..Default::default()
+            });
+            let by_bytes = case.with_resource_envelope(PerfResourceEnvelope {
+                max_heap_bytes: Some(1_048_576),
+                ..Default::default()
+            });
+            let first = by_count.effective_memory_budget().expect("object cap");
+            let second = by_bytes.effective_memory_budget().expect("byte cap");
+            assert_eq!(first.max_heap_objects, 524_288);
+            assert_eq!(first.max_total_memory_bytes, bytes);
+            assert_eq!(second.max_heap_objects, objects);
+            assert_eq!(second.max_total_memory_bytes, 1_048_576);
+        }
+    }
+
+    #[test]
+    fn case_envelope_is_bound_to_the_corpus_and_rejects_bad_limits() {
+        let base = PerfCorpusCase::new("same", "console.log(7);");
+        let mut hashes = std::collections::BTreeSet::new();
+        hashes.insert(corpus_sha256(std::slice::from_ref(&base)));
+        for text in [
+            r#"{"instruction_budget":5}"#,
+            r#"{"instruction_budget":7}"#,
+            r#"{"max_heap_objects":5}"#,
+            r#"{"max_heap_bytes":5}"#,
+        ] {
+            let envelope = serde_json::from_str(text).expect("valid envelope");
+            let case = base.clone().with_resource_envelope(envelope);
+            assert!(hashes.insert(corpus_sha256(&[case])));
+        }
+        for text in [
+            r#"{"instruction_budget":0}"#,
+            r#"{"max_heap_objects":0}"#,
+            r#"{"max_heap_bytes":0}"#,
+            r#"{"instruction_buget":200}"#,
+            r#"{"max_heap_objects":4294967296}"#,
+            r#"{"max_heap_bytes":null}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<PerfResourceEnvelope>(text).is_err(),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
     fn corpus_sha_is_length_prefixed() {
         // ("ab","c") and ("a","bc") must hash differently.
         let one = corpus_sha256(&[PerfCorpusCase::new("ab", "c")]);
@@ -3349,6 +3563,16 @@ mod tests {
         substituted[0].source = substituted[1].source.clone();
         assert_ne!(
             tier_control_case_identities(&substituted),
+            required_tier_control_case_identities()
+        );
+
+        let mut retuned = corpus.clone();
+        retuned[0].resource_envelope = Some(PerfResourceEnvelope {
+            instruction_budget: Some(500_000),
+            ..Default::default()
+        });
+        assert_ne!(
+            tier_control_case_identities(&retuned),
             required_tier_control_case_identities()
         );
 

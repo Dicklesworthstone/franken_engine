@@ -645,8 +645,8 @@ impl InterpreterCore {
             }
             Op::LogicalNot => {
                 let result_label = self.unary_operation_label(lhs)?;
-                let value = self.read_reg(lhs)?;
-                self.write_reg_with_label(dst, Value::Bool(!value.is_truthy()), result_label)?;
+                let result = !self.read_reg_ref(lhs)?.is_truthy();
+                self.write_reg_with_label(dst, Value::Bool(result), result_label)?;
                 self.ip += 1;
             }
             Op::BitNot => {
@@ -714,9 +714,7 @@ impl InterpreterCore {
             }
             Op::JumpIf => {
                 self.push_branch_pc_label_if_tainted(flow, lhs)?;
-                let branch_taken = self
-                    .compact_borrowed_reg(lhs)?
-                    .is_some_and(Value::is_truthy);
+                let branch_taken = self.read_reg_ref(lhs)?.is_truthy();
                 self.record_tier_i_specialization();
                 if branch_taken {
                     self.compact_tier1_jump(instruction.payload as u32);
@@ -726,9 +724,7 @@ impl InterpreterCore {
             }
             Op::JumpIfNot => {
                 self.push_branch_pc_label_if_tainted(flow, lhs)?;
-                let branch_taken = !self
-                    .compact_borrowed_reg(lhs)?
-                    .is_some_and(Value::is_truthy);
+                let branch_taken = !self.read_reg_ref(lhs)?.is_truthy();
                 self.record_tier_i_specialization();
                 if branch_taken {
                     self.compact_tier1_jump(instruction.payload as u32);
@@ -738,9 +734,7 @@ impl InterpreterCore {
             }
             Op::JumpIfNullish => {
                 self.push_branch_pc_label_if_tainted(flow, lhs)?;
-                let branch_taken = self
-                    .compact_borrowed_reg(lhs)?
-                    .is_none_or(Value::is_nullish);
+                let branch_taken = self.read_reg_ref(lhs)?.is_nullish();
                 self.record_tier_i_specialization();
                 if branch_taken {
                     self.compact_tier1_jump(instruction.payload as u32);
@@ -751,24 +745,6 @@ impl InterpreterCore {
             Op::Halt => return Err(InterpreterError::Halted),
         }
         Ok(())
-    }
-
-    /// Borrow a register without cloning its value. A logically absent slot is
-    /// `undefined`, matching `read_reg`; the caller selects the corresponding
-    /// truth/nullish behavior. Register-bound errors retain the canonical
-    /// ordering by falling through this shared check.
-    #[inline(always)]
-    pub(super) fn compact_borrowed_reg(
-        &self,
-        reg: u32,
-    ) -> Result<Option<&Value>, InterpreterError> {
-        if reg >= self.config.max_registers {
-            return Err(InterpreterError::RegisterOutOfBounds {
-                register: reg,
-                max: self.config.max_registers,
-            });
-        }
-        Ok(self.registers.get(self.register_base + reg as usize))
     }
 
     #[inline(always)]
@@ -1031,9 +1007,9 @@ impl InterpreterCore {
         lhs: u32,
         rhs: u32,
     ) -> Result<Value, InterpreterError> {
-        let a = self.read_reg(lhs)?;
-        let b = self.read_reg(rhs)?;
-        match (&a, &b) {
+        let a = self.read_reg_ref(lhs)?;
+        let b = self.read_reg_ref(rhs)?;
+        match (a, b) {
             // Int + Int: stay in integer domain if within safe integer range, else promote to float
             (Value::Int(x), Value::Int(y)) => Ok(js_int_add(*x, *y)),
             (Value::BigInt(x), Value::BigInt(y)) => {
@@ -1087,11 +1063,11 @@ impl InterpreterCore {
             _ => {
                 // JS coercion: non-string primitives coerce to number for +.
                 // Use float coercion to handle all numeric cases properly.
-                let x = Self::coerce_to_float(&a).ok_or_else(|| InterpreterError::TypeError {
+                let x = Self::coerce_to_float(a).ok_or_else(|| InterpreterError::TypeError {
                     expected: "number or string".to_string(),
                     got: format!("{} + {}", a.type_name(), b.type_name()),
                 })?;
-                let y = Self::coerce_to_float(&b).ok_or_else(|| InterpreterError::TypeError {
+                let y = Self::coerce_to_float(b).ok_or_else(|| InterpreterError::TypeError {
                     expected: "number or string".to_string(),
                     got: format!("{} + {}", a.type_name(), b.type_name()),
                 })?;
@@ -1107,13 +1083,13 @@ impl InterpreterCore {
         rhs: u32,
         op: &str,
     ) -> Result<Value, InterpreterError> {
-        self.eval_arith_operands(self.read_reg(lhs)?, self.read_reg(rhs)?, op)
+        Self::eval_arith_values(self.read_reg_ref(lhs)?, self.read_reg_ref(rhs)?, op)
     }
 
     /// `Inc`/`Dec` (bd-9vouw.119): the register's value plus `delta` of its
     /// own numeric type.
     pub(super) fn eval_step(&self, src: u32, delta: i64) -> Result<Value, InterpreterError> {
-        Self::step_numeric(&self.read_reg(src)?, delta)
+        Self::step_numeric(self.read_reg_ref(src)?, delta)
     }
 
     /// ToNumeric(`value`) plus `delta` (1 or -1) of the same type: a BigInt
@@ -1129,100 +1105,34 @@ impl InterpreterCore {
         Self::eval_arith_values(value, &unit, "sub")
     }
 
-    pub(super) fn eval_arith_operands(
-        &self,
-        a: Value,
-        b: Value,
-        op: &str,
-    ) -> Result<Value, InterpreterError> {
-        let bigint_op = if op == "sub" {
-            bigint_ops::BigIntBinaryOp::Sub
-        } else {
-            bigint_ops::BigIntBinaryOp::Mul
-        };
-        if let Some(result) = Self::bigint_operands(&a, &b, bigint_op) {
-            return result;
-        }
-
-        // Fast path: Int op Int stays in integer domain if safe and not producing -0.0
-        if let (Value::Int(x), Value::Int(y)) = (&a, &b) {
-            match op {
-                "sub" => return Ok(js_int_sub(*x, *y)),
-                "mul" => return Ok(js_int_mul(*x, *y)),
-                _ => {
-                    return Err(InterpreterError::TypeError {
-                        expected: "sub or mul".to_string(),
-                        got: op.to_string(),
-                    });
-                }
-            }
-        }
-
-        // Float path: use float arithmetic
-        let x = Self::coerce_to_float(&a).ok_or_else(|| InterpreterError::TypeError {
-            expected: "number".to_string(),
-            got: format!("{} {} {}", a.type_name(), op, b.type_name()),
-        })?;
-        let y = Self::coerce_to_float(&b).ok_or_else(|| InterpreterError::TypeError {
-            expected: "number".to_string(),
-            got: format!("{} {} {}", a.type_name(), op, b.type_name()),
-        })?;
-        let result = match op {
-            "sub" => x - y,
-            "mul" => x * y,
-            _ => {
-                return Err(InterpreterError::TypeError {
-                    expected: "sub or mul".to_string(),
-                    got: op.to_string(),
-                });
-            }
-        };
-
-        Ok(js_number_to_value(result))
-    }
-
     pub(super) fn eval_div(&self, lhs: u32, rhs: u32) -> Result<Value, InterpreterError> {
-        self.eval_div_operands(self.read_reg(lhs)?, self.read_reg(rhs)?)
-    }
-
-    pub(super) fn eval_div_operands(&self, a: Value, b: Value) -> Result<Value, InterpreterError> {
-        if let Some(result) = Self::bigint_operands(&a, &b, bigint_ops::BigIntBinaryOp::Div) {
-            return result;
-        }
-        let x = Self::coerce_to_float(&a).ok_or_else(|| InterpreterError::TypeError {
-            expected: "number".to_string(),
-            got: format!("{} / {}", a.type_name(), b.type_name()),
-        })?;
-        let y = Self::coerce_to_float(&b).ok_or_else(|| InterpreterError::TypeError {
-            expected: "number".to_string(),
-            got: format!("{} / {}", a.type_name(), b.type_name()),
-        })?;
-
-        // JS division semantics: x/0 = Infinity (or -Infinity), 0/0 = NaN, 0 / -5 = -0.0
-        let result = x / y;
-        Ok(js_number_to_value(result))
+        Self::eval_div_values(self.read_reg_ref(lhs)?, self.read_reg_ref(rhs)?)
     }
 
     pub(super) fn eval_mod(&self, lhs: u32, rhs: u32) -> Result<Value, InterpreterError> {
-        self.eval_mod_operands(self.read_reg(lhs)?, self.read_reg(rhs)?)
+        self.eval_mod_operands(self.read_reg_ref(lhs)?, self.read_reg_ref(rhs)?)
     }
 
-    pub(super) fn eval_mod_operands(&self, a: Value, b: Value) -> Result<Value, InterpreterError> {
-        if let Some(result) = Self::bigint_operands(&a, &b, bigint_ops::BigIntBinaryOp::Rem) {
+    pub(super) fn eval_mod_operands(
+        &self,
+        a: &Value,
+        b: &Value,
+    ) -> Result<Value, InterpreterError> {
+        if let Some(result) = Self::bigint_operands(a, b, bigint_ops::BigIntBinaryOp::Rem) {
             return result;
         }
 
         // Share the exact integer remainder, negative-zero and overflow cases
         // with compact Number arithmetic.
-        if let (Value::Int(x), Value::Int(y)) = (&a, &b) {
+        if let (Value::Int(x), Value::Int(y)) = (a, b) {
             return Ok(js_int_mod(*x, *y));
         }
 
-        let x = Self::coerce_to_float(&a).ok_or_else(|| InterpreterError::TypeError {
+        let x = Self::coerce_to_float(a).ok_or_else(|| InterpreterError::TypeError {
             expected: "number".to_string(),
             got: format!("{} % {}", a.type_name(), b.type_name()),
         })?;
-        let y = Self::coerce_to_float(&b).ok_or_else(|| InterpreterError::TypeError {
+        let y = Self::coerce_to_float(b).ok_or_else(|| InterpreterError::TypeError {
             expected: "number".to_string(),
             got: format!("{} % {}", a.type_name(), b.type_name()),
         })?;
@@ -1233,18 +1143,22 @@ impl InterpreterCore {
     }
 
     pub(super) fn eval_exp(&self, lhs: u32, rhs: u32) -> Result<Value, InterpreterError> {
-        self.eval_exp_operands(self.read_reg(lhs)?, self.read_reg(rhs)?)
+        self.eval_exp_operands(self.read_reg_ref(lhs)?, self.read_reg_ref(rhs)?)
     }
 
-    pub(super) fn eval_exp_operands(&self, a: Value, b: Value) -> Result<Value, InterpreterError> {
-        if let Some(result) = Self::bigint_operands(&a, &b, bigint_ops::BigIntBinaryOp::Exp) {
+    pub(super) fn eval_exp_operands(
+        &self,
+        a: &Value,
+        b: &Value,
+    ) -> Result<Value, InterpreterError> {
+        if let Some(result) = Self::bigint_operands(a, b, bigint_ops::BigIntBinaryOp::Exp) {
             return result;
         }
-        let x = Self::coerce_to_float(&a).ok_or_else(|| InterpreterError::TypeError {
+        let x = Self::coerce_to_float(a).ok_or_else(|| InterpreterError::TypeError {
             expected: "number".to_string(),
             got: format!("{} ** {}", a.type_name(), b.type_name()),
         })?;
-        let y = Self::coerce_to_float(&b).ok_or_else(|| InterpreterError::TypeError {
+        let y = Self::coerce_to_float(b).ok_or_else(|| InterpreterError::TypeError {
             expected: "number".to_string(),
             got: format!("{} ** {}", a.type_name(), b.type_name()),
         })?;
@@ -1253,11 +1167,11 @@ impl InterpreterCore {
     }
 
     pub(super) fn eval_unary_plus(&self, src: u32) -> Result<Value, InterpreterError> {
-        self.eval_unary_plus_operand(self.read_reg(src)?)
+        self.eval_unary_plus_operand(self.read_reg_ref(src)?)
     }
 
-    pub(super) fn eval_unary_plus_operand(&self, value: Value) -> Result<Value, InterpreterError> {
-        match &value {
+    pub(super) fn eval_unary_plus_operand(&self, value: &Value) -> Result<Value, InterpreterError> {
+        match value {
             Value::Int(n) => {
                 if *n >= MIN_SAFE_INTEGER && *n <= MAX_SAFE_INTEGER {
                     Ok(Value::Int(*n))
@@ -1268,7 +1182,7 @@ impl InterpreterCore {
             Value::Float(f) => Ok(Value::Float(*f)),
             _ => {
                 let number =
-                    Self::coerce_to_float(&value).ok_or_else(|| InterpreterError::TypeError {
+                    Self::coerce_to_float(value).ok_or_else(|| InterpreterError::TypeError {
                         expected: "number-coercible primitive".to_string(),
                         got: value.type_name().to_string(),
                     })?;
@@ -1278,11 +1192,11 @@ impl InterpreterCore {
     }
 
     pub(super) fn eval_unary_neg(&self, src: u32) -> Result<Value, InterpreterError> {
-        self.eval_unary_neg_operand(self.read_reg(src)?)
+        self.eval_unary_neg_operand(self.read_reg_ref(src)?)
     }
 
-    pub(super) fn eval_unary_neg_operand(&self, value: Value) -> Result<Value, InterpreterError> {
-        match &value {
+    pub(super) fn eval_unary_neg_operand(&self, value: &Value) -> Result<Value, InterpreterError> {
+        match value {
             Value::Int(0) => Ok(Value::Float(Float64::new(-0.0))),
             Value::Int(n) => {
                 if let Some(negated) = n.checked_neg() {
@@ -1299,7 +1213,7 @@ impl InterpreterCore {
             Value::BigInt(digits) => Ok(Value::BigInt(Arc::from(bigint_ops::negate(digits)))),
             _ => {
                 let number =
-                    Self::coerce_to_float(&value).ok_or_else(|| InterpreterError::TypeError {
+                    Self::coerce_to_float(value).ok_or_else(|| InterpreterError::TypeError {
                         expected: "number-coercible primitive".to_string(),
                         got: value.type_name().to_string(),
                     })?;
@@ -1313,10 +1227,15 @@ impl InterpreterCore {
     /// *saturates* (since 1.45), so any operand outside `[0, 2^32)` would clamp
     /// to `0` / `u32::MAX` instead of wrapping — wrong for JS semantics
     /// (e.g. `Math.clz32(2**32)` is `32`, not `0`; `Math.clz32(-1.5)` is `0`,
-    /// not `32`). NaN and ±Infinity map to 0. `f64 % 2^32` via `rem_euclid` is
-    /// exact (IEEE `fmod` is exact), so this is precise for every finite input,
-    /// including magnitudes past 2^53.
+    /// not `32`). For magnitudes below 2^63 the signed cast truncates exactly
+    /// and narrowing extracts the low 32 bits. The bound is strict because
+    /// 2^63 itself would saturate to i64::MAX. Keep the floating remainder
+    /// for larger finite inputs.
+    #[inline]
     pub(super) fn js_to_uint32(value: f64) -> u32 {
+        if value.abs() < -(i64::MIN as f64) {
+            return value as i64 as u32;
+        }
         if !value.is_finite() {
             return 0;
         }
@@ -1333,20 +1252,20 @@ impl InterpreterCore {
     }
 
     pub(super) fn eval_bit_not(&self, src: u32) -> Result<Value, InterpreterError> {
-        self.eval_bit_not_operand(self.read_reg(src)?)
+        self.eval_bit_not_operand(self.read_reg_ref(src)?)
     }
 
-    pub(super) fn eval_bit_not_operand(&self, value: Value) -> Result<Value, InterpreterError> {
-        if let Value::BigInt(digits) = &value {
+    pub(super) fn eval_bit_not_operand(&self, value: &Value) -> Result<Value, InterpreterError> {
+        if let Value::BigInt(digits) = value {
             return Ok(Value::BigInt(Arc::from(bigint_ops::bitwise_not(digits))));
         }
         // JS bitwise ops: ToInt32 conversion
-        let number = match &value {
+        let number = match value {
             Value::Int(n) => *n as i32,
             Value::Float(f) => Self::js_to_int32(f.inner()),
             _ => {
                 let n =
-                    Self::coerce_to_float(&value).ok_or_else(|| InterpreterError::TypeError {
+                    Self::coerce_to_float(value).ok_or_else(|| InterpreterError::TypeError {
                         expected: "number-coercible primitive".to_string(),
                         got: value.type_name().to_string(),
                     })?;
@@ -1362,20 +1281,20 @@ impl InterpreterCore {
         rhs: u32,
         op: &str,
     ) -> Result<Value, InterpreterError> {
-        self.eval_relational_operands(self.read_reg(lhs)?, self.read_reg(rhs)?, op)
+        self.eval_relational_operands(self.read_reg_ref(lhs)?, self.read_reg_ref(rhs)?, op)
     }
 
     pub(super) fn eval_relational_operands(
         &self,
-        a: Value,
-        b: Value,
+        a: &Value,
+        b: &Value,
         op: &str,
     ) -> Result<Value, InterpreterError> {
         // String comparison: lexicographic over exact UTF-16 code units per
         // ES2020 7.2.13 IsLessThan (bd-rdnhc; previously the derived
         // code-point/byte order, which disagrees for astral content and
         // projects lone surrogates to U+FFFD).
-        if let (Value::Str(x), Value::Str(y)) = (&a, &b) {
+        if let (Value::Str(x), Value::Str(y)) = (a, b) {
             let ordering = x.utf16_cmp(y);
             let result = match op {
                 "<" => ordering == Ordering::Less,
@@ -1391,7 +1310,7 @@ impl InterpreterCore {
             };
             return Ok(Value::Bool(result));
         }
-        if let Some(ordering) = Self::bigint_relational_order(&a, &b)? {
+        if let Some(ordering) = Self::bigint_relational_order(a, b)? {
             return Ok(Value::Bool(ordering.is_some_and(|ordering| match op {
                 "<" => ordering == Ordering::Less,
                 "<=" => ordering != Ordering::Greater,
@@ -1401,11 +1320,11 @@ impl InterpreterCore {
         }
 
         // Numeric comparison using float (NaN comparisons return false)
-        let x = Self::coerce_to_float(&a).ok_or_else(|| InterpreterError::TypeError {
+        let x = Self::coerce_to_float(a).ok_or_else(|| InterpreterError::TypeError {
             expected: "comparable primitive".to_string(),
             got: format!("{} {op} {}", a.type_name(), b.type_name()),
         })?;
-        let y = Self::coerce_to_float(&b).ok_or_else(|| InterpreterError::TypeError {
+        let y = Self::coerce_to_float(b).ok_or_else(|| InterpreterError::TypeError {
             expected: "comparable primitive".to_string(),
             got: format!("{} {op} {}", a.type_name(), b.type_name()),
         })?;
@@ -1433,12 +1352,12 @@ impl InterpreterCore {
         strict: bool,
         negate: bool,
     ) -> Result<Value, InterpreterError> {
-        let a = self.read_reg(lhs)?;
-        let b = self.read_reg(rhs)?;
+        let a = self.read_reg_ref(lhs)?;
+        let b = self.read_reg_ref(rhs)?;
         let matches = if strict {
-            Self::strict_eq_values(&a, &b)
+            Self::strict_eq_values(a, b)
         } else {
-            Self::abstract_eq_values(&a, &b)
+            Self::abstract_eq_values(a, b)
         };
         Ok(Value::Bool(if negate { !matches } else { matches }))
     }
@@ -1473,13 +1392,13 @@ impl InterpreterCore {
         rhs: u32,
         op: &str,
     ) -> Result<Value, InterpreterError> {
-        self.eval_bitwise_operands(self.read_reg(lhs)?, self.read_reg(rhs)?, op)
+        self.eval_bitwise_operands(self.read_reg_ref(lhs)?, self.read_reg_ref(rhs)?, op)
     }
 
     pub(super) fn eval_bitwise_operands(
         &self,
-        a: Value,
-        b: Value,
+        a: &Value,
+        b: &Value,
         op: &str,
     ) -> Result<Value, InterpreterError> {
         if matches!(a, Value::BigInt(_)) || matches!(b, Value::BigInt(_)) {
@@ -1497,7 +1416,7 @@ impl InterpreterCore {
                     });
                 }
             };
-            return Self::bigint_operands(&a, &b, bigint_op)
+            return Self::bigint_operands(a, b, bigint_op)
                 .expect("a BigInt operand selects the BigInt path");
         }
 
@@ -1518,8 +1437,8 @@ impl InterpreterCore {
             }
         };
 
-        let x = to_i32(&a)?;
-        let y = to_i32(&b)?;
+        let x = to_i32(a)?;
+        let y = to_i32(b)?;
         let shift = (y as u32) & 31;
 
         let result = match op {
@@ -11839,20 +11758,18 @@ impl InterpreterCore {
         // `toString`/`valueOf`, and promises, generator objects and iterators
         // through theirs (own, else inherited), which only the reentrant path
         // can run.
-        register < self.config.max_registers
-            && self
-                .registers
-                .get(self.register_base + register as usize)
-                .is_some_and(|value| {
-                    matches!(
-                        value,
-                        Value::Object(_)
-                            | Value::Promise(_)
-                            | Value::Generator(_)
-                            | Value::AsyncGeneratorObject(_)
-                            | Value::Iterator(_)
-                    ) || value.is_callable()
-                })
+        // A peek must see the same staged arguments as evaluation. Leave
+        // missing-argument errors to the canonical ordered operand reads.
+        self.read_reg_ref(register).is_ok_and(|value| {
+            matches!(
+                value,
+                Value::Object(_)
+                    | Value::Promise(_)
+                    | Value::Generator(_)
+                    | Value::AsyncGeneratorObject(_)
+                    | Value::Iterator(_)
+            ) || value.is_callable()
+        })
     }
 
     /// bd-9vouw.37: operand registers of the numeric operators whose object
@@ -11891,22 +11808,15 @@ impl InterpreterCore {
     /// non-nullish primitive; object == object is identity and null /
     /// undefined never convert (bd-9vouw.37).
     pub(super) fn loose_equality_needs_to_primitive(&self, lhs: u32, rhs: u32) -> bool {
-        let peek = |register: u32| {
-            (register < self.config.max_registers)
-                .then(|| self.registers.get(self.register_base + register as usize))
-                .flatten()
-        };
         let converts_against = |register: u32| {
             matches!(
-                peek(register),
-                Some(
-                    Value::Str(_)
-                        | Value::Int(_)
-                        | Value::Float(_)
-                        | Value::Bool(_)
-                        | Value::BigInt(_)
-                        | Value::Symbol(_)
-                )
+                self.read_reg_ref(register),
+                Ok(Value::Str(_)
+                    | Value::Int(_)
+                    | Value::Float(_)
+                    | Value::Bool(_)
+                    | Value::BigInt(_)
+                    | Value::Symbol(_))
             )
         };
         (self.register_needs_observable_to_primitive(lhs) && converts_against(rhs))

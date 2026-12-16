@@ -7458,9 +7458,7 @@ impl InterpreterCore {
             let len = self.buffer_bound_primitive(module, length, "default")?;
             let sum = self.eval_add_values(Some(module), &offset, &len)?;
             return Ok(
-                if self.eval_relational_operands(sum.clone(), Value::Int(0), ">")?
-                    == Value::Bool(true)
-                {
+                if self.eval_relational_operands(&sum, &Value::Int(0), ">")? == Value::Bool(true) {
                     sum
                 } else {
                     Value::Int(0)
@@ -7470,7 +7468,7 @@ impl InterpreterCore {
         // The comparison coerces length even when the bound is NaN.
         let len = self.buffer_bound_primitive(module, length, "number")?;
         Ok(
-            if self.eval_relational_operands(offset.clone(), len, "<")? == Value::Bool(true) {
+            if self.eval_relational_operands(&offset, &len, "<")? == Value::Bool(true) {
                 offset
             } else if number.is_nan() {
                 Value::Int(0)
@@ -7491,11 +7489,11 @@ impl InterpreterCore {
         let end = self.buffer_visible_bound(module, args, 1, &length)?;
         let left = self.buffer_bound_primitive(module, &end, "number")?;
         let right = self.buffer_bound_primitive(module, &start, "number")?;
-        let size = if self.eval_relational_operands(left, right, ">")? == Value::Bool(true) {
+        let size = if self.eval_relational_operands(&left, &right, ">")? == Value::Bool(true) {
             // Subtraction is a second, observable pair of conversions.
             let left = self.buffer_bound_primitive(module, &end, "number")?;
             let right = self.buffer_bound_primitive(module, &start, "number")?;
-            self.eval_arith_operands(left, right, "sub")?
+            Self::eval_arith_values(&left, &right, "sub")?
         } else {
             Value::Int(0)
         };

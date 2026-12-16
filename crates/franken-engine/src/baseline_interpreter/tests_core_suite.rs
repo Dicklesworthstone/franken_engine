@@ -820,6 +820,209 @@ fn compact_tier1_number_comparisons_and_bitwise_match_tier_r() {
 }
 
 #[test]
+fn compact_tier1_number_wrapping_covers_every_binary64_exponent() {
+    // The specification's floating remainder is independent of the narrow
+    // integer cast. Include both neighbours of every power of two, signed
+    // zero, the subnormal range, both infinities and multiple NaN payloads.
+    let mask = (1_u64 << 52) - 1;
+    for sign in [0_u64, 1 << 63] {
+        for exponent in 0..=0x7ff_u64 {
+            for mantissa in [0, 1, 0x5_0000_ffff_ffff, 0xa_fedc_ba98_7654, mask - 1, mask] {
+                let bits = sign | (exponent << 52) | mantissa;
+                let value = f64::from_bits(bits);
+                let expected = if value.is_finite() {
+                    value.trunc().rem_euclid(4_294_967_296.0) as u32
+                } else {
+                    0
+                };
+                assert_eq!(
+                    InterpreterCore::js_to_uint32(value),
+                    expected,
+                    "ToUint32({bits:#018x})"
+                );
+                assert_eq!(
+                    InterpreterCore::js_to_int32(value),
+                    expected as i32,
+                    "ToInt32({bits:#018x})"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn compact_tier1_number_labelled_writes_preserve_aliases_and_budget() {
+    use CompactTier1Opcode as Op;
+
+    for (opcode, rhs, expected) in [(Op::BitXor, 19, -24), (Op::Ushr, 5, 134_217_727)] {
+        for dst in [0, 1, 2] {
+            let module = test_module(vec![
+                compact_number_test_instruction(opcode, dst, 1, 2),
+                Ir3Instruction::Return { value: dst },
+            ]);
+            let plan = CompactTier1Program::compile(&module).expect("bitwise plan");
+            let custom = Label::Custom {
+                name: "source".repeat(12),
+                level: 4,
+            };
+            for (context, right, winner) in [
+                (None, Label::Public, Label::Internal),
+                (Some(Label::Public), Label::Secret, Label::Secret),
+                (Some(Label::Secret), Label::Confidential, Label::Secret),
+                (Some(Label::Secret), custom.clone(), custom),
+            ] {
+                for denied in [false, true] {
+                    let run = |compact: bool| {
+                        let mut core = quickjs_test_core();
+                        core.set_reg(0, Value::str("replaced destination"));
+                        core.set_reg(1, Value::Float(Float64::new(-8_589_934_597.875)));
+                        core.set_reg(2, Value::Int(rhs));
+                        core.set_register_label(1, Label::Internal).unwrap();
+                        core.set_register_label(2, right.clone()).unwrap();
+                        core.active_inline_callback_context_label = context.clone();
+                        core.sync_estimated_memory_bytes().unwrap();
+                        let seed = core.capture_execution_seed().unwrap();
+                        let before = core.registers.value.clone();
+                        if denied {
+                            core.config.max_total_memory_bytes = core.estimated_memory_bytes() - 1;
+                        }
+                        let result = core
+                            .run_loop_labeled_with_compact_tier1(&module, compact.then_some(&plan));
+                        if denied {
+                            assert!(matches!(
+                                result,
+                                Err(InterpreterError::MemoryBudgetExceeded { .. })
+                            ));
+                            assert_eq!(core.registers.value, before);
+                        } else {
+                            let value = result.as_ref().unwrap();
+                            assert_eq!(value.value, Value::Int(expected));
+                            assert_eq!(value.label, winner);
+                            assert_eq!(core.get_register_label(dst).unwrap(), &winner);
+                            seed.inspect(|state| match state {
+                                ExecutionSeed::Materialized { registers, .. } => {
+                                    assert_eq!(registers, &before);
+                                }
+                                ExecutionSeed::Lazy { .. } => panic!("write lost the old register"),
+                            });
+                        }
+                        (core, result.err())
+                    };
+                    let (compact, error) = run(true);
+                    let (reference, expected_error) = run(false);
+                    assert_eq!(error, expected_error);
+                    assert_eq!(compact.tier_i_specialized_instructions_executed, 0);
+                    assert_eq!(compact.registers.value, reference.registers.value);
+                    assert_eq!(compact.register_labels, reference.register_labels);
+                    assert_eq!(compact.seed_epoch, reference.seed_epoch);
+                    assert_eq!(
+                        compact.instructions_executed,
+                        reference.instructions_executed
+                    );
+                    assert_eq!(
+                        compact.estimated_memory_bytes(),
+                        reference.estimated_memory_bytes()
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn compact_tier1_number_staged_array_converts_before_comparison_and_subtraction() {
+    let module = test_module(vec![
+        Ir3Instruction::Eq {
+            dst: 1,
+            lhs: 9,
+            rhs: 8,
+        },
+        Ir3Instruction::Sub {
+            dst: 2,
+            lhs: 8,
+            rhs: 9,
+        },
+        Ir3Instruction::Return { value: 2 },
+    ]);
+    let plan = CompactTier1Program::compile(&module).unwrap();
+    for compact in [false, true] {
+        let mut config = test_quickjs_config();
+        config.max_registers = 8;
+        let mut core = InterpreterCore::new(config, "trailing-array");
+        let array = core.alloc_array_from_values(&[Value::Int(7)]).unwrap();
+        let depth = core.install_argument_overflow(
+            vec![Value::Object(array), Value::Int(7)],
+            vec![Label::Internal, Label::Secret],
+            0,
+        );
+        let result = core
+            .run_loop_labeled_with_compact_tier1(&module, compact.then_some(&plan))
+            .expect("numeric conversion of a staged singleton array");
+        assert_eq!(core.read_reg(1).unwrap(), Value::Bool(true));
+        assert_eq!(core.get_register_label(1).unwrap(), &Label::Secret);
+        assert_eq!(result.value, Value::Int(0));
+        assert_eq!(result.label, Label::Secret);
+        core.restore_argument_overflow(depth);
+    }
+}
+
+#[test]
+fn compact_tier1_number_branches_read_only_the_active_trailing_argument() {
+    let cond = 8;
+    for (branch, value, expected) in [
+        (
+            Ir3Instruction::JumpIf { cond, target: 3 },
+            Value::Int(1),
+            47,
+        ),
+        (
+            Ir3Instruction::JumpIfNot { cond, target: 3 },
+            Value::Int(1),
+            19,
+        ),
+        (
+            Ir3Instruction::JumpIfNullish { cond, target: 3 },
+            Value::Null,
+            47,
+        ),
+    ] {
+        let module = test_module(vec![
+            branch,
+            Ir3Instruction::LoadInt { dst: 1, value: 19 },
+            Ir3Instruction::Jump { target: 4 },
+            Ir3Instruction::LoadInt { dst: 1, value: 47 },
+            Ir3Instruction::Return { value: 1 },
+        ]);
+        let plan = CompactTier1Program::compile(&module).unwrap();
+        for compact in [false, true] {
+            let mut config = test_quickjs_config();
+            config.max_registers = cond;
+            let mut core = InterpreterCore::new(config, "trailing-argument");
+            let depth =
+                core.install_argument_overflow(vec![value.clone()], vec![Label::Internal], 0);
+            let inner = core.install_argument_overflow(Vec::new(), Vec::new(), 0);
+            let unavailable = Err(InterpreterError::RegisterOutOfBounds {
+                register: cond,
+                max: cond,
+            });
+            assert_eq!(core.read_reg_ref(cond), unavailable);
+            core.restore_argument_overflow(inner);
+            let result = core
+                .run_loop_labeled_with_compact_tier1(&module, compact.then_some(&plan))
+                .expect("staged argument is in scope");
+            assert_eq!(result.value, Value::Int(expected));
+            assert_eq!(result.label, Label::Internal);
+            assert_eq!(
+                core.tier_i_specialized_instructions_executed,
+                u64::from(compact)
+            );
+            core.restore_argument_overflow(depth);
+            assert_eq!(core.read_reg_ref(cond), unavailable);
+        }
+    }
+}
+
+#[test]
 fn compact_tier1_number_arithmetic_keeps_accounted_fallbacks() {
     use CompactTier1Opcode as Op;
 

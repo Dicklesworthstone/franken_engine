@@ -2451,16 +2451,20 @@ impl InterpreterCore {
 
     // -- Register access ---------------------------------------------------
 
-    pub(super) fn read_reg(&self, reg: u32) -> Result<Value, InterpreterError> {
+    /// Resolve a source operand without taking ownership. The active call may
+    /// stage trailing arguments beyond the ordinary register window. A hole
+    /// inside the window is still the JavaScript value `undefined`.
+    #[inline]
+    pub(super) fn read_reg_ref(&self, reg: u32) -> Result<&Value, InterpreterError> {
         if reg >= self.config.max_registers {
-            return self.overflow_argument(reg).map(|(value, _)| value.clone());
+            return self.overflow_argument(reg).map(|(value, _)| value);
         }
         let actual_reg = self.register_base + reg as usize;
-        Ok(self
-            .registers
-            .get(actual_reg)
-            .cloned()
-            .unwrap_or(Value::Undefined))
+        Ok(self.registers.get(actual_reg).unwrap_or(&Value::Undefined))
+    }
+
+    pub(super) fn read_reg(&self, reg: u32) -> Result<Value, InterpreterError> {
+        self.read_reg_ref(reg).cloned()
     }
 
     pub(super) fn bigint_literal_construction_peak_bytes(value: &str) -> u64 {
@@ -2554,9 +2558,9 @@ impl InterpreterCore {
         lhs: u32,
         rhs: u32,
     ) -> Result<Option<u64>, InterpreterError> {
-        let left = self.read_reg(lhs)?;
-        let right = self.read_reg(rhs)?;
-        let (Value::BigInt(left), Value::BigInt(right)) = (&left, &right) else {
+        let left = self.read_reg_ref(lhs)?;
+        let right = self.read_reg_ref(rhs)?;
+        let (Value::BigInt(left), Value::BigInt(right)) = (left, right) else {
             return Ok(None);
         };
         let lhs_label = self.get_register_label(lhs)?;

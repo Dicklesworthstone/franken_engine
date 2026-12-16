@@ -13360,60 +13360,58 @@ impl InterpreterCore {
                         .take_pending_hostcall_result_label()
                         .unwrap_or(Label::Public),
                 );
-                let right = || right.clone().unwrap_or(Value::Undefined);
+                let right = right.as_ref().unwrap_or(&Value::Undefined);
                 let (dst, result) = match numeric {
                     Ir3Instruction::Sub { dst, .. } => {
-                        (*dst, self.eval_arith_operands(left, right(), "sub")?)
+                        (*dst, Self::eval_arith_values(&left, right, "sub")?)
                     }
                     Ir3Instruction::Mul { dst, .. } => {
-                        (*dst, self.eval_arith_operands(left, right(), "mul")?)
+                        (*dst, Self::eval_arith_values(&left, right, "mul")?)
                     }
-                    Ir3Instruction::Div { dst, .. } => {
-                        (*dst, self.eval_div_operands(left, right())?)
-                    }
+                    Ir3Instruction::Div { dst, .. } => (*dst, Self::eval_div_values(&left, right)?),
                     Ir3Instruction::Mod { dst, .. } => {
-                        (*dst, self.eval_mod_operands(left, right())?)
+                        (*dst, self.eval_mod_operands(&left, right)?)
                     }
                     Ir3Instruction::Exp { dst, .. } => {
-                        (*dst, self.eval_exp_operands(left, right())?)
+                        (*dst, self.eval_exp_operands(&left, right)?)
                     }
                     Ir3Instruction::Lt { dst, .. } => {
-                        (*dst, self.eval_relational_operands(left, right(), "<")?)
+                        (*dst, self.eval_relational_operands(&left, right, "<")?)
                     }
                     Ir3Instruction::Lte { dst, .. } => {
-                        (*dst, self.eval_relational_operands(left, right(), "<=")?)
+                        (*dst, self.eval_relational_operands(&left, right, "<=")?)
                     }
                     Ir3Instruction::Gt { dst, .. } => {
-                        (*dst, self.eval_relational_operands(left, right(), ">")?)
+                        (*dst, self.eval_relational_operands(&left, right, ">")?)
                     }
                     Ir3Instruction::Gte { dst, .. } => {
-                        (*dst, self.eval_relational_operands(left, right(), ">=")?)
+                        (*dst, self.eval_relational_operands(&left, right, ">=")?)
                     }
                     Ir3Instruction::BitAnd { dst, .. } => {
-                        (*dst, self.eval_bitwise_operands(left, right(), "&")?)
+                        (*dst, self.eval_bitwise_operands(&left, right, "&")?)
                     }
                     Ir3Instruction::BitOr { dst, .. } => {
-                        (*dst, self.eval_bitwise_operands(left, right(), "|")?)
+                        (*dst, self.eval_bitwise_operands(&left, right, "|")?)
                     }
                     Ir3Instruction::BitXor { dst, .. } => {
-                        (*dst, self.eval_bitwise_operands(left, right(), "^")?)
+                        (*dst, self.eval_bitwise_operands(&left, right, "^")?)
                     }
                     Ir3Instruction::Shl { dst, .. } => {
-                        (*dst, self.eval_bitwise_operands(left, right(), "<<")?)
+                        (*dst, self.eval_bitwise_operands(&left, right, "<<")?)
                     }
                     Ir3Instruction::Shr { dst, .. } => {
-                        (*dst, self.eval_bitwise_operands(left, right(), ">>")?)
+                        (*dst, self.eval_bitwise_operands(&left, right, ">>")?)
                     }
                     Ir3Instruction::Ushr { dst, .. } => {
-                        (*dst, self.eval_bitwise_operands(left, right(), ">>>")?)
+                        (*dst, self.eval_bitwise_operands(&left, right, ">>>")?)
                     }
                     Ir3Instruction::UnaryNeg { dst, .. } => {
-                        (*dst, self.eval_unary_neg_operand(left)?)
+                        (*dst, self.eval_unary_neg_operand(&left)?)
                     }
                     Ir3Instruction::UnaryPlus { dst, .. } => {
-                        (*dst, self.eval_unary_plus_operand(left)?)
+                        (*dst, self.eval_unary_plus_operand(&left)?)
                     }
-                    Ir3Instruction::BitNot { dst, .. } => (*dst, self.eval_bit_not_operand(left)?),
+                    Ir3Instruction::BitNot { dst, .. } => (*dst, self.eval_bit_not_operand(&left)?),
                     Ir3Instruction::Inc { dst, .. } => (*dst, Self::step_numeric(&left, 1)?),
                     Ir3Instruction::Dec { dst, .. } => (*dst, Self::step_numeric(&left, -1)?),
                     _ => unreachable!("numeric_conversion_operands covers exactly these operators"),

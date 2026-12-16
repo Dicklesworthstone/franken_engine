@@ -8999,7 +8999,9 @@ impl InterpreterCore {
         flow: &DispatchControlFlow<'_>,
         cond_reg: u32,
     ) -> Result<(), InterpreterError> {
-        if self.all_register_labels_public {
+        // The summary covers the register file. A staged trailing argument
+        // has its own label even when every in-window register is Public.
+        if self.all_register_labels_public && cond_reg < self.config.max_registers {
             return Ok(());
         }
         let cond_label = self.get_register_label(cond_reg)?;

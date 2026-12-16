@@ -48,13 +48,13 @@ class ReleaseCLI(unittest.TestCase):
     def read(self, name):
         return json.loads((self.cwd / name).read_bytes())
 
-    def invoke(self, *args, status=0, error=None):
+    def invoke(self, *args, status=0, error=None, cwd=None):
         proc = subprocess.run(
-            [self.binary, *args], cwd=self.cwd, capture_output=True, text=True,
+            [self.binary, *args], cwd=cwd or self.cwd, capture_output=True, text=True,
             env={"PATH": os.environ["PATH"], "HOME": str(self.cwd), "TMPDIR": str(self.cwd)},
             timeout=45,
         )
-        self.assertEqual(proc.returncode, status, f"{args} in {self.cwd}\n{proc.stderr}\n{proc.stdout[-800:]}")
+        self.assertEqual(proc.returncode, status, f"{args} in {cwd or self.cwd}\n{proc.stderr}\n{proc.stdout[-800:]}")
         if error is not None:
             self.assertIn(error, proc.stderr)
         return proc.stdout
@@ -142,7 +142,8 @@ console.log(qs.stringify({x:a}));
         options = ("--node-builtins", "node26", "--instruction-budget", "1200000")
         report = self.execute("pairs.cjs", source, *options, "--max-heap-bytes", "160000",
                               goal="commonjs")
-        self.check_output(report, "&".join(f"x={i % 10}" for i in range(2048)))
+        pairs = [f"x={i % 10}" for i in range(2048)]
+        self.check_output(report, "&".join(pairs))
         self.invoke("replay", "run", "--mode", "strict", "--trace", "pairs.cjs.json",
                     "--out", "pairs-replay.json")
         replay = self.read("pairs-replay.json")
@@ -165,6 +166,42 @@ console.log(qs.stringify(o),seen.join('/'));
         report = self.execute("getters.cjs", source, "--node-builtins", "node26", goal="commonjs")
         self.check_output(report, "key=3&key=9&key=&later=after&w=42&"
                           "w=a%20b%2Bc%25%20%E4%B9%A1&w=%F0%9F%98%80 key/index")
+
+    def test_relative_module_entry_replays_from_another_directory(self):
+        # The guest and the signed replay must see the same entry directory.
+        # The alternate working directory has a different sibling module.
+        here = self.cwd.resolve()
+        elsewhere = here / "elsewhere"
+        elsewhere.mkdir()
+        self.write("sibling.cjs", "module.exports = 'local';")
+        self.write("elsewhere/sibling.cjs", "module.exports = 'other';")
+        self.write("sibling.mjs", "export const label = 'local';")
+        self.write("elsewhere/sibling.mjs", "export const label = 'other';")
+        cjs = "console.log(__filename, __dirname, require('./sibling.cjs'));"
+        esm = "import { label } from './sibling.mjs'; console.log(label);"
+        for entry, source, flags in (
+            ("app.cjs", cjs, ()),
+            ("app.js", cjs, ("--goal", "commonjs", "--module-root", ".")),
+            ("app.mjs", esm, ("--goal", "module", "--module-root", ".")),
+        ):
+            with self.subTest(entry=entry):
+                self.write(entry, source)
+                trace = entry + ".json"
+                relative = str(Path("elsewhere") / ".." / entry) if flags else entry
+                self.invoke("run", "--extension-id", "relative-entry", "--input", relative,
+                            "--out", trace, *flags)
+                result = self.read(trace)
+                self.check_output(result, "local" if source == esm else f"{here / entry} {here} local")
+                replay_input = result["replay_input"]
+                self.assertEqual(replay_input["source_label"], str(here / entry))
+                if flags:
+                    self.assertEqual(replay_input["module_root"], str(here))
+                replay = json.loads(self.invoke("replay", "run", "--mode", "strict",
+                                                "--trace", str(here / trace), cwd=elsewhere))
+                self.assertIs(replay["complete"], True)
+                self.assertIs(replay["unsigned_execution_content_match"], True)
+                self.assertIs(replay["randomness_transcript_match"], True)
+                self.assertEqual(replay["divergence_count"], 0)
 
     def test_strict_reexecution(self):
         original = self.execute()
@@ -412,7 +449,8 @@ input.on("close", () => console.log(events.join(",")));
                 self.assertEqual(lane["status"], "measured", lane)
                 self.assertTrue(lane["observations_complete"])
                 self.assertEqual(len(lane["measured_ns"]), 5)
-                self.assertTrue(all(ns > 0 for ns in lane["measured_ns"]))
+                for index, ns in enumerate(lane["measured_ns"]):
+                    self.assertGreater(ns, 0, (case["case_id"], name, index))
                 self.assertEqual(len(lane["measured_observation_sha256"]), 5)
         matched = cases["closing"]
         self.assertTrue(matched["behavior_equivalent"])
@@ -465,8 +503,9 @@ input.on("close", () => console.log(events.join(",")));
                 "silent": (b"", b""),
                 "different": (b"987\n" if row["runtime"] == "bun_stable" else b"1234\n", b""),
             }[row["benchmark_id"]]
-            expected = hashlib.sha256(b"".join(len(chunk).to_bytes(8, "little") + chunk
-                                               for chunk in (stdout, stderr))).digest()
+            framed = (len(stdout).to_bytes(8, "little") + stdout
+                      + len(stderr).to_bytes(8, "little") + stderr)
+            expected = hashlib.sha256(framed).digest()
             self.assertEqual(len(row["raw_samples"]), 3)
             for sample in row["raw_samples"]:
                 self.assertEqual(bytes(sample["observable_digest"]), expected)
@@ -583,7 +622,9 @@ input.on("close", () => console.log(events.join(",")));
     def test_memory_pressure_manifest_reaches_correctness_and_measured_runs(self):
         manifest = ROOT / "benchmarks/runtime_comparison/manifest.json"
         case_id = "memory-allocation-pressure"
-        case, = (c for c in json.loads(manifest.read_bytes())["cases"] if c["benchmark_id"] == case_id)
+        matches = [c for c in json.loads(manifest.read_bytes())["cases"] if c["benchmark_id"] == case_id]
+        self.assertEqual(len(matches), 1, (manifest, case_id))
+        case = matches[0]
         source = (manifest.parent / case["program_path"]).read_bytes()
         self.invoke("differential-oracle", "perf", "--manifest", str(manifest), "--case", case_id,
                     "--out", "pressure.json", "--warmup", "1", "--samples", "5",

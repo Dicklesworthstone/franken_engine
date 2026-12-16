@@ -7399,8 +7399,51 @@ fn run_profile_paths_alias(left: &Path, right: &Path) -> std::io::Result<bool> {
     Ok(false)
 }
 
-fn execute_run(args: RunArgs) -> Result<i32, String> {
+// A replay may run in a different working directory. Pin the directory
+// used to resolve the entry and its relative imports *before* reading it.
+// Keep the final component: following a file symlink here would silently
+// move the default module root to the target's parent. Library callers
+// with virtual source labels and ordinary script runs stay independent
+// of the filesystem's idea of a module name.
+fn anchor_run_module_paths(args: &mut RunArgs) -> Result<(), String> {
+    if !args.commonjs_entry && args.parse_goal != ParseGoal::Module {
+        return Ok(());
+    }
+    if args.input.is_relative()
+        && let Some(file) = args.input.file_name()
+    {
+        let parent = args
+            .input
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let dir = parent.canonicalize().map_err(|error| {
+            format!(
+                "failed to resolve source directory `{}`: {error}",
+                parent.display()
+            )
+        })?;
+        args.input = dir.join(file);
+    }
+    path_to_str(&args.input)?;
+    if let Some(root) = args.module_root.as_mut() {
+        if root.is_relative() {
+            // Leave directory validation and containment to the orchestrator.
+            *root = std::path::absolute(&*root).map_err(|error| {
+                format!(
+                    "failed to resolve module root `{}`: {error}",
+                    root.display()
+                )
+            })?;
+        }
+        path_to_str(root)?;
+    }
+    Ok(())
+}
+
+fn execute_run(mut args: RunArgs) -> Result<i32, String> {
     validate_run_profile_path(&args)?;
+    anchor_run_module_paths(&mut args)?;
     let configured_evidence = args
         .evidence_authority
         .as_ref()

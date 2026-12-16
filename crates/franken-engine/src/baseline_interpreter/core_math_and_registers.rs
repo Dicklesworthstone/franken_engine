@@ -8465,30 +8465,61 @@ impl InterpreterCore {
         let Some(current) = self.heap.get(heap_index) else {
             return Err(InterpreterError::ObjectNotFound { id: object_id.0 });
         };
-        // A Public label is stored as no entry: with none for the key, there
-        // is nothing to remove and the estimate stays (bd-9vouw.504). Every
-        // store into a Public-labelled property came through the removal
-        // below: two walks of the label map and a heap write of nothing.
-        if matches!(label, Label::Public)
-            && match key {
-                RuntimePropertyKey::String(key) => current
-                    .property_labels()
-                    .is_none_or(|labels| labels.get_exact(key).is_none()),
-                RuntimePropertyKey::Symbol(symbol) => {
-                    current.property_labels().is_none_or(|labels| {
-                        labels
-                            .baseline_symbol_property(core_symbol_id(*symbol))
-                            .is_none()
-                    })
-                }
+        let labels = current.property_labels();
+        let remove = matches!(label, Label::Public);
+        if let Some(name) = key.as_str() {
+            let old = labels.and_then(|map| map.get(name));
+            if remove && old.is_none() {
+                return Ok(());
             }
+            // A well-formed key cannot activate or drop the exact-only order
+            // table. Even when it exists, only this entry changes size.
+            let exact = labels.is_some_and(|map| map.exact_len() != map.len());
+            let previous = old.map_or(0, |value| {
+                Self::estimate_ordered_label_entry_bytes(name, value, exact)
+            });
+            if remove {
+                self.mutate_heap(|heap| {
+                    heap[heap_index].property_labels_mut().remove(name);
+                });
+                self.estimated_memory_bytes = self.estimated_memory_bytes.saturating_sub(previous);
+                return Ok(());
+            }
+            let next = Self::estimate_ordered_label_entry_bytes(name, label, exact);
+            // The base already includes the whole old map. As for namespace
+            // exports, a second copy of the base plus the incoming entry bounds
+            // both temporary peaks. Near either limit use the exact checks below
+            // to preserve their order and the reported request size.
+            let bound = self
+                .estimated_memory_bytes
+                .saturating_mul(2)
+                .saturating_add(next);
+            if !self.memory_request_exceeds_budget(bound, self.config.max_total_memory_bytes) {
+                let replace = old.is_some();
+                self.apply_memory_component_delta(previous, next)?;
+                self.mutate_heap(|heap| {
+                    let labels = heap[heap_index].property_labels_mut();
+                    if replace {
+                        *labels.get_mut(name).expect("checked property label") = label.clone();
+                    } else {
+                        labels.insert(name.to_owned(), label.clone());
+                    }
+                });
+                return Ok(());
+            }
+        } else if remove
+            && labels.is_none_or(|map| match key {
+                RuntimePropertyKey::String(name) => map.get_exact(name).is_none(),
+                RuntimePropertyKey::Symbol(symbol) => map
+                    .baseline_symbol_property(core_symbol_id(*symbol))
+                    .is_none(),
+            })
         {
             return Ok(());
         }
-        let previous_bytes = current
-            .property_labels()
-            .map_or(0, Self::estimate_execution_seed_ordered_label_map_bytes);
-        if matches!(label, Label::Public) {
+        let previous_bytes =
+            labels.map_or(0, Self::estimate_execution_seed_ordered_label_map_bytes);
+        if remove {
             let key = key.clone();
             self.mutate_heap(|heap| match key {
                 RuntimePropertyKey::String(key) => {

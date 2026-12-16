@@ -12185,6 +12185,86 @@ fn property_label_delete_serde_and_budget_are_accounted_bd_ojvo1() {
 }
 
 #[test]
+fn property_label_updates_match_full_projection_and_both_peaks() {
+    let lone = JsString::from_code_units(&[0xd800]);
+    let custom = Label::Custom {
+        level: 23,
+        name: "variable-width-label".repeat(7),
+    };
+    for tight in [false, true] {
+        let mut core = test_interpreter();
+        let object = core
+            .alloc_object_with_properties(&[("a", Value::Int(7)), ("3", Value::Int(8))])
+            .unwrap();
+        let index = object.0 as usize;
+        let symbol = core.allocate_private_symbol(None).unwrap();
+        let symbol_key = RuntimePropertyKey::Symbol(symbol);
+        core.set_object_runtime_property(object, symbol_key.clone(), Value::Int(9))
+            .unwrap();
+        core.set_own_runtime_property_label(object, &symbol_key, &Label::Confidential)
+            .unwrap();
+        core.sync_estimated_memory_bytes().unwrap();
+        let mut expected = core.heap[index].property_labels().unwrap().clone();
+        for (name, label) in [
+            (JsString::from("a"), Label::Secret),
+            (JsString::from("3"), custom.clone()),
+            (lone.clone(), Label::Confidential),
+            (JsString::from("a"), custom.clone()),
+            (JsString::from("a"), custom.clone()),
+            (JsString::from("3"), Label::Internal),
+            (JsString::from("a"), Label::Public),
+            (JsString::from("a"), Label::Secret),
+            (JsString::from("3"), Label::Public),
+            (JsString::from("3"), Label::Confidential),
+            (lone.clone(), Label::Public),
+            (JsString::from("a"), Label::Public),
+            (JsString::from("3"), Label::Public),
+        ] {
+            let key = RuntimePropertyKey::String(name.clone());
+            let previous =
+                InterpreterCore::estimate_execution_seed_ordered_label_map_bytes(&expected);
+            let before = core.estimated_memory_bytes();
+            let epoch = core.seed_epoch;
+            let mut projected = expected.clone();
+            if matches!(label, Label::Public) {
+                projected.remove_exact(&name);
+            } else {
+                projected.insert_exact(name, label.clone());
+            }
+            let next = InterpreterCore::estimate_execution_seed_ordered_label_map_bytes(&projected);
+            if tight && !matches!(label, Label::Public) {
+                let peak = before + previous.max(next);
+                core.config.max_total_memory_bytes = peak - 1;
+                let result = core.set_own_runtime_property_label(object, &key, &label);
+                assert!(
+                    matches!(result, Err(InterpreterError::MemoryBudgetExceeded {
+                    requested_bytes, max_bytes, ..
+                }) if requested_bytes == peak && max_bytes == peak - 1)
+                );
+                assert_eq!(core.seed_epoch, epoch);
+                assert_eq!(core.estimated_memory_bytes(), before);
+                assert_eq!(core.heap[index].property_labels(), Some(&expected));
+                core.config.max_total_memory_bytes = peak;
+            }
+            core.set_own_runtime_property_label(object, &key, &label)
+                .unwrap();
+            assert_ne!(core.seed_epoch, epoch);
+            assert_eq!(core.heap[index].property_labels(), Some(&projected));
+            assert_eq!(core.estimated_memory_bytes(), before - previous + next);
+            assert_eq!(
+                core.estimated_memory_bytes(),
+                core.recompute_estimated_memory_bytes()
+            );
+            assert_eq!(
+                core.own_stored_runtime_property_label(object, &symbol_key),
+                Label::Confidential
+            );
+            expected = projected;
+        }
+    }
+}
+
+#[test]
 fn inherited_string_and_symbol_labels_follow_the_value_owner_bd_ojvo1() {
     let mut core = test_interpreter();
     let prototype = core

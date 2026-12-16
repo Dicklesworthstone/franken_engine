@@ -725,27 +725,35 @@ fn stable_order<E>(
     if order.len() < 2 {
         return Ok(());
     }
+    if let [a, b] = order {
+        if compare(*a, *b)? == Ordering::Greater {
+            std::mem::swap(a, b);
+        }
+        return Ok(());
+    }
     let middle = order.len() / 2;
     debug_assert!(scratch.len() >= middle);
     let (left, right) = order.split_at_mut(middle);
     stable_order(left, scratch, compare)?;
     stable_order(right, scratch, compare)?;
-    scratch[..middle].copy_from_slice(&order[..middle]);
+    let saved = &mut scratch[..middle];
+    saved.copy_from_slice(&order[..middle]);
     let (mut left, mut right, mut output) = (0, middle, 0);
-    while left < middle && right < order.len() {
+    while left < saved.len() && right < order.len() {
         debug_assert!(output < right);
-        if compare(scratch[left], order[right])? == Ordering::Greater {
-            order[output] = order[right];
-            right += 1;
-        } else {
-            order[output] = scratch[left];
-            left += 1;
-        }
+        let a = saved[left];
+        let b = order[right];
+        let take_right = compare(a, b)? == Ordering::Greater;
+        // Advance exactly one cursor. Equal elements still come from
+        // the left run, even for an inconsistent guest comparator.
+        order[output] = if take_right { b } else { a };
+        left += usize::from(!take_right);
+        right += usize::from(take_right);
         output += 1;
     }
     // If left is exhausted, output == right and this copy is empty. Otherwise
     // right reached the end and only the saved left suffix needs restoring.
-    order[output..right].copy_from_slice(&scratch[left..middle]);
+    order[output..right].copy_from_slice(&saved[left..]);
     Ok(())
 }
 
@@ -817,6 +825,34 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn two_element_merge_never_publishes_a_refused_or_equal_swap() {
+        for result in [
+            Ok(std::cmp::Ordering::Equal),
+            Ok(std::cmp::Ordering::Less),
+            Ok(std::cmp::Ordering::Greater),
+            Err(23),
+        ] {
+            let mut order = [44, 9];
+            let mut scratch = [usize::MAX];
+            let mut calls = Vec::new();
+            let actual = stable_order(&mut order, &mut scratch, &mut |a, b| {
+                calls.push((a, b));
+                result
+            });
+            assert_eq!(calls, [(44, 9)]);
+            assert_eq!(actual, result.map(|_| ()));
+            assert_eq!(
+                order,
+                if result == Ok(std::cmp::Ordering::Greater) {
+                    [9, 44]
+                } else {
+                    [44, 9]
+                }
+            );
         }
     }
 

@@ -2095,6 +2095,7 @@ impl SortCallbacks<'_> {
         self.compare_scalars(module, a, b)
     }
 
+    #[inline(never)]
     fn compare_scalars(
         &mut self,
         module: Option<&Ir3Module>,
@@ -11107,6 +11108,7 @@ impl InterpreterCore {
     /// heap, GC thresholds and snapshot size. Reuse that admission until the
     /// first miss. Hooks, cancellation, numeric operations and every budget
     /// tick are still evaluated for each pair in the original order.
+    #[inline]
     pub(super) fn sort_comparisons<'a>(
         &'a mut self,
         module: Option<&'a Ir3Module>,
@@ -11118,87 +11120,99 @@ impl InterpreterCore {
             pending: None,
         };
         let mut admitted = None;
+        move |a, b| {
+            callbacks.core.charge_native_hole_read()?;
+            if let Some(order) = callbacks.compare_binary(module, a, b) {
+                return Ok(order);
+            }
+            Self::sort_comparison_after_miss(&mut callbacks, module, &mut admitted, a, b)
+        }
+    }
+
+    // Keep the frame publication, argument cloning and possible guest
+    // calls out of the private merge's already-admitted inner loop.
+    #[inline(never)]
+    fn sort_comparison_after_miss(
+        callbacks: &mut SortCallbacks<'_>,
+        module: Option<&Ir3Module>,
+        admitted: &mut Option<CallbackWindow>,
+        a: &Value,
+        b: &Value,
+    ) -> Result<std::cmp::Ordering, InterpreterError> {
+        let comparator = callbacks.comparator;
+        callbacks.flush();
         let scalar = |v: &Value| {
             matches!(
                 v,
                 Value::Int(_) | Value::Float(_) | Value::Bool(_) | Value::Null
             )
         };
-        move |a, b| {
-            callbacks.core.charge_native_hole_read()?;
-            if callbacks.pending.is_some() {
-                if let Some(order) = callbacks.compare_binary(module, a, b) {
-                    return Ok(order);
-                }
-                callbacks.flush();
-            }
-            // Clear before any possible guest operation, including a
-            // comparator's return-value conversion or a sampled call.
-            let records = matches!((a, b), (Value::Object(_), Value::Object(_)));
-            let previous = admitted.take().filter(|_| !records);
-            if let Some(module) = module
-                && matches!(comparator, Value::Closure(_) | Value::Function(_))
-                && (records || (scalar(a) && scalar(b)))
-            {
-                let arguments = [a.clone(), b.clone()];
-                let window = previous.or_else(|| {
-                    let window = callbacks.core.public_callback_window(
-                        module,
-                        comparator,
-                        &Value::Undefined,
-                        &arguments,
-                    )?;
-                    callbacks
-                        .core
-                        .preflight_inline_method_call_with_argument_label(
-                            Some(module),
-                            comparator,
-                            arguments.len(),
-                            None,
-                        )
-                        .ok()?;
-                    Some(window)
-                });
-                if let Some(window) = window
-                    && previous.is_none()
-                {
-                    callbacks.pending = BinaryComparisons::admit(callbacks.core, window);
-                    if let Some(order) = callbacks.compare_binary(Some(module), a, b) {
-                        return Ok(order);
-                    }
-                    callbacks.pending = None;
-                }
-                if !records
-                    && let Some(window) = window
-                    && let Some(result) = callbacks.core.run_public_callback(
-                        module,
-                        comparator,
-                        &arguments,
-                        window,
-                        CallbackUse::ReadOnlyComparison,
-                    )
-                {
-                    // A staged comparison has only Public observations and a
-                    // primitive result. All effects are committed at Return.
-                    debug_assert!(scalar(&result) || matches!(result, Value::Undefined));
-                    let number = Self::coerce_to_float(&result).ok_or_else(|| {
-                        InterpreterError::InternalError {
-                            details: "read-only scalar comparator returned a non-scalar".into(),
-                        }
-                    })?;
-                    admitted = Some(window);
-                    return Ok(number
-                        .partial_cmp(&0.0)
-                        .unwrap_or(std::cmp::Ordering::Equal));
-                }
-            }
-            let ordering =
+        // Clear before any possible guest operation, including a
+        // comparator's return-value conversion or a sampled call.
+        let records = matches!((a, b), (Value::Object(_), Value::Object(_)));
+        let previous = admitted.take().filter(|_| !records);
+        if let Some(module) = module
+            && matches!(comparator, Value::Closure(_) | Value::Function(_))
+            && (records || (scalar(a) && scalar(b)))
+        {
+            let arguments = [a.clone(), b.clone()];
+            let window = previous.or_else(|| {
+                let window = callbacks.core.public_callback_window(
+                    module,
+                    comparator,
+                    &Value::Undefined,
+                    &arguments,
+                )?;
                 callbacks
                     .core
-                    .generic_sort_compare(module, a.clone(), b.clone(), comparator)?;
-            callbacks.core.observe_scoped_callback_result()?;
-            Ok(ordering)
+                    .preflight_inline_method_call_with_argument_label(
+                        Some(module),
+                        comparator,
+                        arguments.len(),
+                        None,
+                    )
+                    .ok()?;
+                Some(window)
+            });
+            if let Some(window) = window
+                && previous.is_none()
+            {
+                callbacks.pending = BinaryComparisons::admit(callbacks.core, window);
+                if let Some(order) = callbacks.compare_binary(Some(module), a, b) {
+                    return Ok(order);
+                }
+                callbacks.pending = None;
+            }
+            if !records
+                && let Some(window) = window
+                && let Some(result) = callbacks.core.run_public_callback(
+                    module,
+                    comparator,
+                    &arguments,
+                    window,
+                    CallbackUse::ReadOnlyComparison,
+                )
+            {
+                // A staged comparison has only Public observations and a
+                // primitive result. All effects are committed at Return.
+                debug_assert!(scalar(&result) || matches!(result, Value::Undefined));
+                let number = Self::coerce_to_float(&result).ok_or_else(|| {
+                    InterpreterError::InternalError {
+                        details: "read-only scalar comparator returned a non-scalar".into(),
+                    }
+                })?;
+                *admitted = Some(window);
+                return Ok(number
+                    .partial_cmp(&0.0)
+                    .unwrap_or(std::cmp::Ordering::Equal));
+            }
         }
+        let ordering =
+            callbacks
+                .core
+                .generic_sort_compare(module, a.clone(), b.clone(), comparator)?;
+        callbacks.core.observe_scoped_callback_result()?;
+        Ok(ordering)
     }
 
     /// Whether `comparator` is a verified pure scope-inert leaf function/closure
@@ -16784,7 +16798,7 @@ mod tests {
 
     #[test]
     fn public_callback_binary_comparisons_publish_the_last_frames_at_every_exit() {
-        use crate::checkpoint::CancellationToken;
+        use crate::checkpoint::{CancellationToken, RevocationSignalOwner};
         use crate::ifc_artifacts::Label;
 
         let floating = ["b-a", "a/b", "b*b", "a===b", "a<b", "a+a"].map(|expr| (expr, false));
@@ -16794,8 +16808,20 @@ mod tests {
                 "function cmp(a,b) {{ return {expression}; }} cmp;"
             ));
             let callee = Value::Function(1);
-            for cancel_at in [None, Some(11), Some(1029)] {
+            for (cancel_at, revoke) in [
+                (None, false),
+                (Some(11), false),
+                (Some(1029), false),
+                (Some(7), true),
+                (Some(1025), true),
+            ] {
                 let token = CancellationToken::new();
+                let authority = RevocationSignalOwner::new();
+                let token = if revoke {
+                    token.with_revocation_signal(authority.signal())
+                } else {
+                    token
+                };
                 let make_core = |optimized: bool| {
                     let mut core = callback_with_capture(&module, Default::default());
                     if !optimized {
@@ -16829,11 +16855,18 @@ mod tests {
                     .expect("warm comparison window");
                 let plan = super::BinaryComparisons::admit(&fast, window).unwrap();
                 assert!(plan.remaining >= 11 && plan.remaining < 30);
+                let mut cancelled = false;
                 {
                     let mut compare = fast.sort_comparisons(Some(&module), &callee);
                     for i in 0..1051 {
                         if cancel_at == Some(i) {
-                            token.cancel();
+                            if revoke {
+                                authority.invalidate();
+                                token.reset();
+                            } else {
+                                token.cancel();
+                            }
+                            assert!(token.is_cancelled());
                         }
                         let left = match i {
                             42 => Value::Undefined,
@@ -16859,10 +16892,16 @@ mod tests {
                         assert_eq!(actual, expected, "{expression} at {i}");
                         if actual.is_err() {
                             assert_eq!(actual, Err(super::InterpreterError::Cancelled));
+                            cancelled = true;
                             break;
                         }
                     }
                 }
+                assert_eq!(
+                    cancelled,
+                    cancel_at.is_some(),
+                    "{expression} at {cancel_at:?}"
+                );
                 assert_eq!(fast.instructions_executed, slow.instructions_executed);
                 assert_eq!(fast.native_hole_reads.get(), slow.native_hole_reads.get());
                 assert_eq!(fast.seed_epoch, slow.seed_epoch);

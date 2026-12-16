@@ -276,7 +276,15 @@ impl CancellationToken {
         }
     }
 
+    #[inline]
     fn authority_revoked(&self) -> bool {
+        // Most dispatches carry only the caller token. Keep the two
+        // lengths beside the epoch check so this case needs no call.
+        (!self.work_scopes.is_empty() || !self.revocations.is_empty()) && self.check_authorities()
+    }
+
+    #[inline(never)]
+    fn check_authorities(&self) -> bool {
         self.work_scopes.iter().any(|scope| scope.is_revoked())
             || self
                 .revocations
@@ -290,6 +298,7 @@ impl CancellationToken {
     }
 
     /// Check if cancellation has been requested.
+    #[inline]
     pub fn is_cancelled(&self) -> bool {
         self.cancel_epoch() > self.state.reset_epoch.load(Ordering::Acquire)
             || self.authority_revoked()

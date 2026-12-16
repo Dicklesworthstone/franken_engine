@@ -288,6 +288,126 @@ fn only_the_exact_retained_owner_inherits_plan_and_frame_widths() {
 }
 
 #[test]
+fn native_callback_plan_is_bound_to_one_retained_allocation() {
+    let owner = Arc::new(lower_entry("const x = 1; x + 2;", ParseGoal::Script, false));
+    let same_ir = Arc::new(owner.as_ref().clone());
+    let mut state = ModuleState::new();
+    state.register_native_callbacks(&owner);
+    state.register_native_callbacks(&owner);
+    assert_eq!(state.native_callbacks.len(), 1);
+    let candidate = &state.native_callbacks[0];
+    for _ in 0..NativeCallbackPlan::WARMUP {
+        assert!(candidate.for_owner(&same_ir).is_none());
+        assert!(candidate.for_owner(&owner).is_none());
+    }
+    let plan = candidate.for_owner(&owner).expect("hot owner built a plan");
+    plan.validate_module(&owner).unwrap();
+    assert!(Arc::ptr_eq(&plan, &candidate.for_owner(&owner).unwrap()));
+    assert!(candidate.for_owner(&same_ir).is_none());
+    drop(owner);
+    assert!(candidate.owner.upgrade().is_none());
+    state.register_native_callbacks(&same_ir);
+    assert_eq!(state.native_callbacks.len(), 1);
+    assert!(state.native_callbacks[0].for_owner(&same_ir).is_none());
+}
+
+#[test]
+fn native_stream_callbacks_use_their_own_plan_and_match_reference_exits() {
+    // The entry is straight-line and defines no repeated loop. More compact
+    // steps than entry IPs must come from the retained methods themselves.
+    let source = format!(
+        "const name = 'node:stream';
+         const streams = require(name);
+         const input = new streams.Readable({{ encoding: 'utf8', read() {{}} }});
+         input.push('ab'.repeat(65));
+         input.push(null);
+         {}
+         console.log(input.readableLength, input.read(2));
+         input.destroy();",
+        "input.read(1);\n".repeat(96)
+    );
+    let module = lower_entry(&source, ParseGoal::Script, true);
+    let plan = CompactTier1Program::compile(&module).unwrap();
+    for mut config in [test_quickjs_config(), test_v8_config()] {
+        config.commonjs_entry = true;
+        config.instruction_budget = 1_000_000;
+        let required = module
+            .function_table
+            .iter()
+            .map(|f| f.frame_size)
+            .max()
+            .unwrap_or(0);
+        crate::reserve_eval_register_capacity(&mut config, required).unwrap();
+        let pair = |config: &InterpreterConfig| {
+            let make = || InterpreterCore::new(config.clone(), "compact-native");
+            (make(), make())
+        };
+        let (mut compact, mut reference) = pair(&config);
+        let actual = compact
+            .execute_with_trace_handoff(&module, Some(&plan), TraceHandoff::RetainInCore)
+            .expect("compact stream callbacks");
+        let expected = reference
+            .execute(&module)
+            .expect("reference stream callbacks");
+        assert_execution_semantics_equal(&actual, &expected);
+        assert_eq!(actual.console_output[0].message, "34 ab");
+        assert_eq!(expected.tier_i_instructions_executed, 0);
+        assert!(actual.tier_i_instructions_executed > module.instructions.len() as u64);
+        assert!(compact.module_state.native_callbacks.iter().any(|entry| {
+            entry.program.get().is_some_and(Option::is_some)
+                && entry.owner.upgrade().is_some_and(|owner| {
+                    owner.header.source_label == "\0franken-engine/native-stream"
+                })
+        }));
+        assert_eq!(
+            compact.estimated_memory_bytes(),
+            reference.estimated_memory_bytes()
+        );
+        assert_scope_restored(&compact);
+        let repeated = compact.execute(&module).expect("forced reference repeat");
+        assert_eq!(repeated.tier_i_instructions_executed, 0);
+        assert_execution_semantics_equal(&repeated, &expected);
+        assert!(
+            compact
+                .module_state
+                .native_callbacks
+                .iter()
+                .all(|entry| entry.program.get().is_none())
+        );
+
+        let cut = expected.instructions_executed * 3 / 4;
+        for cancel in [false, true] {
+            let mut limits = config.clone();
+            if cancel {
+                let token = CancellationToken::new();
+                token.cancel();
+                limits.checkpoint_density = cut;
+                limits.cancellation_token = Some(token);
+            } else {
+                limits.instruction_budget = cut;
+            }
+            let (mut compact, mut reference) = pair(&limits);
+            let actual = compact
+                .execute_with_trace_handoff(&module, Some(&plan), TraceHandoff::RetainInCore)
+                .expect_err("compact partial exit");
+            let expected = reference
+                .execute(&module)
+                .expect_err("reference partial exit");
+            assert_eq!(actual, expected);
+            if cancel {
+                assert_eq!(actual, InterpreterError::Cancelled);
+            }
+            assert!(compact.tier_i_instructions_executed > module.instructions.len() as u64);
+            assert_eq!(compact.instructions_executed, cut);
+            assert_eq!(reference.instructions_executed, cut);
+            assert_eq!(compact.nondeterminism_trace, reference.nondeterminism_trace);
+            assert_eq!(compact.witness_events, reference.witness_events);
+            assert_scope_restored(&compact);
+        }
+    }
+}
+
+#[test]
 fn imported_generator_and_generated_function_keep_their_own_reference_dispatch() {
     use crate::module_resolver::{AllowAllPolicy, DeterministicModuleResolver, ModuleDefinition};
 

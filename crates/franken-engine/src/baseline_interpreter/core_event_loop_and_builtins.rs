@@ -16927,18 +16927,30 @@ impl InterpreterCore {
         std::ptr::from_ref(module) as usize
     }
 
-    /// The entry's compact plan for its borrowed module or the exact retained
-    /// copy authenticated at execution entry (O(1): single `Arc::clone`). An
-    /// imported or generated module never inherits this plan.
+    /// Only the entry and its verified retained copy can use the entry plan.
+    /// A hot, engine-supplied library can instead use its own verified plan
+    /// while the entry has Tier I enabled. Ordinary imports and generated
+    /// functions stay on the reference path.
     #[inline]
     pub(super) fn top_level_compact_tier1_for(
         &self,
         module: &Ir3Module,
     ) -> Option<Arc<CompactTier1Program>> {
-        self.top_level_compact_tier1
-            .as_ref()
-            .filter(|(identity, _)| identity.matches(module))
-            .map(|(_, program)| Arc::clone(program))
+        let (identity, program) = self.top_level_compact_tier1.as_ref()?;
+        if identity.matches(module) {
+            return Some(Arc::clone(program));
+        }
+        if self.module_state.native_callbacks.is_empty()
+            || self.profiling_data.is_some()
+            || self.state_capture_tick.is_some()
+        {
+            return None;
+        }
+        self.retained_cfg_owner(module)?;
+        self.module_state
+            .native_callbacks
+            .iter()
+            .find_map(|plan| plan.for_owner(module))
     }
 
     /// Callees an inline method call runs on the live stack through

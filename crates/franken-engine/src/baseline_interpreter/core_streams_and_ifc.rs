@@ -8525,7 +8525,7 @@ impl InterpreterCore {
         hasher.finalize().into()
     }
 
-    fn retained_cfg_owner(&self, module: &Ir3Module) -> Option<&Arc<Ir3Module>> {
+    pub(super) fn retained_cfg_owner(&self, module: &Ir3Module) -> Option<&Arc<Ir3Module>> {
         self.module_state
             .modules
             .get(&module.header.source_label)
@@ -10429,6 +10429,7 @@ impl InterpreterCore {
         // the seeded heap. Clearing them here would invalidate seeded owners.
         // These remaining tables are execution-local.
         self.gc_remembered_set.clear();
+        self.module_state.native_callbacks.clear();
         self.module_state.modules.clear();
         self.module_state.retained_program_bytes = 0;
         self.module_state.wasm_modules.clear();
@@ -13850,10 +13851,10 @@ impl InterpreterCore {
             AmbientAuthorityGrant::DenyAll
         };
         let allow_native_reuse = !self.config.disable_persistent_native_cache;
-        let (is_cjs, compiled) = if let (Some(native), Some(delivered_native)) = (
-            native_provider.filter(|_| native_path || native_factory.is_some()),
-            delivered.as_ref(),
-        ) {
+        let factory = native_provider.filter(|_| native_path || native_factory.is_some());
+        let (is_cjs, compiled) = if let (Some(native), Some(delivered_native)) =
+            (factory, delivered.as_ref())
+        {
             let parse_goal = if delivered_native.record.syntax == ModuleSyntax::CommonJs {
                 ParseGoal::Script
             } else {
@@ -14235,6 +14236,12 @@ impl InterpreterCore {
         // copy would defeat retained_cfg_owner until the next import. File
         // modules still stay in this realm and pay the full retention cost.
         self.retain_module_program(resolved, &compiled.module)?;
+        // A filename or a native-looking request is never sufficient. Only
+        // the authenticated factory above can publish a native dispatch owner.
+        if factory.is_some() && self.retained_cfg_owner(&compiled.module).is_some() {
+            self.module_state
+                .register_native_callbacks(&compiled.module);
+        }
         self.module_state
             .modules
             .get_mut(resolved)

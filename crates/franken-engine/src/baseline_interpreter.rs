@@ -13764,9 +13764,46 @@ struct GeneratedFunctionStore {
     artifacts: BTreeMap<ContentHash, GeneratedFunctionArtifact>,
 }
 
+/// A source-backed builtin owns its callbacks' IR. Never borrow the importing
+/// script's dispatch table, even when the two modules use identical IPs.
+#[derive(Debug, Clone)]
+struct NativeCallbackPlan {
+    owner: std::sync::Weak<Ir3Module>,
+    cold_entries: Cell<u8>,
+    program: std::cell::OnceCell<Option<Arc<CompactTier1Program>>>,
+}
+
+impl NativeCallbackPlan {
+    // A one-shot require, including its initial wrapper and nested helpers,
+    // shouldn't compile an entire library. Only repeated re-entry pays for it.
+    const WARMUP: u8 = 32;
+
+    fn for_owner(&self, module: &Ir3Module) -> Option<Arc<CompactTier1Program>> {
+        if !std::ptr::eq(self.owner.as_ptr(), module) {
+            return None;
+        }
+        let remaining = self.cold_entries.get();
+        if remaining > 0 {
+            self.cold_entries.set(remaining - 1);
+            return None;
+        }
+        self.program
+            .get_or_init(|| {
+                crate::ir_contract::verify_ir3_specialization(module).ok()?;
+                let program = CompactTier1Program::compile(module)?;
+                program.validate_module(module).ok()?;
+                Some(Arc::new(program))
+            })
+            .clone()
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct ModuleState {
     modules: BTreeMap<String, ModuleRuntimeRecord>,
+    /// Host dispatch metadata only, local to this realm. A weak owner pins
+    /// the allocation identity without extending any guest program lifetime.
+    native_callbacks: Vec<NativeCallbackPlan>,
     /// Owned Wasm state is shared across module/callback snapshots, never
     /// copied or rolled back after a trapped invocation.
     wasm_modules: BTreeMap<String, Rc<wasm_modules::JsWasmModule>>,
@@ -13791,6 +13828,7 @@ impl ModuleState {
     fn new() -> Self {
         Self {
             modules: BTreeMap::new(),
+            native_callbacks: Vec::new(),
             wasm_modules: BTreeMap::new(),
             retained_wasm_bytes: 0,
             wasm_work_pool: None,
@@ -13798,6 +13836,39 @@ impl ModuleState {
             generated_function_stores: BTreeMap::new(),
             retained_generated_function_bytes: 0,
             live_exports: Vec::new(),
+        }
+    }
+
+    fn register_native_callbacks(&mut self, module: &Arc<Ir3Module>) {
+        // Bound both the small linear lookup and the total size of the
+        // instruction- and function-indexed host tables. A miss remains Tier R.
+        const MAX_PROGRAMS: usize = 8;
+        const MAX_ROWS: usize = 65_536;
+        self.native_callbacks
+            .retain(|plan| plan.owner.strong_count() != 0);
+        if self.native_callbacks.len() >= MAX_PROGRAMS {
+            return;
+        }
+        let mut rows = module
+            .instructions
+            .len()
+            .saturating_add(module.function_table.len());
+        for existing in &self.native_callbacks {
+            if let Some(owner) = existing.owner.upgrade() {
+                if Arc::ptr_eq(&owner, module) {
+                    return;
+                }
+                rows = rows
+                    .saturating_add(owner.instructions.len())
+                    .saturating_add(owner.function_table.len());
+            }
+        }
+        if rows <= MAX_ROWS {
+            self.native_callbacks.push(NativeCallbackPlan {
+                owner: Arc::downgrade(module),
+                cold_entries: Cell::new(NativeCallbackPlan::WARMUP),
+                program: std::cell::OnceCell::new(),
+            });
         }
     }
 }

@@ -359,6 +359,29 @@ input.on("close", () => console.log(events.join(",")));
         self.assertFalse(mismatch["admitted"])
         self.assertNotIn("runtime", summary["admitted_case_ids"])
 
+    def test_memory_pressure_manifest_reaches_correctness_and_measured_runs(self):
+        manifest = ROOT / "benchmarks/runtime_comparison/manifest.json"
+        case_id = "memory-allocation-pressure"
+        case, = (c for c in json.loads(manifest.read_bytes())["cases"] if c["benchmark_id"] == case_id)
+        source = (manifest.parent / case["program_path"]).read_bytes()
+        self.invoke("differential-oracle", "perf", "--manifest", str(manifest), "--case", case_id,
+                    "--out", "pressure.json", "--warmup", "1", "--samples", "5",
+                    "--case-timeout-ms", "20000")
+        measured, = self.read("pressure.json")["cases"]
+        self.assertEqual(measured["case_id"], case_id)
+        self.assertEqual(measured["source_sha256"], hashlib.sha256(source).hexdigest())
+        # 2,000 retained blocks of 200 objects. Compare the console and
+        # completion of every invocation, independent of timing admission.
+        observation = json.dumps(["400000\n", "", "undefined", "undefined"], separators=(",", ":"))
+        expected = hashlib.sha256(observation.encode()).hexdigest()
+        for runtime in ("engine", "node", "bun"):
+            lane = measured[runtime]
+            self.assertEqual(lane["status"], "measured", lane)
+            self.assertEqual(lane["warmup_observation_sha256"], [expected])
+            self.assertEqual(lane["measured_observation_sha256"], [expected] * 5)
+        self.assertTrue(measured["behavior_equivalent"], measured["equivalence_detail"])
+        self.assertTrue(measured["measured_lifecycle_equivalent"], measured["measured_lifecycle_detail"])
+
     def test_lockstep_parser(self):
         # Run the release helper in a private workspace with the shipped runtime
         # specs and adapters. Supply both goals in the catalog the CLI reads.

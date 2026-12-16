@@ -16774,6 +16774,21 @@ mod tests {
         )
         .expect("admit the lowered conditional");
         assert_eq!(batch.iterations, trips);
+        let mut periodic = fast.registers.value.clone();
+        let folded = super::branch_loop::attempt(
+            &mut periodic[fast.register_base..],
+            &program.fast_ops_slice()[lo..end],
+            lo,
+            trips,
+            u64::MAX,
+            0,
+            || false,
+        )
+        .expect("admit the same conditional without a short poll interval");
+        assert_eq!(folded.reduced, trips - 1);
+        assert_eq!(folded.ticks, batch.ticks);
+        assert_eq!(folded.writes, batch.writes);
+        assert_eq!(periodic, snapshot);
         reference.config.instruction_budget = reference.instructions_executed + batch.ticks;
         fast.config.instruction_budget =
             fast.instructions_executed + trips * u64::from(quantum.max_iter_cost);
@@ -16797,6 +16812,11 @@ mod tests {
     #[test]
     fn integer_loop_partial_budgets_and_promotions_match_scalar_execution() {
         for source in [
+            "let s=4; for(let i=0;i<5011;++i){if(i%3===0) s+=7; else s+=2;} s;",
+            "let s=4; for(let i=5091;i>0;--i){if(2<i%5) s-=i; else s++;} s;",
+            "let s=4; for(let i=0;i<5011;++i){if((i&5)===4) s+=i;} s;",
+            "let s=3; for(let i=0;i<5011;++i) s=((s+i)^57)&65535; s;",
+            "let s=9; for(let i=5047;i>0;--i) s=(((s-i)|99)&65535)^-3; s;",
             "let n=5; for(let i=5000;i>=0;--i) n+=i*3; n;",
             "let n=7; for(let i=0;i<5021;++i) n=(n*83+i)%777037; n;",
             "let n=9007199254740899; for(let i=2;i<800;++i) n+=i; n;",

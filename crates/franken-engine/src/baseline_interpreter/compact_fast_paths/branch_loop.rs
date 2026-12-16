@@ -37,6 +37,8 @@ struct Step {
 
 pub(super) struct Batch {
     pub(super) iterations: u64,
+    #[cfg(test)]
+    pub(super) reduced: u64,
     pub(super) ticks: u64,
     pub(super) writes: u64,
     pub(super) dirty_end: usize,
@@ -59,6 +61,15 @@ fn compare(op: Op, a: i64, b: i64) -> Option<bool> {
         Op::NotEq | Op::StrictNotEq => a != b,
         _ => return None,
     })
+}
+
+/// One side of a branch adds `bias + slope * counter` to an accumulator.
+/// A direct edge to the induction update leaves the accumulator untouched.
+struct Arm {
+    bias: i64,
+    slope: i64,
+    ticks: u64,
+    writes: u64,
 }
 
 struct Plan {
@@ -173,6 +184,163 @@ impl Plan {
         })
     }
 
+    /// Collapse complete repetitions of a counter-dependent diamond. Follow
+    /// the decoded edges, including any intervening jumps, and charge each
+    /// side its own ticks and writes. Keep the final trip for `run` so every
+    /// scratch register, including a reused Boolean, has its exact last value.
+    #[inline(never)]
+    fn periodic_prefix(&mut self, body: &[FastOp], limit: u64) -> Option<u64> {
+        let project_ip = usize::from(self.start.next);
+        let project = *body.get(project_ip)?;
+        if !matches!(project.opcode, Op::Mod | Op::BitAnd) {
+            return None;
+        }
+        let test_ip = usize::from(self.steps[project_ip].no.next);
+        let test = *body.get(test_ip)?;
+        let branch = self.steps[test_ip];
+        if branch.yes.cost == 0 {
+            return None;
+        }
+        let update = *body.last()?;
+        let join = body.len() - 1;
+        let counter = update.dst;
+        let stride = match update.opcode {
+            Op::Inc if update.lhs == counter => 1,
+            Op::Dec if update.lhs == counter => -1,
+            _ => return None,
+        };
+        let arm_ip = [branch.yes.next, branch.no.next]
+            .into_iter()
+            .map(usize::from)
+            .find(|&ip| ip != join)?;
+        let acc = body.get(arm_ip)?.dst;
+        let carried = (1_u64 << counter) | (1 << acc);
+        let temporary = (1_u64 << self.condition.dst) | (1 << project.dst) | (1 << test.dst);
+        if acc == counter || temporary & carried != 0 || self.integers & carried != carried {
+            return None;
+        }
+        let invariant = |r: u16| {
+            let bit = 1_u64 << r;
+            (self.integers & bit != 0 && (temporary | carried) & bit == 0)
+                .then(|| self.values[slot(r)])
+        };
+        let other = |op: FastOp, reg: u16| {
+            if op.lhs == reg {
+                invariant(op.rhs)
+            } else if op.rhs == reg {
+                invariant(op.lhs)
+            } else {
+                None
+            }
+        };
+        let bound = other(self.condition, counter)?;
+        let threshold = other(test, project.dst)?;
+        let divisor = other(project, counter)?;
+        let period = match project.opcode {
+            Op::Mod if project.lhs == counter => u64::try_from(divisor).ok()?,
+            // Even a sparse mask repeats at the next power of two.
+            Op::BitAnd => (u64::from(divisor as u32) + 1).next_power_of_two(),
+            _ => return None,
+        };
+        if period == 0 || period > limit / 2 || !(64..=4096).contains(&limit) {
+            return None;
+        }
+        let arm = |edge: Edge| {
+            let ip = usize::from(edge.next);
+            let mut arm = Arm {
+                bias: 0,
+                slope: 0,
+                ticks: u64::from(edge.cost),
+                writes: 0,
+            };
+            if ip == join {
+                return Some(arm);
+            }
+            let op = *body.get(ip)?;
+            let next = self.steps[ip].no;
+            if op.dst != acc || usize::from(next.next) != join {
+                return None;
+            }
+            match op.opcode {
+                Op::Inc if op.lhs == acc => arm.bias = 1,
+                Op::Dec if op.lhs == acc => arm.bias = -1,
+                Op::Add | Op::Sub => {
+                    let term = if op.lhs == acc {
+                        op.rhs
+                    } else if op.opcode == Op::Add && op.rhs == acc {
+                        op.lhs
+                    } else {
+                        return None;
+                    };
+                    let sign = if op.opcode == Op::Add { 1 } else { -1 };
+                    if term == counter {
+                        arm.slope = sign;
+                    } else {
+                        arm.bias = sign * invariant(term)?;
+                    }
+                }
+                _ => return None,
+            }
+            arm.ticks += u64::from(next.cost);
+            arm.writes = 1;
+            Some(arm)
+        };
+        let yes = arm(branch.yes)?;
+        let no = arm(branch.no)?;
+        let test_value = |op: FastOp, reg: u16, value, constant| {
+            if op.lhs == reg {
+                compare(op.opcode, value, constant)
+            } else {
+                compare(op.opcode, constant, value)
+            }
+        };
+        let skip = limit - 1;
+        let first = self.values[slot(counter)];
+        let last = first + stride * skip as i64;
+        // A relational guard with a stable bound is monotone. Reject negative
+        // remainders (including -0) and any possible transient widening.
+        if first.min(last) < 0
+            || last > MAX_SAFE_INTEGER
+            || test_value(self.condition, counter, first, bound)? != self.jump_on_true
+            || test_value(self.condition, counter, last, bound)? != self.jump_on_true
+        {
+            return None;
+        }
+        let peak = |arm: &Arm| arm.bias.abs() + arm.slope.abs() * first.max(last);
+        let seed = self.values[slot(acc)];
+        if peak(&yes).max(peak(&no)).checked_mul(skip as i64)? > MAX_SAFE_INTEGER - seed.abs() {
+            return None;
+        }
+        let mut sum = seed;
+        let mut ticks = 0;
+        let mut writes = 0;
+        for offset in 0..period {
+            let start = first + stride * offset as i64;
+            let residue = project.integer_result(start, divisor)?;
+            let side = if test_value(test, project.dst, residue, threshold)? {
+                &yes
+            } else {
+                &no
+            };
+            let visits = (skip - offset).div_ceil(period);
+            let end = start + stride * ((visits - 1) * period) as i64;
+            // The peak bound also bounds twice every partial sum inside i64.
+            sum += side.bias * visits as i64 + side.slope * (start + end) * visits as i64 / 2;
+            ticks += side.ticks * visits;
+            writes += side.writes * visits;
+        }
+        self.values[slot(counter)] = last;
+        self.values[slot(acc)] = sum;
+        if writes != 0 {
+            self.written |= 1_u64 << acc;
+        }
+        self.writes += 4 * skip + writes;
+        let common =
+            2 + self.start.cost + self.steps[project_ip].no.cost + self.steps[join].no.cost;
+        self.ticks += u64::from(common) * skip + ticks;
+        Some(skip)
+    }
+
     #[inline]
     fn run(&mut self, body: &[FastOp], limit: u64) -> Option<u64> {
         let condition = self.condition;
@@ -246,6 +414,8 @@ pub(super) fn attempt(
     let mut plan = Plan::prepare(registers, ops, lo)?;
     let body = &ops[..ops.len() - 2];
     let mut iterations = 0;
+    #[cfg(test)]
+    let mut reduced = 0;
     while iterations < cap {
         // Use the entire SCC width as a conservative bound on a trip. A
         // checkpoint in the middle of a trip is observed at its next header,
@@ -254,7 +424,16 @@ pub(super) fn attempt(
         let chunk = (before_poll / ops.len() as u64)
             .max(1)
             .min(cap - iterations);
-        let completed = plan.run(body, chunk)?;
+        let skipped = if chunk >= 64 {
+            plan.periodic_prefix(body, chunk).unwrap_or(0)
+        } else {
+            0
+        };
+        #[cfg(test)]
+        {
+            reduced += skipped;
+        }
+        let completed = skipped + plan.run(body, chunk - skipped)?;
         iterations += completed;
         if plan.ticks >= next_poll {
             if cancelled() {
@@ -281,6 +460,8 @@ pub(super) fn attempt(
     }
     Some(Batch {
         iterations,
+        #[cfg(test)]
+        reduced,
         ticks: plan.ticks,
         writes: plan.writes,
         dirty_end,
@@ -338,6 +519,114 @@ mod tests {
                 ]
             );
         }
+    }
+
+    #[test]
+    fn branch_loop_periodic_prefix_matches_scalar_edges_and_final_temporaries() {
+        for (opcode, divisor, cmp, reverse, descend, one_sided) in [
+            (Op::Mod, 3, Op::StrictNotEq, false, false, false),
+            (Op::Mod, 11, Op::Lt, true, true, true),
+            (Op::BitAnd, 5, Op::Gte, true, false, false),
+            (Op::BitAnd, 3, Op::Eq, false, true, false),
+        ] {
+            let mut ops = LOOP;
+            ops[0].opcode = opcode;
+            ops[1].opcode = cmp;
+            if reverse {
+                ops[1].lhs = 0;
+                ops[1].rhs = 4;
+                ops[2].opcode = Op::JumpIfNot;
+            }
+            if descend {
+                ops[6].opcode = Op::Dec;
+                ops[7].opcode = Op::Gt;
+            }
+            if one_sided {
+                ops[2].payload = 26;
+            }
+            if opcode == Op::Mod {
+                ops[3].rhs = 6;
+                ops[5].rhs = 7;
+                ops[5].opcode = Op::Add;
+            }
+            let (start, end) = if descend { (5001, 0) } else { (13, 5014) };
+            for cap in [64, 65, 127, 256, 4095, 4096] {
+                let mut values = [1, start, divisor, -17, 0, end, -5, 13].map(Value::Int);
+                let mut reference = Plan::prepare(&values, &ops, 20).unwrap();
+                assert_eq!(reference.run(&ops[..7], cap), Some(cap));
+                let batch = attempt(&mut values, &ops, 20, cap, u64::MAX, 0, || false).unwrap();
+                assert_eq!(batch.reduced, cap - 1);
+                assert_eq!(batch.iterations, cap);
+                assert_eq!(batch.ticks, reference.ticks);
+                assert_eq!(batch.writes, reference.writes);
+                assert_eq!(
+                    batch.dirty_end,
+                    (u64::BITS - reference.written.leading_zeros()) as usize
+                );
+                for (i, value) in values.iter().enumerate() {
+                    let expected = if reference.integers & (1 << i) != 0 {
+                        Value::Int(reference.values[i])
+                    } else {
+                        Value::Bool(reference.values[i] != 0)
+                    };
+                    assert_eq!(*value, expected, "register {i}, cap {cap}, ops {ops:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn branch_loop_periodic_prefix_polls_on_weighted_ticks_and_rejects_mutable_inputs() {
+        let initial = [0, 0, 1, 0, 0, 700].map(Value::Int);
+        let mut values = initial.clone();
+        let mut polls = 0;
+        let batch = attempt(&mut values, &LOOP, 20, 600, 997, 997, || {
+            polls += 1;
+            false
+        })
+        .unwrap();
+        assert!(batch.reduced >= 100);
+        assert_eq!(
+            (batch.iterations, batch.ticks, batch.writes),
+            (600, 4500, 3000)
+        );
+        assert_eq!(polls, 5);
+        assert_eq!(
+            values,
+            [
+                Value::Int(0),
+                Value::Int(600),
+                Value::Int(1),
+                Value::Int(-300),
+                Value::Bool(true),
+                Value::Int(700)
+            ]
+        );
+        for stop in 1..=polls {
+            let mut values = initial.clone();
+            let mut seen = 0;
+            assert!(
+                attempt(&mut values, &LOOP, 20, 600, 997, 997, || {
+                    seen += 1;
+                    seen == stop
+                })
+                .is_none()
+            );
+            assert_eq!(seen, stop);
+            assert_eq!(values, initial);
+        }
+        for (site, input) in [(0, 3), (1, 3), (3, 3), (5, 3)] {
+            let mut ops = LOOP;
+            ops[site].rhs = input;
+            let mut plan = Plan::prepare(&initial, &ops, 20).unwrap();
+            assert!(plan.periodic_prefix(&ops[..7], 128).is_none());
+            assert_eq!((plan.ticks, plan.writes, plan.written), (0, 0, 0));
+        }
+        let mut values = initial;
+        values[3] = Value::Int(MAX_SAFE_INTEGER - 8);
+        let snapshot = values.clone();
+        assert!(attempt(&mut values, &LOOP, 20, 600, u64::MAX, 0, || false).is_none());
+        assert_eq!(values, snapshot);
     }
 
     #[test]

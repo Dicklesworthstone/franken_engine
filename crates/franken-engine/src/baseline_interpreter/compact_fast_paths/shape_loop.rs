@@ -316,6 +316,25 @@ struct WitnessPlan<'a> {
     arr_oids: &'a [ObjectId],
 }
 
+impl WitnessPlan<'_> {
+    // Both ordinary slots and invariant indices have a pre-encoded range.
+    // Variable indices must stay interleaved with these in program order,
+    // including when reconstructing a completed prefix after a bailout.
+    #[inline]
+    fn fold_step(&self, witness: &mut DeterministicEventWitness, step: usize) {
+        let (start, end) = self.step_word_ranges[step];
+        if end > start {
+            fold_witness_words_repeated(
+                self.mode,
+                witness,
+                &self.words[usize::from(start)..usize::from(end)],
+                1,
+                1,
+            );
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ChunkExit {
     Completed,
@@ -665,6 +684,9 @@ fn reduce_property_prefix(
     let mut stored = 0_u16;
     for (&op, &step) in body.iter().zip(steps) {
         let projected = match step {
+            Step::LoadInt { dst, val } => {
+                FastOp::new(Op::LoadInt, 0, u16::from(dst), 0, 0, val as u64)
+            }
             Step::GetProp { dst, prop_idx } if dirty & (1 << prop_idx) == 0 => {
                 let value = i64::from(*slots.get(usize::from(prop_idx))?);
                 FastOp::new(Op::LoadInt, 0, u16::from(dst), 0, 0, value as u64)
@@ -786,18 +808,7 @@ fn run_chunk_witnessed(
                 if !exec_step(step, regs, slots, arr_slices) {
                     return (trips, ChunkExit::Bailed);
                 }
-                if matches!(step, Step::GetProp { .. }) {
-                    let (start, end) = plan.step_word_ranges[step_idx];
-                    if end > start {
-                        fold_witness_words_repeated(
-                            plan.mode,
-                            witness,
-                            &plan.words[usize::from(start)..usize::from(end)],
-                            1,
-                            1,
-                        );
-                    }
-                }
+                plan.fold_step(witness, step_idx);
             }
         }
         trips += 1;
@@ -866,18 +877,7 @@ fn replay_exact(
                 } else {
                     let ok = exec_step(step, regs, slots, arr_slices);
                     debug_assert!(ok, "replaying already-completed trips must succeed");
-                    if matches!(step, Step::GetProp { .. }) {
-                        let (start, end) = plan.step_word_ranges[step_idx];
-                        if end > start {
-                            fold_witness_words_repeated(
-                                plan.mode,
-                                witness,
-                                &plan.words[usize::from(start)..usize::from(end)],
-                                1,
-                                1,
-                            );
-                        }
-                    }
+                    plan.fold_step(witness, step_idx);
                 }
             } else {
                 let ok = exec_step(step, regs, slots, arr_slices);
@@ -1816,6 +1816,7 @@ pub(super) fn attempt(
     let mut arr_oids = [ObjectId(0); MAX_ARR_SLOTS];
     let mut arr_slices: [&[i32]; MAX_ARR_SLOTS] = [&[]; MAX_ARR_SLOTS];
     let mut arr_len = 0usize;
+    let mut variable_index = false;
     let mut witness_words = [0u64; MAX_WITNESS_WORDS];
     let mut witness_word_len = 0usize;
     let mut step_word_ranges = [(0u8, 0u8); MAX_STEPS];
@@ -2161,11 +2162,44 @@ pub(super) fn attempt(
                             arr_len += 1;
                             idx as u8
                         };
-                    steps[step_len] = Step::GetDenseSmi {
-                        dst: dst as u8,
-                        arr_idx,
-                        idx_reg: key_reg as u8,
+                    // A fixed subscript in a straight-line body is either
+                    // defined by a literal before this use, or held in a
+                    // register untouched by the entire loop. Keep the
+                    // receiver in arr_oids so aliasing stores still refuse.
+                    let index = match body[..offset].iter().rfind(|word| word.dst == op.rhs) {
+                        Some(word) if word.opcode == Op::LoadInt => {
+                            u32::try_from(word.payload).ok()
+                        }
+                        None if ops[op_ip..scc_end].iter().all(|word| word.dst != op.rhs) => {
+                            u32::try_from(regs[key_reg]).ok()
+                        }
+                        _ => None,
                     };
+                    let mut end = witness_word_len;
+                    if let Some(index) = index
+                        && let Some(&smi) = slice.get(index as usize)
+                        && PropertyWitnessWords::for_own_index_mode(limits.witness_mode, index, oid)
+                            .append_mix_words_into(
+                                limits.witness_mode,
+                                &mut witness_words,
+                                &mut end,
+                            )
+                    {
+                        step_word_ranges[step_len] = (witness_word_len as u8, end as u8);
+                        witness_word_len = end;
+                        prop_reads_per_iter += 1;
+                        steps[step_len] = Step::LoadInt {
+                            dst: dst as u8,
+                            val: i64::from(smi),
+                        };
+                    } else {
+                        variable_index = true;
+                        steps[step_len] = Step::GetDenseSmi {
+                            dst: dst as u8,
+                            arr_idx,
+                            idx_reg: key_reg as u8,
+                        };
+                    }
                     step_len += 1;
                     defined |= 1u64 << dst;
                     written |= 1u64 << dst;
@@ -2392,7 +2426,12 @@ pub(super) fn attempt(
             &mut regs,
         )
         .unwrap_or(0)
-    } else if cap >= 64 && prop_len != 0 && !has_header_prop && arr_len == 0 && stable_writes == 0 {
+    } else if cap >= 64
+        && (prop_len != 0 || arr_len != 0)
+        && !has_header_prop
+        && !variable_index
+        && stable_writes == 0
+    {
         reduce_property_prefix(
             registers,
             &ops[lo..scc_end],
@@ -2406,7 +2445,7 @@ pub(super) fn attempt(
     } else {
         0
     };
-    let use_witnessed_chunk = arr_len > 0 && limits.witness_mode != WitnessMode::BoundaryOnly;
+    let use_witnessed_chunk = variable_index && limits.witness_mode != WitnessMode::BoundaryOnly;
     let witness_plan = WitnessPlan {
         mode: limits.witness_mode,
         words: &witness_words[..witness_word_len],

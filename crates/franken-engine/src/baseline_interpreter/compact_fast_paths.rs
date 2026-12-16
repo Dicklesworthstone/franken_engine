@@ -14391,6 +14391,27 @@ mod tests {
     fn shape_loop_reduces_only_invariant_or_forwarded_reads() {
         for (src, answer, reduced, stores) in [
             (
+                "const a=[3,11,5,7], b=a; let s=0;
+                 for(let i=0;i<300;++i) s=s+a[0]-b[2]+a[3]; s;",
+                1500,
+                112,
+                0,
+            ),
+            (
+                "const a=[3,11,5,7], k=1; let s=0;
+                 for(let i=0;i<300;++i) s+=a[k]; s;",
+                3300,
+                112,
+                0,
+            ),
+            (
+                "const a=[3,11,5,7]; let s=0;
+                 for(let i=0;i<300;++i) s+=a[2]+a[i&3]+a[1]; s;",
+                6750,
+                0,
+                0,
+            ),
+            (
                 "const f=x=>x; f.cost=7; let sum=0, key='cost';
                  for(let i=0;i<300;i++) sum += f[key]; sum;",
                 2100,
@@ -22389,6 +22410,27 @@ mod tests {
         use crate::deterministic_replay::WitnessMode;
 
         let cases: &[(&str, &str)] = &[
+            (
+                "fixed_and_dynamic_indices_bail_after_a_completed_prefix",
+                "const a=[3,5,7,9], b={x:11}; let s=0;
+                 for (let i=0;i<600;i++) s+=a[1]+b.x+a[i>>5]+a[0];
+                 String(s);",
+            ),
+            (
+                "index_written_later_is_loop_carried",
+                "const a=[3,5,7,9]; let k=0, s=0;
+                 for (let i=0;i<600;i++){s+=a[k]+a[3]; k=(k+1)&3;} s;",
+            ),
+            (
+                "fixed_index_does_not_survive_alias_mutation",
+                "const a=[3,5,7,9], b=a; let s=0;
+                 for (let i=0;i<600;i++){s+=a[1]; b[1]=i;} s;",
+            ),
+            (
+                "fixed_alias_read_bails_on_intermediate_overflow",
+                "const a=[1000000,1]; let s=9007199234740991;
+                 for (let i=0;i<150;i++){s+=a[0]; s-=a[1];} s;",
+            ),
             (
                 "dense_masked_read_2op_header",
                 r#"

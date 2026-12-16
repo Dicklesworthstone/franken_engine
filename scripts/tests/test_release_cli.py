@@ -133,6 +133,39 @@ class ReleaseCLI(unittest.TestCase):
         self.assertTrue(receipt["passed"], receipt["errors"])
         self.check_output(self.execute("run.js", source, *token_limit, *byte_limit), "7")
 
+    def test_querystring_array_under_memory_pressure(self):
+        source = """const qs = require('node:querystring');
+const a = [];
+for (let i=0; i<2048; ++i) a.push(i%10);
+console.log(qs.stringify({x:a}));
+"""
+        options = ("--node-builtins", "node26", "--instruction-budget", "1200000")
+        report = self.execute("pairs.cjs", source, *options, "--max-heap-bytes", "160000",
+                              goal="commonjs")
+        self.check_output(report, "&".join(f"x={i % 10}" for i in range(2048)))
+        self.invoke("replay", "run", "--mode", "strict", "--trace", "pairs.cjs.json",
+                    "--out", "pairs-replay.json")
+        replay = self.read("pairs-replay.json")
+        self.assertEqual(replay["divergence_count"], 0)
+        self.assertIs(replay["complete"], True)
+        self.assertIs(replay["unsigned_execution_content_match"], True)
+        self.invoke("run", "--goal", "commonjs", "--extension-id", "warehouse-closing",
+                    "--input", "pairs.cjs", *options, "--max-heap-bytes", "119000",
+                    status=2, error="memory budget exceeded")
+
+    def test_querystring_observes_keys_and_array_getters_in_order(self):
+        source = """const qs = require('node:querystring');
+const a = [3,,7];
+const seen = [];
+const o = {get key(){seen.push('key');return a;},later:'before',empty:[],w:[42,'a b+c% 乡','😀']};
+Object.defineProperty(o,'ignored',{value:'never',enumerable:false});
+Object.defineProperty(a,'1',{get(){seen.push('index');o.later='after';a.length=2;return 9;}});
+console.log(qs.stringify(o),seen.join('/'));
+"""
+        report = self.execute("getters.cjs", source, "--node-builtins", "node26", goal="commonjs")
+        self.check_output(report, "key=3&key=9&key=&later=after&w=42&"
+                          "w=a%20b%2Bc%25%20%E4%B9%A1&w=%F0%9F%98%80 key/index")
+
     def test_strict_reexecution(self):
         original = self.execute()
         revised = self.execute("revised.js", SETTLEMENT.replace("245", "250"))

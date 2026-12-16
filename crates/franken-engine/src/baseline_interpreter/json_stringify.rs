@@ -868,6 +868,22 @@ impl InterpreterCore {
         Ok((selected, retained))
     }
 
+    /// Keep an Object.keys snapshot admitted while a serializer invokes
+    /// getters. Values must be fetched in order, after the snapshot is made.
+    pub(super) fn with_enumerable_string_keys<T>(
+        &mut self,
+        module: Option<&Ir3Module>,
+        object: ObjectId,
+        visit: impl FnOnce(&mut Self, Vec<JsString>) -> Result<T, InterpreterError>,
+    ) -> Result<T, InterpreterError> {
+        let mut state = StringifyState::default();
+        let result = self
+            .json_stringify_keys(module, object, &mut state)
+            .and_then(|(keys, _)| visit(self, keys));
+        self.json_release_temporary(state.charged);
+        result
+    }
+
     pub(super) fn json_stringify_document(
         &mut self,
         module: Option<&Ir3Module>,

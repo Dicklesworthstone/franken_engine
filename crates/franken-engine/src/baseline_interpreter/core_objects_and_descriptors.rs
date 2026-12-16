@@ -10009,64 +10009,86 @@ impl InterpreterCore {
         Ok(node_qs_escape(input))
     }
 
-    /// bd-qmy52: `querystring.stringify` body over a heap object: own
-    /// properties in ECMAScript `Object.keys` order (canonical array indices
-    /// numerically first, then other strings by creation order), array values expand to
-    /// repeated `key=element` pairs (an EMPTY array contributes nothing, bun:
-    /// `stringify({e: [], f: 'y'})` is `'f=y'`), other values stringify via
-    /// [`Self::qs_stringify_primitive`]; keys and values escape with
-    /// [`node_qs_escape`]. An array receiver's `length` property is skipped
-    /// (approximates its non-enumerability).
+    /// Escape bounded UTF-8 spans so a small result limit also bounds the
+    /// scratch needed before the first percent-encoded byte is admitted.
+    fn qs_append_escaped(
+        &mut self,
+        output: &mut StringOutputBuffer,
+        mut text: &str,
+    ) -> Result<(), InterpreterError> {
+        while !text.is_empty() {
+            let (part, rest) = text.split_at(text.floor_char_boundary(256));
+            if part.chars().all(qs_is_unescaped_char) {
+                output.push_text(self, part)?;
+            } else {
+                output.push_text(self, &node_qs_escape(part))?;
+            }
+            text = rest;
+        }
+        Ok(())
+    }
+
+    /// Snapshot Object.keys, then read each property and each array element
+    /// at the point it is emitted. A failed read or allocation must abort
+    /// the entire operation, never turn a populated array into an empty one.
     pub(super) fn qs_stringify_object(
         &mut self,
+        module: Option<&Ir3Module>,
         object_id: ObjectId,
         sep: &str,
         eq: &str,
-    ) -> Result<String, InterpreterError> {
-        let entries: Vec<(JsString, Value)> = self
-            .heap
-            .get(object_id.0 as usize)
-            .map(|object| {
-                object
-                    .own_runtime_property_keys()
-                    .into_iter()
-                    .filter_map(|key| match key {
-                        RuntimePropertyKey::String(key) => Some(key),
-                        RuntimePropertyKey::Symbol(_) => None,
-                    })
-                    .filter(|key| {
-                        !(object.is_array && key.as_str() == Some("length"))
-                            && self.own_runtime_property_visible(object_id, key)
-                    })
-                    .filter_map(|key| {
-                        object
-                            .own_runtime_property_value(&RuntimePropertyKey::String(key.clone()))
-                            .map(|value| (key, value))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let mut pieces: Vec<String> = Vec::new();
-        for (key, value) in entries {
-            let key_prefix = format!("{}{eq}", self.qs_escape_js_string(&key)?);
-            if let Value::Object(id) = value
-                && self
-                    .heap
-                    .get(id.0 as usize)
-                    .is_some_and(|object| object.is_array)
-            {
-                for element in self.read_array_like_values(id) {
-                    let component = self.qs_stringify_primitive(&element);
-                    let escaped = self.qs_escape_js_string(&component)?;
-                    pieces.push(format!("{key_prefix}{escaped}"));
+        registers: std::ops::Range<u32>,
+    ) -> Result<JsString, InterpreterError> {
+        let saved = self.begin_property_observation(registers)?;
+        // An array returned by a getter may be rooted only in this frame.
+        self.gc_nested_request = None;
+        let mut output = StringOutputBuffer::default();
+        let outcome = self
+            .with_enumerable_string_keys(module, object_id, |core, keys| {
+                let mut first = true;
+                for key in keys {
+                    let value = core.generic_get(
+                        module,
+                        object_id,
+                        &RuntimePropertyKey::String(key.clone()),
+                    )?;
+                    core.observe_scoped_callback_result()?;
+                    let key = key
+                        .as_str()
+                        .ok_or_else(|| core.throw_querystring_invalid_uri_error())?;
+                    let mut emit = |core: &mut Self, item: &Value| {
+                        if !first {
+                            output.push_text(core, sep)?;
+                        }
+                        first = false;
+                        core.qs_append_escaped(&mut output, key)?;
+                        output.push_text(core, eq)?;
+                        let component = core.qs_stringify_primitive(item);
+                        let text = component
+                            .as_str()
+                            .ok_or_else(|| core.throw_querystring_invalid_uri_error())?;
+                        core.qs_append_escaped(&mut output, text)
+                    };
+                    if let Value::Object(id) = value
+                        && core.generic_is_array(id)?
+                    {
+                        let length = core.generic_length(module, id)?;
+                        for index in 0..length {
+                            core.json_charge_work()?;
+                            let element =
+                                core.generic_get(module, id, &Self::generic_index_key(index))?;
+                            core.observe_scoped_callback_result()?;
+                            emit(core, &element)?;
+                        }
+                    } else {
+                        emit(core, &value)?;
+                    }
                 }
-                continue;
-            }
-            let component = self.qs_stringify_primitive(&value);
-            let escaped = self.qs_escape_js_string(&component)?;
-            pieces.push(format!("{key_prefix}{escaped}"));
-        }
-        Ok(pieces.join(sep))
+                Ok(())
+            })
+            .and_then(|()| output.finish(self));
+        output.release(self);
+        self.finish_property_read_observation(saved, outcome)
     }
 
     /// bd-qmy52: build and ARM a JS-catchable `RangeError` carrying Node's
@@ -13141,7 +13163,14 @@ impl InterpreterCore {
                 let Value::Object(object_id) = value else {
                     return Ok(Value::str(""));
                 };
-                Ok(Value::str(self.qs_stringify_object(object_id, &sep, &eq)?))
+                let end = args.start.checked_add(args.count).ok_or(
+                    InterpreterError::RegisterOutOfBounds {
+                        register: args.start,
+                        max: self.config.max_registers,
+                    },
+                )?;
+                self.qs_stringify_object(module, object_id, &sep, &eq, args.start..end)
+                    .map(Value::Str)
             }
             "builtin:QuerystringEscape" => {
                 // Node coerces the argument with String() before escaping

@@ -13026,8 +13026,10 @@ impl InterpreterCore {
         Ok(Value::Promise(promise.0))
     }
 
+    #[cfg(test)]
     pub(super) fn read_array_like_values(&self, obj_id: ObjectId) -> Vec<Value> {
-        self.array_like_values(obj_id).unwrap_or_default()
+        self.array_like_values(obj_id)
+            .expect("test array inspection failed")
     }
 
     pub(super) fn alloc_array_from_values(

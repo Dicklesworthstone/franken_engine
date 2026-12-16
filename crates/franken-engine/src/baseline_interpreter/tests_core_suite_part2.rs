@@ -11249,7 +11249,8 @@ fn baseline_data_property_consumers_use_es_own_key_order() {
             .collect::<Vec<_>>()
     );
     assert_eq!(
-        core.qs_stringify_object(object_id, "&", "=").unwrap(),
+        core.qs_stringify_object(None, object_id, "&", "=", 0..0)
+            .unwrap(),
         "0=6&2=3&10=2&4294967294=9&01=4&4294967295=5&a=7&b=8"
     );
     assert_eq!(
@@ -11259,6 +11260,93 @@ fn baseline_data_property_consumers_use_es_own_key_order() {
             r#"{"0":6,"2":3,"10":2,"4294967294":9,"01":4,"4294967295":5,"a":7,"b":8}"#.to_string()
         )
     );
+}
+
+#[test]
+fn querystring_preserves_every_pair_when_an_array_copy_cannot_fit() {
+    let mut core = quickjs_test_core();
+    let values = (0..1024).map(|i| Value::Int(i % 10)).collect::<Vec<_>>();
+    let expected = (0..1024)
+        .map(|i| format!("k={}", i % 10))
+        .collect::<Vec<_>>()
+        .join("&");
+    let array = core.alloc_array_from_values(&values).unwrap();
+    let object = core.alloc_object_with_prototype(None).unwrap();
+    core.set_object_property(object, "k".to_owned(), Value::Object(array))
+        .unwrap();
+    let render =
+        |core: &mut InterpreterCore| core.qs_stringify_object(None, object, "&", "=", 0..0);
+    let original = core.estimated_memory_bytes();
+    let scratch = core.json_parse_temporary_bytes;
+    core.config.max_total_memory_bytes = original + 12 * 1024;
+    assert!(matches!(
+        core.array_like_values(array),
+        Err(InterpreterError::MemoryBudgetExceeded { .. })
+    ));
+    assert_eq!(render(&mut core).unwrap(), expected.as_str());
+    assert_eq!(core.json_parse_temporary_bytes, scratch);
+
+    core.config.max_total_memory_bytes = original + 2048;
+    assert!(matches!(
+        render(&mut core),
+        Err(InterpreterError::MemoryBudgetExceeded { .. })
+    ));
+    assert_eq!(core.json_parse_temporary_bytes, scratch);
+    core.config.max_total_memory_bytes = original + 12 * 1024;
+    core.config.max_string_size = expected.len() - 1;
+    assert!(
+        matches!(render(&mut core), Err(InterpreterError::StringLimitExceeded { length, max })
+        if length == expected.len() && max + 1 == length)
+    );
+    assert_eq!(core.json_parse_temporary_bytes, scratch);
+    core.config.max_string_size = expected.len();
+    let budget = core.instructions_executed + 97;
+    core.config.instruction_budget = budget;
+    assert!(
+        matches!(render(&mut core), Err(InterpreterError::BudgetExhausted { executed, .. })
+        if executed == budget)
+    );
+    assert_eq!(core.json_parse_temporary_bytes, scratch);
+    core.config.instruction_budget = budget + 100_000;
+    let token = CancellationToken::new();
+    token.cancel();
+    core.config.cancellation_token = Some(token);
+    assert!(matches!(
+        render(&mut core),
+        Err(InterpreterError::Cancelled)
+    ));
+    assert_eq!(core.json_parse_temporary_bytes, scratch);
+    core.config.cancellation_token = None;
+    assert_eq!(render(&mut core).unwrap(), expected.as_str());
+    assert_eq!(core.json_parse_temporary_bytes, scratch);
+    core.config.max_total_memory_bytes = original + 128 * 1024;
+    assert_eq!(core.array_like_values(array).unwrap(), values);
+}
+
+#[test]
+fn querystring_keeps_index_labels_and_escape_boundaries() {
+    let mut core = quickjs_test_core();
+    let prefix = "A".repeat(255);
+    let array = core
+        .alloc_array_from_values(&[Value::str(format!("{prefix}😀 +")), Value::Int(7)])
+        .unwrap();
+    let object = core.alloc_object_with_prototype(None).unwrap();
+    core.set_object_property(object, "a b".to_owned(), Value::Object(array))
+        .unwrap();
+    core.heap
+        .get_mut(array.0 as usize)
+        .unwrap()
+        .property_labels_mut()
+        .insert("0".to_owned(), Label::Secret);
+    let expected = format!("a%20b={prefix}%F0%9F%98%80%20%2B&a%20b=7");
+    assert_eq!(
+        core.qs_stringify_object(None, object, "&", "=", 0..0)
+            .unwrap(),
+        expected.as_str()
+    );
+    assert_eq!(core.pending_hostcall_result_label, Some(Label::Secret));
+    assert!(core.active_inline_callback_context_label.is_none());
+    assert_eq!(core.json_parse_temporary_bytes, 0);
 }
 
 #[test]
@@ -11635,7 +11723,7 @@ fn exact_string_key_consumers_preserve_identity_bd_b12xs_6() {
         Value::str(r#"{"\ud800":8,"�":10,"\ud801":9}"#)
     );
     assert!(matches!(
-        core.qs_stringify_object(object, "&", "="),
+        core.qs_stringify_object(None, object, "&", "=", 0..0),
         Err(InterpreterError::UncaughtException { .. })
     ));
     assert_eq!(

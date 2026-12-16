@@ -4823,12 +4823,18 @@ impl ExecutionOrchestrator {
             });
         }
 
-        let mut delivered = package.clone();
-        delivered.source = record.source.clone();
-        delivered.source_file = Some(record.id.clone());
-        // Source delivery is already closed-world. Do not reinterpret the
-        // opaque resolver id as a filesystem containment root.
-        delivered.module_root = None;
+        // The authorized record replaces all three source fields. Never
+        // copy the caller's (possibly much larger) unrelated source or
+        // reinterpret the opaque resolver id as a filesystem root.
+        let delivered = ExtensionPackage {
+            extension_id: package.extension_id.clone(),
+            source: record.source.clone(),
+            source_file: Some(record.id.clone()),
+            module_root: None,
+            capabilities: package.capabilities.clone(),
+            version: package.version.clone(),
+            metadata: package.metadata.clone(),
+        };
         self.execute_admitted(
             &delivered,
             process_spawn_attempt,
@@ -6158,11 +6164,14 @@ impl ExecutionOrchestrator {
     }
 
     fn package_fingerprint(package: &ExtensionPackage) -> Result<ContentHash, OrchestratorError> {
-        // Sort capabilities for deterministic fingerprint regardless of insertion order.
-        let mut sorted_pkg = package.clone();
-        sorted_pkg.capabilities.sort();
+        // Only capability order is immaterial. Preserve duplicate grants and
+        // every other field in the original serialized package.
+        let mut sorted_pkg = std::borrow::Cow::Borrowed(package);
+        if !package.capabilities.is_sorted() {
+            sorted_pkg.to_mut().capabilities.sort_unstable();
+        }
         let encoded =
-            serde_json::to_vec(&sorted_pkg).map_err(|_| OrchestratorError::EmptySource)?;
+            serde_json::to_vec(sorted_pkg.as_ref()).map_err(|_| OrchestratorError::EmptySource)?;
         Ok(ContentHash::compute(&encoded))
     }
 
@@ -6197,23 +6206,25 @@ impl ExecutionOrchestrator {
         &mut self,
         package: &ExtensionPackage,
     ) -> Result<(u64, String, String), OrchestratorError> {
-        let package_fingerprint = Self::package_fingerprint(package)?;
-        if let Some(reserved) = self.reserved_execution_context.take() {
-            if reserved.package_fingerprint == package_fingerprint {
-                return Ok((
-                    reserved.attempt_index,
-                    reserved.trace_id,
-                    reserved.decision_id,
-                ));
-            }
-            self.reserved_execution_context = Some(reserved.clone());
+        // This fingerprint binds a flow-guard reservation to its consumer.
+        // A fresh attempt has nothing to compare. Keep the reservation in
+        // place until the complete package has matched, including on errors.
+        if let Some(reserved) = &self.reserved_execution_context
+            && reserved.package_fingerprint != Self::package_fingerprint(package)?
+        {
             return Err(OrchestratorError::PreparedExecutionContextMismatch {
-                reserved_extension_id: reserved.extension_id,
+                reserved_extension_id: reserved.extension_id.clone(),
                 requested_extension_id: package.extension_id.clone(),
             });
         }
-
-        Ok(self.allocate_attempt_identifiers())
+        match self.reserved_execution_context.take() {
+            Some(reserved) => Ok((
+                reserved.attempt_index,
+                reserved.trace_id,
+                reserved.decision_id,
+            )),
+            None => Ok(self.allocate_attempt_identifiers()),
+        }
     }
 
     fn prepare_lowering_output(
@@ -14083,6 +14094,89 @@ mod tests {
             // SAFETY: Test validates orchestrator error for prepared execution context mismatch
             other => panic!("unexpected error: {other}"),
         }
+    }
+
+    #[test]
+    fn prepared_package_binds_every_field_and_only_ignores_capability_order() {
+        let mut host = ExecutionOrchestrator::with_defaults();
+        let mut package = simple_package();
+        package.metadata.insert("origin".into(), "α\nβ".into());
+        let first = host.execute(&package).expect("unreserved execution");
+        assert_eq!(first.trace_id, "orch:0");
+        assert!(host.reserved_execution_context.is_none());
+
+        let prepared = host.prepare_next_runtime_flow_guards(&package).unwrap();
+        assert_eq!(prepared.trace_id, "orch:1");
+        let variants: [fn(&mut ExtensionPackage); 7] = [
+            |p| p.extension_id.push('-'),
+            |p| p.source.push(' '),
+            |p| p.source_file = Some("other.js".into()),
+            |p| p.module_root = Some("other-root".into()),
+            |p| p.version.push('0'),
+            |p| p.metadata.clear(),
+            |p| p.capabilities.push("heap_allocate".into()),
+        ];
+        for change in variants {
+            let mut other = package.clone();
+            change(&mut other);
+            assert!(matches!(
+                host.execute(&other),
+                Err(OrchestratorError::PreparedExecutionContextMismatch { .. })
+            ));
+            assert_eq!(host.execution_count(), 1);
+            assert_eq!(host.attempt_counter, 2);
+        }
+
+        package.capabilities.reverse();
+        assert!(package.capabilities.is_sorted());
+        let accepted = host.execute(&package).expect("same capability multiset");
+        assert_eq!(accepted.trace_id, prepared.trace_id);
+        assert_eq!(accepted.decision_id, prepared.decision_id);
+        assert_eq!(accepted.execution_value, "42");
+        assert!(host.reserved_execution_context.is_none());
+        assert_eq!(host.execute(&package).unwrap().trace_id, "orch:2");
+    }
+
+    #[test]
+    fn prepared_package_binds_resolved_bytes_and_identity_before_signed_execution() {
+        let mut host = ExecutionOrchestrator::with_defaults();
+        let identity = host.evidence_verification_identity();
+        let mut resolved = resolved_entry_for_attempt_test();
+        resolved.module.record.syntax = ModuleSyntax::Script;
+        resolved.module.record.source = "console.log(40 + 2);".into();
+        resolved.module.content_hash = resolved.module.record.canonical_hash();
+        let mut caller = package_with_source("throw 'caller bytes';");
+        caller.source_file = Some("caller.ts".into());
+        caller.module_root = Some("unrelated-root".into());
+        caller.version = "1.2.3".into();
+        caller.metadata.insert("owner".into(), "test".into());
+        let delivered = ExtensionPackage {
+            source: "console.log(40 + 2);".into(),
+            source_file: Some("delivered:attempt-entry".into()),
+            module_root: None,
+            ..caller.clone()
+        };
+        let prepared = host.prepare_next_runtime_flow_guards(&delivered).unwrap();
+        let mut other = resolved.clone();
+        other.module.record.source = "console.log(40 + 3);".into();
+        other.module.content_hash = other.module.record.canonical_hash();
+        assert!(matches!(
+            host.execute_resolved_entry(&caller, &other),
+            Err(OrchestratorError::PreparedExecutionContextMismatch { .. })
+        ));
+        assert!(host.ledger().is_empty());
+        let result = host.execute_resolved_entry(&caller, &resolved).unwrap();
+        assert_eq!(result.trace_id, prepared.trace_id);
+        assert_eq!(result.decision_id, prepared.decision_id);
+        assert_eq!(result.source_label, "delivered:attempt-entry");
+        assert_eq!(result.console_output.len(), 1);
+        assert_eq!(result.console_output[0].message, "42");
+        assert!(!result.evidence_entries.is_empty());
+        for entry in &result.evidence_entries {
+            entry.verify_with_trusted_identity(&identity).unwrap();
+        }
+        assert_eq!(caller.source, "throw 'caller bytes';");
+        assert_eq!(caller.module_root.as_deref(), Some("unrelated-root"));
     }
 
     #[test]

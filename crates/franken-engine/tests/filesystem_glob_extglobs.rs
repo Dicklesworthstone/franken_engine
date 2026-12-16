@@ -182,6 +182,42 @@ fn positive_extglobs_preserve_preflight_limits_and_do_not_grant_read_authority()
 }
 
 #[test]
+fn hidden_entries_need_a_matching_segment_and_nullable_repeats_keep_their_suffix() {
+    for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join(".cfg")).unwrap();
+        for name in [".cfg/.env", ".cfg/app", ".env", "a", "ab", "b"] {
+            std::fs::write(root.path().join(name), b"input").unwrap();
+        }
+        let (lines, _) = run(
+            r#"const fs=require('node:fs');
+            console.log(fs.globSync('**/.*').sort().join('|'));
+            console.log(fs.globSync('**/.*/**').sort().join('|'));
+            console.log(fs.globSync('@(a|b)*').sort().join('|'));
+            console.log(fs.globSync('*(?(a|b)|*)').sort().join('|'));
+            console.log(fs.globSync('+(?(a|b)|*)v').sort().join('|'));
+            const typed=fs.globSync('**/.*',{withFileTypes:true});
+            console.log(typed.length,typed.every(e=>typeof e.parentPath==='string' && e.path===undefined));"#,
+            root.path(),
+            &["fs_read"],
+            lane,
+        )
+        .expect("hidden names, nullable alternatives and typed entries");
+        assert_eq!(
+            lines,
+            [
+                ".cfg|.cfg/.env|.env",
+                ".cfg|.cfg/app",
+                "a|ab|b",
+                "a|ab|b",
+                ".env",
+                "3 true"
+            ]
+        );
+    }
+}
+
+#[test]
 fn repeated_and_nested_alternatives_do_not_expand_pattern_combinations() {
     for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
         let root = tempfile::tempdir().unwrap();

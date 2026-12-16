@@ -52,7 +52,9 @@ const cases = [
   '+(a|aa)b', '*(@(a|ab)|b)', '?(@(a|b))', 'thing-@([12]|[34]).@(js|ts)',
   '@(.env|.config)', '@(.env|*.js)', '@(café|é).@(js|ts)', '@(😀|é).js',
   '@(a|b)*', '@(file|thing)*.@(js|ts)', '?(a).env', '*(a).env',
-  '@(|a).env', '+(|a).env', '?(*)*', '*(|a)*', '@(.*|*)', '@(a|.env)*'
+  '@(|a).env', '+(|a).env', '?(*)*', '*(|a)*', '@(.*|*)', '@(a|.env)*',
+  '*(?(a|b)|*)', '+(?(a|b)|*)', '?(a)*', '?(a)@(*)', '@(|a)@(*)', '+([.]x|*)',
+  '*(?(a|b)|*)v', '+(?(a|b)|*)v', '*(|*)v', '@(+(?(a|b)|*))v', '+(a|*)v'
 ];
 
 test('positive extglob operators match the live Node filename oracle', options, () => {

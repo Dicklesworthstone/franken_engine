@@ -41,7 +41,7 @@ async function collect(iterable) { const output = []; for await (const entry of 
 function rows(entries, root) {
   return entries.map(entry => typeof entry === 'string' ? entry :
     [path.relative(root, path.join(entry.parentPath, entry.name)) || '.',
-      entry.isDirectory(), entry.isFile(), entry.isSymbolicLink()]).sort();
+      entry.isDirectory(), entry.isFile(), entry.isSymbolicLink(), entry.path]).sort();
 }
 const patterns = [
   '*', '**', '**/*.js', 'src/**', 'src/', 'src/*/', 'src/*', 'src/??.js',
@@ -64,6 +64,25 @@ for (const [index, pattern] of patterns.entries()) {
     assert.deepEqual((await collect(fs.promises.glob(pattern, { cwd: root }))).sort(), expected);
   });
 }
+test('globstar only enters a hidden subtree through a matching explicit segment', async t => {
+  const root = fixture(t);
+  for (const name of ['.config/.rc', '.config/deep/.leaf', 'src/.inner/.env', 'src/.inner/index']) {
+    const file = path.join(root, name);
+    fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, name);
+  }
+  for (const pattern of ['**/.*', '**/.*/**/.*', '**/.*/**', '**/.env', '**/*.js', '**/.config/**']) {
+    const { io, calls } = factory();
+    const settings = { cwd: root };
+    const expected = fs.globSync(pattern, settings).sort();
+    assert.deepEqual(io.globSync(pattern, settings).sort(), expected, pattern);
+    assert.deepEqual((await collect(io.promises.glob(pattern, settings))).sort(), expected, pattern);
+    if (pattern === '**/.env' || pattern === '**/*.js') {
+      assert(!calls.some(([op, dir]) => op === 'readdirSync' &&
+        (dir.startsWith(root + '/.config') || dir.startsWith(root + '/src/.inner'))), pattern);
+    }
+  }
+});
+
 for (const exclude of [['node_modules/**', 'dist/**'], ['src'], ['**/*.js'], ['src/*'], ['**'], ['**/'], ['.'], ['./'], []]) {
   test(`exclusions agree and prune: ${JSON.stringify(exclude)}`, async t => {
     const root = fixture(t), { io, calls } = factory();

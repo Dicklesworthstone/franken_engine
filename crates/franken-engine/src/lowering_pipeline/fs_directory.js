@@ -413,34 +413,46 @@
       states[id] = { token: token, target: undefined, edges: globList(), guard: false };
       return id;
     }
-    function edge(from, to, repeated) {
+    function edge(from, to) {
       chargeGlob(budget, 1);
-      const edges = states[from].edges; edges[edges.length++] = repeated ? -to - 1 : to;
+      const edges = states[from].edges; edges[edges.length++] = to;
     }
-    function empty() { const id = node(undefined); return { start: id, end: id, tailStars: undefined }; }
+    function empty() {
+      const id = node(undefined);
+      return { start: id, end: id, nullable: true, explicitEmpty: true, repeats: undefined };
+    }
     function append(left, right) {
-      edge(left.end, right.start); left.end = right.end; left.tailStars = right.tailStars;
+      // With a suffix, a nullable first repetition can finish before the
+      // wildcard alternative consumes the first character. Resolve this at
+      // compile time, including when the suffix is outside a nested group.
+      if (left.repeats !== undefined) for (let i = 0; i < left.repeats.length; i++) {
+        const range = left.repeats[i];
+        chargeGlob(budget, range.end - range.start);
+        for (let j = range.start; j < range.end; j++) states[j].guard = false;
+      }
+      left.repeats = right.repeats;
+      left.nullable = left.nullable && right.nullable;
+      left.explicitEmpty = left.explicitEmpty && right.explicitEmpty;
+      edge(left.end, right.start); left.end = right.end;
     }
-    function fragment(text, atStart, nested) {
+    function fragment(text, atStart) {
       const result = empty();
       if (text.length === 0) return result;
+      // Even a bare star cannot begin at a leading dot.
+      result.nullable = false; result.explicitEmpty = false;
       const tokens = globSegment(text, budget, true).tokens;
       const first = tokens[0];
       states[result.start].guard = atStart && !(first &&
         ((first.kind === 'literal' && first.value === '.') ||
           (first.kind === 'class' && !first.negate && classMatches(first, '.'))));
-      // Defer the Node dialect's terminal single-star rule until enclosing
-      // suffixes are known. A star before a suffix (or raw **) may be empty.
-      if (text === '*' && (!nested || atStart)) { result.tailStars = globList(); result.tailStars[0] = result.start; result.tailStars.length = 1; }
       for (let i = 0; i < tokens.length; i++) {
         const token = tokens[i];
         const start = node(token.kind === '*' ? { kind: '?' } : token);
         const end = node(undefined);
         states[start].target = token.kind === '*' ? start : end;
-        if (token.kind === '*') {
-          edge(start, end);
-          edge(result.end, start);
-        } else edge(result.end, start);
+        // A trailing wildcard can consume zero units after an alternative.
+        if (token.kind === '*') edge(start, end);
+        edge(result.end, start);
         result.end = end;
       }
       return result;
@@ -465,82 +477,82 @@
             throw globUnsupported();
           }
           if (offset !== beginning) {
-            append(result, fragment(slice(value, beginning, offset), atStart, nested)); atStart = false;
+            append(result, fragment(slice(value, beginning, offset), atStart)); atStart = false;
           }
           offset += 2;
           // Empty/bare-parenthesized and negative extglobs retain explicit
           // refusal; they are not guessed as literal or negated patterns.
           if (value[offset] === ')') throw globUnsupported();
-          const start = node(undefined), end = node(undefined), tails = globList();
+          const start = node(undefined), end = node(undefined);
+          let nullable = false, explicitEmpty = false, repeats;
           for (;;) {
             const part = sequence(atStart, true, depth + 1);
-            edge(start, part.start); edge(part.end, end);
-            if (part.tailStars !== undefined) for (let i = 0; i < part.tailStars.length; i++) {
-              tails[tails.length++] = part.tailStars[i];
+            nullable = nullable || part.nullable;
+            explicitEmpty = explicitEmpty || part.explicitEmpty;
+            if (part.repeats !== undefined) {
+              if (repeats === undefined) repeats = globList();
+              for (let i = 0; i < part.repeats.length; i++) repeats[repeats.length++] = part.repeats[i];
             }
-            if (c === '+' || c === '*') edge(part.end, start, true);
+            edge(start, part.start); edge(part.end, end);
+            if (c === '+' || c === '*') edge(part.end, start);
             if (value[offset] === ')') { offset++; break; }
             if (value[offset] !== '|') throw globUnsupported();
             offset++;
           }
-          if (c === '?' || c === '*') edge(start, end);
-          append(result, { start: start, end: end, tailStars: tails });
+          if (atStart && ((c === '+' && nullable) || (c === '*' && explicitEmpty))) {
+            // The outer repetition covers any nested deferred guards.
+            repeats = globList();
+            repeats[repeats.length++] = { start: start, end: states.length };
+          }
+          if (c === '?' || c === '*') { edge(start, end); nullable = true; }
+          append(result, { start: start, end: end, nullable: nullable,
+            explicitEmpty: explicitEmpty, repeats: repeats });
           atStart = false; beginning = offset;
           continue;
         }
         if (nested && c === '(') throw globUnsupported();
         offset++;
       }
-      if (offset !== beginning) append(result, fragment(slice(value, beginning, offset), atStart, nested));
+      if (offset !== beginning) append(result, fragment(slice(value, beginning, offset), atStart));
       return result;
     }
     const compiled = sequence(true, false, 0);
-    if (compiled.tailStars !== undefined) for (let i = 0; i < compiled.tailStars.length; i++) {
-      const prefix = states[compiled.tailStars[i]], first = node({ kind: '?' });
-      states[first].target = prefix.edges[0]; prefix.edges[0] = first;
-    }
     return { globstar: false, tokens: undefined, literal: undefined,
       machine: { states: states, start: compiled.start, end: compiled.end } };
   }
   function extglobMatches(machine, name, budget) {
     const states = machine.states;
-    function add(active, seen, code, position) {
-      // Two visits distinguish the first alternative from a repeated one.
-      // Node permits a nullable first repetition before a wildcard alternative
-      // consumes a leading dot. Do not accidentally allow the zero-repeat
-      // bypass itself to count as an iteration.
-      if (seen[code]) return;
-      seen[code] = true;
-      const id = code >> 1;
-      if (position === 0 && (code & 1) === 0 && name[0] === '.' && states[id].guard) return;
-      active[active.length++] = code;
+    function add(active, seen, id, position) {
+      // Repeating a nullable group consumes no input. A leading dot still
+      // needs an explicit match, and each state is visited once per position.
+      if (seen[id]) return;
+      seen[id] = true;
+      if (position === 0 && name[0] === '.' && states[id].guard) return;
+      active[active.length++] = id;
     }
     function closure(active, seen, position) {
       for (let i = 0; i < active.length; i++) {
-        const code = active[i], edges = states[code >> 1].edges;
+        const edges = states[active[i]].edges;
         chargeGlob(budget, edges.length + 1);
-        for (let j = 0; j < edges.length; j++) {
-          const target = edges[j];
-          add(active, seen, target < 0 ? (-target - 1) * 2 + 1 : target * 2 + (code & 1), position);
-        }
+        for (let j = 0; j < edges.length; j++) add(active, seen, edges[j], position);
       }
     }
     let active = globList(), seen = create(null);
-    add(active, seen, machine.start * 2, 0); closure(active, seen, 0);
+    add(active, seen, machine.start, 0); closure(active, seen, 0);
     for (let at = 0; at < name.length; at++) {
       const next = globList(), visited = create(null), c = name[at];
       for (let i = 0; i < active.length; i++) {
-        const state = states[active[i] >> 1], token = state.token;
+        const state = states[active[i]], token = state.token;
         chargeGlob(budget, token !== undefined && token.kind === 'class' ? token.ranges.length + 1 : 1);
         if (token !== undefined && (token.kind === '?' ||
             (token.kind === 'literal' ? c === token.value : classMatches(token, c)))) {
-          add(next, visited, state.target * 2 + 1, at + 1);
+          add(next, visited, state.target, at + 1);
         }
       }
       if (next.length === 0) return false;
       closure(next, visited, at + 1); active = next; seen = visited;
     }
-    return !!(seen[machine.end * 2] || seen[machine.end * 2 + 1]);
+    return !!seen[machine.end];
   }
   function globSegment(value, budget, fragment) {
     if (!fragment && value === '**') return { globstar: true };
@@ -670,25 +682,27 @@
     }
     return states;
   }
-  function advanceGlobs(patterns, states, name, budget) {
+  function advanceGlobs(patterns, states, name, directory, budget) {
     const result = [];
     for (let p = 0; p < patterns.length; p++) {
       const pattern = patterns[p];
       const current = states[p];
       const next = create(null);
-      let hiddenByGlobstar = false;
-      for (let i = 0; i < pattern.segments.length; i++) {
-        if (current[i] && pattern.segments[i].globstar) hiddenByGlobstar = true;
-      }
       chargeGlob(budget, pattern.segments.length + 1);
-      // Node 22 does not admit dot entries through **, even with a dot-leading
-      // tail. An explicitly named dot-directory prefix remains supported.
-      if (name[0] !== '.' || !hiddenByGlobstar) {
-        for (let i = 0; i < pattern.segments.length; i++) {
-          if (!current[i]) continue;
-          const segment = pattern.segments[i];
-          if (segment.globstar) next[i] = true;
-          else if (segmentMatches(segment, name, budget)) next[i + 1] = true;
+      for (let i = 0; i < pattern.segments.length; i++) {
+        if (!current[i]) continue;
+        const segment = pattern.segments[i];
+        if (segment.globstar) {
+          if (name[0] !== '.') next[i] = true;
+        } else if (segmentMatches(segment, name, budget)) {
+          // A discovered prefix before /** must itself be a directory.
+          // A literal root prefix is also matched directly by Node.
+          if (!directory && (i !== 0 || segment.literal === undefined) &&
+              i + 1 < pattern.segments.length && pattern.segments[i + 1].globstar) continue;
+          next[i + 1] = true;
+          // A globstar alone never admits a hidden child. An explicit match
+          // immediately after it also keeps the search alive below that child.
+          if (i > 0 && current[i - 1] && pattern.segments[i - 1].globstar) next[i - 1] = true;
         }
       }
       result[p] = globClosure(pattern, next);
@@ -735,7 +749,6 @@
     // return value is tested for truthiness, not awaited or then-inspected.
     if (config.typed) {
       property(record.value, 'parentPath', directory);
-      property(record.value, 'path', directory);
       return !!apply(config.predicate, undefined, [record.value]);
     }
     if (apply(config.predicate, undefined, [record.name])) return true;
@@ -773,8 +786,8 @@
           accounting.names -= record.name.length; frame.bytes -= record.name.length;
           const name = relative === '' ? record.name : child(relative, record.name);
           const target = child(directory, record.name);
-          const next = advanceGlobs(config.include, states, record.name, config.budget);
-          const blocked = advanceGlobs(config.exclude, exclusions, record.name, config.budget);
+          const next = advanceGlobs(config.include, states, record.name, record.directory, config.budget);
+          const blocked = advanceGlobs(config.exclude, exclusions, record.name, record.directory, config.budget);
           if (globAccepts(config.exclude, blocked, record.directory)) continue;
           const descend = record.directory && globCanDescend(config.include, next);
           const matches = globAccepts(config.include, next, record.directory);
@@ -784,8 +797,7 @@
           // below must still run after it, even when no directory was yielded.
           if (predicateExcludes(config, record, name, directory, descend)) continue;
           if (matches) {
-            property(record.value, 'parentPath', directory);
-            property(record.value, 'path', directory);
+            if (config.typed) property(record.value, 'parentPath', directory);
             yield globResult(config, config.typed ? record.value : name,
               config.typed ? record.name.length + directory.length : name.length);
           }
@@ -809,9 +821,9 @@
           while (split > 0 && physical[split] !== '/') split--;
           const name = slice(physical, split + 1) || '/';
           property(info, 'name', name);
-          property(info, 'parentPath', slice(physical, 0, split) || '/');
-          property(info, 'path', slice(physical, 0, split) || '/');
-          yield globResult(config, info, name.length + (slice(physical, 0, split) || '/').length);
+          const parent = slice(physical, 0, split) || '/';
+          property(info, 'parentPath', parent);
+          yield globResult(config, info, name.length + parent.length);
         } else yield globResult(config, '.', 1);
         publishedRoot = true;
       }

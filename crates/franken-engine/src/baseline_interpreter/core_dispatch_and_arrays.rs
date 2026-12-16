@@ -13644,6 +13644,16 @@ impl InterpreterCore {
         Ok(())
     }
 
+    #[inline]
+    pub(super) fn charge_compact_step(
+        &mut self,
+        checkpoint_guard: &mut Option<CheckpointGuard>,
+    ) -> Result<(), InterpreterError> {
+        self.charge_dispatch_step(checkpoint_guard)?;
+        self.tier_i_instructions_executed = self.tier_i_instructions_executed.saturating_add(1);
+        Ok(())
+    }
+
     #[inline(never)]
     pub(super) fn run_loop_dispatch(
         &mut self,
@@ -13756,6 +13766,9 @@ impl InterpreterCore {
                 }
             }
 
+            // A declined cell cannot become eligible again until the
+            // machine advances. Avoid probing it once per dispatch loop.
+            let mut declined_compact = false;
             // [RC-E1 / g2vrp.15] Tarjan SCC loop-header AARA iteration hoisting:
             // hoist the budget and trampoline checks across up to 2048 verified
             // single-entry acyclic-body iterations. Charge every accepted cell
@@ -13782,15 +13795,18 @@ impl InterpreterCore {
                         if matches!(
                             cell.opcode,
                             CompactTier1Opcode::Baseline | CompactTier1Opcode::Halt
-                        ) || self.compact_instruction_needs_baseline(&cell)
-                        {
+                        ) {
+                            break;
+                        }
+                        if !self.try_execute_compact_tier1_instruction(
+                            flow,
+                            cell,
+                            checkpoint_guard,
+                        )? {
+                            declined_compact = true;
                             break;
                         }
                         ran_any = true;
-                        self.charge_dispatch_step(checkpoint_guard)?;
-                        self.tier_i_instructions_executed =
-                            self.tier_i_instructions_executed.saturating_add(1);
-                        self.execute_compact_tier1_instruction(flow, cell)?;
                         if !self.all_register_labels_public
                             || !self.pc_label_stack.is_empty()
                             || self.gc_safe_point_due()
@@ -13818,7 +13834,8 @@ impl InterpreterCore {
             // for straight-line Compact Tier-I runs.
             // Yield at a loop header or the beginning of a global access run.
             // The IC runner can resume here even after an earlier side exit.
-            if self.profiling_data.is_none()
+            if !declined_compact
+                && self.profiling_data.is_none()
                 && self.state_capture_tick.is_none()
                 && self.pc_label_stack.is_empty()
                 && !self.gc_safe_point_due()
@@ -13831,20 +13848,19 @@ impl InterpreterCore {
             {
                 let mut ran_any = false;
                 for &cell in block {
-                    if (ran_any
+                    if ran_any
                         && self.all_register_labels_public
                         && (program.fast_dispatch_quantum_at(self.ip).is_some()
-                            || program.loop_quantum_at(self.ip).is_some()))
-                        || self.compact_instruction_needs_baseline(&cell)
+                            || program.loop_quantum_at(self.ip).is_some())
                     {
                         break;
                     }
                     let ip_before = self.ip;
+                    if !self.try_execute_compact_tier1_instruction(flow, cell, checkpoint_guard)? {
+                        declined_compact = true;
+                        break;
+                    }
                     ran_any = true;
-                    self.charge_dispatch_step(checkpoint_guard)?;
-                    self.tier_i_instructions_executed =
-                        self.tier_i_instructions_executed.saturating_add(1);
-                    self.execute_compact_tier1_instruction(flow, cell)?;
                     if self.ip != ip_before + 1
                         || !self.pc_label_stack.is_empty()
                         || self.gc_safe_point_due()
@@ -13857,30 +13873,25 @@ impl InterpreterCore {
                 }
             }
 
-            let instr_ref = Self::instruction_with_trampoline(module, trampoline, self.ip)?;
             // Profiling retains the canonical Tier-R handler so its recorder
             // observes the original IR3 instruction on either execution lane.
-            let compact_instruction = if self.profiling_data.is_none() {
-                compact_tier1
-                    .and_then(|program| program.instruction_at(self.ip))
-                    // Observable coercions and non-static property reads
-                    // retain the canonical, reentrant Tier-R handler.
-                    .filter(|compact| !self.compact_instruction_needs_baseline(compact))
-            } else {
-                None
-            };
-            if compact_instruction.is_none()
-                && let Ir3Instruction::LoadBigInt { dst, value } = instr_ref
+            if !declined_compact
+                && self.profiling_data.is_none()
+                && let Some(cell) =
+                    compact_tier1.and_then(|program| program.instruction_at(self.ip))
+                && self.try_execute_compact_tier1_instruction(flow, cell, checkpoint_guard)?
             {
+                continue;
+            }
+            let instr_ref = Self::instruction_with_trampoline(module, trampoline, self.ip)?;
+            if let Ir3Instruction::LoadBigInt { dst, value } = instr_ref {
                 self.preflight_bigint_literal_write(*dst, value)?;
             }
             // An instruction Tier-R always hands to the reentrant path is not
             // cloned: that path reads it in place, and the clone of a HostCall
             // allocated its capability tag only to drop it (bd-9vouw.348).
-            let reentrant_only =
-                compact_instruction.is_none() && self.tier_r_always_reentrant(instr_ref);
-            let mut instr =
-                (compact_instruction.is_none() && !reentrant_only).then(|| instr_ref.clone());
+            let reentrant_only = self.tier_r_always_reentrant(instr_ref);
+            let mut instr = (!reentrant_only).then(|| instr_ref.clone());
             let mut spread_apply_arguments = None;
             self.charge_dispatch_step(checkpoint_guard)?;
 
@@ -13894,12 +13905,6 @@ impl InterpreterCore {
                 None
             };
 
-            if let Some(compact_instruction) = compact_instruction {
-                self.tier_i_instructions_executed =
-                    self.tier_i_instructions_executed.saturating_add(1);
-                self.execute_compact_tier1_instruction(flow, compact_instruction)?;
-                continue;
-            }
             if reentrant_only {
                 // bd-9vouw.501: a spread call `f(...list)` is the Reflect.apply
                 // hostcall over a fresh array; when building the argument list

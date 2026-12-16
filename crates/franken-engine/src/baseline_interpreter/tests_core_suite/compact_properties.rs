@@ -23,6 +23,19 @@ fn read_module(dst: u32) -> Ir3Module {
     ])
 }
 
+fn static_read_module(dst: u32, key: JsString) -> Ir3Module {
+    let mut module = test_module(vec![
+        Ir3Instruction::GetPropertyStatic {
+            obj: 1,
+            key_pool_index: 1,
+            dst,
+        },
+        Ir3Instruction::Return { value: dst },
+    ]);
+    module.constant_pool = vec![JsString::from("other"), key];
+    module
+}
+
 fn assert_property_state_matches(compact: &InterpreterCore, baseline: &InterpreterCore) {
     assert_eq!(compact.ip, baseline.ip);
     assert_eq!(
@@ -77,6 +90,7 @@ fn assert_property_outcomes_match(
 fn compact_own_property_reads_preserve_exact_keys_values_and_aliases_in_both_lanes() {
     let keys = [
         JsString::from("data"),
+        JsString::from("~pk~s:field"),
         JsString::from_code_units(&[0xd800, 0x61]),
     ];
     let values = [
@@ -93,8 +107,12 @@ fn compact_own_property_reads_preserve_exact_keys_values_and_aliases_in_both_lan
         for value in &values {
             // An aliased receiver remains static. Replacing the owned key
             // string must use the accounted Tier-R write instead.
-            for dst in [0, 1, 2] {
-                let module = read_module(dst);
+            for (dst, module) in [0, 1, 2].into_iter().flat_map(|dst| {
+                [
+                    (dst, read_module(dst)),
+                    (dst, static_read_module(dst, key.clone())),
+                ]
+            }) {
                 let plan = CompactTier1Program::compile(&module).expect("property plan");
                 for config in [test_quickjs_config(), test_v8_config()] {
                     let make_core = || {
@@ -159,10 +177,10 @@ fn compact_own_property_reads_fall_back_before_observable_or_accounted_work() {
         "proxy",
         "wrapper",
     ];
-    let module = read_module(0);
-    let plan = CompactTier1Program::compile(&module).expect("property plan");
-    let cell = plan.instruction_at(0).expect("property cell");
-    for case in cases {
+    for (case, static_key) in cases
+        .into_iter()
+        .flat_map(|case| [(case, false), (case, true)])
+    {
         let make_core = || {
             let (mut core, object) = ordinary_read_core(test_quickjs_config());
             match case {
@@ -244,10 +262,28 @@ fn compact_own_property_reads_fall_back_before_observable_or_accounted_work() {
         };
         let mut compact = make_core();
         let mut baseline = make_core();
+        let module = if static_key {
+            let Value::Str(key) = compact.read_reg(2).unwrap() else {
+                panic!("expected a string key")
+            };
+            static_read_module(0, key)
+        } else {
+            read_module(0)
+        };
+        let plan = CompactTier1Program::compile(&module).expect("property plan");
+        let cell = plan.instruction_at(0).expect("property cell");
         let before_epoch = compact.seed_epoch;
         let before_memory = compact.estimated_memory_bytes();
         let before_trace = compact.nondeterminism_trace.clone();
-        assert!(compact.compact_instruction_needs_baseline(&cell), "{case}");
+        // The computed form depends on register 2. A constant key does not.
+        let admitted = static_key && case == "key label";
+        assert_eq!(
+            compact
+                .compact_own_data_property_read(&cell, &module)
+                .is_some(),
+            admitted,
+            "{case}"
+        );
         assert_eq!(
             compact.seed_epoch, before_epoch,
             "guard must be read-only: {case}"
@@ -258,22 +294,33 @@ fn compact_own_property_reads_fall_back_before_observable_or_accounted_work() {
         let expected = baseline.run_loop_labeled(&module);
         assert_property_outcomes_match(actual, expected);
         assert_eq!(
-            compact.tier_i_specialized_instructions_executed, 0,
+            compact.tier_i_specialized_instructions_executed,
+            u64::from(admitted),
             "{case}"
         );
-        assert_eq!(compact.tier_i_instructions_executed, 0, "{case}");
+        assert_eq!(
+            compact.tier_i_instructions_executed,
+            u64::from(admitted),
+            "{case}"
+        );
         assert_property_state_matches(&compact, &baseline);
     }
 }
 
 #[test]
 fn compact_own_property_reads_keep_hooks_and_denials_exact() {
-    let module = read_module(0);
-    let plan = CompactTier1Program::compile(&module).expect("property plan");
-    for action in [
+    for (action, module) in [
         HookAction::Allow,
         HookAction::Terminate("property denied".to_string()),
-    ] {
+    ]
+    .into_iter()
+    .flat_map(|action| {
+        [
+            (action.clone(), read_module(0)),
+            (action, static_read_module(0, JsString::from("data"))),
+        ]
+    }) {
+        let plan = CompactTier1Program::compile(&module).expect("property plan");
         let make_core = || {
             let (mut core, _) = ordinary_read_core(test_quickjs_config());
             let hook = Arc::new(RecordingHook {
@@ -301,9 +348,13 @@ fn compact_own_property_reads_keep_hooks_and_denials_exact() {
 
 #[test]
 fn compact_own_property_reads_preserve_memory_refusal_and_live_seed() {
-    let module = read_module(1);
-    let plan = CompactTier1Program::compile(&module).expect("property plan");
-    for over_budget in [false, true] {
+    for (over_budget, module) in [false, true].into_iter().flat_map(|over| {
+        [
+            (over, read_module(1)),
+            (over, static_read_module(1, JsString::from("data"))),
+        ]
+    }) {
+        let plan = CompactTier1Program::compile(&module).expect("property plan");
         let make_core = || {
             let (mut core, _) = ordinary_read_core(test_quickjs_config());
             let seed = core.capture_execution_seed().expect("live seed");
@@ -349,17 +400,112 @@ fn compact_own_property_reads_preserve_memory_refusal_and_live_seed() {
 }
 
 #[test]
+fn compact_static_keys_keep_exact_witnesses_and_fault_before_an_invalid_pool_read() {
+    use crate::deterministic_replay::WitnessMode;
+    for mode in [
+        WitnessMode::CanonicalPropertyResolution,
+        WitnessMode::ComposableV1,
+        WitnessMode::CompactDiagnosticTuple,
+        WitnessMode::BoundaryOnly,
+    ] {
+        for key in [
+            JsString::from("~pk~wrapped"),
+            JsString::from_code_units(&[0x61, 0xdfff]),
+        ] {
+            let mut module = static_read_module(3, key.clone());
+            module
+                .instructions
+                .insert(0, Ir3Instruction::LoadInt { dst: 3, value: 17 });
+            module.instructions.insert(
+                2,
+                Ir3Instruction::GetPropertyStatic {
+                    obj: 1,
+                    key_pool_index: 65537,
+                    dst: 1,
+                },
+            );
+            let plan = CompactTier1Program::compile(&module).expect("static property block");
+            let make_core = || {
+                let mut config = test_quickjs_config();
+                config.witness_mode = mode;
+                let (mut core, object) = ordinary_read_core(config);
+                core.set_register_label(0, Label::Secret).unwrap();
+                core.set_object_runtime_property(
+                    object,
+                    RuntimePropertyKey::String(key.clone()),
+                    Value::Int(48),
+                )
+                .unwrap();
+                core.sync_estimated_memory_bytes().unwrap();
+                core
+            };
+            let mut compact = make_core();
+            let mut baseline = make_core();
+            let actual = compact.run_loop_labeled_with_compact_tier1(&module, Some(&plan));
+            let expected = baseline.run_loop_labeled(&module);
+            assert!(
+                matches!(
+                    actual,
+                    Err(InterpreterError::StringPoolOutOfBounds {
+                        index: 65537,
+                        pool_size: 2
+                    })
+                ),
+                "{actual:?}"
+            );
+            assert_property_outcomes_match(actual, expected);
+            assert_eq!(compact.read_reg(3).unwrap(), Value::Int(48));
+            assert_eq!(compact.tier_i_instructions_executed, 2);
+            assert_eq!(compact.instructions_executed, 3);
+            assert_property_state_matches(&compact, &baseline);
+        }
+    }
+}
+
+#[test]
+fn compact_cancelled_own_read_keeps_the_receiver_and_publishes_no_event() {
+    for module in [
+        read_module(1),
+        static_read_module(1, JsString::from("data")),
+    ] {
+        let plan = CompactTier1Program::compile(&module).expect("property plan");
+        let token = CancellationToken::new();
+        let mut config = test_quickjs_config();
+        config.checkpoint_density = 1;
+        config.cancellation_token = Some(token.clone());
+        let (mut compact, object) = ordinary_read_core(config.clone());
+        let (mut baseline, _) = ordinary_read_core(config);
+        let cell = plan.instruction_at(0).expect("property cell");
+        assert_eq!(
+            compact.compact_own_data_property_read(&cell, &module),
+            Some((object, Value::Int(41)))
+        );
+        let trace = compact.nondeterminism_trace.clone();
+        let epoch = compact.seed_epoch;
+        token.cancel();
+        let actual = compact.run_loop_labeled_with_compact_tier1(&module, Some(&plan));
+        let expected = baseline.run_loop_labeled(&module);
+        assert_eq!(actual, Err(InterpreterError::Cancelled));
+        assert_eq!(actual, expected);
+        assert_eq!(compact.read_reg(1).unwrap(), Value::Object(object));
+        assert_eq!(compact.nondeterminism_trace, trace);
+        assert_eq!(compact.seed_epoch, epoch);
+        assert_eq!(compact.instructions_executed, 1);
+        assert_eq!(compact.tier_i_instructions_executed, 0);
+        assert_property_state_matches(&compact, &baseline);
+    }
+}
+
+#[test]
 fn compact_property_loop_keeps_budget_and_cancellation_boundaries() {
-    let module = test_module(vec![
-        Ir3Instruction::GetProperty {
-            obj: 1,
-            key: 2,
-            dst: 0,
-        },
-        Ir3Instruction::Jump { target: 0 },
-    ]);
-    let plan = CompactTier1Program::compile(&module).expect("property loop plan");
-    for cancelled in [false, true] {
+    for (cancelled, mut module) in [false, true].into_iter().flat_map(|cancelled| {
+        [
+            (cancelled, read_module(0)),
+            (cancelled, static_read_module(0, JsString::from("data"))),
+        ]
+    }) {
+        module.instructions[1] = Ir3Instruction::Jump { target: 0 };
+        let plan = CompactTier1Program::compile(&module).expect("property loop plan");
         for budget in 0..=13 {
             let mut config = test_quickjs_config();
             config.instruction_budget = budget;
@@ -601,7 +747,12 @@ fn compact_array_indices_keep_non_index_number_keys_on_tier_r() {
         };
         let mut compact = make_core();
         let mut baseline = make_core();
-        assert!(compact.compact_instruction_needs_baseline(&cell), "{key:?}");
+        assert!(
+            compact
+                .compact_own_data_property_read(&cell, &module)
+                .is_none(),
+            "{key:?}"
+        );
         let actual = compact
             .run_loop_labeled_with_compact_tier1(&module, Some(&plan))
             .expect("named property fallback");
@@ -723,7 +874,12 @@ fn compact_array_indices_preserve_provenance_and_shape_fallbacks() {
         let before_epoch = compact.seed_epoch;
         let before_memory = compact.estimated_memory_bytes();
         let before_trace = compact.nondeterminism_trace.clone();
-        assert!(compact.compact_instruction_needs_baseline(&cell), "{case}");
+        assert!(
+            compact
+                .compact_own_data_property_read(&cell, &module)
+                .is_none(),
+            "{case}"
+        );
         assert_eq!(compact.seed_epoch, before_epoch);
         assert_eq!(compact.estimated_memory_bytes(), before_memory);
         assert_eq!(compact.nondeterminism_trace, before_trace);

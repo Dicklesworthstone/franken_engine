@@ -431,18 +431,63 @@ impl CompactNumber {
 }
 
 impl InterpreterCore {
+    /// False returns the same IP to the ordinary handler without charging
+    /// the instruction. A successful guard can be followed by cancellation
+    /// at the checkpoint before any guest effect becomes visible.
     #[inline]
-    pub(super) fn execute_compact_tier1_instruction(
+    pub(super) fn try_execute_compact_tier1_instruction(
         &mut self,
         flow: &core_streams_and_ifc::DispatchControlFlow<'_>,
         instruction: CompactTier1Instruction,
-    ) -> Result<(), InterpreterError> {
+        checkpoint_guard: &mut Option<crate::checkpoint::CheckpointGuard>,
+    ) -> Result<bool, InterpreterError> {
         use CompactTier1Opcode as Op;
 
         let module = flow.module();
         let dst = u32::from(instruction.dst);
         let lhs = u32::from(instruction.lhs);
         let rhs = u32::from(instruction.rhs);
+        if matches!(instruction.opcode, Op::GetProperty | Op::GetPropertyStatic) {
+            let Some((object_id, value)) =
+                self.compact_own_data_property_read(&instruction, module)
+            else {
+                return Ok(false);
+            };
+            // Only instruction accounting and the cancellation check
+            // separate this read from publication. Neither can mutate the
+            // receiver, operands or labels. Read the key before a possible
+            // aliasing destination write.
+            self.charge_compact_step(checkpoint_guard)?;
+            if instruction.opcode == Op::GetPropertyStatic {
+                let name = &module.constant_pool[instruction.payload as usize];
+                if let Some(text) = name.as_str() {
+                    self.capture_own_property_resolution_found_str(text, object_id);
+                } else {
+                    let key = RuntimePropertyKey::String(name.clone());
+                    self.capture_property_resolution_found(&key, object_id, 0);
+                }
+            } else {
+                match &self.registers[self.register_base + rhs as usize] {
+                    Value::Str(key) => {
+                        let key = RuntimePropertyKey::String(key.clone());
+                        self.capture_property_resolution_found(&key, object_id, 0);
+                    }
+                    key => {
+                        let index = Self::compact_numeric_array_index(key)
+                            .expect("compact numeric key was checked before dispatch");
+                        self.capture_index_property_resolution_found(index, object_id, 0);
+                    }
+                }
+            }
+            self.write_static_slot(StaticWriteSlot(self.register_base + dst as usize), value);
+            self.record_tier_i_specialization();
+            self.ip += 1;
+            return Ok(true);
+        }
+        if self.compact_needs_observable_coercion(&instruction) {
+            return Ok(false);
+        }
+        self.charge_compact_step(checkpoint_guard)?;
         match instruction.opcode {
             Op::Baseline => unreachable!("baseline cells never enter compact dispatch"),
             Op::LoadInt => {
@@ -493,49 +538,8 @@ impl InterpreterCore {
                 }
                 self.ip += 1;
             }
-            Op::GetProperty => {
-                // The dispatch loop checks this guard before accounting for
-                // the cell, including inside hoisted blocks and loop quanta.
-                // Only instruction counters change between that same-IP
-                // proof and this read. No guest code, register write, or
-                // mutable VM operation can invalidate the proven labels,
-                // object exclusions, or static destination. Keep those
-                // metadata checks out of the executor.
-                let Value::Object(object_id) = &self.registers[self.register_base + lhs as usize]
-                else {
-                    unreachable!("compact property receiver was checked before dispatch")
-                };
-                let object_id = *object_id;
-                let value = match &self.registers[self.register_base + rhs as usize] {
-                    Value::Str(key) => {
-                        let value = self.heap[object_id.0 as usize]
-                            .properties
-                            .get_exact_value(key)
-                            .expect("compact own data property was checked before dispatch");
-                        let key = RuntimePropertyKey::String(key.clone());
-                        self.capture_property_resolution_found(&key, object_id, 0);
-                        value
-                    }
-                    key => {
-                        // The guard proved an exact canonical array index;
-                        // numeric -0 and +0 both address property "0".
-                        let index = match key {
-                            Value::Int(index) => *index as u32,
-                            Value::Float(index) => index.inner() as u32,
-                            _ => unreachable!("compact numeric key was checked before dispatch"),
-                        };
-                        let value = self.heap[object_id.0 as usize]
-                            .properties
-                            .get_index_value(index)
-                            .expect("compact own array element was checked before dispatch");
-                        self.capture_index_property_resolution_found(index, object_id, 0);
-                        value
-                    }
-                };
-                let slot = StaticWriteSlot(self.register_base + dst as usize);
-                self.write_static_slot(slot, value);
-                self.record_tier_i_specialization();
-                self.ip += 1;
+            Op::GetProperty | Op::GetPropertyStatic => {
+                unreachable!("property reads are checked and committed before scalar operations")
             }
             Op::Add => {
                 if let Some((result, slot)) =
@@ -744,7 +748,7 @@ impl InterpreterCore {
             }
             Op::Halt => return Err(InterpreterError::Halted),
         }
-        Ok(())
+        Ok(true)
     }
 
     #[inline(always)]
@@ -7273,10 +7277,15 @@ impl InterpreterCore {
     /// Reuse the ordinary-object exclusions used by Tier R; keys requiring
     /// conversion, accessors, exotic objects, and additional IFC provenance
     /// must enter the canonical handler before any instruction is charged.
-    fn check_compact_own_data_property_read(&self, dst: u32, obj: u32, key: u32) -> Option<()> {
+    pub(super) fn compact_own_data_property_read(
+        &self,
+        compact: &CompactTier1Instruction,
+        module: &Ir3Module,
+    ) -> Option<(ObjectId, Value)> {
+        let dst = u32::from(compact.dst);
+        let obj = u32::from(compact.lhs);
         if dst >= self.config.max_registers
             || obj >= self.config.max_registers
-            || key >= self.config.max_registers
             || self.pending_hostcall_result_label.is_some()
             || self.legacy_regexp_read_label.is_some()
             || self
@@ -7290,44 +7299,56 @@ impl InterpreterCore {
             return None;
         }
         let actual_obj = self.register_base.checked_add(obj as usize)?;
-        let actual_key = self.register_base.checked_add(key as usize)?;
         let actual_dst = self.register_base.checked_add(dst as usize)?;
-        if !matches!(self.register_labels.get(actual_obj), Some(Label::Public))
-            || !matches!(self.register_labels.get(actual_key), Some(Label::Public))
-        {
+        if !matches!(self.register_labels.get(actual_obj), Some(Label::Public)) {
             return None;
         }
         let Value::Object(object_id) = self.registers.get(actual_obj)? else {
             return None;
         };
-        let (value, stored_label) = match self.registers.get(actual_key)? {
-            Value::Str(key) => {
-                let runtime_key = RuntimePropertyKey::String(key.clone());
-                let object = self.ordinary_own_property_read_object(*object_id, &runtime_key)?;
-                (
-                    object.properties.get_exact_value(key)?,
-                    object
-                        .property_labels()
-                        .and_then(|labels| labels.get_exact(key)),
-                )
+        // A pool operand has no key register. In particular, register zero
+        // may carry an unrelated non-public label. An invalid pool index
+        // must still fault on Tier R at the original instruction boundary.
+        let named = |key: &JsString| {
+            let runtime_key = RuntimePropertyKey::String(key.clone());
+            let object = self.ordinary_own_property_read_object(*object_id, &runtime_key)?;
+            Some((
+                object.properties.get_exact_value(key)?,
+                object
+                    .property_labels()
+                    .and_then(|labels| labels.get_exact(key)),
+            ))
+        };
+        let (value, stored_label) = if compact.opcode == CompactTier1Opcode::GetPropertyStatic {
+            named(module.constant_pool.get(compact.payload as usize)?)?
+        } else {
+            if u32::from(compact.rhs) >= self.config.max_registers {
+                return None;
             }
-            key => {
-                let index = Self::compact_numeric_array_index(key)?;
-                let object = self.ordinary_own_property_read_storage(*object_id)?;
-                let length = object.cached_dense_length?;
-                if index >= length
-                    || !self.array_cache_matches_visible_length(*object_id, length as usize)
-                {
-                    return None;
+            let actual_key = self.register_base.checked_add(usize::from(compact.rhs))?;
+            if !matches!(self.register_labels.get(actual_key), Some(Label::Public)) {
+                return None;
+            }
+            match self.registers.get(actual_key)? {
+                Value::Str(key) => named(key)?,
+                key => {
+                    let index = Self::compact_numeric_array_index(key)?;
+                    let object = self.ordinary_own_property_read_storage(*object_id)?;
+                    let length = object.cached_dense_length?;
+                    if index >= length
+                        || !self.array_cache_matches_visible_length(*object_id, length as usize)
+                    {
+                        return None;
+                    }
+                    // A hole must fall back even if a low-level cached length
+                    // still covers it: its prototype can supply data or a getter.
+                    (
+                        object.properties.get_index_value(index)?,
+                        object
+                            .property_labels()
+                            .and_then(|labels| labels.get_index(index)),
+                    )
                 }
-                // A hole must fall back even if a low-level cached length
-                // still covers it: its prototype can supply data or a getter.
-                (
-                    object.properties.get_index_value(index)?,
-                    object
-                        .property_labels()
-                        .and_then(|labels| labels.get_index(index)),
-                )
             }
         };
         if !Self::static_register_value(&value)
@@ -7339,7 +7360,7 @@ impl InterpreterCore {
         {
             return None;
         }
-        Some(())
+        Some((*object_id, value))
     }
 
     pub(super) fn capture_property_resolution_found(
@@ -11859,24 +11880,13 @@ impl InterpreterCore {
         })
     }
 
-    /// Check dynamic Tier-I preconditions before charging a compact cell.
-    /// Observable coercions and non-static property reads must reenter the
-    /// canonical handler at the same IP, including within hoisted runs.
-    pub(super) fn compact_instruction_needs_baseline(
-        &self,
-        compact: &CompactTier1Instruction,
-    ) -> bool {
+    /// Observable operand coercions must enter the canonical handler at
+    /// the original IP, including within hoisted runs.
+    fn compact_needs_observable_coercion(&self, compact: &CompactTier1Instruction) -> bool {
         use CompactTier1Opcode as Op;
         let needs =
             |register: u16| self.register_needs_observable_to_primitive(u32::from(register));
         match compact.opcode {
-            Op::GetProperty => self
-                .check_compact_own_data_property_read(
-                    u32::from(compact.dst),
-                    u32::from(compact.lhs),
-                    u32::from(compact.rhs),
-                )
-                .is_none(),
             Op::Add
             | Op::Sub
             | Op::Mul

@@ -17916,6 +17916,7 @@ enum CompactTier1Opcode {
     JumpIfNot,
     JumpIfNullish,
     Halt,
+    GetPropertyStatic,
 }
 
 /// Fixed-width Tier-I cell. The eight-byte scalar payload holds exact integer
@@ -18761,6 +18762,17 @@ impl CompactTier1Program {
             Ir3Instruction::GetProperty { obj, key, dst } => {
                 CompactTier1Instruction::with_binary(Op::GetProperty, *dst, *obj, *key)
             }
+            Ir3Instruction::GetPropertyStatic {
+                obj,
+                key_pool_index,
+                dst,
+            } => Some(CompactTier1Instruction::new(
+                Op::GetPropertyStatic,
+                u16::try_from(*dst).ok()?,
+                u16::try_from(*obj).ok()?,
+                0,
+                u64::from(*key_pool_index),
+            )),
             Ir3Instruction::Add { dst, lhs, rhs } => {
                 CompactTier1Instruction::with_binary(Op::Add, *dst, *lhs, *rhs)
             }

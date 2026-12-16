@@ -1519,12 +1519,18 @@ mod tests {
             );
             assert!(!core.heap[slot].properties.is_materialized_view_cached());
             core.write_reg(1, input).unwrap();
-            assert!(!core.compact_instruction_needs_baseline(&get));
+            assert_eq!(
+                core.compact_own_data_property_read(&get, &module),
+                Some((id, expected.clone()))
+            );
             assert!(!core.heap[slot].properties.is_materialized_view_cached());
             let flow = crate::baseline_interpreter::core_streams_and_ifc::DispatchControlFlow::new(
                 &module,
             );
-            core.execute_compact_tier1_instruction(&flow, get).unwrap();
+            assert!(
+                core.try_execute_compact_tier1_instruction(&flow, get, &mut None)
+                    .unwrap()
+            );
             assert_eq!(core.read_reg(2).unwrap(), expected);
             assert_eq!(
                 core.ordinary_own_property_fast_read(id, &key),
@@ -1535,7 +1541,7 @@ mod tests {
         let key = InterpreterCore::generic_index_key(2047);
         core.set_own_runtime_property_label(id, &key, &Label::Secret)
             .unwrap();
-        assert!(core.compact_instruction_needs_baseline(&get));
+        assert!(core.compact_own_data_property_read(&get, &module).is_none());
         assert_eq!(
             core.ordinary_own_property_fast_read(id, &key),
             Some((Value::Int(2062), Some(Label::Secret)))

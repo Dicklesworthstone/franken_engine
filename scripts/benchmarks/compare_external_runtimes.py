@@ -31,6 +31,7 @@ NAMES = ("frankenengine", "node", "quickjs")
 OPTIONAL_NAMES = ("bun",)
 ALL_NAMES = NAMES + OPTIONAL_NAMES
 COLD_NAMES = ("frankenengine", "node", "bun")
+FULL_WITNESS_MODES = ("canonical", "composable-v1")
 COLD_CV_LIMIT = 0.15
 MAX_OUTPUT = 16 * 1024 * 1024
 LIMIT_MAX = {"instruction_budget": 2**64 - 1, "max_heap_objects": 2**32 - 1,
@@ -93,6 +94,24 @@ def execute(command: list[str], timeout: float, accepted_exit_codes: tuple[int, 
     return result
 
 
+def replay_evidence(report: dict[str, Any]) -> dict[str, Any]:
+    replay = report["replay_input"]
+    # Canonical transcripts omit the default mode on the wire.
+    if not isinstance(replay, dict):
+        raise ValueError("invalid replay input")
+    mode = replay.get("witness_mode", "canonical")
+    if mode not in FULL_WITNESS_MODES:
+        raise ValueError("expected a full deterministic witness")
+    witness = replay["randomness_transcript"]["deterministic_witness"]
+    if not isinstance(witness, dict):
+        raise ValueError("invalid deterministic witness")
+    instructions = report["instructions_executed"]
+    for value in (instructions, witness["event_count"], witness["digest"]):
+        if type(value) is not int or not 0 <= value < 2**64:
+            raise ValueError("invalid instruction count or witness field")
+    return {"witness_mode": mode, "deterministic_witness": witness, "instructions_executed": instructions}
+
+
 def decode_observable(name: str, raw: dict[str, Any]) -> dict[str, Any]:
     result = dict(raw)
     if result["status"] != "ok":
@@ -134,7 +153,7 @@ def decode_observable(name: str, raw: dict[str, Any]) -> dict[str, Any]:
             stderr = "".join(err).encode("utf-8") + stderr
             result["containment_action"] = containment_action
             result["lane"] = report.get("lane")
-            result["instructions_executed"] = report.get("instructions_executed")
+            result.update(replay_evidence(report))
         except (ValueError, TypeError, KeyError, UnicodeError) as error:
             result.update(status="invalid_report", detail=str(error))
             return result
@@ -266,10 +285,13 @@ def engine_limits(case: dict[str, Any], options: argparse.Namespace) -> dict[str
     return limits
 
 
-def command_for(name: str, spec: dict[str, Any], source: str, limits: dict[str, int]) -> list[str]:
+def command_for(name: str, spec: dict[str, Any], source: str, limits: dict[str, int],
+                witness_mode: str = "canonical") -> list[str]:
     if name != "frankenengine":
         return [spec["binary"], source]
     command = [spec["binary"], "run", "--input", source, "--extension-id", "runtime-comparison"]
+    if witness_mode != "canonical":
+        command.extend(["--witness-mode", witness_mode])
     for key, value in limits.items():
         command.extend(["--" + key.replace("_", "-"), str(value)])
     return command
@@ -313,6 +335,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--paired-cold", action="store_true",
                         help="matched fresh processes for FrankenEngine, Node and Bun (requires NumPy and SciPy)")
     parser.add_argument("--order-seed", type=int, default=42)
+    parser.add_argument("--witness-mode", choices=FULL_WITNESS_MODES, default="canonical",
+                        help="full FrankenEngine replay witness required on every launch")
     for name in ALL_NAMES:
         parser.add_argument("--" + name)
         parser.add_argument("--" + name + "-sha256")
@@ -479,6 +503,7 @@ def main(argv: list[str] | None = None) -> int:
                         "Host scheduling, virtualization and CPU frequency may affect timings.",
                         "Only behavior-equivalent completed samples qualify; failures stay visible."],
         "protocol": {"warmups": args.warmups, "samples": args.samples, "timeout_seconds": args.timeout,
+                     "frankenengine_witness_mode": args.witness_mode,
                      "instruction_budget": args.instruction_budget,
                      "frankenengine_max_heap_objects": args.max_heap_objects,
                      "frankenengine_max_heap_bytes": args.max_heap_bytes,
@@ -515,6 +540,7 @@ def main(argv: list[str] | None = None) -> int:
             if not copy.exists():
                 copy.write_bytes(source.read_bytes())
             expected = None
+            expected_evidence = None
             for phase, rounds in (("preflight", 1), ("warmup", args.warmups), ("measured", args.samples)):
                 for iteration in range(rounds):
                     failed = False
@@ -528,11 +554,19 @@ def main(argv: list[str] | None = None) -> int:
                         elif digest_file(source) != case["source_sha256"]:
                             sample = {"status": "source_changed"}
                         else:
-                            command = command_for(name, spec, str(source), limits)
+                            command = command_for(name, spec, str(source), limits, args.witness_mode)
                             sample = decode_observable(name, execute(command, args.timeout))
                         sample.update(runtime=name, phase=phase, iteration=iteration, benchmark_id=case["benchmark_id"])
                         if args.paired_cold:
                             sample.update(position=position, source_sha256=case["source_sha256"])
+                        if sample["status"] == "ok" and name == "frankenengine":
+                            evidence = (sample["instructions_executed"], sample["deterministic_witness"])
+                            if sample["witness_mode"] != args.witness_mode:
+                                sample["status"] = "witness_mode_mismatch"
+                            elif expected_evidence is None:
+                                expected_evidence = evidence
+                            elif expected_evidence != evidence:
+                                sample["status"] = "replay_evidence_mismatch"
                         if sample["status"] == "ok":
                             actual = sample["observable_sha256"]
                             if expected is None:

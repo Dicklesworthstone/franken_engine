@@ -26,6 +26,8 @@ class ComparisonTests(unittest.TestCase):
     def report(self, entries=None, **extra):
         document = {"schema_version": "franken-engine.frankenctl.run.v2",
                     "containment_action": "allow", "lane": "baseline_deterministic_profile",
+                    "replay_input": {"randomness_transcript": {
+                        "deterministic_witness": {"event_count": 1, "digest": 12}}},
                     "instructions_executed": 42, "console_output": entries or []}
         document.update(extra)
         return {"status": "ok", "elapsed_ns": 1000,
@@ -67,6 +69,27 @@ class ComparisonTests(unittest.TestCase):
             self.assertNotIn("observable_sha256", result)
         malformed = {"status": "ok", "stdout": b"not JSON", "stderr": b""}
         self.assertEqual(bench.decode_observable("frankenengine", malformed)["status"], "invalid_report")
+
+    def test_requires_full_evidence_and_unsigned_counts(self):
+        complete = {"event_count": 0, "digest": 2**64 - 1}
+        transcript = {"randomness_transcript": {"deterministic_witness": complete}}
+        for mode in ("canonical", "composable-v1"):
+            raw = self.report(replay_input=dict(transcript, witness_mode=mode))
+            parsed = bench.decode_observable("frankenengine", raw)
+            self.assertEqual(parsed["witness_mode"], mode)
+            self.assertEqual(parsed["deterministic_witness"], complete)
+        invalid = [self.report(replay_input=value) for value in (None, {}, {"randomness_transcript": {}})]
+        for mode in ("boundary-only", "diagnostic-tuple", None, "unknown"):
+            invalid.append(self.report(replay_input=dict(transcript, witness_mode=mode)))
+        for value in (-1, True, 1.0, "12", 2**64, None):
+            invalid.append(self.report(instructions_executed=value))
+            for key in ("event_count", "digest"):
+                replay = {"randomness_transcript": {"deterministic_witness": dict(complete, **{key: value})}}
+                invalid.append(self.report(replay_input=replay))
+        for raw in invalid:
+            sample = bench.decode_observable("frankenengine", raw)
+            self.assertEqual(sample["status"], "invalid_report", raw)
+            self.assertNotIn("observable_sha256", sample)
 
     def test_containment_and_invalid_console_entries_are_refused(self):
         for raw in [self.report(dropped_console_entries=1),
@@ -196,13 +219,13 @@ class ComparisonTests(unittest.TestCase):
             def fake_execution(command, timeout):
                 nonlocal counter
                 counter += 1
-                return {"status": "ok", "elapsed_ns": counter * 1_000_000,
-                        "observable_sha256": "different" if counter == 5 else "equal"}
+                raw = self.report() if command[1] == "run" else {
+                    "status": "ok", "stdout": b"different" if counter == 5 else b"", "stderr": b""}
+                return dict(raw, elapsed_ns=counter * 1_000_000)
 
             with patch.object(bench, "runtime", side_effect=lambda name, *_: {
                 "name": name, "status": "ready", "binary": binary, "sha256": digest}), \
                 patch.object(bench, "execute", side_effect=fake_execution), \
-                patch.object(bench, "decode_observable", side_effect=lambda _, raw: raw), \
                 patch.object(bench, "environment", return_value={}), contextlib.redirect_stdout(io.StringIO()):
                 code = bench.main(self.arguments(manifest, root / "result"))
             report = json.loads((root / "result/report.json").read_text())
@@ -225,6 +248,46 @@ class ComparisonTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 bench.main(self.arguments(manifest, output))
             self.assertEqual(marker.read_text(), "retain evidence")
+
+    def test_consistent_output_cannot_hide_a_different_replay(self):
+        binary = str(Path(sys.executable).resolve())
+        digest = bench.digest_file(Path(binary))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest = self.manifest(root)
+            for field in ("witness_mode", "digest", "event_count", "instructions_executed"):
+                with self.subTest(field=field):
+                    observed = json.loads(self.report()["stdout"])
+                    replay = observed["replay_input"]
+                    if field == "witness_mode":
+                        replay[field] = "composable-v1"
+                    elif field == "instructions_executed":
+                        observed[field] += 1
+                    else:
+                        replay["randomness_transcript"]["deterministic_witness"][field] += 1
+                    engine = iter((self.report(), self.report(), self.report(**observed)))
+
+                    def execute(command, timeout):
+                        if command[1] == "run":
+                            return next(engine)
+                        return {"status": "ok", "stdout": b"", "stderr": b"", "elapsed_ns": 2000}
+
+                    out = root / field
+                    args = self.arguments(manifest, out) + ["--warmups", "1"]
+                    with patch.object(bench, "runtime", side_effect=lambda name, *_: {
+                        "name": name, "status": "ready", "binary": binary, "sha256": digest}), \
+                        patch.object(bench, "execute", side_effect=execute), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                        self.assertEqual(bench.main(args), 2)
+                    report = json.loads((out / "report.json").read_text())
+                    row, = report["cases"]
+                    self.assertNotIn("summary", report)
+                    self.assertEqual(row["status"], "not_comparable")
+                    self.assertEqual(len(row["samples"]), 9)
+                    error, = [s for s in row["samples"] if s["status"] != "ok"]
+                    self.assertEqual((error["runtime"], error["phase"]), ("frankenengine", "measured"))
+                    self.assertEqual(error["status"], "witness_mode_mismatch" if field == "witness_mode"
+                                     else "replay_evidence_mismatch")
 
     def test_optional_bun_flag_requires_paired_sha256_and_checks_identity(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -265,29 +328,25 @@ class ComparisonTests(unittest.TestCase):
                 "quickjs": 3_000_000,
                 "bun": 4_000_000,
             }
-            seen_order = []
-
-            def fake_command(name, spec, source, options):
+            def fake_command(name, spec, source, limits, mode):
                 return [name, source]
 
-            def fake_execute(command, timeout):
+            def fake_execute(command, timeout, mismatch=False):
                 name = command[0]
-                seen_order.append(name)
-                return {
-                    "status": "ok",
-                    "elapsed_ns": elapsed_by_runtime[name],
-                    "observable_sha256": "same-digest",
-                }
+                raw = self.report() if name == "frankenengine" else {
+                    "status": "ok", "stdout": b"bun-diff" if name == "bun" and mismatch else b"", "stderr": b""}
+                return dict(raw, elapsed_ns=elapsed_by_runtime[name])
 
             with patch.object(bench, "runtime", side_effect=lambda name, *_: {
                 "name": name, "status": "ready", "binary": binary, "sha256": digest}), \
                 patch.object(bench, "command_for", side_effect=fake_command), \
-                patch.object(bench, "execute", side_effect=fake_execute), \
-                patch.object(bench, "decode_observable", side_effect=lambda _, raw: raw), \
+                patch.object(bench, "execute", side_effect=fake_execute) as executions, \
                 patch.object(bench, "environment", return_value={}), contextlib.redirect_stdout(io.StringIO()):
                 code = bench.main(args)
             self.assertEqual(code, 0)
-            self.assertEqual(len(seen_order), 12)  # 1 preflight + 2 measured rounds x 4 runtimes
+            order = ["frankenengine", "node", "quickjs", "bun"]
+            self.assertEqual([call.args[0][0] for call in executions.call_args_list],
+                             order + order + order[1:] + order[:1])
             report = json.loads((root / "ok/report.json").read_text())
             self.assertEqual(report["protocol"]["runtimes"], ["frankenengine", "node", "quickjs", "bun"])
             row = report["cases"][0]
@@ -305,12 +364,7 @@ class ComparisonTests(unittest.TestCase):
             with patch.object(bench, "runtime", side_effect=lambda name, *_: {
                 "name": name, "status": "ready", "binary": binary, "sha256": digest}), \
                 patch.object(bench, "command_for", side_effect=fake_command), \
-                patch.object(bench, "execute", side_effect=lambda cmd, _: {
-                    "status": "ok",
-                    "elapsed_ns": elapsed_by_runtime[cmd[0]],
-                    "observable_sha256": "bun-diff" if cmd[0] == "bun" else "same-digest",
-                }), \
-                patch.object(bench, "decode_observable", side_effect=lambda _, raw: raw), \
+                patch.object(bench, "execute", side_effect=lambda cmd, t: fake_execute(cmd, t, True)), \
                 patch.object(bench, "environment", return_value={}), contextlib.redirect_stdout(io.StringIO()):
                 mismatch_code = bench.main(mismatch_args)
             self.assertEqual(mismatch_code, 2)
@@ -498,14 +552,17 @@ class PairedColdTests(unittest.TestCase):
                 digest = hashlib.file_digest(stream, "sha256").hexdigest()
             flags.extend(["--" + name, str(Path(binary).absolute()), "--" + name + "-sha256", digest])
 
-        def run(label, *extra, corpus=manifest):
+        def run(label, *extra, corpus=manifest, mode=None):
             out = root / label
+            if mode:
+                extra += ("--witness-mode", mode)
             proc = subprocess.run([*flags, "--manifest", str(corpus), "--out", str(out), *extra], cwd=root,
                                   text=True, capture_output=True, timeout=90)
             self.assertIn(proc.returncode, (0, 2), proc.stderr)
             self.assertTrue((out / "report.json").is_file(), proc.stderr)
             report = json.loads((out / "report.json").read_text())
             self.assertFalse(report["publication_allowed"])
+            self.assertEqual(report["protocol"]["frankenengine_witness_mode"], mode or "canonical")
             self.assertNotIn("summary", report)
             self.assertEqual(proc.returncode, 0 if report["status"] == "complete" else 2, proc.stderr)
             row, = report["cases"]
@@ -533,6 +590,28 @@ class PairedColdTests(unittest.TestCase):
         self.assertEqual({s["observable_sha256"] for s in row["samples"]}, {expected})
         for name in ("node", "bun"):
             self.assertEqual(row["paired_estimates"][name]["independent_pairs"], 3)
+        other = run("composed", mode="composable-v1")
+        proofs = []
+        for case, mode in ((row, "canonical"), (other, "composable-v1")):
+            self.assertIn(case["status"], {"comparable", "noisy"})
+            self.assertEqual({s["observable_sha256"] for s in case["samples"]}, {expected})
+            engine = [s for s in case["samples"] if s["runtime"] == "frankenengine"]
+            self.assertEqual([s["phase"] for s in engine], ["preflight", "warmup"] + ["measured"] * 3)
+            for sample in case["samples"]:
+                if sample["runtime"] == "frankenengine":
+                    self.assertEqual(sample["witness_mode"], mode)
+                    self.assertEqual("--witness-mode" in sample["command"], mode == "composable-v1")
+                else:
+                    self.assertNotIn("deterministic_witness", sample)
+                    self.assertEqual(len(sample["command"]), 2)
+            unique = {(s["instructions_executed"], s["deterministic_witness"]["event_count"],
+                       s["deterministic_witness"]["digest"]) for s in engine}
+            self.assertEqual(len(unique), 1)
+            proofs.append(unique.pop())
+        self.assertGreater(proofs[0][0], 0)
+        self.assertEqual(proofs[0][1], 3)
+        self.assertEqual(proofs[0][:2], proofs[1][:2])
+        self.assertNotEqual(proofs[0][2], proofs[1][2])
         for label, args, expected in (("budget", ["--instruction-budget", "1"], "exit_error"),
                                       ("missing", ["--bun", str(root / "absent")], "unavailable")):
             failed = run(label, *args)

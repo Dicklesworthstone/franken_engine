@@ -11373,11 +11373,8 @@ fn querystring_keeps_index_labels_and_escape_boundaries() {
     let object = core.alloc_object_with_prototype(None).unwrap();
     core.set_object_property(object, "a b".to_owned(), Value::Object(array))
         .unwrap();
-    core.heap
-        .get_mut(array.0 as usize)
-        .unwrap()
-        .property_labels_mut()
-        .insert("0".to_owned(), Label::Secret);
+    core.set_own_runtime_property_label(array, &RuntimePropertyKey::from("0"), &Label::Secret)
+        .unwrap();
     let expected = format!("a%20b={prefix}%F0%9F%98%80%20%2B&a%20b=7");
     assert_eq!(
         core.qs_stringify_object(None, object, "&", "=", 0..0)

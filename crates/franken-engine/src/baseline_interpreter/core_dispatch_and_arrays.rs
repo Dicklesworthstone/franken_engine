@@ -13655,7 +13655,7 @@ impl InterpreterCore {
         checkpoint_guard: &mut Option<CheckpointGuard>,
     ) -> Result<DispatchOutcome, InterpreterError> {
         let module = flow.module();
-        loop {
+        'dispatch: loop {
             // Collector safe point (bd-9vouw.57): every live value is in
             // interpreter state here, before this iteration moves anything
             // into Rust locals.
@@ -15672,7 +15672,7 @@ impl InterpreterCore {
                         }
                         self.write_reg_with_label(dst, value, label)?;
                         self.ip += 1;
-                        continue;
+                        continue 'dispatch;
                     }
                     self.clear_pending_hostcall_result_label();
                     let key_val = self.member_key_primitive(module, &obj_val, key_val)?;

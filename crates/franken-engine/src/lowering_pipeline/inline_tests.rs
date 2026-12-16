@@ -1854,25 +1854,25 @@ fn deeply_nested_catch_events_remain_lifo_bd_bscab() {
     lower_ir1_to_ir2(&ir1).expect("deeply nested catch metadata must terminate in LIFO order");
 }
 
-#[test]
-fn flow_inference_budget_fails_closed_on_unsupported_reverse_dependency_chain_bd_bscab() {
+fn reverse_await_chain(await_each_edge: bool) -> Ir1Module {
     let mut ir1 = Ir1Module::new(
         ContentHash::compute(b"reverse-flow-chain"),
         "reverse_flow_chain.js",
     );
     for binding_id in 1..=20 {
-        ir1.ops.extend([
-            Ir1Op::LoadBinding {
-                binding_id: binding_id + 1,
-            },
-            Ir1Op::StoreBinding { binding_id },
-            Ir1Op::Pop,
-        ]);
+        ir1.ops.push(Ir1Op::LoadBinding {
+            binding_id: binding_id + 1,
+        });
+        if await_each_edge {
+            // Settlement is not a direct binding transfer. This interrupts
+            // each edge, so the general fixpoint must carry the label.
+            ir1.ops.push(Ir1Op::Await);
+        }
+        ir1.ops
+            .extend([Ir1Op::StoreBinding { binding_id }, Ir1Op::Pop]);
     }
     ir1.ops.extend([
         secret_source_op(),
-        // Await's settlement/exception semantics are outside the exact scalar
-        // worklist. This path must retain the original fail-closed pass limit.
         Ir1Op::Await,
         Ir1Op::StoreBinding { binding_id: 21 },
         Ir1Op::Pop,
@@ -1882,6 +1882,69 @@ fn flow_inference_budget_fails_closed_on_unsupported_reverse_dependency_chain_bd
         Ir1Op::Return,
     ]);
 
+    ir1
+}
+
+#[test]
+fn flow_inference_direct_chain_after_await_propagates_the_secret_to_every_sink() {
+    // An await at the source disqualifies the whole scalar graph, but the
+    // direct-binding worklist can still traverse all twenty copy edges.
+    let mut ir1 = reverse_await_chain(false);
+    let original = lower_ir1_to_ir2(&ir1).expect("direct copies converge");
+    assert_eq!(original.module.ops.len(), ir1.ops.len());
+    let settlement = original
+        .module
+        .ops
+        .iter()
+        .find(|op| matches!(&op.inner, Ir1Op::Await))
+        .and_then(|op| op.flow.as_ref())
+        .expect("settlement remains subject to flow checks");
+    assert_eq!(settlement.data_label, Label::Secret);
+    assert_eq!(settlement.sink_clearance, Label::Internal);
+    assert!(settlement.declassification_required);
+    let tail = ir1.ops.split_off(ir1.ops.len() - 2);
+    for binding_id in 1..=21 {
+        ir1.ops.extend([
+            Ir1Op::LoadBinding { binding_id },
+            Ir1Op::HostCall {
+                capability: "net.write".to_string(),
+                arg_count: 1,
+            },
+            Ir1Op::Pop,
+        ]);
+    }
+    ir1.ops.extend(tail);
+    let ir2 = lower_ir1_to_ir2(&ir1)
+        .expect("observe the entire dependency chain")
+        .module;
+    let mut checked = 0;
+    for op in &ir2.ops {
+        if matches!(&op.inner, Ir1Op::HostCall { capability, .. } if capability == "net.write") {
+            let flow = op.flow.as_ref().expect("every sink has an annotation");
+            assert_eq!(flow.data_label, Label::Secret);
+            assert_eq!(flow.sink_clearance, Label::Public);
+            assert!(flow.declassification_required);
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 21);
+    let ir3 = lower_ir2_to_ir3(&ir2).expect("guarded calls lower").module;
+    assert_eq!(
+        ir3.instructions
+            .windows(2)
+            .filter(|pair| matches!(pair, [
+                Ir3Instruction::HostCall { capability: guard, args: checked_args, .. },
+                Ir3Instruction::HostCall { capability: sink, args, .. },
+            ] if guard.0 == IFC_RUNTIME_GUARD_CAPABILITY && sink.0 == "net.write"
+                && checked_args == args && args.count == 1))
+            .count(),
+        checked
+    );
+}
+
+#[test]
+fn flow_inference_budget_fails_closed_on_unsupported_reverse_dependency_chain_bd_bscab() {
+    let ir1 = reverse_await_chain(true);
     let error = lower_ir1_to_ir2(&ir1).expect_err("inference must fail closed at its budget");
     assert!(matches!(
         error,

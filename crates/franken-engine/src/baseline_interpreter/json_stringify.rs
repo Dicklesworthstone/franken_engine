@@ -1299,9 +1299,13 @@ impl InterpreterCore {
         let mut completed = false;
         let result: Result<(), InterpreterError> = (|| {
             self.json_charge_work()?;
-            let mut current_val: Option<Value> = Some(input.clone());
+            // Advancing a frame either selects exactly one child or finishes
+            // the walk. Keep the selected value in place. In particular a
+            // packed object edge only needs its id, not a round trip through
+            // an optional, fully decoded slot on every descent.
+            let mut val = input.clone();
             loop {
-                if let Some(val) = current_val.take() {
+                {
                     let frames = &mut slots[..depth];
                     let in_array = frames
                         .last()
@@ -1739,7 +1743,7 @@ impl InterpreterCore {
                                     .and_then(|tag| tag.as_object_id())
                             {
                                 *next += 1;
-                                current_val = Some(Value::Object(id));
+                                val = Value::Object(id);
                                 break;
                             }
                             *next = append_packed_json_prefix(
@@ -1755,18 +1759,18 @@ impl InterpreterCore {
                             }
                             let idx = *next;
                             *next += 1;
-                            current_val = if let Some(id) = obj
+                            if let Some(id) = obj
                                 .properties
                                 .get_index_tagged(idx)
                                 .and_then(TaggedVal::as_object_id)
                             {
-                                Some(Value::Object(id))
-                            } else {
-                                obj.properties.get_index_value(idx)
-                            };
-                            if current_val.is_none() {
-                                return Ok(());
+                                val = Value::Object(id);
+                                break;
                             }
+                            let Some(value) = obj.properties.get_index_value(idx) else {
+                                return Ok(());
+                            };
+                            val = value;
                             break;
                         }
                         FastContainer::Shaped {
@@ -1788,30 +1792,29 @@ impl InterpreterCore {
                                 *next += append_json_scalar_prefix(
                                     &mut out, emitted, limit, entries, overflow,
                                 );
-                                if *next == shape.keys.len() {
+                                let Some(&tag) = slots.get(*next) else {
                                     continue;
+                                };
+                                // The prefix stops before a nested value or a
+                                // budget boundary. Never skip a scalar that
+                                // still needs its ordinary reserve and poll.
+                                if let Some(id) = tag.as_object_id() {
+                                    *next += 1;
+                                    val = Value::Object(id);
+                                    break;
                                 }
                             }
-                            current_val = if let Some(id) = obj
-                                .properties
-                                .get_ordinary_slot_tagged(*next)
-                                .and_then(TaggedVal::as_object_id)
-                            {
-                                Some(Value::Object(id))
-                            } else {
-                                obj.properties.get_ordinary_slot_value(*next)
-                            };
-                            if current_val.is_none() {
+                            let Some(value) = obj.properties.get_ordinary_slot_value(*next) else {
                                 return Ok(());
-                            }
+                            };
                             *next += 1;
+                            val = value;
                             break;
                         }
                         FastContainer::Object { entries, next, .. } if *next < entries.len() => {
                             let idx = *next;
                             *next += 1;
-                            let val = std::mem::replace(&mut entries[idx].1, Value::Undefined);
-                            current_val = Some(val);
+                            val = std::mem::replace(&mut entries[idx].1, Value::Undefined);
                             break;
                         }
                         _ => {
@@ -2897,6 +2900,49 @@ mod tests {
             Some(Value::str(expected))
         );
         assert_eq!(core.instructions_executed, budget);
+        assert_accounted(&core);
+    }
+
+    #[test]
+    fn plain_json_shaped_descent_resumes_after_a_spilled_string_and_byte_poll() {
+        let mut core = core();
+        let child = core
+            .alloc_array_from_values(&[Value::Int(1), Value::Undefined, Value::str("a\"")])
+            .unwrap();
+        let text = "x".repeat(252);
+        let row = core
+            .alloc_object_with_properties(&[
+                ("text", Value::str(&text)),
+                ("skip", Value::Undefined),
+                ("q\"", Value::Object(child)),
+                ("tail", Value::Object(child)),
+            ])
+            .unwrap();
+        let (slots, overflow) = json_shape_slots(&core.heap[row.0 as usize].properties).unwrap();
+        assert!(slots[0].as_side_table().is_some() && !overflow.is_empty());
+        assert_eq!(slots[2].as_object_id(), Some(child));
+        let input = Value::Object(row);
+        let expected = format!(r#"{{"text":"{text}","q\"":[1,null,"a\""],"tail":[1,null,"a\""]}}"#);
+        // Entry, row, one byte poll inside the string, then both visits.
+        // A budget of four must fail on the second visit to the same child.
+        let before = core.instructions_executed;
+        core.config.instruction_budget = before + 4;
+        assert!(matches!(
+            core.try_fast_json_stringify_plain(&input),
+            Err(InterpreterError::BudgetExhausted { executed, budget })
+                if executed == before + 4 && budget == executed
+        ));
+        assert_accounted(&core);
+        core.config.instruction_budget += 5;
+        core.config.max_string_size = expected.len();
+        assert_eq!(
+            core.try_fast_json_stringify_plain(&input).unwrap(),
+            Some(Value::str(&expected))
+        );
+        assert_eq!(core.instructions_executed, before + 9);
+        core.config.instruction_budget += 5;
+        core.config.max_string_size -= 1;
+        assert_eq!(core.try_fast_json_stringify_plain(&input).unwrap(), None);
         assert_accounted(&core);
     }
 

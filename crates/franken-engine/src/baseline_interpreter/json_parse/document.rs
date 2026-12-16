@@ -1032,7 +1032,7 @@ mod tests {
     #[test]
     fn ascii_mixed_records_keep_nested_identities_and_live_fields() {
         let text = r#"[{"data":[true,"fresh"],"label":"extended","load":0},{"data":[false,"next"],"label":"different","load":-0},{"data":{"site":3},"label":null,"load":2.5}]"#;
-        let (core, result, hits) = compare_mixed_records(text, u64::MAX, u64::MAX);
+        let (core, result, hits) = compare_mixed_records(text, u64::MAX, u64::MAX, None);
         assert_eq!(hits, 2);
         let Value::Object(root) = result.unwrap() else {
             panic!("expected an array");
@@ -1072,6 +1072,7 @@ mod tests {
         text: &str,
         work: u64,
         memory: u64,
+        syntax_at: Option<usize>,
     ) -> (InterpreterCore, Result<Value, InterpreterError>, usize) {
         let run = |batch: bool| {
             let (mut core, _, _) = ascii_parser("mixed-record");
@@ -1087,7 +1088,28 @@ mod tests {
                 core.estimated_memory_bytes(),
                 core.recompute_estimated_memory_bytes()
             );
-            if result.is_err() {
+            if let Some(position) = syntax_at {
+                // Syntax rollback precedes the guest throw. Only the error
+                // and its intrinsics may survive, with the exact source
+                // position. Construct them without parsing any rows.
+                let (mut reference, _, _) = ascii_parser("mixed-record");
+                assert_eq!(result, reference.json_syntax_error(position), "{text}");
+                let Some(Value::Object(error)) = core.pending_exception.as_ref() else {
+                    panic!("expected a catchable syntax error for {text}");
+                };
+                assert_eq!(
+                    core.chain_data_property(*error, "name"),
+                    Some(&Value::str("SyntaxError"))
+                );
+                assert_eq!(core.pending_exception, reference.pending_exception);
+                assert_eq!(core.pending_exception_label, Label::Public);
+                assert_eq!(core.heap.value, reference.heap.value, "{text}");
+                assert_eq!(
+                    core.estimated_memory_bytes(),
+                    reference.estimated_memory_bytes()
+                );
+            } else if result.is_err() {
+                assert!(core.pending_exception.is_none());
                 assert_eq!(core.heap.len(), initial_objects);
                 assert_eq!(core.estimated_memory_bytes(), initial_memory);
             }
@@ -1119,17 +1141,22 @@ mod tests {
             r#"{"p":-0,"q":9223372036854775808,"r":0.1}"#,
         ] {
             let text = format!(r#"[{{"p":[1],"q":"first one","r":3}},{suffix}]"#);
-            let (_, result, _) = compare_mixed_records(&text, u64::MAX, u64::MAX);
+            let (_, result, _) = compare_mixed_records(&text, u64::MAX, u64::MAX, None);
             assert!(result.is_ok(), "{text}: {result:?}");
         }
-        for suffix in [
-            r#"{"p":[3]"#,
-            r#"{"p":{},"q":}"#,
-            r#"{"p":2,"q":[],"r":2,}"#,
+        // The unexpected token is the final ']' or the preceding '}'.
+        for (suffix, from_end) in [
+            (r#"{"p":[3]"#, 1),
+            (r#"{"p":{},"q":}"#, 2),
+            (r#"{"p":2,"q":[],"r":2,}"#, 2),
         ] {
             let text = format!(r#"[{{"p":[1],"q":"first one","r":3}},{suffix}]"#);
-            let (_, result, _) = compare_mixed_records(&text, u64::MAX, u64::MAX);
-            assert!(result.is_err(), "{text}");
+            let position = text.encode_utf16().count() - from_end;
+            let (_, result, _) = compare_mixed_records(&text, u64::MAX, u64::MAX, Some(position));
+            assert!(matches!(
+                result,
+                Err(InterpreterError::UncaughtException { .. })
+            ));
         }
     }
 
@@ -1139,7 +1166,7 @@ mod tests {
         // Coercion, root and twelve children visited and attached once.
         let total = 2 + 2 * (2 + 6 + 4);
         for work in 0..=total {
-            let (_, result, hits) = compare_mixed_records(text, work, u64::MAX);
+            let (_, result, hits) = compare_mixed_records(text, work, u64::MAX, None);
             if work == total {
                 assert!(result.is_ok());
                 assert_eq!(hits, 1);
@@ -1153,7 +1180,7 @@ mod tests {
         let mut refused = false;
         let mut admitted = false;
         for extra in (0..=8192).step_by(59) {
-            let (_, result, hits) = compare_mixed_records(text, u64::MAX, extra);
+            let (_, result, hits) = compare_mixed_records(text, u64::MAX, extra, None);
             refused |= result.is_err();
             admitted |= result.is_ok() && hits == 1;
             if admitted {

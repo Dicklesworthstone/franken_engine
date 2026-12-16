@@ -6680,6 +6680,18 @@ fn incremental_readable_to_array_precharges_widening_the_prefix_bd_305gi_2() {
     let before = core.readable_from_streams[&readable].clone();
     let pumps = core.pending_readable_from_pumps.clone();
     let mut expected = (0..32).map(Value::Int).collect::<Vec<_>>();
+    // At these exact ceilings, copying every element to a temporary Vec
+    // itself exceeds the guest's budget. Read the actual slots in place.
+    let assert_prefix = |core: &InterpreterCore, expected: &[Value]| {
+        assert_eq!(core.array_like_length(result).unwrap(), expected.len());
+        for (index, value) in expected.iter().enumerate() {
+            assert_eq!(
+                core.array_index_value(result, index).unwrap().as_ref(),
+                Some(value),
+                "index {index}"
+            );
+        }
+    };
     assert_eq!(
         core.heap[result.0 as usize].properties.estimated_bytes(),
         8 + 32 * 4
@@ -6691,14 +6703,18 @@ fn incremental_readable_to_array_precharges_widening_the_prefix_bd_305gi_2() {
         Err(InterpreterError::MemoryBudgetExceeded { requested_bytes, .. }) if requested_bytes == ceiling));
     assert_eq!(core.readable_from_streams[&readable], before);
     assert_eq!(core.pending_readable_from_pumps, pumps);
-    assert_eq!(core.read_array_like_values(result), expected);
+    assert!(matches!(
+        core.array_like_values(result),
+        Err(InterpreterError::MemoryBudgetExceeded { .. })
+    ));
+    assert_prefix(&core, &expected);
     assert_eq!(core.estimated_memory_bytes(), bytes);
     assert_eq!(core.recompute_estimated_memory_bytes(), bytes);
 
     core.config.max_total_memory_bytes = ceiling;
     widen(&mut core, readable).expect("exact widened prefix admission");
     expected.push(Value::Object(readable));
-    assert_eq!(core.read_array_like_values(result), expected);
+    assert_prefix(&core, &expected);
     assert_eq!(
         core.heap[result.0 as usize].properties.estimated_bytes(),
         8 + 33 * 8
@@ -6712,7 +6728,8 @@ fn incremental_readable_to_array_precharges_widening_the_prefix_bd_305gi_2() {
     let overflow = Value::str("a string large enough to need a separate payload");
     append(&mut core, readable, overflow.clone()).unwrap();
     expected.push(overflow);
-    assert_eq!(core.read_array_like_values(result), expected);
+    assert_prefix(&core, &expected);
+    assert_eq!(core.array_like_values(result).unwrap(), expected);
     assert_eq!(
         core.recompute_estimated_memory_bytes(),
         core.estimated_memory_bytes()

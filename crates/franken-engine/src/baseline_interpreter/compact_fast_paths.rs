@@ -13706,6 +13706,77 @@ mod tests {
     }
 
     #[test]
+    fn global_own_reads_batch_stable_receivers_with_exact_witness_order() {
+        for (src, expected, reduced) in [
+            (
+                "var a={x:7,y:8,z:9,u:4},s=3,i=0;
+                 while(i<300){s=s+a.x+a.y+a.z+a.u;i=i+1;}s;",
+                Value::Int(8403),
+                112,
+            ),
+            (
+                "var a=[5,7,8,2],s=7,i=0;
+                 while(i<300){s=s+a[0]-a[1]+a[2];i=i+1;}s;",
+                Value::Int(1807),
+                112,
+            ),
+            (
+                "var a={x:7},s=0,i=0;const k='x';
+                 while(i<300){s=s+a[k];i=i+1;}s;",
+                Value::Int(2100),
+                112,
+            ),
+            (
+                "var a={x:7},s=0.25,i=0;
+                 while(i<300){s=s+a.x*0.5;i=i+1;}s;",
+                Value::Float(Float64::new(1050.25)),
+                0,
+            ),
+        ] {
+            assert_fast_matches_tier_r(src, expected, 100_000);
+            assert_property_batch(src, 113, reduced, 1);
+        }
+    }
+
+    #[test]
+    fn global_own_reads_respect_mutable_owners_keys_holes_and_accessors() {
+        for (src, expected) in [
+            (
+                "var a=globalThis,s=0,i=0;while(i<300){s=s+a.i;i=i+1;}s;",
+                44850,
+            ),
+            (
+                "var a=[5,7,8,2],s=7,i=0;while(i<300){s=s+a[i&3];i=i+1;}s;",
+                1657,
+            ),
+            (
+                "var a=[5,7,8,2],s=7,i=0;delete a[1];Array.prototype[1]=42;
+              while(i<300){s=s+a[1];i=i+1;}s;",
+                12607,
+            ),
+            (
+                "var a={x:7},s=0,i=0;while(i<300){if(i===155)a={x:-1};s=s+a.x;i=i+1;}s;",
+                940,
+            ),
+            (
+                "var n=0,a={get x(){n++;return 7;}},s=0,i=0;
+              while(i<300){s=s+a.x;i=i+1;}n*100000+s;",
+                30002100,
+            ),
+            (
+                "var a=[1,2],s=0,i=0;while(i<300){s=s+a[1];a[1]=i;i=i+1;}s;",
+                44553,
+            ),
+            (
+                "var a={x:1},s=0,i=0;while(i<300){s=s+a.x;a.x=i;i=i+1;}s;",
+                44552,
+            ),
+        ] {
+            assert_fast_matches_tier_r(src, Value::Int(expected), 100_000);
+        }
+    }
+
+    #[test]
     fn global_call_batches_keep_closure_values_frames_and_charges() {
         for (src, expected) in [
             (

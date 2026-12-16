@@ -27,8 +27,7 @@
 //!   from `header_ip`.
 //! - Cancellation checkpoints are polled in scratch at least as frequently as
 //!   `checkpoint_density`; a pending cancellation discards all scratch work.
-//! - `DeterministicEventWitness` (across `CanonicalPropertyResolution`,
-//!   `CompactDiagnosticTuple`, and `BoundaryOnly`), `instructions_executed`
+//! - `DeterministicEventWitness` in every replay mode, `instructions_executed`
 //!   (including `SetProperty` `+4` observation ticks), `seed_epoch`,
 //!   `jit_loop_iteration_counts`, `tier_promotion` threshold, and
 //!   `gc_remembered_set` remain bit-for-bit identical to Tier-R (`--safe-mode`).
@@ -919,6 +918,63 @@ impl Limits<'_> {
     }
 }
 
+// A field of a stable global receiver is an invariant only when its key
+// also stays fixed. The global object itself may be written by PutName.
+fn invariant_field(
+    core: &InterpreterCore,
+    module: &Ir3Module,
+    ops: &[FastOp],
+    op: FastOp,
+    cache: &IpIcSlot,
+    mode: WitnessMode,
+    (words, len): (&mut [u64], &mut usize),
+) -> Option<i32> {
+    let registers = &core.registers.value[core.register_base..];
+    let receiver = registers.get(usize::from(op.lhs))?;
+    let key = if op.opcode == Op::GetPropertyStatic {
+        module.constant_pool.get(op.payload as usize)?
+    } else {
+        if ops.iter().any(|write| {
+            !matches!(write.opcode, Op::PutName | Op::JumpIf | Op::JumpIfNot) && write.dst == op.rhs
+        }) {
+            return None;
+        }
+        let key = registers.get(usize::from(op.rhs))?;
+        if let Some(index) = super::numeric_array_index(key) {
+            let Value::Object(oid) = receiver else {
+                return None;
+            };
+            let IpIcSlot::IndexRead {
+                last_obj_id,
+                last_index,
+                witness,
+                ..
+            } = cache
+            else {
+                return None;
+            };
+            let (shape, obj) = core.heap.value.get_with_shape(oid.0 as usize)?;
+            if shape == SHAPE_ID_UNVERIFIED
+                || !obj.is_array
+                || last_obj_id != oid
+                || *last_index != index
+            {
+                return None;
+            }
+            let smi = *obj.properties.packed_smi_slice()?.get(index as usize)?;
+            return witness
+                .append_mix_words_into(mode, words, len)
+                .then_some(smi);
+        }
+        let Value::Str(name) = key else {
+            return None;
+        };
+        name
+    };
+    let (_, value) = bind_read(core, module, receiver, key, cache, mode, (words, len))?;
+    Some(value)
+}
+
 // The temporary holding a function may be forwarded only to a call which
 // overwrites it. Reject arguments or intervening uses that need the copy.
 fn forward_target(body: &[FastOp], ip: usize, target: u16, code: &mut [FastOp]) -> bool {
@@ -1019,12 +1075,16 @@ fn attempt_globals(
             frame[i] = value.clone();
         }
     }
-    let mut slots = [0usize; WINDOW];
+    // The sentinel also distinguishes projected property constants from
+    // global slots during later lookups of the same (real) slot.
+    let mut slots = [usize::MAX; WINDOW];
     let mut end = width;
     let mut written = 0u32;
+    let mut receivers = 0u32;
     let mut words = [0; MAX_WITNESS_WORDS];
     let mut word_len = 0;
     let mut reads = 0u64;
+    let mut field_reads = 0u64;
     let mut code = [FastOp::BASELINE; MAX_STEPS];
     let header = ops.len() - 3;
     // The test executes first on every charged trip. Record its witness
@@ -1076,6 +1136,7 @@ fn attempt_globals(
                     let Some(
                         value @ (Value::Int(_)
                         | Value::Float(_)
+                        | Value::Object(_)
                         | Value::Function(_)
                         | Value::Closure(_)),
                     ) = object.properties.get_ordinary_slot_value(*slot)
@@ -1112,6 +1173,26 @@ fn attempt_globals(
                     written |= 1 << reg;
                     (reg as u16, op.lhs)
                 };
+                if let Value::Object(id) = frame[reg] {
+                    // Elide only a repeated copy into a register that already
+                    // contains this receiver and has no competing definition.
+                    // The slot and the receiver stay immutable in this plan.
+                    if calls
+                        || id == gid
+                        || op.opcode != Op::LoadName
+                        || registers[usize::from(dst)] != frame[reg]
+                        || ops.iter().any(|other| {
+                            other.dst == dst
+                                && !matches!(other.opcode, Op::PutName | Op::JumpIf | Op::JumpIfNot)
+                                && !(other.opcode == Op::LoadName && other.payload == op.payload)
+                        })
+                    {
+                        return AttemptOutcome::Ineligible;
+                    }
+                    receivers |= 1 << dst;
+                    frame[usize::from(dst)] = Value::Object(id);
+                    continue;
+                }
                 if matches!(frame[reg], Value::Function(_) | Value::Closure(_)) {
                     if op.opcode != Op::LoadName
                         || ip >= body.len()
@@ -1124,6 +1205,32 @@ fn attempt_globals(
                     continue;
                 }
                 code[ip] = FastOp::new(Op::Move, 0, dst, src, src, 0);
+            }
+            Op::GetProperty | Op::GetPropertyStatic if receivers & (1 << op.lhs) != 0 => {
+                let Some(cache) = ic_table.slots.get(lo + ip) else {
+                    return AttemptOutcome::Ineligible;
+                };
+                if matches!(cache, IpIcSlot::Empty) {
+                    return AttemptOutcome::Defer;
+                }
+                if end == WINDOW {
+                    return AttemptOutcome::Ineligible;
+                }
+                let Some(value) = invariant_field(
+                    core,
+                    module,
+                    ops,
+                    op,
+                    cache,
+                    limits.witness_mode,
+                    (&mut words, &mut word_len),
+                ) else {
+                    return AttemptOutcome::Ineligible;
+                };
+                field_reads += 1;
+                frame[end] = Value::Int(i64::from(value));
+                code[ip] = FastOp::new(Op::Move, 0, op.dst, end as u16, end as u16, 0);
+                end += 1;
             }
             Op::Call
                 if code[ip].opcode == Op::Call
@@ -1164,6 +1271,18 @@ fn attempt_globals(
     code[body.len() + 1] = replace_temp(compare, test.dst);
     code[body.len() + 2] = *jump;
     let ticks = ops.len() as u64 + 2 * reads;
+    // Remove forwarded function and receiver loads. Each one still
+    // contributes to the original SCC length, write count and read witness.
+    let mut len = body.len() + 3;
+    if calls || receivers != 0 {
+        len = 0;
+        for i in 0..body.len() + 3 {
+            if code[i].opcode != Op::Baseline {
+                code[len] = code[i];
+                len += 1;
+            }
+        }
+    }
     let iterations;
     #[cfg(test)]
     let reduced;
@@ -1171,15 +1290,6 @@ fn attempt_globals(
         let Some(leaf_limits) = limits.leaf else {
             return AttemptOutcome::Ineligible;
         };
-        // Remove forwarded function loads. Each one still contributes to
-        // the original SCC length, write count and read witness.
-        let mut len = 0;
-        for i in 0..body.len() + 3 {
-            if code[i].opcode != Op::Baseline {
-                code[len] = code[i];
-                len += 1;
-            }
-        }
         let projected = leaf_loop::Projection {
             registers: &mut frame[..end],
             ops: &code[..len],
@@ -1203,7 +1313,7 @@ fn attempt_globals(
         }
         Some(batch)
     } else {
-        let projected = &code[..body.len() + 3];
+        let projected = &code[..len];
         let Some(window) = limits.window(core, ticks) else {
             return limits.defer();
         };
@@ -1214,7 +1324,7 @@ fn attempt_globals(
             projected,
             integer_loop::Entry {
                 body: lo,
-                header: lo + body.len() + 1,
+                header: lo + len - 2,
             },
             window.cap,
             window.first_interval.saturating_mul(projected_ticks),
@@ -1273,7 +1383,7 @@ fn attempt_globals(
         limits.witness_mode,
         &mut witness,
         &words[..word_len],
-        reads,
+        reads + field_reads,
         iterations,
     );
     AttemptOutcome::Ran(Batch {

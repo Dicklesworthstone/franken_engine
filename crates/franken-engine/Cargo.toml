@@ -5091,7 +5091,9 @@ p256 = { version = "0.13", default-features = false, features = [
 rand = "0.8"
 hex = "0.4"
 base64 = "0.23"
-mimalloc = { version = "0.1", default-features = false }
+# Large-page advice on the first arena can force synchronous kernel
+# compaction on each CLI launch. Match franken-node's allocator policy.
+mimalloc = { version = "0.1", default-features = false, features = ["no_thp"] }
 chrono = { version = "0.4", features = ["serde"] }
 # Calendar arithmetic and a pinned, embedded time-zone database. The VM owns
 # the clock and default zone, so do not enable sys or sys-local.

@@ -14056,6 +14056,64 @@ mod tests {
     }
 
     #[test]
+    fn global_own_stores_batch_recycled_receivers_and_last_alias_wins() {
+        for (src, expected, owners, reduced) in [
+            (
+                "var a={x:0,y:0,z:0},i=0;
+                 while(i<300){a.x=i;a.y=i+1;a.z=i+2;i=i+1;} a.x+a.y+a.z;",
+                900,
+                2,
+                112,
+            ),
+            (
+                "var a={x:0},b=a,i=0;
+                 while(i<300){a.x=i;b.x=i+4;i=i+1;} a.x;",
+                303,
+                2,
+                112,
+            ),
+            (
+                "var a={x:0},b={x:0},i=300;
+                 while(i>0){a.x=i+1;b.x=i*3;i=i-1;} a.x*10+b.x;",
+                23,
+                3,
+                112,
+            ),
+            (
+                "var a={x:0},i=0;
+                 while(i<300){a.x=i+2147483600;i=i+1;} a.x;",
+                2_147_483_899,
+                2,
+                112,
+            ),
+        ] {
+            assert_fast_matches_tier_r(src, Value::Int(expected), 100_000);
+            assert_property_batch(src, 113, reduced, owners);
+        }
+    }
+
+    #[test]
+    fn global_own_stores_observe_setters_readbacks_and_nonwritable_slots() {
+        for (src, expected) in [
+            (
+                "var n=0,a={set x(v){n+=v;}},i=0;while(i<300){a.x=i;i=i+1;}n;",
+                44850,
+            ),
+            (
+                "var a=Object.freeze({x:7}),i=0;while(i<300){a.x=i;i=i+1;}a.x;",
+                7,
+            ),
+            (
+                "var a={x:0},b=a,i=0;while(i<300){a.x=i;b.x=b.x+1;i=i+1;}a.x;",
+                300,
+            ),
+            ("var a={x:0},i=0;while(i<300){a.x=a;i=i+1;}a.x===a?1:0;", 1),
+        ] {
+            assert_fast_matches_tier_r(src, Value::Int(expected), 100_000);
+        }
+    }
+
+    #[test]
     fn global_own_reads_respect_mutable_owners_keys_holes_and_accessors() {
         for (src, expected) in [
             (
@@ -14235,7 +14293,19 @@ mod tests {
             // The call fixtures use the final function in the module.
             let callee = module.function_table.last().unwrap();
             let callee_ticks = calls * (module.instructions.len() as u64 - u64::from(callee.entry));
-            let extra_ticks = if names == 0 { 4 * stores } else { 2 * names };
+            let property_stores = ops
+                .iter()
+                .filter(|op| {
+                    matches!(
+                        op.opcode,
+                        Op::SetProperty
+                            | Op::SetPropertySloppy
+                            | Op::SetPropertyStatic
+                            | Op::SetPropertySloppyStatic
+                    )
+                })
+                .count() as u64;
+            let extra_ticks = 2 * names + 4 * property_stores;
             // Warm a full period, then require the actual batch so
             // scalar fallback cannot pass these tests.
             for _ in 0..branch.map_or(1, |(period, _)| period) {
@@ -14308,6 +14378,21 @@ mod tests {
                     .collect::<Vec<_>>()
             };
             let initial_globals = globals(&fast);
+            let receivers = |core: &InterpreterCore| {
+                let mut objects = Vec::new();
+                if names != 0 && property_stores != 0 {
+                    let gid = core.name_resolving_global_object().unwrap();
+                    let globals = &core.heap.get(gid.0 as usize).unwrap().properties;
+                    for op in ops.iter().filter(|op| op.opcode == Op::LoadName) {
+                        let name = module.constant_pool[op.payload as usize].as_str().unwrap();
+                        if let Some(Value::Object(id)) = globals.get_value(name) {
+                            objects.push((id, core.heap.get(id.0 as usize).unwrap().clone()));
+                        }
+                    }
+                }
+                objects
+            };
+            let initial_receivers = receivers(&fast);
             if names != 0 {
                 let store_ip = lo + ops.iter().position(|op| op.opcode == Op::PutName).unwrap();
                 for ip in [header, store_ip] {
@@ -14342,6 +14427,7 @@ mod tests {
             assert_eq!(fast.registers.value, initial);
             assert_eq!(globals(&fast), initial_globals);
             assert_eq!(fast.nondeterminism_trace.deterministic_witness, witness);
+            assert_eq!(receivers(&fast), initial_receivers);
             let shape_loop::AttemptOutcome::Ran(batch) = attempt(&mut fast, None, &cache) else {
                 panic!("property slots did not batch: {src} {mode:?}");
             };
@@ -14351,7 +14437,11 @@ mod tests {
                 [
                     trips * (u64::from(quantum.scc_contiguous_len) + extra_ticks + callee_ticks),
                     trips * extra_ticks,
-                    trips * (ops.len() as u64 - 1 + callee_ticks + calls * u64::from(callee.arity)),
+                    trips
+                        * (ops.len() as u64 - 1
+                            + property_stores
+                            + callee_ticks
+                            + calls * u64::from(callee.arity)),
                 ],
                 |(_, costs)| costs,
             );
@@ -14360,10 +14450,13 @@ mod tests {
             assert_eq!(batch.calls.map_or(0, |(_, n)| n), calls * trips);
             if names != 0 {
                 assert_eq!(batch.writes, writes, "{src} {mode:?}");
-                assert_eq!(
-                    batch.written_oids(),
-                    &[fast.name_resolving_global_object().unwrap()]
-                );
+                let mut expected = vec![fast.name_resolving_global_object().unwrap()];
+                for (id, _) in &initial_receivers {
+                    if !expected.contains(id) {
+                        expected.push(*id);
+                    }
+                }
+                assert_eq!(batch.written_oids(), expected.as_slice());
             }
             assert_eq!(batch.written_oids().len() as u64, stores);
             slow.config.instruction_budget = fast.instructions_executed + batch.ticks;
@@ -14374,6 +14467,7 @@ mod tests {
             assert_eq!(slow.ip, header);
             assert_eq!(fast.registers.value, slow.registers.value);
             assert_eq!(globals(&fast), globals(&slow));
+            assert_eq!(receivers(&fast), receivers(&slow));
             if names != 0 {
                 assert_eq!(
                     fast.seed_epoch + batch.writes,
@@ -14390,10 +14484,7 @@ mod tests {
             }
             for id in batch.written_oids() {
                 let index = id.0 as usize;
-                assert_eq!(
-                    fast.heap.get(index).unwrap().properties.get_value("y"),
-                    slow.heap.get(index).unwrap().properties.get_value("y")
-                );
+                assert_eq!(fast.heap.get(index).unwrap(), slow.heap.get(index).unwrap());
             }
             assert_eq!(
                 batch.det_witness,

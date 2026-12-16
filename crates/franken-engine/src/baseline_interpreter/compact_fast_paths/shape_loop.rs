@@ -140,6 +140,42 @@ struct PropSlotBinding {
     slot: usize,
 }
 
+fn bind_write(
+    core: &InterpreterCore,
+    oid: ObjectId,
+    expected: &JsString,
+    cache: &IpIcSlot,
+) -> Option<(PropSlotBinding, i32)> {
+    let IpIcSlot::PropWrite {
+        shape_id,
+        key,
+        slot,
+    } = cache
+    else {
+        return None;
+    };
+    let (current, object) = core.heap.value.get_with_shape(oid.0 as usize)?;
+    if current == SHAPE_ID_UNVERIFIED
+        || current != *shape_id
+        || key != expected
+        || !object.properties.is_shaped()
+    {
+        return None;
+    }
+    let smi = object
+        .properties
+        .get_ordinary_slot_tagged(*slot)?
+        .as_smi()?;
+    Some((
+        PropSlotBinding {
+            oid,
+            shape_id: current,
+            slot: *slot,
+        },
+        smi,
+    ))
+}
+
 // Receiver and key registers must be invariant for the whole batch. No guest
 // calls or descriptor changes are admitted between this check and write-back.
 // As in scalar dispatch the property witness names the current backing, even
@@ -1035,6 +1071,31 @@ fn forward_target(body: &[FastOp], ip: usize, target: u16, code: &mut [FastOp]) 
     false
 }
 
+// The compiler reuses the register holding a receiver as soon as its
+// store finishes. Forward only a single use killed by another name load,
+// including the load at the start of the induction update.
+fn receiver_store(ops: &[FastOp], ip: usize) -> Option<usize> {
+    let temp = ops[ip].dst;
+    let mut store = None;
+    for (site, op) in ops.iter().enumerate().skip(ip + 1) {
+        match op.opcode {
+            Op::LoadName if op.dst == temp => return store,
+            Op::LoadName => {}
+            Op::SetPropertyStatic | Op::SetPropertySloppyStatic => {
+                if op.rhs == temp {
+                    return None;
+                }
+                if op.dst == temp && store.replace(site).is_some() {
+                    return None;
+                }
+            }
+            _ if op.dst == temp || op.lhs == temp || op.rhs == temp => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
 // A script-level var is an own property, even when every use is numeric.
 // Project each distinct warmed global slot onto one extra register. The
 // arithmetic executor then sees the same aliases, including store-to-load
@@ -1063,8 +1124,24 @@ fn attempt_globals(
     let branching = body
         .iter()
         .any(|op| matches!(op.opcode, Op::JumpIf | Op::JumpIfNot));
+    let stores = body
+        .iter()
+        .filter(|op| {
+            matches!(
+                op.opcode,
+                Op::SetPropertyStatic | Op::SetPropertySloppyStatic
+            )
+        })
+        .count();
     if (calls && limits.leaf.is_none())
         || (calls && branching)
+        || (stores > 0
+            && (calls
+                || branching
+                || stores >= MAX_PROP_SLOTS
+                || body
+                    .iter()
+                    .any(|op| matches!(op.opcode, Op::GetProperty | Op::GetPropertyStatic))))
         || load.opcode != Op::LoadName
         || test.opcode != Op::LoadName
         || store.opcode != Op::PutName
@@ -1119,6 +1196,10 @@ fn attempt_globals(
     // The sentinel also distinguishes projected property constants from
     // global slots during later lookups of the same (real) slot.
     let mut slots = [usize::MAX; WINDOW];
+    let mut store_owners = [None; MAX_STEPS];
+    let mut fields = [None; WINDOW];
+    let mut written_oids = [gid; MAX_PROP_SLOTS];
+    let mut written_oid_len = 1;
     let mut end = width;
     let mut written = 0u32;
     let mut receivers = 0u32;
@@ -1136,7 +1217,12 @@ fn attempt_globals(
         let op = ops[ip];
         if !matches!(
             op.opcode,
-            Op::PutName | Op::Jump | Op::JumpIf | Op::JumpIfNot
+            Op::PutName
+                | Op::Jump
+                | Op::JumpIf
+                | Op::JumpIfNot
+                | Op::SetPropertyStatic
+                | Op::SetPropertySloppyStatic
         ) {
             if !InterpreterCore::static_register_value(&registers[usize::from(op.dst)]) {
                 return AttemptOutcome::Ineligible;
@@ -1242,6 +1328,16 @@ fn attempt_globals(
                     (reg as u16, op.lhs)
                 };
                 if let Value::Object(id) = frame[reg] {
+                    if stores != 0 {
+                        if id == gid || op.opcode != Op::LoadName || ip >= body.len() {
+                            return AttemptOutcome::Ineligible;
+                        }
+                        let Some(site) = receiver_store(&ops[..=body.len()], ip) else {
+                            return AttemptOutcome::Ineligible;
+                        };
+                        store_owners[site] = Some(id);
+                        continue;
+                    }
                     // Elide only a repeated copy into a register that already
                     // contains this receiver and has no competing definition.
                     // The slot and the receiver stay immutable in this plan.
@@ -1301,6 +1397,35 @@ fn attempt_globals(
                 code[ip] = FastOp::new(Op::Move, 0, op.dst, end as u16, end as u16, 0);
                 end += 1;
             }
+            Op::SetPropertyStatic | Op::SetPropertySloppyStatic => {
+                let (Some(id), Some(cache)) = (store_owners[ip], ic_table.slots.get(lo + ip))
+                else {
+                    return AttemptOutcome::Ineligible;
+                };
+                if matches!(cache, IpIcSlot::Empty) {
+                    return AttemptOutcome::Defer;
+                }
+                let Some(key) = module.constant_pool.get(op.payload as usize) else {
+                    return AttemptOutcome::Ineligible;
+                };
+                let Some((binding, _)) = bind_write(core, id, key, cache) else {
+                    return AttemptOutcome::Ineligible;
+                };
+                if end == WINDOW {
+                    return AttemptOutcome::Ineligible;
+                }
+                // No field can be read in this body. Give every store its own
+                // output so aliases commit in store order even if receiver
+                // loads occurred in the opposite order.
+                fields[end] = Some(binding);
+                written |= 1 << end;
+                code[ip] = FastOp::new(Op::Move, 0, end as u16, op.rhs, op.rhs, 0);
+                end += 1;
+                if !written_oids[..written_oid_len].contains(&id) {
+                    written_oids[written_oid_len] = id;
+                    written_oid_len += 1;
+                }
+            }
             Op::Call
                 if code[ip].opcode == Op::Call
                     && u64::from(op.rhs).saturating_add(op.payload) <= width as u64 => {}
@@ -1354,11 +1479,12 @@ fn attempt_globals(
     };
     code[body.len() + 1] = replace_temp(compare, test.dst);
     code[body.len() + 2] = *jump;
-    let ticks = ops.len() as u64 + 2 * reads;
+    let extra_ticks = 2 * reads + 4 * stores as u64;
+    let ticks = ops.len() as u64 + extra_ticks;
     // Remove forwarded function and receiver loads. Each one still
     // contributes to the original SCC length, write count and read witness.
     let mut len = body.len() + 3;
-    if calls || receivers != 0 {
+    if calls || receivers != 0 || stores != 0 {
         len = 0;
         for i in 0..body.len() + 3 {
             if code[i].opcode != Op::Baseline {
@@ -1503,13 +1629,18 @@ fn attempt_globals(
             core.registers.value[base + i] = frame[i].clone();
             dirty_end = base + i + 1;
         } else {
+            let binding = fields[i].unwrap_or(PropSlotBinding {
+                oid: gid,
+                shape_id: shape,
+                slot: slots[i],
+            });
             let ok = core.heap.value.overwrite_plain_ordinary_slot_with_shape(
-                gid.0 as usize,
-                shape,
-                slots[i],
+                binding.oid.0 as usize,
+                binding.shape_id,
+                binding.slot,
                 &frame[i],
             );
-            debug_assert_eq!(ok, Some(true), "verified numeric global write-back");
+            debug_assert_eq!(ok, Some(true), "verified numeric property write-back");
         }
     }
     let (ticks, extra_ticks, writes) = if let Some(cost) = branch_cost {
@@ -1524,9 +1655,11 @@ fn attempt_globals(
         );
         (
             leaf.as_ref().map_or(ticks * iterations, |b| b.ticks),
-            2 * reads * iterations,
+            extra_ticks * iterations,
             leaf.as_ref()
-                .map_or((ops.len() as u64 - 1) * iterations, |b| b.writes),
+                .map_or((ops.len() as u64 - 1 + stores as u64) * iterations, |b| {
+                    b.writes
+                }),
         )
     };
     AttemptOutcome::Ran(Batch {
@@ -1539,8 +1672,8 @@ fn attempt_globals(
         writes,
         dirty_end: leaf.map_or(dirty_end, |b| b.dirty_end),
         det_witness: witness,
-        written_oids: [gid; MAX_PROP_SLOTS],
-        written_oid_len: 1,
+        written_oids,
+        written_oid_len,
     })
 }
 
@@ -2151,39 +2284,14 @@ pub(super) fn attempt(
                 let Some(ic_slot) = ic_table.slots.get(op_ip) else {
                     return AttemptOutcome::Ineligible;
                 };
-                let IpIcSlot::PropWrite {
-                    shape_id,
-                    key,
-                    slot,
-                } = ic_slot
-                else {
+                let Some((binding, smi)) = bind_write(core, oid, expected_key, ic_slot) else {
                     if matches!(ic_slot, IpIcSlot::Empty) {
                         return AttemptOutcome::Defer;
                     }
                     return AttemptOutcome::Ineligible;
                 };
-                if key != expected_key {
-                    return AttemptOutcome::Ineligible;
-                }
-                let Some((cur_shape, obj)) = heap.get_with_shape(oid.0 as usize) else {
-                    return AttemptOutcome::Ineligible;
-                };
-                if cur_shape != *shape_id || !obj.properties.is_shaped() {
-                    return AttemptOutcome::Ineligible;
-                }
-                let Some(smi) = obj
-                    .properties
-                    .get_ordinary_slot_tagged(*slot)
-                    .and_then(|tv| tv.as_smi())
-                else {
-                    return AttemptOutcome::Ineligible;
-                };
                 let Some(prop_idx) = intern_prop(
-                    PropSlotBinding {
-                        oid,
-                        shape_id: *shape_id,
-                        slot: *slot,
-                    },
+                    binding,
                     smi,
                     &mut prop_bindings,
                     &mut prop_slots,

@@ -273,6 +273,16 @@ struct Term {
 }
 
 impl Term {
+    fn induction(induction: Induction, count: u64) -> Self {
+        let end = induction.start + (count as i64 - 1) * induction.stride;
+        Self {
+            carry: 0,
+            degree: 1,
+            low: induction.start.min(end),
+            high: induction.start.max(end),
+        }
+    }
+
     fn constant(value: i64) -> Self {
         Self {
             carry: 0,
@@ -587,6 +597,26 @@ struct Reduction {
 }
 
 impl Reduction {
+    // A body whose writes are all killed before their first read needs only
+    // the final trip. Prove every intervening result stays an exact integer,
+    // including temporaries which never reach the end of a trip.
+    fn independent(
+        body: &[FastOp],
+        induction: Induction,
+        values: &[i64; WINDOW],
+        count: u64,
+    ) -> bool {
+        let mut terms = values.map(Term::constant);
+        terms[slot(induction.counter)] = Term::induction(induction, count);
+        for op in body {
+            let Some(result) = terms[slot(op.lhs)].combine(op.opcode, terms[slot(op.rhs)]) else {
+                return false;
+            };
+            terms[slot(op.dst)] = result;
+        }
+        true
+    }
+
     #[inline(never)]
     fn prove(
         body: &[FastOp],
@@ -601,15 +631,8 @@ impl Reduction {
         if carried != 1 << accumulator {
             return None;
         }
-        let counter = slot(induction.counter);
-        let end = induction.start + (count as i64 - 1) * induction.stride;
         let mut terms = values.map(Term::constant);
-        terms[counter] = Term {
-            carry: 0,
-            degree: 1,
-            low: induction.start.min(end),
-            high: induction.start.max(end),
-        };
+        terms[slot(induction.counter)] = Term::induction(induction, count);
         terms[accumulator] = Term {
             carry: 1,
             ..Term::constant(0)
@@ -954,6 +977,11 @@ pub(super) fn attempt(
     } else {
         None
     };
+    let independent = !numbers
+        && count >= 64
+        && inputs & writes == 0
+        && Reduction::independent(body, induction, &values, count);
+    let reconstruct = independent || reduction.is_some() || fold.is_some();
     while iterations < count {
         let stop = count.min(next.div_ceil(width));
         if stop <= iterations {
@@ -974,7 +1002,7 @@ pub(super) fn attempt(
                 iterations.saturating_sub(1),
                 stop - 1,
             )?;
-        } else if reduction.is_none() {
+        } else if !reconstruct {
             for _ in iterations..stop {
                 execute_body(body, &mut values)?;
                 values[slot(induction.counter)] += induction.stride;
@@ -990,7 +1018,7 @@ pub(super) fn attempt(
         let elapsed = (ticks - first_checkpoint).checked_rem(density)?;
         next = ticks.saturating_add(density - elapsed);
     }
-    if reduction.is_some() || fold.is_some() {
+    if reconstruct {
         // Run the final body normally to reconstruct all live temporaries.
         if let Some(reduction) = &reduction {
             let acc = reduction.accumulator;
@@ -1035,11 +1063,7 @@ pub(super) fn attempt(
             .as_ref()
             .is_some_and(|f| !matches!(f.operation, FoldOperation::SumResidues { .. })),
         #[cfg(test)]
-        reduced: if reduction.is_some() || fold.is_some() {
-            iterations - 1
-        } else {
-            0
-        },
+        reduced: if reconstruct { iterations - 1 } else { 0 },
     })
 }
 

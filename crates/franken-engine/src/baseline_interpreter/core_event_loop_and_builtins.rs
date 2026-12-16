@@ -7226,6 +7226,90 @@ impl InterpreterCore {
         Ok(result)
     }
 
+    fn buffer_bound_primitive(
+        &mut self,
+        module: &Ir3Module,
+        value: &Value,
+        hint: &'static str,
+    ) -> Result<Value, InterpreterError> {
+        let value = self.coerce_runtime_primitive_with_hint(Some(module), value.clone(), hint)?;
+        self.observe_scoped_callback_result()?;
+        Ok(value)
+    }
+
+    // On Node 22 a borrowed subarray can see *any* length value. A bound
+    // clamped to that length carries the original JS value into subsequent
+    // comparisons and addition. In particular, even an empty view can have
+    // a different byte offset if the length is missing.
+    fn buffer_visible_bound(
+        &mut self,
+        module: &Ir3Module,
+        args: RegRange,
+        index: u32,
+        length: &Value,
+    ) -> Result<Value, InterpreterError> {
+        let bound = self.builtin_number_arg(module, args, index)?;
+        self.observe_scoped_callback_result()?;
+        if index == 1 && matches!(bound, None | Some(Value::Undefined)) {
+            return Ok(length.clone());
+        }
+        let number = bound
+            .as_ref()
+            .and_then(Self::coerce_to_float)
+            .unwrap_or(f64::NAN)
+            .trunc();
+        if number == 0.0 {
+            return Ok(Value::Int(0));
+        }
+        let offset = js_number_to_value(number);
+        if number < 0.0 {
+            let len = self.buffer_bound_primitive(module, length, "default")?;
+            let sum = self.eval_add_values(Some(module), &offset, &len)?;
+            return Ok(
+                if self.eval_relational_operands(sum.clone(), Value::Int(0), ">")?
+                    == Value::Bool(true)
+                {
+                    sum
+                } else {
+                    Value::Int(0)
+                },
+            );
+        }
+        // The comparison coerces length even when the bound is NaN.
+        let len = self.buffer_bound_primitive(module, length, "number")?;
+        Ok(
+            if self.eval_relational_operands(offset.clone(), len, "<")? == Value::Bool(true) {
+                offset
+            } else if number.is_nan() {
+                Value::Int(0)
+            } else {
+                length.clone()
+            },
+        )
+    }
+
+    #[inline(never)]
+    fn buffer_visible_range(
+        &mut self,
+        module: &Ir3Module,
+        args: RegRange,
+        length: Value,
+    ) -> Result<(Value, Value), InterpreterError> {
+        let start = self.buffer_visible_bound(module, args, 0, &length)?;
+        let end = self.buffer_visible_bound(module, args, 1, &length)?;
+        let left = self.buffer_bound_primitive(module, &end, "number")?;
+        let right = self.buffer_bound_primitive(module, &start, "number")?;
+        let size = if self.eval_relational_operands(left, right, ">")? == Value::Bool(true) {
+            // Subtraction is a second, observable pair of conversions.
+            let left = self.buffer_bound_primitive(module, &end, "number")?;
+            let right = self.buffer_bound_primitive(module, &start, "number")?;
+            self.eval_arith_operands(left, right, "sub")?
+        } else {
+            Value::Int(0)
+        };
+        Ok((start, size))
+    }
+
     fn buffer_subarray(
         &mut self,
         module: &Ir3Module,
@@ -7235,33 +7319,34 @@ impl InterpreterCore {
         // Node 22 reads the visible length. The newer targets use the
         // typed array length getter, which rejects a borrowed plain object
         // and ignores an own override. Offsets are bytes even on wider views.
-        let len = if self
+        let length = if self
             .config
             .node_builtins
             .buffer_subarray_uses_typed_length()
         {
             let (id, view) = self.typed_array_receiver_view(receiver.clone(), "subarray")?;
             self.observe_binary_source_object(id)?;
-            view.length
+            Value::Int(view.length as i64)
         } else {
-            let value = self.buffer_from_property(
+            self.buffer_from_property(
                 Some(module),
                 &receiver,
                 &RuntimePropertyKey::String(JsString::from("length")),
-            )?;
-            let length = self.object_to_number_primitive(Some(module), value)?;
-            self.observe_scoped_callback_result()?;
-            if matches!(length, Value::Symbol(_) | Value::BigInt(_)) {
-                return Err(InterpreterError::TypeError {
-                    expected: "numeric Buffer length".into(),
-                    got: length.type_name().into(),
-                });
-            }
-            Self::to_length_index(Self::coerce_to_float(&length).unwrap_or(f64::NAN))
-                .min(MAX_SAFE_INTEGER as usize)
+            )?
         };
-        let (start, end) = self.typed_array_method_range(module, args, 0, 1, len)?;
-        self.observe_scoped_callback_result()?;
+        let (start, size) = if let Value::Int(len) = length
+            && let Ok(len) = usize::try_from(len)
+            && len <= MAX_SAFE_INTEGER as usize
+        {
+            let (start, end) = self.typed_array_method_range(module, args, 0, 1, len)?;
+            self.observe_scoped_callback_result()?;
+            (
+                Value::Int(start as i64),
+                Value::Int(end.saturating_sub(start) as i64),
+            )
+        } else {
+            self.buffer_visible_range(module, args, length)?
+        };
         // Read both properties after coercion. Either bound can resize or
         // detach the source, or replace a property with a getter.
         let backing = self.buffer_from_property(
@@ -7276,7 +7361,12 @@ impl InterpreterCore {
         )?;
         let base = self.coerce_runtime_primitive_with_hint(Some(module), base, "default")?;
         self.observe_scoped_callback_result()?;
-        let offset = self.eval_add_values(Some(module), &base, &Value::Int(start as i64))?;
+        let start = if start.is_object_like() {
+            self.buffer_bound_primitive(module, &start, "default")?
+        } else {
+            start
+        };
+        let offset = self.eval_add_values(Some(module), &base, &start)?;
         let buffer = match &backing {
             Value::Object(id)
                 if self
@@ -7302,7 +7392,7 @@ impl InterpreterCore {
         self.observe_binary_source_object(buffer)?;
         let byte_offset =
             self.typed_array_index_from_value(TypedArrayKind::Uint8, "byteOffset", &offset)?;
-        let length = end.saturating_sub(start);
+        let length = self.typed_array_index_from_value(TypedArrayKind::Uint8, "length", &size)?;
         let (_, _, _, bounds) = self.typed_array_view_shape_over(
             TypedArrayKind::Uint8,
             buffer,

@@ -397,6 +397,55 @@ seen.join("|");
 }
 
 #[test]
+fn borrowed_buffer_subarray_defers_each_visible_length_conversion() {
+    use frankenengine_engine::runtime_config::NodeBuiltinTarget;
+    let source = r#"
+const bytes = Uint8Array.from([1, 2, 3, 4, 5, 6, 7, 8]);
+const view = new DataView(bytes.buffer, 2, 4);
+const sub = Buffer.prototype.subarray;
+const seen = [];
+function probe(receiver, left, right) {
+  try {
+    const part = sub.call(receiver, left, right);
+    seen.push(part.byteOffset + ":" + part.length);
+  } catch (e) { seen.push(e.name); }
+}
+probe(view, 1, -1);
+probe(view, 0, undefined);
+const length = { [Symbol.toPrimitive](hint) { seen.push(hint); return 4; } };
+const receiver = {
+  get length() { seen.push("L"); return length; },
+  get buffer() { seen.push("B"); return bytes.buffer; },
+  get byteOffset() { seen.push("O"); return 1; }
+};
+const bound = { valueOf() { seen.push("s"); return 1; } };
+probe(receiver, bound, -1);
+probe(receiver, 9, 0);
+probe(receiver, 0, 0);
+probe(receiver, 0);
+probe({ length: "4", buffer: bytes.buffer, byteOffset: 1 }, -1, 3);
+probe({ length: 1.5, buffer: bytes.buffer, byteOffset: 2 }, -1, 3);
+probe({ length: 3n, buffer: bytes.buffer, byteOffset: 2 }, 1, 2);
+probe({ length: Symbol("len"), buffer: bytes.buffer, byteOffset: 2 }, 0, 0);
+seen.join("|");
+"#;
+    let observed = |target| {
+        HybridRouter::with_node_builtins(target)
+            .eval(source)
+            .unwrap()
+            .value
+    };
+    assert_eq!(
+        observed(NodeBuiltinTarget::Node22),
+        "0:0|2:0|L|s|number|default|B|O|2:2|L|number|number|B|O|default|5:0|\
+         L|B|O|1:0|L|number|number|B|O|1:4|1:3|2:1|3:1|2:0"
+    );
+    for target in [NodeBuiltinTarget::Node24, NodeBuiltinTarget::Node26] {
+        assert_eq!(observed(target), ["TypeError"; 10].join("|"), "{target:?}");
+    }
+}
+
+#[test]
 fn buffer_subarray_uses_the_copying_constructor_for_replacement_sources() {
     let source = r#"
 const rows = [];

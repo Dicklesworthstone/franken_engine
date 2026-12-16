@@ -14972,7 +14972,7 @@ fn zlib_crc32_charges_before_reading_and_keeps_backing_and_seed_labels() {
 }
 
 #[test]
-fn zlib_crc32_reads_only_the_data_view_and_refuses_detached_storage() {
+fn zlib_crc32_reads_only_visible_bytes_and_validates_the_seed_after_transfer() {
     let mut core = test_interpreter();
     let source = core.alloc_buffer_from_bytes(b"XREALY").unwrap();
     let backing = core
@@ -14989,11 +14989,76 @@ fn zlib_crc32_reads_only_the_data_view_and_refuses_detached_storage() {
         Value::Int(2_686_002_401)
     );
     core.detach_array_buffer(backing).unwrap();
+    // Both Node and Bun checksum zero bytes for transferred views, even
+    // when the original span had a nonzero offset. The seed still matters.
+    core.write_reg(1, Value::Int(0xffff_fffe)).unwrap();
+    core.set_register_label(1, Label::Secret).unwrap();
+    let seeded = RegRange { start: 0, count: 2 };
+    for view in [window, source] {
+        core.write_reg(0, Value::Object(view)).unwrap();
+        let before = core.instructions_executed;
+        assert_eq!(
+            core.dispatch_builtin_hostcall("builtin:ZlibCrc32", args, None)
+                .unwrap(),
+            Value::Int(0)
+        );
+        assert_eq!(
+            core.dispatch_builtin_hostcall("builtin:ZlibCrc32", seeded, None)
+                .unwrap(),
+            Value::Int(0xffff_fffe)
+        );
+        assert_eq!(core.instructions_executed, before + 2);
+        assert_eq!(core.pending_hostcall_result_label, Some(Label::Secret));
+    }
+    core.write_reg(1, Value::Int(-1)).unwrap();
     assert!(matches!(
-        core.dispatch_builtin_hostcall("builtin:ZlibCrc32", args, None),
-        Err(InterpreterError::UncaughtException { value }) if value.contains("TypeError")
+        core.dispatch_builtin_hostcall("builtin:ZlibCrc32", seeded, None),
+        Err(InterpreterError::UncaughtException { .. })
     ));
     assert!(core.pending_hostcall_result_label.is_none());
+    let Some(Value::Object(error)) = &core.pending_exception else {
+        panic!("invalid CRC32 seed must throw a Node error object");
+    };
+    assert_eq!(
+        core.heap[error.0 as usize].properties.get("code"),
+        Some(&Value::str("ERR_OUT_OF_RANGE"))
+    );
+}
+
+#[test]
+fn zlib_crc32_observes_shrink_and_regrowth_of_a_fixed_data_view() {
+    let mut core = test_interpreter();
+    let buffer = core.alloc_buffer_object(6, false).unwrap();
+    core.mutate_heap(|heap| {
+        let backing = heap[buffer.0 as usize].array_buffer.as_mut().unwrap();
+        backing.max_byte_length = Some(16);
+        backing.bytes.copy_from_slice(b"XREALY");
+    });
+    let window = core.alloc_data_view_object(buffer, 1, 4).unwrap();
+    core.register_buffer_view(
+        window,
+        Some(ViewBounds {
+            fixed_length: Some(4),
+            out_of_bounds: false,
+        }),
+    )
+    .unwrap();
+    core.write_reg(0, Value::Object(window)).unwrap();
+    core.write_reg(1, Value::Int(123)).unwrap();
+    core.resize_buffer_bytes(buffer, 0).unwrap();
+    let seeded = RegRange { start: 0, count: 2 };
+    assert_eq!(
+        core.dispatch_builtin_hostcall("builtin:ZlibCrc32", seeded, None)
+            .unwrap(),
+        Value::Int(123)
+    );
+    core.resize_buffer_bytes(buffer, 6).unwrap();
+    let args = RegRange { start: 0, count: 1 };
+    assert_eq!(
+        core.dispatch_builtin_hostcall("builtin:ZlibCrc32", args, None)
+            .unwrap(),
+        Value::Int(558_161_692)
+    );
 }
 
 #[test]

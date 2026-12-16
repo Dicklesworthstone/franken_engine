@@ -3380,41 +3380,45 @@ impl InterpreterCore {
         enum Input {
             Text(JsString),
             View(ObjectId, usize, usize),
+            EmptyView,
         }
         let data = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
         let input = match data {
             Value::Str(text) => Input::Text(text),
             _ => {
-                let (buffer, start, length) = match self.crypto_binary_view_range(&data, false) {
-                    Ok(range) => range,
-                    Err(InterpreterError::TypeError { .. }) => {
-                        return Err(self.crypto_throw_node_error(
-                            "TypeError",
-                            "ERR_INVALID_ARG_TYPE",
-                            "CRC32 data must be a string or an ArrayBuffer view".to_string(),
-                            &label,
-                        ));
-                    }
-                    Err(error) => return Err(error),
-                };
-                if self.buffer_backing(buffer)?.detached {
-                    return Err(self.crypto_throw_node_error(
-                        "TypeError",
-                        "ERR_INVALID_STATE",
-                        "Cannot checksum a detached ArrayBuffer view".to_string(),
-                        &label,
-                    ));
-                }
-                if let Value::Object(id) = data
-                    && let Some(view) = &self
+                let view = if let Value::Object(id) = data {
+                    let object = self
                         .heap
                         .get(id.0 as usize)
-                        .ok_or(InterpreterError::ObjectNotFound { id: id.0 })?
-                        .data_view
+                        .ok_or(InterpreterError::ObjectNotFound { id: id.0 })?;
+                    if let Some(v) = &object.typed_array {
+                        Some((v.buffer, v.byte_offset, v.byte_length, v.bounds))
+                    } else {
+                        object
+                            .data_view
+                            .as_ref()
+                            .map(|v| (v.buffer, v.byte_offset, v.byte_length, v.bounds))
+                    }
+                } else {
+                    None
+                };
+                let Some((buffer, start, length, bounds)) = view else {
+                    return Err(self.crypto_throw_node_error(
+                        "TypeError",
+                        "ERR_INVALID_ARG_TYPE",
+                        "CRC32 data must be a string or an ArrayBuffer view".to_string(),
+                        &label,
+                    ));
+                };
+                // Node and Bun checksum the current visible span. A transfer or
+                // shrink can leave a nonzero saved offset but no visible bytes.
+                // Never dereference that old span, even for an unregistered view.
+                if bounds.is_some_and(|b| b.out_of_bounds) || self.buffer_backing(buffer)?.detached
                 {
-                    Self::reject_out_of_bounds_data_view(view, "crc32")?;
+                    Input::EmptyView
+                } else {
+                    Input::View(buffer, start, length)
                 }
-                Input::View(buffer, start, length)
             }
         };
         let seed = match self.builtin_arg(args, 1)? {
@@ -3449,6 +3453,10 @@ impl InterpreterCore {
                 .max(1)
         };
         let crc = match input {
+            Input::EmptyView => {
+                self.charge_zlib_work(work(0))?;
+                seed
+            }
             Input::View(buffer, start, length) => {
                 self.charge_zlib_work(work(length))?;
                 // The range was checked on this backing above. No guest code

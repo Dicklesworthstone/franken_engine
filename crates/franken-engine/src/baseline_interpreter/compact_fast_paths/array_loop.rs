@@ -1,17 +1,17 @@
-//! Hot loops over a single packed array. Project warmed global slots onto
-//! private registers. Queue operations edit a borrowed interval and a small
-//! suffix. Indexed stores stage writes separately, with no reads through
-//! the mutated array. Nothing in the realm changes before the final commit.
+//! Project warmed global slots onto private registers. Read-only traversals
+//! may follow array references and take different branches on each trip.
+//! Edits are limited to one packed array, with queue operations on a borrowed
+//! interval or staged indexed stores. No reads through a modified array.
 
 use super::{
     AttemptOutcome, Batch, CompactLoopQuantum, CompactTier1Program, DeterministicEventWitness,
-    FastOp, InterpreterCore, IpIcSlot, Ir3Module, Limits, MAX_PROP_SLOTS, MAX_STEPS,
+    FastOp, FastScalar, InterpreterCore, IpIcSlot, Ir3Module, Limits, MAX_PROP_SLOTS, MAX_STEPS,
     MAX_WITNESS_WORDS, MIN_TRIPS, ModuleIcTable, ObjectId, Op, PropertyWitnessWords,
     SHAPE_ID_UNVERIFIED, Value, WitnessMode, fast_js_int_add, fast_js_int_mod, fast_js_int_mul,
-    fast_js_int_sub, integer,
+    fast_js_int_sub, fold_own_index_property_found_mode, fold_witness_words_repeated, integer,
 };
 use crate::baseline_interpreter::{
-    BuiltinFunction, RuntimePropertyKey,
+    BuiltinFunction, Float64, RuntimePropertyKey,
     dense_elems::{DENSE_INDEX_LIMIT, try_encode_lossless_inline_tagged},
 };
 use std::ops::Range;
@@ -19,11 +19,37 @@ use std::ops::Range;
 const WIDTH: usize = 64;
 const STAGED: usize = 1024;
 
+// Keep simple invariant-index reductions on the existing constant-folded
+// path. This plan handles branches, two named bounds and indirect rows.
+pub(super) fn is_indexed_scan(ops: &[FastOp], header: usize) -> bool {
+    let Some(body) = ops.get(..header) else {
+        return false;
+    };
+    let mut indexed = false;
+    for (ip, op) in body.iter().enumerate() {
+        if op.opcode == Op::GetProperty {
+            if body[..ip]
+                .iter()
+                .any(|other| other.opcode == Op::GetProperty && other.dst == op.lhs)
+            {
+                return true;
+            }
+            indexed = true;
+        }
+    }
+    indexed
+        && (ops.len() == header + 4
+            || body
+                .iter()
+                .any(|op| matches!(op.opcode, Op::JumpIf | Op::JumpIfNot)))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Cell {
     Unknown,
-    Array,
+    Array(ObjectId),
     Integer(i64),
+    Float(Float64),
     Boolean(bool),
     Push,
     Pop,
@@ -31,6 +57,24 @@ enum Cell {
 }
 
 impl Cell {
+    fn numeric(self) -> Option<FastScalar> {
+        match self {
+            Self::Integer(n) => Some(FastScalar::Int(n)),
+            Self::Float(n) => Some(FastScalar::Float(n)),
+            _ => None,
+        }
+    }
+
+    fn from_scalar(value: FastScalar) -> Option<Self> {
+        Some(match value {
+            FastScalar::Int(n) => Self::Integer(n),
+            FastScalar::Float(n) => Self::Float(n),
+            FastScalar::Bool(b) => Self::Boolean(b),
+            FastScalar::Object(id) => Self::Array(id),
+            _ => return None,
+        })
+    }
+
     fn number(self) -> Option<i64> {
         if let Self::Integer(n) = self {
             Some(n)
@@ -39,11 +83,12 @@ impl Cell {
         }
     }
 
-    fn value(self, id: ObjectId) -> Value {
+    fn value(self) -> Value {
         match self {
             Self::Unknown => unreachable!("only observed writes are published"),
-            Self::Array => Value::Object(id),
+            Self::Array(id) => Value::Object(id),
             Self::Integer(n) => Value::Int(n),
+            Self::Float(n) => Value::Float(n),
             Self::Boolean(b) => Value::Bool(b),
             Self::Push => Value::BuiltinFunction(BuiltinFunction::array_push()),
             Self::Pop => Value::BuiltinFunction(BuiltinFunction::array_pop()),
@@ -107,15 +152,20 @@ impl<'a> Queue<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Edit {
+    array: ObjectId,
+    shape: u32,
+    proto_steps: u32,
+}
+
 struct Plan {
     code: [FastOp; MAX_STEPS],
     frame: [Cell; WIDTH],
     globals: [usize; WIDTH],
     global: Option<(ObjectId, u32)>,
     regs: usize,
-    array: ObjectId,
-    shape: u32,
-    proto_steps: u32,
+    edit: Option<Edit>,
     properties: [Cell; MAX_STEPS],
     builtin_registers: u64,
     method_destinations: u64,
@@ -169,7 +219,7 @@ fn array_property(
             || proto
                 .own_runtime_property_value(&key)
                 .or_else(|| core.canonical_prototype_virtual_property(pid, &key))
-                != Some(method.value(id))
+                != Some(method.value())
         {
             return None;
         }
@@ -249,10 +299,24 @@ impl Plan {
             return None;
         }
         let registers = core.registers.value.get(base..base + regs)?;
+        let scan = ops.iter().any(|op| op.opcode == Op::GetProperty);
+        if scan
+            && ops.iter().any(|op| {
+                matches!(
+                    op.opcode,
+                    Op::CallMethod
+                        | Op::GetPropertyStatic
+                        | Op::SetProperty
+                        | Op::SetPropertySloppy
+                )
+            })
+        {
+            return None;
+        }
         // A lexical receiver already lives in a register. Track aliases of
         // one array by identity. Every operation must still find that array
         // in its actual operand after the preceding writes and branches.
-        let mut array = if bindings.is_none() {
+        let mut array = if !scan && bindings.is_none() {
             ops[..header].iter().find_map(|op| {
                 let reg = match op.opcode {
                     Op::Move | Op::GetPropertyStatic => op.lhs,
@@ -271,8 +335,9 @@ impl Plan {
         let mut builtin_registers = 0;
         for (i, value) in registers.iter().enumerate() {
             frame[i] = match value {
-                Value::Object(id) if Some(*id) == array => Cell::Array,
+                Value::Object(id) if scan || Some(*id) == array => Cell::Array(*id),
                 Value::Int(n) => Cell::Integer(*n),
+                Value::Float(n) if scan => Cell::Float(*n),
                 Value::Bool(b) => Cell::Boolean(*b),
                 Value::BuiltinFunction(b) if b.module_specifier.is_empty() => {
                     builtin_registers |= 1u64 << i;
@@ -300,7 +365,8 @@ impl Plan {
             ) {
                 let prior = &registers[usize::from(op.dst)];
                 if !InterpreterCore::static_register_value(prior)
-                    && !matches!(prior, Value::BuiltinFunction(b) if b.module_specifier.is_empty())
+                    && (scan
+                        || !matches!(prior, Value::BuiltinFunction(b) if b.module_specifier.is_empty()))
                 {
                     return None;
                 }
@@ -341,15 +407,16 @@ impl Plan {
                                     || object
                                         .properties
                                         .get_ordinary_slot_tagged(*slot)
-                                        .is_some() =>
+                                        .is_some_and(|tag| tag.as_side_table().is_none()) =>
                             {
                                 Cell::Integer(n)
                             }
+                            Value::Object(id) if scan && id != global => Cell::Array(id),
                             Value::Object(id)
                                 if id != global && array.is_none_or(|old| old == id) =>
                             {
                                 array = Some(id);
-                                Cell::Array
+                                Cell::Array(id)
                             }
                             _ => return None,
                         };
@@ -366,7 +433,7 @@ impl Plan {
                         op.dst = reg as u16;
                     }
                 }
-                Op::GetPropertyStatic => reads |= bit,
+                Op::GetProperty | Op::GetPropertyStatic => reads |= bit,
                 Op::CallMethod => calls |= bit,
                 Op::SetProperty | Op::SetPropertySloppy => stores |= bit,
                 Op::JumpIf | Op::JumpIfNot => {
@@ -398,26 +465,35 @@ impl Plan {
                 _ => return None,
             }
         }
-        let array = array?;
-        let (shape, target) = core.heap.value.get_with_shape(array.0 as usize)?;
-        let proto_steps = core.array_append_proto_steps(array)?;
-        if shape == SHAPE_ID_UNVERIFIED
-            || !core.shape_table.meta(shape).is_some_and(|meta| {
-                meta.is_array
-                    && !meta.is_builtin_prototype
-                    && !meta.is_frozen
-                    && meta.all_indices_writable
+        let edit = if scan {
+            None
+        } else {
+            let array = array?;
+            let (shape, target) = core.heap.value.get_with_shape(array.0 as usize)?;
+            let proto_steps = core.array_append_proto_steps(array)?;
+            if shape == SHAPE_ID_UNVERIFIED
+                || !core.shape_table.meta(shape).is_some_and(|meta| {
+                    meta.is_array
+                        && !meta.is_builtin_prototype
+                        && !meta.is_frozen
+                        && meta.all_indices_writable
+                })
+                || target.rare.is_some()
+                || target.is_null_prototype
+                || !core.object_is_free_of_host_tables(array)
+                || target.properties.packed_smi_slice()?.len() != target.cached_dense_length? as usize
+                // A super home object carries an explicit context even
+                // when its label is Public, as in scalar method dispatch.
+                || calls != 0 && (stores != 0 || core.call_stack.super_label_winner().is_some())
+            {
+                return None;
+            }
+            Some(Edit {
+                array,
+                shape,
+                proto_steps,
             })
-            || target.rare.is_some()
-            || target.is_null_prototype
-            || !core.object_is_free_of_host_tables(array)
-            || target.properties.packed_smi_slice()?.len() != target.cached_dense_length? as usize
-            // Match ordinary compact method dispatch. A super home object
-            // carries an explicit context even when its label is Public.
-            || calls != 0 && (stores != 0 || core.call_stack.super_label_winner().is_some())
-        {
-            return None;
-        }
+        };
         let mode = core.config.witness_mode;
         let mut method_destinations = 0;
         let mut properties = [Cell::Unknown; MAX_STEPS];
@@ -440,7 +516,7 @@ impl Plan {
                         .constant_pool
                         .get(ops[ip].payload as usize)?
                         .as_str()?;
-                    let (property, witness) = array_property(core, array, key, mode)?;
+                    let (property, witness) = array_property(core, array?, key, mode)?;
                     if property != Cell::Unknown {
                         method_destinations |= 1u64 << ops[ip].dst;
                     }
@@ -472,9 +548,7 @@ impl Plan {
             globals,
             global: bindings.map(|(global, shape, ..)| (global, shape)),
             regs,
-            array,
-            shape,
-            proto_steps,
+            edit,
             properties,
             builtin_registers,
             method_destinations,
@@ -528,16 +602,17 @@ impl Plan {
             let result = match op.opcode {
                 Op::LoadInt => Cell::Integer(op.payload as i64),
                 Op::Move | Op::LoadName
-                    if matches!(lhs, Cell::Array | Cell::Integer(_) | Cell::Boolean(_)) =>
+                    if matches!(lhs, Cell::Array(_) | Cell::Integer(_) | Cell::Boolean(_)) =>
                 {
                     lhs
                 }
                 Op::PutName => Cell::Integer(lhs.number()?),
-                Op::GetPropertyStatic if lhs == Cell::Array => match self.properties[ip] {
+                Op::GetPropertyStatic if matches!(lhs, Cell::Array(_)) => match self.properties[ip]
+                {
                     Cell::Unknown => Cell::Integer(queue.len() as i64),
                     method => method,
                 },
-                Op::CallMethod if lhs == Cell::Array => {
+                Op::CallMethod if matches!(lhs, Cell::Array(_)) => {
                     let argc = op.payload >> 32;
                     let result = match (rhs, argc) {
                         (Cell::Push, 1) => {
@@ -551,7 +626,9 @@ impl Plan {
                     };
                     Cell::Integer(result)
                 }
-                Op::SetProperty | Op::SetPropertySloppy if self.frame[dst] == Cell::Array => {
+                Op::SetProperty | Op::SetPropertySloppy
+                    if matches!(self.frame[dst], Cell::Array(_)) =>
+                {
                     let index = u32::try_from(lhs.number()?).ok()?;
                     let value = rhs.number()?;
                     if index as usize == queue.len() {
@@ -593,6 +670,193 @@ impl Plan {
             ip += 1;
         }
         Some((path, appends))
+    }
+
+    fn fold_name(&self, ip: usize, mode: WitnessMode, witness: &mut DeterministicEventWitness) {
+        let (start, end) = self.spans[ip];
+        if mode == WitnessMode::ComposableV1 {
+            witness.append_composable(self.words[start]);
+        } else {
+            fold_witness_words_repeated(mode, witness, &self.words[start..end], 1, 1);
+        }
+    }
+
+    // The heap is immutable for this entire projection. Resolve the actual
+    // row for every access, including aliases. A hole must return to the
+    // interpreter for prototype lookup, even inside a previously seen row.
+    fn indexed(core: &InterpreterCore, id: ObjectId, index: u32) -> Option<Cell> {
+        let (shape, obj) = core.heap.value.get_with_shape(id.0 as usize)?;
+        if shape == SHAPE_ID_UNVERIFIED || !obj.is_array || obj.rare.is_some() {
+            return None;
+        }
+        let tag = obj.properties.get_index_tagged(index)?;
+        if let Some(n) = tag.as_smi() {
+            return Some(Cell::Integer(i64::from(n)));
+        }
+        if let Some(row) = tag.as_object_id() {
+            return Some(Cell::Array(row));
+        }
+        // Use the ordinary decoder for packed doubles, including -0.
+        Cell::from_scalar(FastScalar::from_value(
+            &obj.properties.get_index_value(index)?,
+        )?)
+    }
+
+    fn scan_trip(
+        &mut self,
+        core: &InterpreterCore,
+        mode: WitnessMode,
+        witness: &mut DeterministicEventWitness,
+    ) -> Option<u32> {
+        let mut path = u32::MAX.checked_shr((32 - self.len) as u32)? & (u32::MAX << self.header);
+        for ip in self.header..self.len - 2 {
+            self.fold_name(ip, mode, witness);
+        }
+        let mut ip = 0;
+        while ip < self.header {
+            let op = self.code[ip];
+            path |= 1u32 << ip;
+            let lhs = self.frame[usize::from(op.lhs)];
+            let rhs = self.frame[usize::from(op.rhs)];
+            let result = match op.opcode {
+                Op::LoadInt => Cell::Integer(op.payload as i64),
+                Op::LoadName => {
+                    self.fold_name(ip, mode, witness);
+                    lhs
+                }
+                Op::Move if lhs != Cell::Unknown => lhs,
+                Op::PutName => {
+                    lhs.numeric()?;
+                    try_encode_lossless_inline_tagged(&lhs.value())?;
+                    lhs
+                }
+                Op::GetProperty => {
+                    let Cell::Array(id) = lhs else { return None };
+                    let index = u32::try_from(rhs.number()?).ok()?;
+                    let value = Self::indexed(core, id, index)?;
+                    fold_own_index_property_found_mode(mode, witness, index, id);
+                    value
+                }
+                Op::Inc => Cell::from_scalar(fast_js_int_add(lhs.number()?, 1))?,
+                Op::Dec => Cell::from_scalar(fast_js_int_sub(lhs.number()?, 1))?,
+                Op::JumpIf | Op::JumpIfNot => {
+                    let test = match lhs {
+                        Cell::Boolean(b) => b,
+                        Cell::Integer(n) => n != 0,
+                        Cell::Float(f) => f.inner() != 0.0 && !f.is_nan(),
+                        _ => return None,
+                    };
+                    ip = if test == (op.opcode == Op::JumpIf) {
+                        op.payload as usize
+                    } else {
+                        ip + 1
+                    };
+                    continue;
+                }
+                _ => Cell::from_scalar(lhs.numeric()?.callback_binary(op.opcode, rhs.numeric()?)?)?,
+            };
+            self.frame[usize::from(op.dst)] = result;
+            ip += 1;
+        }
+        Some(path)
+    }
+
+    fn scan(
+        &mut self,
+        core: &mut InterpreterCore,
+        limits: &Limits<'_>,
+        window: super::TripWindow,
+        mut witness: DeterministicEventWitness,
+    ) -> AttemptOutcome {
+        let mut iterations = 0;
+        let mut observed = 0;
+        let mut poll = window.first_interval;
+        let mut ticks = 0;
+        let mut extra_ticks = 0;
+        let mut writes = 0;
+        while iterations < window.cap {
+            if iterations == poll {
+                if limits
+                    .checkpoint
+                    .is_some_and(|guard| guard.is_cancel_pending())
+                {
+                    return AttemptOutcome::CancelPending;
+                }
+                poll = poll.saturating_add(window.interval);
+            }
+            match self.begin_trip() {
+                Some(true) => {}
+                Some(false) => break,
+                None => return AttemptOutcome::Ineligible,
+            }
+            let Some(path) = self.scan_trip(core, limits.witness_mode, &mut witness) else {
+                return AttemptOutcome::Ineligible;
+            };
+            observed |= path;
+            ticks += u64::from(path.count_ones());
+            extra_ticks += 2 * u64::from((path & self.names).count_ones());
+            writes += u64::from((path & !self.branches).count_ones());
+            iterations += 1;
+        }
+        if iterations < MIN_TRIPS || observed & self.reads & !self.names == 0 {
+            return AttemptOutcome::Ineligible;
+        }
+        if limits
+            .checkpoint
+            .is_some_and(|guard| guard.is_cancel_pending())
+        {
+            return AttemptOutcome::CancelPending;
+        }
+        let written = self.written(observed);
+        let dirty_end = self.publish(core, written);
+        let mut written_oids = [ObjectId(0); MAX_PROP_SLOTS];
+        let writes_global = written >> self.regs != 0;
+        if let Some((id, _)) = self.global {
+            written_oids[0] = id;
+        }
+        #[cfg(test)]
+        ARRAY_SCAN_TRIPS.with(|total| total.set(total.get() + iterations));
+        AttemptOutcome::Ran(Batch {
+            iterations,
+            allocations: 0,
+            heap_delta: 0,
+            calls: None,
+            #[cfg(test)]
+            reduced: 0,
+            ticks: ticks + extra_ticks,
+            extra_ticks,
+            writes,
+            dirty_end,
+            det_witness: witness,
+            written_oids,
+            written_oid_len: usize::from(writes_global),
+        })
+    }
+
+    fn publish(&self, core: &mut InterpreterCore, mut mask: u64) -> usize {
+        let base = core.register_base;
+        let mut dirty_end = base;
+        while mask != 0 {
+            let i = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let value = self.frame[i].value();
+            if i < self.regs {
+                core.registers.value[base + i] = value;
+                dirty_end = base + i + 1;
+            } else {
+                let (global, shape) = self
+                    .global
+                    .expect("synthetic slots require a global binding");
+                let ok = core.heap.value.overwrite_plain_ordinary_slot_with_shape(
+                    global.0 as usize,
+                    shape,
+                    self.globals[i],
+                    &value,
+                );
+                debug_assert_eq!(ok, Some(true), "verified numeric global");
+            }
+        }
+        dirty_end
     }
 
     fn written(&self, path: u32) -> u64 {
@@ -676,10 +940,13 @@ pub(super) fn attempt(
     let Some(window) = limits.window(core, ticks) else {
         return limits.defer();
     };
+    let Some(edit) = plan.edit else {
+        return plan.scan(core, &limits, window, witness);
+    };
     let source = core
         .heap
         .value
-        .get(plan.array.0 as usize)
+        .get(edit.array.0 as usize)
         .and_then(|obj| obj.properties.packed_smi_slice())
         .expect("guarded packed receiver");
     // Even an empty module specifier carries the base string charge.
@@ -742,7 +1009,7 @@ pub(super) fn attempt(
     while names != 0 {
         let i = plan.regs + names.trailing_zeros() as usize;
         names &= names - 1;
-        if try_encode_lossless_inline_tagged(&plan.frame[i].value(plan.array)).is_none() {
+        if try_encode_lossless_inline_tagged(&plan.frame[i].value()).is_none() {
             return AttemptOutcome::Ineligible;
         }
     }
@@ -762,8 +1029,8 @@ pub(super) fn attempt(
         return AttemptOutcome::CancelPending;
     }
     let Some(heap_delta) = core.heap.value.commit_packed_smi_edit(
-        plan.array.0 as usize,
-        plan.shape,
+        edit.array.0 as usize,
+        edit.shape,
         before,
         queue.retained,
         &queue.pushed[queue.suffix],
@@ -771,37 +1038,15 @@ pub(super) fn attempt(
     ) else {
         return AttemptOutcome::Ineligible;
     };
-    let base = core.register_base;
-    let mut dirty_end = base;
-    let mut mask = written;
-    while mask != 0 {
-        let i = mask.trailing_zeros() as usize;
-        mask &= mask - 1;
-        let value = plan.frame[i].value(plan.array);
-        if i < plan.regs {
-            core.registers.value[base + i] = value;
-            dirty_end = base + i + 1;
-        } else {
-            let (global, shape) = plan
-                .global
-                .expect("synthetic slots require a global binding");
-            let ok = core.heap.value.overwrite_plain_ordinary_slot_with_shape(
-                global.0 as usize,
-                shape,
-                plan.globals[i],
-                &value,
-            );
-            debug_assert_eq!(ok, Some(true), "verified numeric global");
-        }
-    }
+    let dirty_end = plan.publish(core, written);
     let extra = 2 * count(plan.names & path)
         + 4 * count(plan.stores & path & !appends)
-        + (3 + u64::from(plan.proto_steps)) * count(appends);
+        + (3 + u64::from(edit.proto_steps)) * count(appends);
     let writes = count(path & !plan.branches)
         + 2 * count(plan.calls & path)
         + 5 * count(plan.stores & path & !appends)
         + 7 * count(appends);
-    let mut written_oids = [plan.array; MAX_PROP_SLOTS];
+    let mut written_oids = [edit.array; MAX_PROP_SLOTS];
     if let Some((id, _)) = plan.global {
         written_oids[1] = id;
     }
@@ -827,4 +1072,5 @@ pub(super) fn attempt(
 #[cfg(test)]
 thread_local! {
     pub(in crate::baseline_interpreter::compact_fast_paths) static ARRAY_BATCH_TRIPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    pub(in crate::baseline_interpreter::compact_fast_paths) static ARRAY_SCAN_TRIPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }

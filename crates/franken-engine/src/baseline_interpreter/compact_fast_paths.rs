@@ -19290,6 +19290,77 @@ mod tests {
     }
 
     #[test]
+    fn fast_tarjan_indexed_scans_keep_dynamic_owners_fractional_rows_and_branch_costs() {
+        let cases: &[(&str, i64)] = &[
+            (
+                "var a=[2,0,3,-4],n=641,i=0,s=0;while(i<n){if(a[i%4]){s=s+i;}i=i+1;}s;",
+                154080,
+            ),
+            (
+                "var a=[1,2,3],b=[7,8,9],rows=[a,b,a],i=0,n=647,s=0;while(i<n){s=s+rows[i%3][i%2];i=i+1;}s;",
+                2266,
+            ),
+            (
+                "var a=[-0,1.5,2],b=[3,4,-1],rows=[a,b],i=649,n=0,s=0;while(i>n){s=s+rows[i%2][i%3]*2;i=i-1;}s;",
+                2060,
+            ),
+            (
+                "var a=[1,2,3],b=[3,2,1],p=[a,b],q=[b,a],i=0,n=677,s=0;while(i<n){s=s+p[i%2][0]*q[i%2][1];i=i+1;}s;",
+                2706,
+            ),
+        ];
+        for goal in [ParseGoal::Script, ParseGoal::Module] {
+            assert_batched_state_with_goal(cases, &super::shape_loop::ARRAY_SCAN_TRIPS, goal);
+            for &(src, answer) in cases {
+                assert_budgets_with_goal(src, answer, goal);
+            }
+        }
+    }
+
+    #[test]
+    fn fast_tarjan_indexed_scans_preserve_holes_and_accessor_effects() {
+        use super::shape_loop::ARRAY_SCAN_TRIPS;
+        for (src, answer) in [
+            (
+                "var a=[1,2,3],r=[a,a],i=0,n=423,s=0,g=0;Object.defineProperty(a,'0',{get:function(){g=g+1;return 7;}});while(i<n){s=s+r[i%2][0];i=i+1;}s+g;",
+                3384,
+            ),
+            (
+                "var a=[1,2,3],r=[a,a],i=0,n=423,s=0;delete a[1];Array.prototype[1]=7;while(i<n){s=s+r[i%2][1];i=i+1;}s;",
+                2961,
+            ),
+            (
+                "var a=[1,2,3],r=[a,a],i=0,n=423,s=0,g=0;Object.defineProperty(a,'2',{get:function(){g=g+1;return 9;}});while(i<n){s=s+r[i%2][i%3];i=i+1;}s+g;",
+                1833,
+            ),
+        ] {
+            for goal in [ParseGoal::Script, ParseGoal::Module] {
+                let module = lower_with_goal(src, goal);
+                let program = CompactTier1Program::compile(&module).unwrap();
+                let run = |plan| {
+                    let mut config = InterpreterConfig::quickjs_defaults();
+                    config.granted_capabilities = test_capabilities();
+                    config.instruction_budget = 100_000;
+                    let mut core = InterpreterCore::new(config, "index-decline");
+                    core.jit_hot_threshold = 16;
+                    let result = core
+                        .execute_with_trace_handoff(&module, plan, TraceHandoff::RetainInCore)
+                        .unwrap();
+                    assert_eq!(result.value, Value::Int(answer), "{src}");
+                    core
+                };
+                ARRAY_SCAN_TRIPS.set(0);
+                let fast = run(Some(&program));
+                assert_eq!(ARRAY_SCAN_TRIPS.get(), 0, "{src}");
+                let ordinary = run(None);
+                assert_call_state(&fast, &ordinary);
+                assert_eq!(fast.events, ordinary.events);
+                assert!(fast.heap.value == ordinary.heap.value, "{src}");
+            }
+        }
+    }
+
+    #[test]
     fn fast_tarjan_local_array_batches_preserve_module_aliases_and_limits() {
         assert_batched_state_with_goal(
             PACKED_EDIT_CASES,

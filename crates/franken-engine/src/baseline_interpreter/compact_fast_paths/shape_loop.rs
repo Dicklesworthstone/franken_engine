@@ -50,6 +50,8 @@ use super::{
 mod array_loop;
 #[cfg(test)]
 pub(super) use array_loop::ARRAY_BATCH_TRIPS;
+#[cfg(test)]
+pub(super) use array_loop::ARRAY_SCAN_TRIPS;
 #[path = "literal_loop.rs"]
 mod literal_loop;
 #[cfg(test)]
@@ -1945,6 +1947,7 @@ pub(super) fn attempt(
         && (scc
             .iter()
             .any(|op| matches!(op.opcode, Op::SetProperty | Op::SetPropertySloppy))
+            || array_loop::is_indexed_scan(scc, header.saturating_sub(lo))
             || (scc.iter().any(|op| op.opcode == Op::CallMethod)
                 && scc.iter().any(|op| {
                     op.opcode == Op::GetPropertyStatic

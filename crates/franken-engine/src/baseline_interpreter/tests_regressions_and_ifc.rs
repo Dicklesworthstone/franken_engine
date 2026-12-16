@@ -4850,6 +4850,62 @@ mod ifc_taint_closures_rc_c1 {
     }
 
     #[test]
+    fn implicit_flow_fingerprint_reuses_only_the_live_retained_program() {
+        use core_streams_and_ifc::{DispatchControlFlow, IPDOM_FINGERPRINTS};
+
+        let mut core = InterpreterCore::new(ifc_test_config(), "retained-branch");
+        let mut module = module_for("0;");
+        module.instructions = vec![
+            Ir3Instruction::JumpIf { cond: 0, target: 2 },
+            Ir3Instruction::Jump { target: 3 },
+            Ir3Instruction::Jump { target: 3 },
+            Ir3Instruction::Halt,
+        ];
+        let id = module.header.source_label.clone();
+        core.ensure_module_record(&module, &id).unwrap();
+        let program = core.retained_closure_module(0, &id).unwrap();
+        let weak = Arc::downgrade(&program);
+        let before = IPDOM_FINGERPRINTS.get();
+        core.write_reg_with_label(0, Value::Bool(true), Label::Secret)
+            .unwrap();
+        for _ in 0..128 {
+            core.ip = 0;
+            let flow = DispatchControlFlow::new(&program);
+            core.push_branch_pc_label_if_tainted(&flow, 0).unwrap();
+            assert_eq!(core.pc_label_stack.len(), 1);
+            assert_eq!(core.pc_label_stack[0].reconvergence_ip, 3);
+            assert_eq!(core.pc_label_stack[0].label, Label::Secret);
+        }
+        assert_eq!(IPDOM_FINGERPRINTS.get() - before, 1);
+
+        // Same label and module length, different allocation and branch.
+        module.instructions[0] = Ir3Instruction::JumpIf { cond: 0, target: 1 };
+        assert_eq!(core.ipdom_for(&DispatchControlFlow::new(&module), 0), 1);
+        assert_eq!(core.ipdom_for(&DispatchControlFlow::new(&program), 0), 3);
+        assert_eq!(IPDOM_FINGERPRINTS.get() - before, 2);
+
+        // No cache entry keeps the old IR alive. Mutating the sole retained
+        // copy must sever its weak identity before changing the graph.
+        drop(program);
+        let entry = core
+            .module_state
+            .modules
+            .get_mut(&id)
+            .unwrap()
+            .compiled_module
+            .as_mut()
+            .unwrap();
+        Arc::make_mut(entry).instructions[0] = module.instructions[0].clone();
+        assert!(weak.upgrade().is_none());
+        let updated = core.retained_closure_module(0, &id).unwrap();
+        for _ in 0..16 {
+            assert_eq!(core.ipdom_for(&DispatchControlFlow::new(&updated), 0), 1);
+        }
+        assert_eq!(IPDOM_FINGERPRINTS.get() - before, 3);
+        assert_eq!(core.ipdom_cache.len(), 2);
+    }
+
+    #[test]
     fn uncaught_constructed_values_use_only_public_source_metadata() {
         for (body, expected) in [
             ("throw new BatchIssue();", "[object BatchIssue]"),

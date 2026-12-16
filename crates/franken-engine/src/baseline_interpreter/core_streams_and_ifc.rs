@@ -17,6 +17,15 @@ thread_local! {
     pub(super) static IPDOM_FINGERPRINTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+// Imported methods enter fresh dispatch loops on the same retained program.
+// A weak owner permits reuse across those calls without extending the life
+// of the code. Mutable transient modules always need a fresh digest.
+#[derive(Debug, Clone)]
+pub(super) struct CachedDominators {
+    owner: std::sync::Weak<Ir3Module>,
+    targets: Arc<[usize]>,
+}
+
 // One immutable borrow covers every dispatch fragment of a run loop, including
 // compact blocks. Only the first non-public condition needs a graph digest.
 // Nested runs have separate cells even when the source paths match.
@@ -8461,14 +8470,43 @@ impl InterpreterCore {
         hasher.finalize().into()
     }
 
+    fn retained_cfg_owner(&self, module: &Ir3Module) -> Option<&Arc<Ir3Module>> {
+        self.module_state
+            .modules
+            .get(&module.header.source_label)
+            .and_then(|record| record.compiled_module.as_ref())
+            .filter(|arc| std::ptr::eq(arc.as_ref(), module))
+    }
+
+    fn dispatch_fingerprint(&mut self, module: &Ir3Module) -> [u8; 32] {
+        let Some(owner) = self.retained_cfg_owner(module) else {
+            return Self::ipdom_cfg_fingerprint(module);
+        };
+        // A live Arc plus the cached Weak pins this exact allocation.
+        // Arc::make_mut dissociates weak references before mutating.
+        for (digest, cached) in &self.ipdom_cache {
+            if std::ptr::eq(cached.owner.as_ptr(), Arc::as_ptr(owner)) {
+                return *digest;
+            }
+        }
+        let digest = Self::ipdom_cfg_fingerprint(module);
+        let owner = Arc::downgrade(owner);
+        // A transient invocation or another program with identical control
+        // flow may already have published this table.
+        if let Some(table) = self.ipdom_cache.get_mut(&digest) {
+            table.owner = owner;
+        }
+        digest
+    }
+
     pub(super) fn ipdom_for(&mut self, flow: &DispatchControlFlow<'_>, branch_ip: usize) -> usize {
         let module = flow.module;
         let key = flow
             .fingerprint
-            .get_or_init(|| Self::ipdom_cfg_fingerprint(module));
+            .get_or_init(|| self.dispatch_fingerprint(module));
         let exit = module.instructions.len();
         if let Some(table) = self.ipdom_cache.get(key) {
-            return table.get(branch_ip).copied().unwrap_or(exit);
+            return table.targets.get(branch_ip).copied().unwrap_or(exit);
         }
         // A nested invocation can evict the table while this dispatch is
         // suspended. Keep only the digest on the stack, never a table lease.
@@ -8477,7 +8515,17 @@ impl InterpreterCore {
         }
         let table = Self::compute_ipdom_table(module);
         let target = table.get(branch_ip).copied().unwrap_or(exit);
-        self.ipdom_cache.insert(*key, table);
+        let owner = self
+            .retained_cfg_owner(module)
+            .map(Arc::downgrade)
+            .unwrap_or_default();
+        self.ipdom_cache.insert(
+            *key,
+            CachedDominators {
+                owner,
+                targets: table,
+            },
+        );
         target
     }
 

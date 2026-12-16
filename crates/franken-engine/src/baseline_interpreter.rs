@@ -20655,7 +20655,7 @@ pub struct InterpreterCore {
     /// Bounded cache of immediate post-dominator tables keyed by the
     /// deterministic CFG control-flow fingerprint of the `Ir3Module`
     /// (immune to heap-pointer reuse across transient modules).
-    ipdom_cache: BTreeMap<[u8; 32], Arc<[usize]>>,
+    ipdom_cache: BTreeMap<[u8; 32], core_streams_and_ifc::CachedDominators>,
     /// Bounded structured audit trail of runtime IFC sink flow checks.
     ifc_runtime_flow_audit: Vec<IfcRuntimeFlowAuditEntry>,
     /// Optional deterministic epoch (ms) for runtime declassification-receipt

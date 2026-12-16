@@ -387,8 +387,8 @@ pub fn env_allows_sibling_skew() -> bool {
 /// Verify that `sibling_path` reports a matching `build_fingerprint` and `abi_version`
 /// via `<sibling> --build-fingerprint`.
 ///
-/// Results for verified matches are cached per process keyed by canonical sibling path and
-/// expected fingerprint. Skew or missing `--build-fingerprint` support fails closed unless
+/// Reuse verified matches only while the same executable remains at the canonical path
+/// and the expected fingerprint and ABI still match. Skew or missing support fails closed unless
 /// `allow_skew` is `true`, in which case a structured warning event is returned.
 pub fn verify_sibling_binary_fingerprint(
     parent_binary: &str,
@@ -397,17 +397,16 @@ pub fn verify_sibling_binary_fingerprint(
     expected_fingerprint: &str,
     expected_abi_version: &str,
     allow_skew: bool,
-) -> Result<SiblingVerificationOutcome, SiblingBinarySkewError> {
-    let cache_key = (
-        fs::canonicalize(sibling_path).unwrap_or_else(|_| sibling_path.to_path_buf()),
-        expected_fingerprint.to_string(),
-        expected_abi_version.to_string(),
-    );
-
-    if let Some(cached) = verified_sibling_cache()
-        .lock()
-        .ok()
-        .and_then(|guard| guard.get(&cache_key).cloned())
+) -> Result<SiblingVerificationOutcome, Box<SiblingBinarySkewError>> {
+    let identity = sibling_identity(sibling_path);
+    if let Some((path, stamp)) = &identity
+        && let Some(cached) = verified_sibling_cache().lock().ok().and_then(|cache| {
+            let entry = cache.get(path)?;
+            (entry.stamp == *stamp
+                && entry.payload.build_fingerprint == expected_fingerprint
+                && entry.payload.abi_version == expected_abi_version)
+                .then(|| entry.payload.clone())
+        })
     {
         return Ok(SiblingVerificationOutcome {
             verified: true,
@@ -432,8 +431,18 @@ pub fn verify_sibling_binary_fingerprint(
             if payload.build_fingerprint == expected_fingerprint
                 && payload.abi_version == expected_abi_version =>
         {
-            if let Ok(mut guard) = verified_sibling_cache().lock() {
-                guard.insert(cache_key, payload.clone());
+            if identity.is_some()
+                && identity == sibling_identity(sibling_path)
+                && let Some((path, stamp)) = identity
+                && let Ok(mut guard) = verified_sibling_cache().lock()
+            {
+                guard.insert(
+                    path,
+                    VerifiedSibling {
+                        stamp,
+                        payload: payload.clone(),
+                    },
+                );
             }
             Ok(SiblingVerificationOutcome {
                 verified: true,
@@ -489,7 +498,7 @@ pub fn verify_sibling_binary_fingerprint(
                     payload: Some(payload),
                 })
             } else {
-                Err(skew_err)
+                Err(Box::new(skew_err))
             }
         }
         Err(probe_reason) => {
@@ -522,16 +531,54 @@ pub fn verify_sibling_binary_fingerprint(
                     payload: None,
                 })
             } else {
-                Err(skew_err)
+                Err(Box::new(skew_err))
             }
         }
     }
 }
 
-fn verified_sibling_cache()
--> &'static Mutex<BTreeMap<(PathBuf, String, String), BuildFingerprintPayload>> {
-    static CACHE: OnceLock<Mutex<BTreeMap<(PathBuf, String, String), BuildFingerprintPayload>>> =
-        OnceLock::new();
+#[derive(PartialEq, Eq)]
+struct SiblingStamp {
+    device: u64,
+    inode: u64,
+    size: u64,
+    changed: (i64, i64),
+}
+
+// A release can be replaced in place or by publishing another inode under the same name.
+// On platforms without an identity and change stamp, re-run the probe.
+#[cfg(unix)]
+fn sibling_identity(path: &Path) -> Option<(PathBuf, SiblingStamp)> {
+    use std::os::unix::fs::MetadataExt;
+    let path = fs::canonicalize(path).ok()?;
+    let meta = fs::metadata(&path).ok()?;
+    meta.is_file().then(|| {
+        (
+            path,
+            SiblingStamp {
+                device: meta.dev(),
+                inode: meta.ino(),
+                size: meta.size(),
+                changed: (meta.ctime(), meta.ctime_nsec()),
+            },
+        )
+    })
+}
+
+#[cfg(not(unix))]
+fn sibling_identity(_: &Path) -> Option<(PathBuf, SiblingStamp)> {
+    None
+}
+
+struct VerifiedSibling {
+    stamp: SiblingStamp,
+    payload: BuildFingerprintPayload,
+}
+
+type SiblingCache = Mutex<BTreeMap<PathBuf, VerifiedSibling>>;
+
+fn verified_sibling_cache() -> &'static SiblingCache {
+    static CACHE: OnceLock<SiblingCache> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
@@ -897,6 +944,35 @@ mod tests {
         .expect("matching fingerprint must pass");
         assert!(ok.verified);
         assert!(!ok.skew_overridden);
+
+        let verify_again = || {
+            verify_sibling_binary_fingerprint(
+                "frankenctl",
+                "good_sibling",
+                &good_script,
+                BUILD_FINGERPRINT,
+                SIBLING_CLI_ABI_VERSION,
+                false,
+            )
+        };
+        assert_eq!(verify_again().unwrap().diagnostic_event["cached"], true);
+        fs::rename(&good_script, good_script.with_extension("prior")).expect("move first build");
+        let missing = verify_again().expect_err("a removed sibling must be probed again");
+        assert_eq!(missing.sibling_path, good_script);
+        let stale_json = matching_json.replace(BUILD_FINGERPRINT, &"1".repeat(64));
+        make_script(
+            "good_sibling",
+            &format!("#!/usr/bin/env sh\nprintf '%s\\n' '{stale_json}'\n"),
+        );
+        let replaced = verify_again().expect_err("path reuse cannot carry over a verification");
+        assert_eq!(
+            replaced.sibling_fingerprint.as_deref(),
+            Some("1".repeat(64).as_str())
+        );
+        assert_eq!(
+            replaced.diagnostic_event()["event"],
+            "sibling_binary_skew_rejected"
+        );
 
         let skewed_script = make_script(
             "skewed_sibling",

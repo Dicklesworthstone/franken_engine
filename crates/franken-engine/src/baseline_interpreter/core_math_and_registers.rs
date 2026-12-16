@@ -8250,6 +8250,31 @@ impl InterpreterCore {
         prototype: Option<ObjectId>,
         is_array: bool,
     ) -> Result<ObjectId, InterpreterError> {
+        self.alloc_plain_slot(is_array, 0, |h| {
+            h.push_plain_empty(prototype, None, is_array, shape_ic::SHAPE_ID_UNVERIFIED);
+        })
+    }
+
+    pub(super) fn alloc_json_record(
+        &mut self,
+        prototype: ObjectId,
+        shape: &Arc<ShapeDescriptor>,
+        tags: &[TaggedVal],
+    ) -> Result<ObjectId, InterpreterError> {
+        self.alloc_plain_slot(false, std::mem::size_of_val(tags) as u64, |h| {
+            h.push_plain_literal(Some(prototype), Arc::clone(shape), tags);
+        })
+    }
+
+    /// Common object admission. A new row may arrive with fields already
+    /// encoded, but the allocation event is still the base object. The
+    /// profiler never counted subsequent property storage as allocations.
+    fn alloc_plain_slot(
+        &mut self,
+        is_array: bool,
+        field_bytes: u64,
+        publish: impl FnOnce(&mut Heap),
+    ) -> Result<ObjectId, InterpreterError> {
         self.ensure_heap_allocation_allowed()?;
 
         let requested_heap_objects = self.heap_object_count_u32().saturating_add(1);
@@ -8266,13 +8291,14 @@ impl InterpreterCore {
                 })?,
             );
         let object_size = MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES;
-        let requested_bytes = self.estimated_memory_bytes.saturating_add(object_size);
+        let requested_bytes = self
+            .estimated_memory_bytes
+            .saturating_add(object_size)
+            .saturating_add(field_bytes);
         if self.memory_request_exceeds_budget(requested_bytes, self.config.max_total_memory_bytes) {
             return Err(self.memory_budget_error(requested_bytes, requested_heap_objects));
         }
-        self.mutate_heap(|h| {
-            h.push_plain_empty(prototype, None, is_array, shape_ic::SHAPE_ID_UNVERIFIED);
-        });
+        self.mutate_heap(publish);
         self.estimated_memory_bytes = requested_bytes;
 
         // Classify each admitted allocation once, including its bytes.

@@ -75,7 +75,7 @@ impl InterpreterCore {
         }
 
         let mut frames: Vec<AsciiContainer<'_>> = Vec::new();
-        let mut record_shape = None;
+        let mut record_shape: Option<(Arc<ShapeDescriptor>, bool)> = None;
         let mut mixed: Option<MixedRecord> = None;
         let mut retained = 0_u64;
         let outcome = (|| -> Result<Option<Value>, InterpreterError> {
@@ -94,16 +94,38 @@ impl InterpreterCore {
                         };
                         pos += 1;
                         let array = byte == b'[';
-                        let object = if array {
-                            self.alloc_array_with_prototype(Some(array_proto))?
-                        } else {
-                            self.alloc_object_with_prototype(Some(object_proto))?
-                        };
                         while pos < bytes.len()
                             && matches!(bytes[pos], b' ' | b'\t' | b'\n' | b'\r')
                         {
                             pos += 1;
                         }
+                        // When the traversal stack already fits, validate
+                        // this row in scratch and build its final heap slot
+                        // once. At a growth boundary the ordinary object
+                        // must be admitted before reserving another frame.
+                        let grows = frames.len() == frames.capacity();
+                        let mut fields = [TaggedVal::UNDEFINED; INLINE_RECORD_FIELDS];
+                        let (object, ready) = if array {
+                            (self.alloc_array_with_prototype(Some(array_proto))?, None)
+                        } else if !grows
+                            && let Some((shape, false)) = record_shape.as_ref()
+                            && let Some(next) = self.match_inline_json_record(
+                                text,
+                                pos,
+                                shape,
+                                MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES,
+                                &mut fields,
+                            )
+                        {
+                            let id = self.alloc_json_record(
+                                object_proto,
+                                shape,
+                                &fields[..shape.len()],
+                            )?;
+                            (id, Some(next))
+                        } else {
+                            (self.alloc_object_with_prototype(Some(object_proto))?, None)
+                        };
                         let end = if array { b']' } else { b'}' };
                         if bytes.get(pos) == Some(&end) {
                             pos += 1;
@@ -129,7 +151,7 @@ impl InterpreterCore {
                             }
                             Inline(TaggedVal::from_object_id(object))
                         } else {
-                            if frames.len() == frames.capacity() {
+                            if grows {
                                 let add = frames.capacity().max(8);
                                 let frame_bytes = std::mem::size_of::<AsciiContainer<'_>>() as u64;
                                 let bytes_needed = (add as u64).saturating_mul(frame_bytes);
@@ -143,9 +165,14 @@ impl InterpreterCore {
                                 frames.push(AsciiContainer::Array { object, length: 0 });
                                 continue;
                             } else if let Some((shape, false)) = record_shape.as_ref()
-                                && let Some(next) =
+                                && let Some(next) = if grows {
                                     self.try_inline_json_record(text, pos, object, shape)
+                                } else {
+                                    ready
+                                }
                             {
+                                #[cfg(test)]
+                                INLINE_RECORDS.set(INLINE_RECORDS.get() + 1);
                                 // The row lives only in the unpublished parse
                                 // transaction. Preserve the value and member
                                 // cancellation checks, and roll back the whole
@@ -470,12 +497,13 @@ impl InterpreterCore {
     /// Match an entire compact record before advancing the input or
     /// writing a property. A prefix, duplicate, reordered key, nested
     /// container or overflow value resumes at the first key.
-    fn try_inline_json_record(
-        &mut self,
+    fn match_inline_json_record(
+        &self,
         text: &str,
         mut pos: usize,
-        object: ObjectId,
         shape: &Arc<dense_elems::ShapeDescriptor>,
+        pending: u64,
+        fields: &mut [TaggedVal; INLINE_RECORD_FIELDS],
     ) -> Option<usize> {
         if self
             .config
@@ -488,7 +516,6 @@ impl InterpreterCore {
         }
         let text = text.get(..pos.saturating_add(INLINE_RECORD_BYTES).min(text.len()))?;
         let bytes = text.as_bytes();
-        let mut fields = [TaggedVal::UNDEFINED; INLINE_RECORD_FIELDS];
         let fields = fields.get_mut(..shape.len())?;
         let mut peak = 0;
         for (i, (tag, key)) in fields.iter_mut().zip(shape.keys.iter()).enumerate() {
@@ -513,8 +540,15 @@ impl InterpreterCore {
                 );
                 tag
             } else {
-                let value = Self::json_parse_ascii_atom(text, bytes, &mut pos)?;
-                dense_elems::try_encode_lossless_inline_tagged(&value)?
+                // The ASCII parser only returns Int inside the safe JS
+                // interval. Keep Float(-0) and overflow cases on the
+                // lossless tag check rather than canonicalizing them.
+                match Self::json_parse_ascii_atom(text, bytes, &mut pos)? {
+                    Value::Int(n) => TaggedVal::from_js_int(n),
+                    Value::Bool(flag) => TaggedVal::from_bool(flag),
+                    Value::Null => TaggedVal::NULL,
+                    other => dense_elems::try_encode_lossless_inline_tagged(&other)?,
+                }
             };
             let end = if i + 1 == shape.len() { b'}' } else { b',' };
             if bytes.get(pos) != Some(&end) {
@@ -524,21 +558,34 @@ impl InterpreterCore {
         }
         let bytes = fields.len() as u64 * 8;
         if self.memory_request_exceeds_budget(
-            self.estimated_memory_bytes.saturating_add(peak.max(bytes)),
+            self.estimated_memory_bytes
+                .saturating_add(pending)
+                .saturating_add(peak.max(bytes)),
             self.config.max_total_memory_bytes,
         ) {
             return None;
         }
+        Some(pos)
+    }
+
+    fn try_inline_json_record(
+        &mut self,
+        text: &str,
+        pos: usize,
+        object: ObjectId,
+        shape: &Arc<dense_elems::ShapeDescriptor>,
+    ) -> Option<usize> {
+        let mut fields = [TaggedVal::UNDEFINED; INLINE_RECORD_FIELDS];
+        let pos = self.match_inline_json_record(text, pos, shape, 0, &mut fields)?;
+        let fields = &fields[..shape.len()];
         let added =
             self.heap
                 .value
                 .json_install_record(object.0 as usize, shape.id, |properties| {
                     properties.init_inline_json_fields(shape, fields)
                 })?;
-        debug_assert_eq!(added, bytes);
+        debug_assert_eq!(added, std::mem::size_of_val(fields) as u64);
         self.estimated_memory_bytes = self.estimated_memory_bytes.saturating_add(added);
-        #[cfg(test)]
-        INLINE_RECORDS.set(INLINE_RECORDS.get() + 1);
         Some(pos)
     }
 
@@ -1029,6 +1076,98 @@ mod tests {
         assert_eq!(compact.heap.value, ordinary.heap.value);
         assert_eq!(
             compact.estimated_memory_bytes(),
+            ordinary.estimated_memory_bytes()
+        );
+    }
+
+    #[test]
+    fn ascii_inline_records_preflight_the_new_slot_and_each_peak_byte() {
+        let (mut core, object, array) = ascii_parser("record-slot");
+        let Some(Value::Object(first)) = core
+            .try_json_parse_ascii_document(r#"{"num":1,"key":"abc"}"#, Some((object, array)))
+            .unwrap()
+        else {
+            panic!("expected an object")
+        };
+        let (shape, mixed) = core.json_record_shape(first).unwrap();
+        assert!(!mixed);
+        let text = r#"{"num":4294967297,"key":"abcd"}"#;
+        let base = MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES;
+        let before = core.estimated_memory_bytes();
+        let objects = core.heap.len();
+        let peak = before
+            + base
+            + 8
+            + json_member_admission_bytes(InterpreterCore::estimate_string_bytes("abcd"));
+        let mut fields = [TaggedVal::UNDEFINED; INLINE_RECORD_FIELDS];
+        core.config.max_total_memory_bytes = peak - 1;
+        assert!(
+            core.match_inline_json_record(text, 1, &shape, base, &mut fields)
+                .is_none()
+        );
+        assert_eq!(core.heap.len(), objects);
+        assert_eq!(core.estimated_memory_bytes(), before);
+        core.config.max_total_memory_bytes = peak;
+        assert_eq!(
+            core.match_inline_json_record(text, 1, &shape, base, &mut fields),
+            Some(text.len())
+        );
+        // A byte admission cannot overrule the independent object ceiling.
+        core.config.max_heap_objects = core.heap_object_count_u32();
+        assert!(matches!(
+            core.alloc_json_record(object, &shape, &fields[..2]),
+            Err(InterpreterError::MemoryBudgetExceeded { .. })
+        ));
+        assert_eq!(core.heap.len(), objects);
+        assert_eq!(core.estimated_memory_bytes(), before);
+        core.config.max_heap_objects += 1;
+        let next = core
+            .alloc_json_record(object, &shape, &fields[..2])
+            .unwrap();
+        assert_eq!(next.0 as usize, objects);
+        let (id, row) = core.heap.get_with_shape(objects).unwrap();
+        assert_eq!(id, shape.id);
+        assert_eq!(row.prototype, Some(object));
+        assert_eq!(
+            row.properties.get_value("num"),
+            Some(Value::Int(4_294_967_297))
+        );
+        assert_eq!(row.properties.get_value("key"), Some(Value::str("abcd")));
+        assert_eq!(core.estimated_memory_bytes(), before + base + 16);
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+    }
+
+    #[test]
+    fn ascii_inline_records_match_at_frame_growth_and_in_the_next_slot() {
+        let text = format!(
+            r#"[{{"x":1}},{}{{"x":2}}{},{{"x":3}}]"#,
+            "[".repeat(7),
+            "]".repeat(7)
+        );
+        let run = |text: &str, hits| {
+            let (mut core, object, array) = ascii_parser("rows-at-depth");
+            INLINE_RECORDS.set(0);
+            let result = core
+                .try_json_parse_ascii_document(text, Some((object, array)))
+                .unwrap();
+            assert!(matches!(result, Some(Value::Object(_))));
+            assert_eq!(INLINE_RECORDS.get(), hits);
+            assert_eq!(core.json_parse_temporary_bytes, 0);
+            assert_eq!(
+                core.estimated_memory_bytes(),
+                core.recompute_estimated_memory_bytes()
+            );
+            core
+        };
+        let direct = run(&text, 2);
+        let ordinary = run(&text.replace(':', ": "), 0);
+        assert_eq!(direct.heap.value, ordinary.heap.value);
+        assert_eq!(direct.instructions_executed, ordinary.instructions_executed);
+        assert_eq!(
+            direct.estimated_memory_bytes(),
             ordinary.estimated_memory_bytes()
         );
     }

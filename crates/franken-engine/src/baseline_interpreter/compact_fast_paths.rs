@@ -4553,7 +4553,7 @@ impl InterpreterCore {
         }
         self.heap
             .value
-            .push_plain_literal(Arc::clone(shape), &tags[..ops.len()]);
+            .push_plain_literal(None, Arc::clone(shape), &tags[..ops.len()]);
         Some(std::mem::size_of_val(&tags[..ops.len()]) as u64)
     }
 

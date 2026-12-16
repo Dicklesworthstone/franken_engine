@@ -11045,13 +11045,18 @@ impl Heap {
     /// A complete literal has no empty intermediate row to look up,
     /// invalidate or measure a second time. Occupied tags are one word
     /// apiece, including a layout that outgrows the inline tag array.
-    fn push_plain_literal(&mut self, shape: Arc<ShapeDescriptor>, tags: &[TaggedVal]) {
+    fn push_plain_literal(
+        &mut self,
+        prototype: Option<ObjectId>,
+        shape: Arc<ShapeDescriptor>,
+        tags: &[TaggedVal],
+    ) {
         let bytes = MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES + std::mem::size_of_val(tags) as u64;
         self.push_slot_with(|| {
             let id = shape.id;
             let properties = ObjectProperties::from_inline_tags(shape, tags);
             HeapSlot::plain(
-                HeapObject::new_plain(properties, None, None, false),
+                HeapObject::new_plain(properties, prototype, None, false),
                 id,
                 bytes,
             )

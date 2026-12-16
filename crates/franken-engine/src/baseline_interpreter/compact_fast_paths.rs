@@ -4491,16 +4491,42 @@ impl InterpreterCore {
     fn push_cached_literal(
         &mut self,
         receiver: ObjectId,
-        mut from: u32,
+        from: u32,
         dst: u16,
         frame: std::ops::Range<usize>,
         ops: &[FastOp],
         caches: &[IpIcSlot],
     ) -> Option<u64> {
+        if receiver.0 as usize != self.heap.value.len() {
+            return None;
+        }
+        let values = self.registers.value.get(frame)?;
+        let shape = self.cached_literal_shape(from, dst, values, ops, caches)?;
+        let mut tags = [TaggedVal::UNDEFINED; LITERAL_INLINE_LIMIT];
+        for (index, op) in ops.iter().enumerate() {
+            tags[index] = super::dense_elems::try_encode_lossless_inline_tagged(
+                values.get(usize::from(op.rhs))?,
+            )?;
+        }
+        let shape = Arc::clone(shape);
+        self.heap
+            .value
+            .push_plain_literal(None, shape, &tags[..ops.len()]);
+        Some(std::mem::size_of_val(&tags[..ops.len()]) as u64)
+    }
+
+    #[inline]
+    fn cached_literal_shape(
+        &self,
+        mut from: u32,
+        dst: u16,
+        values: &[Value],
+        ops: &[FastOp],
+        caches: &[IpIcSlot],
+    ) -> Option<&Arc<super::ShapeDescriptor>> {
         if !(2..=LITERAL_INLINE_LIMIT).contains(&ops.len())
             || caches.len() != ops.len()
             || from == SHAPE_ID_UNVERIFIED
-            || receiver.0 as usize != self.heap.value.len()
         {
             return None;
         }
@@ -4515,8 +4541,6 @@ impl InterpreterCore {
         {
             return None;
         }
-        let values = self.registers.value.get(frame)?;
-        let mut tags = [TaggedVal::UNDEFINED; LITERAL_INLINE_LIMIT];
         for (index, (op, cache)) in ops.iter().zip(caches).enumerate() {
             let IpIcSlot::CreateProp {
                 from_shape_id,
@@ -4546,15 +4570,9 @@ impl InterpreterCore {
             if name.as_str()? != key.as_str() {
                 return None;
             }
-            tags[index] = super::dense_elems::try_encode_lossless_inline_tagged(
-                values.get(usize::from(op.rhs))?,
-            )?;
             from = *to_shape_id;
         }
-        self.heap
-            .value
-            .push_plain_literal(None, Arc::clone(shape), &tags[..ops.len()]);
-        Some(std::mem::size_of_val(&tags[..ops.len()]) as u64)
+        Some(shape)
     }
 
     /// Hoisted Tarjan SCC fast loop quantum executor.
@@ -5266,6 +5284,18 @@ impl InterpreterCore {
                     } else {
                         self.jit_loop_iteration_counts.get(backedge_ip)
                     };
+                    let new_objects = if heap_alloc_allowed {
+                        let limit = if gc_safe_at_depth {
+                            max_heap_objects.min(gc_trigger_objects.saturating_sub(1))
+                        } else {
+                            max_heap_objects
+                        };
+                        unsampled_allocs_remaining
+                            .min(limit.saturating_sub(self.heap.value.live_len()) as u64)
+                            .min(u64::from(u32::MAX).saturating_sub(self.heap.value.len() as u64))
+                    } else {
+                        0
+                    };
                     match shape_loop::attempt(
                         self,
                         module,
@@ -5275,7 +5305,8 @@ impl InterpreterCore {
                         det_witness,
                         shape_loop::Limits {
                             iterations: iters_left,
-                            array_headroom: if gc_safe_at_depth {
+                            new_objects,
+                            heap_headroom: if gc_safe_at_depth {
                                 max_base_mem.min(gc_trigger_bytes.saturating_sub(1))
                             } else {
                                 max_base_mem
@@ -5307,6 +5338,12 @@ impl InterpreterCore {
                             extra_exec_ticks += batch.extra_ticks;
                             total_writes += batch.writes;
                             est_mem = est_mem.saturating_add_signed(batch.heap_delta);
+                            if allocation_hooks_enabled && batch.allocations != 0 {
+                                if unsampled_allocs_remaining != u64::MAX {
+                                    unsampled_allocs_remaining -= batch.allocations;
+                                }
+                                unsampled_allocs_consumed += batch.allocations;
+                            }
                             max_reg_written_end = max_reg_written_end.max(batch.dirty_end);
                             det_witness = batch.det_witness;
                             for &oid in batch.written_oids() {
@@ -14864,7 +14901,8 @@ mod tests {
                         witness,
                         shape_loop::Limits {
                             iterations: trips,
-                            array_headroom: 0,
+                            new_objects: 0,
+                            heap_headroom: 0,
                             leaf: Some(super::leaf_loop::Limits {
                                 iterations: trips,
                                 calls: trips.max(1),
@@ -18435,6 +18473,75 @@ mod tests {
         assert_eq!(object.properties.get("z"), Some(&Value::Int(2)));
     }
 
+    const FRESH_RECORD_CASES: &[(&str, i64)] = &[
+        (
+            "var i=0,s=0;while(i<511){var o={left:i,next:i+1,tail:i+2};s=s+o.left;i=i+1;}s+o.next+o.tail;",
+            131328,
+        ),
+        (
+            "var i=500,s=0;while(i>0){var o={left:i,next:i-1};s=s+o.next;i=i-1;}s+o.left;",
+            124751,
+        ),
+        (
+            "var i=0,s=0;while(i<501){var o={a:i,b:i+2};s=s+o.b+o.a;i=i+1;}s;",
+            251502,
+        ),
+        (
+            "var i=0;while(i<677){var o={x:i-2,y:i+2};i=i+1;}o.x+o.y;",
+            1352,
+        ),
+    ];
+
+    #[test]
+    fn fast_tarjan_fresh_literal_keeps_every_id_field_and_property_read() {
+        assert_batched_state_in_all_modes(
+            FRESH_RECORD_CASES,
+            &super::shape_loop::LITERAL_BATCH_TRIPS,
+        );
+        for &(src, answer) in FRESH_RECORD_CASES {
+            assert_quantum_budgets(src, answer);
+        }
+    }
+
+    #[test]
+    fn fast_tarjan_fresh_literal_declines_carried_wide_mutated_or_nested_fields() {
+        for (src, answer) in [
+            (
+                "var i=0,s=1;while(i<379){var o={a:s,b:i};s=o.a+2;i=i+1;}s+o.a;",
+                1516,
+            ),
+            (
+                "var i=0,s=0;while(i<379){var o={a:i,b:i+2147483647};s=s+o.a;i=i+1;}s;",
+                71631,
+            ),
+            (
+                "var i=0,s=0;while(i<379){var o={a:i,b:i+1};o.a=3;s=s+o.a;i=i+1;}s;",
+                1137,
+            ),
+            (
+                "var i=0,s=0;while(i<379){var o={a:i,b:i+1};var a={p:o,r:o};s=s+a.p.a;i=i+1;}s;",
+                71631,
+            ),
+        ] {
+            let module = lower_script(src);
+            let program = CompactTier1Program::compile(&module).unwrap();
+            let mut config = InterpreterConfig::quickjs_defaults();
+            config.granted_capabilities = test_capabilities();
+            let mut core = InterpreterCore::new(config, "literal-decline");
+            core.jit_hot_threshold = 16;
+            super::shape_loop::LITERAL_BATCH_TRIPS.with(|total| total.set(0));
+            let result = core
+                .execute_with_trace_handoff(&module, Some(&program), TraceHandoff::RetainInCore)
+                .unwrap();
+            assert_eq!(result.value, Value::Int(answer), "{src}");
+            assert_eq!(
+                super::shape_loop::LITERAL_BATCH_TRIPS.with(|total| total.get()),
+                0,
+                "{src}"
+            );
+        }
+    }
+
     #[test]
     fn fast_tarjan_literal_budget_matches_across_the_inline_tag_boundary() {
         for fields in [
@@ -19072,9 +19179,23 @@ mod tests {
 
     #[test]
     fn fast_tarjan_global_array_push_pop_requires_peak_headroom_and_poll() {
+        assert_commit_headroom(
+            "var q=[13],i=0;while(i<500){q.push(i);q.pop();i=i+1;} q[0];",
+            4,
+            0,
+        );
+    }
+
+    #[test]
+    fn fast_tarjan_fresh_literal_requires_all_bytes_ids_and_a_live_checkpoint() {
+        let row = super::MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES + 3 * 8;
+        assert_commit_headroom(FRESH_RECORD_CASES[0].0, row * 8, 8);
+    }
+
+    fn assert_commit_headroom(source: &str, required: u64, slots: u64) {
         use super::{InterpreterError, ModuleIcKey, WitnessMode, shape_loop};
         use crate::checkpoint::{CancellationToken, CheckpointGuard, DensityConfig, LoopSite};
-        let module = lower_script("var q=[13],i=0;while(i<500){q.push(i);q.pop();i=i+1;} q[0];");
+        let module = lower_script(source);
         let program = CompactTier1Program::compile(&module).unwrap();
         let mode = WitnessMode::CanonicalPropertyResolution;
         let mut fast = (320..400)
@@ -19112,7 +19233,7 @@ mod tests {
             },
             token.clone(),
         );
-        let attempt = |core: &mut InterpreterCore, bytes, checkpoint| {
+        let attempt = |core: &mut InterpreterCore, bytes, objects, checkpoint| {
             shape_loop::attempt(
                 core,
                 &module,
@@ -19122,7 +19243,8 @@ mod tests {
                 witness,
                 shape_loop::Limits {
                     iterations: 32,
-                    array_headroom: bytes,
+                    new_objects: objects,
+                    heap_headroom: bytes,
                     leaf: None,
                     checkpoint,
                     ticks: 10_000,
@@ -19136,26 +19258,54 @@ mod tests {
         let registers = fast.registers.value.clone();
         let initial_heap = fast.heap.value.clone();
         let bytes = fast.heap.value.estimated_bytes();
-        assert!(matches!(
-            attempt(&mut fast, 3, None),
-            shape_loop::AttemptOutcome::Ineligible
-        ));
+        if slots == 0 {
+            assert!(matches!(
+                attempt(&mut fast, required - 1, slots, None),
+                shape_loop::AttemptOutcome::Ineligible
+            ));
+        } else {
+            for (headroom, available) in [(required - 1, slots), (required, slots - 1)] {
+                assert!(matches!(
+                    attempt(&mut fast, headroom, available, None),
+                    shape_loop::AttemptOutcome::Defer
+                ));
+            }
+        }
         token.cancel();
         token.reset();
         assert!(matches!(
-            attempt(&mut fast, 4, Some(&guard)),
+            attempt(&mut fast, required, slots, Some(&guard)),
             shape_loop::AttemptOutcome::CancelPending
         ));
         assert_eq!(fast.registers.value, registers);
         assert!(fast.heap.value == initial_heap);
         assert_eq!(fast.heap.value.estimated_bytes(), bytes);
         assert_eq!(fast.nondeterminism_trace.deterministic_witness, witness);
-        let shape_loop::AttemptOutcome::Ran(batch) = attempt(&mut fast, 4, None) else {
-            panic!("a live one-element transient push fits exactly four bytes");
+        let shape_loop::AttemptOutcome::Ran(batch) = attempt(&mut fast, required, slots, None)
+        else {
+            panic!("the exact limit must admit {source}");
         };
-        assert_eq!(batch.iterations, 32);
-        assert_eq!(batch.heap_delta, 0);
-        assert_eq!(fast.heap.value.estimated_bytes(), bytes);
+        assert_eq!(batch.allocations, slots);
+        assert_eq!(fast.heap.value.len(), initial_heap.len() + slots as usize);
+        if slots == 0 {
+            assert_eq!(batch.iterations, 32);
+            assert_eq!(batch.heap_delta, 0);
+            assert_eq!(fast.heap.value.estimated_bytes(), bytes);
+        } else {
+            assert_eq!(batch.iterations, slots);
+            assert_eq!(batch.heap_delta, required as i64);
+            assert_eq!(fast.heap.value.estimated_bytes(), bytes + required);
+            assert_eq!(
+                batch.det_witness.event_count,
+                witness.event_count + 8 * slots
+            );
+            for index in initial_heap.len()..fast.heap.value.len() {
+                assert!(
+                    fast.gc_get_remembered_set()
+                        .contains(&super::ObjectId(index as u32))
+                );
+            }
+        }
         assert!(batch.det_witness.event_count > witness.event_count);
     }
 

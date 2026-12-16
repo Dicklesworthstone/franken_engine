@@ -50,6 +50,10 @@ use super::{
 mod array_loop;
 #[cfg(test)]
 pub(super) use array_loop::ARRAY_BATCH_TRIPS;
+#[path = "literal_loop.rs"]
+mod literal_loop;
+#[cfg(test)]
+pub(super) use literal_loop::LITERAL_BATCH_TRIPS;
 
 #[cfg(test)]
 thread_local! {
@@ -66,7 +70,8 @@ const MIN_TRIPS: u64 = 8;
 pub(super) struct Limits<'a> {
     pub iterations: u64,
     /// Bytes available before either an allocation or GC boundary.
-    pub array_headroom: u64,
+    pub heap_headroom: u64,
+    pub new_objects: u64,
     pub leaf: Option<leaf_loop::Limits<'a>>,
     pub checkpoint: Option<&'a CheckpointGuard>,
     pub ticks: u64,
@@ -78,6 +83,7 @@ pub(super) struct Limits<'a> {
 
 pub(super) struct Batch {
     pub iterations: u64,
+    pub allocations: u64,
     pub heap_delta: i64,
     pub calls: Option<(u32, u64)>,
     #[cfg(test)]
@@ -1162,6 +1168,7 @@ fn attempt_globals(
     // Both loads name the counter. The test immediately overwrites its
     // scratch register. Postfix updates may keep both the old and new value.
     let calls = body.iter().any(|op| op.opcode == Op::Call);
+    let literal = body.iter().any(|op| op.opcode == Op::NewObject);
     let branching = body
         .iter()
         .any(|op| matches!(op.opcode, Op::JumpIf | Op::JumpIfNot));
@@ -1174,7 +1181,8 @@ fn attempt_globals(
             )
         })
         .count();
-    if (calls && limits.leaf.is_none())
+    if (literal && (calls || branching || stores != 0 || path.is_some()))
+        || (calls && limits.leaf.is_none())
         || (calls && branching)
         || (stores > 0
             && (calls
@@ -1200,6 +1208,19 @@ fn attempt_globals(
     {
         return AttemptOutcome::Ineligible;
     }
+    let empty_shape = if literal {
+        if limits.new_objects < MIN_TRIPS
+            || body.iter().enumerate().any(|(i, op)| {
+                matches!(op.opcode, Op::CreateDataProperty | Op::GetPropertyStatic)
+                    && matches!(ic_table.slots.get(lo + i), Some(IpIcSlot::Empty))
+            })
+        {
+            return limits.defer();
+        }
+        core.shape_table.empty_plain_shape_id()
+    } else {
+        SHAPE_ID_UNVERIFIED
+    };
     let Some(gid) = core.name_resolving_global_object() else {
         return AttemptOutcome::Ineligible;
     };
@@ -1376,6 +1397,19 @@ fn attempt_globals(
                     (reg as u16, op.lhs)
                 };
                 if let Value::Object(id) = frame[reg] {
+                    if literal {
+                        if id == gid
+                            || (object.properties.is_shaped()
+                                && object
+                                    .properties
+                                    .get_ordinary_slot_tagged(*slot)
+                                    .is_none_or(|tag| tag.as_side_table().is_some()))
+                        {
+                            return AttemptOutcome::Ineligible;
+                        }
+                        code[ip] = FastOp::new(Op::Move, 0, dst, src, src, 0);
+                        continue;
+                    }
                     if stores != 0 {
                         if id == gid || op.opcode != Op::LoadName || ip >= body.len() {
                             return AttemptOutcome::Ineligible;
@@ -1407,7 +1441,8 @@ fn attempt_globals(
                     continue;
                 }
                 if matches!(frame[reg], Value::Function(_) | Value::Closure(_)) {
-                    if op.opcode != Op::LoadName
+                    if literal
+                        || op.opcode != Op::LoadName
                         || ip >= body.len()
                         || !forward_target(body, ip, src, &mut code)
                     {
@@ -1418,6 +1453,11 @@ fn attempt_globals(
                     continue;
                 }
                 code[ip] = FastOp::new(Op::Move, 0, dst, src, src, 0);
+            }
+            Op::NewObject | Op::CreateDataProperty if literal => code[ip] = op,
+            Op::GetPropertyStatic if literal => {
+                name_ranges[ip] = (word_len, reads as usize);
+                code[ip] = op;
             }
             Op::GetProperty | Op::GetPropertyStatic if receivers & (1 << op.lhs) != 0 => {
                 let Some(cache) = ic_table.slots.get(lo + ip) else {
@@ -1530,12 +1570,34 @@ fn attempt_globals(
     };
     code[body.len() + 1] = replace_temp(compare, test.dst);
     code[body.len() + 2] = *jump;
+    let mut records = if literal {
+        let Some(caches) = ic_table.slots.get(lo..lo + body.len()) else {
+            return AttemptOutcome::Ineligible;
+        };
+        let input = literal_loop::Projection {
+            registers,
+            frame: &frame[..end],
+            written,
+            caches,
+            name_prefixes: &name_ranges,
+            empty_shape,
+        };
+        let Some(plan) =
+            literal_loop::Plan::project(core, module, input, &mut code[..body.len() + 3])
+        else {
+            return AttemptOutcome::Ineligible;
+        };
+        end += plan.fields();
+        Some(plan)
+    } else {
+        None
+    };
     let extra_ticks = 2 * reads + 4 * stores as u64;
     let ticks = ops.len() as u64 + extra_ticks + path.as_ref().map_or(0, |p| p.omitted_ticks);
     // Remove forwarded function and receiver loads. Each one still
     // contributes to the original SCC length, write count and read witness.
     let mut len = body.len() + 3;
-    if calls || receivers != 0 || stores != 0 {
+    if calls || receivers != 0 || stores != 0 || literal {
         len = 0;
         for i in 0..body.len() + 3 {
             if code[i].opcode != Op::Baseline {
@@ -1627,7 +1689,15 @@ fn attempt_globals(
         let Some(window) = limits.window(core, ticks) else {
             return limits.defer();
         };
-        let cap = if let Some(path) = &path {
+        let cap = if let Some(records) = &mut records {
+            let Some(cap) = records.admit(&limits, &frame[..end], projected, lo, window.cap) else {
+                return AttemptOutcome::Ineligible;
+            };
+            if cap < MIN_TRIPS {
+                return limits.defer();
+            }
+            cap
+        } else if let Some(path) = &path {
             let Some(cap) = path.cap(&frame[..end], projected, window.cap) else {
                 return AttemptOutcome::Ineligible;
             };
@@ -1676,6 +1746,20 @@ fn attempt_globals(
     };
     // Both executors have already checked the exact integer counter.
     // Postfix temporaries keep the value before the final Inc or Dec.
+    let mut heap_delta = 0;
+    if let Some(records) = records {
+        heap_delta = (records.bytes() * iterations) as i64;
+        let writes = (ops.len() as u64 - 1 + records.fields() as u64) * iterations;
+        branch_cost = Some((ticks * iterations, extra_ticks * iterations, writes));
+        records.publish(
+            core,
+            &mut frame[..end],
+            iterations,
+            limits.witness_mode,
+            &mut witness,
+            (&words[..word_len], reads),
+        );
+    }
     if load.dst != update.dst
         && let Value::Int(last) = frame[usize::from(counter)]
     {
@@ -1710,7 +1794,7 @@ fn attempt_globals(
                 binding.slot,
                 &frame[i],
             );
-            debug_assert_eq!(ok, Some(true), "verified numeric property write-back");
+            debug_assert_eq!(ok, Some(true), "verified property write-back");
         }
     }
     let (ticks, extra_ticks, writes) = if let Some(cost) = branch_cost {
@@ -1737,7 +1821,8 @@ fn attempt_globals(
     };
     AttemptOutcome::Ran(Batch {
         iterations,
-        heap_delta: 0,
+        allocations: if literal { iterations } else { 0 },
+        heap_delta,
         calls: leaf.as_ref().map(|b| (b.function, b.calls)),
         #[cfg(test)]
         reduced,
@@ -2677,6 +2762,7 @@ pub(super) fn attempt(
 
     AttemptOutcome::Ran(Batch {
         iterations,
+        allocations: 0,
         heap_delta: 0,
         calls: None,
         #[cfg(test)]

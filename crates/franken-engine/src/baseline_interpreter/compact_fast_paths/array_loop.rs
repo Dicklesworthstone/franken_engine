@@ -654,7 +654,7 @@ pub(super) fn attempt(
     // exactly the same charged register set at the next loop header.
     let temporary_bytes = count(plan.method_destinations & !plan.builtin_registers)
         * InterpreterCore::estimate_string_bytes("");
-    let Some(available) = limits.array_headroom.checked_sub(temporary_bytes) else {
+    let Some(available) = limits.heap_headroom.checked_sub(temporary_bytes) else {
         return AttemptOutcome::Ineligible;
     };
     let before = source.len() as u32;
@@ -770,6 +770,7 @@ pub(super) fn attempt(
     ARRAY_BATCH_TRIPS.with(|total| total.set(total.get() + iterations));
     AttemptOutcome::Ran(Batch {
         iterations,
+        allocations: 0,
         heap_delta,
         calls: None,
         #[cfg(test)]

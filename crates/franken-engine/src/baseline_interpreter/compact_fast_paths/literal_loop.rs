@@ -1,0 +1,314 @@
+//! Fresh object literals inside a projected script loop. A row is still
+//! allocated for every trip. Only scalar field calculations, name lookups
+//! and checks shared by all the allocations may be hoisted.
+use std::sync::Arc;
+
+use super::super::LITERAL_INLINE_LIMIT;
+use super::{
+    DeterministicEventWitness, FastOp, InterpreterCore, IpIcSlot, Ir3Module, Limits, ObjectId, Op,
+    Value, WitnessMode, fold_witness_words_repeated, integer_loop,
+};
+use crate::baseline_interpreter::{
+    MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES, ShapeDescriptor, TaggedVal,
+    shape_ic::fold_own_string_property_found_mode,
+};
+
+/// An integral expression in the incoming loop counter. Arithmetic in the
+/// projected register program must independently pass the JS number checks.
+#[derive(Clone, Copy, Default)]
+struct Series {
+    first: i64,
+    slope: i64,
+}
+
+impl Series {
+    fn combine(self, op: Op, other: Self) -> Option<Self> {
+        let combine = match op {
+            Op::Add => i64::checked_add,
+            Op::Sub => i64::checked_sub,
+            _ => return None,
+        };
+        Some(Self {
+            first: combine(self.first, other.first)?,
+            slope: combine(self.slope, other.slope)?,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Input {
+    Unavailable,
+    Number(Option<Series>),
+    Fresh,
+}
+
+impl Input {
+    fn number(self) -> Option<Option<Series>> {
+        match self {
+            Self::Number(number) => Some(number),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Read {
+    slot: usize,
+    words: usize,
+    names: u64,
+}
+
+pub(super) struct Projection<'a> {
+    pub registers: &'a [Value],
+    pub frame: &'a [Value],
+    pub written: u32,
+    pub caches: &'a [IpIcSlot],
+    pub name_prefixes: &'a [(usize, usize)],
+    pub empty_shape: u32,
+}
+
+pub(super) struct Plan {
+    shape: Arc<ShapeDescriptor>,
+    fields: [Series; LITERAL_INLINE_LIMIT],
+    reads: [Read; LITERAL_INLINE_LIMIT],
+    read_count: usize,
+    objects: u32,
+}
+
+impl Plan {
+    /// Replace captures and reads by moves in a private register window.
+    /// No identity can escape except to a register or a verified binding.
+    pub(super) fn project(
+        core: &InterpreterCore,
+        module: &Ir3Module,
+        input: Projection<'_>,
+        code: &mut [FastOp],
+    ) -> Option<Self> {
+        let [body @ .., update, compare, _] = code else {
+            return None;
+        };
+        let alloc = body.iter().position(|op| op.opcode == Op::NewObject)?;
+        let new = body[alloc];
+        let count = usize::try_from(new.payload).ok()?;
+        let temp = input.frame.len();
+        if count > LITERAL_INLINE_LIMIT || temp + count > integer_loop::WINDOW {
+            return None;
+        }
+        let fields = alloc + 1..alloc + 1 + count;
+        let entries = body.get(fields.clone())?;
+        if entries.iter().any(|op| input.written & (1 << op.lhs) != 0) {
+            return None;
+        }
+        let shape = core.cached_literal_shape(
+            input.empty_shape,
+            new.dst,
+            input.registers,
+            entries,
+            input.caches.get(fields.clone())?,
+        )?;
+        let mut plan = Self {
+            shape: Arc::clone(shape),
+            fields: [Series::default(); LITERAL_INLINE_LIMIT],
+            reads: [Read::default(); LITERAL_INLINE_LIMIT],
+            read_count: 0,
+            objects: 0,
+        };
+        let counter = update.dst;
+        // An elided object move must never be able to change a bound
+        // or a step register behind the numeric projection's back.
+        for reg in [update.lhs, update.rhs, compare.lhs, compare.rhs] {
+            if reg != counter && input.written & (1 << reg) != 0 {
+                return None;
+            }
+        }
+        let width = input.registers.len();
+        let mut sources = [Input::Unavailable; integer_loop::WINDOW];
+        for (reg, value) in input.frame.iter().enumerate() {
+            let Value::Int(first) = value else { continue };
+            if reg == usize::from(counter) {
+                sources[reg] = Input::Number(Some(Series {
+                    first: *first,
+                    slope: 1,
+                }));
+            } else if input.written & (1 << reg) == 0 {
+                sources[reg] = Input::Number(Some(Series {
+                    first: *first,
+                    slope: 0,
+                }));
+            } else if reg >= width {
+                // A carried binding may affect a reduction, never the
+                // fields. Physical temporaries require a dominating write.
+                sources[reg] = Input::Number(None);
+            }
+        }
+        for (ip, op) in body.iter_mut().enumerate() {
+            let lhs = sources[usize::from(op.lhs)];
+            let rhs = sources[usize::from(op.rhs)];
+            let value = match op.opcode {
+                Op::NewObject if ip == alloc => Input::Fresh,
+                Op::CreateDataProperty if fields.contains(&ip) => {
+                    let slot = ip - fields.start;
+                    let field = rhs.number()??;
+                    plan.fields[slot] = field;
+                    *op = copy((temp + slot) as u16, op.rhs);
+                    Input::Number(Some(field))
+                }
+                Op::GetPropertyStatic if matches!(lhs, Input::Fresh) => {
+                    let IpIcSlot::PropRead {
+                        shape_id,
+                        key,
+                        slot,
+                        ..
+                    } = input.caches.get(ip)?
+                    else {
+                        return None;
+                    };
+                    let slot = *slot as usize;
+                    if *shape_id != shape.id
+                        || key != module.constant_pool.get(op.payload as usize)?
+                        || shape.key_at(slot)? != key.as_str()?
+                    {
+                        return None;
+                    }
+                    let (words, names) = input.name_prefixes[ip];
+                    *plan.reads.get_mut(plan.read_count)? = Read {
+                        slot,
+                        words,
+                        names: names as u64,
+                    };
+                    plan.read_count += 1;
+                    *op = copy(op.dst, (temp + slot) as u16);
+                    Input::Number(Some(plan.fields[slot]))
+                }
+                Op::Move if !matches!(lhs, Input::Unavailable) => lhs,
+                Op::Add | Op::Sub | Op::Mul | Op::Mod => {
+                    let line = lhs
+                        .number()?
+                        .zip(rhs.number()?)
+                        .and_then(|(a, b)| a.combine(op.opcode, b));
+                    Input::Number(line)
+                }
+                _ => return None,
+            };
+            let dst = usize::from(op.dst);
+            let fresh = matches!(value, Input::Fresh);
+            if op.dst == counter
+                || (dst >= width
+                    && dst < temp
+                    && fresh != matches!(input.frame[dst], Value::Object(_)))
+            {
+                return None;
+            }
+            sources[dst] = value;
+            plan.objects &= !(1 << dst);
+            if fresh {
+                plan.objects |= 1 << dst;
+                *op = FastOp::BASELINE;
+            }
+        }
+        Some(plan)
+    }
+
+    pub(super) fn bytes(&self) -> u64 {
+        MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES + (self.shape.len() * size_of::<TaggedVal>()) as u64
+    }
+
+    pub(super) fn fields(&self) -> usize {
+        self.shape.len()
+    }
+
+    /// Keep a full-trip margin before a GC safepoint or sampled hook.
+    /// Bound both endpoints of every progression before allocating.
+    pub(super) fn admit(
+        &mut self,
+        limits: &Limits<'_>,
+        frame: &[Value],
+        code: &[FastOp],
+        lo: usize,
+        cap: u64,
+    ) -> Option<u64> {
+        let room = cap
+            .min(limits.new_objects)
+            .min(limits.heap_headroom / self.bytes());
+        let (stride, count) = integer_loop::projected_range(frame, code, lo, room)?;
+        if count == 0 {
+            return None;
+        }
+        for field in &mut self.fields[..self.shape.len()] {
+            field.slope = field.slope.checked_mul(stride)?;
+            let end = field
+                .first
+                .checked_add(field.slope.checked_mul(count as i64 - 1)?)?;
+            i32::try_from(field.first).ok()?;
+            i32::try_from(end).ok()?;
+        }
+        Some(count)
+    }
+
+    pub(super) fn publish(
+        self,
+        core: &mut InterpreterCore,
+        output: &mut [Value],
+        iterations: u64,
+        mode: WitnessMode,
+        witness: &mut DeterministicEventWitness,
+        names: (&[u64], u64),
+    ) {
+        let mut tags = [TaggedVal::UNDEFINED; LITERAL_INLINE_LIMIT];
+        let fields = &self.fields[..self.shape.len()];
+        let first = core.heap.value.len() as u32;
+        let reads = &self.reads[..self.read_count];
+        for i in 0..iterations {
+            let id = ObjectId(first + i as u32);
+            for (tag, field) in tags.iter_mut().zip(fields) {
+                *tag = TaggedVal::from_smi((field.first + field.slope * i as i64) as i32);
+            }
+            core.heap.value.push_plain_literal(
+                None,
+                Arc::clone(&self.shape),
+                &tags[..fields.len()],
+            );
+            core.gc_remembered_set.insert(id);
+            if !reads.is_empty() && mode != WitnessMode::BoundaryOnly {
+                let (mut cursor, mut count) = (0, 0);
+                for read in reads {
+                    fold_witness_words_repeated(
+                        mode,
+                        witness,
+                        &names.0[cursor..read.words],
+                        read.names - count,
+                        1,
+                    );
+                    let key = self
+                        .shape
+                        .key_at(read.slot)
+                        .expect("validated own data property");
+                    fold_own_string_property_found_mode(mode, witness, key, id);
+                    cursor = read.words;
+                    count = read.names;
+                }
+                fold_witness_words_repeated(mode, witness, &names.0[cursor..], names.1 - count, 1);
+            }
+        }
+        if reads.is_empty() {
+            fold_witness_words_repeated(mode, witness, names.0, names.1, iterations);
+        }
+        let mut objects = self.objects;
+        while objects != 0 {
+            let reg = objects.trailing_zeros() as usize;
+            output[reg] = Value::Object(ObjectId(first + iterations as u32 - 1));
+            objects &= objects - 1;
+        }
+        #[cfg(test)]
+        LITERAL_BATCH_TRIPS.with(|total| total.set(total.get() + iterations));
+    }
+}
+
+fn copy(dst: u16, src: u16) -> FastOp {
+    FastOp::new(Op::Move, 0, dst, src, src, 0)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(in crate::baseline_interpreter::compact_fast_paths) static LITERAL_BATCH_TRIPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}

@@ -13861,19 +13861,51 @@ struct GeneratedFunctionStore {
     artifacts: BTreeMap<ContentHash, GeneratedFunctionArtifact>,
 }
 
-/// A source-backed builtin owns its callbacks' IR. Never borrow the importing
+/// A retained module owns its callbacks' IR. Never borrow the importing
 /// script's dispatch table, even when the two modules use identical IPs.
 #[derive(Debug, Clone)]
-struct NativeCallbackPlan {
+struct RetainedCallbackPlan {
     owner: std::sync::Weak<Ir3Module>,
     cold_entries: Cell<u8>,
     program: std::cell::OnceCell<Option<Arc<CompactTier1Program>>>,
 }
 
-impl NativeCallbackPlan {
+impl RetainedCallbackPlan {
     // A one-shot require, including its initial wrapper and nested helpers,
     // shouldn't compile an entire library. Only repeated re-entry pays for it.
-    const WARMUP: u8 = 32;
+    const NATIVE_WARMUP: u8 = 32;
+
+    fn register(plans: &mut Vec<Self>, module: &Arc<Ir3Module>, cold_entries: u8, max_rows: usize) {
+        // Bound both the linear lookup and the total size of the instruction-
+        // and function-indexed host tables. A miss remains Tier R.
+        const MAX_PROGRAMS: usize = 8;
+        plans.retain(|plan| plan.owner.strong_count() != 0);
+        if plans.len() >= MAX_PROGRAMS {
+            return;
+        }
+        let rows = |owner: &Ir3Module| {
+            owner
+                .instructions
+                .len()
+                .saturating_add(owner.function_table.len())
+        };
+        let mut total = rows(module);
+        for existing in plans.iter() {
+            if let Some(owner) = existing.owner.upgrade() {
+                if Arc::ptr_eq(&owner, module) {
+                    return;
+                }
+                total = total.saturating_add(rows(&owner));
+            }
+        }
+        if total <= max_rows {
+            plans.push(Self {
+                owner: Arc::downgrade(module),
+                cold_entries: Cell::new(cold_entries),
+                program: std::cell::OnceCell::new(),
+            });
+        }
+    }
 
     fn for_owner(&self, module: &Ir3Module) -> Option<Arc<CompactTier1Program>> {
         if !std::ptr::eq(self.owner.as_ptr(), module) {
@@ -13900,7 +13932,10 @@ struct ModuleState {
     modules: BTreeMap<String, ModuleRuntimeRecord>,
     /// Host dispatch metadata only, local to this realm. A weak owner pins
     /// the allocation identity without extending any guest program lifetime.
-    native_callbacks: Vec<NativeCallbackPlan>,
+    native_callbacks: Vec<RetainedCallbackPlan>,
+    /// File imports cannot register as builtins or exhaust their table.
+    /// Only the synchronous foreign call boundary consults this table.
+    imported_loops: Vec<RetainedCallbackPlan>,
     /// Owned Wasm state is shared across module/callback snapshots, never
     /// copied or rolled back after a trapped invocation.
     wasm_modules: BTreeMap<String, Rc<wasm_modules::JsWasmModule>>,
@@ -13926,6 +13961,7 @@ impl ModuleState {
         Self {
             modules: BTreeMap::new(),
             native_callbacks: Vec::new(),
+            imported_loops: Vec::new(),
             wasm_modules: BTreeMap::new(),
             retained_wasm_bytes: 0,
             wasm_work_pool: None,
@@ -13937,35 +13973,33 @@ impl ModuleState {
     }
 
     fn register_native_callbacks(&mut self, module: &Arc<Ir3Module>) {
-        // Bound both the small linear lookup and the total size of the
-        // instruction- and function-indexed host tables. A miss remains Tier R.
-        const MAX_PROGRAMS: usize = 8;
-        const MAX_ROWS: usize = 65_536;
-        self.native_callbacks
-            .retain(|plan| plan.owner.strong_count() != 0);
-        if self.native_callbacks.len() >= MAX_PROGRAMS {
-            return;
-        }
-        let mut rows = module
-            .instructions
-            .len()
-            .saturating_add(module.function_table.len());
-        for existing in &self.native_callbacks {
-            if let Some(owner) = existing.owner.upgrade() {
-                if Arc::ptr_eq(&owner, module) {
-                    return;
-                }
-                rows = rows
-                    .saturating_add(owner.instructions.len())
-                    .saturating_add(owner.function_table.len());
-            }
-        }
-        if rows <= MAX_ROWS {
-            self.native_callbacks.push(NativeCallbackPlan {
-                owner: Arc::downgrade(module),
-                cold_entries: Cell::new(NativeCallbackPlan::WARMUP),
-                program: std::cell::OnceCell::new(),
-            });
+        RetainedCallbackPlan::register(
+            &mut self.native_callbacks,
+            module,
+            RetainedCallbackPlan::NATIVE_WARMUP,
+            65_536,
+        );
+    }
+
+    fn register_imported_loops(&mut self, module: &Arc<Ir3Module>) {
+        // A single call can execute a long loop. Restrict first-call
+        // compilation to small programs with a real backward edge. Initial
+        // module evaluation and straight-line dependencies pay no compile cost.
+        const MAX_ROWS: usize = 8_192;
+        if module.instructions.len() <= MAX_ROWS
+            && module
+                .instructions
+                .iter()
+                .enumerate()
+                .any(|(ip, op)| match op {
+                    Ir3Instruction::Jump { target }
+                    | Ir3Instruction::JumpIf { target, .. }
+                    | Ir3Instruction::JumpIfNot { target, .. }
+                    | Ir3Instruction::JumpIfNullish { target, .. } => (*target as usize) < ip,
+                    _ => false,
+                })
+        {
+            RetainedCallbackPlan::register(&mut self.imported_loops, module, 0, MAX_ROWS);
         }
     }
 }

@@ -296,7 +296,7 @@ fn native_callback_plan_is_bound_to_one_retained_allocation() {
     state.register_native_callbacks(&owner);
     assert_eq!(state.native_callbacks.len(), 1);
     let candidate = &state.native_callbacks[0];
-    for _ in 0..NativeCallbackPlan::WARMUP {
+    for _ in 0..RetainedCallbackPlan::NATIVE_WARMUP {
         assert!(candidate.for_owner(&same_ir).is_none());
         assert!(candidate.for_owner(&owner).is_none());
     }
@@ -493,6 +493,275 @@ fn native_stream_callbacks_use_their_own_plan_and_match_reference_exits() {
         );
         assert_eq!(compact.nondeterminism_trace, reference.nondeterminism_trace);
         assert_eq!(compact.witness_events, reference.witness_events);
+    }
+}
+
+#[test]
+fn imported_loop_candidates_are_bounded_by_live_owners_and_combined_table_size() {
+    let straight = Arc::new(lower_entry("const n = 3; n + 4;", ParseGoal::Script, false));
+    let looping = lower_entry(
+        "function count(n) { while (n > 0) n--; return n; }",
+        ParseGoal::Script,
+        false,
+    );
+    let mut state = ModuleState::new();
+    state.register_imported_loops(&straight);
+    assert!(state.imported_loops.is_empty());
+    let owners: Vec<_> = (0..9).map(|_| Arc::new(looping.clone())).collect();
+    for owner in &owners {
+        state.register_imported_loops(owner);
+        state.register_imported_loops(owner);
+    }
+    assert_eq!(state.imported_loops.len(), 8);
+    assert!(state.imported_loops.iter().all(|candidate| {
+        candidate.for_owner(&owners[8]).is_none() && candidate.program.get().is_none()
+    }));
+    drop(owners);
+    let small = Arc::new(looping.clone());
+    let mut full = looping;
+    full.instructions
+        .resize(8192 - full.function_table.len(), Ir3Instruction::Halt);
+    let full = Arc::new(full);
+    state.register_imported_loops(&full);
+    state.register_imported_loops(&small);
+    assert_eq!(state.imported_loops.len(), 1);
+    assert!(std::ptr::eq(
+        state.imported_loops[0].owner.as_ptr(),
+        Arc::as_ptr(&full)
+    ));
+    drop(full);
+    state.register_imported_loops(&small);
+    assert_eq!(state.imported_loops.len(), 1);
+    assert!(state.imported_loops[0].for_owner(&small).is_some());
+}
+
+#[test]
+fn isolated_imported_loop_retains_secret_context_and_defers_to_observers() {
+    let mut owner = test_module_with_functions(
+        vec![
+            Ir3Instruction::LoadInt { dst: 0, value: 0 },
+            Ir3Instruction::LoadInt { dst: 1, value: 1 },
+            Ir3Instruction::LoadInt { dst: 2, value: 37 },
+            Ir3Instruction::Add {
+                dst: 0,
+                lhs: 0,
+                rhs: 1,
+            },
+            Ir3Instruction::Lt {
+                dst: 3,
+                lhs: 0,
+                rhs: 2,
+            },
+            Ir3Instruction::JumpIf { cond: 3, target: 3 },
+            Ir3Instruction::Return { value: 0 },
+        ],
+        vec![Ir3FunctionDesc {
+            entry: 0,
+            arity: 0,
+            frame_size: 4,
+            name: Some("count".to_string()),
+            is_generator: false,
+            rest_param_index: None,
+        }],
+    );
+    owner.header.source_label = "/compact/count.mjs".to_string();
+    let caller = lower_entry("const n = 4; n + 1;", ParseGoal::Script, false);
+    let entry = CompactTier1Program::compile(&caller).unwrap();
+    let invoke = |core: &mut InterpreterCore| {
+        core.ensure_module_record(&owner, &owner.header.source_label)
+            .unwrap();
+        let retained = core.module_state.modules[&owner.header.source_label]
+            .compiled_module
+            .clone()
+            .unwrap();
+        core.module_state.register_imported_loops(&retained);
+        core.closures.push(ClosureValue {
+            function_index: 0,
+            captured_env: core.scope_chain.snapshot(),
+        });
+        core.closure_module_origins
+            .insert(0, owner.header.source_label.clone());
+        core.active_inline_callback_context_label = Some(Label::Secret);
+        core.invoke_inline_method_call_with_labels(
+            Some(&caller),
+            Value::Closure(0),
+            Value::Undefined,
+            vec![],
+            None,
+            IsolatedCallLabels {
+                receiver: Label::Public,
+                arguments: IsolatedArgumentLabels::Public,
+            },
+        )
+        .unwrap()
+    };
+    let mut reference = quickjs_test_core();
+    let expected = invoke(&mut reference);
+    assert_eq!(expected, (Value::Int(37), Label::Secret));
+    for (profile, capture) in [(false, false), (true, false), (false, true)] {
+        let mut compact = quickjs_test_core();
+        compact.top_level_compact_tier1 = Some((
+            EntryModuleIdentity::new(&caller, None),
+            Arc::new(entry.clone()),
+        ));
+        if profile {
+            compact.profiling_data = Some(crate::profiling::Profiler::new(Default::default()));
+        }
+        if capture {
+            compact.arm_state_capture_at_tick(10_000);
+        }
+        assert_eq!(invoke(&mut compact), expected);
+        assert_eq!(
+            compact.instructions_executed,
+            reference.instructions_executed
+        );
+        assert_eq!(compact.witness_events, reference.witness_events);
+        assert_eq!(compact.nondeterminism_trace, reference.nondeterminism_trace);
+        let cached = compact.module_state.imported_loops[0].program.get();
+        if profile || capture {
+            assert!(cached.is_none());
+            assert_eq!(compact.tier_i_instructions_executed, 0);
+        } else {
+            assert!(cached.is_some_and(Option::is_some));
+        }
+    }
+}
+
+#[test]
+fn synchronous_imports_run_their_own_loop_plan_with_reference_effects_and_limits() {
+    use crate::module_resolver::{AllowAllPolicy, DeterministicModuleResolver, ModuleDefinition};
+
+    // Two calls into the same allocation. Exercise a non-ASCII string, an
+    // inexact product beyond 2^53 and a fractional, runtime-provided factor.
+    let body = r#"function tally(tags, count, factor) {
+        let code = 679289;
+        for (let group = 0; group < count; group++) {
+            const text = tags + "/" + group;
+            for (let i = 0; i < text.length; i++) {
+                code = ((code ^ text.charCodeAt(i)) * factor) >>> 1;
+            }
+        }
+        return code;
+    }"#;
+    for (commonjs, source, dependency, path, goal, syntax) in [
+        (
+            true,
+            "const toolkit = require('./toolkit.cjs');
+             const tally = toolkit.tally;
+             console.log(toolkit.tally('résumé✓', 64, 16777619), tally('bytes', 16, 1.25));",
+            format!("{body} exports.tally = tally;"),
+            "/compact/toolkit.cjs",
+            ParseGoal::Script,
+            ModuleSyntax::CommonJs,
+        ),
+        (
+            false,
+            "import { tally } from './toolkit.mjs';
+             console.log(tally('résumé✓', 64, 16777619), tally('bytes', 16, 1.25));",
+            format!("export {body}"),
+            "/compact/toolkit.mjs",
+            ParseGoal::Module,
+            ModuleSyntax::EsModule,
+        ),
+    ] {
+        let module = lower_entry(source, goal, commonjs);
+        let plan = CompactTier1Program::compile(&module).expect("entry plan");
+        let mut resolver = DeterministicModuleResolver::new("/compact");
+        resolver
+            .register_workspace_module("/compact/entry.js", ModuleDefinition::new(syntax, source))
+            .unwrap();
+        resolver
+            .register_workspace_module(path, ModuleDefinition::new(syntax, dependency))
+            .unwrap();
+        let installed = InstalledModuleResolver {
+            resolver: ExecutionModuleResolver::new(
+                "/compact/entry.js",
+                Arc::new(resolver),
+                Arc::new(AllowAllPolicy),
+            ),
+            entry_hash: ContentHash::compute(source.as_bytes()),
+            context: ResolutionContext::new("loop", "loop", "loop"),
+        };
+        let fresh = |config: &InterpreterConfig| {
+            let mut core = InterpreterCore::new(config.clone(), "imported-loop");
+            core.module_resolver = Some(installed.clone());
+            core
+        };
+        let run = |core: &mut InterpreterCore| {
+            core.execute_with_trace_handoff(&module, Some(&plan), TraceHandoff::RetainInCore)
+        };
+        for mut config in [test_quickjs_config(), test_v8_config()] {
+            config.commonjs_entry = commonjs;
+            config.instruction_budget = 1_000_000;
+            let mut reference = fresh(&config);
+            let mut compact = fresh(&config);
+            let expected = reference.execute(&module).expect("reference loop");
+            let actual = run(&mut compact).expect("imported loop");
+            assert_execution_semantics_equal(&actual, &expected);
+            // Independent Node and Bun results, including the last rounding.
+            assert_eq!(actual.console_output[0].message, "1529005900 26");
+            assert_eq!(expected.tier_i_instructions_executed, 0);
+            assert!(actual.tier_i_instructions_executed > module.instructions.len() as u64);
+            assert_eq!(
+                compact.estimated_memory_bytes(),
+                reference.estimated_memory_bytes()
+            );
+            assert!(compact.module_state.native_callbacks.is_empty());
+            assert_eq!(compact.module_state.imported_loops.len(), 1);
+            let entry = &compact.module_state.imported_loops[0];
+            let owner = entry.owner.upgrade().unwrap();
+            let cached = entry.program.get().unwrap().as_ref().unwrap();
+            assert!(Arc::ptr_eq(cached, &entry.for_owner(&owner).unwrap()));
+            assert!(entry.for_owner(&owner.as_ref().clone()).is_none());
+            assert_scope_restored(&compact);
+            let repeat = compact.execute(&module).unwrap();
+            assert_execution_semantics_equal(&repeat, &expected);
+            assert_eq!(repeat.tier_i_instructions_executed, 0);
+            assert!(compact.module_state.imported_loops.is_empty());
+
+            let mut limits = config.clone();
+            let cut = expected.instructions_executed / 2;
+            limits.instruction_budget = cut;
+            let mut partial = fresh(&limits);
+            let mut baseline = fresh(&limits);
+            let error = run(&mut partial).unwrap_err();
+            assert_eq!(error, baseline.execute(&module).unwrap_err());
+            assert_eq!(
+                error,
+                InterpreterError::BudgetExhausted {
+                    executed: cut,
+                    budget: cut
+                }
+            );
+            assert!(partial.tier_i_instructions_executed > module.instructions.len() as u64);
+            assert_eq!(
+                partial.instructions_executed,
+                baseline.instructions_executed
+            );
+            assert_eq!(partial.witness_events, baseline.witness_events);
+            assert_eq!(partial.nondeterminism_trace, baseline.nondeterminism_trace);
+            assert_scope_restored(&partial);
+
+            let mut watched = fresh(&config);
+            let mut baseline = fresh(&config);
+            let observer = Arc::new(RecordingHook::allow_all());
+            let expected_observer = Arc::new(RecordingHook::allow_all());
+            watched.set_hook(observer.clone());
+            baseline.set_hook(expected_observer.clone());
+            let result = run(&mut watched).unwrap();
+            assert_execution_semantics_equal(&result, &baseline.execute(&module).unwrap());
+            let records = observer.records();
+            assert!(!records.is_empty());
+            assert_eq!(records, expected_observer.records());
+            assert!(
+                watched
+                    .module_state
+                    .imported_loops
+                    .iter()
+                    .all(|candidate| candidate.program.get().is_none())
+            );
+            assert_scope_restored(&watched);
+        }
     }
 }
 

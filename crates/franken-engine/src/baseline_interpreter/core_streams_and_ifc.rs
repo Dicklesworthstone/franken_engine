@@ -10441,6 +10441,7 @@ impl InterpreterCore {
         // These remaining tables are execution-local.
         self.gc_remembered_set.clear();
         self.module_state.native_callbacks.clear();
+        self.module_state.imported_loops.clear();
         self.module_state.modules.clear();
         self.module_state.retained_program_bytes = 0;
         self.module_state.wasm_modules.clear();
@@ -14249,9 +14250,13 @@ impl InterpreterCore {
         self.retain_module_program(resolved, &compiled.module)?;
         // A filename or a native-looking request is never sufficient. Only
         // the authenticated factory above can publish a native dispatch owner.
-        if factory.is_some() && self.retained_cfg_owner(&compiled.module).is_some() {
-            self.module_state
-                .register_native_callbacks(&compiled.module);
+        if self.retained_cfg_owner(&compiled.module).is_some() {
+            if factory.is_some() {
+                self.module_state
+                    .register_native_callbacks(&compiled.module);
+            } else if self.top_level_compact_tier1.is_some() {
+                self.module_state.register_imported_loops(&compiled.module);
+            }
         }
         self.module_state
             .modules

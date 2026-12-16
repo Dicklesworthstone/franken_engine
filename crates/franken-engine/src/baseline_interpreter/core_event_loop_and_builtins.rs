@@ -16598,6 +16598,13 @@ impl InterpreterCore {
         // cross-module function-index collision.
         let foreign_module = self.foreign_closure_module(&callee, caller_module)?;
         let is_foreign_call = foreign_module.is_some();
+        // Only an ordinary imported closure may select its own loop plan.
+        // Generated functions, suspension and constructors retain their
+        // existing dispatch paths, even when instruction indices coincide.
+        let synchronous_import = is_foreign_call
+            && matches!(&callee, Value::Closure(_))
+            && callee_generated_artifact.is_none()
+            && self.active_generated_function_artifact.is_none();
         // bd-9vouw.26: every async callee (not only foreign ones) keeps its
         // activation parked at a pending `await`, so the caller resumes now.
         let isolated_async_call = matches!(&callee, Value::AsyncFunction(_));
@@ -16824,7 +16831,14 @@ impl InterpreterCore {
             }
             self.isolated_async_entry_pending = isolated_async_call;
             let pushed_caller_stack = self.push_suspended_caller_stack_from_snapshot(&snapshot);
-            let result = self.run_loop_with_trampoline(module, &wrapper_instructions);
+            let result = if synchronous_import
+                && let Some(program) = self.imported_loop_plan_for(module)
+            {
+                self.run_loop_labeled_with_trampoline(module, Some(&program), &wrapper_instructions)
+                    .map(|completion| completion.value)
+            } else {
+                self.run_loop_with_trampoline(module, &wrapper_instructions)
+            };
             if pushed_caller_stack {
                 self.pop_suspended_caller_stack();
             }
@@ -17017,10 +17031,33 @@ impl InterpreterCore {
         std::ptr::from_ref(module) as usize
     }
 
+    /// The caller has installed the foreign activation, including the
+    /// receiver, arguments and their labels. The ordinary compact dispatcher
+    /// still checks the live IFC state, hook policy and budgets at each site.
+    fn imported_loop_plan_for(&self, module: &Ir3Module) -> Option<Arc<CompactTier1Program>> {
+        if self.module_state.imported_loops.is_empty()
+            || self.top_level_compact_tier1.is_none()
+            || self.profiling_data.is_some()
+            || self.state_capture_tick.is_some()
+            || self.active_generated_function_artifact.is_some()
+            || self
+                .hook
+                .as_ref()
+                .is_some_and(|hook| hook.instruction_hooks_enabled())
+        {
+            return None;
+        }
+        self.retained_cfg_owner(module)?;
+        self.module_state
+            .imported_loops
+            .iter()
+            .find_map(|plan| plan.for_owner(module))
+    }
+
     /// Only the entry and its verified retained copy can use the entry plan.
     /// A hot, engine-supplied library can instead use its own verified plan
-    /// while the entry has Tier I enabled. Ordinary imports and generated
-    /// functions stay on the reference path.
+    /// while the entry has Tier I enabled. Imported loop plans are available
+    /// only at the synchronous call site above, never through this lookup.
     #[inline]
     pub(super) fn top_level_compact_tier1_for(
         &self,

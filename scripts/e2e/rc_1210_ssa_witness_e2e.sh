@@ -140,6 +140,8 @@ with (
         ("diagnostic-tuple", ["--diagnostic-witness"]),
         ("boundary-only", ["--witness-mode", "boundary-only"]),
         ("safe-mode-override", ["--witness-mode", "boundary-only", "--safe-mode"]),
+        ("composable-v1", ["--witness-mode", "composable-v1"]),
+        ("safe-composable", ["--witness-mode", "composable-v1", "--safe-mode"]),
     ]:
         report_path = os.path.join(td, f"report_{mode_name}.json")
         trace_path = os.path.join(td, f"trace_{mode_name}.json")
@@ -165,8 +167,11 @@ with (
         trace_doc = json.loads(Path(trace_path).read_bytes())
         assert trace_doc == doc["replay_input"]["randomness_transcript"]
         witness = trace_doc["deterministic_witness"]
-        wire_mode = {"diagnostic-tuple": "compact-diagnostic-tuple",
-                     "safe-mode-override": "boundary-only"}.get(mode_name, mode_name)
+        wire_mode = {
+            "diagnostic-tuple": "compact-diagnostic-tuple",
+            "safe-mode-override": "boundary-only",
+            "safe-composable": "composable-v1",
+        }.get(mode_name, mode_name)
         assert doc["replay_input"].get("witness_mode", "canonical") == wire_mode
         ev_count = witness["event_count"]
         assert ev_count == (0 if mode_name == "boundary-only" else 6000), (mode_name, ev_count)
@@ -218,13 +223,22 @@ with (
     assert mode_results["diagnostic-tuple"]["witness_event_count"] == mode_results["canonical"]["witness_event_count"]
     assert mode_results["safe-mode-override"]["witness_event_count"] == mode_results["canonical"]["witness_event_count"]
     assert mode_results["safe-mode-override"]["witness_digest"] == mode_results["canonical"]["witness_digest"]
+    assert mode_results["safe-composable"] == mode_results["composable-v1"]
+    assert len({
+        mode_results[mode]["witness_digest"]
+        for mode in ("canonical", "diagnostic-tuple", "composable-v1", "boundary-only")
+    }) == 4, "distinct event encodings must give distinct witnesses on this fixture"
     assert len({r["ir4_witness_hash"] for r in mode_results.values()}) == 1
     assert len({r["instructions"] for r in mode_results.values()}) == 1
 
     # 3. Match every process output, including stderr, before comparing times.
     # The unmodified CLI command is the primary lane. Keep mode experiments
     # separate so eliding property events cannot count as a default win.
-    engines = {"canonical": [], "boundary-only": ["--witness-mode", "boundary-only"]}
+    engines = {
+        "canonical": [],
+        "composable-v1": ["--witness-mode", "composable-v1"],
+        "boundary-only": ["--witness-mode", "boundary-only"],
+    }
     binaries = {"frankenengine": fctl, "node": node}
     if bun:
         binaries["bun"] = bun
@@ -288,6 +302,7 @@ with (
             "workload": bname, "source_sha256": source_hash, "observable_sha256": expected,
             "ir4_witness_hash": plan[0], "instructions": plan[1],
             "franken_canonical_ms": med["canonical"], "franken_boundary_only_ms": med["boundary-only"],
+            "franken_composable_v1_ms": med["composable-v1"],
             "node_ms": med["node"], "bun_ms": med.get("bun"),
             "franken_vs_node_ratio": None if noisy else med["canonical"] / med["node"],
             "ratio_mode": "canonical", "scope": "fresh_process_diagnostic",

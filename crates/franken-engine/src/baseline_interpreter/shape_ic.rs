@@ -13,7 +13,7 @@
 //! - `#![forbid(unsafe_code)]`, deterministic `BTreeMap` layout, zero `#[allow]`.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::rc::Weak;
 use std::sync::Arc;
 
@@ -874,41 +874,46 @@ pub(super) fn fold_witness_words_repeated(
         .saturating_add(trips.saturating_mul(events_per_trip));
 }
 
-/// Canonical deterministic shape key for plain ordinary objects.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct ShapeSignature {
-    is_array: bool,
-    is_frozen: bool,
-    is_builtin_prototype: bool,
-    all_indices_writable: bool,
-    /// Ordered `(property_name, physical_slot, is_writable_data, is_accessor)` tuples.
-    slots: Vec<(String, u32, bool, bool)>,
+struct ShapeSlot {
+    name: Arc<String>,
+    index: u32,
+    writable: bool,
+    accessor: bool,
 }
 
-/// Deterministic metadata recorded for a verified hidden-class `ShapeId`.
-#[derive(Debug, Clone)]
+/// The canonical interning key and IC lookup table share one sorted slice.
+/// The byte total bounds each extension and cheaply distinguishes prefixes
+/// before a tree comparison has to examine individual names.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct ShapeMeta {
+    name_bytes: usize,
     pub(super) is_array: bool,
     pub(super) is_frozen: bool,
     pub(super) is_builtin_prototype: bool,
     pub(super) all_indices_writable: bool,
-    /// Map from well-formed ordinary data key -> `(physical_slot, is_writable_data)`.
-    /// Accessor keys are excluded so `PropRead`/`PropWrite`/`GlobalName` ICs
-    /// always bail out to Tier-R on accessor slots while sibling plain data
-    /// properties on the same object (e.g. `globalThis` alongside lazy
-    /// `crypto`/`File`/`FormData` accessors) remain fully IC-accelerated.
-    pub(super) key_slots: BTreeMap<String, (usize, bool)>,
-    /// Own well-formed accessor keys on this shape so prototype/add/create
-    /// guards never look past or overwrite an own accessor.
-    pub(super) accessor_keys: BTreeSet<String>,
+    slots: Arc<[ShapeSlot]>,
 }
 
 impl ShapeMeta {
+    #[inline]
+    fn position(&self, key: &str) -> Result<usize, usize> {
+        self.slots.binary_search_by(|s| s.name.as_str().cmp(key))
+    }
+
+    /// An own accessor still shadows a prototype. Only data slots can
+    /// supply direct reads or writes, including on mixed global objects.
+    #[inline]
+    pub(super) fn data_slot(&self, key: &str) -> Option<(usize, bool)> {
+        let slot = &self.slots[self.position(key).ok()?];
+        (!slot.accessor).then_some((slot.index as usize, slot.writable))
+    }
+
     /// Whether this shape defines `key` as either an own ordinary data property
     /// or an own accessor property.
     #[inline]
     pub(super) fn contains_own_key(&self, key: &str) -> bool {
-        self.key_slots.contains_key(key) || self.accessor_keys.contains(key)
+        self.position(key).is_ok()
     }
 }
 
@@ -916,7 +921,7 @@ impl ShapeMeta {
 /// owned by `InterpreterCore` (zero `HashMap`; deterministic `BTreeMap` edges).
 #[derive(Debug, Clone, Default)]
 pub(super) struct ShapeTable {
-    by_signature: BTreeMap<ShapeSignature, u32>,
+    by_signature: BTreeMap<ShapeMeta, u32>,
     metas: Vec<ShapeMeta>,
     /// Shared immutable `ShapeDescriptor` per plain data shape (`descriptors[id - 1]`).
     /// `None` for shapes that contain own accessors or non-contiguous slots.
@@ -934,8 +939,8 @@ pub(super) struct ShapeTable {
 }
 
 const MAX_SHAPES: usize = 4096;
-// Each shape retains a signature and a slot map. Retaining every prefix of
-// a growing dictionary would duplicate a quadratic number of names, even
+// Each shape retains a slot array. Retaining every prefix of a growing
+// dictionary would duplicate a quadratic number of entries, even
 // with MAX_SHAPES. Bound both dimensions, including the cost of long keys.
 // The ordinary map handles the rest. Dense array indices do not occupy slots.
 const MAX_SHAPE_SLOTS: usize = 128;
@@ -1100,55 +1105,47 @@ impl ShapeTable {
         if let Some(edge) = self.cached_extension(from_shape_id, key, attr_flags) {
             return Some(edge);
         }
-        let parent_desc = self.descriptor(from_shape_id)?.clone();
+        let parent_desc = self.descriptor(from_shape_id)?;
         if parent_desc.is_frozen
             || parent_desc.len() >= MAX_SHAPE_SLOTS
-            || parent_desc.slot_of(key).is_some()
             || (parent_desc.is_array && key == "length")
         {
             return None;
         }
+        let parent = self.meta(from_shape_id)?;
+        let name_bytes = parent.name_bytes.checked_add(key.len())?;
+        if name_bytes > MAX_SHAPE_NAME_BYTES {
+            return None;
+        }
+        let position = parent.position(key).err()?;
         let new_slot = parent_desc.len();
-        let new_slot_u32 = u32::try_from(new_slot).ok()?;
-        let mut remaining = MAX_SHAPE_NAME_BYTES - key.len();
-        let mut keys = Vec::with_capacity(new_slot + 1);
-        for name in parent_desc.keys.iter() {
-            remaining = remaining.checked_sub(name.len())?;
-            keys.push(Arc::clone(name));
-        }
-        keys.push(Arc::new(key.to_string()));
-        let mut flags = Vec::with_capacity(new_slot + 1);
-        flags.extend_from_slice(&parent_desc.flags);
-        flags.push(attr_flags);
-
-        let mut sig_slots = Vec::with_capacity(keys.len());
-        for (slot_idx, (k, &f)) in keys.iter().zip(flags.iter()).enumerate() {
-            let slot_writable = (f & SHAPE_FLAG_WRITABLE) != 0
-                && !parent_desc.is_frozen
-                && !(parent_desc.is_array && k.as_str() == "length");
-            sig_slots.push((
-                k.as_str().to_string(),
-                slot_idx as u32,
-                slot_writable,
-                false,
-            ));
-        }
-        debug_assert_eq!(sig_slots.last().map(|s| s.1), Some(new_slot_u32));
-        sig_slots.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-
-        let signature = ShapeSignature {
-            is_array: parent_desc.is_array,
-            is_frozen: parent_desc.is_frozen,
-            is_builtin_prototype: parent_desc.is_builtin_prototype,
-            all_indices_writable: parent_desc.all_indices_writable,
-            slots: sig_slots,
+        let name = Arc::new(key.to_owned());
+        // The parent descriptor is contiguous and contains only data
+        // properties. Insert one entry into its lexical order while keeping
+        // the physical slot order of every existing key.
+        let mut slots = Vec::with_capacity(new_slot + 1);
+        slots.extend_from_slice(&parent.slots[..position]);
+        slots.push(ShapeSlot {
+            name: Arc::clone(&name),
+            index: u32::try_from(new_slot).ok()?,
+            writable: attr_flags & SHAPE_FLAG_WRITABLE != 0,
+            accessor: false,
+        });
+        slots.extend_from_slice(&parent.slots[position..]);
+        let signature = ShapeMeta {
+            name_bytes,
+            slots: slots.into(),
+            ..*parent
         };
         if let Some(&existing_id) = self.by_signature.get(&signature) {
             // The broad lookup signature only records writability. Sharing a
             // descriptor also requires identical enumeration and configuration.
             if let Some(existing_desc) = self.descriptor(existing_id).cloned()
-                && existing_desc.keys.as_ref() == keys.as_slice()
-                && existing_desc.flags.as_ref() == flags.as_slice()
+                && existing_desc.len() == new_slot + 1
+                && existing_desc.keys.get(..new_slot) == Some(parent_desc.keys.as_ref())
+                && existing_desc.keys.get(new_slot) == Some(&name)
+                && existing_desc.flags.get(..new_slot) == Some(parent_desc.flags.as_ref())
+                && existing_desc.flags.get(new_slot) == Some(&attr_flags)
             {
                 self.link_transition(from_shape_id, key, attr_flags, existing_id);
                 return Some((existing_id, existing_desc, new_slot));
@@ -1158,34 +1155,9 @@ impl ShapeTable {
         if self.metas.len() >= MAX_SHAPES {
             return None;
         }
-        let mut key_slots = BTreeMap::new();
-        for (slot_idx, (k, &f)) in keys.iter().zip(flags.iter()).enumerate() {
-            let slot_writable = (f & SHAPE_FLAG_WRITABLE) != 0
-                && !parent_desc.is_frozen
-                && !(parent_desc.is_array && k.as_str() == "length");
-            key_slots.insert(k.as_str().to_string(), (slot_idx, slot_writable));
-        }
         let to_id = (self.metas.len() + 1) as u32;
-        let desc = ShapeDescriptor::new(
-            to_id,
-            Some(from_shape_id),
-            ShapeDescriptorFlags {
-                is_array: parent_desc.is_array,
-                is_frozen: parent_desc.is_frozen,
-                is_builtin_prototype: parent_desc.is_builtin_prototype,
-                all_indices_writable: parent_desc.all_indices_writable,
-            },
-            keys,
-            flags,
-        );
-        self.metas.push(ShapeMeta {
-            is_array: parent_desc.is_array,
-            is_frozen: parent_desc.is_frozen,
-            is_builtin_prototype: parent_desc.is_builtin_prototype,
-            all_indices_writable: parent_desc.all_indices_writable,
-            key_slots,
-            accessor_keys: BTreeSet::new(),
-        });
+        let desc = parent_desc.with_appended_key(to_id, name, attr_flags);
+        self.metas.push(signature.clone());
         self.descriptors.push(Some(Arc::clone(&desc)));
         self.by_signature.insert(signature, to_id);
         self.link_transition(from_shape_id, key, attr_flags, to_id);
@@ -1234,11 +1206,16 @@ impl ShapeTable {
                         attributes.get(&RuntimePropertyKey::String(JsString::from(*name)))
                     })
                     .is_none_or(|attrs| attrs.writable);
-            slots.push(((*name).to_string(), slot_u32, writable, *is_accessor));
+            slots.push(ShapeSlot {
+                name: Arc::new((*name).to_owned()),
+                index: slot_u32,
+                writable,
+                accessor: *is_accessor,
+            });
         }
         // Canonicalize signature order by property name so shaped and fallback
         // objects with identical `(name, slot, writable, is_accessor)` intern identically.
-        slots.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        slots.sort_unstable_by(|a, b| a.name.cmp(&b.name));
 
         let all_indices_writable = !object.is_frozen
             && !object.properties.has_exact_only_keys()
@@ -1248,12 +1225,13 @@ impl ShapeTable {
                     .all(|(k, attrs)| attrs.writable || k.as_str() == Some("length"))
             });
 
-        let signature = ShapeSignature {
+        let signature = ShapeMeta {
+            name_bytes: MAX_SHAPE_NAME_BYTES - remaining,
             is_array: object.is_array,
             is_frozen: object.is_frozen,
             is_builtin_prototype,
             all_indices_writable,
-            slots,
+            slots: slots.into(),
         };
         self.intern_signature(signature, has_accessor)
     }
@@ -1291,19 +1269,25 @@ impl ShapeTable {
             {
                 return None;
             }
-            slots.push((key.to_owned(), u32::try_from(index).ok()?, true, false));
+            slots.push(ShapeSlot {
+                name: Arc::new(key.to_owned()),
+                index: u32::try_from(index).ok()?,
+                writable: true,
+                accessor: false,
+            });
         }
-        slots.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        if slots.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        slots.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        if slots.windows(2).any(|pair| pair[0].name == pair[1].name) {
             return None;
         }
         let id = self.intern_signature(
-            ShapeSignature {
+            ShapeMeta {
+                name_bytes: MAX_SHAPE_NAME_BYTES - remaining,
                 is_array: false,
                 is_frozen: false,
                 is_builtin_prototype: false,
                 all_indices_writable: true,
-                slots,
+                slots: slots.into(),
             },
             false,
         );
@@ -1316,46 +1300,30 @@ impl ShapeTable {
             .then(|| Arc::clone(desc))
     }
 
-    fn intern_signature(&mut self, signature: ShapeSignature, has_accessor: bool) -> u32 {
+    fn intern_signature(&mut self, signature: ShapeMeta, has_accessor: bool) -> u32 {
         if let Some(&existing) = self.by_signature.get(&signature) {
             return existing;
         }
         if self.metas.len() >= MAX_SHAPES {
             return SHAPE_ID_UNVERIFIED;
         }
-        let mut key_slots = BTreeMap::new();
-        let mut accessor_keys = BTreeSet::new();
-        for (name, slot, writable, is_accessor) in &signature.slots {
-            if *is_accessor {
-                accessor_keys.insert(name.clone());
-            } else {
-                key_slots.insert(name.clone(), (*slot as usize, *writable));
-            }
-        }
         let shape_id = (self.metas.len() + 1) as u32;
 
         // Build an immutable `ShapeDescriptor` whenever all own ordinary
         // properties are plain data slots occupying contiguous indices `0..len`.
         let descriptor = if !has_accessor {
-            let mut by_slot: Vec<(u32, &str, bool)> = signature
-                .slots
-                .iter()
-                .map(|(name, slot, writable, _)| (*slot, name.as_str(), *writable))
-                .collect();
-            by_slot.sort_unstable_by_key(|(slot, _, _)| *slot);
+            let mut by_slot: Vec<_> = signature.slots.iter().collect();
+            by_slot.sort_unstable_by_key(|s| s.index);
             let contiguous = by_slot
                 .iter()
                 .enumerate()
-                .all(|(idx, (slot, _, _))| *slot as usize == idx);
+                .all(|(idx, slot)| slot.index as usize == idx);
             if contiguous {
-                let keys = by_slot
-                    .iter()
-                    .map(|(_, name, _)| Arc::new((*name).to_string()))
-                    .collect();
+                let keys = by_slot.iter().map(|slot| Arc::clone(&slot.name)).collect();
                 let flags = by_slot
                     .iter()
-                    .map(|(_, _, writable)| {
-                        if *writable {
+                    .map(|slot| {
+                        if slot.writable {
                             SHAPE_FLAG_DEFAULT_DATA
                         } else {
                             SHAPE_FLAG_DEFAULT_DATA & !SHAPE_FLAG_WRITABLE
@@ -1381,14 +1349,7 @@ impl ShapeTable {
             None
         };
 
-        self.metas.push(ShapeMeta {
-            is_array: signature.is_array,
-            is_frozen: signature.is_frozen,
-            is_builtin_prototype: signature.is_builtin_prototype,
-            all_indices_writable: signature.all_indices_writable,
-            key_slots,
-            accessor_keys,
-        });
+        self.metas.push(signature.clone());
         self.descriptors.push(descriptor);
         self.by_signature.insert(signature, shape_id);
         shape_id
@@ -1972,9 +1933,9 @@ mod tests {
             "sibling data properties must remain IC-eligible alongside own accessors"
         );
         let meta = table.meta(shape_with_accessor).expect("shape metadata");
-        assert!(meta.key_slots.contains_key("count"));
-        assert!(!meta.key_slots.contains_key("lazy"));
-        assert!(meta.accessor_keys.contains("lazy"));
+        assert_eq!(meta.data_slot("count"), Some((0, true)));
+        assert_eq!(meta.data_slot("lazy"), None);
+        assert!(meta.slots[meta.position("lazy").unwrap()].accessor);
         assert!(meta.contains_own_key("count"));
         assert!(meta.contains_own_key("lazy"));
 
@@ -1984,8 +1945,8 @@ mod tests {
         assert_ne!(shape_all_data, SHAPE_ID_UNVERIFIED);
         assert_ne!(shape_all_data, shape_with_accessor);
         let meta_data = table.meta(shape_all_data).expect("data shape metadata");
-        assert!(meta_data.key_slots.contains_key("lazy"));
-        assert!(meta_data.accessor_keys.is_empty());
+        assert_eq!(meta_data.data_slot("lazy"), Some((1, true)));
+        assert!(meta_data.slots.iter().all(|slot| !slot.accessor));
     }
 
     #[test]
@@ -2068,8 +2029,8 @@ mod tests {
             .shape_table
             .meta(re_interned_first)
             .expect("re-interned shape metadata");
-        assert!(first_meta.key_slots.contains_key("a"));
-        assert!(!first_meta.key_slots.contains_key("x"));
+        assert!(first_meta.data_slot("a").is_some());
+        assert!(!first_meta.contains_own_key("x"));
     }
 
     #[test]
@@ -2403,7 +2364,13 @@ mod tests {
         let shape_before = core.ensure_plain_object_shape_id(global_id);
         assert_ne!(shape_before, SHAPE_ID_UNVERIFIED);
         let mem_before = core.estimated_memory_bytes;
-        let slot = core.shape_table.meta(shape_before).expect("meta").key_slots["counter"].0;
+        let slot = core
+            .shape_table
+            .meta(shape_before)
+            .expect("meta")
+            .data_slot("counter")
+            .unwrap()
+            .0;
 
         // Static overwrite (Int -> Int) via Tier-R put_global_object_name must preserve shape_id.
         core.put_runtime_name("counter", Value::Int(42), false)
@@ -2943,6 +2910,69 @@ mod tests {
         assert!(table.has_iterator_result_descriptor());
         assert_eq!(first, fresh);
         assert!(!Arc::ptr_eq(&first, &fresh));
+    }
+
+    #[test]
+    fn growing_shapes_share_sorted_keys_and_match_direct_interning() {
+        let mut table = ShapeTable::default();
+        let mut parent = table.empty_plain_shape_id();
+        let mut plain = HeapObject::new();
+        let mut names = vec![String::new(), "λ".to_owned(), "配送".to_owned()];
+        names.extend((0..96).map(|i| format!("section_{:03}", (41 * i + 89) % 96)));
+        let mut bytes = 0;
+        for (i, key) in names.iter().enumerate() {
+            let previous = table.descriptor(parent).unwrap().clone();
+            let (id, desc, slot) = table
+                .transition_add_property(parent, key, SHAPE_FLAG_DEFAULT_DATA)
+                .unwrap();
+            bytes += key.len();
+            assert_eq!(slot, i);
+            assert_eq!(desc.parent, Some(parent));
+            assert_eq!(desc.key_index.is_some(), i >= 8);
+            assert_eq!(previous.slot_of(key), None);
+            plain.properties.insert(key.clone(), Value::Int(i as i64));
+            assert_eq!(table.intern_plain_object(&plain, false), id);
+            let meta = table.meta(id).unwrap();
+            let (signature, _) = table.by_signature.get_key_value(meta).unwrap();
+            assert!(Arc::ptr_eq(&meta.slots, &signature.slots));
+            assert_eq!(meta.name_bytes, bytes);
+            assert_eq!(meta.slots.len(), i + 1);
+            assert!(meta.slots.windows(2).all(|p| p[0].name < p[1].name));
+            for (j, name) in names[..=i].iter().enumerate() {
+                assert_eq!(desc.slot_of(name), Some(j));
+                assert_eq!(meta.data_slot(name), Some((j, true)));
+                let entry = &meta.slots[meta.position(name).unwrap()];
+                assert!(Arc::ptr_eq(&entry.name, &desc.keys[j]));
+                if j < i {
+                    assert!(Arc::ptr_eq(&previous.keys[j], &desc.keys[j]));
+                }
+            }
+            assert!(!meta.contains_own_key("absent"));
+            parent = id;
+        }
+        let (sibling, desc, slot) = table
+            .transition_add_property(
+                parent,
+                "readonly",
+                SHAPE_FLAG_DEFAULT_DATA & !SHAPE_FLAG_WRITABLE,
+            )
+            .unwrap();
+        assert_eq!(slot, names.len());
+        assert_eq!(desc.slot_of("readonly"), Some(slot));
+        assert_eq!(
+            table.meta(sibling).unwrap().data_slot("readonly"),
+            Some((slot, false))
+        );
+        assert!(!table.meta(parent).unwrap().contains_own_key("readonly"));
+        let (child, desc, _) = table
+            .transition_add_property(sibling, "a", SHAPE_FLAG_DEFAULT_DATA)
+            .unwrap();
+        assert_eq!(
+            table.meta(child).unwrap().data_slot("readonly"),
+            Some((slot, false))
+        );
+        assert!(!desc.is_slot_writable(slot));
+        assert_eq!(desc.slot_of("a"), Some(slot + 1));
     }
 
     #[test]

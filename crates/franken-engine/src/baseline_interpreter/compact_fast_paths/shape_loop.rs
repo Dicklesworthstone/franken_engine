@@ -1273,11 +1273,11 @@ fn attempt_globals(
                     .constant_pool
                     .get(op.payload as usize)
                     .and_then(|key| key.as_str())
-                    .and_then(|key| meta.key_slots.get(key));
+                    .and_then(|key| meta.data_slot(key));
                 if *global_id != gid
                     || *global_shape_id != shape
                     || *scope_stamp != stamp
-                    || binding != Some(&(*slot, *writable))
+                    || binding != Some((*slot, *writable))
                     || (op.opcode == Op::PutName && !writable)
                 {
                     return AttemptOutcome::Ineligible;

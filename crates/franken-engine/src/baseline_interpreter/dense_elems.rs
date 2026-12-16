@@ -86,6 +86,45 @@ pub(crate) struct ShapeDescriptorFlags {
 }
 
 impl ShapeDescriptor {
+    /// Extend a verified shape by one absent key. After the first indexed
+    /// shape the parent's tree is already ordered, so only the new key
+    /// needs a search. The parent stays immutable for sibling transitions.
+    pub(super) fn with_appended_key(&self, id: u32, key: Arc<String>, attributes: u8) -> Arc<Self> {
+        debug_assert!(self.slot_of(&key).is_none());
+        let mut keys = Vec::with_capacity(self.len() + 1);
+        keys.extend_from_slice(&self.keys);
+        keys.push(key);
+        let mut flags = Vec::with_capacity(keys.len());
+        flags.extend_from_slice(&self.flags);
+        flags.push(attributes);
+        let mut key_index = self.key_index.clone();
+        if let Some(index) = &mut key_index {
+            index.insert((*keys[self.len()]).clone(), self.len());
+        } else {
+            key_index = Self::build_key_index(&keys);
+        }
+        Arc::new(Self {
+            id,
+            parent: Some(self.id),
+            is_array: self.is_array,
+            is_frozen: self.is_frozen,
+            is_builtin_prototype: self.is_builtin_prototype,
+            all_indices_writable: self.all_indices_writable,
+            keys: keys.into_boxed_slice(),
+            flags: flags.into_boxed_slice(),
+            key_index,
+        })
+    }
+
+    fn build_key_index(keys: &[Arc<String>]) -> Option<BTreeMap<String, usize>> {
+        (keys.len() > 8).then(|| {
+            keys.iter()
+                .enumerate()
+                .map(|(i, key)| (key.as_ref().clone(), i))
+                .collect()
+        })
+    }
+
     pub(crate) fn new(
         id: u32,
         parent: Option<u32>,
@@ -94,15 +133,7 @@ impl ShapeDescriptor {
         flags: Vec<u8>,
     ) -> Arc<Self> {
         debug_assert_eq!(keys.len(), flags.len());
-        let key_index = if keys.len() > 8 {
-            let mut map = BTreeMap::new();
-            for (idx, key) in keys.iter().enumerate() {
-                map.insert(key.as_str().to_string(), idx);
-            }
-            Some(map)
-        } else {
-            None
-        };
+        let key_index = Self::build_key_index(&keys);
         Arc::new(Self {
             id,
             parent,

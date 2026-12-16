@@ -284,7 +284,7 @@ pub(super) fn attempt(
             || *global_shape_id != shape
             || *scope_stamp != stamp
             || *closure_id != Some(call.closure)
-            || shape_meta.key_slots.get(name) != Some(&(*slot, *writable))
+            || shape_meta.data_slot(name) != Some((*slot, *writable))
         {
             return None;
         }

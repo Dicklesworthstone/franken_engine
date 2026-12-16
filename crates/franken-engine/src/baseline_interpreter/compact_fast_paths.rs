@@ -2973,7 +2973,7 @@ impl InterpreterCore {
         if meta.is_array || meta.is_builtin_prototype {
             return None;
         }
-        let &(slot, writable) = meta.key_slots.get(name)?;
+        let (slot, writable) = meta.data_slot(name)?;
         let witness =
             PropertyWitnessWords::for_own_string_mode(self.config.witness_mode, name, global_id);
         Some(IpIcSlot::GlobalName {
@@ -3004,7 +3004,7 @@ impl InterpreterCore {
             return None;
         }
         let meta = self.shape_table.meta(shape_id)?;
-        let &(prop_slot, _) = meta.key_slots.get(key_str)?;
+        let (prop_slot, _) = meta.data_slot(key_str)?;
         let Ok(prop_slot_u32) = u32::try_from(prop_slot) else {
             return None;
         };
@@ -3141,11 +3141,7 @@ impl InterpreterCore {
                 if matches!(v, Value::Accessor { .. }) {
                     return None;
                 }
-                let (slot, _) = *self
-                    .shape_table
-                    .meta(proto_shape_id)?
-                    .key_slots
-                    .get(key_str)?;
+                let (slot, _) = self.shape_table.meta(proto_shape_id)?.data_slot(key_str)?;
                 (v, Some(slot))
             } else {
                 let skip_buffer = self.builtin_prototypes.get("Buffer") == Some(&proto_id)
@@ -3315,7 +3311,7 @@ impl InterpreterCore {
         if meta.is_array || meta.is_frozen || meta.is_builtin_prototype {
             return None;
         }
-        let &(prop_slot, writable) = meta.key_slots.get(key_str)?;
+        let (prop_slot, writable) = meta.data_slot(key_str)?;
         if !writable {
             return None;
         }
@@ -3530,7 +3526,7 @@ impl InterpreterCore {
                 // Admit it when it still points directly at `prototype` and verify the
                 // slot on every IC hit so `C.prototype = other` invalidates immediately.
                 Some(Value::Object(override_id)) if *override_id == prototype => {
-                    let (slot, _) = *self.shape_table.meta(bs)?.key_slots.get("prototype")?;
+                    let (slot, _) = self.shape_table.meta(bs)?.data_slot("prototype")?;
                     Some(slot)
                 }
                 Some(_) => return None,
@@ -3973,7 +3969,7 @@ impl InterpreterCore {
         };
         let shape = self.ensure_plain_object_shape_id(global);
         if let Some(meta) = self.shape_table.meta(shape)
-            && let Some(&(slot, _)) = meta.key_slots.get(name)
+            && let Some((slot, _)) = meta.data_slot(name)
         {
             *cached = Some(RealmValueSlot {
                 name_index,
@@ -8077,7 +8073,7 @@ impl InterpreterCore {
                         // `from_shape_id == cached_from` proves the receiver is a plain
                         // non-array, non-frozen, non-exotic object with `exact_len == len`
                         // and `!contains_key(key_str)` (learned only for non-index keys != "__proto__").
-                        // Only `extensible()` is outside `ShapeSignature`.
+                        // Only `extensible()` is outside the shape metadata.
                         if !obj_extensible {
                             break;
                         }

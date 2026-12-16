@@ -980,6 +980,17 @@ fn invariant_field(
             let Value::Object(oid) = receiver else {
                 return None;
             };
+            let (shape, obj) = core.heap.value.get_with_shape(oid.0 as usize)?;
+            if shape == SHAPE_ID_UNVERIFIED || !obj.is_array {
+                return None;
+            }
+            let smi = *obj.properties.packed_smi_slice()?.get(index as usize)?;
+            // IndexRead caches evidence only. The scalar path deliberately
+            // leaves it empty in boundary mode. The receiver and key were
+            // proved invariant above and we read the current own element.
+            if mode == WitnessMode::BoundaryOnly && matches!(cache, IpIcSlot::Empty) {
+                return Some(smi);
+            }
             let IpIcSlot::IndexRead {
                 last_obj_id,
                 last_index,
@@ -989,15 +1000,9 @@ fn invariant_field(
             else {
                 return None;
             };
-            let (shape, obj) = core.heap.value.get_with_shape(oid.0 as usize)?;
-            if shape == SHAPE_ID_UNVERIFIED
-                || !obj.is_array
-                || last_obj_id != oid
-                || *last_index != index
-            {
+            if last_obj_id != oid || *last_index != index {
                 return None;
             }
-            let smi = *obj.properties.packed_smi_slice()?.get(index as usize)?;
             return witness
                 .append_mix_words_into(mode, words, len)
                 .then_some(smi);
@@ -1378,7 +1383,11 @@ fn attempt_globals(
                 let Some(cache) = ic_table.slots.get(lo + ip) else {
                     return AttemptOutcome::Ineligible;
                 };
-                if matches!(cache, IpIcSlot::Empty) {
+                if matches!(cache, IpIcSlot::Empty)
+                    && !(limits.witness_mode == WitnessMode::BoundaryOnly
+                        && op.opcode == Op::GetProperty
+                        && super::numeric_array_index(&registers[usize::from(op.rhs)]).is_some())
+                {
                     return AttemptOutcome::Defer;
                 }
                 if end == WINDOW {

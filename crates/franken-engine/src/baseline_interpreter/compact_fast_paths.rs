@@ -735,6 +735,21 @@ fn compute_fast_tarjan_loop_quanta(
     // synthesize spurious multi-entry loop headers.
     let reachable = compute_reachable_instructions(module);
 
+    // These scalar operations have a normal fallthrough edge. Cutting
+    // the edge here makes a cold descriptor change look like a second
+    // entry at the join and loses the entire surrounding loop. Tarjan
+    // needs that edge, while the executor must still stop at the exact
+    // scalar IP before charging it.
+    let scalar_fallthrough = |ip: usize| {
+        matches!(
+            module.instructions.get(ip),
+            Some(
+                Ir3Instruction::CreateClosure { .. }
+                    | Ir3Instruction::DefineMethod { .. }
+                    | Ir3Instruction::DeleteProperty { .. }
+            )
+        )
+    };
     let mut succs: Vec<[Option<usize>; 2]> = vec![[None, None]; n];
     let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (u, op) in ops.iter().enumerate() {
@@ -742,6 +757,9 @@ fn compute_fast_tarjan_loop_quanta(
             continue;
         }
         let edges = match op.opcode {
+            FastOpcode::Baseline if scalar_fallthrough(u) => {
+                [u.checked_add(1).filter(|&f| f < n), None]
+            }
             FastOpcode::Baseline
             | FastOpcode::Halt
             | FastOpcode::Return
@@ -859,13 +877,11 @@ fn compute_fast_tarjan_loop_quanta(
                 continue;
             }
             if comp.iter().any(|&v| {
-                matches!(
-                    ops[v].opcode,
-                    FastOpcode::Baseline
-                        | FastOpcode::Halt
-                        | FastOpcode::Return
-                        | FastOpcode::ReturnUndefined
-                )
+                (ops[v].opcode == FastOpcode::Baseline && !scalar_fallthrough(v))
+                    || matches!(
+                        ops[v].opcode,
+                        FastOpcode::Halt | FastOpcode::Return | FastOpcode::ReturnUndefined
+                    )
             }) {
                 if comp.len() > 1 {
                     comp.remove(0);
@@ -915,14 +931,25 @@ fn compute_fast_tarjan_loop_quanta(
             dist[header_pos] = header_weight;
             let mut visited = 0usize;
             let mut max_cost = header_weight;
+            let mut fast_backedge = false;
             while let Some(u_pos) = queue.pop_front() {
                 visited += 1;
                 let u = comp[u_pos];
-                let du = dist[u_pos];
+                // A scalar exit cannot reach another charged instruction
+                // within this quantum. Process its edges for the topological
+                // sort only, and require a complete fast path to the header.
+                let du = if ops[u].opcode == FastOpcode::Baseline {
+                    0
+                } else {
+                    dist[u_pos]
+                };
                 if du > max_cost {
                     max_cost = du;
                 }
                 for w in succs[u].into_iter().flatten() {
+                    if w == header && du > 0 {
+                        fast_backedge = true;
+                    }
                     if !in_subset[w] || w == header {
                         continue;
                     }
@@ -951,7 +978,8 @@ fn compute_fast_tarjan_loop_quanta(
                 continue;
             }
 
-            if let Ok(cost_u16) = u16::try_from(max_cost)
+            if fast_backedge
+                && let Ok(cost_u16) = u16::try_from(max_cost)
                 && cost_u16 >= 1
                 && next_scc_tag < u32::MAX
             {
@@ -12933,26 +12961,27 @@ mod tests {
         use super::InterpreterError;
         let mut cfg = InterpreterConfig::quickjs_defaults();
         cfg.granted_capabilities = test_capabilities();
-        cfg.instruction_budget = 1;
-        let mut core = InterpreterCore::new(cfg, "recursive-entry");
-        core.prepare_execution(module).unwrap();
-        // Both execution lanes use these verified widths at the public
-        // entry point. This test drives the lower-level dispatcher.
-        core.entry_frame_widths = Some((
-            crate::baseline_interpreter::EntryModuleIdentity::new(module, None),
-            CompactTier1Program::verified_frame_widths(module).unwrap(),
-        ));
-        loop {
+        // A global callee may need several ticks to resolve. Retrying
+        // the same LoadName with one spare tick never reaches its Call.
+        for budget in 1..100 {
+            cfg.instruction_budget = budget;
+            let mut core = InterpreterCore::new(cfg.clone(), "recursive-entry");
+            core.prepare_execution(module).unwrap();
+            // Both execution lanes use these verified widths at the public
+            // entry point. This test drives the lower-level dispatcher.
+            core.entry_frame_widths = Some((
+                crate::baseline_interpreter::EntryModuleIdentity::new(module, None),
+                CompactTier1Program::verified_frame_widths(module).unwrap(),
+            ));
             assert!(matches!(
                 core.run_loop_labeled_with_compact_tier1(module, None),
                 Err(InterpreterError::BudgetExhausted { .. })
             ));
             if program.fast_ops_slice()[core.ip].opcode == opcode {
-                break core;
+                return core;
             }
-            assert!(core.instructions_executed < 100);
-            core.config.instruction_budget = core.instructions_executed + 1;
         }
+        panic!("no call at budgets 1..100: {:?}", module.instructions);
     }
 
     fn recursive_call_prefix(source: &str, opcode: super::FastOpcode) {
@@ -14181,6 +14210,49 @@ mod tests {
     }
 
     #[test]
+    fn fast_tarjan_descriptor_change_exits_before_the_scalar_instruction() {
+        let src = "const o={x:7};let s=0;for(let i=0;i<200;++i){
+                       if(i===90) delete o.x;
+                       s+=i;
+                   } s+(o.x===undefined?1:0);";
+        assert_fast_matches_tier_r(src, Value::Int(19_901), 100_000);
+        let module = lower_script(src);
+        let program = CompactTier1Program::compile(&module).unwrap();
+        let exit = module
+            .instructions
+            .iter()
+            .position(|op| matches!(op, Ir3Instruction::DeleteProperty { .. }))
+            .unwrap();
+        let at_header = || {
+            at_read_loop_header(
+                &module,
+                &program,
+                super::WitnessMode::CanonicalPropertyResolution,
+            )
+        };
+        let mut fast = at_header();
+        let mut slow = at_header();
+        let quantum = program.fast_loop_quantum_at(fast.ip).unwrap();
+        fast.config.instruction_budget = 100_000;
+        assert!(fast.execute_hoisted_fast_tarjan_quantum(&module, &program, quantum, &mut None));
+        assert_eq!(fast.ip, exit);
+        slow.config.instruction_budget = fast.instructions_executed;
+        assert!(matches!(
+            slow.run_loop_labeled_with_compact_tier1(&module, None),
+            Err(super::InterpreterError::BudgetExhausted { .. })
+        ));
+        assert_call_state(&fast, &slow);
+        assert!(fast.heap.value == slow.heap.value);
+        assert_eq!(fast.events, slow.events);
+
+        let mandatory = lower_script("const o={x:7};for(let i=0;i<200;++i) delete o.x;");
+        let plan = CompactTier1Program::compile(&mandatory).unwrap();
+        assert!(
+            (0..mandatory.instructions.len()).all(|ip| plan.fast_loop_quantum_at(ip).is_none())
+        );
+    }
+
+    #[test]
     fn shape_loop_reduces_only_invariant_or_forwarded_reads() {
         for (src, answer, reduced, stores) in [
             (
@@ -14617,10 +14689,22 @@ mod tests {
             // Warm a full period, then require the actual batch so
             // scalar fallback cannot pass these tests.
             for _ in 0..branch.map_or(1, |(period, _)| period) {
-                fast.config.instruction_budget = fast.instructions_executed + cost + callee_ticks;
+                // Returning to the caller requires a full iteration of
+                // headroom even halfway through the body. Leave one tick
+                // too little to admit the next trip at its header.
+                let before = fast.instructions_executed;
+                let headroom = if calls == 0 { 0 } else { cost - 1 };
+                fast.config.instruction_budget = before + cost + callee_ticks + headroom;
                 assert!(
                     fast.execute_hoisted_fast_tarjan_quantum(&module, &program, quantum, &mut None)
                 );
+                if calls > 0 {
+                    assert_eq!(
+                        fast.instructions_executed - before,
+                        cost + callee_ticks,
+                        "{src}"
+                    );
+                }
                 assert_eq!(fast.ip, header, "warm-up left the loop in {mode:?}: {src}");
             }
             let cache = fast
@@ -14718,10 +14802,13 @@ mod tests {
                     } else {
                         *writable = false;
                     }
-                    assert!(matches!(
-                        attempt(&mut fast, None, &stale),
-                        shape_loop::AttemptOutcome::Ineligible
-                    ));
+                    assert!(
+                        matches!(
+                            attempt(&mut fast, None, &stale),
+                            shape_loop::AttemptOutcome::Ineligible
+                        ),
+                        "stale binding at {ip} in {mode:?}: {src}"
+                    );
                     assert_eq!(fast.registers.value, initial);
                     assert_eq!(globals(&fast), initial_globals);
                 }

@@ -12623,6 +12623,67 @@ fn runtime_property_diagnostics_are_injective_bd_b12xs_5() {
 }
 
 #[test]
+fn import_meta_filename_is_captured_read_only_and_absent_without_a_file_origin() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("entry space #1.mjs");
+    std::fs::write(&file, "export default 42;").unwrap();
+    let file = file.canonicalize().unwrap();
+    let path = file.to_str().unwrap();
+    let mut core = quickjs_test_core();
+    core.config.canonical_module_root = Some(root.path().canonicalize().unwrap());
+    core.entry_module_specifier = Some(path.to_owned());
+    core.config
+        .granted_capabilities
+        .remove(&RuntimeCapability::ModuleLoad);
+    let Value::Object(absent) = core.alloc_import_meta_object().unwrap() else {
+        panic!("missing import.meta");
+    };
+    assert!(
+        !core.heap[absent.0 as usize]
+            .properties
+            .contains_key("filename")
+    );
+    assert_eq!(
+        core.import_meta_property_value(absent, "filename").unwrap(),
+        Value::Undefined
+    );
+
+    core.config
+        .granted_capabilities
+        .insert(RuntimeCapability::ModuleLoad);
+    let Value::Object(meta) = core.alloc_import_meta_object().unwrap() else {
+        panic!("missing file import.meta");
+    };
+    std::fs::rename(&file, root.path().join("moved.mjs")).unwrap();
+    core.current_module_specifier = Some("different.mjs".into());
+    let key = RuntimePropertyKey::String(JsString::from("filename"));
+    assert_eq!(
+        core.proxy_aware_get_runtime_property(None, meta, &key, Value::Object(meta), 0)
+            .unwrap(),
+        Value::str(path)
+    );
+    assert!(matches!(
+        core.proxy_aware_set_runtime_property(
+            None,
+            meta,
+            &key,
+            Value::str("forged.mjs"),
+            Value::Object(meta),
+            0,
+        ),
+        Err(InterpreterError::TypeError { .. })
+    ));
+    assert_eq!(
+        core.import_meta_property_value(meta, "filename").unwrap(),
+        Value::str(path)
+    );
+    assert!(matches!(
+        core.import_meta_property_value(meta, "unknown"),
+        Err(InterpreterError::TypeError { .. })
+    ));
+}
+
+#[test]
 fn exact_import_meta_key_is_rejected_without_mutation_bd_b12xs_5() {
     let mut core = quickjs_test_core();
     let Value::Object(import_meta) = core

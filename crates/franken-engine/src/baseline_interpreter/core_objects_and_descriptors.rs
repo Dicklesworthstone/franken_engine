@@ -9041,6 +9041,11 @@ impl InterpreterCore {
         let location = self.module_source_location(&origin);
         let location = location.as_deref();
         let url = location.map_or(IMPORT_META_URL_VALUE, |location| location.url.as_str());
+        // Use the resolver's physical file identity. The URL can include
+        // percent escapes, a query or a fragment and is not a native path.
+        let filename = location
+            .and_then(|location| location.filename.to_str())
+            .map(Value::str);
         let dirname = location
             .and_then(|location| location.filename.parent())
             .and_then(Path::to_str)
@@ -9050,11 +9055,20 @@ impl InterpreterCore {
         let url = Value::str(url);
         let dirname = Value::str(dirname);
         let resolve = Value::BuiltinFunction(BuiltinFunction::import_meta_resolve(&origin));
-        let object_id = self.alloc_object_with_properties(&[
-            ("url", url),
-            ("dirname", dirname),
-            ("resolve", resolve),
-        ])?;
+        let object_id = if let Some(filename) = filename {
+            self.alloc_object_with_properties(&[
+                ("url", url),
+                ("dirname", dirname),
+                ("filename", filename),
+                ("resolve", resolve),
+            ])?
+        } else {
+            self.alloc_object_with_properties(&[
+                ("url", url),
+                ("dirname", dirname),
+                ("resolve", resolve),
+            ])?
+        };
         let index = object_id.0 as usize;
         self.mutate_heap(|heap| {
             if let Some(object) = heap.get_mut(index) {
@@ -9100,12 +9114,16 @@ impl InterpreterCore {
         key: &str,
     ) -> Result<Value, InterpreterError> {
         match key {
-            "url" | "dirname" => {
+            "url" | "dirname" | "filename" => {
                 self.record_import_meta_contract_access(key, true);
                 self.heap
                     .get(object_id.0 as usize)
-                    .and_then(|object| object.properties.get(key))
-                    .cloned()
+                    .and_then(|object| {
+                        object.properties.get(key).cloned().or_else(|| {
+                            // Non-file origins have no own filename property.
+                            (key == "filename").then_some(Value::Undefined)
+                        })
+                    })
                     .ok_or_else(|| InterpreterError::InternalError {
                         details: "import.meta object lost its captured source metadata".to_string(),
                     })
@@ -9113,7 +9131,8 @@ impl InterpreterCore {
             _ => {
                 self.record_import_meta_contract_access(key, false);
                 Err(InterpreterError::TypeError {
-                    expected: "allow-listed import.meta field (url, dirname, resolve)".to_string(),
+                    expected: "allow-listed import.meta field (url, dirname, filename, resolve)"
+                        .to_string(),
                     got: format!("import.meta.{key}"),
                 })
             }

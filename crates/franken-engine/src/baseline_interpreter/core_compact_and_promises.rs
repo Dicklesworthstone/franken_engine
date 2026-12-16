@@ -10112,8 +10112,9 @@ impl InterpreterCore {
         if self.is_import_meta_object(object_id)? {
             let Some(key) = key.as_str() else {
                 return Err(InterpreterError::TypeError {
-                    expected: "well-formed import.meta contract field (url, dirname, resolve)"
-                        .to_string(),
+                    expected:
+                        "well-formed import.meta contract field (url, dirname, filename, resolve)"
+                            .to_string(),
                     got: key.diagnostic(),
                 });
             };

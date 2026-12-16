@@ -4845,25 +4845,73 @@ mod ifc_taint_closures_rc_c1 {
         // Every combination of conditional and unconditional transfers to
         // any instruction, the exit, or one past it. Includes nonterminating
         // regions and branches whose targets equal their fallthrough.
-        for mut code in 0..1_000u32 {
-            let mut edges = Vec::new();
-            module.instructions.clear();
-            for ip in 0..3 {
-                let target = (code % 10) / 2;
-                let end = target.min(3) as usize;
-                if code.is_multiple_of(2) {
-                    module.instructions.push(Ir3Instruction::Jump { target });
-                    edges.push(vec![end]);
-                } else {
-                    module
-                        .instructions
-                        .push(Ir3Instruction::JumpIf { cond: 0, target });
-                    edges.push(vec![ip + 1, end]);
+        // Run every case both directly and with straight-line interiors.
+        // The latter exercise the block solver even for three transfers.
+        for width in [1, 6] {
+            for mut code in 0..1_000u32 {
+                let mut edges = Vec::new();
+                module.instructions.clear();
+                for _ in 0..3 {
+                    for _ in 1..width {
+                        module
+                            .instructions
+                            .push(Ir3Instruction::LoadUndefined { dst: 0 });
+                        edges.push(vec![edges.len() + 1]);
+                    }
+                    let target = (code % 10) / 2 * width;
+                    let end = target.min(3 * width) as usize;
+                    if code.is_multiple_of(2) {
+                        module.instructions.push(Ir3Instruction::Jump { target });
+                        edges.push(vec![end]);
+                    } else {
+                        module
+                            .instructions
+                            .push(Ir3Instruction::JumpIf { cond: 0, target });
+                        edges.push(vec![edges.len() + 1, end]);
+                    }
+                    code /= 10;
                 }
-                code /= 10;
+                check_implicit_flow_postdominators(&module, &edges);
             }
-            check_implicit_flow_postdominators(&module, &edges);
         }
+    }
+
+    #[test]
+    fn implicit_flow_postdominators_split_inside_runs_and_keep_closed_cycles_unreachable() {
+        use Ir3Instruction as Op;
+
+        let mut module = module_for("0;");
+        let exit = 48;
+        module.instructions = vec![Op::LoadUndefined { dst: 0 }; exit];
+        let mut edges: Vec<_> = (1..=exit).map(|ip| vec![ip]).collect();
+        module.instructions[2] = Op::BeginTry {
+            catch_target: 10,
+            finally_target: Some(19),
+        };
+        module.instructions[4] = Op::JumpIf {
+            cond: 0,
+            target: 14,
+        };
+        edges[4].push(14);
+        module.instructions[9] = Op::Throw { value: 0 };
+        edges[9] = vec![19];
+        module.instructions[15] = Op::EndTry;
+        module.instructions[23] = Op::ForOfNext {
+            iterator: 0,
+            value_dst: 1,
+            done_target: 39,
+        };
+        edges[23].push(39);
+        // This arm cannot reach exit. Even 25..32, with only one
+        // successor each, must map to exit instead of the next IP.
+        module.instructions[33] = Op::Jump { target: 25 };
+        edges[33] = vec![25];
+        module.instructions[44] = Op::JumpIfNot {
+            cond: 1,
+            target: 19,
+        };
+        edges[44].push(19);
+        check_implicit_flow_postdominators(&module, &edges);
     }
 
     #[test]

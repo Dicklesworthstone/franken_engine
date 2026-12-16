@@ -8262,6 +8262,7 @@ impl InterpreterCore {
         let mut succs = Vec::with_capacity(n);
         let mut offsets = vec![0usize; n + 2];
         let mut try_handlers = Vec::new();
+        let mut transfers = 0usize;
         for (i, instr) in module.instructions.iter().enumerate() {
             let pair = match instr {
                 Ir3Instruction::BeginTry {
@@ -8297,11 +8298,45 @@ impl InterpreterCore {
                 } => [i + 1, (*target as usize).min(exit)],
                 _ => [i + 1; 2],
             };
+            transfers += usize::from(pair != [i + 1; 2]);
             for target in targets(pair) {
                 offsets[target] += 1;
             }
             succs.push(pair);
         }
+
+        // A transfer splits at most two runs (after itself and at its
+        // target). Only compact when the solver needs at most half as many
+        // vertices. Dense graphs keep the original arrays and traversal.
+        let mut starts = Vec::new();
+        if 2 * transfers < n / 2 {
+            starts.reserve_exact(2 * transfers + 2);
+            for (ip, degree) in offsets[..n].iter_mut().enumerate() {
+                // Join across this boundary only when the previous IP has
+                // just this successor and no other edge can enter here.
+                if ip == 0 || *degree != 1 || succs[ip - 1] != [ip; 2] {
+                    starts.push(ip);
+                }
+                // Earlier degrees are dead. Reuse their slots as the map
+                // from instruction addresses to basic block indices.
+                *degree = starts.len() - 1;
+            }
+            offsets[n] = starts.len();
+            starts.push(n);
+            for (block, &end) in starts[1..].iter().enumerate() {
+                // end - 1 >= block, so this never overwrites a future read.
+                succs[block] = succs[end - 1].map(|target| offsets[target]);
+            }
+            succs.truncate(starts.len() - 1);
+            offsets.truncate(succs.len() + 2);
+            offsets.fill(0);
+            for &pair in &succs {
+                for target in targets(pair) {
+                    offsets[target] += 1;
+                }
+            }
+        }
+        let exit = succs.len();
 
         // Prefix sums give each target an exclusive end. Filling backwards
         // converts them to starts and preserves ascending predecessor order.
@@ -8322,8 +8357,8 @@ impl InterpreterCore {
         // Reverse-CFG postorder DFS rooted at `exit` so RPO index 0 is `exit`.
         // Mark discovered nodes in the index array itself. Unreachable
         // instructions retain MAX and therefore map to the synthetic exit.
-        let mut rpo_num = vec![usize::MAX; n + 1];
-        let mut rpo_nodes = Vec::with_capacity(n + 1);
+        let mut rpo_num = vec![usize::MAX; exit + 1];
+        let mut rpo_nodes = Vec::with_capacity(exit + 1);
         {
             let mut stack = vec![(exit, offsets[exit])];
             rpo_num[exit] = 0;
@@ -8389,11 +8424,25 @@ impl InterpreterCore {
             }
         }
 
-        let mut ipdom = vec![exit; n];
-        for (u, slot) in ipdom.iter_mut().enumerate() {
-            let idx = rpo_num[u];
-            if idx != usize::MAX && doms[idx] != usize::MAX {
-                *slot = rpo_nodes[doms[idx]];
+        let mut ipdom = vec![n; n];
+        for (u, &idx) in rpo_num[..exit].iter().enumerate() {
+            if idx == usize::MAX || doms[idx] == usize::MAX {
+                // No route to exit. Every IP in this block keeps the
+                // synthetic exit, including its straight-line interior.
+                continue;
+            }
+            let join = rpo_nodes[doms[idx]];
+            if starts.is_empty() {
+                ipdom[u] = join;
+            } else {
+                let start = starts[u];
+                let last = starts[u + 1] - 1;
+                // Every terminating path must execute the next instruction
+                // until the block terminator. Its join is a block entry.
+                for (slot, next) in ipdom[start..last].iter_mut().zip(start + 1..=last) {
+                    *slot = next;
+                }
+                ipdom[last] = starts[join];
             }
         }
         Arc::from(ipdom)

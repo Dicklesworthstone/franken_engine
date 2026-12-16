@@ -10651,22 +10651,22 @@ impl Heap {
 
     /// Fill a fresh, unpublished JSON object after every key matched an
     /// existing descriptor. There is no old value or label to release.
-    fn json_install_inline_record(
+    fn json_install_record(
         &mut self,
         index: usize,
-        shape: &Arc<dense_elems::ShapeDescriptor>,
-        tags: &[TaggedVal],
+        shape_id: u32,
+        install: impl FnOnce(&mut ObjectProperties) -> bool,
     ) -> Option<u64> {
         let slot = HeapChunk::slot_mut(&mut self.chunks, index)?;
         if slot.dirty.get()
             || slot.object.is_array
             || slot.object.is_frozen
-            || !slot.object.properties.init_inline_json_fields(shape, tags)
+            || !install(&mut slot.object.properties)
         {
             return None;
         }
         let added = slot.object.properties.ordinary_estimated_bytes();
-        slot.shape_id.set(shape.id);
+        slot.shape_id.set(shape_id);
         slot.measured_bytes
             .set(slot.measured_bytes.get().saturating_add(added));
         self.measured_bytes

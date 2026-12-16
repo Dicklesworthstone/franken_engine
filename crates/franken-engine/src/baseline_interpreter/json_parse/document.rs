@@ -5,6 +5,7 @@
 //! valid deep input nor a malformed suffix recurses on the Rust stack.
 
 use super::*;
+use dense_elems::ShapeSlotsOverflow;
 
 // Bound speculative work even when a row ends in a long string or number.
 const INLINE_RECORD_FIELDS: usize = 8;
@@ -22,7 +23,12 @@ fn json_member_admission_bytes(value_bytes: u64) -> u64 {
 #[cfg(test)]
 thread_local! {
     static INLINE_RECORDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static MIXED_RECORDS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(Some(0)) };
 }
+
+// Only one unpublished row can hold a batch, regardless of nesting depth.
+// Descendants use the regular frames, including their original work charges.
+type MixedRecord = (ObjectId, ShapeSlotsOverflow);
 
 enum Container {
     Array {
@@ -70,6 +76,7 @@ impl InterpreterCore {
 
         let mut frames: Vec<AsciiContainer<'_>> = Vec::new();
         let mut record_shape = None;
+        let mut mixed: Option<MixedRecord> = None;
         let mut retained = 0_u64;
         let outcome = (|| -> Result<Option<Value>, InterpreterError> {
             loop {
@@ -135,7 +142,7 @@ impl InterpreterCore {
                             if array {
                                 frames.push(AsciiContainer::Array { object, length: 0 });
                                 continue;
-                            } else if let Some(shape) = record_shape.as_ref()
+                            } else if let Some((shape, false)) = record_shape.as_ref()
                                 && let Some(next) =
                                     self.try_inline_json_record(text, pos, object, shape)
                             {
@@ -157,6 +164,15 @@ impl InterpreterCore {
                                 };
                                 if key == "__proto__" {
                                     return Ok(None);
+                                }
+                                if mixed.is_none()
+                                    && let Some((shape, true)) = record_shape.as_ref()
+                                    && shape.key_at(0) == Some(key.as_ref())
+                                {
+                                    mixed = Some((
+                                        object,
+                                        ShapeSlotsOverflow::for_batch(Arc::clone(shape)),
+                                    ));
                                 }
                                 frames.push(AsciiContainer::Object {
                                     object,
@@ -257,13 +273,8 @@ impl InterpreterCore {
                             if self.memory_request_exceeds_budget(check_mem, max_mem) {
                                 return Ok(None);
                             }
-                            let Ok((old_bytes, new_bytes)) =
-                                self.heap.value.json_insert_plain_object_property(
-                                    object.0 as usize,
-                                    key,
-                                    value,
-                                    &mut self.shape_table,
-                                )
+                            let Some((old_bytes, new_bytes)) =
+                                self.json_store_ascii_member(*object, key, value, &mut mixed)
                             else {
                                 return Ok(None);
                             };
@@ -320,6 +331,9 @@ impl InterpreterCore {
                                     self.estimated_memory_bytes.saturating_add(added);
                             }
                             if b == b'}' {
+                                if self.finish_mixed_json_record(object, &mut mixed).is_none() {
+                                    return Ok(None);
+                                }
                                 record_shape = self.json_record_shape(object);
                             }
                             frames.pop();
@@ -337,7 +351,10 @@ impl InterpreterCore {
 
     /// Only learn a shape that the ordinary parser has just built on
     /// this exact heap slot. Never carry the descriptor between parses.
-    fn json_record_shape(&self, object: ObjectId) -> Option<Arc<dense_elems::ShapeDescriptor>> {
+    fn json_record_shape(
+        &self,
+        object: ObjectId,
+    ) -> Option<(Arc<dense_elems::ShapeDescriptor>, bool)> {
         let (id, row) = self.heap.get_with_shape(object.0 as usize)?;
         let shape = self.shape_table.descriptor(id)?;
         if !(1..=INLINE_RECORD_FIELDS).contains(&shape.len())
@@ -352,7 +369,98 @@ impl InterpreterCore {
         {
             return None;
         }
-        Some(Arc::clone(shape))
+        // Avoid speculatively parsing a scalar prefix twice when the previous
+        // row needed a child container or an out-of-line value. This is only
+        // a prediction. Every key and value comes from the current input.
+        let mixed = match &row.properties.ordinary {
+            dense_elems::OrdinaryProps::ShapedOverflow(_) => true,
+            dense_elems::OrdinaryProps::ShapedInline { slots, .. } => {
+                slots.iter().any(|tag| tag.as_object_id().is_some())
+            }
+            _ => return None,
+        };
+        #[cfg(test)]
+        if mixed && MIXED_RECORDS.get().is_none() {
+            return None;
+        }
+        Some((Arc::clone(shape), mixed))
+    }
+
+    #[inline]
+    fn json_store_ascii_member(
+        &mut self,
+        object: ObjectId,
+        key: Cow<'_, str>,
+        value: Value,
+        mixed: &mut Option<MixedRecord>,
+    ) -> Option<(u64, u64)> {
+        let value = if let Some((owner, fields)) = mixed.as_mut()
+            && *owner == object
+        {
+            match fields.append_field(&key, value) {
+                // Charge each word and its side cell *now*, before the next
+                // child allocation. The heap slot is still unpublished.
+                Ok(added) => return Some((0, added)),
+                Err(value) => {
+                    self.finish_mixed_json_record(object, mixed)?;
+                    value
+                }
+            }
+        } else {
+            value
+        };
+        self.heap
+            .value
+            .json_insert_plain_object_property(object.0 as usize, key, value, &mut self.shape_table)
+            .ok()
+    }
+
+    /// Publish once when the complete descriptor matched. For a shorter row,
+    /// reordered key or duplicate, restore the already paid prefix through
+    /// ordinary property insertion before consuming the next value.
+    fn finish_mixed_json_record(
+        &mut self,
+        object: ObjectId,
+        mixed: &mut Option<MixedRecord>,
+    ) -> Option<()> {
+        let Some((_, fields)) = mixed.take_if(|(owner, _)| *owner == object) else {
+            return Some(());
+        };
+        let index = object.0 as usize;
+        let id = fields.shape.id;
+        let charged = (fields.slots.len() as u64 * 8).checked_add(fields.overflow_bytes)?;
+        let measured = if fields.shape.len() == fields.slots.len()
+            && self
+                .shape_table
+                .descriptor(id)
+                .is_some_and(|shape| Arc::ptr_eq(shape, &fields.shape))
+        {
+            let added = self
+                .heap
+                .value
+                .json_install_record(index, id, |properties| properties.init_json_batch(fields))?;
+            #[cfg(test)]
+            MIXED_RECORDS.set(MIXED_RECORDS.get().map(|n| n + 1));
+            added
+        } else {
+            let mut size = 0;
+            for (key, &tag) in fields.shape.keys.iter().zip(fields.slots.iter()) {
+                let value = dense_elems::decode_tagged_with_overflow(tag, &fields.overflow);
+                let (_, after) = self
+                    .heap
+                    .value
+                    .json_insert_plain_object_property(
+                        index,
+                        Cow::Borrowed(key.as_str()),
+                        value,
+                        &mut self.shape_table,
+                    )
+                    .ok()?;
+                size = after;
+            }
+            size
+        };
+        (measured == charged).then_some(())
     }
 
     /// Match an entire compact record before advancing the input or
@@ -417,10 +525,12 @@ impl InterpreterCore {
         ) {
             return None;
         }
-        let added = self
-            .heap
-            .value
-            .json_install_inline_record(object.0 as usize, shape, fields)?;
+        let added =
+            self.heap
+                .value
+                .json_install_record(object.0 as usize, shape.id, |properties| {
+                    properties.init_inline_json_fields(shape, fields)
+                })?;
         debug_assert_eq!(added, bytes);
         self.estimated_memory_bytes = self.estimated_memory_bytes.saturating_add(added);
         #[cfg(test)]
@@ -920,6 +1030,140 @@ mod tests {
     }
 
     #[test]
+    fn ascii_mixed_records_keep_nested_identities_and_live_fields() {
+        let text = r#"[{"data":[true,"fresh"],"label":"extended","load":0},{"data":[false,"next"],"label":"different","load":-0},{"data":{"site":3},"label":null,"load":2.5}]"#;
+        let (core, result, hits) = compare_mixed_records(text, u64::MAX, u64::MAX);
+        assert_eq!(hits, 2);
+        let Value::Object(root) = result.unwrap() else {
+            panic!("expected an array");
+        };
+        let rows = &core.heap[root.0 as usize].properties;
+        let [first, second, third] = [0, 1, 2].map(|i| {
+            let Some(Value::Object(row)) = rows.get_index_value(i) else {
+                panic!("expected a row");
+            };
+            row
+        });
+        let fields = |row: ObjectId| &core.heap[row.0 as usize].properties;
+        let [a, b, c] = [first, second, third].map(|row| {
+            let Some(Value::Object(child)) = fields(row).get_value("data") else {
+                panic!("expected a child");
+            };
+            child
+        });
+        assert!(a != b && b != c && a != c);
+        assert_eq!(fields(a).get_index_value(0), Some(Value::Bool(true)));
+        assert_eq!(fields(b).get_index_value(1), Some(Value::str("next")));
+        assert_eq!(fields(c).get_value("site"), Some(Value::Int(3)));
+        assert_eq!(
+            fields(second).get_value("label"),
+            Some(Value::str("different"))
+        );
+        assert_eq!(fields(third).get_value("label"), Some(Value::Null));
+        let Some(Value::Float(load)) = fields(second).get_value("load") else {
+            panic!("expected negative zero");
+        };
+        assert_eq!(load.inner().to_bits(), (-0.0_f64).to_bits());
+    }
+
+    // Both sides run the real parser with the same input and limits. Only
+    // the comparison side disables predicting an already observed mixed row.
+    fn compare_mixed_records(
+        text: &str,
+        work: u64,
+        memory: u64,
+    ) -> (InterpreterCore, Result<Value, InterpreterError>, usize) {
+        let run = |batch: bool| {
+            let (mut core, _, _) = ascii_parser("mixed-record");
+            let initial_objects = core.heap.len();
+            let initial_memory = core.estimated_memory_bytes();
+            core.config.instruction_budget = core.instructions_executed.saturating_add(work);
+            core.config.max_total_memory_bytes = initial_memory.saturating_add(memory);
+            MIXED_RECORDS.set(batch.then_some(0));
+            let result = core.json_parse_builtin_inner(None, Value::str(text), Value::Undefined);
+            let hits = MIXED_RECORDS.replace(Some(0)).unwrap_or_default();
+            assert_eq!(core.json_parse_temporary_bytes, 0);
+            assert_eq!(
+                core.estimated_memory_bytes(),
+                core.recompute_estimated_memory_bytes()
+            );
+            if result.is_err() {
+                assert_eq!(core.heap.len(), initial_objects);
+                assert_eq!(core.estimated_memory_bytes(), initial_memory);
+            }
+            (core, result, hits)
+        };
+        let (ordinary, expected, _) = run(false);
+        let (actual, result, hits) = run(true);
+        assert_eq!(result, expected, "{text}");
+        assert_eq!(actual.instructions_executed, ordinary.instructions_executed);
+        assert_eq!(actual.heap.value, ordinary.heap.value);
+        assert_eq!(
+            actual.estimated_memory_bytes(),
+            ordinary.estimated_memory_bytes()
+        );
+        (actual, result, hits)
+    }
+
+    #[test]
+    fn ascii_mixed_records_restore_prefix_before_layout_changes() {
+        for suffix in [
+            r#"{"p":"a long value"}"#,
+            r#"{"p":[1],"p":42,"q":"back","r":[]}"#,
+            r#"{"p":{},"r":false,"q":"reordered"}"#,
+            r#"{"p":[true],"q":8,"2":"index","r":2}"#,
+            r#"{"p":"changed","q":null,"r":1,"more":3}"#,
+            r#"{"p":0,"q":"changed","r":1,"q":-2}"#,
+            r#"{"p":1.0,"q":true,"__proto__":[4]}"#,
+            r#"{"p":"escaped\n","q":"\u0065","r":3}"#,
+            r#"{"p":-0,"q":9223372036854775808,"r":0.1}"#,
+        ] {
+            let text = format!(r#"[{{"p":[1],"q":"first one","r":3}},{suffix}]"#);
+            let (_, result, _) = compare_mixed_records(&text, u64::MAX, u64::MAX);
+            assert!(result.is_ok(), "{text}: {result:?}");
+        }
+        for suffix in [
+            r#"{"p":[3]"#,
+            r#"{"p":{},"q":}"#,
+            r#"{"p":2,"q":[],"r":2,}"#,
+        ] {
+            let text = format!(r#"[{{"p":[1],"q":"first one","r":3}},{suffix}]"#);
+            let (_, result, _) = compare_mixed_records(&text, u64::MAX, u64::MAX);
+            assert!(result.is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn ascii_mixed_records_match_every_work_boundary_and_memory_refusals() {
+        let text = r#"[{"key":"abcdefgh","list":[1,2],"flag":true},{"key":"ijklmnop","list":[3,4],"flag":false}]"#;
+        // Coercion, root and twelve children visited and attached once.
+        let total = 2 + 2 * (2 + 6 + 4);
+        for work in 0..=total {
+            let (_, result, hits) = compare_mixed_records(text, work, u64::MAX);
+            if work == total {
+                assert!(result.is_ok());
+                assert_eq!(hits, 1);
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(InterpreterError::BudgetExhausted { .. })
+                ));
+            }
+        }
+        let mut refused = false;
+        let mut admitted = false;
+        for extra in (0..=8192).step_by(59) {
+            let (_, result, hits) = compare_mixed_records(text, u64::MAX, extra);
+            refused |= result.is_err();
+            admitted |= result.is_ok() && hits == 1;
+            if admitted {
+                break;
+            }
+        }
+        assert!(refused && admitted);
+    }
+
+    #[test]
     fn ascii_inline_records_decline_altered_layouts_before_writing() {
         let (mut core, object, array) = ascii_parser("record-guard");
         let Some(Value::Object(row)) = core
@@ -928,7 +1172,7 @@ mod tests {
         else {
             panic!("expected an object")
         };
-        let shape = core.json_record_shape(row).unwrap();
+        let (shape, _) = core.json_record_shape(row).unwrap();
         let next = core.alloc_object_with_prototype(Some(object)).unwrap();
         let before = core.estimated_memory_bytes();
         let ticks = core.instructions_executed;

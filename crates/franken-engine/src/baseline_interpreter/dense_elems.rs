@@ -1472,6 +1472,51 @@ pub(crate) struct ShapeSlotsOverflow {
     pub(crate) live_overflow: usize,
 }
 
+impl ShapeSlotsOverflow {
+    /// Build in the final representation. An all-inline batch never needs
+    /// the overflow vector's backing allocation or the box.
+    pub(super) fn for_batch(shape: Arc<ShapeDescriptor>) -> Self {
+        Self {
+            slots: ShapeWords::with_capacity(shape.len()),
+            shape,
+            overflow: Vec::new(),
+            overflow_bytes: 0,
+            live_overflow: 0,
+        }
+    }
+
+    /// Match the next key before consuming the value. Report the exact
+    /// increase in guest storage, including a possible overflow cell.
+    #[inline]
+    pub(super) fn append_field(&mut self, key: &str, value: Value) -> Result<u64, Value> {
+        if self.shape.key_at(self.slots.len()) != Some(key) {
+            return Err(value);
+        }
+        let before = self.overflow_bytes;
+        self.slots.push(encode_tagged_into_overflow(
+            value,
+            &mut self.overflow,
+            &mut self.overflow_bytes,
+            &mut self.live_overflow,
+        )?);
+        Ok(8u64.saturating_add(self.overflow_bytes.saturating_sub(before)))
+    }
+
+    fn finish_batch(self) -> Option<OrdinaryProps> {
+        if self.slots.len() != self.shape.len() {
+            return None;
+        }
+        Some(if self.overflow.is_empty() {
+            OrdinaryProps::ShapedInline {
+                shape: self.shape,
+                slots: self.slots,
+            }
+        } else {
+            OrdinaryProps::ShapedOverflow(Box::new(self))
+        })
+    }
+}
+
 /// Storage for ordinary (non-index) properties of a [`HeapObject`].
 #[derive(Debug, Clone, Default)]
 pub(crate) enum OrdinaryProps {
@@ -1560,39 +1605,26 @@ impl ObjectProperties {
         if shape.len() != props.len() {
             return None;
         }
-        let mut slots = ShapeWords::with_capacity(props.len());
-        let mut overflow = Vec::new();
-        let mut overflow_bytes = 0;
-        let mut live_overflow = 0;
-        for (key, (name, value)) in shape.keys.iter().zip(props) {
-            if key.as_str() != *name {
-                return None;
-            }
-            slots.push(
-                encode_tagged_into_overflow(
-                    value.clone(),
-                    &mut overflow,
-                    &mut overflow_bytes,
-                    &mut live_overflow,
-                )
-                .ok()?,
-            );
+        let mut batch = ShapeSlotsOverflow::for_batch(shape);
+        for (name, value) in props {
+            batch.append_field(name, value.clone()).ok()?;
         }
-        let ordinary = if overflow.is_empty() {
-            OrdinaryProps::ShapedInline { shape, slots }
-        } else {
-            OrdinaryProps::ShapedOverflow(Box::new(ShapeSlotsOverflow {
-                shape,
-                slots,
-                overflow,
-                overflow_bytes,
-                live_overflow,
-            }))
-        };
         Some(Self {
-            ordinary,
+            ordinary: batch.finish_batch()?,
             ..Self::new()
         })
+    }
+
+    pub(super) fn init_json_batch(&mut self, batch: ShapeSlotsOverflow) -> bool {
+        if !matches!(self.ordinary, OrdinaryProps::Empty) || !self.dense_elems.is_dense_empty() {
+            return false;
+        }
+        let Some(fields) = batch.finish_batch() else {
+            return false;
+        };
+        self.invalidate_view();
+        self.ordinary = fields;
+        true
     }
 
     #[inline]

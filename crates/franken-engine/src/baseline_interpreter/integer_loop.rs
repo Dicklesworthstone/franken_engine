@@ -36,6 +36,8 @@ pub(super) struct Batch {
     #[cfg(test)]
     word_fused: bool,
     #[cfg(test)]
+    number_steps: usize,
+    #[cfg(test)]
     pub(super) reduced: u64,
 }
 
@@ -259,6 +261,117 @@ fn execute_number_body(body: &[FastOp], values: &mut [f64; WINDOW]) -> Option<()
         values[slot(op.dst)] = value;
     }
     Some(())
+}
+
+// A numeric body can copy the accumulator through several temporaries
+// (including projected script bindings). When every arithmetic result feeds
+// the very next operation, keep that value in one local. The other input
+// must be an original operand, never an overwritten intermediate.
+#[derive(Clone, Copy)]
+enum NumberStep {
+    Add(u16),
+    Sub(u16),
+    ReverseSub(u16),
+    Mul(u16),
+    Div(u16),
+    ReverseDiv(u16),
+    Mod(u16),
+    ReverseMod(u16),
+}
+
+struct NumberChain {
+    accumulator: usize,
+    first: usize,
+    steps: [NumberStep; MAX_BODY],
+    len: usize,
+}
+
+impl NumberChain {
+    fn prove(body: &[FastOp], carried: u32) -> Option<Self> {
+        if carried.count_ones() != 1 || body.len() < 3 {
+            return None;
+        }
+        let accumulator = carried.trailing_zeros() as usize;
+        // Versions 0..WINDOW are the incoming slots. Every arithmetic
+        // result gets a fresh version even when its destination is reused.
+        let mut origin: [usize; WINDOW] = std::array::from_fn(|i| i);
+        let mut steps = [NumberStep::Add(0); MAX_BODY];
+        let mut first = 0;
+        let mut len = 0;
+        for op in body {
+            let lhs = origin[slot(op.lhs)];
+            let rhs = origin[slot(op.rhs)];
+            if op.opcode == Op::Move {
+                origin[slot(op.dst)] = lhs;
+                continue;
+            }
+            let reverse = if len == 0 {
+                first = lhs;
+                false
+            } else if lhs == WINDOW + len - 1 {
+                false
+            } else if rhs == WINDOW + len - 1 {
+                true
+            } else {
+                // In particular, never discard an unrelated operation
+                // that could have caused a NaN exit.
+                return None;
+            };
+            let other = if reverse { lhs } else { rhs };
+            if other >= WINDOW {
+                return None;
+            }
+            let r = other as u16;
+            *steps.get_mut(len)? = match (op.opcode, reverse) {
+                (Op::Add, _) => NumberStep::Add(r),
+                (Op::Sub, false) => NumberStep::Sub(r),
+                (Op::Sub, true) => NumberStep::ReverseSub(r),
+                (Op::Mul, _) => NumberStep::Mul(r),
+                (Op::Div, false) => NumberStep::Div(r),
+                (Op::Div, true) => NumberStep::ReverseDiv(r),
+                (Op::Mod, false) => NumberStep::Mod(r),
+                (Op::Mod, true) => NumberStep::ReverseMod(r),
+                _ => return None,
+            };
+            origin[slot(op.dst)] = WINDOW + len;
+            len += 1;
+        }
+        (len != 0 && origin[accumulator] == WINDOW + len - 1).then_some(Self {
+            accumulator,
+            first,
+            steps,
+            len,
+        })
+    }
+
+    fn advance(&self, frame: &mut [f64; WINDOW], induction: Induction, trips: u64) -> Option<()> {
+        let steps = &self.steps[..self.len];
+        for _ in 0..trips {
+            let mut value = frame[self.first];
+            for step in steps {
+                // Keep exactly one IEEE operation per source operation.
+                // In particular, division stays division and no mul-add fuses.
+                value = match *step {
+                    NumberStep::Add(r) => value + frame[slot(r)],
+                    NumberStep::Sub(r) => value - frame[slot(r)],
+                    NumberStep::ReverseSub(r) => frame[slot(r)] - value,
+                    NumberStep::Mul(r) => value * frame[slot(r)],
+                    NumberStep::Div(r) => value / frame[slot(r)],
+                    NumberStep::ReverseDiv(r) => frame[slot(r)] / value,
+                    NumberStep::Mod(r) => value % frame[slot(r)],
+                    NumberStep::ReverseMod(r) => frame[slot(r)] % value,
+                };
+            }
+            // Every allowed operation propagates NaN. No intermediate can
+            // escape the chain, so a single test covers the whole trip.
+            if value.is_nan() {
+                return None;
+            }
+            frame[self.accumulator] = value;
+            frame[slot(induction.counter)] += induction.stride as f64;
+        }
+        Some(())
+    }
 }
 
 // Abstract value carry * C + P(k), where C is the incoming accumulator
@@ -962,6 +1075,11 @@ pub(super) fn attempt(
     } else {
         None
     };
+    let chain = if numbers && count >= 64 {
+        NumberChain::prove(body, inputs & writes)
+    } else {
+        None
+    };
     let fold = if !numbers
         && count >= 64
         && body
@@ -988,9 +1106,15 @@ pub(super) fn attempt(
             return None;
         }
         if let Some(frame) = &mut numeric {
-            for _ in iterations..stop {
-                execute_number_body(body, frame)?;
-                frame[slot(induction.counter)] += induction.stride as f64;
+            if let Some(chain) = &chain {
+                // Any poll may be the last. Leave its final trip to
+                // reconstruct all overwritten slots in the original order.
+                chain.advance(frame, induction, stop - 1 - iterations.saturating_sub(1))?;
+            } else {
+                for _ in iterations..stop {
+                    execute_number_body(body, frame)?;
+                    frame[slot(induction.counter)] += induction.stride as f64;
+                }
             }
         } else if let Some(fold) = &fold {
             // Any poll may be the last one. Retain the seed for the
@@ -1017,6 +1141,11 @@ pub(super) fn attempt(
         let ticks = iterations * width;
         let elapsed = (ticks - first_checkpoint).checked_rem(density)?;
         next = ticks.saturating_add(density - elapsed);
+    }
+    if let Some(frame) = &mut numeric
+        && chain.is_some()
+    {
+        execute_number_body(body, frame)?;
     }
     if reconstruct {
         // Run the final body normally to reconstruct all live temporaries.
@@ -1058,6 +1187,8 @@ pub(super) fn attempt(
         iterations,
         exited,
         dirty_end: usize::from(dirty) + 1,
+        #[cfg(test)]
+        number_steps: chain.as_ref().map_or(0, |chain| chain.len),
         #[cfg(test)]
         word_fused: fold
             .as_ref()
@@ -1980,6 +2111,7 @@ mod tests {
                 })
                 .unwrap();
                 let exited = n == 128 && entry.header == 0;
+                assert_eq!(batch.number_steps, 5);
                 assert_eq!(
                     (batch.iterations, batch.exited, batch.dirty_end),
                     (n, exited, 7)
@@ -1997,6 +2129,73 @@ mod tests {
                 assert_eq!(registers, expected, "prefix {n}");
             }
         }
+    }
+
+    #[test]
+    fn integer_loop_number_chain_preserves_operand_order_versions_and_every_exit() {
+        for operation in [Op::Add, Op::Sub, Op::Mul, Op::Div, Op::Mod] {
+            for reversed in [false, true] {
+                let (lhs, rhs) = if reversed { (7, 6) } else { (6, 7) };
+                let ops = [
+                    instruction(Op::Move, 6, 1, 1),
+                    instruction(Op::Mul, 6, 6, 4),
+                    instruction(Op::Add, 6, 6, 5),
+                    instruction(Op::Move, 7, 0, 0),
+                    instruction(operation, 7, lhs, rhs),
+                    instruction(Op::Move, 8, 7, 7),
+                    instruction(Op::Add, 0, 8, 9),
+                    instruction(Op::Dec, 1, 1, 0),
+                    instruction(Op::Gt, 3, 1, 2),
+                    instruction(Op::JumpIf, 0, 3, 0),
+                ];
+                let mut reference = [0.0; WINDOW];
+                reference[0] = 0.25;
+                reference[1] = 92.0;
+                reference[4] = 0.25;
+                reference[5] = 3.625;
+                reference[9] = 0.75;
+                let initial = reference.map(js_number_to_value);
+                for n in 1..=92 {
+                    execute_number_body(&ops[..7], &mut reference).unwrap();
+                    reference[1] -= 1.0;
+                    let mut expected = reference.map(js_number_to_value);
+                    expected[3] = Value::Bool(n < 92);
+                    let mut frame = initial.clone();
+                    let mut polls = 0;
+                    let result = attempt(&mut frame, &ops, BODY_FIRST, 92, 1, 10, || {
+                        polls += 1;
+                        polls == n
+                    })
+                    .unwrap();
+                    assert_eq!((result.number_steps, result.iterations), (4, n));
+                    assert_eq!(frame, expected, "{operation:?}, reversed={reversed}, n={n}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn integer_loop_number_chain_never_publishes_a_prefix_with_nan() {
+        let ops = [
+            instruction(Op::Sub, 6, 1, 4),
+            instruction(Op::Div, 6, 5, 6),
+            instruction(Op::Add, 0, 0, 6),
+            instruction(Op::Inc, 1, 1, 0),
+            instruction(Op::Lt, 3, 1, 2),
+            instruction(Op::JumpIf, 0, 3, 0),
+        ];
+        let mut frame = registers().to_vec();
+        frame.extend([Value::Int(69), Value::Int(0), Value::Undefined]);
+        let original = frame.clone();
+        assert!(NumberChain::prove(&ops[..3], 1).is_some());
+        assert!(advance(&mut frame, &ops, 92).is_none());
+        assert_eq!(frame, original);
+        let batch = attempt(&mut frame, &ops, BODY_FIRST, 92, 61 * 6, 6, || true).unwrap();
+        assert_eq!((batch.iterations, batch.number_steps), (61, 3));
+        assert_eq!(frame[0], Value::Int(3));
+        assert_eq!(frame[1], Value::Int(69));
+        assert!(matches!(&frame[6], Value::Float(zero)
+            if zero.inner().to_bits() == (-0.0f64).to_bits()));
     }
 
     #[test]

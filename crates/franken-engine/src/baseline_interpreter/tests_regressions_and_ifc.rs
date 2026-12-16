@@ -4636,45 +4636,46 @@ mod ifc_taint_closures_rc_c1 {
         );
     }
 
+    #[derive(Default)]
+    struct ThreadIdHook {
+        seen: std::sync::Mutex<Vec<std::thread::ThreadId>>,
+    }
+
+    impl InterpreterHook for ThreadIdHook {
+        fn pre_property_access(
+            &self,
+            _ctx: &HookContext,
+            _target: &ObjectRef,
+            _key: &PropertyKey,
+        ) -> HookAction {
+            HookAction::Allow
+        }
+        fn pre_call(
+            &self,
+            _ctx: &HookContext,
+            _callee: &FunctionRef,
+            _args: &[Value],
+        ) -> HookAction {
+            HookAction::Allow
+        }
+        fn pre_allocation(
+            &self,
+            _ctx: &HookContext,
+            _kind: AllocKind,
+            _size_hint: usize,
+        ) -> HookAction {
+            if let Ok(mut seen) = self.seen.lock() {
+                seen.push(std::thread::current().id());
+            }
+            HookAction::Allow
+        }
+        fn pre_import(&self, _ctx: &HookContext, _specifier: &str) -> HookAction {
+            HookAction::Allow
+        }
+    }
+
     #[test]
     fn pooled_baseline_worker_reuses_provisioned_os_thread_and_fast_path_tracks_taint() {
-        #[derive(Default)]
-        struct ThreadIdHook {
-            seen: std::sync::Mutex<Vec<std::thread::ThreadId>>,
-        }
-        impl InterpreterHook for ThreadIdHook {
-            fn pre_property_access(
-                &self,
-                _ctx: &HookContext,
-                _target: &ObjectRef,
-                _key: &PropertyKey,
-            ) -> HookAction {
-                HookAction::Allow
-            }
-            fn pre_call(
-                &self,
-                _ctx: &HookContext,
-                _callee: &FunctionRef,
-                _args: &[Value],
-            ) -> HookAction {
-                HookAction::Allow
-            }
-            fn pre_allocation(
-                &self,
-                _ctx: &HookContext,
-                _kind: AllocKind,
-                _size_hint: usize,
-            ) -> HookAction {
-                if let Ok(mut seen) = self.seen.lock() {
-                    seen.push(std::thread::current().id());
-                }
-                HookAction::Allow
-            }
-            fn pre_import(&self, _ctx: &HookContext, _specifier: &str) -> HookAction {
-                HookAction::Allow
-            }
-        }
-
         // Clear any idle workers first so the two sequential runs deterministically
         // exercise the same pooled OS thread when concurrency == 1.
         if let Ok(mut pool) = baseline_worker_pool().lock() {
@@ -4714,6 +4715,82 @@ mod ifc_taint_closures_rc_c1 {
             core.binary_operation_label(0, 1).expect("join label"),
             Label::Secret
         );
+    }
+
+    #[test]
+    fn provisioned_execution_thread_lends_one_stack_and_recovers_after_unwind() {
+        use crate::parser::{run_with_provisioned_stack, spawn_with_stack_reserve};
+        const SIZE: usize = 4 * 1024 * 1024;
+        let current = || std::thread::current().id();
+        let stage = move |size| run_with_provisioned_stack("stage", size, current);
+        assert_ne!(stage(SIZE), current(), "ordinary caller has no reserve");
+        let invalid = spawn_with_stack_reserve("overflow", usize::MAX, 1, || {});
+        assert!(matches!(invalid, Err(e) if e.kind() == std::io::ErrorKind::InvalidInput));
+        spawn_with_stack_reserve("host", SIZE, SIZE, move || {
+            assert_eq!(stage(SIZE), current());
+            assert_ne!(stage(SIZE + 1), current());
+            run_with_provisioned_stack("outer", SIZE / 2, || {
+                assert_ne!(stage(SIZE / 2), current(), "reserve already in use");
+            });
+            let failure = std::panic::catch_unwind(|| {
+                run_with_provisioned_stack("fail", SIZE, || panic!("stage panic"));
+            });
+            let payload = failure.expect_err("panic must reach host");
+            assert_eq!(payload.downcast_ref::<&str>(), Some(&"stage panic"));
+            assert_eq!(stage(SIZE), current());
+        })
+        .expect("host thread")
+        .join()
+        .expect("host completion");
+    }
+
+    #[test]
+    fn provisioned_execution_thread_executes_both_lanes_on_the_host_and_preserves_limits() {
+        let mut module = Ir3Module::new(ContentHash::compute(b"host-worker-test"), "host.js");
+        module.instructions = vec![
+            Ir3Instruction::NewObject { dst: 0 },
+            Ir3Instruction::LoadInt { dst: 1, value: 42 },
+            Ir3Instruction::Return { value: 1 },
+        ];
+        let hook = Arc::new(ThreadIdHook::default());
+        let reference = QuickJsLane::new()
+            .execute_with_hook(&module, "reference", Some(hook.clone()))
+            .expect("ordinary lane");
+        assert_eq!(reference.value, Value::Int(42));
+        assert_eq!(reference.instructions_executed, 3);
+        let pooled = *hook
+            .seen
+            .lock()
+            .expect("hook lock")
+            .first()
+            .expect("ordinary allocation observed");
+        assert_ne!(pooled, std::thread::current().id());
+        spawn_execution_thread("dedicated", 8 * 1024 * 1024, move || {
+            let host = std::thread::current().id();
+            for result in [
+                QuickJsLane::new().execute_with_hook(&module, "quick", Some(hook.clone())),
+                V8Lane::new().execute_with_hook(&module, "v8", Some(hook.clone())),
+            ] {
+                let result = result.expect("dedicated execution");
+                assert_eq!(result.value, reference.value);
+                assert_eq!(
+                    result.instructions_executed,
+                    reference.instructions_executed
+                );
+                assert_eq!(result.completion_label, reference.completion_label);
+            }
+            assert_eq!(*hook.seen.lock().expect("hook lock"), [pooled, host, host]);
+            let mut config = InterpreterConfig::quickjs_defaults();
+            config.instruction_budget = 1;
+            let limited = QuickJsLane::with_config(config);
+            assert!(matches!(
+                limited.execute_with_hook(&module, "limited", None),
+                Err(InterpreterError::BudgetExhausted { .. })
+            ));
+        })
+        .expect("dedicated thread")
+        .join()
+        .expect("dedicated completion");
     }
 
     #[test]

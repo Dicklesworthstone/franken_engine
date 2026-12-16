@@ -4537,6 +4537,93 @@ fn merge_logical_lines_with(text: &str, initial_hashbang: bool) -> Vec<LogicalLi
 const PARSE_STACK_BYTES_PER_RECURSION_LEVEL: usize = 64 * 1024;
 const PARSE_STACK_BASE_BYTES: usize = 4 * 1024 * 1024;
 
+/// Only threads provisioned by this module can lend their engine reserve.
+/// The caller's budget is separate, including while its frames remain live.
+struct ExecutionStack {
+    origin: usize,
+    host_bytes: usize,
+    engine_bytes: usize,
+}
+
+thread_local! {
+    static EXECUTION_STACK: std::cell::RefCell<Option<ExecutionStack>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+// Retire the reserve before thread-local destructors run, on both ordinary
+// return and unwind. Keep the origin marker live throughout the host call.
+struct ExecutionStackRegistration<'a> {
+    _origin: &'a u8,
+}
+
+impl Drop for ExecutionStackRegistration<'_> {
+    fn drop(&mut self) {
+        EXECUTION_STACK.set(None);
+    }
+}
+
+pub(crate) fn spawn_with_stack_reserve<T, F>(
+    name: &str,
+    host_bytes: usize,
+    engine_bytes: usize,
+    run: F,
+) -> std::io::Result<std::thread::JoinHandle<T>>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let total = host_bytes.checked_add(engine_bytes).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "execution stack overflow")
+    })?;
+    // Keep ownership across a failed spawn so an address-space limit on the
+    // combined reservation cannot prevent the original host-only launch.
+    let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(Box::new(run))));
+    let launch = |bytes: usize, reserve: bool| {
+        let slot = std::sync::Arc::clone(&slot);
+        std::thread::Builder::new()
+            .name(name.to_owned())
+            .stack_size(bytes)
+            .spawn(move || {
+                let run = slot
+                    .lock()
+                    .expect("execution thread slot is never poisoned")
+                    .take()
+                    .expect("execution thread runs once");
+                if !reserve {
+                    return run();
+                }
+                let origin = 0_u8;
+                let _registration = ExecutionStackRegistration { _origin: &origin };
+                EXECUTION_STACK.set(Some(ExecutionStack {
+                    origin: std::ptr::from_ref(&origin).addr(),
+                    host_bytes,
+                    engine_bytes,
+                }));
+                run()
+            })
+    };
+    launch(total, true).or_else(|_| launch(host_bytes, false))
+}
+
+/// Hold an exclusive borrow across the entire stage. Recursive entry (for
+/// example a guest-triggered parse), oversized requests and ordinary threads
+/// retain their separately provisioned stacks. Unwinding releases the borrow.
+pub(crate) fn with_execution_stack<R>(required: usize, run: impl FnOnce(bool) -> R) -> R {
+    EXECUTION_STACK.with(|stack| {
+        let Ok(reserve) = stack.try_borrow_mut() else {
+            return run(false);
+        };
+        // A host that has already used up its own allowance cannot borrow,
+        // even for the first stage. Compare in either stack direction.
+        let here = 0_u8;
+        let available = reserve.as_ref().is_some_and(|budget| {
+            required <= budget.engine_bytes
+                && budget.origin.abs_diff(std::ptr::from_ref(&here).addr()) <= budget.host_bytes
+        });
+        run(available)
+    })
+}
+
 /// Run `run` on a scoped thread whose stack is provisioned from the recursion
 /// budget, falling back to the caller stack if the thread cannot be spawned
 /// (mirrors franken-core; bd-rucba).
@@ -4555,6 +4642,20 @@ where
 /// back to the caller stack if the thread cannot be spawned (bd-rucba). Shared
 /// by the parser and the IR0 lowering, which both recurse over the syntax tree.
 pub(crate) fn run_with_provisioned_stack<T, F>(thread_name: &str, stack_bytes: usize, run: F) -> T
+where
+    T: Send,
+    F: FnOnce() -> T + Send,
+{
+    with_execution_stack(stack_bytes, |available| {
+        if available {
+            run()
+        } else {
+            spawn_on_provisioned_stack(thread_name, stack_bytes, run)
+        }
+    })
+}
+
+fn spawn_on_provisioned_stack<T, F>(thread_name: &str, stack_bytes: usize, run: F) -> T
 where
     T: Send,
     F: FnOnce() -> T + Send,

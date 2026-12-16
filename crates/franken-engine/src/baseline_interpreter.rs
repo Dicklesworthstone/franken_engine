@@ -20777,6 +20777,7 @@ const _: () = assert!(std::mem::size_of::<HeapObject>() <= 176);
 use lane_router::*;
 pub use lane_router::{
     ExecutionEngine, LaneChoice, LaneReason, LaneRouter, QuickJsLane, RoutedResult, V8Lane,
+    spawn_execution_thread,
 };
 
 #[doc(hidden)]

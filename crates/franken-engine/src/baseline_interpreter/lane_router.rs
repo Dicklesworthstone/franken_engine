@@ -2109,6 +2109,27 @@ pub(super) fn interpreter_execution_stack_bytes(
 
 pub(super) const MAX_IDLE_BASELINE_WORKERS: usize = 8;
 
+/// Start a host thread with extra stack space for one engine stage at a time.
+///
+/// The reserve covers the largest supported baseline activation, including
+/// its native recursion limit. Sequential parsing, lowering and execution
+/// can reuse it without transferring their inputs to another thread. Larger
+/// or nested stages still provision their own stacks. If the combined stack
+/// cannot be allocated, retry with just the requested host stack.
+pub fn spawn_execution_thread<T, F>(
+    name: &str,
+    host_stack_bytes: usize,
+    run: F,
+) -> std::io::Result<std::thread::JoinHandle<T>>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let reserve = interpreter_execution_stack_bytes(MAX_NATIVE_RUN_LOOP_DEPTH)
+        .map_err(std::io::Error::other)?;
+    crate::parser::spawn_with_stack_reserve(name, host_stack_bytes, reserve, run)
+}
+
 pub(super) type BaselineWorkerOutcome =
     std::thread::Result<Result<ExecutionResult, InterpreterError>>;
 pub(super) type BaselineWorkerTask =
@@ -2194,13 +2215,10 @@ pub(super) fn execute_lane_with_provisioned_stack(
 ) -> Result<ExecutionResult, InterpreterError> {
     let stack_bytes =
         interpreter_execution_stack_bytes(config.max_call_depth.min(MAX_NATIVE_RUN_LOOP_DEPTH))?;
-    let worker = PooledBaselineWorker::acquire(stack_bytes)?;
-    let module = module.clone();
-    let trace_id = trace_id.to_owned();
-    let compact_tier1 = compact_tier1.cloned();
-    let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel::<BaselineWorkerOutcome>(1);
-    let task: BaselineWorkerTask = Box::new(move || {
-        let mut core = InterpreterCore::new(config, &trace_id);
+    let execute = move |module: &Ir3Module,
+                        trace_id: &str,
+                        compact_tier1: Option<&CompactTier1Program>| {
+        let mut core = InterpreterCore::new(config, trace_id);
         core.module_resolver = module_resolver;
         if let Some(hook) = hook {
             core.set_hook(hook);
@@ -2240,17 +2258,17 @@ pub(super) fn execute_lane_with_provisioned_stack(
         }
         let execution = if let Some(setup) = diagnostics.and_then(|obs| obs.setup.as_ref()) {
             core.execute_ephemeral_with_test262_setup(
-                &module,
-                compact_tier1.as_ref(),
+                module,
+                compact_tier1,
                 &setup.scripts,
                 |index| {
                     let _ = setup.failed.set(index);
                 },
             )
         } else {
-            match compact_tier1.as_ref() {
-                Some(program) => core.execute_ephemeral_with_compact_tier1(&module, program),
-                None => core.execute_ephemeral(&module),
+            match compact_tier1 {
+                Some(program) => core.execute_ephemeral_with_compact_tier1(module, program),
+                None => core.execute_ephemeral(module),
             }
         };
         // Publish before any success/error handoff drops this ephemeral core.
@@ -2334,24 +2352,38 @@ pub(super) fn execute_lane_with_provisioned_stack(
             }
         }
         outcome
-    });
+    };
 
-    worker
-        .task_tx
-        .send((task, reply_tx))
-        .map_err(|error| InterpreterError::InternalError {
-            details: format!("pooled baseline execution worker disconnected on dispatch: {error}"),
-        })?;
-    let outcome = reply_rx
-        .recv()
-        .map_err(|error| InterpreterError::InternalError {
-            details: format!("pooled baseline execution worker disconnected mid-run: {error}"),
-        })?;
-    worker.release();
-    match outcome {
-        Ok(result) => result,
-        Err(payload) => std::panic::resume_unwind(payload),
-    }
+    crate::parser::with_execution_stack(stack_bytes, |available| {
+        if available {
+            return execute(module, trace_id, compact_tier1);
+        }
+        let worker = PooledBaselineWorker::acquire(stack_bytes)?;
+        let module = module.clone();
+        let trace_id = trace_id.to_owned();
+        let compact_tier1 = compact_tier1.cloned();
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel::<BaselineWorkerOutcome>(1);
+        let task: BaselineWorkerTask =
+            Box::new(move || execute(&module, &trace_id, compact_tier1.as_ref()));
+        worker
+            .task_tx
+            .send((task, reply_tx))
+            .map_err(|error| InterpreterError::InternalError {
+                details: format!(
+                    "pooled baseline execution worker disconnected on dispatch: {error}"
+                ),
+            })?;
+        let outcome = reply_rx
+            .recv()
+            .map_err(|error| InterpreterError::InternalError {
+                details: format!("pooled baseline execution worker disconnected mid-run: {error}"),
+            })?;
+        worker.release();
+        match outcome {
+            Ok(result) => result,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    })
 }
 
 impl V8Lane {

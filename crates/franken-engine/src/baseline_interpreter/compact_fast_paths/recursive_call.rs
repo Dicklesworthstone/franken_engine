@@ -1,6 +1,7 @@
-//! Bounded reuse inside a single integer self-call. The only external read is
-//! a warmed own global data property containing this very closure. No writes
-//! escape until all paths, limits, and the final stack windows have been proved.
+//! Bounded reuse inside a single integer self-call. Callees must be this
+//! very closure, reached through a public captured cell or one warmed own
+//! global property. No writes escape until all paths, limits, and the final
+//! stack windows have been proved.
 use crate::checkpoint::CheckpointGuard;
 use crate::deterministic_replay::{DeterministicEventWitness, WitnessMode};
 
@@ -35,7 +36,7 @@ pub(super) fn candidate(ops: &[FastOp]) -> bool {
     for op in ops {
         match op.opcode {
             Op::Call if op.payload == 1 => calls += 1,
-            Op::LoadName => loads = true,
+            Op::LoadName | Op::LoadScoped => loads = true,
             Op::PutName | Op::StoreScoped | Op::CallMethod | Op::Construct => return false,
             _ => {}
         }
@@ -180,6 +181,9 @@ impl Plan<'_> {
                     row.reads += 1;
                     Slot::Callee
                 }
+                // A captured cell is a single instruction and no property
+                // event. The exact live binding is checked before evaluation.
+                Op::LoadScoped => Slot::Callee,
                 Op::LoadInt => {
                     let n = op.payload as i64;
                     if !(MIN_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(&n) {
@@ -264,7 +268,8 @@ pub(super) fn attempt(
     {
         return None;
     }
-    let function = core.closures.get(call.closure as usize)?.function_index;
+    let active = core.closures.get(call.closure as usize)?;
+    let function = active.function_index;
     let meta = program.fast_call_fn(function)?;
     let width = usize::from(meta.frame_size);
     let max_regs = core.config.max_registers as usize;
@@ -282,23 +287,53 @@ pub(super) fn attempt(
         .get(function as usize + 1)
         .map_or(code.len(), |f| f.entry as usize);
     let ops = code.get(entry..end)?;
-    // Guard every name site, even on untaken branches. All sites must
-    // denote the same property so a row needs only an observation count.
-    let gid = core.name_resolving_global_object()?;
-    let (shape, object) = core.heap.value.get_with_shape(gid.0 as usize)?;
-    let shape_meta = core.shape_table.meta(shape)?;
-    if shape == SHAPE_ID_UNVERIFIED || shape_meta.is_array || shape_meta.is_builtin_prototype {
-        return None;
+    // Guard every site, including untaken branches. A value may have
+    // changed without a structural change to the captured environment.
+    // Resolve against the active closure, as in populate_scoped_cell_ic.
+    // No instruction accepted by Plan can write a cell or enter guest code
+    // other than the verified self-call.
+    let mut scoped = false;
+    for op in ops.iter().filter(|op| op.opcode == Op::LoadScoped) {
+        let name = module.constant_pool.get(op.payload as usize)?.as_str()?;
+        let binding = active
+            .captured_env
+            .iter()
+            .rev()
+            .find_map(|frame| frame.get(name))?;
+        let state = binding.state.try_borrow().ok()?;
+        if !state.initialized
+            || !matches!(state.label, crate::ifc_artifacts::Label::Public)
+            || state.value != Value::Closure(call.closure)
+        {
+            return None;
+        }
+        scoped = true;
     }
     let mode = core.config.witness_mode;
     let stamp = core.scope_chain.structural_stamp();
     let mut binding = None;
+    let mut global = None;
     let mut words = [0; 32];
     let mut len = 0;
     for (offset, op) in ops.iter().enumerate() {
         if op.opcode != Op::LoadName {
             continue;
         }
+        // Lexical-only recursion doesn't depend on a global object. All
+        // property reads, when present, must still name one and the same slot.
+        let (gid, shape, object, shape_meta) = if let Some(guarded) = global {
+            guarded
+        } else {
+            let gid = core.name_resolving_global_object()?;
+            let (shape, object) = core.heap.value.get_with_shape(gid.0 as usize)?;
+            let meta = core.shape_table.meta(shape)?;
+            if shape == SHAPE_ID_UNVERIFIED || meta.is_array || meta.is_builtin_prototype {
+                return None;
+            }
+            let guarded = (gid, shape, object, meta);
+            global = Some(guarded);
+            guarded
+        };
         let IpIcSlot::GlobalName {
             global_id,
             global_shape_id,
@@ -334,7 +369,9 @@ pub(super) fn attempt(
             binding = Some(name);
         }
     }
-    binding?;
+    if binding.is_none() && !scoped {
+        return None;
+    }
 
     let mut plan = Plan {
         ops,

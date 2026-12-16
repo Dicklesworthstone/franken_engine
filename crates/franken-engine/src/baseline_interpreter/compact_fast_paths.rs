@@ -13560,6 +13560,15 @@ mod tests {
 
     #[test]
     fn recursive_call_reuse_keeps_tagged_subtrees_at_exact_return_boundaries() {
+        assert_tagged_subtrees_with_goal(ParseGoal::Script);
+    }
+
+    #[test]
+    fn recursive_call_reuse_resolves_the_lexical_cell_at_every_return_boundary() {
+        assert_tagged_subtrees_with_goal(ParseGoal::Module);
+    }
+
+    fn assert_tagged_subtrees_with_goal(goal: ParseGoal) {
         use super::{WitnessMode, recursive_call::REUSED_TAGGED};
         // A single call, no enclosing loop. The result and many of the
         // intermediate integers need more than a signed 32-bit slot.
@@ -13567,7 +13576,7 @@ mod tests {
             if(n<2) return 4000000000;
             return paths(n-1) + paths(n-2);
         } paths(16);";
-        let module = lower_script(SRC);
+        let module = lower_with_goal(SRC, goal);
         let program = CompactTier1Program::compile(&module).unwrap();
         let answer = 1_597 * 4_000_000_000_i64;
         for mode in [
@@ -13620,7 +13629,44 @@ mod tests {
                 assert!(fast.heap.value == scalar.heap.value);
             }
         }
-        assert_leaf_accounting(SRC, 2 * 1_597 - 1, answer);
+        assert_leaf_accounting_with_goal(SRC, 2 * 1_597 - 1, answer, goal);
+    }
+
+    #[test]
+    fn recursive_call_reuse_rechecks_the_second_capture_after_reassignment() {
+        use super::recursive_call::REUSED_CALLS;
+        // The first recursive site still calls the original closure. The
+        // second cell is rebound in place, without changing its environment.
+        for (replacement, expected, reused) in [
+            ("", 55, true),
+            ("next=function(n){return n+1;};", 46, false),
+        ] {
+            let source = format!(
+                "function paths(n){{if(n<2)return n;return paths(n-1)+next(n-2);}}
+                 var next=paths;{replacement}paths(10);"
+            );
+            let module = lower_with_goal(&source, ParseGoal::Module);
+            let program = CompactTier1Program::compile(&module).unwrap();
+            let run = |plan| {
+                let mut config = InterpreterConfig::quickjs_defaults();
+                config.granted_capabilities = test_capabilities();
+                config.instruction_budget = 100_000;
+                let mut core = InterpreterCore::new(config, "scoped-self-call");
+                core.jit_hot_threshold = 7;
+                let result = core
+                    .execute_with_trace_handoff(&module, plan, TraceHandoff::RetainInCore)
+                    .unwrap();
+                assert_eq!(result.value, Value::Int(expected));
+                core
+            };
+            let slow = run(None);
+            REUSED_CALLS.set(0);
+            let fast = run(Some(&program));
+            assert_eq!(REUSED_CALLS.get() != 0, reused, "{source}");
+            assert_call_state(&fast, &slow);
+            assert_eq!(fast.jit_function_call_counts, slow.jit_function_call_counts);
+            assert_eq!(fast.events, slow.events);
+        }
     }
 
     #[test]
@@ -13708,7 +13754,16 @@ mod tests {
     }
 
     fn assert_leaf_accounting(source: &str, calls: u64, reference_sum: i64) {
-        let module = lower_script(source);
+        assert_leaf_accounting_with_goal(source, calls, reference_sum, ParseGoal::Script);
+    }
+
+    fn assert_leaf_accounting_with_goal(
+        source: &str,
+        calls: u64,
+        reference_sum: i64,
+        goal: ParseGoal,
+    ) {
+        let module = lower_with_goal(source, goal);
         let program = CompactTier1Program::compile(&module).unwrap();
         for budget in [
             250, 251, 252, 253, 254, 255, 256, 257, 258, 259, 260, 261, 262, 263, 264, 265, 266,

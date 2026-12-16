@@ -22,15 +22,18 @@ use super::Ir0Module;
 use super::{InterpreterCore, Ir3Module, Label, LoweringContext, NativeBuiltinModule};
 use crate::ast::FunctionSourceText;
 use crate::hash_tiers::ContentHash;
-use crate::ir_contract::{Ir3Instruction, Ir3InstructionLocation, IrSchemaVersion, RegRange};
+use crate::ir_contract::{
+    CapabilityTag, Ir3FunctionDesc, Ir3Instruction, Ir3InstructionLocation, IrSchemaVersion,
+    RegRange,
+};
 use crate::js_string::JsString;
 
 const MAX_ENTRIES: usize = 32;
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_PERSISTED_FILE_BYTES: u64 = 32 * 1024 * 1024;
-const PERSISTENT_FRAME_MAGIC: &[u8; 12] = b"FRKNCIR3\x02\x00\x00\x00";
+const PERSISTENT_FRAME_MAGIC: &[u8; 12] = b"FRKNCIR3\x03\x00\x00\x00";
 const PERSISTENT_HEADER_LEN: usize = 12 + 32 + 32 + 8;
-const PERSISTENT_CACHE_SCHEMA_VERSION: &str = "franken-engine.native-ir3-cache.v2";
+const PERSISTENT_CACHE_SCHEMA_VERSION: &str = "franken-engine.native-ir3-cache.v3";
 
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -153,15 +156,14 @@ pub(super) struct CompiledNativeProgram {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PersistedNativeProgramPayload {
+struct PersistedNativeProgramPayload<U = Vec<Ir3Instruction>> {
     module: Ir3Module,
+    uncommon: U,
     instruction_count: u32,
-    source_owners: Vec<String>,
     source_ranges: Vec<[u32; 4]>,
     // The logical charge includes unused Vec capacity as well as payloads.
     capacities: [u32; 5],
     retained_bytes: u64,
-    instruction_locations: Vec<[u32; 4]>,
     flow_ceiling: Label,
     static_bounded_ceiling: Option<Label>,
     cjs_scan_summary: CjsExportScanSummary,
@@ -192,7 +194,7 @@ macro_rules! integer_operands {
     )+};
 }
 
-integer_operands!(u8, u32, i64, u64);
+integer_operands!(u8, u16, u32, i64, u64);
 
 impl CacheOperand for bool {
     fn append(self, bytes: &mut Vec<u8>) {
@@ -204,6 +206,23 @@ impl CacheOperand for bool {
             0 => Some(false),
             1 => Some(true),
             _ => None,
+        }
+    }
+}
+
+impl CacheOperand for Option<u32> {
+    fn append(self, bytes: &mut Vec<u8>) {
+        self.is_some().append(bytes);
+        if let Some(value) = self {
+            value.append(bytes);
+        }
+    }
+
+    fn read_from(bytes: &mut &[u8]) -> Option<Self> {
+        if bool::read_from(bytes)? {
+            Some(Some(u32::read_from(bytes)?))
+        } else {
+            Some(None)
         }
     }
 }
@@ -226,16 +245,23 @@ impl CacheOperand for RegRange {
 // compile-time discriminant is part of the frame. Renumbering needs a new key.
 macro_rules! fixed_instructions {
     ($($tag:literal => $kind:ident { $($field:ident),* }),+ $(,)?) => {
-        fn append_instruction(bytes: &mut Vec<u8>, op: &Ir3Instruction) -> bool {
+        fn append_instruction(bytes: &mut Vec<u8>, op: &Ir3Instruction) -> Option<bool> {
             match op {
                 $(Ir3Instruction::$kind { $($field),* } => {
                     bytes.push($tag);
                     $($field.append(bytes);)*
-                    true
+                    Some(true)
                 },)+
+                Ir3Instruction::HostCall { capability, args, dst } => {
+                    bytes.push(63);
+                    append_text(bytes, &capability.0)?;
+                    args.append(bytes);
+                    dst.append(bytes);
+                    Some(true)
+                }
                 _ => {
                     bytes.push(0);
-                    false
+                    Some(false)
                 }
             }
         }
@@ -246,6 +272,11 @@ macro_rules! fixed_instructions {
         ) -> Option<Ir3Instruction> {
             match u8::read_from(bytes)? {
                 0 => other.next(),
+                63 => Some(Ir3Instruction::HostCall {
+                    capability: CapabilityTag(read_text(bytes)?.to_owned()),
+                    args: RegRange::read_from(bytes)?,
+                    dst: u32::read_from(bytes)?,
+                }),
                 $($tag => Some(Ir3Instruction::$kind {
                     $($field: CacheOperand::read_from(bytes)?),*
                 }),)+
@@ -306,6 +337,18 @@ fixed_instructions! {
     48 => JumpIfNullish { cond, target },
     49 => PushCapture { name_pool_index },
     50 => CreateArrowClosure { dst, function_index, capture_count },
+    51 => BeginTry { catch_target, finally_target },
+    52 => Inc { dst, src },
+    53 => Dec { dst, src },
+    54 => Construct { callee, args, dst },
+    55 => EnterCatch { dst },
+    56 => SpreadIntoObject { target, source },
+    57 => UnaryNeg { dst, src },
+    58 => AwaitValue { promise_reg },
+    59 => EnterFinally {},
+    60 => EndFinally {},
+    61 => DefineMethod { obj, key, func },
+    62 => Eq { dst, lhs, rhs },
 }
 
 struct Entry {
@@ -399,7 +442,7 @@ fn resolve_persistent_cache_dir() -> Option<PathBuf> {
         return Some(
             PathBuf::from(xdg)
                 .join("franken_engine")
-                .join("native_ir3_v2"),
+                .join("native_ir3_v3"),
         );
     }
     let home = std::env::var_os("HOME")?;
@@ -410,7 +453,7 @@ fn resolve_persistent_cache_dir() -> Option<PathBuf> {
         PathBuf::from(home)
             .join(".cache")
             .join("franken_engine")
-            .join("native_ir3_v2"),
+            .join("native_ir3_v3"),
     )
 }
 
@@ -418,6 +461,31 @@ fn cache_entry_path(dir: &Path, key_hash: &ContentHash) -> PathBuf {
     dir.join(format!("{}.frkncir3", key_hash.to_hex()))
 }
 
+fn append_len(bytes: &mut Vec<u8>, len: usize) -> Option<()> {
+    u32::try_from(len).ok()?.append(bytes);
+    Some(())
+}
+
+fn append_text(bytes: &mut Vec<u8>, text: &str) -> Option<()> {
+    append_len(bytes, text.len())?;
+    bytes.extend_from_slice(text.as_bytes());
+    Some(())
+}
+
+fn read_len(bytes: &mut &[u8]) -> Option<usize> {
+    usize::try_from(u32::read_from(bytes)?).ok()
+}
+
+fn read_text<'a>(bytes: &mut &'a [u8]) -> Option<&'a str> {
+    let length = read_len(bytes)?;
+    let (text, rest) = bytes.split_at_checked(length)?;
+    *bytes = rest;
+    std::str::from_utf8(text).ok()
+}
+
+// v3 packs the instructions, constant pool, function descriptors, shared
+// source owners and locations into one length-delimited section. Keep the
+// remaining module metadata and the escape for uncommon opcodes in serde.
 fn encode_payload(program: &CompiledNativeProgram) -> Option<Vec<u8>> {
     let original = &program.module;
     let retained_bytes = InterpreterCore::retained_module_program_bytes(original, "");
@@ -436,24 +504,59 @@ fn encode_payload(program: &CompiledNativeProgram) -> Option<Vec<u8>> {
             .try_into()
             .ok()?,
     ];
-    let mut payload = vec![0; 4];
-    let mut module = (**original).clone();
-    module
+    // Typical fixed opcodes have two or three 32-bit operands. Size the first
+    // allocation from the actual program, without copying its entire IR.
+    let instruction_hint = original
         .instructions
-        .retain(|op| !append_instruction(&mut payload, op));
-    let stream_len = u32::try_from(payload.len() - 4).ok()?;
-    payload[..4].copy_from_slice(&stream_len.to_le_bytes());
+        .len()
+        .checked_mul(10)?
+        .checked_add(4)?;
+    let mut payload = Vec::with_capacity(instruction_hint);
+    0_u32.append(&mut payload);
+    let mut uncommon = Vec::new();
+    for op in &original.instructions {
+        if !append_instruction(&mut payload, op)? {
+            uncommon.push(op);
+        }
+    }
+
+    append_len(&mut payload, original.constant_pool.len())?;
+    for constant in &original.constant_pool {
+        // A lossy UTF-8 projection would change a lone surrogate into U+FFFD.
+        if let Some(text) = constant.as_str() {
+            true.append(&mut payload);
+            append_text(&mut payload, text)?;
+        } else {
+            false.append(&mut payload);
+            append_len(&mut payload, constant.utf16_len())?;
+            for unit in constant.encode_utf16() {
+                unit.append(&mut payload);
+            }
+        }
+    }
+    append_len(&mut payload, original.function_table.len())?;
+    for function in &original.function_table {
+        function.entry.append(&mut payload);
+        function.arity.append(&mut payload);
+        function.frame_size.append(&mut payload);
+        function.name.is_some().append(&mut payload);
+        if let Some(name) = &function.name {
+            append_text(&mut payload, name)?;
+        }
+        function.is_generator.append(&mut payload);
+        function.rest_param_index.append(&mut payload);
+    }
 
     // Number owners by first occurrence in function-index order. The pointer
     // serves only as an identity check while the original Arcs are live. Two
     // different allocations with equal text must still be charged separately.
     let mut owners = BTreeMap::new();
     let mut source_owners = Vec::new();
-    let mut source_ranges = Vec::with_capacity(module.function_sources.len());
-    for (&index, source) in &module.function_sources {
+    let mut source_ranges = Vec::with_capacity(original.function_sources.len());
+    for (&index, source) in &original.function_sources {
         let (owner, range) = source.backing_range();
         let owner_id = *owners.entry(owner.as_ptr()).or_insert_with(|| {
-            source_owners.push(owner.to_owned());
+            source_owners.push(owner);
             source_owners.len() - 1
         });
         source_ranges.push([
@@ -463,27 +566,49 @@ fn encode_payload(program: &CompiledNativeProgram) -> Option<Vec<u8>> {
             range.end.try_into().ok()?,
         ]);
     }
-    module.function_sources.clear();
-    let instruction_locations = module
+    let mut remaining = original
         .instruction_locations
-        .drain(..)
-        .map(|loc| {
-            [
-                loc.instruction_start,
-                loc.instruction_end,
-                loc.line,
-                loc.column,
-            ]
-        })
-        .collect();
+        .len()
+        .checked_mul(16)?
+        .checked_add(8)?;
+    for owner in &source_owners {
+        remaining = remaining.checked_add(4)?.checked_add(owner.len())?;
+    }
+    if u64::try_from(payload.len().checked_add(remaining)?).ok()? > MAX_PERSISTED_FILE_BYTES {
+        return None;
+    }
+    payload.try_reserve(remaining).ok()?;
+    append_len(&mut payload, source_owners.len())?;
+    for owner in source_owners {
+        append_text(&mut payload, owner)?;
+    }
+    append_len(&mut payload, original.instruction_locations.len())?;
+    for location in &original.instruction_locations {
+        location.instruction_start.append(&mut payload);
+        location.instruction_end.append(&mut payload);
+        location.line.append(&mut payload);
+        location.column.append(&mut payload);
+    }
+    let stream_len = u32::try_from(payload.len() - 4).ok()?;
+    payload[..4].copy_from_slice(&stream_len.to_le_bytes());
     let metadata = PersistedNativeProgramPayload {
-        module,
+        module: Ir3Module {
+            header: original.header.clone(),
+            instructions: Vec::new(),
+            constant_pool: Vec::new(),
+            function_table: Vec::new(),
+            required_capabilities: original.required_capabilities.clone(),
+            specialization: original.specialization.clone(),
+            function_lengths: original.function_lengths.clone(),
+            function_sources: BTreeMap::new(),
+            sloppy_functions: original.sloppy_functions.clone(),
+            instruction_locations: Vec::new(),
+        },
+        uncommon,
         instruction_count: original.instructions.len().try_into().ok()?,
-        source_owners,
         source_ranges,
         capacities,
         retained_bytes,
-        instruction_locations,
         flow_ceiling: program.flow_ceiling.clone(),
         static_bounded_ceiling: program.static_bounded_ceiling.clone(),
         cjs_scan_summary: program.cjs_scan_summary.clone(),
@@ -506,24 +631,121 @@ fn restore_capacity<T>(items: &mut Vec<T>, target: u32, available: &mut u64) -> 
     (items.capacity() == target).then_some(())
 }
 
+fn read_constant(bytes: &mut &[u8]) -> Option<JsString> {
+    if bool::read_from(bytes)? {
+        return Some(JsString::from(read_text(bytes)?));
+    }
+    let len = read_len(bytes)?;
+    let (encoded, rest) = bytes.split_at_checked(len.checked_mul(2)?)?;
+    *bytes = rest;
+    let units: Vec<_> = encoded
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .copied()
+        .map(u16::from_le_bytes)
+        .collect();
+    let value = JsString::from_code_units(&units);
+    // Well-formed strings have exactly one representation, the UTF-8 tag.
+    (!value.is_well_formed()).then_some(value)
+}
+
+fn read_function(bytes: &mut &[u8]) -> Option<Ir3FunctionDesc> {
+    Some(Ir3FunctionDesc {
+        entry: u32::read_from(bytes)?,
+        arity: u32::read_from(bytes)?,
+        frame_size: u32::read_from(bytes)?,
+        name: if bool::read_from(bytes)? {
+            Some(read_text(bytes)?.to_owned())
+        } else {
+            None
+        },
+        is_generator: bool::read_from(bytes)?,
+        rest_param_index: CacheOperand::read_from(bytes)?,
+    })
+}
+
+fn restore_sources(module: &mut Ir3Module, bytes: &mut &[u8], ranges: Vec<[u32; 4]>) -> Option<()> {
+    let count = read_len(bytes)?;
+    if count > ranges.len() || count > bytes.len() / 4 {
+        return None;
+    }
+    let mut owners: Vec<Arc<str>> = Vec::new();
+    owners.try_reserve_exact(count).ok()?;
+    for _ in 0..count {
+        owners.push(Arc::from(read_text(bytes)?));
+    }
+    let mut next_owner = 0;
+    let mut previous = None;
+    for [index, owner, start, end] in ranges {
+        let owner = usize::try_from(owner).ok()?;
+        if owner > next_owner || previous.is_some_and(|last| index <= last) {
+            return None;
+        }
+        let source = FunctionSourceText::new(
+            owners.get(owner)?.clone(),
+            usize::try_from(start).ok()?,
+            usize::try_from(end).ok()?,
+        )?;
+        module.function_sources.insert(index, source);
+        previous = Some(index);
+        next_owner += usize::from(owner == next_owner);
+    }
+    (next_owner == count).then_some(())
+}
+
+fn restore_locations(module: &mut Ir3Module, bytes: &mut &[u8]) -> Option<()> {
+    let count = read_len(bytes)?;
+    if count > module.instructions.len() || count.checked_mul(16)? != bytes.len() {
+        return None;
+    }
+    module.instruction_locations.try_reserve_exact(count).ok()?;
+    let mut previous_end = 0;
+    for _ in 0..count {
+        let instruction_start = u32::read_from(bytes)?;
+        let instruction_end = u32::read_from(bytes)?;
+        let line = u32::read_from(bytes)?;
+        let column = u32::read_from(bytes)?;
+        if instruction_start < previous_end
+            || instruction_start >= instruction_end
+            || usize::try_from(instruction_end).ok()? > module.instructions.len()
+            || line == 0
+            || column == 0
+        {
+            return None;
+        }
+        module.instruction_locations.push(Ir3InstructionLocation {
+            instruction_start,
+            instruction_end,
+            line,
+            column,
+        });
+        previous_end = instruction_end;
+    }
+    Some(())
+}
+
 fn decode_payload(mut payload: &[u8]) -> Option<CompiledNativeProgram> {
-    let stream_len = usize::try_from(u32::read_from(&mut payload)?).ok()?;
+    let stream_len = read_len(&mut payload)?;
     let (mut stream, metadata) = payload.split_at_checked(stream_len)?;
     let persisted: PersistedNativeProgramPayload = serde_json::from_slice(metadata).ok()?;
     let mut module = persisted.module;
     let count = usize::try_from(persisted.instruction_count).ok()?;
     if module.header.schema_version != IrSchemaVersion::CURRENT
+        || !module.instructions.is_empty()
         || !module.function_sources.is_empty()
+        || !module.constant_pool.is_empty()
+        || !module.function_table.is_empty()
         || persisted.retained_bytes > MAX_BYTES
         || persisted.instruction_count > persisted.capacities[0]
         || count > stream.len()
-        || module.instructions.len() > count
+        || persisted.uncommon.len() > count
     {
         return None;
     }
     let [ops, strings, functions, caps, proofs] = persisted.capacities;
     let mut available = persisted.retained_bytes;
-    let mut other = std::mem::take(&mut module.instructions).into_iter();
+    let mut other = persisted.uncommon.into_iter();
     restore_capacity(&mut module.instructions, ops, &mut available)?;
     restore_capacity(&mut module.constant_pool, strings, &mut available)?;
     restore_capacity(&mut module.function_table, functions, &mut available)?;
@@ -538,32 +760,25 @@ fn decode_payload(mut payload: &[u8]) -> Option<CompiledNativeProgram> {
             .instructions
             .push(read_instruction(&mut stream, &mut other)?);
     }
-    if !stream.is_empty() || other.next().is_some() {
+    if other.next().is_some() {
         return None;
     }
-    let owners: Vec<Arc<str>> = persisted.source_owners.into_iter().map(Arc::from).collect();
-    for [index, owner, start, end] in persisted.source_ranges {
-        let source = FunctionSourceText::new(
-            owners.get(owner as usize)?.clone(),
-            start as usize,
-            end as usize,
-        )?;
-        if module.function_sources.insert(index, source).is_some() {
-            return None;
-        }
+    let constants = read_len(&mut stream)?;
+    if constants > module.constant_pool.capacity() {
+        return None;
     }
-    module.instruction_locations = persisted
-        .instruction_locations
-        .into_iter()
-        .map(
-            |[instruction_start, instruction_end, line, column]| Ir3InstructionLocation {
-                instruction_start,
-                instruction_end,
-                line,
-                column,
-            },
-        )
-        .collect();
+    for _ in 0..constants {
+        module.constant_pool.push(read_constant(&mut stream)?);
+    }
+    let functions = read_len(&mut stream)?;
+    if functions > module.function_table.capacity() {
+        return None;
+    }
+    for _ in 0..functions {
+        module.function_table.push(read_function(&mut stream)?);
+    }
+    restore_sources(&mut module, &mut stream, persisted.source_ranges)?;
+    restore_locations(&mut module, &mut stream)?;
     if InterpreterCore::retained_module_program_bytes(&module, "") != persisted.retained_bytes {
         return None;
     }
@@ -979,6 +1194,14 @@ mod tests {
                 finally_target: Some(12),
             },
             Ir3Instruction::JumpIfNot { cond: 9, target: 8 },
+            Ir3Instruction::HostCall {
+                capability: CapabilityTag("builtin:π\0call".into()),
+                args: RegRange {
+                    start: 13,
+                    count: 2,
+                },
+                dst: 6,
+            },
             Ir3Instruction::ReturnUndefined,
         ];
         let payload = encode_payload(&compiled).unwrap();
@@ -999,6 +1222,96 @@ mod tests {
             corrupted[index] = invalid;
             assert!(decode_payload(&corrupted).is_none());
         }
+    }
+
+    #[test]
+    fn packed_tables_keep_exact_code_units_descriptors_and_trace_locations() {
+        let mut compiled = program();
+        let module = Arc::make_mut(&mut compiled.module);
+        module.instructions = vec![
+            Ir3Instruction::BeginTry {
+                catch_target: 2,
+                finally_target: None,
+            },
+            Ir3Instruction::EndTry,
+            Ir3Instruction::Halt,
+        ];
+        let units = [0xd800, 0x61, 0xdc00, 0xd83c, 0xdf40];
+        module.constant_pool = vec![
+            JsString::from(""),
+            JsString::from("a\0π🍀"),
+            JsString::from_code_units(&units),
+            JsString::from("\u{fffd}a\u{fffd}🍀"),
+        ];
+        for (entry, name, rest) in [
+            (0, None, None),
+            (1, Some(""), Some(0)),
+            (2, Some("π"), Some(1)),
+        ] {
+            module.function_table.push(Ir3FunctionDesc {
+                entry,
+                arity: 2,
+                frame_size: 7,
+                name: name.map(str::to_owned),
+                is_generator: entry == 1,
+                rest_param_index: rest,
+            });
+        }
+        module.record_instruction_location(0, 1, 7, 9);
+        module.record_instruction_location(1, 3, 10, 4);
+        let charge = InterpreterCore::retained_module_program_bytes(module, "node:stream");
+        let payload = encode_payload(&compiled).unwrap();
+        // The first four bytes delimit all packed fields. Read the tags and
+        // widths directly so encoder and decoder cannot drift in lockstep.
+        let end = 4 + u32::from_le_bytes(payload[..4].try_into().unwrap()) as usize;
+        assert_eq!(&payload[4..12], &[51, 2, 0, 0, 0, 0, 47, 45]);
+        assert_eq!(&payload[12..21], &[4, 0, 0, 0, 1, 0, 0, 0, 0]);
+        assert_eq!(&payload[21..26], &[1, 8, 0, 0, 0]);
+        assert_eq!(&payload[26..34], "a\0π🍀".as_bytes());
+        assert_eq!(&payload[34..41], &[0, 5, 0, 0, 0, 0, 0xd8]);
+        assert_eq!(
+            u32::from_le_bytes(payload[end - 36..end - 32].try_into().unwrap()),
+            2
+        );
+        let decoded = decode_payload(&payload).unwrap();
+        assert_eq!(compiled.module, decoded.module);
+        assert_eq!(decoded.module.constant_pool[2].code_units_vec(), units);
+        assert_ne!(
+            decoded.module.constant_pool[2],
+            decoded.module.constant_pool[3]
+        );
+        assert_eq!(decoded.module.location_at(0), Some((7, 9)));
+        assert_eq!(decoded.module.location_at(2), Some((10, 4)));
+        assert_eq!(decoded.module.location_at(3), None);
+        assert_eq!(
+            decoded.module.instruction_locations,
+            compiled.module.instruction_locations
+        );
+        assert_eq!(
+            InterpreterCore::retained_module_program_bytes(&decoded.module, "node:stream"),
+            charge
+        );
+        assert_eq!(encode_payload(&decoded).unwrap(), payload);
+
+        for (offset, value) in [
+            (9, 2),        // invalid optional operand
+            (12, 255),     // more constants than slots
+            (16, 2),       // unknown encoding
+            (26, 255),     // invalid UTF-8
+            (35, 255),     // truncated exact code units
+            (end - 36, 3), // wrong location count
+            (end - 28, 0), // empty location range
+            (end - 16, 0), // overlapping ranges
+            (end - 12, 4), // out of bounds
+            (end - 8, 0),  // zero line
+            (end - 4, 0),  // zero column
+        ] {
+            let mut invalid = payload.clone();
+            invalid[offset] = value;
+            assert!(decode_payload(&invalid).is_none(), "offset {offset}");
+        }
+        // A valid scalar cannot be smuggled through the lone-surrogate tag.
+        assert!(read_constant(&mut &[0, 1, 0, 0, 0, 65, 0][..]).is_none());
     }
 
     #[test]
@@ -1053,7 +1366,12 @@ mod tests {
         rejects(|fields| fields.instruction_count = 0);
         rejects(|fields| fields.instruction_count = u32::MAX);
         rejects(|fields| fields.retained_bytes += 1);
+        rejects(|fields| fields.module.instructions.push(Ir3Instruction::Halt));
+        rejects(|fields| fields.uncommon.push(Ir3Instruction::Halt));
+        rejects(|fields| fields.module.constant_pool.push(JsString::from("shadow")));
         rejects(|fields| fields.source_ranges[0][1] = 2);
+        rejects(|fields| fields.source_ranges[0][1] = 1);
+        rejects(|fields| fields.source_ranges.swap(0, 1));
         rejects(|fields| fields.source_ranges[0][2] = 1);
         rejects(|fields| fields.source_ranges[1][0] = 1);
         rejects(|fields| fields.source_ranges[2][3] = u32::MAX);
@@ -1213,6 +1531,20 @@ mod tests {
         let key_hash = key.persistent_key_hash(&exe_fp);
         let entry_path = cache_entry_path(dir.path(), &key_hash);
         let original_bytes = fs::read(&entry_path).expect("read cached entry");
+        assert_eq!(&original_bytes[..12], b"FRKNCIR3\x03\0\0\0");
+        let mut obsolete = original_bytes.clone();
+        obsolete[8] = 2;
+        fs::write(&entry_path, obsolete).unwrap();
+        assert!(load_from_disk_in_dir(dir.path(), &key, &exe_fp).is_none());
+        // Even a matching outer digest cannot make an invalid packed section valid.
+        let mut malformed = original_bytes.clone();
+        malformed[PERSISTENT_HEADER_LEN..PERSISTENT_HEADER_LEN + 4]
+            .copy_from_slice(&u32::MAX.to_le_bytes());
+        let digest = ContentHash::compute(&malformed[PERSISTENT_HEADER_LEN..]);
+        malformed[44..76].copy_from_slice(digest.as_bytes());
+        fs::write(&entry_path, malformed).unwrap();
+        assert!(load_from_disk_in_dir(dir.path(), &key, &exe_fp).is_none());
+
         let mut tampered = original_bytes.clone();
         let last = tampered.len() - 1;
         tampered[last] ^= 0x01;

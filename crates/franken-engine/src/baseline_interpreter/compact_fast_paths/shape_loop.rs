@@ -725,7 +725,13 @@ fn run_chunk_witnessed(
         if let Some((dst, value)) = cond_spec.header_prop {
             regs[usize::from(dst)] = value.read(slots);
             if plan.header_word_len > 0 {
-                fold_witness_words_repeated(witness, &plan.words[..plan.header_word_len], 1, 1);
+                fold_witness_words_repeated(
+                    plan.mode,
+                    witness,
+                    &plan.words[..plan.header_word_len],
+                    1,
+                    1,
+                );
             }
         }
         for (step_idx, &step) in steps.iter().enumerate() {
@@ -757,6 +763,7 @@ fn run_chunk_witnessed(
                     let (start, end) = plan.step_word_ranges[step_idx];
                     if end > start {
                         fold_witness_words_repeated(
+                            plan.mode,
                             witness,
                             &plan.words[usize::from(start)..usize::from(end)],
                             1,
@@ -802,7 +809,13 @@ fn replay_exact(
             if let Some((_, ref mut witness, plan)) = witness_replay
                 && plan.header_word_len > 0
             {
-                fold_witness_words_repeated(witness, &plan.words[..plan.header_word_len], 1, 1);
+                fold_witness_words_repeated(
+                    plan.mode,
+                    witness,
+                    &plan.words[..plan.header_word_len],
+                    1,
+                    1,
+                );
             }
         }
         for (step_idx, &step) in steps.iter().enumerate() {
@@ -830,6 +843,7 @@ fn replay_exact(
                         let (start, end) = plan.step_word_ranges[step_idx];
                         if end > start {
                             fold_witness_words_repeated(
+                                plan.mode,
                                 witness,
                                 &plan.words[usize::from(start)..usize::from(end)],
                                 1,
@@ -1263,7 +1277,13 @@ fn attempt_globals(
             debug_assert_eq!(ok, Some(true), "verified numeric global write-back");
         }
     }
-    fold_witness_words_repeated(&mut witness, &words[..word_len], reads, iterations);
+    fold_witness_words_repeated(
+        limits.witness_mode,
+        &mut witness,
+        &words[..word_len],
+        reads,
+        iterations,
+    );
     AttemptOutcome::Ran(Batch {
         iterations,
         calls: leaf.as_ref().map(|b| (b.function, b.calls)),
@@ -2150,6 +2170,7 @@ pub(super) fn attempt(
         let mut w = det_witness;
         if prop_reads_per_iter > 0 && limits.witness_mode != WitnessMode::BoundaryOnly {
             fold_witness_words_repeated(
+                limits.witness_mode,
                 &mut w,
                 &witness_words[..witness_word_len],
                 prop_reads_per_iter,

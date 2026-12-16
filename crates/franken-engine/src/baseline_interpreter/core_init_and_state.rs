@@ -16597,6 +16597,7 @@ fn global_lookup_witness_matches_the_full_key_encoding_in_order() {
 
     for mode in [
         WitnessMode::CanonicalPropertyResolution,
+        WitnessMode::ComposableV1,
         WitnessMode::CompactDiagnosticTuple,
         WitnessMode::BoundaryOnly,
     ] {
@@ -16624,6 +16625,13 @@ fn global_lookup_witness_matches_the_full_key_encoding_in_order() {
                         let key = RuntimePropertyKey::String(name.into());
                         let payload = property_resolution_found_payload(&key, ObjectId(id), 0);
                         expected.fold(NondeterminismSource::PropertyResolution, &payload);
+                    }
+                    WitnessMode::ComposableV1 => {
+                        let key = RuntimePropertyKey::String(name.into());
+                        let payload = property_resolution_found_payload(&key, ObjectId(id), 0);
+                        expected.fold_composable(|single| {
+                            single.fold(NondeterminismSource::PropertyResolution, &payload)
+                        });
                     }
                     WitnessMode::CompactDiagnosticTuple => expected.fold_compact_tuple(
                         super::shape_ic::COMPACT_TAG_STRING_FOUND,

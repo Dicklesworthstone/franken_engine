@@ -220,6 +220,7 @@ fn mazurkiewicz_witness_modes_preserve_replay_equivalence_and_tier_parity() {
             WitnessMode::CanonicalPropertyResolution,
             WitnessMode::BoundaryOnly,
             WitnessMode::CompactDiagnosticTuple,
+            WitnessMode::ComposableV1,
         ] {
             let mut qjs_cfg = InterpreterConfig::quickjs_defaults();
             qjs_cfg.granted_capabilities = CapabilityProfile::engine_core().capabilities().clone();
@@ -275,10 +276,28 @@ fn mazurkiewicz_witness_modes_preserve_replay_equivalence_and_tier_parity() {
             results.push((mode, qjs_res));
         }
 
-        // Outputs and boundary events `nu` must be identical across all 3 witness modes.
+        // Outputs and boundary events must be identical across witness modes.
         let canon = &results[0].1;
         let boundary = &results[1].1;
         let compact = &results[2].1;
+        let composed = &results[3].1;
+        assert_eq!(canon.value, composed.value);
+        assert_eq!(canon.instructions_executed, composed.instructions_executed);
+        assert_eq!(
+            canon.nondeterminism_trace.events,
+            composed.nondeterminism_trace.events
+        );
+        assert_eq!(
+            canon.nondeterminism_trace.deterministic_witness.event_count,
+            composed
+                .nondeterminism_trace
+                .deterministic_witness
+                .event_count
+        );
+        assert_ne!(
+            canon.nondeterminism_trace.deterministic_witness.digest,
+            composed.nondeterminism_trace.deterministic_witness.digest
+        );
         assert_eq!(canon.value, boundary.value);
         assert_eq!(canon.value, compact.value);
         assert_eq!(
@@ -659,11 +678,12 @@ fn randomized_50_program_ssa_and_witness_equivalence() {
         }
 
         let lowered = lower_script(&src, &format!("fuzz_{idx}.js"));
-        let mut results = Vec::with_capacity(3);
+        let mut results = Vec::with_capacity(4);
         for mode in [
             WitnessMode::CanonicalPropertyResolution,
             WitnessMode::BoundaryOnly,
             WitnessMode::CompactDiagnosticTuple,
+            WitnessMode::ComposableV1,
         ] {
             let mut cfg = InterpreterConfig::quickjs_defaults();
             cfg.granted_capabilities = CapabilityProfile::engine_core().capabilities().clone();
@@ -690,5 +710,6 @@ fn randomized_50_program_ssa_and_witness_equivalence() {
         }
         assert_eq!(results[0], results[1], "fuzz {idx} canonical vs boundary");
         assert_eq!(results[0], results[2], "fuzz {idx} canonical vs diagnostic");
+        assert_eq!(results[0], results[3], "fuzz {idx} canonical vs composable");
     }
 }

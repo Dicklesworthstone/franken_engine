@@ -17066,9 +17066,11 @@ impl InterpreterCore {
                                                     0,
                                                 );
                                         }
-                                        crate::deterministic_replay::WitnessMode::CanonicalPropertyResolution => {
+                                        crate::deterministic_replay::WitnessMode::CanonicalPropertyResolution
+                                        | crate::deterministic_replay::WitnessMode::ComposableV1 => {
                                             // Deterministic decision: fold, don't record (bd-9vouw.18).
-                                            self.nondeterminism_trace.witness_deterministic(
+                                            self.nondeterminism_trace.witness_full_payload(
+                                                self.config.witness_mode,
                                                 NondeterminismSource::ArrayCacheInvalidation,
                                                 format!("cache_hit:{}", cached_len).as_bytes(),
                                             );
@@ -17112,9 +17114,11 @@ impl InterpreterCore {
                                                     0,
                                                 );
                                         }
-                                        crate::deterministic_replay::WitnessMode::CanonicalPropertyResolution => {
+                                        crate::deterministic_replay::WitnessMode::CanonicalPropertyResolution
+                                        | crate::deterministic_replay::WitnessMode::ComposableV1 => {
                                             // Deterministic decision: fold, don't record (bd-9vouw.18).
-                                            self.nondeterminism_trace.witness_deterministic(
+                                            self.nondeterminism_trace.witness_full_payload(
+                                                self.config.witness_mode,
                                                 NondeterminismSource::ArrayCacheInvalidation,
                                                 format!("cache_miss:{}", sparse_len).as_bytes(),
                                             );

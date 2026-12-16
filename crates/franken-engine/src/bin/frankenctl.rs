@@ -3475,7 +3475,7 @@ fn parse_run_command(args: &[String]) -> Result<CommandSpec, String> {
                     frankenengine_engine::deterministic_replay::WitnessMode::parse_cli(&raw)
                         .ok_or_else(|| {
                             format!(
-                                "invalid --witness-mode `{raw}`; expected canonical, boundary-only, or diagnostic-tuple"
+                                "invalid --witness-mode `{raw}`; expected canonical, composable-v1, boundary-only, or diagnostic-tuple"
                             )
                         })?;
             }
@@ -20079,7 +20079,7 @@ fn run_usage() -> String {
         "      [--explain [bundle.json]] [--explain-out <bundle.json>]",
         "      [--emit-trace <trace.json>] [--emit-guardplane-latency <latency.json>]",
         "      [--emit-profile <profile.json>] [--safe-mode]",
-        "      [--witness-mode canonical|boundary-only|diagnostic-tuple] [--diagnostic-witness]",
+        "      [--witness-mode canonical|composable-v1|boundary-only|diagnostic-tuple] [--diagnostic-witness]",
         "      [--clock-epoch <ms|now>] [--cell-close-budget-ms <n>]",
         "      [--emit-evidence-trust <public-trust.json>]",
         "      [--evidence-key-file <private.seed> --evidence-producer-id <id>",

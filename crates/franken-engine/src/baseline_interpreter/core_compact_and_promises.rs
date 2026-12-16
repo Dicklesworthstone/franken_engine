@@ -6899,9 +6899,11 @@ impl InterpreterCore {
                                 depth.min(u16::MAX as u32) as u16,
                             );
                     }
-                    crate::deterministic_replay::WitnessMode::CanonicalPropertyResolution => {
+                    crate::deterministic_replay::WitnessMode::CanonicalPropertyResolution
+                    | crate::deterministic_replay::WitnessMode::ComposableV1 => {
                         // Deterministic decision: fold, don't record (bd-9vouw.18).
-                        self.nondeterminism_trace.witness_deterministic(
+                        self.nondeterminism_trace.witness_full_payload(
+                            self.config.witness_mode,
                             NondeterminismSource::PropertyResolution,
                             format!(
                                 "chain_limit_reached:key={},depth={}",
@@ -7038,8 +7040,10 @@ impl InterpreterCore {
                             depth.min(u16::MAX as u32) as u16,
                         );
                 }
-                crate::deterministic_replay::WitnessMode::CanonicalPropertyResolution => {
-                    self.nondeterminism_trace.witness_deterministic(
+                crate::deterministic_replay::WitnessMode::CanonicalPropertyResolution
+                | crate::deterministic_replay::WitnessMode::ComposableV1 => {
+                    self.nondeterminism_trace.witness_full_payload(
+                        self.config.witness_mode,
                         NondeterminismSource::PropertyResolution,
                         format!(
                             "property_not_found:key={},final_depth={}",
@@ -7183,9 +7187,11 @@ impl InterpreterCore {
                         depth.min(u16::MAX as u32) as u16,
                     );
             }
-            crate::deterministic_replay::WitnessMode::CanonicalPropertyResolution => {
+            crate::deterministic_replay::WitnessMode::CanonicalPropertyResolution
+            | crate::deterministic_replay::WitnessMode::ComposableV1 => {
                 // Deterministic decision: fold, don't record (bd-9vouw.18).
-                self.nondeterminism_trace.witness_deterministic(
+                self.nondeterminism_trace.witness_full_payload(
+                    self.config.witness_mode,
                     NondeterminismSource::PropertyResolution,
                     format!(
                         "property_not_found:key={},final_depth={}",
@@ -7411,7 +7417,8 @@ impl InterpreterCore {
                     );
                 return;
             }
-            crate::deterministic_replay::WitnessMode::CanonicalPropertyResolution => {}
+            crate::deterministic_replay::WitnessMode::CanonicalPropertyResolution
+            | crate::deterministic_replay::WitnessMode::ComposableV1 => {}
         }
         self.capture_property_resolution_payload(|payload| {
             write_property_resolution_found_payload(payload, key, object_id, depth);
@@ -7426,8 +7433,11 @@ impl InterpreterCore {
         // The canonical encoder escapes the reserved property-key prefix.
         // Diagnostic tuples always use the original UTF-8 bytes.
         if key.starts_with("~pk~")
-            && self.config.witness_mode
-                == crate::deterministic_replay::WitnessMode::CanonicalPropertyResolution
+            && matches!(
+                self.config.witness_mode,
+                crate::deterministic_replay::WitnessMode::CanonicalPropertyResolution
+                    | crate::deterministic_replay::WitnessMode::ComposableV1
+            )
         {
             let runtime_key = RuntimePropertyKey::String(JsString::from(key));
             self.capture_property_resolution_found(&runtime_key, object_id, 0);
@@ -7527,7 +7537,8 @@ impl InterpreterCore {
                     );
                 return;
             }
-            crate::deterministic_replay::WitnessMode::CanonicalPropertyResolution => {}
+            crate::deterministic_replay::WitnessMode::CanonicalPropertyResolution
+            | crate::deterministic_replay::WitnessMode::ComposableV1 => {}
         }
         self.capture_property_resolution_payload(|payload| {
             write_index_property_resolution_found_payload(payload, index, object_id, depth);
@@ -7540,8 +7551,11 @@ impl InterpreterCore {
         // free on every found [[Get]].
         let mut payload = std::mem::take(&mut self.property_witness_scratch);
         write_payload(&mut payload);
-        self.nondeterminism_trace
-            .witness_deterministic(NondeterminismSource::PropertyResolution, &payload);
+        self.nondeterminism_trace.witness_full_payload(
+            self.config.witness_mode,
+            NondeterminismSource::PropertyResolution,
+            &payload,
+        );
         if payload.capacity() <= PROPERTY_WITNESS_SCRATCH_MAX_CAPACITY {
             self.property_witness_scratch = payload;
         }
@@ -9289,9 +9303,11 @@ impl InterpreterCore {
                                 depth.min(u16::MAX as u32) as u16,
                             );
                     }
-                    crate::deterministic_replay::WitnessMode::CanonicalPropertyResolution => {
+                    crate::deterministic_replay::WitnessMode::CanonicalPropertyResolution
+                    | crate::deterministic_replay::WitnessMode::ComposableV1 => {
                         // Deterministic decision: fold, don't record (bd-9vouw.18).
-                        self.nondeterminism_trace.witness_deterministic(
+                        self.nondeterminism_trace.witness_full_payload(
+                            self.config.witness_mode,
                             NondeterminismSource::PropertyResolution,
                             format!(
                                 "descriptor_chain_limit_reached:key={},depth={}",
@@ -9337,9 +9353,11 @@ impl InterpreterCore {
                                 depth.min(u16::MAX as u32) as u16,
                             );
                     }
-                    crate::deterministic_replay::WitnessMode::CanonicalPropertyResolution => {
+                    crate::deterministic_replay::WitnessMode::CanonicalPropertyResolution
+                    | crate::deterministic_replay::WitnessMode::ComposableV1 => {
                         // Deterministic decision: fold, don't record (bd-9vouw.18).
-                        self.nondeterminism_trace.witness_deterministic(
+                        self.nondeterminism_trace.witness_full_payload(
+                            self.config.witness_mode,
                             NondeterminismSource::PropertyResolution,
                             format!(
                                 "descriptor_found:key={},object_id={},depth={}",
@@ -9371,9 +9389,11 @@ impl InterpreterCore {
                         depth.min(u16::MAX as u32) as u16,
                     );
             }
-            crate::deterministic_replay::WitnessMode::CanonicalPropertyResolution => {
+            crate::deterministic_replay::WitnessMode::CanonicalPropertyResolution
+            | crate::deterministic_replay::WitnessMode::ComposableV1 => {
                 // Deterministic decision: fold, don't record (bd-9vouw.18).
-                self.nondeterminism_trace.witness_deterministic(
+                self.nondeterminism_trace.witness_full_payload(
+                    self.config.witness_mode,
                     NondeterminismSource::PropertyResolution,
                     format!(
                         "descriptor_not_found:key={},final_depth={}",

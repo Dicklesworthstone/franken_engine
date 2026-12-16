@@ -170,6 +170,9 @@ pub enum WitnessMode {
     /// preserving full backwards compatibility with legacy property transcripts.
     #[default]
     CanonicalPropertyResolution,
+    /// Full canonical event payloads, hashed individually and then combined
+    /// in order. The version is part of the recorded replay configuration.
+    ComposableV1,
     /// Mazurkiewicz minimal sufficient causal-cone witness: captures all
     /// boundary/nondeterministic events `nu` with zero per-property-read string
     /// formatting or witness folding.
@@ -184,6 +187,7 @@ impl WitnessMode {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::CanonicalPropertyResolution => "canonical",
+            Self::ComposableV1 => "composable-v1",
             Self::BoundaryOnly => "boundary-only",
             Self::CompactDiagnosticTuple => "diagnostic-tuple",
         }
@@ -194,6 +198,7 @@ impl WitnessMode {
             "canonical" | "canonical-property-resolution" => {
                 Some(Self::CanonicalPropertyResolution)
             }
+            "composable-v1" => Some(Self::ComposableV1),
             "boundary-only" | "boundary" => Some(Self::BoundaryOnly),
             "diagnostic-tuple" | "diagnostic" | "compact-tuple" => {
                 Some(Self::CompactDiagnosticTuple)
@@ -225,8 +230,8 @@ impl std::fmt::Display for WitnessMode {
 pub struct DeterministicEventWitness {
     /// Number of folded events.
     pub event_count: u64,
-    /// A multiply-xorshift fold, eight bytes per step, over the
-    /// length-prefixed `(source, value)` of every folded event, in fold order.
+    /// Ordered digest using the recorded witness mode. The default folds
+    /// the length-prefixed `(source, value)` of every event eight bytes at a time.
     pub digest: u64,
 }
 
@@ -354,6 +359,82 @@ impl DeterministicEventWitness {
     pub fn fold_compact_tuple(&mut self, tag: u16, object_id: u32, key_word: u64, depth: u16) {
         self.fold_compact_tuple_words(Self::compact_tuple_header(tag, object_id, depth), key_word);
     }
+
+    // ComposableV1 uses the unchanged canonical event encoder with a fresh
+    // seed for *each* event. Include its complete source, length and payload,
+    // including the distinction between short values and zero-padded ones.
+    // This is a divergence detector. Authenticity remains the responsibility
+    // of the signed run envelope.
+    const COMPOSABLE_DOMAIN: u64 = u64::from_le_bytes(*b"FEwitr01");
+
+    #[inline]
+    pub(crate) fn fold_composable(&mut self, encode: impl FnOnce(&mut Self)) {
+        let mut single = Self::default();
+        encode(&mut single);
+        debug_assert_eq!(single.event_count, 1);
+        self.append_composable(single.digest);
+    }
+
+    // Multiplication by x in GF(2^64) modulo x^64 + x^4 + x^3 + x + 1.
+    // It permutes all nonzero elements in one cycle. In particular a
+    // difference in a single event survives *every* common suffix.
+    #[inline(always)]
+    fn times_x(value: u64) -> u64 {
+        (value << 1) ^ (0u64.wrapping_sub(value >> 63) & 0x1b)
+    }
+
+    #[inline]
+    fn field_product(mut a: u64, mut b: u64) -> u64 {
+        let mut result = 0;
+        while b != 0 {
+            result ^= a & 0u64.wrapping_sub(b & 1);
+            a = Self::times_x(a);
+            b >>= 1;
+        }
+        result
+    }
+
+    #[inline(always)]
+    pub(crate) fn append_composable(&mut self, event_digest: u64) {
+        self.digest = Self::times_x(self.digest) ^ event_digest ^ Self::COMPOSABLE_DOMAIN;
+        self.event_count = self.event_count.saturating_add(1);
+    }
+
+    /// Apply exactly the ordered event sequence once per charged trip.
+    /// A block maps s to a*s + b. Squaring that map gives (a², a*b + b).
+    /// Only the execution plan proves repetition, never the digest itself.
+    pub(crate) fn repeat_composable(&mut self, digests: &[u64], trips: u64) {
+        if digests.is_empty() || trips == 0 {
+            return;
+        }
+        if trips == 1 {
+            for &digest in digests {
+                self.append_composable(digest);
+            }
+            return;
+        }
+        let mut scale = 1;
+        let mut offset = 0;
+        for &digest in digests {
+            scale = Self::times_x(scale);
+            offset = Self::times_x(offset) ^ digest ^ Self::COMPOSABLE_DOMAIN;
+        }
+        let mut left = trips;
+        loop {
+            if left & 1 != 0 {
+                self.digest = Self::field_product(self.digest, scale) ^ offset;
+            }
+            left >>= 1;
+            if left == 0 {
+                break;
+            }
+            offset ^= Self::field_product(offset, scale);
+            scale = Self::field_product(scale, scale);
+        }
+        self.event_count = self
+            .event_count
+            .saturating_add((digests.len() as u64).saturating_mul(trips));
+    }
 }
 
 /// Nondeterminism trace: a complete record of all nondeterministic decisions.
@@ -390,6 +471,23 @@ impl NondeterminismTrace {
     #[inline]
     pub fn witness_deterministic(&mut self, source: NondeterminismSource, value: &[u8]) {
         self.deterministic_witness.fold(source, value);
+    }
+
+    /// For observers that have already selected a full-payload mode.
+    #[inline]
+    pub(crate) fn witness_full_payload(
+        &mut self,
+        mode: WitnessMode,
+        source: NondeterminismSource,
+        value: &[u8],
+    ) {
+        if mode == WitnessMode::ComposableV1 {
+            self.deterministic_witness
+                .fold_composable(|event| event.fold(source, value));
+        } else {
+            debug_assert_eq!(mode, WitnessMode::CanonicalPropertyResolution);
+            self.witness_deterministic(source, value);
+        }
     }
 
     /// Record a nondeterminism event.
@@ -5004,6 +5102,101 @@ mod tests {
             trace.witness_deterministic(source.clone(), value);
         }
         trace.deterministic_witness
+    }
+
+    #[test]
+    fn composable_v1_field_has_full_period_and_preserves_every_suffix() {
+        type W = DeterministicEventWitness;
+        // The order divides 2^64 - 1 and does not divide its quotient
+        // by any prime factor. This also catches a reversed reduction mask.
+        let power = |mut exponent: u64| {
+            let mut factor = 2;
+            let mut result = 1;
+            while exponent != 0 {
+                if exponent & 1 != 0 {
+                    result = W::field_product(result, factor);
+                }
+                factor = W::field_product(factor, factor);
+                exponent >>= 1;
+            }
+            result
+        };
+        assert_eq!(power(u64::MAX), 1);
+        for prime in [3, 5, 17, 257, 641, 65537, 6700417] {
+            assert_ne!(power(u64::MAX / prime), 1);
+        }
+        let mut a = W::default();
+        let mut b = a;
+        a.repeat_composable(&[3, 7], 1);
+        b.repeat_composable(&[7, 3], 1);
+        assert_ne!(a, b);
+        for trips in [1, 2, 64, 4095, 4096, u64::MAX] {
+            a.repeat_composable(&[8, 9, 4], trips);
+            b.repeat_composable(&[8, 9, 4], trips);
+            assert_ne!(a.digest, b.digest);
+        }
+        assert_eq!(a.event_count, u64::MAX);
+    }
+
+    #[test]
+    fn composable_v1_matches_independent_serial_encoding_and_rejects_divergence() {
+        let mode = WitnessMode::ComposableV1;
+        assert_eq!(WitnessMode::parse_cli("composable-v1"), Some(mode));
+        assert_eq!(serde_json::to_string(&mode).unwrap(), r#""composable-v1""#);
+        assert_eq!(
+            WitnessMode::default(),
+            WitnessMode::CanonicalPropertyResolution
+        );
+        let mut trace = NondeterminismTrace::new("composable");
+        for (payload, digest) in [
+            (b"a".as_slice(), 0x070a_c876_692f_d9d5),
+            (b"a\0".as_slice(), 0x19a9_cdda_e367_80a7),
+            (
+                b"property_found:key=x,object_id=9,depth=0".as_slice(),
+                0x5c67_34b7_2369_0787,
+            ),
+        ] {
+            trace.witness_full_payload(mode, NondeterminismSource::PropertyResolution, payload);
+            assert_eq!(trace.deterministic_witness.digest, digest);
+        }
+        trace.finalise(1);
+        let expected = trace.deterministic_witness;
+        assert_eq!(expected.event_count, 3);
+        let mut engine = ReplayEngine::new(trace, ReplayMode::Strict);
+        engine.verify_deterministic_witness(&expected).unwrap();
+        let mut divergent = expected;
+        divergent.digest ^= 1;
+        assert!(engine.verify_deterministic_witness(&divergent).is_err());
+        assert_eq!(engine.critical_divergences(), 1);
+    }
+
+    #[test]
+    fn composable_v1_power_matches_serial_events_at_partial_batch_boundaries() {
+        for events in [0, 1, 2, 3, 11, 64, 97, 128] {
+            let mut event_digests = Vec::new();
+            for i in 0..events {
+                let mut event = DeterministicEventWitness::default();
+                event.fold(NondeterminismSource::PropertyResolution, &[i as u8; 17]);
+                event_digests.push(event.digest);
+            }
+            for trips in [0, 1, 2, 3, 7, 8, 13, 63, 64, 65, 4095, 4096] {
+                let mut batch = DeterministicEventWitness::default();
+                batch.append_composable(0x8070_0101_abcd_1234);
+                let mut scalar = batch;
+                for _ in 0..trips {
+                    for &digest in &event_digests {
+                        scalar.append_composable(digest);
+                    }
+                }
+                batch.repeat_composable(&event_digests, trips);
+                assert_eq!(scalar, batch, "{events} events x {trips}");
+                let mut split = DeterministicEventWitness::default();
+                split.append_composable(0x8070_0101_abcd_1234);
+                split.repeat_composable(&event_digests, trips / 3);
+                split.repeat_composable(&event_digests, trips - trips / 3);
+                assert_eq!(scalar, split);
+            }
+        }
     }
 
     #[test]

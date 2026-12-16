@@ -13775,6 +13775,7 @@ mod tests {
         let program = CompactTier1Program::compile(&module).unwrap();
         for mode in [
             WitnessMode::CanonicalPropertyResolution,
+            WitnessMode::ComposableV1,
             WitnessMode::CompactDiagnosticTuple,
             WitnessMode::BoundaryOnly,
         ] {
@@ -14336,6 +14337,7 @@ mod tests {
             let program = CompactTier1Program::compile(&module).unwrap();
             for mode in [
                 WitnessMode::CanonicalPropertyResolution,
+                WitnessMode::ComposableV1,
                 WitnessMode::BoundaryOnly,
                 WitnessMode::CompactDiagnosticTuple,
             ] {
@@ -20818,6 +20820,7 @@ mod tests {
             let prog = CompactTier1Program::compile(&module).expect("compile compact");
             for mode in [
                 WitnessMode::CanonicalPropertyResolution,
+                WitnessMode::ComposableV1,
                 WitnessMode::CompactDiagnosticTuple,
                 WitnessMode::BoundaryOnly,
             ] {
@@ -20905,6 +20908,7 @@ mod tests {
         let poly_prog = CompactTier1Program::compile(&poly_mod).expect("compile poly");
         for mode in [
             WitnessMode::CanonicalPropertyResolution,
+            WitnessMode::ComposableV1,
             WitnessMode::CompactDiagnosticTuple,
             WitnessMode::BoundaryOnly,
         ] {
@@ -20983,6 +20987,7 @@ mod tests {
         );
         for mode in [
             WitnessMode::CompactDiagnosticTuple,
+            WitnessMode::ComposableV1,
             WitnessMode::CanonicalPropertyResolution,
         ] {
             reuse_core.config.witness_mode = mode;
@@ -21111,6 +21116,7 @@ mod tests {
             let program = CompactTier1Program::compile(&module).expect("compile compact");
             for mode in [
                 WitnessMode::CanonicalPropertyResolution,
+                WitnessMode::ComposableV1,
                 WitnessMode::CompactDiagnosticTuple,
                 WitnessMode::BoundaryOnly,
             ] {

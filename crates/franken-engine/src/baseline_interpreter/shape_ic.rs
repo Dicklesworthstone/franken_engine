@@ -125,6 +125,9 @@ pub(super) fn fold_string_property_found_at_depth_mode(
         WitnessMode::CanonicalPropertyResolution => {
             fold_string_property_found_at_depth(witness, key, object_id, depth);
         }
+        WitnessMode::ComposableV1 => witness.fold_composable(|event| {
+            fold_string_property_found_at_depth(event, key, object_id, depth);
+        }),
     }
 }
 
@@ -149,6 +152,9 @@ pub(super) fn fold_own_string_property_found_mode(
         WitnessMode::CanonicalPropertyResolution => {
             fold_own_string_property_found(witness, key, object_id);
         }
+        WitnessMode::ComposableV1 => witness.fold_composable(|event| {
+            fold_own_string_property_found(event, key, object_id);
+        }),
     }
 }
 
@@ -182,6 +188,9 @@ pub(super) fn fold_own_index_property_found_mode(
         WitnessMode::CanonicalPropertyResolution => {
             fold_own_index_property_found(witness, index, object_id);
         }
+        WitnessMode::ComposableV1 => witness.fold_composable(|event| {
+            fold_own_index_property_found(event, index, object_id);
+        }),
     }
 }
 
@@ -422,6 +431,8 @@ pub(super) enum PropertyWitnessWords {
     /// Zero-string-formatting compact diagnostic tuple `(header, key_word)`
     /// (also used as a no-op placeholder `(0, 0)` under `WitnessMode::BoundaryOnly`).
     CompactTuple(u64, u64),
+    /// Full canonical event digest computed once for the guarded owner and key.
+    Composable(u64),
 }
 
 impl PropertyWitnessWords {
@@ -453,6 +464,9 @@ impl PropertyWitnessWords {
             WitnessMode::CanonicalPropertyResolution => {
                 Self::for_string_at_depth(key, object_id, depth)
             }
+            WitnessMode::ComposableV1 => {
+                Self::for_string_at_depth(key, object_id, depth).into_composable()
+            }
         }
     }
 
@@ -468,7 +482,14 @@ impl PropertyWitnessWords {
                 fast_index_key_word(index),
             ),
             WitnessMode::CanonicalPropertyResolution => Self::for_own_index(index, object_id),
+            WitnessMode::ComposableV1 => Self::for_own_index(index, object_id).into_composable(),
         }
+    }
+
+    fn into_composable(self) -> Self {
+        let mut single = DeterministicEventWitness::default();
+        self.fold_into(&mut single);
+        Self::Composable(single.digest)
     }
 
     #[inline]
@@ -585,6 +606,10 @@ impl PropertyWitnessWords {
 
     #[inline(always)]
     pub(super) fn fold_into(&self, witness: &mut DeterministicEventWitness) {
+        if let Self::Composable(digest) = *self {
+            witness.append_composable(digest);
+            return;
+        }
         if let Self::CompactTuple(header, key_word) = *self {
             witness.fold_compact_tuple_words(header, key_word);
             return;
@@ -603,7 +628,7 @@ impl PropertyWitnessWords {
                 witness.event_count = witness.event_count.saturating_add(1);
                 return;
             }
-            Self::CompactTuple(_, _) => unreachable!(),
+            Self::CompactTuple(_, _) | Self::Composable(_) => unreachable!(),
         };
         digest = witness_mix(digest, len_word);
         digest = witness_mix(digest, PROP_FOUND_PREFIX_WORD0);
@@ -621,8 +646,8 @@ impl PropertyWitnessWords {
         witness.event_count = witness.event_count.saturating_add(1);
     }
 
-    /// Append the exact flat sequence of `u64` words that `fold_into_mode`
-    /// feeds into `witness_mix`, preserving bit-identical digest output for
+    /// Append the encoded words or independent event digests that
+    /// `fold_into_mode` consumes, preserving bit-identical digest output for
     /// batched shaped-loop execution without heap allocation. Returns `false`
     /// if this witness payload is incompatible with `mode` or does not fit.
     pub(super) fn append_mix_words_into(
@@ -642,6 +667,10 @@ impl PropertyWitnessWords {
         };
         match mode {
             WitnessMode::BoundaryOnly => true,
+            WitnessMode::ComposableV1 => match *self {
+                Self::Composable(digest) => push(&[digest]),
+                _ => false,
+            },
             WitnessMode::CompactDiagnosticTuple => match *self {
                 // `BoundaryOnly` stores `(0, 0)` as a sentinel placeholder; valid
                 // compact tuples always carry a non-zero tag in the upper bits.
@@ -686,7 +715,7 @@ impl PropertyWitnessWords {
                         ])
                 }
                 Self::Overflow(words) => push(&PROP_RES_SOURCE_WORDS) && push(words),
-                Self::CompactTuple(_, _) => false,
+                Self::CompactTuple(_, _) | Self::Composable(_) => false,
             },
         }
     }
@@ -697,12 +726,18 @@ impl PropertyWitnessWords {
 /// `event_count` once.
 #[inline]
 pub(super) fn fold_witness_words_repeated(
+    mode: WitnessMode,
     witness: &mut DeterministicEventWitness,
     words: &[u64],
     events_per_trip: u64,
     trips: u64,
 ) {
     if words.is_empty() || trips == 0 {
+        return;
+    }
+    if mode == WitnessMode::ComposableV1 {
+        debug_assert_eq!(events_per_trip, words.len() as u64);
+        witness.repeat_composable(words, trips);
         return;
     }
     // Keep the unshifted product across iterations. The final xor-shift
@@ -1604,7 +1639,13 @@ mod tests {
                         }
                         single.event_count = single.event_count.saturating_add(events);
                     }
-                    fold_witness_words_repeated(&mut batch, &words[..n], events, count);
+                    fold_witness_words_repeated(
+                        WitnessMode::CanonicalPropertyResolution,
+                        &mut batch,
+                        &words[..n],
+                        events,
+                        count,
+                    );
                     assert_eq!(batch, single, "{seed:x} {n} words {count} trips");
                 }
             }

@@ -2905,11 +2905,11 @@ impl InterpreterCore {
         }
         self.register_base = base;
         self.register_width = width.min(max_registers);
-        // The callee's window and whatever an earlier frame or write left
-        // past it (bd-9vouw.499); every register past `register_dirty_end`
-        // is already clear.
+        // Only the old dirty prefix can carry a value or a label. A wider
+        // callee reuses the clear tail and grows the file with fresh slots.
+        // A narrower callee still releases every dirty slot past its window.
         let window_end = base.saturating_add(self.register_width);
-        let clear_end = window_end.max(self.register_dirty_end);
+        let clear_end = base.max(self.register_dirty_end);
         // The test build checks the invariant a window past the clear: a
         // write that skipped `note_register_written` would show up here.
         #[cfg(test)]
@@ -3001,7 +3001,7 @@ impl InterpreterCore {
             });
         self.mutate_registers_by_bytes(released_value_bytes, 0, |registers| {
             if physical_frame_end > registers.len() {
-                registers.resize(physical_frame_end, Value::Undefined);
+                registers.resize_with(physical_frame_end, || Value::Undefined);
             }
             // A clear past one window (registers an earlier, deeper frame
             // left, bd-9vouw.499) stops at the file's end. Only a register

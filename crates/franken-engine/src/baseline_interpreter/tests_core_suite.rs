@@ -2263,6 +2263,57 @@ fn compact_tier1_invalid_frame_falls_back_to_full_width_bd_bridge_5_3() {
 }
 
 #[test]
+fn stacked_register_frame_reuses_clean_slots_without_changing_snapshot_charges() {
+    let mut config = test_quickjs_config();
+    config.max_registers = 257;
+    let mut core = InterpreterCore::new(config, "frame-growth");
+    let width = core.config.max_registers as usize;
+    core.write_reg_with_label(0, Value::str("caller"), Label::Secret)
+        .unwrap();
+    let initial = core.estimated_memory_bytes();
+    // Alternate fresh growth, wide reuse, narrow reuse, and widening across
+    // taint-word boundaries. The caller's slot must survive every clear.
+    let mut snapshot = None;
+    for next in [1, width, 64, 65, 1, 128, width] {
+        core.register_base = 0;
+        core.register_width = width;
+        let epoch = core.seed_epoch;
+        core.enter_stacked_register_frame_width(next).unwrap();
+        assert_eq!(core.register_base, width);
+        assert_eq!(core.register_width, next);
+        assert_eq!(core.register_dirty_end, width + next);
+        assert_eq!(core.registers.len(), 2 * width);
+        assert_eq!(core.register_labels.len(), 2 * width);
+        assert_eq!(core.registers[0], Value::str("caller"));
+        assert_eq!(core.register_labels[0], Label::Secret);
+        assert!(
+            core.registers[width..]
+                .iter()
+                .all(|v| matches!(v, Value::Undefined))
+        );
+        assert!(core.register_labels.is_range_public(width..2 * width));
+        assert_eq!(core.seed_epoch, epoch.wrapping_add(1));
+        assert_eq!(core.estimated_memory_bytes(), initial);
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
+        let charge = core.module_execution_snapshot_memory_bytes();
+        assert_eq!(*snapshot.get_or_insert(charge), charge);
+        core.write_reg_with_label(
+            (next - 1) as u32,
+            Value::str("callee-owned payload"),
+            Label::Custom {
+                name: "origin".repeat(next),
+                level: 13,
+            },
+        )
+        .unwrap();
+        assert!(core.estimated_memory_bytes() > initial);
+    }
+}
+
+#[test]
 fn compact_tier1_frame_high_water_survives_narrower_module_bd_bridge_5_3() {
     let module = |frame_size, body| {
         test_module_with_functions(

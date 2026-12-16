@@ -9712,11 +9712,12 @@ fn overwrite_static_slot_from_ref(existing: &mut Value, value: &Value) -> bool {
     }
 }
 
-/// A pending ASCII JSON value. Only a short string going straight to a
-/// dense array can stay tagged. No tag here indexes an arena or side table.
+/// A pending ASCII JSON value. Object references, booleans, null and
+/// short strings can go straight into a dense array in their final form.
+/// Numbers use the ordinary representation to preserve packed widths.
 enum ParsedJsonElement {
     Ordinary(Value),
-    InlineText(TaggedVal),
+    Inline(TaggedVal),
 }
 
 impl ParsedJsonElement {
@@ -9724,9 +9725,9 @@ impl ParsedJsonElement {
     fn into_value(self) -> Value {
         match self {
             Self::Ordinary(value) => value,
-            Self::InlineText(tag) => tag
+            Self::Inline(tag) => tag
                 .try_to_scalar_value()
-                .expect("inline JSON strings are scalar values"),
+                .expect("inline JSON values have no side table"),
         }
     }
 }
@@ -10613,7 +10614,7 @@ impl Heap {
         }
         let properties = &mut slot.object.properties;
         let (before, after) = match value {
-            ParsedJsonElement::InlineText(tag) => properties.append_inline_text(elem_index, tag)?,
+            ParsedJsonElement::Inline(tag) => properties.append_inline_json_tag(elem_index, tag)?,
             ParsedJsonElement::Ordinary(Value::Symbol(_) | Value::Accessor { .. }) => {
                 return None;
             }

@@ -1055,10 +1055,11 @@ impl DenseElems {
         overflow.saturating_add(widened + added)
     }
 
-    /// An inline string takes one wide slot and never uses the overflow
-    /// table. It can still widen every existing integer in this array.
+    /// An inline string, object reference, boolean or null takes one wide
+    /// slot and never uses the overflow table. The first can still widen
+    /// every existing integer in this array.
     #[inline]
-    pub(super) fn predict_inline_text_push(&self, index: u32) -> Option<u64> {
+    pub(super) fn predict_inline_json_push(&self, index: u32) -> Option<u64> {
         if index >= DENSE_INDEX_LIMIT || self.is_sparse() || self.dense_len() != index as usize {
             return None;
         }
@@ -2734,20 +2735,28 @@ impl ObjectProperties {
         Some(delta)
     }
 
-    /// Append a validated short string without materializing a temporary
-    /// JsString. Only element storage can change. Return that component's
-    /// old and new sizes, leaving named properties and length alone.
+    /// Append a nonnumeric JSON tag without converting it through a
+    /// temporary Value. Numeric inputs retain the ordinary SMI/F64 path.
+    /// Return the element storage sizes, leaving names and length alone.
     #[inline]
-    pub(super) fn append_inline_text(&mut self, index: u32, tag: TaggedVal) -> Option<(u64, u64)> {
-        if !tag.is_inline_str() {
+    pub(super) fn append_inline_json_tag(
+        &mut self,
+        index: u32,
+        tag: TaggedVal,
+    ) -> Option<(u64, u64)> {
+        if tag.as_object_id().is_none()
+            && !tag.is_inline_str()
+            && !tag.is_null()
+            && tag.as_bool().is_none()
+        {
             return None;
         }
-        let delta = self.dense_elems.predict_inline_text_push(index)?;
+        let delta = self.dense_elems.predict_inline_json_push(index)?;
         let before = self.dense_elems.estimated_bytes();
         self.invalidate_view();
         self.dense_elems.push_inline_tag(tag);
-        let after = self.dense_elems.estimated_bytes();
-        debug_assert_eq!(after, before + delta);
+        let after = before.saturating_add(delta);
+        debug_assert_eq!(self.dense_elems.estimated_bytes(), after);
         Some((before, after))
     }
 
@@ -4148,19 +4157,22 @@ mod tests {
             for text in ["", "\0", "a", "123456", "\t\"\\", "end"] {
                 let tag = TaggedVal::from_inline_str(text).unwrap();
                 let start = expected.estimated_bytes();
-                let charge = props.dense_elems.predict_inline_text_push(idx).unwrap();
+                let charge = props.dense_elems.predict_inline_json_push(idx).unwrap();
                 assert_eq!(
                     expected.predict_dense_push_delta(&Value::str(text), false),
                     Some(charge)
                 );
-                assert_eq!(props.append_inline_text(idx + 1, tag), None);
-                assert_eq!(props.append_inline_text(idx, TaggedVal::from_smi(4)), None);
+                assert_eq!(props.append_inline_json_tag(idx + 1, tag), None);
+                assert_eq!(
+                    props.append_inline_json_tag(idx, TaggedVal::from_smi(4)),
+                    None
+                );
                 assert_eq!(props.estimated_bytes(), start);
                 let _ = props.view();
                 expected.insert_index(idx, Value::str(text));
                 let end = expected.estimated_bytes();
                 assert_eq!(end - start, charge);
-                assert_eq!(props.append_inline_text(idx, tag), Some((start, end)));
+                assert_eq!(props.append_inline_json_tag(idx, tag), Some((start, end)));
                 assert_eq!(props.estimated_bytes(), end);
                 assert_eq!(props.view(), expected.view());
                 assert_eq!(props.get_index_value(idx), Some(Value::str(text)));
@@ -4169,16 +4181,72 @@ mod tests {
             assert_eq!(
                 props
                     .dense_elems
-                    .predict_inline_text_push(DENSE_INDEX_LIMIT),
+                    .predict_inline_json_push(DENSE_INDEX_LIMIT),
                 None
             );
         }
         let mut sparse = ObjectProperties::new();
         sparse.insert_index(7, Value::Int(1));
         let text = TaggedVal::from_inline_str("x").unwrap();
-        assert_eq!(sparse.append_inline_text(0, text), None);
+        assert_eq!(sparse.append_inline_json_tag(0, text), None);
         assert_eq!(sparse.get_index_value(7), Some(Value::Int(1)));
         assert_eq!(sparse.get_index_value(0), None);
+    }
+
+    #[test]
+    fn dense_elems_json_object_tags_match_mixed_array_storage_and_refusals() {
+        use super::super::ObjectId;
+
+        for prefix in [
+            vec![],
+            vec![Value::Int(-3), Value::Int(7)],
+            vec![Value::Float(Float64::new(-0.0))],
+            vec![Value::str("a retained overflow string"), Value::Int(1)],
+        ] {
+            for first in [ObjectId(0), ObjectId(u32::MAX)] {
+                let mut props = ObjectProperties::new();
+                for (i, value) in prefix.iter().enumerate() {
+                    props.insert_index(i as u32, value.clone());
+                }
+                let mut reference = props.clone();
+                for (offset, (tag, value)) in [
+                    (TaggedVal::from_object_id(first), Value::Object(first)),
+                    (TaggedVal::NULL, Value::Null),
+                    (TaggedVal::FALSE, Value::Bool(false)),
+                    (TaggedVal::TRUE, Value::Bool(true)),
+                    (
+                        TaggedVal::from_object_id(ObjectId(73)),
+                        Value::Object(ObjectId(73)),
+                    ),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let index = (prefix.len() + offset) as u32;
+                    let _ = props.view();
+                    let before = reference.estimated_bytes();
+                    for invalid in [
+                        TaggedVal::UNDEFINED,
+                        TaggedVal::from_smi(5),
+                        TaggedVal::from_string_id(0),
+                    ] {
+                        assert_eq!(props.append_inline_json_tag(index, invalid), None);
+                    }
+                    assert_eq!(props.append_inline_json_tag(index + 1, tag), None);
+                    assert_eq!(props.view(), reference.view());
+                    let predicted = reference.predict_dense_push_delta(&value, false).unwrap();
+                    reference.insert_index(index, value);
+                    let after = reference.estimated_bytes();
+                    assert_eq!(
+                        props.append_inline_json_tag(index, tag),
+                        Some((before, after))
+                    );
+                    assert_eq!(after, before + predicted);
+                    assert_eq!(props.estimated_bytes(), after);
+                    assert_eq!(props.view(), reference.view());
+                }
+            }
+        }
     }
 
     #[test]

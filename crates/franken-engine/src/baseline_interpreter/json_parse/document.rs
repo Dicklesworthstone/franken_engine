@@ -54,7 +54,7 @@ impl InterpreterCore {
         text: &str,
         protos: Option<(ObjectId, ObjectId)>,
     ) -> Result<Option<Value>, InterpreterError> {
-        use ParsedJsonElement::{InlineText, Ordinary};
+        use ParsedJsonElement::{Inline, Ordinary};
 
         let bytes = text.as_bytes();
         for _ in 0..bytes.len().saturating_sub(1) / 256 {
@@ -127,7 +127,7 @@ impl InterpreterCore {
                                 self.estimated_memory_bytes =
                                     self.estimated_memory_bytes.saturating_add(added);
                             }
-                            Ordinary(Value::Object(object))
+                            Inline(TaggedVal::from_object_id(object))
                         } else {
                             if frames.len() == frames.capacity() {
                                 let add = frames.capacity().max(8);
@@ -155,7 +155,7 @@ impl InterpreterCore {
                                     self.json_charge_work()?;
                                 }
                                 pos = next;
-                                Ordinary(Value::Object(object))
+                                Inline(TaggedVal::from_object_id(object))
                             } else {
                                 let Some(key) =
                                     Self::json_parse_ascii_member_key(text, bytes, &mut pos)
@@ -191,7 +191,7 @@ impl InterpreterCore {
                             && *length < dense_elems::DENSE_INDEX_LIMIT
                             && let Some(tag) = TaggedVal::from_inline_str(&raw)
                         {
-                            InlineText(tag)
+                            Inline(tag)
                         } else {
                             Ordinary(Value::str(raw.as_ref()))
                         }
@@ -200,7 +200,11 @@ impl InterpreterCore {
                         let Some(value) = Self::json_parse_ascii_atom(text, bytes, &mut pos) else {
                             return Ok(None);
                         };
-                        Ordinary(value)
+                        match value {
+                            Value::Bool(flag) => Inline(TaggedVal::from_bool(flag)),
+                            Value::Null => Inline(TaggedVal::NULL),
+                            other => Ordinary(other),
+                        }
                     }
                 };
 
@@ -225,9 +229,9 @@ impl InterpreterCore {
                             };
                             let properties = &array.properties;
                             let predicted_delta = match &value {
-                                InlineText(_) => {
+                                Inline(_) => {
                                     let Some(bytes) =
-                                        properties.dense_elems.predict_inline_text_push(idx)
+                                        properties.dense_elems.predict_inline_json_push(idx)
                                     else {
                                         return Ok(None);
                                     };
@@ -337,7 +341,7 @@ impl InterpreterCore {
                                 record_shape = self.json_record_shape(object);
                             }
                             frames.pop();
-                            value = Ordinary(Value::Object(object));
+                            value = Inline(TaggedVal::from_object_id(object));
                         }
                         _ => return Ok(None),
                     }

@@ -131,22 +131,30 @@ console.log(total);
         # Two own properties per invoice, one indexed read per bin and console.log.
         self.assertEqual(original["event_count"], 2 * 4097 + 2051 + 1)
 
-        calls = ("run", "--goal", "script", "--extension-id", "warehouse-closing",
-                 "--input", "prices.js", "--witness-mode", "composable-v1")
-        fast = json.loads(self.invoke(*calls, "--out", "composed.json"))
-        self.assertEqual(fast, self.read("composed.json"))
-        safe = json.loads(self.invoke(*calls, "--safe-mode"))
-        for result in (fast, safe):
-            self.check_output(result, "59417")
-            self.assertEqual(result["instructions_executed"], legacy["instructions_executed"])
-            self.assertEqual(result["replay_input"]["witness_mode"], "composable-v1")
-        witness = fast["replay_input"]["randomness_transcript"]["deterministic_witness"]
-        self.assertEqual(witness, safe["replay_input"]["randomness_transcript"]["deterministic_witness"])
-        self.assertEqual(witness["event_count"], original["event_count"])
-        self.assertNotEqual(witness["digest"], original["digest"])
+        def verify_mode(flag, mode, path):
+            calls = ("run", "--goal", "script", "--extension-id", "warehouse-closing",
+                     "--input", "prices.js", "--witness-mode", flag)
+            fast = json.loads(self.invoke(*calls, "--out", path))
+            self.assertEqual(fast, self.read(path))
+            safe = json.loads(self.invoke(*calls, "--safe-mode"))
+            for result in (fast, safe):
+                self.check_output(result, "59417")
+                self.assertEqual(result["instructions_executed"], legacy["instructions_executed"])
+                self.assertEqual(result["replay_input"]["witness_mode"], mode)
+            witness = fast["replay_input"]["randomness_transcript"]["deterministic_witness"]
+            self.assertEqual(witness, safe["replay_input"]["randomness_transcript"]["deterministic_witness"], mode)
+            self.assertEqual(witness["event_count"], original["event_count"])
+            self.assertNotEqual(witness["digest"], original["digest"])
+            return fast, witness
+
+        # A numeric key must be encoded identically by the packed-array and
+        # ordinary [[Get]] paths even when both printed totals are correct.
+        _, diagnostic = verify_mode("diagnostic-tuple", "compact-diagnostic-tuple", "tuple.json")
+        fast, witness = verify_mode("composable-v1", "composable-v1", "composed.json")
+        self.assertNotEqual(witness["digest"], diagnostic["digest"])
 
         replay = ("replay", "run", "--mode", "strict", "--trace")
-        for name in ("prices.js.json", "composed.json"):
+        for name in ("prices.js.json", "tuple.json", "composed.json"):
             result = json.loads(self.invoke(*replay, name))
             self.assertEqual(result["replay_kind"], "reexecution")
             self.assertIs(result["complete"], True)

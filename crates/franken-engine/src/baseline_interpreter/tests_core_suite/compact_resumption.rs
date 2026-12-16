@@ -408,6 +408,77 @@ fn native_stream_prefix_keeps_hidden_state_labels_and_checks_each_live_descripto
 }
 
 #[test]
+fn native_stream_byte_prefix_aliases_the_live_view_and_yields_to_an_inherited_accessor() {
+    use crate::runtime_config::NodeBuiltinTarget;
+    let module = lower_entry(
+        r#"
+const name = 'node:stream';
+const streams = require(name);
+const input = new streams.Readable({read() {}});
+const bytes = Buffer.from('0abcdefghijk!');
+input.push(bytes.subarray(1,12));
+input.push(null);
+input.read(1);
+const bc = input.read(2);
+bc[1] = 89;
+bytes[4] = 90;
+const proto = Buffer.prototype;
+let hits = 0;
+const src = Object.getPrototypeOf(Uint8Array.prototype);
+const getter = Object.getOwnPropertyDescriptor(src, 'byteOffset').get;
+Object.defineProperty(proto, 'byteOffset', {configurable:true, get() {
+    ++hits;
+    return getter.call(this);
+}});
+const d = input.read(1);
+delete proto.byteOffset;
+const ef = input.read(2);
+const tail = input.read();
+console.log(hits, String(bc), String(d), String(ef), String(tail), String(bytes), ef.buffer === bytes.buffer, ef.byteOffset - bytes.byteOffset);
+input.destroy();
+"#,
+        ParseGoal::Script,
+        true,
+    );
+    let plan = CompactTier1Program::compile(&module).unwrap();
+    for version in [
+        NodeBuiltinTarget::Node22,
+        NodeBuiltinTarget::Node24,
+        NodeBuiltinTarget::Node26,
+    ] {
+        for mut config in [test_quickjs_config(), test_v8_config()] {
+            config.commonjs_entry = true;
+            config.node_builtins = version;
+            config.instruction_budget = 1_000_000;
+            let required = module
+                .function_table
+                .iter()
+                .map(|f| f.frame_size)
+                .max()
+                .unwrap_or(0);
+            crate::reserve_eval_register_capacity(&mut config, required).unwrap();
+            let mut compact = InterpreterCore::new(config.clone(), "stream-bytes");
+            let mut reference = InterpreterCore::new(config, "stream-bytes");
+            let prefixes =
+                || core_streams_and_ifc::READABLE_PREFIXES.with(|count| count.replace(0));
+            prefixes();
+            let actual = compact
+                .execute_with_trace_handoff(&module, Some(&plan), TraceHandoff::RetainInCore)
+                .unwrap();
+            assert_eq!(prefixes(), 2, "{version:?} compact");
+            let expected = reference.execute(&module).unwrap();
+            assert_eq!(prefixes(), 2, "{version:?} reference");
+            assert_execution_semantics_equal(&actual, &expected);
+            assert_eq!(actual.console_output.len(), 1);
+            assert_eq!(
+                actual.console_output[0].message,
+                "2 bY Z ef ghijk 0abYZefghijk! true 5"
+            );
+        }
+    }
+}
+
+#[test]
 fn native_stream_callbacks_use_their_own_plan_and_match_reference_exits() {
     // A token cancelled before require() can be observed while creating
     // the stream. To test a *hot* exit, also cancel from the first guest

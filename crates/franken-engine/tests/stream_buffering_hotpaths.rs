@@ -53,6 +53,62 @@ for (const failure of [0, 1, 2]) {
 }
 
 #[test]
+fn warmed_buffer_reads_keep_view_identity_and_recheck_both_methods_before_slicing() {
+    let source = r#"
+const streams = require('node:stream');
+for (const name of ['slice', 'subarray']) {
+    const input = new streams.Readable({read() {}});
+    const bytes = Buffer.from('0abcdefghijk!');
+    const chunk = bytes.subarray(1,12);
+    input.push(chunk);
+    input.push(null);
+    const events = [];
+    let nested = false;
+    input.emit = function(event, piece) {
+        if (event === 'data') {
+            events.push(String(piece) + '/' + this.readableLength);
+            if (!nested && piece.length === 2) {
+                nested = true;
+                this.read(1)[0] = 88;
+            }
+        }
+    };
+    const a = input.read(1);
+    const bc = input.read(2);
+    bc[1] = 89;
+    bytes[6] = 90;
+    const saved = Buffer.prototype[name];
+    const calls = [];
+    let error = '';
+    try {
+        Buffer.prototype[name] = function(start, end) {
+            calls.push([start,end,arguments.length].join('.'));
+            if (calls.length === 2) throw new Error('tail');
+            return saved.call(this, start, end);
+        };
+        input.read(2);
+    } catch (e) {
+        error = e.message;
+    } finally {
+        Buffer.prototype[name] = saved;
+    }
+    const before = input.readableLength;
+    const ef = input.read(2);
+    const last = input.read();
+    console.log(name, error, calls.join(','), before, String(a), String(bc),
+        String(ef), String(last), String(bytes), ef.buffer === bytes.buffer,
+        ef.byteOffset - bytes.byteOffset, events.join(','));
+    input.destroy();
+}
+"#;
+    assert_eq!(
+        console_lines(source),
+        "slice tail 0.2.2,2..1 7 a bY eZ ghijk 0abYXeZghijk! true 5 a/10,bc/8,d/7,eZ/5,ghijk/0\n\
+         subarray tail 0.2.2,2..2 7 a bY eZ ghijk 0abYXeZghijk! true 5 a/10,bc/8,d/7,eZ/5,ghijk/0"
+    );
+}
+
+#[test]
 fn nested_text_reads_use_exact_utf16_and_publish_the_new_length_before_data() {
     let source = r#"
 const streams = require('node:stream');

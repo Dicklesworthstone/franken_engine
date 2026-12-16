@@ -13,10 +13,15 @@ struct ReadablePrefix {
     state: ObjectId,
     buffer: ObjectId,
     chunks: ObjectId,
-    first: JsString,
+    first: ReadableHead,
     start: usize,
     end: usize,
     remaining: i64,
+}
+
+enum ReadableHead {
+    Text(JsString),
+    Bytes(ObjectId),
 }
 
 enum NamespaceSource<'a> {
@@ -77,10 +82,11 @@ impl InterpreterCore {
         consume: &Value,
     ) -> Option<ReadablePrefix> {
         if size <= 0
-            || self
-                .hook
-                .as_ref()
-                .is_some_and(|hook| hook.instruction_hooks_enabled() || hook.call_hooks_enabled())
+            || self.hook.as_ref().is_some_and(|hook| {
+                hook.instruction_hooks_enabled()
+                    || hook.call_hooks_enabled()
+                    || hook.allocation_hooks_enabled()
+            })
             || !matches!(consume, Value::Closure(_) | Value::Function(_))
         {
             return None;
@@ -117,9 +123,6 @@ impl InterpreterCore {
             || buffer == state
             || list.properties.contains_key("consume")
             || ordinary(list.prototype?)?.properties.get_value("consume")? != *consume
-            || !list
-                .own_property_attributes(&RuntimePropertyKey::from("offset"))
-                .writable
         {
             return None;
         }
@@ -133,23 +136,35 @@ impl InterpreterCore {
         {
             return None;
         }
-        let Value::Str(first) = list.properties.get_value("single")? else {
-            return None;
-        };
         let Value::Int(offset) = list.properties.get_value("offset")? else {
             return None;
         };
         let start = usize::try_from(offset).ok()?;
         let end = start.checked_add(usize::try_from(size).ok()?)?;
-        // A rebase replaces the string, so leave that boundary to consume.
-        if end.checked_mul(2)? >= first.utf16_len()
-            || i64::try_from(first.utf16_len().checked_sub(start)?).ok()? != length
-        {
-            return None;
-        }
-        if !self.stream_plain_text_slice() {
-            return None;
-        }
+        let length_usize = usize::try_from(length).ok()?;
+        let writable = |name: &str| {
+            list.own_property_attributes(&RuntimePropertyKey::from(name))
+                .writable
+        };
+        let first = match list.properties.get_value("single")? {
+            // A rebase replaces the string, so leave that boundary to consume.
+            Value::Str(first)
+                if end.checked_mul(2)? < first.utf16_len()
+                    && first.utf16_len().checked_sub(start)? == length_usize
+                    && writable("offset")
+                    && self.stream_plain_text_slice() =>
+            {
+                ReadableHead::Text(first)
+            }
+            Value::Object(id)
+                if start == 0
+                    && writable("single")
+                    && self.plain_stream_buffer(id, length_usize) =>
+            {
+                ReadableHead::Bytes(id)
+            }
+            _ => return None,
+        };
         Some(ReadablePrefix {
             state,
             buffer,
@@ -179,6 +194,61 @@ impl InterpreterCore {
                 == Some(Value::BuiltinFunction(BuiltinFunction::string_slice()))
     }
 
+    /// There must be no guest call between the first slice and publication
+    /// of the suffix. Inspect the entire path to the three TypedArray getters
+    /// as well as both Buffer methods before observing the first property.
+    fn plain_stream_buffer(&self, id: ObjectId, length: usize) -> bool {
+        let (Some(&buffer), Some(&uint8), Some(&typed)) = (
+            self.builtin_prototypes.get("Buffer"),
+            self.builtin_prototypes.get("Uint8Array"),
+            self.builtin_prototypes.get("TypedArray"),
+        ) else {
+            return false;
+        };
+        let (Some(head), Some(proto), Some(bytes), Some(shared)) = (
+            self.heap.get(id.0 as usize),
+            self.ordinary_own_property_read_storage(buffer),
+            self.ordinary_own_property_read_storage(uint8),
+            self.ordinary_own_property_read_storage(typed),
+        ) else {
+            return false;
+        };
+        let Some(view) = head.typed_array.as_deref() else {
+            return false;
+        };
+        if !view.is_buffer
+            || view.length != length
+            || view.byte_length != length
+            || head.prototype != Some(buffer)
+            || proto.prototype != Some(uint8)
+            || bytes.prototype != Some(typed)
+            || !self.object_is_free_of_host_tables(id)
+            || self.is_module_namespace(id)
+            || self.typed_array_view_bytes(view).is_err()
+        {
+            return false;
+        }
+        for name in ["slice", "subarray"] {
+            let key = RuntimePropertyKey::from(name);
+            if head.contains_own_runtime_property(&key)
+                || proto
+                    .own_runtime_property_value(&key)
+                    .or_else(|| self.canonical_prototype_virtual_property(buffer, &key))
+                    != Self::buffer_prototype_method(name).map(Value::BuiltinFunction)
+            {
+                return false;
+            }
+        }
+        ["length", "buffer", "byteOffset"].into_iter().all(|name| {
+            let key = RuntimePropertyKey::from(name);
+            !head.contains_own_runtime_property(&key)
+                && !proto.contains_own_runtime_property(&key)
+                && !bytes.contains_own_runtime_property(&key)
+                && !shared.contains_own_runtime_property(&key)
+                && self.prototype_getter_at(typed, &key).is_some()
+        })
+    }
+
     fn observe_readable_fields(
         &mut self,
         id: ObjectId,
@@ -189,9 +259,13 @@ impl InterpreterCore {
                 .heap
                 .get(id.0 as usize)
                 .and_then(HeapObject::property_labels)
-                .and_then(|labels| labels.get(key))
-                .cloned()
-                .unwrap_or(Label::Public);
+                .and_then(|labels| labels.get(key));
+            let stored = if let Some(label) = stored {
+                self.check_temporary_memory_budget(Self::estimate_label_bytes(label))?;
+                label.clone()
+            } else {
+                Label::Public
+            };
             self.reflect_observe_own_data_property(id, &stored)?;
             self.capture_own_property_resolution_found_str(key, id);
         }
@@ -262,20 +336,42 @@ impl InterpreterCore {
         self.generic_get(Some(module), chunks, &length)?;
         self.observe_scoped_callback_result()?;
         self.observe_readable_fields(buffer, &["single", "offset"])?;
-        self.get_v(
-            module,
-            &Value::Str(first.clone()),
-            &RuntimePropertyKey::from("slice"),
-        )?;
-        self.observe_scoped_callback_result()?;
-        let piece = Value::Str(first.utf16_slice(start, end));
-        self.check_temporary_memory_budget(Self::estimate_value_bytes(&piece))?;
-        self.generic_set(
-            Some(module),
-            buffer,
-            &RuntimePropertyKey::from("offset"),
-            Value::Int(end as i64),
-        )?;
+        let piece = match first {
+            ReadableHead::Text(first) => {
+                self.get_v(
+                    module,
+                    &Value::Str(first.clone()),
+                    &RuntimePropertyKey::from("slice"),
+                )?;
+                self.observe_scoped_callback_result()?;
+                let piece = Value::Str(first.utf16_slice(start, end));
+                self.check_temporary_memory_budget(Self::estimate_value_bytes(&piece))?;
+                self.generic_set(
+                    Some(module),
+                    buffer,
+                    &RuntimePropertyKey::from("offset"),
+                    Value::Int(end as i64),
+                )?;
+                piece
+            }
+            ReadableHead::Bytes(id) => {
+                let head = Value::Object(id);
+                let view = self.buffer_like_view(&head)?;
+                self.get_v(module, &head, &length)?;
+                self.observe_scoped_callback_result()?;
+                let piece = self.readable_prefix_slice(module, id, &view, 0..end)?;
+                self.generic_get(Some(module), chunks, &length)?;
+                self.observe_scoped_callback_result()?;
+                let tail = self.readable_prefix_slice(module, id, &view, end..view.length)?;
+                self.generic_set(
+                    Some(module),
+                    buffer,
+                    &RuntimePropertyKey::from("single"),
+                    tail,
+                )?;
+                piece
+            }
+        };
         self.observe_readable_fields(state, &["length"])?;
         self.generic_set(Some(module), state, &length, Value::Int(remaining))?;
         self.observe_readable_fields(
@@ -291,6 +387,47 @@ impl InterpreterCore {
         #[cfg(test)]
         READABLE_PREFIXES.with(|count| count.set(count.get() + 1));
         Ok(piece)
+    }
+
+    /// The bounds here are known integers within one attached Uint8 view.
+    /// Retain the same observations and view registration as Buffer.slice.
+    /// Both results alias the original backing store, including after resize.
+    fn readable_prefix_slice(
+        &mut self,
+        module: &Ir3Module,
+        id: ObjectId,
+        view: &TypedArrayView,
+        range: std::ops::Range<usize>,
+    ) -> Result<Value, InterpreterError> {
+        let read = |core: &mut Self, name: &str| {
+            core.get_v(module, &Value::Object(id), &RuntimePropertyKey::from(name))?;
+            core.observe_scoped_callback_result()
+        };
+        read(self, "slice")?;
+        read(self, "subarray")?;
+        if self
+            .config
+            .node_builtins
+            .buffer_subarray_uses_typed_length()
+        {
+            self.observe_binary_source_object(id)?;
+        } else {
+            read(self, "length")?;
+        }
+        read(self, "buffer")?;
+        read(self, "byteOffset")?;
+        self.observe_binary_source_object(view.buffer)?;
+        // Admission checked the entire byte range before either allocation.
+        let offset = view.byte_offset + range.start;
+        let (_, _, _, bounds) = self.typed_array_view_shape_over(
+            TypedArrayKind::Uint8,
+            view.buffer,
+            offset,
+            Some(range.len()),
+        )?;
+        let result = self.alloc_buffer_view_object(view.buffer, offset, range.len())?;
+        self.register_buffer_view(result, bounds)?;
+        Ok(Value::Object(result))
     }
 
     pub(super) fn allocate_readable_with_state(

@@ -2701,11 +2701,18 @@ impl ObjectProperties {
         else {
             return None;
         };
+        // The IC deliberately excludes array length from generic data
+        // stores. Heap::append_packed_array_element has already checked
+        // the live dense shape, extensibility and absence of attribute or
+        // label overrides. Here we update both element and length together.
         if index >= DENSE_INDEX_LIMIT
             || tags[0].as_smi() != Some(index as i32)
             || !shape.is_array
+            || shape.is_frozen
+            || shape.is_builtin_prototype
+            || !shape.all_indices_writable
+            || shape.len() != 1
             || shape.key_at(0) != Some("length")
-            || !shape.is_slot_writable(0)
         {
             return None;
         }
@@ -4191,6 +4198,57 @@ mod tests {
         assert_eq!(sparse.append_inline_json_tag(0, text), None);
         assert_eq!(sparse.get_index_value(7), Some(Value::Int(1)));
         assert_eq!(sparse.get_index_value(0), None);
+    }
+
+    #[test]
+    fn dense_elems_packed_push_distinguishes_ic_length_from_read_only_length() {
+        use super::super::{InterpreterConfig, PropertyAttributes, RuntimePropertyKey};
+
+        let mut core = InterpreterCore::new(InterpreterConfig::quickjs_defaults(), "packed-length");
+        let shapes = (
+            core.shape_table.empty_array_shape_id(),
+            core.shape_table.dense_array_with_length_shape_id(),
+        );
+        let descriptor = core
+            .shape_table
+            .dense_array_with_length_descriptor()
+            .unwrap();
+        assert!(!descriptor.is_slot_writable(0));
+        let heap = &mut core.heap.value;
+        let id = heap.len();
+        heap.push_plain_empty(None, None, true, shapes.0);
+        heap.append_plain_dense_index_or_init(
+            id,
+            0,
+            Value::Int(1),
+            u64::MAX,
+            Some(descriptor),
+            shapes,
+        )
+        .unwrap();
+        assert_eq!(
+            heap.append_packed_array_element(id, 1, &Value::Int(2), 4, shapes.1),
+            Some(4)
+        );
+        let obj = heap.get_mut(id).unwrap();
+        assert_eq!(obj.properties.get_index_value(1), Some(Value::Int(2)));
+        assert_eq!(obj.properties.get_ordinary_slot(0), Some(&Value::Int(2)));
+        obj.property_attributes_mut().insert(
+            RuntimePropertyKey::String("length".into()),
+            PropertyAttributes {
+                writable: false,
+                enumerable: false,
+                configurable: false,
+            },
+        );
+        // Even a matching cached shape cannot override an explicit descriptor.
+        heap.set_slot_shape_id(id, shapes.1);
+        let before = heap.clone();
+        assert_eq!(
+            heap.append_packed_array_element(id, 2, &Value::Int(3), 4, shapes.1),
+            None
+        );
+        assert!(*heap == before);
     }
 
     #[test]

@@ -8251,50 +8251,39 @@ impl InterpreterCore {
     }
 
     pub(super) fn compute_ipdom_table(module: &Ir3Module) -> Arc<[usize]> {
+        // Even conditional instructions have at most two edges. A repeated
+        // target represents one edge, including a branch to its fallthrough.
+        fn targets([first, second]: [usize; 2]) -> impl Iterator<Item = usize> {
+            std::iter::once(first).chain((first != second).then_some(second))
+        }
+
         let n = module.instructions.len();
         let exit = n;
-        let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
-        let mut rev_succs: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
-        let mut try_handlers: Vec<usize> = Vec::new();
-
-        let add_edge =
-            |u: usize, v: usize, succs: &mut [Vec<usize>], rev_succs: &mut [Vec<usize>]| {
-                let target = v.min(exit);
-                if !succs[u].contains(&target) {
-                    succs[u].push(target);
-                    rev_succs[target].push(u);
-                }
-            };
-
+        let mut succs = Vec::with_capacity(n);
+        let mut offsets = vec![0usize; n + 2];
+        let mut try_handlers = Vec::new();
         for (i, instr) in module.instructions.iter().enumerate() {
-            match instr {
+            let pair = match instr {
                 Ir3Instruction::BeginTry {
                     catch_target,
                     finally_target,
                 } => {
                     let handler = finally_target.unwrap_or(*catch_target) as usize;
                     try_handlers.push(handler.min(exit));
-                    add_edge(i, i + 1, &mut succs, &mut rev_succs);
+                    [i + 1; 2]
                 }
                 Ir3Instruction::EndTry => {
                     try_handlers.pop();
-                    add_edge(i, i + 1, &mut succs, &mut rev_succs);
+                    [i + 1; 2]
                 }
                 Ir3Instruction::Halt
                 | Ir3Instruction::Return { .. }
                 | Ir3Instruction::ReturnUndefined
                 | Ir3Instruction::AsyncReturn { .. }
                 | Ir3Instruction::AsyncThrow { .. }
-                | Ir3Instruction::EndFinally => {
-                    add_edge(i, exit, &mut succs, &mut rev_succs);
-                }
-                Ir3Instruction::Throw { .. } => {
-                    let target = try_handlers.last().copied().unwrap_or(exit);
-                    add_edge(i, target, &mut succs, &mut rev_succs);
-                }
-                Ir3Instruction::Jump { target } => {
-                    add_edge(i, *target as usize, &mut succs, &mut rev_succs);
-                }
+                | Ir3Instruction::EndFinally => [exit; 2],
+                Ir3Instruction::Throw { .. } => [try_handlers.last().copied().unwrap_or(exit); 2],
+                Ir3Instruction::Jump { target } => [(*target as usize).min(exit); 2],
                 Ir3Instruction::JumpIf { target, .. }
                 | Ir3Instruction::JumpIfNot { target, .. }
                 | Ir3Instruction::JumpIfNullish { target, .. }
@@ -8305,41 +8294,58 @@ impl InterpreterCore {
                 | Ir3Instruction::ForOfNext {
                     done_target: target,
                     ..
-                } => {
-                    add_edge(i, i + 1, &mut succs, &mut rev_succs);
-                    add_edge(i, *target as usize, &mut succs, &mut rev_succs);
-                }
-                _ => {
-                    add_edge(i, i + 1, &mut succs, &mut rev_succs);
-                }
+                } => [i + 1, (*target as usize).min(exit)],
+                _ => [i + 1; 2],
+            };
+            for target in targets(pair) {
+                offsets[target] += 1;
+            }
+            succs.push(pair);
+        }
+
+        // Prefix sums give each target an exclusive end. Filling backwards
+        // converts them to starts and preserves ascending predecessor order.
+        // The extra offset after the synthetic exit stays at the total.
+        let mut edge_count = 0;
+        for offset in &mut offsets {
+            edge_count += *offset;
+            *offset = edge_count;
+        }
+        let mut predecessors = vec![0usize; edge_count];
+        for (u, &pair) in succs.iter().enumerate().rev() {
+            for target in targets(pair) {
+                offsets[target] -= 1;
+                predecessors[offsets[target]] = u;
             }
         }
 
         // Reverse-CFG postorder DFS rooted at `exit` so RPO index 0 is `exit`.
-        let mut visited = vec![false; n + 1];
-        let mut postorder = Vec::with_capacity(n + 1);
-        let mut stack: Vec<(usize, usize)> = vec![(exit, 0)];
-        visited[exit] = true;
-        while let Some((node, next_idx)) = stack.last_mut() {
-            let current = *node;
-            if *next_idx < rev_succs[current].len() {
-                let child = rev_succs[current][*next_idx];
-                *next_idx += 1;
-                if !visited[child] {
-                    visited[child] = true;
-                    stack.push((child, 0));
+        // Mark discovered nodes in the index array itself. Unreachable
+        // instructions retain MAX and therefore map to the synthetic exit.
+        let mut rpo_num = vec![usize::MAX; n + 1];
+        let mut rpo_nodes = Vec::with_capacity(n + 1);
+        {
+            let mut stack = vec![(exit, offsets[exit])];
+            rpo_num[exit] = 0;
+            while let Some((node, next_idx)) = stack.last_mut() {
+                if *next_idx < offsets[*node + 1] {
+                    let child = predecessors[*next_idx];
+                    *next_idx += 1;
+                    if rpo_num[child] == usize::MAX {
+                        rpo_num[child] = 0;
+                        stack.push((child, offsets[child]));
+                    }
+                } else {
+                    rpo_nodes.push(*node);
+                    stack.pop();
                 }
-            } else {
-                postorder.push(current);
-                stack.pop();
             }
         }
-
-        let rpo_len = postorder.len();
-        let mut rpo_nodes = Vec::with_capacity(rpo_len);
-        let mut rpo_num = vec![usize::MAX; n + 1];
-        for (idx, &node) in postorder.iter().rev().enumerate() {
-            rpo_nodes.push(node);
+        drop(predecessors);
+        drop(offsets);
+        rpo_nodes.reverse();
+        let rpo_len = rpo_nodes.len();
+        for (idx, &node) in rpo_nodes.iter().enumerate() {
             rpo_num[node] = idx;
         }
 
@@ -8366,7 +8372,7 @@ impl InterpreterCore {
             for idx in 1..rpo_len {
                 let u = rpo_nodes[idx];
                 let mut new_idom = usize::MAX;
-                for &succ in &succs[u] {
+                for succ in targets(succs[u]) {
                     let pred_rpo = rpo_num[succ];
                     if pred_rpo != usize::MAX && doms[pred_rpo] != usize::MAX {
                         new_idom = if new_idom == usize::MAX {

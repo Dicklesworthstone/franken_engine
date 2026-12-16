@@ -4797,6 +4797,158 @@ mod ifc_taint_closures_rc_c1 {
         );
     }
 
+    // Independent definition for small graphs. A strict postdominator cuts
+    // every route to the exit when removed. The closest such vertex is the
+    // immediate postdominator. No reverse edges or dominator solver involved.
+    fn check_implicit_flow_postdominators(module: &Ir3Module, edges: &[Vec<usize>]) {
+        let exit = edges.len();
+        assert_eq!(module.instructions.len(), exit);
+        let distances = |start: usize, removed: Option<usize>| {
+            let mut distance = vec![usize::MAX; exit + 1];
+            let mut pending = std::collections::VecDeque::from([start]);
+            distance[start] = 0;
+            while let Some(node) = pending.pop_front() {
+                if node == exit {
+                    continue;
+                }
+                for &next in &edges[node] {
+                    if Some(next) != removed && distance[next] == usize::MAX {
+                        distance[next] = distance[node] + 1;
+                        pending.push_back(next);
+                    }
+                }
+            }
+            distance
+        };
+        let actual = InterpreterCore::compute_ipdom_table(module);
+        assert_eq!(actual.len(), exit);
+        for (start, &slot) in actual.iter().enumerate() {
+            let distance = distances(start, None);
+            let expected = if distance[exit] == usize::MAX {
+                exit
+            } else {
+                (0..exit)
+                    .filter(|&v| v != start && distance[v] != usize::MAX)
+                    .filter(|&v| distances(start, Some(v))[exit] == usize::MAX)
+                    .min_by_key(|&v| distance[v])
+                    .unwrap_or(exit)
+            };
+            assert_eq!(slot, expected, "branch {start}, successors {edges:?}");
+        }
+    }
+
+    #[test]
+    fn implicit_flow_postdominators_match_all_small_jump_graphs() {
+        let mut module = module_for("0;");
+        module.instructions.clear();
+        check_implicit_flow_postdominators(&module, &[]);
+        // Every combination of conditional and unconditional transfers to
+        // any instruction, the exit, or one past it. Includes nonterminating
+        // regions and branches whose targets equal their fallthrough.
+        for mut code in 0..1_000u32 {
+            let mut edges = Vec::new();
+            module.instructions.clear();
+            for ip in 0..3 {
+                let target = (code % 10) / 2;
+                let end = target.min(3) as usize;
+                if code.is_multiple_of(2) {
+                    module.instructions.push(Ir3Instruction::Jump { target });
+                    edges.push(vec![end]);
+                } else {
+                    module
+                        .instructions
+                        .push(Ir3Instruction::JumpIf { cond: 0, target });
+                    edges.push(vec![ip + 1, end]);
+                }
+                code /= 10;
+            }
+            check_implicit_flow_postdominators(&module, &edges);
+        }
+    }
+
+    #[test]
+    fn implicit_flow_postdominators_follow_nested_handlers_iterators_and_terminals() {
+        use Ir3Instruction as Op;
+
+        let mut module = module_for("0;");
+        module.instructions = vec![
+            Op::BeginTry {
+                catch_target: 8,
+                finally_target: None,
+            },
+            Op::JumpIfNot { cond: 0, target: 5 },
+            Op::BeginTry {
+                catch_target: 7,
+                finally_target: Some(4),
+            },
+            Op::Throw { value: 0 },
+            Op::EndTry,
+            Op::Throw { value: 0 },
+            Op::EndTry,
+            Op::Throw { value: 0 },
+            Op::ForInNext {
+                iterator: 0,
+                value_dst: 1,
+                done_target: 11,
+            },
+            Op::ForOfNext {
+                iterator: 1,
+                value_dst: 0,
+                done_target: 8,
+            },
+            Op::EndFinally,
+            Op::JumpIfNullish {
+                cond: 0,
+                target: u32::MAX,
+            },
+            Op::Jump { target: 12 },
+            Op::Halt,
+            Op::Return { value: 0 },
+            Op::ReturnUndefined,
+            Op::AsyncReturn { value_reg: 0 },
+            Op::AsyncThrow { error_reg: 0 },
+        ];
+        let exit = module.instructions.len();
+        check_implicit_flow_postdominators(
+            &module,
+            &[
+                vec![1],
+                vec![2, 5],
+                vec![3],
+                vec![4],
+                vec![5],
+                vec![8],
+                vec![7],
+                vec![exit],
+                vec![9, 11],
+                vec![10, 8],
+                vec![exit],
+                vec![12, exit],
+                vec![12],
+                vec![exit],
+                vec![exit],
+                vec![exit],
+                vec![exit],
+                vec![exit],
+            ],
+        );
+    }
+
+    #[test]
+    fn implicit_flow_postdominators_handle_long_chains_and_dense_exit_fan_in() {
+        let mut module = module_for("0;");
+        const LEN: u32 = 65_536;
+        module.instructions = (1..=LEN)
+            .map(|target| Ir3Instruction::Jump { target })
+            .collect();
+        let chain = InterpreterCore::compute_ipdom_table(&module);
+        assert!(chain.iter().copied().eq(1..=LEN as usize));
+        module.instructions.fill(Ir3Instruction::ReturnUndefined);
+        let fan_in = InterpreterCore::compute_ipdom_table(&module);
+        assert_eq!(fan_in.len(), LEN as usize);
+        assert!(fan_in.iter().all(|&target| target == LEN as usize));
+    }
+
     #[test]
     fn implicit_flow_fingerprint_follows_the_dispatch_borrow_and_survives_table_eviction() {
         use core_streams_and_ifc::DispatchControlFlow;

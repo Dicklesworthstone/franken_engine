@@ -315,6 +315,9 @@ impl CausationGraph {
             return Err(GraphError::NodeAlreadyExists(node_id));
         }
 
+        let order = self
+            .order_after(Some(node_id), None)
+            .ok_or(GraphError::CyclicGraph)?;
         self.nodes.insert(node_id, node);
         self.adjacency.insert(node_id, Vec::new());
         self.reverse_adjacency.insert(node_id, Vec::new());
@@ -325,8 +328,7 @@ impl CausationGraph {
             .unwrap_or_default()
             .as_nanos() as u64;
 
-        // Recompute topological order
-        self.update_topological_order()?;
+        self.topological_order = order;
         self.update_graph_hash();
 
         Ok(node_id)
@@ -346,10 +348,12 @@ impl CausationGraph {
             return Err(GraphError::NodeNotFound(target));
         }
 
-        // Check for cycles
-        if self.would_create_cycle(source, target)? {
-            return Err(GraphError::CycleDetected(source, target));
-        }
+        // Validate the prospective graph in the same pass that determines
+        // its published order. A bounded ancestor query misses deep cycles,
+        // and a failure after insertion would invalidate the stored hash.
+        let order = self
+            .order_after(None, Some((source, target)))
+            .ok_or(GraphError::CycleDetected(source, target))?;
 
         if self.edges.contains_key(&edge_id) {
             return Err(GraphError::EdgeAlreadyExists(edge_id));
@@ -368,8 +372,7 @@ impl CausationGraph {
             .unwrap_or_default()
             .as_nanos() as u64;
 
-        // Recompute topological order
-        self.update_topological_order()?;
+        self.topological_order = order;
         self.update_graph_hash();
 
         Ok(edge_id)
@@ -417,19 +420,17 @@ impl CausationGraph {
         visited.insert(node_id);
 
         while let Some((current_id, depth)) = queue.pop_front() {
-            if depth > max_depth {
+            result.push(current_id);
+            if depth == max_depth {
                 continue;
             }
-
-            result.push(current_id);
 
             // Add direct causes
             if let Some(edge_ids) = self.reverse_adjacency.get(&current_id) {
                 for edge_id in edge_ids {
                     if let Some(edge) = self.edges.get(edge_id)
-                        && !visited.contains(&edge.source)
+                        && visited.insert(edge.source)
                     {
-                        visited.insert(edge.source);
                         queue.push_back((edge.source, depth + 1));
                     }
                 }
@@ -439,31 +440,29 @@ impl CausationGraph {
         Ok(result)
     }
 
-    /// Check if adding an edge would create a cycle.
-    fn would_create_cycle(&self, source: NodeId, target: NodeId) -> Result<bool, GraphError> {
-        // Adding `source -> target` closes a cycle iff a forward path `target ->...-> source`
-        // already exists — i.e. `target` is an ancestor of `source`. `get_causal_chain`
-        // walks `reverse_adjacency`, so it returns the queried node plus its ancestors; ask
-        // for the ancestors of `source` and check whether `target` is among them. (Querying
-        // `target` instead would test whether `source` is an ancestor of `target`, which only
-        // flags a redundant forward path, not a cycle, and misses real back-edges.)
-        let ancestors_of_source = self.get_causal_chain(source, 1000)?; // reasonable depth limit
-        Ok(ancestors_of_source.contains(&target))
-    }
-
-    /// Update the topological ordering of nodes.
-    fn update_topological_order(&mut self) -> Result<(), GraphError> {
-        let mut in_degree = BTreeMap::new();
+    /// Kahn traversal, treating the candidate as the last outgoing edge of
+    /// its source. That is its position in adjacency after a successful add,
+    /// so equal-degree ties and the order used by the hash are unchanged.
+    fn order_after(
+        &self,
+        added_node: Option<NodeId>,
+        candidate: Option<(NodeId, NodeId)>,
+    ) -> Option<Vec<NodeId>> {
+        let node_count = self.nodes.len() + usize::from(added_node.is_some());
+        let mut in_degree = BTreeMap::<NodeId, usize>::new();
         let mut queue = std::collections::VecDeque::new();
-        let mut result = Vec::new();
+        let mut result = Vec::with_capacity(node_count);
 
         // Calculate in-degree for all nodes
-        for node_id in self.nodes.keys() {
-            in_degree.insert(*node_id, 0);
+        for node_id in self.nodes.keys().copied().chain(added_node) {
+            in_degree.insert(node_id, 0);
         }
 
         for edge in self.edges.values() {
-            *in_degree.entry(edge.target).or_insert(0) += 1;
+            *in_degree.get_mut(&edge.target)? += 1;
+        }
+        if let Some((_, target)) = candidate {
+            *in_degree.get_mut(&target)? += 1;
         }
 
         // Add nodes with in-degree 0 to queue
@@ -477,27 +476,25 @@ impl CausationGraph {
         while let Some(node_id) = queue.pop_front() {
             result.push(node_id);
 
-            // Reduce in-degree of adjacent nodes
-            if let Some(edge_ids) = self.adjacency.get(&node_id) {
-                for edge_id in edge_ids {
-                    if let Some(edge) = self.edges.get(edge_id)
-                        && let Some(degree) = in_degree.get_mut(&edge.target)
-                    {
-                        *degree -= 1;
-                        if *degree == 0 {
-                            queue.push_back(edge.target);
-                        }
-                    }
+            let existing = self
+                .adjacency
+                .get(&node_id)
+                .into_iter()
+                .flatten()
+                .filter_map(|edge_id| self.edges.get(edge_id).map(|edge| edge.target));
+            let additional = candidate
+                .filter(|(source, _)| *source == node_id)
+                .map(|(_, target)| target);
+            for target in existing.chain(additional) {
+                let degree = in_degree.get_mut(&target)?;
+                *degree = degree.checked_sub(1)?;
+                if *degree == 0 {
+                    queue.push_back(target);
                 }
             }
         }
 
-        if result.len() != self.nodes.len() {
-            return Err(GraphError::CyclicGraph);
-        }
-
-        self.topological_order = result;
-        Ok(())
+        (result.len() == node_count).then_some(result)
     }
 
     /// Update the graph-level content hash.
@@ -517,12 +514,8 @@ impl CausationGraph {
         }
 
         // Hash all edges in deterministic order
-        let mut edge_ids: Vec<_> = self.edges.keys().collect();
-        edge_ids.sort();
-        for edge_id in edge_ids {
-            if let Some(edge) = self.edges.get(edge_id) {
-                hash_data.extend_from_slice(edge.content_hash.as_bytes());
-            }
+        for edge in self.edges.values() {
+            hash_data.extend_from_slice(edge.content_hash.as_bytes());
         }
 
         self.metadata.graph_hash = ContentHash::compute(&hash_data);

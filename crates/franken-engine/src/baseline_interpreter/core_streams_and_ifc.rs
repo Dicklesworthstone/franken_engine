@@ -4177,24 +4177,33 @@ impl InterpreterCore {
                     details: "private Readable.toArray accumulator lost dense array storage"
                         .to_string(),
                 })?;
-        let (element_key, next_length, element_bytes) = if let Some(value) = value.as_ref() {
+        let (next_length, released_bytes, element_bytes) = if let Some(value) = value.as_ref() {
             let next_length =
                 length
                     .checked_add(1)
                     .ok_or_else(|| InterpreterError::RangeError {
                         message: "Readable.toArray exceeds the maximum array length".to_string(),
                     })?;
-            let key = length.to_string();
-            if result_object.properties.contains_key(&key) {
+            let properties = &result_object.properties;
+            if properties.get_index_value(length).is_some() {
                 return Err(InterpreterError::InternalError {
                     details: "private Readable.toArray accumulator contains its next index"
                         .to_string(),
                 });
             }
-            let bytes = Self::estimate_property_entry_bytes(&key, value);
-            (Some(key), next_length, bytes)
+            // This is a private array, not an ordered string map. A wide
+            // chunk can also widen every previously packed integer. Use
+            // the same projection as a normal array append, including the
+            // one-time conversion to sparse storage at the dense limit.
+            let (released, acquired) = properties
+                .plain_array_append_delta(length, value, false)
+                .map_or_else(
+                    || properties.insert_delta(&length.to_string(), value),
+                    |bytes| (0, bytes),
+                );
+            (next_length, released, acquired)
         } else {
-            (None, length, 0)
+            (length, 0, 0)
         };
         let pump_bytes = if self.has_pending_readable_pump(object_id)
             || self.readable_pump_reservations.contains_key(&object_id)
@@ -4212,17 +4221,18 @@ impl InterpreterCore {
         // The state/scheduler helper can still refuse and restores both on
         // failure. Everything after it is an admitted, callback-free commit.
         self.commit_readable_state_and_schedule(object_id, projected)?;
-        if let Some(key) = element_key {
+        if let Some(value) = value {
             self.mutate_heap(|heap| {
                 let object = &mut heap[result.0 as usize];
-                object
-                    .properties
-                    .insert(key, value.expect("an appended element has a value"));
-                *object
-                    .properties
-                    .get_mut("length")
-                    .expect("private accumulator owns its length") =
-                    Value::Int(i64::from(next_length));
+                let properties = &mut object.properties;
+                properties.insert_index(length, value);
+                // A mutable Value reference would materialize the ordinary
+                // map, changing the length charge after admission.
+                if properties.ordinary_key_at_slot(0) != Some("length")
+                    || !properties.set_ordinary_slot_int(0, i64::from(next_length))
+                {
+                    properties.insert("length".into(), Value::Int(i64::from(next_length)));
+                }
                 object.cached_dense_length = Some(next_length);
             });
             self.gc_write_barrier(result);
@@ -4235,6 +4245,7 @@ impl InterpreterCore {
         }
         self.estimated_memory_bytes = self
             .estimated_memory_bytes
+            .saturating_sub(released_bytes)
             .saturating_add(element_bytes)
             .saturating_sub(previous_result_label_bytes)
             .saturating_add(result_label_bytes);

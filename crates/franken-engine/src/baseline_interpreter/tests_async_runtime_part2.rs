@@ -6646,6 +6646,80 @@ fn incremental_readable_to_array_chunk_commit_is_atomic_bd_305gi_2() {
 }
 
 #[test]
+fn incremental_readable_to_array_precharges_widening_the_prefix_bd_305gi_2() {
+    let append = |core: &mut InterpreterCore, readable, value| {
+        let projected = core
+            .clone_readable_state_with_budget(readable)?
+            .expect("live accumulator");
+        core.commit_readable_to_array_progress(readable, projected, Some(value))
+    };
+    let fixture = || {
+        let mut core = test_interpreter();
+        let Value::Object(readable) = core
+            .construct_stream_readable(RegRange { start: 0, count: 0 })
+            .expect("readable")
+        else {
+            panic!("Readable must be an object");
+        };
+        core.readable_to_array(Value::Object(readable)).unwrap();
+        for i in 0..32 {
+            append(&mut core, readable, Value::Int(i)).unwrap();
+        }
+        (core, readable)
+    };
+    let widen =
+        |core: &mut InterpreterCore, readable| append(core, readable, Value::Object(readable));
+    let ceiling = calibrate_readable_memory_ceiling(fixture, widen);
+    let (mut core, readable) = fixture();
+    let result = core.readable_from_streams[&readable]
+        .to_array_waiter
+        .as_ref()
+        .unwrap()
+        .result;
+    let bytes = core.estimated_memory_bytes();
+    let before = core.readable_from_streams[&readable].clone();
+    let pumps = core.pending_readable_from_pumps.clone();
+    let mut expected = (0..32).map(Value::Int).collect::<Vec<_>>();
+    assert_eq!(
+        core.heap[result.0 as usize].properties.estimated_bytes(),
+        8 + 32 * 4
+    );
+    assert_eq!(bytes, core.recompute_estimated_memory_bytes());
+
+    core.config.max_total_memory_bytes = ceiling - 1;
+    assert!(matches!(widen(&mut core, readable),
+        Err(InterpreterError::MemoryBudgetExceeded { requested_bytes, .. }) if requested_bytes == ceiling));
+    assert_eq!(core.readable_from_streams[&readable], before);
+    assert_eq!(core.pending_readable_from_pumps, pumps);
+    assert_eq!(core.read_array_like_values(result), expected);
+    assert_eq!(core.estimated_memory_bytes(), bytes);
+    assert_eq!(core.recompute_estimated_memory_bytes(), bytes);
+
+    core.config.max_total_memory_bytes = ceiling;
+    widen(&mut core, readable).expect("exact widened prefix admission");
+    expected.push(Value::Object(readable));
+    assert_eq!(core.read_array_like_values(result), expected);
+    assert_eq!(
+        core.heap[result.0 as usize].properties.estimated_bytes(),
+        8 + 33 * 8
+    );
+    assert_eq!(core.estimated_memory_bytes(), bytes + 32 * 4 + 8);
+    assert_eq!(
+        core.recompute_estimated_memory_bytes(),
+        core.estimated_memory_bytes()
+    );
+    core.config.max_total_memory_bytes = u64::MAX;
+    let overflow = Value::str("a string large enough to need a separate payload");
+    append(&mut core, readable, overflow.clone()).unwrap();
+    expected.push(overflow);
+    assert_eq!(core.read_array_like_values(result), expected);
+    assert_eq!(
+        core.recompute_estimated_memory_bytes(),
+        core.estimated_memory_bytes()
+    );
+}
+
+#[test]
 fn incremental_readable_to_array_retains_selection_labels_bd_305gi_2() {
     let module = test_module_with_functions(Vec::new(), Vec::new());
     for finite_source in [false, true] {
@@ -7859,8 +7933,13 @@ fn readable_from_iterator_reset_cancels_unstarted_thenable_body_bd_305gi_2() {
 
 #[test]
 fn readable_to_array_pending_chunk_survives_close_with_terminal_error_bd_305gi_2() {
-    for reject_chunk in [false, true] {
+    for (reject_chunk, allow_builtin) in [(false, false), (true, false), (true, true)] {
         let (mut core, module, readable, _, result) = readable_iterator_fixture(true, true);
+        if allow_builtin {
+            core.config
+                .granted_capabilities
+                .insert(RuntimeCapability::Builtin);
+        }
         let chunk = core.create_promise().expect("pending consumer chunk");
         core.set_object_property(result, "value".to_string(), Value::Promise(chunk.0))
             .expect("async iterator emits the raw Promise");
@@ -7962,8 +8041,21 @@ fn readable_to_array_pending_chunk_survives_close_with_terminal_error_bd_305gi_2
                 .expect("fulfill after the stream has closed");
             None
         };
-        core.run_event_loop_until_idle_with_module(Some(&module))
-            .expect("settle the retained consumer after its chunk");
+        let settlement = core.run_event_loop_until_idle_with_module(Some(&module));
+        if reject_chunk && !allow_builtin {
+            // Combining the late rejection with the earlier close invokes
+            // AggregateError. A single terminal error needs no such grant.
+            assert!(matches!(settlement,
+                Err(InterpreterError::CapabilityDenied { capability })
+                    if capability == "builtin:AggregateError"));
+            assert!(core.read_array_like_values(accumulator).is_empty());
+            assert_eq!(
+                core.estimated_memory_bytes(),
+                core.recompute_estimated_memory_bytes()
+            );
+            continue;
+        }
+        settlement.expect("settle the retained consumer after its chunk");
         let record = core.promise_store.get(consumer).expect("consumer result");
         assert_eq!(record.label, label);
         let crate::promise_model::PromiseState::Rejected(rejected) = &record.state else {

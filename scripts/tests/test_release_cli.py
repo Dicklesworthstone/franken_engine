@@ -116,6 +116,50 @@ class ReleaseCLI(unittest.TestCase):
         self.write("spliced.json", original)
         self.invoke(*replay, "spliced.json", status=2, error="strict re-execution divergence")
 
+    def test_composable_replay_binds_mode_and_every_property_event(self):
+        source = """const prices = { apple: 7, pear: 5 };
+const bins = [3, 5, 7];
+let total = 0;
+for (let i=0; i<4097; ++i) total += prices.apple + prices.pear;
+for (let i=0; i<2051; ++i) total += bins[i % 3];
+console.log(total);
+"""
+        legacy = self.execute("prices.js", source)
+        self.check_output(legacy, "59417")
+        self.assertNotIn("witness_mode", legacy["replay_input"])
+        original = legacy["replay_input"]["randomness_transcript"]["deterministic_witness"]
+        # Two own properties per invoice, one indexed read per bin and console.log.
+        self.assertEqual(original["event_count"], 2 * 4097 + 2051 + 1)
+
+        calls = ("run", "--goal", "script", "--extension-id", "warehouse-closing",
+                 "--input", "prices.js", "--witness-mode", "composable-v1")
+        fast = json.loads(self.invoke(*calls, "--out", "composed.json"))
+        self.assertEqual(fast, self.read("composed.json"))
+        safe = json.loads(self.invoke(*calls, "--safe-mode"))
+        for result in (fast, safe):
+            self.check_output(result, "59417")
+            self.assertEqual(result["instructions_executed"], legacy["instructions_executed"])
+            self.assertEqual(result["replay_input"]["witness_mode"], "composable-v1")
+        witness = fast["replay_input"]["randomness_transcript"]["deterministic_witness"]
+        self.assertEqual(witness, safe["replay_input"]["randomness_transcript"]["deterministic_witness"])
+        self.assertEqual(witness["event_count"], original["event_count"])
+        self.assertNotEqual(witness["digest"], original["digest"])
+
+        replay = ("replay", "run", "--mode", "strict", "--trace")
+        for name in ("prices.js.json", "composed.json"):
+            result = json.loads(self.invoke(*replay, name))
+            self.assertEqual(result["replay_kind"], "reexecution")
+            self.assertIs(result["complete"], True)
+            self.assertIs(result["randomness_transcript_match"], True)
+            self.assertEqual(result["divergence_count"], 0)
+        changed_mode = self.read("composed.json")
+        del changed_mode["replay_input"]["witness_mode"]
+        self.write("wrong-mode.json", changed_mode)
+        witness["digest"] ^= 1
+        self.write("wrong-digest.json", fast)
+        for name in ("wrong-mode.json", "wrong-digest.json"):
+            self.invoke(*replay, name, status=2, error="re-executed randomness transcript differs")
+
     def test_budget_exhaustion(self):
         complete = self.execute("full.js", SETTLEMENT, "--instruction-budget", "10000")
         self.check_output(complete, "coast,city:3695")

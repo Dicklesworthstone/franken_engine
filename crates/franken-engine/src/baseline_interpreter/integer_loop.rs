@@ -146,6 +146,42 @@ impl Induction {
     }
 }
 
+/// Bound a test-first projection with forward branches by the same exact
+/// unit-stride proof as a straight-line integer loop. The induction update
+/// must be reached on every path (checked by the caller).
+pub(super) fn projected_range(
+    registers: &[Value],
+    ops: &[FastOp],
+    lo: usize,
+    limit: u64,
+) -> Option<(i64, u64)> {
+    let [body @ .., update, compare, jump] = ops else {
+        return None;
+    };
+    let induction = Induction::recognize(
+        registers,
+        body,
+        *update,
+        *compare,
+        *jump,
+        Entry {
+            body: lo,
+            header: lo.checked_add(body.len() + 1)?,
+        },
+    )?;
+    if body.iter().any(|op| {
+        !matches!(op.opcode, Op::Jump | Op::JumpIf | Op::JumpIfNot)
+            && (op.dst == induction.counter || op.dst == induction.bound)
+    }) {
+        return None;
+    }
+    let count = limit.min(induction.until_exit).min(4096);
+    let last = induction.start + induction.stride * count as i64;
+    (MIN_SAFE_INTEGER..=MAX_SAFE_INTEGER)
+        .contains(&last)
+        .then_some((induction.stride, count))
+}
+
 // All inputs are exact JS integers. The sum and difference therefore fit
 // i64, but the product may overflow. A result that would change the Value
 // tag (including negative zero) must be evaluated by the ordinary interpreter.

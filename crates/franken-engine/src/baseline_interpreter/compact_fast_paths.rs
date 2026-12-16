@@ -13801,7 +13801,100 @@ mod tests {
         );
     }
 
+    #[test]
+    fn global_branch_batches_charge_only_taken_paths_in_order() {
+        // Per period: executed ticks, extra name-resolution ticks and
+        // physical writes, independently counted from the lowered paths.
+        for (src, answer, cycles, period, costs) in [
+            (
+                "var i=0,s=0;while(i<300){
+                   if((i&1)===0){s=s+i;}else{s=s-i;}i=i+1;}s;",
+                -150,
+                56,
+                2,
+                [49, 20, 24],
+            ),
+            (
+                "var i=0,s=0;while(i<300){
+                   if(i<250)s=s+1;if(i>=1&&i<=250)s=s+1;i=i+1;}s;",
+                500,
+                112,
+                1,
+                [35, 14, 17],
+            ),
+            (
+                "var i=0,s=0;while(i<300){
+                   if((i&1)===0&&i<250)s=s+1;
+                   if((i&3)===0||i>250)s=s+1;i=i+1;}s;",
+                237,
+                28,
+                4,
+                [128, 48, 63],
+            ),
+            (
+                "var i=301,s=0;while(i>0){if(i%3===1)s=s+7;i=i-1;}s;",
+                707,
+                37,
+                3,
+                [53, 20, 27],
+            ),
+        ] {
+            assert_fast_matches_tier_r(src, Value::Int(answer), 100_000);
+            assert_observed_batch(
+                src,
+                cycles * period,
+                (cycles - 2) * period,
+                1,
+                Some((period, costs.map(|cost| cost * cycles))),
+            );
+        }
+    }
+
+    #[test]
+    fn global_branch_batches_respect_crossings_carries_and_unsafe_increments() {
+        for (src, answer) in [
+            ("var i=0,s=0;while(i<3500){if(i===155)s=s+1;i=i+1;}s;", 1),
+            (
+                "var i=0,s=0;while(i<300){if(i<130)s=s+1;if(i>=130)s=s-2;i=i+1;}s;",
+                -210,
+            ),
+            (
+                "var i=0,s=9007199254740899;while(i<300){
+                if((i&1)===0)s=s+3;else s=s-2;i=i+1;}s;",
+                9007199254740990,
+            ),
+            (
+                "var i=0,s=0;while(i<300){if(s<64)s=s+1;else s=s+i;i=i+1;}s;",
+                42898,
+            ),
+            (
+                "var i=0,s=0;while(i<300){if((i&3)===1)i=i+1;else s=s-i;i=i+1;}s;",
+                -22425,
+            ),
+            (
+                "var i=0,s=0;while(i<300){if((i&7)<2)s=s+i;else s=s+1;i=i+1;}s;",
+                11510,
+            ),
+            (
+                "var i=0,s=0;while(i<1400){if(i%3===1)s=s-i;else s=s+7;i=i+1;}s;",
+                -320369,
+            ),
+        ] {
+            assert_fast_matches_tier_r(src, Value::Int(answer), 100_000);
+        }
+    }
+
     fn assert_property_batch(src: &str, trips: u64, reduced: u64, stores: u64) {
+        assert_observed_batch(src, trips, reduced, stores, None);
+    }
+
+    fn assert_observed_batch(
+        src: &str,
+        trips: u64,
+        reduced: u64,
+        stores: u64,
+        branch: Option<(u64, [u64; 3])>,
+    ) {
         use super::{FastOpcode as Op, InterpreterError, ModuleIcKey, WitnessMode, shape_loop};
         use crate::checkpoint::{CancellationToken, CheckpointGuard, DensityConfig, LoopSite};
 
@@ -13826,13 +13919,15 @@ mod tests {
             let callee = module.function_table.last().unwrap();
             let callee_ticks = calls * (module.instructions.len() as u64 - u64::from(callee.entry));
             let extra_ticks = if names == 0 { 4 * stores } else { 2 * names };
-            // Run one real trip to populate the property caches. Then
-            // require the batch itself, so scalar fallback cannot pass.
-            fast.config.instruction_budget = fast.instructions_executed + cost + callee_ticks;
-            assert!(
-                fast.execute_hoisted_fast_tarjan_quantum(&module, &program, quantum, &mut None)
-            );
-            assert_eq!(fast.ip, header, "warm-up left the loop in {mode:?}: {src}");
+            // Warm a full period, then require the actual batch so
+            // scalar fallback cannot pass these tests.
+            for _ in 0..branch.map_or(1, |(period, _)| period) {
+                fast.config.instruction_budget = fast.instructions_executed + cost + callee_ticks;
+                assert!(
+                    fast.execute_hoisted_fast_tarjan_quantum(&module, &program, quantum, &mut None)
+                );
+                assert_eq!(fast.ip, header, "warm-up left the loop in {mode:?}: {src}");
+            }
             let cache = fast
                 .ic_store
                 .take_or_create(ModuleIcKey::for_module(&module, mode));
@@ -13935,17 +14030,19 @@ mod tests {
             };
             assert_eq!(batch.iterations, trips);
             assert_eq!(batch.reduced, reduced, "{src} {mode:?}");
-            assert_eq!(
-                batch.ticks,
-                trips * (u64::from(quantum.scc_contiguous_len) + extra_ticks + callee_ticks)
+            let [ticks, extra, writes] = branch.map_or(
+                [
+                    trips * (u64::from(quantum.scc_contiguous_len) + extra_ticks + callee_ticks),
+                    trips * extra_ticks,
+                    trips * (ops.len() as u64 - 1 + callee_ticks + calls * u64::from(callee.arity)),
+                ],
+                |(_, costs)| costs,
             );
-            assert_eq!(batch.extra_ticks, trips * extra_ticks);
+            assert_eq!(batch.ticks, ticks, "{src} {mode:?}");
+            assert_eq!(batch.extra_ticks, extra, "{src} {mode:?}");
             assert_eq!(batch.calls.map_or(0, |(_, n)| n), calls * trips);
             if names != 0 {
-                assert_eq!(
-                    batch.writes,
-                    trips * (ops.len() as u64 - 1 + callee_ticks + calls * u64::from(callee.arity))
-                );
+                assert_eq!(batch.writes, writes, "{src} {mode:?}");
                 assert_eq!(
                     batch.written_oids(),
                     &[fast.name_resolving_global_object().unwrap()]
@@ -13960,9 +14057,15 @@ mod tests {
             assert_eq!(slow.ip, header);
             assert_eq!(fast.registers.value, slow.registers.value);
             assert_eq!(globals(&fast), globals(&slow));
+            if names != 0 {
+                assert_eq!(
+                    fast.seed_epoch + batch.writes,
+                    slow.seed_epoch,
+                    "{src} {mode:?}"
+                );
+            }
             if let Some((function, calls)) = batch.calls {
                 assert_eq!(batch.dirty_end, slow.register_dirty_end);
-                assert_eq!(fast.seed_epoch + batch.writes, slow.seed_epoch);
                 assert_eq!(
                     fast.jit_function_call_counts[&function] + calls,
                     slow.jit_function_call_counts[&function]

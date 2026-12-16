@@ -975,6 +975,43 @@ fn invariant_field(
     Some(value)
 }
 
+// The header runs first. The projected counter update occupies the IP of
+// the original tail LoadName and thus records that read at its true position.
+#[inline(never)]
+fn observe_cycles(
+    batch: &super::branch_loop::GlobalCycles,
+    header: usize,
+    loads: u32,
+    words: &[u64],
+    ranges: &[(usize, usize); MAX_STEPS],
+    mode: WitnessMode,
+    witness: &mut DeterministicEventWitness,
+) -> Option<u64> {
+    let mut cycle = [0; MAX_WITNESS_WORDS * 4];
+    let mut len = 0usize;
+    let mut events = 0;
+    for path in &batch.visited[..batch.period] {
+        let mut sites = path & loads;
+        events += 1 + u64::from(sites.count_ones());
+        let mut ip = header;
+        loop {
+            let (start, end) = ranges[ip];
+            let next = len + (end - start);
+            cycle
+                .get_mut(len..next)?
+                .copy_from_slice(&words[start..end]);
+            len = next;
+            if sites == 0 {
+                break;
+            }
+            ip = sites.trailing_zeros() as usize;
+            sites &= sites - 1;
+        }
+    }
+    fold_witness_words_repeated(mode, witness, &cycle[..len], events, batch.cycles);
+    Some(events * batch.cycles)
+}
+
 // The temporary holding a function may be forwarded only to a call which
 // overwrites it. Reject arguments or intervening uses that need the copy.
 fn forward_target(body: &[FastOp], ip: usize, target: u16, code: &mut [FastOp]) -> bool {
@@ -1023,7 +1060,11 @@ fn attempt_globals(
     // Both loads name the counter. The test immediately overwrites its
     // scratch register. Postfix updates may keep both the old and new value.
     let calls = body.iter().any(|op| op.opcode == Op::Call);
+    let branching = body
+        .iter()
+        .any(|op| matches!(op.opcode, Op::JumpIf | Op::JumpIfNot));
     if (calls && limits.leaf.is_none())
+        || (calls && branching)
         || load.opcode != Op::LoadName
         || test.opcode != Op::LoadName
         || store.opcode != Op::PutName
@@ -1085,13 +1126,18 @@ fn attempt_globals(
     let mut word_len = 0;
     let mut reads = 0u64;
     let mut field_reads = 0u64;
+    let mut name_ranges = [(0, 0); MAX_STEPS];
+    let mut name_loads = 0u32;
     let mut code = [FastOp::BASELINE; MAX_STEPS];
     let header = ops.len() - 3;
     // The test executes first on every charged trip. Record its witness
     // before those of the body, even though its IP is numerically higher.
     for ip in std::iter::once(header).chain(0..header) {
         let op = ops[ip];
-        if op.opcode != Op::PutName {
+        if !matches!(
+            op.opcode,
+            Op::PutName | Op::Jump | Op::JumpIf | Op::JumpIfNot
+        ) {
             if !InterpreterCore::static_register_value(&registers[usize::from(op.dst)]) {
                 return AttemptOutcome::Ineligible;
             }
@@ -1102,9 +1148,26 @@ fn attempt_globals(
                 let Some(cache) = ic_table.slots.get(lo + ip) else {
                     return AttemptOutcome::Ineligible;
                 };
-                if matches!(cache, IpIcSlot::Empty) {
+                // In a conditional body a cold arm may use a binding that's
+                // already proven at another site in this very loop.
+                let cache = if branching && matches!(cache, IpIcSlot::Empty) {
+                    let Some(warm) = ops.iter().enumerate().find_map(|(i, other)| {
+                        if other.opcode != op.opcode || other.payload != op.payload {
+                            return None;
+                        }
+                        ic_table
+                            .slots
+                            .get(lo + i)
+                            .filter(|c| matches!(c, IpIcSlot::GlobalName { .. }))
+                    }) else {
+                        return AttemptOutcome::Defer;
+                    };
+                    warm
+                } else if matches!(cache, IpIcSlot::Empty) {
                     return AttemptOutcome::Defer;
-                }
+                } else {
+                    cache
+                };
                 let IpIcSlot::GlobalName {
                     global_id,
                     global_shape_id,
@@ -1158,6 +1221,7 @@ fn attempt_globals(
                     end - 1
                 };
                 let (dst, src) = if op.opcode == Op::LoadName {
+                    let start = word_len;
                     if limits.witness_mode != WitnessMode::BoundaryOnly
                         && !name_witness.append_mix_words_into(
                             limits.witness_mode,
@@ -1166,6 +1230,10 @@ fn attempt_globals(
                         )
                     {
                         return AttemptOutcome::Ineligible;
+                    }
+                    if branching {
+                        name_loads |= 1 << ip;
+                        name_ranges[ip] = (start, word_len);
                     }
                     reads += 1;
                     (op.dst, reg as u16)
@@ -1178,6 +1246,7 @@ fn attempt_globals(
                     // contains this receiver and has no competing definition.
                     // The slot and the receiver stay immutable in this plan.
                     if calls
+                        || branching
                         || id == gid
                         || op.opcode != Op::LoadName
                         || registers[usize::from(dst)] != frame[reg]
@@ -1237,6 +1306,21 @@ fn attempt_globals(
                     && u64::from(op.rhs).saturating_add(op.payload) <= width as u64 => {}
             Op::Move => code[ip] = FastOp { rhs: op.lhs, ..op },
             Op::Inc | Op::Dec if ip == header - 2 => code[ip] = op,
+            Op::Lt
+            | Op::Lte
+            | Op::Gt
+            | Op::Gte
+            | Op::Eq
+            | Op::NotEq
+            | Op::StrictEq
+            | Op::StrictNotEq
+            | Op::JumpIf
+            | Op::JumpIfNot
+            | Op::Jump
+                if branching =>
+            {
+                code[ip] = op
+            }
             Op::Add
             | Op::Sub
             | Op::Mul
@@ -1284,9 +1368,58 @@ fn attempt_globals(
         }
     }
     let iterations;
+    let mut branch_cost = None;
     #[cfg(test)]
     let reduced;
-    let leaf = if calls {
+    let leaf = if branching {
+        let Some(window) = limits.window(core, ticks) else {
+            return limits.defer();
+        };
+        let Some(batch) = super::branch_loop::project_globals(
+            &mut frame[..end],
+            &code[..len],
+            lo,
+            width,
+            window.cap,
+        ) else {
+            return AttemptOutcome::Ineligible;
+        };
+        iterations = batch.cycles * batch.period as u64;
+        #[cfg(test)]
+        {
+            reduced = iterations - batch.period as u64 * 2;
+        }
+        let Some(actual_reads) = observe_cycles(
+            &batch,
+            header,
+            name_loads,
+            &words[..word_len],
+            &name_ranges,
+            limits.witness_mode,
+            &mut witness,
+        ) else {
+            return AttemptOutcome::Ineligible;
+        };
+        // The test load and the tail load/store pair disappeared from the
+        // projected code. Each costs a write and a tick on every path.
+        let extra = 2 * actual_reads;
+        let elapsed = batch.ticks + 3 * iterations + extra;
+        if let Some(guard) = limits.checkpoint {
+            let mut next = limits.ticks_until_checkpoint;
+            while next <= elapsed {
+                if guard.is_cancel_pending() {
+                    return AttemptOutcome::CancelPending;
+                }
+                next = next.saturating_add(core.config.checkpoint_density);
+            }
+            if guard.is_cancel_pending() {
+                return AttemptOutcome::CancelPending;
+            }
+        }
+        written = batch.written | (1 << load.dst) | (1 << update.dst);
+        branch_cost = Some((elapsed, extra, batch.writes + 3 * iterations));
+        None
+    } else if calls {
         let Some(leaf_limits) = limits.leaf else {
             return AttemptOutcome::Ineligible;
         };
@@ -1379,23 +1512,31 @@ fn attempt_globals(
             debug_assert_eq!(ok, Some(true), "verified numeric global write-back");
         }
     }
-    fold_witness_words_repeated(
-        limits.witness_mode,
-        &mut witness,
-        &words[..word_len],
-        reads + field_reads,
-        iterations,
-    );
+    let (ticks, extra_ticks, writes) = if let Some(cost) = branch_cost {
+        cost
+    } else {
+        fold_witness_words_repeated(
+            limits.witness_mode,
+            &mut witness,
+            &words[..word_len],
+            reads + field_reads,
+            iterations,
+        );
+        (
+            leaf.as_ref().map_or(ticks * iterations, |b| b.ticks),
+            2 * reads * iterations,
+            leaf.as_ref()
+                .map_or((ops.len() as u64 - 1) * iterations, |b| b.writes),
+        )
+    };
     AttemptOutcome::Ran(Batch {
         iterations,
         calls: leaf.as_ref().map(|b| (b.function, b.calls)),
         #[cfg(test)]
         reduced,
-        ticks: leaf.as_ref().map_or(ticks * iterations, |b| b.ticks),
-        extra_ticks: 2 * reads * iterations,
-        writes: leaf
-            .as_ref()
-            .map_or((ops.len() as u64 - 1) * iterations, |b| b.writes),
+        ticks,
+        extra_ticks,
+        writes,
         dirty_end: leaf.map_or(dirty_end, |b| b.dirty_end),
         det_witness: witness,
         written_oids: [gid; MAX_PROP_SLOTS],

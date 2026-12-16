@@ -343,6 +343,27 @@ impl Plan {
 
     #[inline]
     fn run(&mut self, body: &[FastOp], limit: u64) -> Option<u64> {
+        self.run_traced(body, limit, |_| {})
+    }
+
+    fn publish(&mut self, registers: &mut [Value]) {
+        while self.written != 0 {
+            let i = self.written.trailing_zeros() as usize;
+            self.written &= self.written - 1;
+            registers[i] = if self.integers & (1 << i) == 0 {
+                Value::Bool(self.values[i] != 0)
+            } else {
+                Value::Int(self.values[i])
+            };
+        }
+    }
+
+    fn run_traced(
+        &mut self,
+        body: &[FastOp],
+        limit: u64,
+        mut visited: impl FnMut(usize),
+    ) -> Option<u64> {
         let condition = self.condition;
         let inputs = (1_u64 << condition.lhs) | (1 << condition.rhs);
         let output = 1_u64 << condition.dst;
@@ -367,6 +388,7 @@ impl Plan {
             self.ticks += 2 + u64::from(self.start.cost);
             let mut ip = usize::from(self.start.next);
             while ip < body.len() {
+                visited(ip);
                 let step = self.steps[ip];
                 if self.integers & step.inputs != step.inputs {
                     return None;
@@ -395,6 +417,229 @@ impl Plan {
         }
         Some(trips)
     }
+}
+
+// A projected global loop has no guest calls. Moves stand for name loads
+// and stores. Only a fixed numeric input, the counter, or the accumulator
+// plus an affine increment may reach an operation on a repeated path.
+#[derive(Clone, Copy)]
+enum Source {
+    Unknown,
+    Fixed(i64),
+    Counter,
+    Sum { bias: i64, slope: i64 },
+}
+
+const MAX_PERIOD: usize = 16;
+
+pub(super) struct GlobalCycles {
+    pub(super) visited: [u32; MAX_PERIOD],
+    pub(super) period: usize,
+    pub(super) cycles: u64,
+    pub(super) written: u32,
+    pub(super) ticks: u64,
+    pub(super) writes: u64,
+}
+
+struct Phase {
+    first: i64,
+    last: i64,
+    period: i64,
+    increment_bound: i128,
+}
+
+impl Phase {
+    /// Certify just the path actually reached. A counter comparison must
+    /// agree at both endpoints of this residue class. Equality on a changing
+    /// counter could flip twice, so only compare equality on fixed values.
+    fn prove(
+        &mut self,
+        mut inputs: [Source; SLOTS],
+        body: &[FastOp],
+        mut path: u32,
+        acc: usize,
+    ) -> Option<i64> {
+        use Source::{Counter, Fixed, Sum, Unknown};
+        while path != 0 {
+            let ip = path.trailing_zeros() as usize;
+            path &= path - 1;
+            let op = body[ip];
+            let a = inputs[slot(op.lhs)];
+            let b = inputs[slot(op.rhs)];
+            let value = match (op.opcode, a, b) {
+                (Op::Move, Unknown, _) => return None,
+                (Op::Move, v, _) => v,
+                (Op::BitAnd, Counter, Fixed(mask)) | (Op::BitAnd, Fixed(mask), Counter)
+                    if (self.period as u64).is_power_of_two()
+                        && (0..self.period).contains(&mask) =>
+                {
+                    Fixed(self.first & mask)
+                }
+                (Op::Mod, Counter, Fixed(n))
+                    if n > 0 && self.period % n == 0 && self.first.min(self.last) >= 0 =>
+                {
+                    Fixed(self.first % n)
+                }
+                (Op::Add, Sum { bias, slope }, Fixed(k))
+                | (Op::Add, Fixed(k), Sum { bias, slope }) => Sum {
+                    bias: bias.checked_add(k)?,
+                    slope,
+                },
+                (Op::Sub, Sum { bias, slope }, Fixed(k)) => Sum {
+                    bias: bias.checked_sub(k)?,
+                    slope,
+                },
+                (Op::Add, Sum { bias, slope }, Counter)
+                | (Op::Add, Counter, Sum { bias, slope }) => Sum {
+                    bias,
+                    slope: slope + 1,
+                },
+                (Op::Sub, Sum { bias, slope }, Counter) => Sum {
+                    bias,
+                    slope: slope - 1,
+                },
+                (cmp, Fixed(x), Fixed(y)) => {
+                    compare(cmp, x, y)?;
+                    Unknown
+                }
+                (cmp @ (Op::Lt | Op::Lte | Op::Gt | Op::Gte), Counter, Fixed(k))
+                    if compare(cmp, self.first, k)? == compare(cmp, self.last, k)? =>
+                {
+                    Unknown
+                }
+                (cmp @ (Op::Lt | Op::Lte | Op::Gt | Op::Gte), Fixed(k), Counter)
+                    if compare(cmp, k, self.first)? == compare(cmp, k, self.last)? =>
+                {
+                    Unknown
+                }
+                _ => return None,
+            };
+            if let Sum { bias, slope } = value {
+                for i in [self.first, self.last] {
+                    let delta = i128::from(bias) + i128::from(slope) * i128::from(i);
+                    self.increment_bound = self.increment_bound.max(delta.abs());
+                }
+            }
+            inputs[slot(op.dst)] = value;
+        }
+        let Sum { slope, .. } = inputs[acc] else {
+            return None;
+        };
+        Some(slope)
+    }
+}
+
+/// Trace one period through the real forward edges and prove each path
+/// repeats. Project complete cycles, then execute the last period to restore
+/// every temporary (including values only written on one side of a branch).
+pub(super) fn project_globals(
+    registers: &mut [Value],
+    ops: &[FastOp],
+    lo: usize,
+    width: usize,
+    limit: u64,
+) -> Option<GlobalCycles> {
+    use Source::{Counter, Fixed, Sum, Unknown};
+    let (stride, count) = super::super::integer_loop::projected_range(registers, ops, lo, limit)?;
+    let mut plan = Plan::prepare(registers, ops, lo)?;
+    let body = &ops[..ops.len() - 2];
+    let (update, prefix) = body.split_last()?;
+    let counter = slot(update.dst);
+    if registers.len() > u32::BITS as usize || counter < width {
+        return None;
+    }
+    let mut changed = 1u64 << plan.condition.dst;
+    for op in body {
+        if !matches!(op.opcode, Op::Jump | Op::JumpIf | Op::JumpIfNot) {
+            changed |= 1 << op.dst;
+        }
+    }
+    let globals = changed & (!0u64 << width) & !(1 << counter);
+    if globals.count_ones() != 1 || plan.integers & globals == 0 {
+        return None;
+    }
+    let acc = globals.trailing_zeros() as usize;
+    let seed = plan.values[acc];
+    let start = plan.values[counter];
+    let mut inputs = [Unknown; SLOTS];
+    for (i, input) in inputs.iter_mut().enumerate() {
+        if (plan.integers & !changed) & (1 << i) != 0 {
+            *input = Fixed(plan.values[i]);
+        }
+    }
+    inputs[counter] = Counter;
+    inputs[acc] = Sum { bias: 0, slope: 0 };
+    let mut period = 1;
+    for op in prefix {
+        match op.opcode {
+            Op::BitAnd => {
+                let ((Fixed(k), _) | (_, Fixed(k))) = (inputs[slot(op.lhs)], inputs[slot(op.rhs)])
+                else {
+                    return None;
+                };
+                let mask = usize::try_from(k).ok()?;
+                if mask >= MAX_PERIOD {
+                    return None;
+                }
+                period = period.max((mask + 1).next_power_of_two());
+            }
+            Op::Mod => {
+                let Fixed(n) = inputs[slot(op.rhs)] else {
+                    return None;
+                };
+                period = period.max(usize::try_from(n).ok()?);
+            }
+            _ => {}
+        }
+    }
+    if period > MAX_PERIOD || count < MIN_TRIPS.max(2 * period as u64) {
+        return None;
+    }
+    let cycles = count / period as u64;
+    let trips = period as u64 * cycles;
+    let step = stride * period as i64;
+    let skipped = (cycles - 1) as i64;
+    let mut visited = [0; MAX_PERIOD];
+    let update_bit = 1u32 << prefix.len();
+    let mut slope = 0i64;
+    for path in &mut visited[..period] {
+        let first = plan.values[counter];
+        if plan.run_traced(body, 1, |ip| *path |= 1 << ip)? != 1 || *path & update_bit == 0 {
+            return None;
+        }
+        let mut phase = Phase {
+            first,
+            last: first + step * skipped,
+            period: period as i64,
+            increment_bound: 0,
+        };
+        slope += phase.prove(inputs, prefix, *path ^ update_bit, acc)?;
+        if i128::from(seed).abs() + phase.increment_bound * i128::from(trips)
+            > i128::from(MAX_SAFE_INTEGER)
+        {
+            return None;
+        }
+    }
+    let result = GlobalCycles {
+        visited,
+        period,
+        cycles,
+        written: plan.written as u32,
+        ticks: plan.ticks * cycles,
+        writes: plan.writes * cycles,
+    };
+    let delta = i128::from(plan.values[acc] - seed);
+    let pairs = skipped * (skipped - 1) / 2;
+    plan.values[acc] = i64::try_from(
+        i128::from(seed) + delta * i128::from(skipped) + i128::from(slope * step * pairs),
+    )
+    .ok()?;
+    plan.values[counter] = start + step * skipped;
+    if plan.run(body, period as u64)? != period as u64 {
+        return None;
+    }
+    plan.publish(registers);
+    Some(result)
 }
 
 /// The caller bounds complete trips by the verified worst path, remaining
@@ -449,15 +694,7 @@ pub(super) fn attempt(
         return None;
     }
     let dirty_end = (u64::BITS - plan.written.leading_zeros()) as usize;
-    while plan.written != 0 {
-        let i = plan.written.trailing_zeros() as usize;
-        plan.written &= plan.written - 1;
-        registers[i] = if plan.integers & (1 << i) == 0 {
-            Value::Bool(plan.values[i] != 0)
-        } else {
-            Value::Int(plan.values[i])
-        };
-    }
+    plan.publish(registers);
     Some(Batch {
         iterations,
         #[cfg(test)]
@@ -488,6 +725,78 @@ mod tests {
 
     fn registers() -> [Value; 6] {
         [0, 0, 1, 0, 0, 128].map(Value::Int)
+    }
+
+    // The global counter and accumulator have private slots 5 and 6.
+    // Both arms reuse the comparison register for arithmetic.
+    const GLOBAL: [FastOp; 16] = [
+        FastOp::new(Op::Move, 0, 3, 5, 5, 0),
+        FastOp::new(Op::BitAnd, 0, 3, 3, 1, 0),
+        FastOp::new(Op::StrictNotEq, 0, 3, 3, 0, 0),
+        FastOp::new(Op::JumpIf, 0, 0, 3, 0, 29),
+        FastOp::new(Op::Move, 0, 3, 6, 6, 0),
+        FastOp::new(Op::Move, 0, 4, 5, 5, 0),
+        FastOp::new(Op::Add, 0, 3, 3, 4, 0),
+        FastOp::new(Op::Move, 0, 6, 3, 3, 0),
+        FastOp::new(Op::Jump, 0, 0, 0, 0, 33),
+        FastOp::new(Op::Move, 0, 3, 6, 6, 0),
+        FastOp::new(Op::Move, 0, 4, 5, 5, 0),
+        FastOp::new(Op::Sub, 0, 3, 3, 4, 0),
+        FastOp::new(Op::Move, 0, 6, 3, 3, 0),
+        FastOp::new(Op::Add, 0, 5, 5, 1, 0),
+        FastOp::new(Op::Lt, 0, 3, 5, 2, 0),
+        FastOp::new(Op::JumpIf, 0, 0, 3, 0, 20),
+    ];
+
+    #[test]
+    fn projected_global_cycles_match_each_taken_edge_and_partial_limit() {
+        for start in [-11, 0, 9] {
+            for cap in [8, 17, 113, 127, 256, 4096] {
+                let mut values = [0, 1, 253, 0, 0, start, 13].map(Value::Int);
+                let mut reference = values.clone();
+                let batch = project_globals(&mut values, &GLOBAL, 20, 5, cap).unwrap();
+                assert_eq!(batch.period, 2);
+                let trips = cap.min((253 - start) as u64) & !1;
+                assert_eq!(batch.cycles * 2, trips);
+                assert_eq!(batch.ticks, 23 * batch.cycles);
+                assert_eq!(batch.writes, 9 * trips);
+                let scalar = attempt(&mut reference, &GLOBAL, 20, trips, 13, 19, || false).unwrap();
+                assert_eq!(scalar.reduced, 0);
+                assert_eq!(values, reference);
+                assert_eq!(batch.ticks, scalar.ticks);
+                assert_eq!(batch.writes, scalar.writes);
+                for (offset, sites) in batch.visited[..2].iter().enumerate() {
+                    let even = (start + offset as i64) & 1 == 0;
+                    assert_eq!(
+                        *sites,
+                        0b111 | (0b1111 << if even { 4 } else { 9 }) | (1 << 13)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn projected_global_cycles_reject_crossings_overflow_and_loop_carried_scratch() {
+        let initial = [0, 1, 300, 0, 0, 0, 7].map(Value::Int);
+        for (site, op) in [
+            (1, FastOp::new(Op::Move, 0, 3, 5, 5, 0)), // Nonperiodic equality.
+            (2, FastOp::new(Op::Lt, 0, 3, 5, 1, 0)),   // Crossing.
+            (5, FastOp::new(Op::Move, 0, 4, 4, 4, 0)), // Cross-trip value.
+            (8, FastOp::new(Op::Jump, 0, 0, 0, 0, 34)), // Skips update.
+            (12, FastOp::new(Op::Move, 0, 5, 3, 3, 0)), // Rewrites counter.
+        ] {
+            let mut values = initial.clone();
+            let mut ops = GLOBAL;
+            ops[site] = op;
+            assert!(project_globals(&mut values, &ops, 20, 5, 128).is_none());
+            assert_eq!(values, initial);
+        }
+        let mut values = initial;
+        values[6] = Value::Int(MAX_SAFE_INTEGER - 1);
+        let before = values.clone();
+        assert!(project_globals(&mut values, &GLOBAL, 20, 5, 128).is_none());
+        assert_eq!(values, before);
     }
 
     #[test]

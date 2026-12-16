@@ -419,7 +419,7 @@ pub struct QueryMetadata {
 pub struct ForensicQueryEngine {
     /// The causation graph being queried.
     graph: CausationGraph,
-    /// Cache for previously computed results.
+    /// Most recent request per ID. The complete request is in the result.
     result_cache: BTreeMap<String, ForensicQueryResult>,
     /// Configuration for the query engine.
     config: QueryEngineConfig,
@@ -468,6 +468,11 @@ impl ForensicQueryEngine {
         }
     }
 
+    /// Effective query limits and influence policy for this graph.
+    pub fn config(&self) -> &QueryEngineConfig {
+        &self.config
+    }
+
     /// Execute a forensic query against the causation graph.
     pub fn execute_query(
         &mut self,
@@ -476,11 +481,13 @@ impl ForensicQueryEngine {
         let start_time = std::time::Instant::now();
 
         // Check cache if enabled
-        if self.config.enable_caching {
-            let cache_key = self.compute_cache_key(&query)?;
-            if let Some(cached_result) = self.result_cache.get(&cache_key) {
-                return Ok(cached_result.clone());
-            }
+        // IDs may be reused with a new limit, filter or timestamp. Compare
+        // the complete typed query without serializing and hashing it twice.
+        if self.config.enable_caching
+            && let Some(previous) = self.result_cache.get(&query.query_id)
+            && previous.query == query
+        {
+            return Ok(previous.clone());
         }
 
         // Execute the query based on its type
@@ -543,8 +550,8 @@ impl ForensicQueryEngine {
 
         // Cache the result if enabled
         if self.config.enable_caching {
-            let cache_key = self.compute_cache_key(&query)?;
-            self.result_cache.insert(cache_key, final_result.clone());
+            self.result_cache
+                .insert(query.query_id, final_result.clone());
         }
 
         Ok(final_result)
@@ -571,6 +578,28 @@ impl ForensicQueryEngine {
         target_node: NodeId,
         max_depth: usize,
     ) -> Result<CausalSubgraph, QueryError> {
+        self.extract_influences(target_node, max_depth, InfluenceWeight::ZERO, None)
+    }
+
+    fn check_subgraph_size(&self, len: usize) -> Result<(), QueryError> {
+        if len > self.config.max_subgraph_size as usize {
+            return Err(QueryError::SubgraphTooLarge(
+                u32::try_from(len).unwrap_or(u32::MAX),
+            ));
+        }
+        Ok(())
+    }
+
+    fn extract_influences(
+        &self,
+        target_node: NodeId,
+        max_depth: usize,
+        threshold: InfluenceWeight,
+        filters: Option<&QueryParameters>,
+    ) -> Result<CausalSubgraph, QueryError> {
+        if !self.graph.nodes.contains_key(&target_node) {
+            return Err(QueryError::NodeNotFound(target_node));
+        }
         let mut visited_nodes = BTreeSet::new();
         let mut visited_edges = BTreeSet::new();
         let mut queue = VecDeque::new();
@@ -586,11 +615,31 @@ impl ForensicQueryEngine {
             // Add all incoming edges and their source nodes
             if let Some(incoming_edges) = self.graph.reverse_adjacency.get(&node_id) {
                 for edge_id in incoming_edges {
-                    if let Some(edge) = self.graph.edges.get(edge_id) {
+                    if let Some(edge) = self.graph.edges.get(edge_id)
+                        && edge.weight >= threshold
+                    {
+                        if let Some(allowed) =
+                            filters.and_then(|p| p.causation_type_filter.as_ref())
+                            && !allowed.contains(&edge.causation_type)
+                        {
+                            continue;
+                        }
+                        // Aggregates have no factor. Traverse them to reach
+                        // the evidence and decisions the filter applies to.
+                        if let Some(allowed) =
+                            filters.and_then(|p| p.decision_factor_filter.as_ref())
+                            && let Some(factor) = self
+                                .graph
+                                .nodes
+                                .get(&edge.source)
+                                .and_then(Self::node_decision_factor)
+                            && !allowed.contains(&factor)
+                        {
+                            continue;
+                        }
                         visited_edges.insert(*edge_id);
 
-                        if !visited_nodes.contains(&edge.source) {
-                            visited_nodes.insert(edge.source);
+                        if visited_nodes.insert(edge.source) {
                             queue.push_back((edge.source, depth + 1));
                         }
                     }
@@ -598,19 +647,30 @@ impl ForensicQueryEngine {
             }
         }
 
-        // Build subgraph from visited nodes and edges
+        // Count before cloning any evidence or metadata. Keep the actual
+        // size in refusals, including for a wide, shallow traversal.
+        self.check_subgraph_size(visited_nodes.len())?;
         let mut nodes = BTreeMap::new();
         let mut edges = BTreeMap::new();
         let mut total_influence = InfluenceWeight::ZERO;
 
         for node_id in &visited_nodes {
-            if let Some(node) = self.graph.nodes.get(node_id) {
-                nodes.insert(*node_id, node.clone());
-            }
+            let node = self
+                .graph
+                .nodes
+                .get(node_id)
+                .ok_or(QueryError::NodeNotFound(*node_id))?;
+            nodes.insert(*node_id, node.clone());
         }
 
+        // Classify endpoints only from selected edges. An excluded parent
+        // at the depth or strength boundary cannot disqualify a root.
+        let mut roots = visited_nodes.clone();
+        let mut leaves = visited_nodes;
         for edge_id in &visited_edges {
             if let Some(edge) = self.graph.edges.get(edge_id) {
+                roots.remove(&edge.target);
+                leaves.remove(&edge.source);
                 edges.insert(*edge_id, edge.clone());
                 total_influence.millionths = total_influence
                     .millionths
@@ -618,36 +678,11 @@ impl ForensicQueryEngine {
             }
         }
 
-        // Find root and leaf nodes in subgraph
-        let mut root_nodes = Vec::new();
-        let mut leaf_nodes = Vec::new();
-
-        for node_id in &visited_nodes {
-            let mut has_incoming = false;
-            let mut has_outgoing = false;
-
-            for edge in edges.values() {
-                if edge.target == *node_id {
-                    has_incoming = true;
-                }
-                if edge.source == *node_id {
-                    has_outgoing = true;
-                }
-            }
-
-            if !has_incoming {
-                root_nodes.push(*node_id);
-            }
-            if !has_outgoing {
-                leaf_nodes.push(*node_id);
-            }
-        }
-
         Ok(CausalSubgraph {
             nodes,
             edges,
-            root_nodes,
-            leaf_nodes,
+            root_nodes: roots.into_iter().collect(),
+            leaf_nodes: leaves.into_iter().collect(),
             total_influence,
         })
     }
@@ -728,18 +763,13 @@ impl ForensicQueryEngine {
         &self,
         target: &QueryTarget,
     ) -> Result<CausalSubgraph, QueryError> {
-        let subgraph = if matches!(target, QueryTarget::Graph) {
-            self.full_graph_subgraph()
+        if matches!(target, QueryTarget::Graph) {
+            self.check_subgraph_size(self.graph.nodes.len())?;
+            Ok(self.full_graph_subgraph())
         } else {
             let target_node = self.resolve_query_node(target)?;
-            self.extract_causal_subgraph(target_node, self.max_graph_depth())?
-        };
-
-        if subgraph.nodes.len() as u32 > self.config.max_subgraph_size {
-            return Err(QueryError::SubgraphTooLarge(subgraph.nodes.len() as u32));
+            self.extract_causal_subgraph(target_node, self.max_graph_depth())
         }
-
-        Ok(subgraph)
     }
 
     fn node_decision_factor(node: &CausationNode) -> Option<DecisionFactor> {
@@ -772,7 +802,7 @@ impl ForensicQueryEngine {
         &self,
         query: &ForensicQuery,
         max_depth: usize,
-        _include_weak_influences: bool,
+        include_weak_influences: bool,
     ) -> Result<ForensicQueryResult, QueryError> {
         let target_node_id = match &query.target {
             QueryTarget::Decision(decision_id) => self.find_decision_node(decision_id)?,
@@ -792,7 +822,17 @@ impl ForensicQueryEngine {
             .clone();
 
         // Extract causal subgraph
-        let causal_subgraph = self.extract_causal_subgraph(target_node_id, max_depth)?;
+        let threshold = if include_weak_influences {
+            InfluenceWeight::ZERO
+        } else {
+            self.config.default_influence_threshold
+        };
+        let causal_subgraph = self.extract_influences(
+            target_node_id,
+            max_depth,
+            threshold,
+            Some(&query.parameters),
+        )?;
 
         // Generate causal summary
         let causal_summary = self.generate_causal_summary(&causal_subgraph, &decision_node)?;
@@ -1361,37 +1401,6 @@ impl ForensicQueryEngine {
         });
 
         Ok(alternatives)
-    }
-
-    /// Compute cache key for a query.
-    fn compute_cache_key(&self, query: &ForensicQuery) -> Result<String, QueryError> {
-        // Cache key based on query content. Length-prefix each variable field so
-        // a boundary shift between query_id and the serialized type/target cannot
-        // alias two distinct queries onto the same cache entry (returning a stale
-        // result for the wrong query).
-        let mut hash_data = Vec::new();
-        let append = |buf: &mut Vec<u8>, bytes: &[u8]| {
-            buf.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-            buf.extend_from_slice(bytes);
-        };
-        append(&mut hash_data, query.query_id.as_bytes());
-        append(
-            &mut hash_data,
-            serde_json::to_string(&query.query_type)?.as_bytes(),
-        );
-        append(
-            &mut hash_data,
-            serde_json::to_string(&query.target)?.as_bytes(),
-        );
-
-        let hash = ContentHash::compute(&hash_data);
-        Ok(format!(
-            "query-{}",
-            hash.as_bytes()
-                .iter()
-                .map(|b| format!("{:02x}", b))
-                .collect::<String>()
-        ))
     }
 }
 

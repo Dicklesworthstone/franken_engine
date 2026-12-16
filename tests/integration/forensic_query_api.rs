@@ -2,8 +2,8 @@
 
 use std::collections::BTreeMap;
 
-use frankenengine_engine::forensic_query_api::*;
 use frankenengine_engine::causation_graph_schema::*;
+use frankenengine_engine::forensic_query_api::*;
 use frankenengine_engine::hash_tiers::{AuthenticityHash, ContentHash};
 use frankenengine_engine::minimal_causal_set_inference::{CausalDependency, DecisionFactor};
 
@@ -16,22 +16,28 @@ fn create_comprehensive_test_graph() -> CausationGraph {
             id: NodeId(i),
             node_type: NodeType::EvidenceAtom {
                 dependency: CausalDependency {
-                    atom_id: format!("evidence-{}", i),
-                    influence_millionths: 300_000 + i * 100_000,
-                    content_hash: ContentHash::compute(format!("evidence-data-{}", i).as_bytes()),
+                    evidence_atom_id: format!("evidence-{i}"),
+                    evidence_type: "observation".into(),
+                    influenced_factor: DecisionFactor::GuardrailActivation,
+                    influence_magnitude_millionths: 300_000 + i as i64 * 100_000,
+                    evidence_content_hash: ContentHash::compute(
+                        format!("evidence-data-{i}").as_bytes(),
+                    ),
                 },
                 evidence_hash: ContentHash::compute(format!("evidence-hash-{}", i).as_bytes()),
-                confidence_millionths: 800_000 + i * 50_000,
+                confidence_millionths: 800_000 + i as u32 * 50_000,
             },
             content_hash: ContentHash::compute(format!("evidence-node-{}", i).as_bytes()),
             authenticity_hash: AuthenticityHash::compute_keyed(
                 format!("evidence-{}", i).as_bytes(),
-                b"key"
+                b"key",
             ),
             timestamp_ns: 1640995200000000000 + i * 1000000,
             metadata: BTreeMap::new(),
         };
-        graph.add_node(evidence_node).expect("Failed to add evidence node");
+        graph
+            .add_node(evidence_node)
+            .expect("Failed to add evidence node");
     }
 
     // Create aggregate influence node
@@ -47,7 +53,9 @@ fn create_comprehensive_test_graph() -> CausationGraph {
         timestamp_ns: 1640995200004000000,
         metadata: BTreeMap::new(),
     };
-    graph.add_node(aggregate_node).expect("Failed to add aggregate node");
+    graph
+        .add_node(aggregate_node)
+        .expect("Failed to add aggregate node");
 
     // Create decision nodes
     for i in 0..2 {
@@ -55,19 +63,29 @@ fn create_comprehensive_test_graph() -> CausationGraph {
             id: NodeId(5 + i),
             node_type: NodeType::Decision {
                 decision_id: format!("security-decision-{}", i + 1),
-                factor: if i == 0 { DecisionFactor::GuardrailActivation } else { DecisionFactor::LossMatrix },
+                factor: if i == 0 {
+                    DecisionFactor::GuardrailActivation
+                } else {
+                    DecisionFactor::LossMatrix
+                },
                 context_hash: ContentHash::compute(format!("decision-context-{}", i).as_bytes()),
-                outcome: if i == 0 { DecisionOutcome::Quarantine } else { DecisionOutcome::Deny },
+                outcome: if i == 0 {
+                    DecisionOutcome::Quarantine
+                } else {
+                    DecisionOutcome::Deny
+                },
             },
             content_hash: ContentHash::compute(format!("decision-node-{}", i).as_bytes()),
             authenticity_hash: AuthenticityHash::compute_keyed(
                 format!("decision-{}", i).as_bytes(),
-                b"key"
+                b"key",
             ),
             timestamp_ns: 1640995200005000000 + i * 1000000,
             metadata: BTreeMap::new(),
         };
-        graph.add_node(decision_node).expect("Failed to add decision node");
+        graph
+            .add_node(decision_node)
+            .expect("Failed to add decision node");
     }
 
     // Add causal edges: evidence -> aggregate -> decisions
@@ -76,7 +94,7 @@ fn create_comprehensive_test_graph() -> CausationGraph {
             id: EdgeId(i),
             source: NodeId(i),
             target: NodeId(4), // to aggregate
-            weight: InfluenceWeight::from_millionths(300_000 + i * 100_000),
+            weight: InfluenceWeight::from_millionths(300_000 + i as u32 * 100_000),
             causation_type: CausationType::Evidential,
             content_hash: ContentHash::compute(format!("evidence-edge-{}", i).as_bytes()),
             timestamp_ns: 1640995200000000000 + i * 500000,
@@ -89,9 +107,9 @@ fn create_comprehensive_test_graph() -> CausationGraph {
     for i in 0..2 {
         let edge = CausationEdge {
             id: EdgeId(4 + i),
-            source: NodeId(4), // from aggregate
+            source: NodeId(4),     // from aggregate
             target: NodeId(5 + i), // to decisions
-            weight: InfluenceWeight::from_millionths(850_000 - i * 100_000),
+            weight: InfluenceWeight::from_millionths(850_000 - i as u32 * 100_000),
             causation_type: CausationType::Direct,
             content_hash: ContentHash::compute(format!("decision-edge-{}", i).as_bytes()),
             timestamp_ns: 1640995200004500000 + i * 500000,
@@ -109,9 +127,9 @@ fn test_forensic_query_engine_initialization() {
     let engine = ForensicQueryEngine::new(graph.clone());
 
     // Verify engine was created with default config
-    assert_eq!(engine.config.max_execution_time_us, 10_000_000);
-    assert!(engine.config.enable_caching);
-    assert_eq!(engine.config.max_subgraph_size, 1000);
+    assert_eq!(engine.config().max_execution_time_us, 10_000_000);
+    assert!(engine.config().enable_caching);
+    assert_eq!(engine.config().max_subgraph_size, 1000);
 
     // Test with custom config
     let custom_config = QueryEngineConfig {
@@ -122,8 +140,8 @@ fn test_forensic_query_engine_initialization() {
     };
 
     let custom_engine = ForensicQueryEngine::with_config(graph, custom_config);
-    assert_eq!(custom_engine.config.max_execution_time_us, 5_000_000);
-    assert!(!custom_engine.config.enable_caching);
+    assert_eq!(custom_engine.config().max_execution_time_us, 5_000_000);
+    assert!(!custom_engine.config().enable_caching);
 }
 
 #[test]
@@ -202,7 +220,7 @@ fn test_causal_explanation_query() {
 
         // Verify causal subgraph contains expected elements
         assert!(explanation.causal_subgraph.nodes.len() > 1);
-        assert!(explanation.causal_subgraph.edges.len() > 0);
+        assert_eq!(explanation.causal_subgraph.edges.len(), 4);
 
         // Verify causal summary
         assert!(explanation.causal_summary.evidence_count > 0);
@@ -240,13 +258,155 @@ fn test_causal_explanation_with_node_target() {
     let result = engine.execute_query(query).unwrap();
     assert_eq!(result.status, QueryStatus::Success);
 
-    if let QueryResult::CausalExplanation(explanation) = result.result {
-        assert_eq!(explanation.decision_node.id, NodeId(6));
+    let QueryResult::CausalExplanation(explanation) = result.result else {
+        panic!("missing causal explanation");
+    };
+    assert_eq!(explanation.decision_node.id, NodeId(6));
+    // Only the aggregate leads to the loss-matrix decision. The three
+    // observations refer to the guardrail factor and must be excluded.
+    let subgraph = &explanation.causal_subgraph;
+    assert_eq!(subgraph.root_nodes, [NodeId(4)]);
+    assert_eq!(subgraph.leaf_nodes, [NodeId(6)]);
+    assert_eq!(subgraph.edges.len(), 1);
+    assert_eq!(
+        subgraph.edges[&EdgeId(5)].causation_type,
+        CausationType::Direct
+    );
+}
 
-        // Verify causation type filtering worked
-        for edge in explanation.causal_subgraph.edges.values() {
-            assert!(matches!(edge.causation_type, CausationType::Direct | CausationType::Evidential));
-        }
+fn decision_request() -> ForensicQuery {
+    ForensicQuery {
+        query_id: "interactive-query".to_owned(),
+        query_type: QueryType::CausalExplanation {
+            max_depth: 3,
+            include_weak_influences: false,
+        },
+        target: QueryTarget::Node(NodeId(5)),
+        parameters: QueryParameters {
+            limit: None,
+            include_trace: false,
+            include_raw_data: false,
+            causation_type_filter: None,
+            decision_factor_filter: None,
+        },
+        timestamp_ns: 123,
+    }
+}
+
+#[test]
+fn cache_hit_requires_identical_filters_limit_and_time() {
+    let graph = create_comprehensive_test_graph();
+    let mut cached = ForensicQueryEngine::new(graph.clone());
+    let mut reference = ForensicQueryEngine::with_config(
+        graph,
+        QueryEngineConfig {
+            enable_caching: false,
+            ..QueryEngineConfig::default()
+        },
+    );
+    let mut query = decision_request();
+    query.query_type = QueryType::InfluenceAnalysis {
+        min_influence_threshold: InfluenceWeight::ZERO,
+        rank_by_strength: true,
+    };
+    for (limit, kinds, stamp, ids) in [
+        (None, None, 123, vec![4, 3, 2, 1]),
+        (Some(1), None, 123, vec![4]),
+        (Some(1), None, 124, vec![4]),
+        (Some(1), Some(vec![CausationType::Evidential]), 124, vec![3]),
+        (
+            None,
+            Some(vec![CausationType::Evidential]),
+            124,
+            vec![3, 2, 1],
+        ),
+        (None, Some(vec![]), 124, vec![]),
+    ] {
+        query.parameters.limit = limit;
+        query.parameters.causation_type_filter = kinds;
+        query.timestamp_ns = stamp;
+        let answer = cached.execute_query(query.clone()).unwrap();
+        let expected = reference.execute_query(query.clone()).unwrap();
+        assert_eq!(answer.status, QueryStatus::Success);
+        assert_eq!(answer.query, query);
+        assert_eq!(answer.result, expected.result);
+        assert_eq!(cached.execute_query(query.clone()).unwrap(), answer);
+        let QueryResult::InfluenceAnalysis(analysis) = answer.result else {
+            panic!("missing influence analysis");
+        };
+        assert_eq!(
+            analysis
+                .ranked_influences
+                .iter()
+                .map(|rank| rank.node_id.0)
+                .collect::<Vec<_>>(),
+            ids
+        );
+    }
+}
+
+#[test]
+fn causal_extraction_enforces_limits_and_classifies_only_included_edges() {
+    let mut engine = ForensicQueryEngine::with_config(
+        create_comprehensive_test_graph(),
+        QueryEngineConfig {
+            default_influence_threshold: InfluenceWeight::from_millionths(500_000),
+            max_subgraph_size: 4,
+            ..QueryEngineConfig::default()
+        },
+    );
+    assert_eq!(
+        engine.extract_causal_subgraph(NodeId(404), 1),
+        Err(QueryError::NodeNotFound(NodeId(404)))
+    );
+    assert_eq!(
+        engine.extract_causal_subgraph(NodeId(5), 10),
+        Err(QueryError::SubgraphTooLarge(5))
+    );
+    let shallow = engine.extract_causal_subgraph(NodeId(5), 1).unwrap();
+    assert_eq!(shallow.root_nodes, [NodeId(4)]);
+    assert_eq!(shallow.leaf_nodes, [NodeId(5)]);
+
+    let mut query = decision_request();
+    let result = engine.execute_query(query.clone()).unwrap();
+    assert_eq!(result.status, QueryStatus::Success);
+    let QueryResult::CausalExplanation(selected) = result.result else {
+        panic!("missing filtered explanation");
+    };
+    assert_eq!(selected.causal_subgraph.root_nodes, [NodeId(2), NodeId(3)]);
+    assert_eq!(selected.causal_subgraph.edges.len(), 3);
+    assert_eq!(
+        selected.causal_subgraph.total_influence.millionths,
+        1_950_000
+    );
+    query.parameters.causation_type_filter = Some(vec![CausationType::Evidential]);
+    let QueryResult::CausalExplanation(isolated) =
+        engine.execute_query(query.clone()).unwrap().result
+    else {
+        panic!("missing isolated decision");
+    };
+    assert_eq!(isolated.causal_subgraph.root_nodes, [NodeId(5)]);
+    assert_eq!(isolated.causal_subgraph.leaf_nodes, [NodeId(5)]);
+    assert!(isolated.causal_subgraph.edges.is_empty());
+
+    query.parameters.causation_type_filter = None;
+    for kind in [
+        QueryType::CausalExplanation {
+            max_depth: 3,
+            include_weak_influences: true,
+        },
+        QueryType::CounterfactualAnalysis {
+            modified_evidence: vec![],
+            recompute_downstream: true,
+        },
+    ] {
+        query.query_type = kind;
+        let result = engine.execute_query(query.clone()).unwrap();
+        assert_eq!(result.status, QueryStatus::Failed);
+        assert_eq!(
+            result.result,
+            QueryResult::Error(QueryError::SubgraphTooLarge(5).to_string())
+        );
     }
 }
 
@@ -286,13 +446,13 @@ fn test_counterfactual_analysis_query() {
         EvidenceModification {
             evidence_id: "evidence-1".to_string(),
             new_influence: InfluenceWeight::from_millionths(100_000), // Reduced influence
-            new_confidence_millionths: Some(600_000), // Reduced confidence
+            new_confidence_millionths: Some(600_000),                 // Reduced confidence
             description: "Reduce first evidence influence".to_string(),
         },
         EvidenceModification {
             evidence_id: "evidence-2".to_string(),
             new_influence: InfluenceWeight::from_millionths(900_000), // Increased influence
-            new_confidence_millionths: Some(950_000), // High confidence
+            new_confidence_millionths: Some(950_000),                 // High confidence
             description: "Boost second evidence influence".to_string(),
         },
     ];
@@ -315,15 +475,39 @@ fn test_counterfactual_analysis_query() {
     };
 
     let result = engine.execute_query(query).unwrap();
-    assert_eq!(result.status, QueryStatus::Success);
-    assert!(matches!(result.result, QueryResult::CounterfactualAnalysis(_)));
+    // The engine reports structural sensitivity and has no policy
+    // re-evaluator. A full success here would misrepresent its evidence.
+    assert_eq!(result.status, QueryStatus::PartialSuccess);
+    assert!(
+        result
+            .metadata
+            .warnings
+            .iter()
+            .any(|message| message.contains("structural sensitivity only"))
+    );
+    assert!(matches!(
+        result.result,
+        QueryResult::CounterfactualAnalysis(_)
+    ));
 
     if let QueryResult::CounterfactualAnalysis(analysis) = result.result {
-        assert!(matches!(analysis.original_outcome, DecisionOutcome::Allow | DecisionOutcome::Deny | DecisionOutcome::Quarantine));
-        assert!(matches!(analysis.counterfactual_outcome, DecisionOutcome::Allow | DecisionOutcome::Deny | DecisionOutcome::Quarantine));
-        assert!(analysis.outcome_change_probability.millionths <= 1_000_000);
-        assert!(analysis.sensitivity_analysis.robustness_score >= 0.0);
-        assert!(analysis.sensitivity_analysis.robustness_score <= 1.0);
+        assert_eq!(analysis.original_outcome, DecisionOutcome::Quarantine);
+        assert_eq!(analysis.counterfactual_outcome, analysis.original_outcome);
+        assert_eq!(analysis.outcome_change_probability, InfluenceWeight::ZERO);
+        assert_eq!(
+            analysis.modified_subgraph.total_influence.millionths,
+            2_450_000
+        );
+        let sensitivity = &analysis.sensitivity_analysis;
+        assert_eq!(
+            sensitivity.sensitivity_scores["evidence-1"],
+            300_000.0 / 2_350_000.0
+        );
+        assert_eq!(
+            sensitivity.sensitivity_scores["evidence-2"],
+            400_000.0 / 2_350_000.0
+        );
+        assert_eq!(sensitivity.robustness_score, 1.0 - 400_000.0 / 2_350_000.0);
     }
 }
 
@@ -352,7 +536,10 @@ fn test_timeline_reconstruction_query() {
 
     let result = engine.execute_query(query).unwrap();
     assert_eq!(result.status, QueryStatus::Success);
-    assert!(matches!(result.result, QueryResult::TimelineReconstruction(_)));
+    assert!(matches!(
+        result.result,
+        QueryResult::TimelineReconstruction(_)
+    ));
 }
 
 #[test]
@@ -403,13 +590,16 @@ fn test_query_serialization_and_deserialization() {
 
     // Test JSON serialization
     let json_serialized = serde_json::to_string(&query).expect("Failed to serialize to JSON");
-    let json_deserialized: ForensicQuery = serde_json::from_str(&json_serialized)
-        .expect("Failed to deserialize from JSON");
+    let json_deserialized: ForensicQuery =
+        serde_json::from_str(&json_serialized).expect("Failed to deserialize from JSON");
     assert_eq!(query, json_deserialized);
 
     // Verify specific fields
     assert_eq!(json_deserialized.query_id, "serialization-test");
-    assert!(matches!(json_deserialized.query_type, QueryType::InfluenceAnalysis { .. }));
+    assert!(matches!(
+        json_deserialized.query_type,
+        QueryType::InfluenceAnalysis { .. }
+    ));
     assert!(matches!(json_deserialized.target, QueryTarget::Decision(_)));
 }
 
@@ -419,7 +609,10 @@ fn test_influence_weight_operations() {
     let weight_from_millionths = InfluenceWeight::from_millionths(750_000);
     let weight_from_f64 = InfluenceWeight::from_f64(0.75);
 
-    assert_eq!(weight_from_millionths.millionths, weight_from_f64.millionths);
+    assert_eq!(
+        weight_from_millionths.millionths,
+        weight_from_f64.millionths
+    );
 
     // Test conversion back to f64
     let converted_back = weight_from_millionths.to_f64();
@@ -461,8 +654,14 @@ fn test_query_parameters_filtering() {
     assert_eq!(deserialized.limit, Some(25));
     assert!(deserialized.include_trace);
     assert!(!deserialized.include_raw_data);
-    assert_eq!(deserialized.causation_type_filter.as_ref().unwrap().len(), 3);
-    assert_eq!(deserialized.decision_factor_filter.as_ref().unwrap().len(), 2);
+    assert_eq!(
+        deserialized.causation_type_filter.as_ref().unwrap().len(),
+        3
+    );
+    assert_eq!(
+        deserialized.decision_factor_filter.as_ref().unwrap().len(),
+        2
+    );
 }
 
 #[test]
@@ -556,7 +755,37 @@ fn test_comprehensive_query_workflow() {
     };
 
     let counterfactual_result = engine.execute_query(counterfactual_query).unwrap();
-    assert_eq!(counterfactual_result.status, QueryStatus::Success);
+    assert_eq!(counterfactual_result.status, QueryStatus::PartialSuccess);
+    assert!(
+        counterfactual_result
+            .metadata
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("structural sensitivity only"))
+    );
+    let QueryResult::CounterfactualAnalysis(counterfactual) = &counterfactual_result.result else {
+        panic!("missing counterfactual analysis");
+    };
+    assert_eq!(
+        counterfactual.modified_subgraph.total_influence.millionths,
+        2_000_000
+    );
+    assert_eq!(
+        counterfactual.outcome_change_probability,
+        InfluenceWeight::ZERO
+    );
+    assert_eq!(
+        counterfactual.original_outcome,
+        counterfactual.counterfactual_outcome
+    );
+    assert_eq!(
+        engine
+            .extract_causal_subgraph(NodeId(5), 10)
+            .unwrap()
+            .total_influence
+            .millionths,
+        2_350_000
+    );
 
     // Verify all steps produced valid results
     assert!(explanation_result.metadata.execution_time_us > 0);

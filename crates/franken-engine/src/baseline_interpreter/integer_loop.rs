@@ -2,8 +2,8 @@
 //!
 //! The induction variable moves by one, the bound is invariant, and the
 //! straight-line body has no observable effects except register writes. The
-//! arithmetic runs in source order unless every intermediate of an affine
-//! integer recurrence has an exact range and degree proof. Mixed Number
+//! arithmetic runs in source order unless a range and degree proof permits
+//! reduction or an exact ToInt32 projection permits bitwise fusion. Mixed Number
 //! bodies use the same integer trip and checkpoint proof, with one binary64
 //! operation per source arithmetic instruction. Until publication
 //! every change lives on the stack, so a failed guard resumes at the original
@@ -33,6 +33,8 @@ pub(super) struct Batch {
     pub(super) iterations: u64,
     pub(super) exited: bool,
     pub(super) dirty_end: usize,
+    #[cfg(test)]
+    word_fused: bool,
 }
 
 // The register interval is checked before running. Its width is at most
@@ -297,6 +299,124 @@ impl Term {
                 low,
                 high,
             })
+    }
+}
+
+/// A chain of bitwise operations with invariant operands is a per-bit
+/// function: each output bit is constant, copied or inverted. Fold the
+/// chain into (word & keep) ^ flip. A preceding add/sub can use wrapping
+/// arithmetic only after proving the Number operation itself stays exact.
+struct WordRecurrence {
+    accumulator: usize,
+    delta: u32,
+    stride: u32,
+    keep: u32,
+    flip: u32,
+}
+
+impl WordRecurrence {
+    #[inline(never)]
+    fn prove(
+        body: &[FastOp],
+        induction: Induction,
+        values: &[i64; WINDOW],
+        carried: u32,
+        writes: u32,
+        count: u64,
+    ) -> Option<Self> {
+        let accumulator = slot(body.last()?.dst);
+        if carried != 1 << accumulator {
+            return None;
+        }
+        let counter = slot(induction.counter);
+        let invariant = |r: usize| r != counter && writes & (1 << r) == 0;
+        let mut source = accumulator;
+        let (mut delta, mut stride) = (0_i64, 0_i64);
+        let mut chain = body;
+        if let [first, rest @ ..] = body
+            && matches!(first.opcode, Op::Add | Op::Sub)
+        {
+            let term = if slot(first.lhs) == accumulator {
+                slot(first.rhs)
+            } else if first.opcode == Op::Add && slot(first.rhs) == accumulator {
+                slot(first.lhs)
+            } else {
+                return None;
+            };
+            let sign = if first.opcode == Op::Add { 1 } else { -1 };
+            if term == counter {
+                delta = sign * induction.start;
+                stride = sign * induction.stride;
+            } else if invariant(term) {
+                delta = sign * values[term];
+            } else {
+                return None;
+            }
+            // After the first trip the accumulator is a signed 32-bit
+            // result. The seed can be anywhere in the safe Number range.
+            let end = delta + stride * (count as i64 - 1);
+            let seed = values[accumulator];
+            if seed.min(i64::from(i32::MIN)) + delta.min(end) < MIN_SAFE_INTEGER
+                || seed.max(i64::from(i32::MAX)) + delta.max(end) > MAX_SAFE_INTEGER
+            {
+                return None;
+            }
+            source = slot(first.dst);
+            chain = rest;
+        }
+        if chain.is_empty() {
+            return None;
+        }
+        let (mut keep, mut flip) = (u32::MAX, 0);
+        for op in chain {
+            let other = if slot(op.lhs) == source {
+                slot(op.rhs)
+            } else if slot(op.rhs) == source {
+                slot(op.lhs)
+            } else {
+                return None;
+            };
+            if !invariant(other) {
+                return None;
+            }
+            let bits = values[other] as u32;
+            match op.opcode {
+                Op::BitAnd => {
+                    keep &= bits;
+                    flip &= bits;
+                }
+                Op::BitOr => {
+                    keep &= !bits;
+                    flip |= bits;
+                }
+                Op::BitXor => flip ^= bits,
+                _ => return None,
+            }
+            source = slot(op.dst);
+        }
+        Some(Self {
+            accumulator,
+            delta: delta as u32,
+            stride: stride as u32,
+            keep,
+            flip,
+        })
+    }
+
+    #[inline]
+    fn advance(&self, seed: i64, from: u64, to: u64) -> i64 {
+        if from == to {
+            return seed;
+        }
+        let mut word = seed as u32;
+        let mut term = self
+            .delta
+            .wrapping_add(self.stride.wrapping_mul(from as u32));
+        for _ in from..to {
+            word = (word.wrapping_add(term) & self.keep) ^ self.flip;
+            term = term.wrapping_add(self.stride);
+        }
+        i64::from(word as i32)
     }
 }
 
@@ -646,7 +766,17 @@ pub(super) fn attempt(
     } else {
         None
     };
-    let reduction = if !numbers && count >= 64 {
+    let word = if !numbers
+        && count >= 64
+        && body
+            .last()
+            .is_some_and(|op| matches!(op.opcode, Op::BitAnd | Op::BitOr | Op::BitXor))
+    {
+        WordRecurrence::prove(body, induction, &values, inputs & writes, writes, count)
+    } else {
+        None
+    };
+    let reduction = if !numbers && count >= 64 && word.is_none() {
         Reduction::prove(body, induction, &values, inputs & writes, count)
     } else {
         None
@@ -661,6 +791,11 @@ pub(super) fn attempt(
                 execute_number_body(body, frame)?;
                 frame[slot(induction.counter)] += induction.stride as f64;
             }
+        } else if let Some(word) = &word {
+            // Any poll may be the last one. Retain the seed for the
+            // last trip, including when the first poll follows one trip.
+            let acc = word.accumulator;
+            values[acc] = word.advance(values[acc], iterations.saturating_sub(1), stop - 1);
         } else if reduction.is_none() {
             for _ in iterations..stop {
                 execute_body(body, &mut values)?;
@@ -677,10 +812,12 @@ pub(super) fn attempt(
         let elapsed = (ticks - first_checkpoint).checked_rem(density)?;
         next = ticks.saturating_add(density - elapsed);
     }
-    if let Some(reduction) = reduction {
+    if reduction.is_some() || word.is_some() {
         // Run the final body normally to reconstruct all live temporaries.
-        let acc = reduction.accumulator;
-        values[acc] = reduction.after(values[acc], iterations - 1)?;
+        if let Some(reduction) = reduction {
+            let acc = reduction.accumulator;
+            values[acc] = reduction.after(values[acc], iterations - 1)?;
+        }
         values[slot(induction.counter)] =
             induction.start + (iterations as i64 - 1) * induction.stride;
         execute_body(body, &mut values)?;
@@ -715,6 +852,8 @@ pub(super) fn attempt(
         iterations,
         exited,
         dirty_end: usize::from(dirty) + 1,
+        #[cfg(test)]
+        word_fused: word.is_some(),
     })
 }
 
@@ -978,6 +1117,130 @@ mod tests {
         assert_eq!((batch.iterations, batch.exited), (10, true));
         assert_eq!(regs[1], Value::Int(-17));
         assert_eq!(regs[3], Value::Bool(true));
+    }
+
+    #[test]
+    fn integer_loop_bitwise_projection_at_every_cancelled_prefix() {
+        let count = 173_u64;
+        for (start, stride, seed, xor, force, mask) in [
+            (0, 1, 12345, 99, 0, 4095),
+            (-257, 1, 1_i64 << 47, -3, 0x8000_0000, -4),
+            (179, -1, -3, 0x1_0000_0001, 0x8800, 0x8000_8001),
+            (1, -1, -(1_i64 << 43), -1, 1_i64 << 42, -1),
+        ] {
+            let (step, test, arithmetic) = if stride > 0 {
+                (Op::Inc, Op::Lt, Op::Add)
+            } else {
+                (Op::Dec, Op::Gt, Op::Sub)
+            };
+            let ops = [
+                instruction(arithmetic, 3, 0, 1),
+                instruction(Op::BitXor, 7, 4, 3),
+                instruction(Op::BitOr, 8, 7, 5),
+                instruction(Op::BitAnd, 0, 6, 8),
+                instruction(step, 1, 1, 0),
+                instruction(test, 3, 1, 2),
+                instruction(Op::JumpIf, 0, 3, 0),
+            ];
+            let width = ops.len() as u64;
+            let entry = Entry {
+                body: 0,
+                header: ops.len() - 2,
+            };
+            let bound = start + stride * count as i64;
+            let mut expected = seed;
+            for stop in 1..=count {
+                let i = start + stride * (stop as i64 - 1);
+                let sum = if stride > 0 {
+                    expected + i
+                } else {
+                    expected - i
+                };
+                let mixed = i64::from((sum ^ xor) as i32);
+                let forced = i64::from((mixed | force) as i32);
+                expected = i64::from((forced & mask) as i32);
+                let mut regs = [
+                    Value::Int(seed),
+                    Value::Int(start),
+                    Value::Int(bound),
+                    Value::Bool(true),
+                    Value::Int(xor),
+                    Value::Int(force),
+                    Value::Int(mask),
+                    Value::Undefined,
+                    Value::Undefined,
+                ];
+                let mut polls = 0;
+                let batch = attempt(&mut regs, &ops, entry, count, width, width, || {
+                    polls += 1;
+                    polls == stop
+                })
+                .unwrap();
+                assert!(batch.word_fused);
+                assert_eq!(
+                    (batch.iterations, batch.exited, batch.dirty_end),
+                    (stop, false, 9)
+                );
+                assert_eq!(polls, stop.min(count - 1));
+                assert_eq!(
+                    regs,
+                    [
+                        Value::Int(expected),
+                        Value::Int(i + stride),
+                        Value::Int(bound),
+                        Value::Int(sum),
+                        Value::Int(xor),
+                        Value::Int(force),
+                        Value::Int(mask),
+                        Value::Int(mixed),
+                        Value::Int(forced),
+                    ]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn integer_loop_bitwise_projection_requires_exact_arithmetic_and_invariants() {
+        let mut ops = [
+            instruction(Op::Add, 3, 1, 0),
+            instruction(Op::BitXor, 0, 3, 4),
+            instruction(Op::Inc, 1, 1, 0),
+            instruction(Op::Lt, 3, 1, 2),
+            instruction(Op::JumpIf, 0, 3, 0),
+        ];
+        let mut regs = [
+            Value::Int(MAX_SAFE_INTEGER),
+            Value::Int(1),
+            Value::Int(100),
+            Value::Undefined,
+            Value::Int(0x8000_0000),
+        ];
+        let initial = regs.clone();
+        assert!(advance(&mut regs, &ops, 100).is_none());
+        assert_eq!(regs, initial);
+
+        for varying in [0, 1, 3] {
+            ops[1].rhs = varying;
+            let mut regs = initial.clone();
+            regs[0] = Value::Int(13);
+            let batch = advance(&mut regs, &ops, 100).unwrap();
+            assert!(!batch.word_fused);
+            let mut x = 13_i64;
+            for i in 1..100 {
+                let sum = x + i;
+                let rhs = if varying == 0 {
+                    x
+                } else if varying == 1 {
+                    i
+                } else {
+                    sum
+                };
+                x = i64::from((sum ^ rhs) as i32);
+            }
+            assert_eq!(regs[0], Value::Int(x));
+            assert_eq!(regs[3], Value::Bool(false));
+        }
     }
 
     #[test]

@@ -9,7 +9,7 @@ use super::super::shape_ic::{
 };
 use super::{
     CompactTier1Program, FastOp, FastOpcode as Op, InterpreterCore, Ir3Module, MAX_SAFE_INTEGER,
-    MIN_SAFE_INTEGER, Value, all_static_registers, register_file_slot_limit,
+    MIN_SAFE_INTEGER, TaggedVal, Value, all_static_registers, register_file_slot_limit,
 };
 
 // Bound compilation work, private stack use and replay work independently.
@@ -21,6 +21,26 @@ const MAX_TICKS: u64 = 1 << 20;
 #[cfg(test)]
 thread_local! {
     pub(super) static REUSED_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    pub(super) static REUSED_TAGGED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+// Do the cheap, immutable exclusions once. Keep the binding, exact
+// operands, taken path and all resource limits as live checks.
+pub(super) fn candidate(ops: &[FastOp]) -> bool {
+    if ops.len() > 64 {
+        return false;
+    }
+    let mut calls = 0;
+    let mut loads = false;
+    for op in ops {
+        match op.opcode {
+            Op::Call if op.payload == 1 => calls += 1,
+            Op::LoadName => loads = true,
+            Op::PutName | Op::StoreScoped | Op::CallMethod | Op::Construct => return false,
+            _ => {}
+        }
+    }
+    loads && calls >= 2
 }
 
 #[derive(Clone, Copy)]
@@ -45,6 +65,15 @@ impl Slot {
             Self::Integer(n) => Value::Int(n),
             Self::Boolean(b) => Value::Bool(b),
             Self::Callee => Value::Closure(closure),
+        }
+    }
+
+    fn tagged(self, closure: u32) -> TaggedVal {
+        match self {
+            Self::Empty => TaggedVal::UNDEFINED,
+            Self::Integer(n) => TaggedVal::from_js_int(n),
+            Self::Boolean(b) => TaggedVal::from_bool(b),
+            Self::Callee => TaggedVal::from_closure(closure),
         }
     }
 }
@@ -185,11 +214,21 @@ impl Plan<'_> {
     }
 }
 
+pub(super) enum Destination<'a> {
+    Registers {
+        dirty_end: usize,
+    },
+    Tagged {
+        stack: &'a mut Vec<TaggedVal>,
+        first_base: usize,
+    },
+}
+
 pub(super) struct Call<'a> {
     pub closure: u32,
     pub argument: i64,
     pub base: usize,
-    pub dirty_end: usize,
+    pub destination: Destination<'a>,
     pub ticks: u64,
     pub calls: u64,
     pub depth: usize,
@@ -204,6 +243,7 @@ pub(super) struct Completed {
     pub extra_ticks: u64,
     pub writes: u64,
     pub dirty_end: usize,
+    pub peak_physical_end: usize,
     pub witness: DeterministicEventWitness,
 }
 
@@ -228,7 +268,8 @@ pub(super) fn attempt(
     let meta = program.fast_call_fn(function)?;
     let width = usize::from(meta.frame_size);
     let max_regs = core.config.max_registers as usize;
-    if meta.arity != 1
+    if !meta.repeated_calls
+        || meta.arity != 1
         || meta.starts_with_sloppy_this
         || !(1..=WIDTH.min(max_regs)).contains(&width)
     {
@@ -241,15 +282,6 @@ pub(super) fn attempt(
         .get(function as usize + 1)
         .map_or(code.len(), |f| f.entry as usize);
     let ops = code.get(entry..end)?;
-    if ops.len() > 64
-        || ops
-            .iter()
-            .filter(|op| op.opcode == Op::Call)
-            .nth(1)
-            .is_none()
-    {
-        return None;
-    }
     // Guard every name site, even on untaken branches. All sites must
     // denote the same property so a row needs only an observation count.
     let gid = core.name_resolving_global_object()?;
@@ -319,16 +351,27 @@ pub(super) fn attempt(
     {
         return None;
     }
-    // Ordinary calls reserve max_registers at the deepest base. Use only a
-    // warm stack, with no pending releases or label changes to reproduce.
+    // Both paths reserve max_registers at the deepest physical base.
+    // The tagged epilogue owns all resizing and releases of old values.
     let deepest = call.base.checked_add((row.depth - 1) * width)?;
     let physical = deepest.checked_add(max_regs)?;
-    let clear_end = call.dirty_end.max(deepest + width);
-    if physical > register_file_slot_limit(core.config.max_call_depth, max_regs)
-        || physical > core.registers.len().min(core.register_labels.len())
-        || !all_static_registers(core.registers.value.get(call.base..clear_end)?)
-    {
+    if physical > register_file_slot_limit(core.config.max_call_depth, max_regs) {
         return None;
+    }
+    match &call.destination {
+        Destination::Registers { dirty_end } => {
+            let end = (*dirty_end).max(deepest + width);
+            if physical > core.registers.len().min(core.register_labels.len())
+                || !all_static_registers(core.registers.value.get(call.base..end)?)
+            {
+                return None;
+            }
+        }
+        Destination::Tagged { stack, first_base } => {
+            if call.base.checked_sub(*first_base)? > stack.len() {
+                return None;
+            }
+        }
     }
 
     let mut witness = call.witness;
@@ -357,18 +400,39 @@ pub(super) fn attempt(
 
     let mut base = call.base;
     let mut next = Some(root);
-    while let Some(index) = next {
-        let saved = &plan.rows[index];
-        for (dst, slot) in core.registers.value[base..base + width]
-            .iter_mut()
-            .zip(saved.registers)
-        {
-            *dst = slot.value(call.closure);
+    // A return retains the last child's register image, even if a
+    // previous sibling went deeper. Discard only the overwritten tail.
+    match call.destination {
+        Destination::Registers { dirty_end } => {
+            while let Some(index) = next {
+                let saved = &plan.rows[index];
+                for (dst, slot) in core.registers.value[base..base + width]
+                    .iter_mut()
+                    .zip(saved.registers)
+                {
+                    *dst = slot.value(call.closure);
+                }
+                base += width;
+                next = saved.last_child;
+            }
+            core.registers.value[base..dirty_end.max(deepest + width)].fill(Value::Undefined);
         }
-        base += width;
-        next = saved.last_child;
+        Destination::Tagged { stack, first_base } => {
+            stack.truncate(base - first_base);
+            while let Some(index) = next {
+                let saved = &plan.rows[index];
+                stack.extend(
+                    saved.registers[..width]
+                        .iter()
+                        .map(|slot| slot.tagged(call.closure)),
+                );
+                base += width;
+                next = saved.last_child;
+            }
+            #[cfg(test)]
+            REUSED_TAGGED.with(|count| count.set(count.get() + row.calls - plan.rows.len() as u64));
+        }
     }
-    core.registers.value[base..clear_end].fill(Value::Undefined);
     #[cfg(test)]
     REUSED_CALLS.with(|count| count.set(count.get() + row.calls - plan.rows.len() as u64));
     Some(Completed {
@@ -378,6 +442,7 @@ pub(super) fn attempt(
         extra_ticks: row.reads * 2,
         writes: row.writes,
         dirty_end: base,
+        peak_physical_end: physical,
         witness,
     })
 }

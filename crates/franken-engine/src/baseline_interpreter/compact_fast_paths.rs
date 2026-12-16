@@ -52,6 +52,7 @@ pub(super) struct FastCallFnMeta {
     pub(super) scope_inert_leaf: bool,
     pub(super) starts_with_sloppy_this: bool,
     has_method_call: bool,
+    repeated_calls: bool,
     pub(super) arity: u16,
     pub(super) frame_size: u16,
     pub(super) entry: u32,
@@ -635,6 +636,7 @@ fn compute_fast_call_fn_meta(
                 scope_inert_leaf: scope_inert_leaves.get(fn_idx).copied().unwrap_or(false),
                 starts_with_sloppy_this,
                 has_method_call,
+                repeated_calls: arity == 1 && recursive_call::candidate(window),
                 arity,
                 frame_size,
                 entry: func.entry,
@@ -5901,15 +5903,14 @@ impl InterpreterCore {
                         break;
                     }
 
-                    // Enter only at the first recursive level. The ordinary
-                    // parent has established the closure, its scope depth
-                    // and the per-frame charge for all self-calls.
-                    if let Some(closure) = callee_closure_id
+                    // A parent establishes the closure and per-frame charge.
+                    // If its whole subtree crossed an observation boundary, a
+                    // descendant can still fit before the same boundary.
+                    if meta.repeated_calls
+                        && let Some(closure) = callee_closure_id
                         && active_closure_id == Some(closure)
                         && fast_frames.last().is_some_and(|parent| {
-                            parent.caller_closure_id != Some(closure)
-                                && parent.construct_this.is_none()
-                                && parent.super_home_object.is_none()
+                            parent.construct_this.is_none() && parent.super_home_object.is_none()
                         })
                         && static_ic_trusted
                         && call_this.is_none()
@@ -5931,7 +5932,9 @@ impl InterpreterCore {
                             closure,
                             argument,
                             base: next_base,
-                            dirty_end: max_reg_written_end,
+                            destination: recursive_call::Destination::Registers {
+                                dirty_end: max_reg_written_end,
+                            },
                             ticks: callee_stop_tick.saturating_sub(exec_ticks),
                             calls: unsampled_calls_remaining.min(leaf_loop::before_promotion(
                                 tracked_call_base.saturating_add(tracked_call_delta),
@@ -10010,12 +10013,11 @@ impl InterpreterCore {
                         1u64.saturating_add(captured_env_len as u64)
                             .saturating_add(cur_scope_depth as u64)
                     };
-                    let virtual_stack_bytes = ((frames.len() + 1) as u64).saturating_mul(
-                        MEMORY_ESTIMATE_CALL_FRAME_BASE_BYTES.saturating_add(
-                            scope_clone_frames
-                                .saturating_mul(MEMORY_ESTIMATE_SCOPE_FRAME_BASE_BYTES),
-                        ),
+                    let virtual_frame_bytes = MEMORY_ESTIMATE_CALL_FRAME_BASE_BYTES.saturating_add(
+                        scope_clone_frames.saturating_mul(MEMORY_ESTIMATE_SCOPE_FRAME_BASE_BYTES),
                     );
+                    let virtual_stack_bytes =
+                        ((frames.len() + 1) as u64).saturating_mul(virtual_frame_bytes);
                     if est_mem.saturating_add(virtual_stack_bytes) > max_base_mem {
                         break;
                     }
@@ -10028,6 +10030,63 @@ impl InterpreterCore {
                     let physical_frame_end = next_phys_base.saturating_add(max_registers);
                     if physical_frame_end > reg_slot_limit || callee_width == 0 {
                         break;
+                    }
+
+                    // The private tagged stack outlives each child return.
+                    // Reconstruct its last child windows and remember the
+                    // deepest physical extent for the ordinary epilogue.
+                    if meta.repeated_calls
+                        && let Some(closure) = callee_closure_id
+                        && active_closure_id == Some(closure)
+                        && module.header.source_hash.is_some()
+                        && call_this.is_none()
+                        && !meta.scope_inert_leaf
+                        && cur_scope_depth == captured_env_len + 1
+                        && args_count == 1
+                        && tracked_call_fn_idx == func_idx
+                        && let Some(argument) = stack[sp + args_start].as_smi()
+                    {
+                        let depth = max_call_depth
+                            .saturating_sub(base_call_depth)
+                            .min(((max_base_mem - est_mem) / virtual_frame_bytes) as usize)
+                            .saturating_sub(frames.len());
+                        let request = recursive_call::Call {
+                            closure,
+                            argument: i64::from(argument),
+                            base: next_phys_base,
+                            destination: recursive_call::Destination::Tagged {
+                                stack: &mut stack,
+                                first_base: first_phys_base,
+                            },
+                            ticks: budget_stop_tick.saturating_sub(exec_ticks),
+                            calls: unsampled_calls_remaining.min(leaf_loop::before_promotion(
+                                tracked_call_base.saturating_add(tracked_call_delta),
+                                jit_hot_threshold,
+                            )),
+                            depth,
+                            checkpoint: checkpoint_guard.as_ref(),
+                            witness: det_witness,
+                        };
+                        if let Some(batch) =
+                            recursive_call::attempt(self, module, program, &ic_table, request)
+                        {
+                            if call_hooks_enabled {
+                                if unsampled_calls_remaining != u64::MAX {
+                                    unsampled_calls_remaining -= batch.calls;
+                                }
+                                unsampled_calls_consumed += batch.calls;
+                            }
+                            tracked_call_delta += batch.calls;
+                            exec_ticks += batch.ticks;
+                            extra_exec_ticks += batch.extra_ticks;
+                            det_witness = batch.witness;
+                            total_writes += batch.writes;
+                            peak_physical_frame_end =
+                                peak_physical_frame_end.max(batch.peak_physical_end);
+                            stack[sp + usize::from(dst)] = TaggedVal::from_js_int(batch.result);
+                            ip += 1;
+                            continue;
+                        }
                     }
 
                     // Record JIT function call count (matching Tier-R double promote event).
@@ -13469,6 +13528,71 @@ mod tests {
         // 177 activations per root. Include sampled calls and exact returns
         // in the middle of both halves of the tree.
         assert_leaf_accounting(SOURCE, 28 * 177, 28 * 55);
+    }
+
+    #[test]
+    fn recursive_call_reuse_keeps_tagged_subtrees_at_exact_return_boundaries() {
+        use super::{WitnessMode, recursive_call::REUSED_TAGGED};
+        // A single call, no enclosing loop. The result and many of the
+        // intermediate integers need more than a signed 32-bit slot.
+        const SRC: &str = "function paths(n) {
+            if(n<2) return 4000000000;
+            return paths(n-1) + paths(n-2);
+        } paths(16);";
+        let module = lower_script(SRC);
+        let program = CompactTier1Program::compile(&module).unwrap();
+        let answer = 1_597 * 4_000_000_000_i64;
+        for mode in [
+            WitnessMode::CanonicalPropertyResolution,
+            WitnessMode::ComposableV1,
+            WitnessMode::CompactDiagnosticTuple,
+            WitnessMode::BoundaryOnly,
+        ] {
+            let run = |plan, budget| {
+                let mut config = InterpreterConfig::quickjs_defaults();
+                config.granted_capabilities = test_capabilities();
+                config.instruction_budget = budget;
+                config.checkpoint_density = 47;
+                config.cancellation_token = Some(crate::checkpoint::CancellationToken::new());
+                config.witness_mode = mode;
+                let mut core = InterpreterCore::new(config, "tagged-subtrees");
+                core.jit_hot_threshold = 53;
+                let result = core
+                    .execute_with_trace_handoff(&module, plan, TraceHandoff::RetainInCore)
+                    .map(|result| result.value);
+                (core, result)
+            };
+            let (reference, result) = run(None, 100_000);
+            assert_eq!(result, Ok(Value::Int(answer)));
+            let ticks = reference.instructions_executed;
+            for budget in [ticks / 3, ticks - 4, ticks - 1, ticks] {
+                let (scalar, expected) = run(None, budget);
+                REUSED_TAGGED.set(0);
+                let (fast, actual) = run(Some(&program), budget);
+                assert!(
+                    REUSED_TAGGED.get() > 0,
+                    "no tagged reuse at {budget} in {mode:?}"
+                );
+                assert_eq!(actual, expected);
+                if budget < ticks {
+                    assert!(matches!(
+                        actual,
+                        Err(super::InterpreterError::BudgetExhausted { .. })
+                    ));
+                } else {
+                    assert_eq!(actual, Ok(Value::Int(answer)));
+                }
+                assert_call_state(&fast, &scalar);
+                assert_eq!(fast.register_dirty_end, scalar.register_dirty_end);
+                assert_eq!(
+                    fast.jit_function_call_counts,
+                    scalar.jit_function_call_counts
+                );
+                assert_eq!(fast.events, scalar.events);
+                assert!(fast.heap.value == scalar.heap.value);
+            }
+        }
+        assert_leaf_accounting(SRC, 2 * 1_597 - 1, answer);
     }
 
     #[test]

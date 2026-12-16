@@ -836,6 +836,10 @@ mod shared_binding_cell_accounting_tests_bd_sblaq {
     }
 
     fn lower_script_bd_9vouw_31(source: &str) -> Ir3Module {
+        lower_entry(source).ir3
+    }
+
+    fn lower_entry(source: &str) -> crate::lowering_pipeline::LoweringPipelineOutput {
         let syntax_tree = CanonicalEs2020Parser
             .parse_with_options(
                 ParserSource {
@@ -851,7 +855,38 @@ mod shared_binding_cell_accounting_tests_bd_sblaq {
             &LoweringContext::new("bd-9vouw-31", "cold-cell-ledger", "lifecycle"),
         )
         .expect("ledger lifecycle source should lower")
-        .ir3
+    }
+
+    #[test]
+    fn standalone_entry_charges_wider_windows_before_snapshot_execution() {
+        let lowered = lower_entry("function add(a, b) { return a + b; } add(1, 2);");
+        let provenance = HostIoExceptionProvenance::Unknown;
+        let mut config = InterpreterConfig::quickjs_defaults();
+        config.max_registers = 1;
+        config.max_call_depth = 2;
+        let initial = config.max_total_memory_bytes;
+        let (fixed, _) = config
+            .clone()
+            .prepare_lowered_entry(&lowered, provenance, false)
+            .unwrap();
+        assert_eq!(fixed.max_registers, 1);
+        assert_eq!(fixed.max_total_memory_bytes, initial);
+
+        let (sized, _) = config
+            .clone()
+            .prepare_lowered_entry(&lowered, provenance, true)
+            .unwrap();
+        assert!(sized.max_registers > 1);
+        let bytes = u64::from(sized.max_registers - 1)
+            * 3
+            * (std::mem::size_of::<Value>() + std::mem::size_of::<Label>()) as u64;
+        assert_eq!(sized.max_total_memory_bytes, initial - bytes);
+        config.max_total_memory_bytes = bytes;
+        assert!(matches!(
+            config.prepare_lowered_entry(&lowered, provenance, true),
+            Err(InterpreterError::MemoryBudgetExceeded { requested_bytes, .. })
+                if requested_bytes == bytes
+        ));
     }
 
     /// bd-9vouw.50: a register past the frame reads the out-of-band argument
@@ -2627,7 +2662,48 @@ impl StackFrameInfo {
     }
 }
 
+impl InterpreterConfig {
+    /// Derive the register budget and static flow ceiling for a standalone
+    /// execution of this lowered entry, using the orchestrator's accounting.
+    /// Compute these once before reconstructing multiple snapshots.
+    pub fn prepare_lowered_entry(
+        mut self,
+        lowered: &crate::lowering_pipeline::LoweringPipelineOutput,
+        provenance: HostIoExceptionProvenance,
+        auto_size_register_window: bool,
+    ) -> Result<(Self, Label), InterpreterError> {
+        if auto_size_register_window {
+            let widest_frame = lowered
+                .ir3
+                .function_table
+                .iter()
+                .map(|function| function.frame_size)
+                .max()
+                .unwrap_or(0);
+            crate::reserve_eval_register_capacity(&mut self, widest_frame)?;
+        }
+        let ceiling =
+            crate::lowering_pipeline::lowered_unit_flow_label_ceiling(&lowered.ir2, provenance);
+        Ok((self, ceiling))
+    }
+}
+
 impl InterpreterCore {
+    /// Install the same closed-world entry and source authority as the routed
+    /// lanes when reconstructing a captured execution on a standalone core.
+    pub fn set_module_resolver(
+        &mut self,
+        resolver: ExecutionModuleResolver,
+        entry_hash: ContentHash,
+        context: ResolutionContext,
+    ) {
+        self.module_resolver = Some(InstalledModuleResolver {
+            resolver,
+            entry_hash,
+            context,
+        });
+    }
+
     /// Capture current call stack and format it as a stack trace string.
     pub(super) fn format_stack_trace(&self) -> String {
         self.format_stack_trace_with_config(&StackTraceConfig::default())

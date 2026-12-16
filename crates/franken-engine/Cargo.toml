@@ -437,6 +437,10 @@ name = "forensic_query_api"
 path = "../../tests/integration/forensic_query_api.rs"
 
 [[test]]
+name = "forensic_causation_operator"
+path = "../../tests/integration/forensic_causation_operator.rs"
+
+[[test]]
 name = "ifc_label_propagation"
 path = "../../tests/ifc_label_propagation.rs"
 

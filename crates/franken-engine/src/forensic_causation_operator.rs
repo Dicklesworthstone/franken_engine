@@ -227,76 +227,56 @@ impl ForensicOperator {
             critical_paths: Vec::new(),
         };
 
-        // Analyze nodes and categorize them
-        let mut evidence_nodes = Vec::new();
-        let mut decision_nodes = Vec::new();
-        let mut aggregate_nodes = Vec::new();
-
+        Self::trace_subgraph(subgraph, &mut reading)?;
+        let mut confidence_sum = 0u64;
         for (node_id, node) in &subgraph.nodes {
-            match &node.node_type {
-                NodeType::EvidenceAtom {
-                    dependency,
-                    confidence_millionths,
-                    ..
-                } => {
-                    evidence_nodes.push((*node_id, dependency.clone(), *confidence_millionths));
-                }
-                NodeType::Decision {
-                    decision_id,
-                    factor,
-                    outcome,
-                    ..
-                } => {
-                    decision_nodes.push((*node_id, decision_id.clone(), *factor, *outcome));
-                }
-                NodeType::AggregateInfluence {
-                    total_weight,
-                    method,
-                    ..
-                } => {
-                    aggregate_nodes.push((*node_id, *total_weight, *method));
-                }
-            }
+            let NodeType::EvidenceAtom {
+                dependency,
+                confidence_millionths,
+                ..
+            } = &node.node_type
+            else {
+                continue;
+            };
+            confidence_sum += u64::from(*confidence_millionths);
+            let influence_level = self.categorize_influence_level(Self::magnitude(
+                dependency.influence_magnitude_millionths,
+            ));
+            reading.evidence_factors.push(EvidenceFactor {
+                node_id: *node_id,
+                evidence_id: dependency.evidence_atom_id.clone(),
+                influence_level,
+                confidence_level: ConfidenceLevel::from_value(u64::from(*confidence_millionths)),
+                description: format!(
+                    "Evidence '{}' has {influence_level:?} impact on decision",
+                    dependency.evidence_atom_id
+                ),
+            });
         }
-
-        // Generate summary text
+        let evidence_count = reading.evidence_factors.len();
         reading.summary = CausalSummaryText {
-            total_evidence_count: evidence_nodes.len(),
-            total_decision_count: decision_nodes.len(),
+            total_evidence_count: evidence_count,
+            total_decision_count: reading.decision_chain.len(),
             strongest_influence: subgraph
                 .edges
                 .values()
                 .map(|edge| edge.weight)
                 .max()
                 .unwrap_or(InfluenceWeight::ZERO),
-            primary_causation_types: self
-                .analyze_causation_types(&subgraph.edges.values().collect()),
-            confidence_assessment: self.assess_overall_confidence(&evidence_nodes),
+            primary_causation_types: subgraph
+                .edges
+                .values()
+                .map(|edge| edge.causation_type)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect(),
+            confidence_assessment: ConfidenceLevel::from_value(
+                confidence_sum
+                    .checked_div(evidence_count as u64)
+                    .unwrap_or_default(),
+            ),
         };
-
-        // Process evidence factors
-        for (node_id, dependency, confidence) in evidence_nodes {
-            let influence_level =
-                self.categorize_influence_level(dependency.influence_magnitude_millionths as u32);
-            let description = self.describe_evidence_impact(&dependency);
-
-            reading.evidence_factors.push(EvidenceFactor {
-                node_id,
-                evidence_id: dependency.evidence_atom_id,
-                influence_level,
-                confidence_level: self.categorize_confidence_level(confidence),
-                description,
-            });
-        }
-
-        // Build decision chain
-        reading.decision_chain = self.build_decision_chain(subgraph, &decision_nodes)?;
-
-        // Analyze influence breakdown
         reading.influence_breakdown = self.analyze_influence_breakdown(subgraph)?;
-
-        // Identify critical paths
-        reading.critical_paths = self.identify_critical_paths(subgraph)?;
 
         Ok(reading)
     }
@@ -321,7 +301,9 @@ impl ForensicOperator {
                     label: dependency.evidence_atom_id.clone(),
                     node_type: "evidence".to_string(),
                     color: self.color_for_confidence(*confidence_millionths),
-                    size: self.size_for_influence(dependency.influence_magnitude_millionths as u32),
+                    size: self.size_for_influence(Self::magnitude(
+                        dependency.influence_magnitude_millionths,
+                    )),
                     tooltip: format!(
                         "Evidence: {} (confidence: {:.1}%)",
                         dependency.evidence_atom_id,
@@ -536,13 +518,16 @@ impl ForensicOperator {
                 report.causal_explanation.causal_subgraph.nodes.len(),
                 report.causal_explanation.causal_subgraph.edges.len()
             ));
+            let summary = &report.causal_explanation.causal_summary;
             output.push_str(&format!(
-                "**Query Execution Time**: {}μs\n",
-                report
-                    .causal_explanation
-                    .causal_summary
-                    .aggregate_confidence_millionths
+                "Aggregate confidence is {:.1}%.\n",
+                f64::from(summary.aggregate_confidence_millionths) / 10_000.0
             ));
+            let reading =
+                self.read_causation_subgraph(&report.causal_explanation.causal_subgraph)?;
+            for path in reading.critical_paths {
+                output.push_str(&format!("- {}\n", path.description));
+            }
         }
 
         Ok(output)
@@ -566,18 +551,9 @@ impl ForensicOperator {
             _ => RiskLevel::Unknown,
         };
 
-        // Assess confidence based on evidence strength
-        let confidence_level = if explanation.causal_summary.strongest_influence.millionths
-            >= CRITICAL_INFLUENCE_THRESHOLD
-        {
-            ConfidenceLevel::High
-        } else if explanation.causal_summary.strongest_influence.millionths
-            >= HIGH_INFLUENCE_THRESHOLD
-        {
-            ConfidenceLevel::Medium
-        } else {
-            ConfidenceLevel::Low
-        };
+        let confidence_level = ConfidenceLevel::from_value(u64::from(
+            explanation.causal_summary.aggregate_confidence_millionths,
+        ));
 
         // Generate primary concerns
         let mut primary_concerns = Vec::new();
@@ -623,7 +599,7 @@ impl ForensicOperator {
     fn generate_recommendations(
         &self,
         explanation: &CausalExplanationResult,
-        _influence: &InfluenceAnalysisResult,
+        influence: &InfluenceAnalysisResult,
     ) -> Result<Vec<OperatorRecommendation>, OperatorError> {
         let mut recommendations = Vec::new();
 
@@ -685,6 +661,26 @@ impl ForensicOperator {
                 }
                 _ => {}
             }
+        }
+
+        if let Some(factor) = influence.ranked_influences.iter().find(|factor| {
+            factor.evidence_id.is_some()
+                && explanation
+                    .causal_subgraph
+                    .nodes
+                    .contains_key(&factor.node_id)
+        }) {
+            recommendations.push(OperatorRecommendation {
+                category: "Counterfactual review".to_string(),
+                priority: RecommendationPriority::Medium,
+                description: format!(
+                    "Review the decision without evidence node {} (observed weight {}).",
+                    factor.node_id.0, factor.influence_weight
+                ),
+                action_items: vec![
+                    "Re-evaluate the original policy with this evidence omitted before inferring any change in outcome.".to_string()
+                ],
+            });
         }
 
         // General monitoring recommendation
@@ -755,41 +751,8 @@ impl ForensicOperator {
         }
     }
 
-    // Analysis helper methods (simplified implementations for working code)
-
-    fn analyze_causation_types(&self, edges: &Vec<&CausationEdge>) -> Vec<CausationType> {
-        let mut types = BTreeSet::new();
-        for edge in edges {
-            types.insert(edge.causation_type);
-        }
-        types.into_iter().collect()
-    }
-
-    fn assess_overall_confidence(
-        &self,
-        evidence_nodes: &[(
-            NodeId,
-            crate::minimal_causal_set_inference::CausalDependency,
-            u32,
-        )],
-    ) -> ConfidenceLevel {
-        if evidence_nodes.is_empty() {
-            return ConfidenceLevel::Low;
-        }
-
-        let avg_confidence = evidence_nodes
-            .iter()
-            .map(|(_, _, conf)| *conf as u64)
-            .sum::<u64>()
-            / evidence_nodes.len() as u64;
-
-        if avg_confidence >= 800_000 {
-            ConfidenceLevel::High
-        } else if avg_confidence >= 600_000 {
-            ConfidenceLevel::Medium
-        } else {
-            ConfidenceLevel::Low
-        }
+    fn magnitude(signed: i64) -> u32 {
+        u32::try_from(signed.unsigned_abs()).unwrap_or(u32::MAX)
     }
 
     fn categorize_influence_level(&self, influence_millionths: u32) -> InfluenceLevel {
@@ -802,48 +765,6 @@ impl ForensicOperator {
         } else {
             InfluenceLevel::Low
         }
-    }
-
-    fn categorize_confidence_level(&self, confidence_millionths: u32) -> ConfidenceLevel {
-        if confidence_millionths >= 800_000 {
-            ConfidenceLevel::High
-        } else if confidence_millionths >= 600_000 {
-            ConfidenceLevel::Medium
-        } else {
-            ConfidenceLevel::Low
-        }
-    }
-
-    fn describe_evidence_impact(
-        &self,
-        dependency: &crate::minimal_causal_set_inference::CausalDependency,
-    ) -> String {
-        let influence_level =
-            self.categorize_influence_level(dependency.influence_magnitude_millionths as u32);
-        format!(
-            "Evidence '{}' has {:?} impact on decision",
-            dependency.evidence_atom_id, influence_level
-        )
-    }
-
-    fn build_decision_chain(
-        &self,
-        _subgraph: &CausalSubgraph,
-        decision_nodes: &[(NodeId, String, DecisionFactor, DecisionOutcome)],
-    ) -> Result<Vec<DecisionStep>, OperatorError> {
-        let mut chain = Vec::new();
-
-        for (node_id, decision_id, factor, outcome) in decision_nodes {
-            chain.push(DecisionStep {
-                node_id: *node_id,
-                decision_id: decision_id.clone(),
-                factor: *factor,
-                outcome: *outcome,
-                preceding_evidence: Vec::new(), // Could be populated with actual evidence analysis
-            });
-        }
-
-        Ok(chain)
     }
 
     fn analyze_influence_breakdown(
@@ -860,26 +781,110 @@ impl ForensicOperator {
         Ok(breakdown)
     }
 
-    fn identify_critical_paths(
-        &self,
+    /// Propagate only reachable roots in causal order. Keep the strongest
+    /// product per root at each join so a diamond never enumerates its paths.
+    /// An independent ready node with an earlier timestamp is visited first.
+    fn trace_subgraph(
         subgraph: &CausalSubgraph,
-    ) -> Result<Vec<CriticalPath>, OperatorError> {
-        let mut paths = Vec::new();
-
-        // Find paths with high cumulative influence
-        for root in &subgraph.root_nodes {
-            for leaf in &subgraph.leaf_nodes {
-                let path = CriticalPath {
-                    start_node: *root,
-                    end_node: *leaf,
-                    cumulative_influence: 0.5, // Placeholder calculation
-                    description: format!("Path from {:?} to {:?}", root, leaf),
-                };
-                paths.push(path);
-            }
+        reading: &mut SubgraphReading,
+    ) -> Result<(), OperatorError> {
+        #[derive(Default)]
+        struct Pending<'a> {
+            incoming: usize,
+            outgoing: Vec<&'a CausationEdge>,
+            evidence: BTreeSet<NodeId>,
+            strongest: BTreeMap<NodeId, u32>,
         }
 
-        Ok(paths)
+        let mut pending = BTreeMap::new();
+        for &id in subgraph.nodes.keys() {
+            pending.insert(id, Pending::default());
+        }
+        for edge in subgraph.edges.values() {
+            let missing = || {
+                OperatorError::ReportGenerationError(format!(
+                    "Missing endpoint on edge {}",
+                    edge.id.0
+                ))
+            };
+            pending
+                .get_mut(&edge.source)
+                .ok_or_else(missing)?
+                .outgoing
+                .push(edge);
+            pending.get_mut(&edge.target).ok_or_else(missing)?.incoming += 1;
+        }
+        let mut ready = BTreeSet::new();
+        for (&id, node) in &mut pending {
+            if node.incoming == 0 {
+                node.strongest.insert(id, InfluenceWeight::MAX.millionths);
+                ready.insert((subgraph.nodes[&id].timestamp_ns, id));
+            }
+        }
+        while let Some((_, id)) = ready.pop_first() {
+            let mut state = pending.remove(&id).expect("a node becomes ready once");
+            match &subgraph.nodes[&id].node_type {
+                NodeType::EvidenceAtom { .. } => {
+                    state.evidence.insert(id);
+                }
+                NodeType::Decision {
+                    decision_id,
+                    factor,
+                    outcome,
+                    ..
+                } => {
+                    reading.decision_chain.push(DecisionStep {
+                        node_id: id,
+                        decision_id: decision_id.clone(),
+                        factor: *factor,
+                        outcome: *outcome,
+                        preceding_evidence: state.evidence.iter().copied().collect(),
+                    });
+                }
+                NodeType::AggregateInfluence { .. } => {}
+            }
+            if state.outgoing.is_empty() {
+                for (root, weight) in state.strongest {
+                    if root == id {
+                        continue;
+                    }
+                    let influence = InfluenceWeight::from_millionths(weight);
+                    reading.critical_paths.push(CriticalPath {
+                        start_node: root,
+                        end_node: id,
+                        cumulative_influence: influence.to_f64(),
+                        description: format!(
+                            "The strongest path from node {} to node {} has cumulative influence {influence}.",
+                            root.0, id.0
+                        ),
+                    });
+                }
+                continue;
+            }
+            for edge in state.outgoing {
+                let target = pending.get_mut(&edge.target).expect("unfinished successor");
+                target.evidence.extend(&state.evidence);
+                for (&root, &weight) in &state.strongest {
+                    let scale = u64::from(InfluenceWeight::MAX.millionths);
+                    let product = u64::from(weight) * u64::from(edge.weight.millionths);
+                    let next = u32::try_from((product + scale / 2) / scale).map_err(|_| {
+                        OperatorError::ReportGenerationError("Path influence overflow".to_string())
+                    })?;
+                    let best = target.strongest.entry(root).or_default();
+                    *best = (*best).max(next);
+                }
+                target.incoming -= 1;
+                if target.incoming == 0 {
+                    ready.insert((subgraph.nodes[&edge.target].timestamp_ns, edge.target));
+                }
+            }
+        }
+        if !pending.is_empty() {
+            return Err(OperatorError::ReportGenerationError(
+                "Cycle in causal subgraph".to_string(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -1002,7 +1007,8 @@ pub struct CriticalPath {
     pub start_node: NodeId,
     /// Ending node of the path.
     pub end_node: NodeId,
-    /// Cumulative influence along this path.
+    /// Maximum product for a nonempty root-to-leaf path, rounded to the
+    /// nearest millionth at each edge (half up).
     pub cumulative_influence: f64,
     /// Description of why this path is critical.
     pub description: String,

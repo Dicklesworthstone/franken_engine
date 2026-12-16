@@ -9511,9 +9511,9 @@ struct HeapChunk {
     positions: Vec<u16>,
     /// Live values stay in object ID order across every sweep.
     slots: Vec<HeapSlot>,
-    /// Length of the prefix watched by the last plain JSON serialization.
-    /// Appends are disjoint, including writes to a newly allocated suffix.
-    json_prefix: Cell<usize>,
+    /// Inclusive logical offsets covered by the last plain JSON rendering.
+    /// Writes outside the interval cannot change the observed graph.
+    json_watch: Cell<Option<(u16, u16)>>,
 }
 
 impl HeapChunk {
@@ -9523,7 +9523,7 @@ impl HeapChunk {
         Self {
             positions: Vec::new(),
             slots: Vec::with_capacity(capacity),
-            json_prefix: Cell::new(0),
+            json_watch: Cell::new(None),
         }
     }
 
@@ -9556,8 +9556,10 @@ impl HeapChunk {
     fn get_mut(&mut self, offset: usize) -> Option<&mut HeapSlot> {
         // All mutable slot access, including shaped and packed overwrites
         // that preserve both shape and byte count, passes through here.
-        if offset < self.json_prefix.get() {
-            self.json_prefix.set(0);
+        if let Some((lo, hi)) = self.json_watch.get()
+            && (usize::from(lo)..=usize::from(hi)).contains(&offset)
+        {
+            self.json_watch.set(None);
         }
         let row = self.position(offset);
         self.slots.get_mut(row)
@@ -11068,7 +11070,7 @@ impl Heap {
             *chunk = Some(HeapChunk {
                 positions: vec![HeapChunk::RECLAIMED; HEAP_CHUNK_SLOTS],
                 slots: Vec::new(),
-                json_prefix: Cell::new(0),
+                json_watch: Cell::new(None),
             });
         }
         let chunk = chunk.as_mut().expect("chunk was just made resident");

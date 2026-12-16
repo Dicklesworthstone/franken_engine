@@ -33,7 +33,7 @@ struct PlainJsonRoot {
 #[derive(Debug)]
 struct RenderedGraph {
     root: PlainJsonRoot,
-    chunks: usize,
+    chunks: std::ops::RangeInclusive<usize>,
     work: u64,
     scratch: u64,
     text: std::sync::Weak<str>,
@@ -49,24 +49,28 @@ impl Heap {
         let text = saved.text.upgrade()?;
         // All reachable IDs belonged to the heap at render time. A chunk
         // that was already absent cannot contain such an ID. A later sweep
-        // or pop drops the proof, and a mutable borrow clears the prefix.
+        // or pop drops the proof. A mutable borrow within the interval
+        // clears its chunk's watch even if shape and byte count stay fixed.
         self.chunks
-            .get(..saved.chunks)?
+            .get(saved.chunks.clone())?
             .iter()
             .flatten()
-            .all(|chunk| chunk.json_prefix.get() != 0)
+            .all(|chunk| chunk.json_watch.get().is_some())
             .then_some((text, saved.work, saved.scratch))
     }
 
     fn remember_json_render(
         &self,
         root: PlainJsonRoot,
+        visited: std::ops::RangeInclusive<usize>,
         rendered: String,
         work: u64,
         scratch: u64,
     ) -> JsString {
         // Avoid bookkeeping on tiny values and unbounded scans on large
-        // heaps. The proof covers *all* old slots, including aliased children.
+        // heaps. Cover every visited slot, including aliases on either
+        // side of the root. Unrelated globals often precede the entire
+        // graph and are written even to bind the result of stringify.
         if !(1024..=256 * 1024).contains(&rendered.len()) || self.chunks.len() > 1024 {
             return JsString::from(rendered);
         }
@@ -81,12 +85,18 @@ impl Heap {
             return JsString::from(previous);
         }
         let text = Arc::<str>::from(rendered);
-        for chunk in self.chunks.iter().flatten() {
-            chunk.json_prefix.set(chunk.logical_len());
+        let chunks = *visited.start() / HEAP_CHUNK_SLOTS..=*visited.end() / HEAP_CHUNK_SLOTS;
+        for index in chunks.clone() {
+            if let Some(chunk) = &self.chunks[index] {
+                let base = index * HEAP_CHUNK_SLOTS;
+                let lo = visited.start().saturating_sub(base);
+                let hi = (*visited.end() - base).min(HEAP_CHUNK_SLOTS - 1);
+                chunk.json_watch.set(Some((lo as u16, hi as u16)));
+            }
         }
         reuse.0 = Some(RenderedGraph {
             root,
-            chunks: self.chunks.len(),
+            chunks,
             work,
             scratch,
             text: Arc::downgrade(&text),
@@ -1420,6 +1430,8 @@ impl InterpreterCore {
             Ok(true)
         };
 
+        let mut first_object = usize::MAX;
+        let mut last_object = 0;
         let mut completed = false;
         let result: Result<(), InterpreterError> = (|| {
             self.json_charge_work()?;
@@ -1561,6 +1573,10 @@ impl InterpreterCore {
                                 }
                             }
                             Value::Object(oid) => {
+                                // All object edges, even packed array elements
+                                // and shaped leaves, pass through this arm.
+                                first_object = first_object.min(oid.0 as usize);
+                                last_object = last_object.max(oid.0 as usize);
                                 if depth >= MAX_FAST_DEPTH
                                     || frames.iter().any(|frame| match frame {
                                         FastContainer::Array { object, .. }
@@ -1961,6 +1977,7 @@ impl InterpreterCore {
                             let text = match reusable {
                                 Some(root) => self.heap.remember_json_render(
                                     root,
+                                    first_object..=last_object,
                                     s,
                                     self.instructions_executed - work_start,
                                     charged,
@@ -3292,6 +3309,59 @@ mod tests {
     }
 
     #[test]
+    fn plain_json_keeps_unrelated_bindings_but_watches_aliases_on_both_sides() {
+        let mut core = core();
+        let alloc = |core: &mut InterpreterCore, n| {
+            core.alloc_object_with_properties(&[("n", Value::Int(n))])
+                .unwrap()
+        };
+        let counter = alloc(&mut core, 0);
+        let older = alloc(&mut core, 1);
+        let root = core
+            .alloc_array_from_values(&vec![Value::Object(older); 180])
+            .unwrap();
+        let newer = alloc(&mut core, 2);
+        let target = alloc(&mut core, 3);
+        core.set_object_property(root, "179".into(), Value::Object(newer))
+            .unwrap();
+        let render = |core: &mut InterpreterCore, left, right| {
+            let before = core.instructions_executed;
+            let Some(Value::Str(text)) = core
+                .try_fast_json_stringify_plain(&Value::Object(root))
+                .unwrap()
+            else {
+                panic!("expected fast rendering of a plain array of records");
+            };
+            let mut rows = vec![format!(r#"{{"n":{left}}}"#); 179];
+            rows.push(format!(r#"{{"n":{right}}}"#));
+            assert_eq!(text.as_str().unwrap(), format!("[{}]", rows.join(",")));
+            (text, core.instructions_executed - before)
+        };
+        let write = |core: &mut InterpreterCore, id: ObjectId, n| {
+            core.mutate_heap(|heap| {
+                assert!(heap.overwrite_plain_ordinary_slot(id.0 as usize, 0, &Value::Int(n)));
+            });
+        };
+        let (first, work) = render(&mut core, 1, 2);
+        // Both bindings already existed when we captured the graph.
+        // Overwriting either used to invalidate the whole heap prefix.
+        write(&mut core, counter, 4);
+        write(&mut core, target, 5);
+        let (second, repeated) = render(&mut core, 1, 2);
+        assert!(std::ptr::eq(
+            first.as_str().unwrap(),
+            second.as_str().unwrap()
+        ));
+        assert_eq!(repeated, work);
+        write(&mut core, older, 6);
+        let (third, _) = render(&mut core, 6, 2);
+        write(&mut core, newer, 7);
+        let (fourth, _) = render(&mut core, 6, 7);
+        assert_ne!(third, fourth);
+        assert_accounted(&core);
+    }
+
+    #[test]
     fn plain_json_reuses_only_live_unchanged_graphs_across_chunk_boundaries() {
         let mut core = core();
         let leaf = core
@@ -3310,7 +3380,7 @@ mod tests {
         let work = core.instructions_executed - before;
         let oracle = |n| format!("[{}]", vec![format!(r#"{{"n":{n}}}"#); 160].join(","));
         assert_eq!(first.as_str(), Some(oracle(7).as_str()));
-        // Adding and then filling new objects leaves the old prefix intact.
+        // Adding and then filling new objects leaves the watched range intact.
         let extra = core
             .alloc_object_with_properties(&[("other", Value::Int(1))])
             .unwrap();

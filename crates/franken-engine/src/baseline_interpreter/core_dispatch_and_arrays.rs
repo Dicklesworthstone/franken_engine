@@ -9880,6 +9880,40 @@ impl InterpreterCore {
             .map_err(Self::property_hook_compatibility_error)
     }
 
+    /// The base and key have been joined before [[Get]]. A getter can
+    /// change its owner's label, so read that label after resolving the
+    /// value and its method metadata. Plain data reads already have it.
+    #[inline]
+    fn commit_property_read(
+        &mut self,
+        dst: u32,
+        prop: Value,
+        mut label: Label,
+        stored: impl FnOnce(&Self) -> Option<Label>,
+    ) -> Result<(), InterpreterError> {
+        if let Value::Closure(closure_id) = &prop
+            && let Some(method) = self.closure_method_metadata.get(closure_id)
+        {
+            label = self.join_owned_label_with_temporary_budget(label, &method.definition_label)?;
+        }
+        if let Some(stored) = stored(self) {
+            label = self.join_owned_label_with_temporary_budget(label, &stored)?;
+        }
+        if let Some(legacy) = self.legacy_regexp_read_label.take() {
+            label = self.join_owned_label_with_temporary_budget(label, &legacy)?;
+        }
+        // A public property cannot lower a seeded destination (bd-0zybl).
+        if let Some(seeded) = self.seeded_register_label(dst).cloned() {
+            label = self.join_owned_label_with_temporary_budget(label, &seeded)?;
+        }
+        if let Some(observed) = self.take_pending_hostcall_result_label() {
+            label = self.join_owned_label_with_temporary_budget(label, &observed)?;
+        }
+        self.write_reg_with_label(dst, prop, label)?;
+        self.ip += 1;
+        Ok(())
+    }
+
     pub(super) fn run_pre_runtime_property_access_hook(
         &self,
         module: &Ir3Module,
@@ -15593,7 +15627,7 @@ impl InterpreterCore {
                     self.ip += 1;
                 }
                 get_instruction @ (Ir3Instruction::GetProperty { .. }
-                | Ir3Instruction::GetPropertyStatic { .. }) => {
+                | Ir3Instruction::GetPropertyStatic { .. }) => 'get: {
                     let (obj, key_reg, dst, key_val) = match get_instruction {
                         Ir3Instruction::GetProperty { obj, key, dst } => {
                             (obj, Some(key), dst, self.read_reg(key)?)
@@ -15647,13 +15681,6 @@ impl InterpreterCore {
                         Value::Object(object_id) => Some(*object_id),
                         _ => None,
                     };
-                    let mut ordinary_own_property_read = object_id.and_then(|object_id| {
-                        self.ordinary_own_property_fast_read(object_id, &property_key)
-                    });
-                    let ordinary_own_property_fast_path = ordinary_own_property_read.is_some();
-                    // A data property's stored label from the fast read, for
-                    // the owner-label join below (bd-9vouw.504).
-                    let mut ordinary_own_property_label = None;
                     let has_hook_target = object_id.is_some()
                         || matches!(
                             &obj_val,
@@ -15684,7 +15711,39 @@ impl InterpreterCore {
                             &method.definition_label,
                         )?;
                     }
-                    if !ordinary_own_property_fast_path {
+                    if let Some(oid) = object_id
+                        && let Some((value, stored)) =
+                            self.ordinary_own_property_fast_read(oid, &property_key)
+                    {
+                        // The owner is settled. Preserve the hook, callback
+                        // observation and witness in precisely [[Get]] order.
+                        self.run_pre_runtime_property_access_hook(module, oid, &property_key)?;
+                        if self.active_inline_callback_context_label.is_some() {
+                            if let Some(label) = &stored {
+                                self.reflect_observe_own_data_property(oid, label)?;
+                            } else {
+                                self.reflect_observe_selected_property(oid, &property_key)?;
+                            }
+                        }
+                        if let Some(name) = property_key.as_str() {
+                            self.capture_own_property_resolution_found_str(name, oid);
+                        } else {
+                            self.capture_property_resolution_found(&property_key, oid, 0);
+                        }
+                        let prop = if stored.is_some() {
+                            value
+                        } else {
+                            self.resolve_accessor_get(Some(module), value, Value::Object(oid))?
+                        };
+                        self.commit_property_read(dst, prop, result_label, |core| {
+                            Some(
+                                stored.unwrap_or_else(|| {
+                                    core.runtime_property_label(oid, &property_key)
+                                }),
+                            )
+                        })?;
+                        break 'get;
+                    } else {
                         if let Some(binary_storage_label) =
                             object_id.and_then(|id| self.binary_storage_label_ref(id))
                         {
@@ -15819,35 +15878,6 @@ impl InterpreterCore {
                                     // as an ordinary property (bd-9vouw.318).
                                     let link = self.ordinary_get_prototype_of(oid)?;
                                     self.prototype_value_for_link(Some(module), link)
-                                } else if let Some((value, stored_label)) =
-                                    ordinary_own_property_read.take()
-                                {
-                                    ordinary_own_property_label = stored_label;
-                                    // In a callback scope [[Get]] observes the
-                                    // owner's shape label and the property's
-                                    // stored label into the context, and
-                                    // charges the step, before it resolves
-                                    // (proxy_aware_get_runtime_property): the
-                                    // same observation, at the same point
-                                    // (bd-9vouw.505). A data property's stored
-                                    // label is in hand (bd-9vouw.504).
-                                    if self.active_inline_callback_context_label.is_some() {
-                                        match &ordinary_own_property_label {
-                                            Some(label) => {
-                                                self.reflect_observe_own_data_property(oid, label)?
-                                            }
-                                            None => self.reflect_observe_selected_property(
-                                                oid,
-                                                &property_key,
-                                            )?,
-                                        }
-                                    }
-                                    self.capture_property_resolution_found(&property_key, oid, 0);
-                                    self.resolve_accessor_get(
-                                        Some(module),
-                                        value,
-                                        Value::Object(oid),
-                                    )?
                                 } else {
                                     self.proxy_aware_get_runtime_property(
                                         Some(module),
@@ -16142,30 +16172,6 @@ impl InterpreterCore {
                         }
                         _ => prop,
                     };
-                    if let Value::Closure(closure_id) = &prop
-                        && let Some(method) = self.closure_method_metadata.get(closure_id)
-                    {
-                        result_label = self.join_owned_label_with_temporary_budget(
-                            result_label,
-                            &method.definition_label,
-                        )?;
-                    }
-                    // IFC: the read value's confidentiality is bounded below by
-                    // the source object's label — a property of a Secret object
-                    // is itself at least Secret. Join the object register's
-                    // label onto dst (mirrors the BinaryOp/UnaryOp/HostCall
-                    // propagation; without this, every property read under-taints
-                    // and launders the object's label to the dst's stale prior
-                    // value, enabling IFC confinement bypass — bd-0zybl, sibling
-                    // of the HostCall gap bd-n2mjy). Conservative join (not bare
-                    // overwrite) so a dst already carrying higher taint is never
-                    // lowered by a property read. The seed join above covers the
-                    // object and key operands; re-join the dst register's prior
-                    // label here so the conservative (non-lowering) guarantee
-                    // holds even after 1de697784/1e2abaff1 reseeded the join from
-                    // (dst, obj) to (obj, key) — dropping (dst) alone would let a
-                    // Public property read lower a dst that already held Secret
-                    // (bd-0zybl regression).
                     // bd-ojvo1: join the value provenance recorded on the
                     // resolved property owner. This covers own/inherited exact
                     // string and Symbol keys while respecting shadowing.
@@ -16175,37 +16181,12 @@ impl InterpreterCore {
                     // resolved owner's label during [[Get]]. Its storage's
                     // implicit Object.prototype chain is not the function's
                     // chain and must not override a Public shadow.
-                    if let Some(owner) = object_id
+                    let owner = object_id
                         .or(function_backing.filter(|_| authoritative_standard_backing.is_none()))
-                        .or(primitive_owner)
-                    {
-                        // The fast read's owner is `object_id` itself, and a
-                        // plain object never continues to an intrinsic
-                        // prototype above (`inherited_base`).
-                        let stored_label = match ordinary_own_property_label.take() {
-                            Some(label) => label,
-                            None => self.runtime_property_label(owner, &property_key),
-                        };
-                        result_label = self
-                            .join_owned_label_with_temporary_budget(result_label, &stored_label)?;
-                    }
-                    // bd-9vouw.113: a legacy RegExp static carries its match's label.
-                    if let Some(legacy_label) = self.legacy_regexp_read_label.take() {
-                        result_label = self
-                            .join_owned_label_with_temporary_budget(result_label, &legacy_label)?;
-                    }
-                    if let Some(seeded) = self.seeded_register_label(dst).cloned() {
-                        result_label =
-                            self.join_owned_label_with_temporary_budget(result_label, &seeded)?;
-                    }
-                    if let Some(observed_label) = self.take_pending_hostcall_result_label() {
-                        result_label = self.join_owned_label_with_temporary_budget(
-                            result_label,
-                            &observed_label,
-                        )?;
-                    }
-                    self.write_reg_with_label(dst, prop, result_label)?;
-                    self.ip += 1;
+                        .or(primitive_owner);
+                    self.commit_property_read(dst, prop, result_label, |core| {
+                        owner.map(|owner| core.runtime_property_label(owner, &property_key))
+                    })?;
                 }
                 Ir3Instruction::CreateDataProperty { obj, key, val } => {
                     let target = self.read_reg(obj)?;

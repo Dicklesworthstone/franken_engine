@@ -7298,7 +7298,16 @@ impl InterpreterCore {
         if matches!(value, Value::Accessor { .. }) {
             return Some((value, None));
         }
-        let label = self.own_stored_runtime_property_label(object_id, key);
+        // The owner is still borrowed. Do not locate the same heap slot
+        // again for the common named-property path.
+        let label = match key {
+            RuntimePropertyKey::String(name) => object
+                .property_labels()
+                .and_then(|labels| labels.get_exact(name))
+                .cloned()
+                .unwrap_or(Label::Public),
+            RuntimePropertyKey::Symbol(_) => self.own_stored_runtime_property_label(object_id, key),
+        };
         Some((value, Some(label)))
     }
 

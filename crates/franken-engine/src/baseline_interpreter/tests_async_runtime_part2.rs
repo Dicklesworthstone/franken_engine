@@ -12801,6 +12801,96 @@ fn ordinary_own_property_fast_path_excludes_proto_proxy_and_missing_keys() {
     );
 }
 
+#[test]
+fn ordinary_own_property_callback_keeps_exact_keys_labels_and_partial_traces() {
+    use crate::deterministic_replay::WitnessMode;
+    for mode in [
+        WitnessMode::CanonicalPropertyResolution,
+        WitnessMode::ComposableV1,
+        WitnessMode::CompactDiagnosticTuple,
+        WitnessMode::BoundaryOnly,
+    ] {
+        for name in [
+            Some(JsString::from("length")),
+            Some(JsString::from("0")),
+            Some(JsString::from("~pk~reserved")),
+            Some(JsString::from("☺".repeat(90))),
+            Some(JsString::from_code_units(&[0xd800])),
+            None,
+        ] {
+            for budget in [1, 100] {
+                let run = |generic: bool| {
+                    let mut core = test_interpreter();
+                    core.config.witness_mode = mode;
+                    let object = core.alloc_object_with_properties(&[]).unwrap();
+                    let mut module = test_module_with_functions(vec![], vec![]);
+                    let key = if let Some(name) = &name {
+                        module.constant_pool.push(name.clone());
+                        module.instructions.push(Ir3Instruction::GetPropertyStatic {
+                            obj: 0,
+                            key_pool_index: 0,
+                            dst: 2,
+                        });
+                        RuntimePropertyKey::String(name.clone())
+                    } else {
+                        module.instructions.push(Ir3Instruction::GetProperty {
+                            obj: 0,
+                            key: 1,
+                            dst: 2,
+                        });
+                        RuntimePropertyKey::Symbol(core.allocate_private_symbol(None).unwrap())
+                    };
+                    module.instructions.push(Ir3Instruction::Halt);
+                    core.set_object_runtime_property(object, key.clone(), Value::Int(17))
+                        .unwrap();
+                    core.set_own_runtime_property_label(object, &key, &Label::Confidential)
+                        .unwrap();
+                    core.join_object_mutation_label(object, &Label::Secret)
+                        .unwrap();
+                    core.mutate_registers(|registers| {
+                        registers[0] = Value::Object(object);
+                        registers[1] = key.value();
+                        registers[2] = Value::Int(-1);
+                    });
+                    core.active_inline_callback_context_label = Some(Label::Internal);
+                    core.config.instruction_budget = budget;
+                    assert!(core.ordinary_own_property_read_fast_path_eligible(object, &key));
+                    FORCE_GENERIC_OWN_PROPERTY_READS.with(|force| force.set(generic));
+                    let result = core.run_loop(&module);
+                    FORCE_GENERIC_OWN_PROPERTY_READS.with(|force| force.set(false));
+                    if budget == 1 {
+                        assert!(matches!(
+                            result,
+                            Err(InterpreterError::BudgetExhausted {
+                                executed: 1,
+                                budget: 1
+                            })
+                        ));
+                        assert_eq!(core.read_reg(2).unwrap(), Value::Int(-1));
+                    } else {
+                        assert_eq!(result, Err(InterpreterError::Halted));
+                        assert_eq!(core.read_reg(2).unwrap(), Value::Int(17));
+                        assert_eq!(core.get_register_label(2).unwrap(), &Label::Secret);
+                        assert_eq!(
+                            core.active_inline_callback_context_label,
+                            Some(Label::Secret)
+                        );
+                    }
+                    (
+                        core.instructions_executed,
+                        core.ip,
+                        core.nondeterminism_trace_ref().clone(),
+                        core.estimated_memory_bytes(),
+                        core.active_inline_callback_context_label.clone(),
+                        core.get_register_label(2).unwrap().clone(),
+                    )
+                };
+                assert_eq!(run(false), run(true), "{mode:?} {name:?}, budget {budget}");
+            }
+        }
+    }
+}
+
 /// bd-9vouw.505: inside a callback scope (an active inline callback
 /// context), [[Get]] observes the owner's shape label and the property's
 /// stored label into the context (da779790e). The own-property fast path

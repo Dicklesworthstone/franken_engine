@@ -507,6 +507,54 @@ fn recording_boundaries_return_only_the_current_execution() {
 }
 
 #[test]
+fn recording_per_execution_transfers_only_the_active_suffix_with_its_payloads() {
+    let recorder = InMemoryHostIoTranscript::recording_per_execution();
+    let request = HostIoRequest::FsRead {
+        path: "current".into(),
+    };
+    let response = Ok(HostIoResponse::FsRead {
+        bytes: vec![0x80; 65_539],
+    });
+    let outside = HostIoRequest::EnvRead { name: "OS".into() };
+    let absent = Ok(HostIoResponse::EnvRead { value: None });
+    let denied = Err(HostIoError::Denied {
+        reason: "refused".into(),
+    });
+    for has_prefix in [false, true] {
+        if has_prefix {
+            recorder.record(&outside, &absent);
+        }
+        recorder.begin_execution().unwrap();
+        recorder.record(&request, &response);
+        recorder.record(&request, &denied);
+        assert!(recorder.begin_execution().is_err());
+        let original = {
+            let entries = recorder.entries.lock().unwrap();
+            let (_, Ok(HostIoResponse::FsRead { bytes })) = &entries[usize::from(has_prefix)]
+            else {
+                panic!("expected recorded file bytes");
+            };
+            bytes.as_ptr()
+        };
+        let current = recorder.finish_execution().unwrap();
+        let [(first, read), (second, error)] = current.as_slice() else {
+            panic!("expected exactly two recorded attempts");
+        };
+        assert_eq!((first, read), (&request, &response));
+        assert_eq!((second, error), (&request, &denied));
+        assert!(matches!(read, Ok(HostIoResponse::FsRead { bytes }) if bytes.as_ptr() == original));
+        assert!(recorder.finish_execution().is_err());
+        recorder.begin_execution().unwrap();
+        assert!(recorder.finish_execution().unwrap().is_empty());
+        if has_prefix {
+            assert_eq!(recorder.entries(), vec![(outside.clone(), absent.clone())]);
+        } else {
+            assert!(recorder.is_empty());
+        }
+    }
+}
+
+#[test]
 fn concurrent_recording_begin_is_rejected_without_poisoning_active_execution() {
     let recorder = InMemoryHostIoTranscript::recording();
     let request = HostIoRequest::FsRead {
@@ -1714,6 +1762,36 @@ fn sandboxed_read_returns_real_preexisting_contents() {
             bytes: b"seeded on disk".to_vec()
         }
     );
+}
+
+#[test]
+#[cfg(unix)]
+fn sandboxed_file_read_preserves_binary_chunks_and_enforces_the_exact_limit() {
+    let scratch = ScratchDir::new();
+    let limit = 3 * control::FILE_IO_CHUNK_BYTES + 19;
+    let provider =
+        SandboxedHostIo::with_root_and_limit(&scratch.path, u64::try_from(limit).unwrap()).unwrap();
+    let input = (0..=255_u8).cycle().take(limit + 1).collect::<Vec<_>>();
+    for len in [
+        0,
+        1,
+        control::FILE_IO_CHUNK_BYTES,
+        limit - 1,
+        limit,
+        limit + 1,
+    ] {
+        let path = format!("input-{len}");
+        std::fs::write(scratch.path.join(&path), &input[..len]).unwrap();
+        let result = provider.perform(&HostIoRequest::FsRead { path }, &[HostIoCapability::FsRead]);
+        if len <= limit {
+            let HostIoResponse::FsRead { bytes } = result.unwrap() else {
+                panic!("expected a file read");
+            };
+            assert_eq!(bytes, input[..len]);
+        } else {
+            assert!(matches!(result, Err(HostIoError::Io { .. })));
+        }
+    }
 }
 
 #[test]

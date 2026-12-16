@@ -78,24 +78,40 @@ impl OperationControl {
             .map_err(|_| io::Error::new(io::ErrorKind::PermissionDenied, CANCELLED))
     }
 
-    /// The caller supplies a byte-limited reader. On refusal the outer host
-    /// boundary consults this same sticky latch, retaining a host denial rather
-    /// than converting the private control failure into a guest filesystem error.
+    /// Read through the caller's cap-plus-one limit. The descriptor's earlier
+    /// size is a reservation hint only. On refusal the outer host boundary
+    /// consults this same sticky latch and retains the host denial.
     #[cfg(unix)]
-    pub(super) fn read_to_end(
+    pub(super) fn read_file_bytes(
         &self,
-        reader: &mut impl io::Read,
-        output: &mut Vec<u8>,
-    ) -> io::Result<()> {
+        mut reader: io::Take<impl io::Read>,
+        observed_bytes: u64,
+    ) -> io::Result<Vec<u8>> {
+        use io::Read as _;
+
+        let hint = observed_bytes
+            .min(reader.limit())
+            .min(super::SANDBOXED_HOST_IO_MAX_BYTES);
+        let mut output = Vec::new();
         let mut chunk = [0_u8; FILE_IO_CHUNK_BYTES];
         loop {
             self.check_io()?;
             let count = match reader.read(&mut chunk) {
-                Ok(0) => return Ok(()),
+                Ok(0) => return Ok(output),
                 Ok(count) => count,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) => return Err(error),
             };
+            // Delay speculation until a full chunk arrives. Empty, truncated
+            // and cancelled reads need no large reservation. Allocation of
+            // the actual bytes remains fallible even if the hint was too big.
+            if output.is_empty()
+                && count == chunk.len()
+                && let Ok(capacity) = usize::try_from(hint)
+                && capacity > count
+            {
+                let _ = output.try_reserve_exact(capacity);
+            }
             output
                 .try_reserve(count)
                 .map_err(|_| io::Error::other("filesystem read allocation failed"))?;
@@ -404,6 +420,81 @@ mod filesystem_tests {
                 & 0o777,
             0o600
         );
+    }
+
+    #[test]
+    fn file_read_size_hint_never_replaces_eof_or_the_overflow_probe() {
+        use std::io::{Cursor, Read as _};
+
+        let control = OperationControl::unrestricted();
+        let contents = (0..=255_u8)
+            .cycle()
+            .take(FILE_IO_CHUNK_BYTES * 3 + 9)
+            .collect::<Vec<_>>();
+        for (observed, limit, available) in [
+            (0, 1, 0),
+            (0, 1, 7),
+            (1, 20_001, 23_000),
+            (19_000, 20_001, 20_000),
+            (20_000, 20_001, 20_001),
+            (20_000, 20_001, 13),
+            (u64::MAX, u64::MAX, 0),
+        ] {
+            let mut reader = Cursor::new(&contents[..available]);
+            let bytes = control
+                .read_file_bytes((&mut reader).take(limit), observed)
+                .unwrap();
+            let end = u64::try_from(available).unwrap().min(limit);
+            assert_eq!(reader.position(), end);
+            assert_eq!(bytes, contents[..usize::try_from(end).unwrap()]);
+            if available == 0 {
+                assert_eq!(bytes.capacity(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn file_read_rechecks_control_on_interrupt_short_read_and_chunk_boundary() {
+        use std::io::Read as _;
+
+        struct InterruptedThenShort(usize);
+        impl io::Read for InterruptedThenShort {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.0 += 1;
+                assert!(buf.len() <= FILE_IO_CHUNK_BYTES);
+                match self.0 {
+                    1 => Err(io::ErrorKind::Interrupted.into()),
+                    2 => {
+                        buf[..3].copy_from_slice(b"abc");
+                        Ok(3)
+                    }
+                    3 => {
+                        buf.fill(0x80);
+                        Ok(buf.len())
+                    }
+                    4 => Ok(0),
+                    _ => panic!("read past EOF"),
+                }
+            }
+        }
+
+        for stop in 0..=4 {
+            let calls = AtomicUsize::new(0);
+            let control = OperationControl::new(Arc::new(Predicate(move || {
+                calls.fetch_add(1, Ordering::SeqCst) == stop
+            })));
+            let mut reader = InterruptedThenShort(0);
+            let result = control.read_file_bytes((&mut reader).take(u64::MAX), 1);
+            assert_eq!(reader.0, stop);
+            if stop < 4 {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+                assert!(control.check_host().is_err(), "cancellation must stick");
+            } else {
+                let bytes = result.unwrap();
+                assert_eq!(&bytes[..3], b"abc");
+                assert_eq!(&bytes[3..], &[0x80; FILE_IO_CHUNK_BYTES]);
+            }
+        }
     }
 
     #[test]

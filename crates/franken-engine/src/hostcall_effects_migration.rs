@@ -674,7 +674,7 @@ impl FullCapsHandler {
         };
 
         match outcome {
-            Ok(response) => Ok(Some(Self::effect_result_from_host_io(&response))),
+            Ok(response) => Ok(Some(Self::effect_result_from_host_io(response))),
             Err(HostIoError::Io { detail }) => Err(EffectError::HandlerError {
                 handler: "full_caps_handler".to_string(),
                 message: detail,
@@ -825,18 +825,18 @@ impl FullCapsHandler {
         }
     }
 
-    fn effect_result_from_host_io(response: &HostIoResponse) -> EffectResult {
+    // Recording and validation have finished. The journal owns its evidence,
+    // so the guest can take the live (or replayed) allocation directly.
+    fn effect_result_from_host_io(response: HostIoResponse) -> EffectResult {
         match response {
-            HostIoResponse::FsRead { bytes } => EffectResult::new(bytes.clone()),
-            HostIoResponse::FsWrite { bytes_written } => EffectResult::new(*bytes_written),
-            HostIoResponse::FsMeta { result } => EffectResult::new(result.clone()),
-            HostIoResponse::NetworkSend { bytes_sent } => EffectResult::new(*bytes_sent),
-            HostIoResponse::NetworkRecv { bytes } => EffectResult::new(bytes.clone()),
-            // bd-3894s slice (4): the raw response bytes flow back to the
-            // interpreter, which parses them into a JS response object.
-            HostIoResponse::NetworkRequest { response } => EffectResult::new(response.clone()),
-            HostIoResponse::RandomRead { bytes } => EffectResult::new(bytes.clone()),
-            HostIoResponse::EnvRead { value } => EffectResult::new(value.clone()),
+            HostIoResponse::FsRead { bytes }
+            | HostIoResponse::NetworkRecv { bytes }
+            | HostIoResponse::NetworkRequest { response: bytes }
+            | HostIoResponse::RandomRead { bytes } => EffectResult::new(bytes),
+            HostIoResponse::FsWrite { bytes_written } => EffectResult::new(bytes_written),
+            HostIoResponse::FsMeta { result } => EffectResult::new(result),
+            HostIoResponse::NetworkSend { bytes_sent } => EffectResult::new(bytes_sent),
+            HostIoResponse::EnvRead { value } => EffectResult::new(value),
         }
     }
 }
@@ -3841,6 +3841,117 @@ mod tests {
         assert_eq!(replay_denied.to_string(), denied.to_string());
         assert_eq!(replay.finish_execution().unwrap(), recorded);
         assert_eq!(std::fs::read(root.join("output")).unwrap(), b"first value");
+    }
+
+    #[test]
+    fn host_io_effect_results_keep_owned_buffers_and_exact_output_types() {
+        use frankenengine_extension_host::host_io::FsMetaResult;
+
+        let convert = FullCapsHandler::effect_result_from_host_io;
+        let responses: [fn(Vec<u8>) -> HostIoResponse; 4] = [
+            |bytes| HostIoResponse::FsRead { bytes },
+            |bytes| HostIoResponse::NetworkRecv { bytes },
+            |response| HostIoResponse::NetworkRequest { response },
+            |bytes| HostIoResponse::RandomRead { bytes },
+        ];
+        for response in responses {
+            let input = vec![0, 255];
+            let original = input.as_ptr();
+            let bytes = convert(response(input)).downcast::<Vec<u8>>().unwrap();
+            assert_eq!(bytes, [0, 255]);
+            assert_eq!(bytes.as_ptr(), original);
+        }
+
+        let binary = vec![128, 0, 254];
+        let original = binary.as_ptr();
+        let metadata = convert(HostIoResponse::FsMeta {
+            result: FsMetaResult::Bytes(binary),
+        });
+        let FsMetaResult::Bytes(bytes) = metadata.downcast::<FsMetaResult>().unwrap() else {
+            panic!("expected binary descriptor read");
+        };
+        assert_eq!(bytes, [128, 0, 254]);
+        assert_eq!(bytes.as_ptr(), original);
+
+        let value = String::from("nonempty");
+        let original = value.as_ptr();
+        let environment = |value| {
+            convert(HostIoResponse::EnvRead { value })
+                .downcast::<Option<String>>()
+                .unwrap()
+        };
+        let delivered = environment(Some(value)).unwrap();
+        assert_eq!(delivered, "nonempty");
+        assert_eq!(delivered.as_ptr(), original);
+        assert_eq!(environment(None), None);
+        assert_eq!(environment(Some(String::new())), Some(String::new()));
+        for (response, expected) in [
+            (HostIoResponse::FsWrite { bytes_written: 0 }, 0),
+            (
+                HostIoResponse::NetworkSend {
+                    bytes_sent: u64::MAX,
+                },
+                u64::MAX,
+            ),
+        ] {
+            assert_eq!(convert(response).downcast::<u64>().unwrap(), expected);
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn host_io_effect_journal_retains_original_read_after_guest_and_file_change() {
+        use frankenengine_extension_host::host_io::SandboxedHostIo;
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("input");
+        let original = (0..=255_u8).cycle().take(17_103).collect::<Vec<_>>();
+        std::fs::write(&path, &original).unwrap();
+        let provider = Arc::new(SandboxedHostIo::with_root(root.path()).unwrap());
+        let read = FsHostcallEffect {
+            operation: FsOperation::Read,
+            path: "input".to_owned(),
+            arguments: Vec::new(),
+            content: None,
+        };
+        let run = |journal: &Arc<InMemoryHostEffectJournal>| {
+            journal.begin_execution().unwrap();
+            let handler = FullCapsHandler::with_effect_providers(
+                Some(provider.clone()),
+                None,
+                Some(Arc::clone(journal)),
+            );
+            handler
+                .handle(&read)
+                .unwrap()
+                .unwrap()
+                .downcast::<Vec<u8>>()
+                .unwrap()
+        };
+        let journal = Arc::new(InMemoryHostEffectJournal::recording());
+        let mut guest = run(&journal);
+        assert_eq!(guest, original);
+        guest.fill(0);
+        let recorded = journal.finish_execution().unwrap();
+        assert!(matches!(
+            recorded.as_slice(),
+            [HostEffectJournalEntry::HostIo {
+                request: HostIoRequest::FsRead { path },
+                outcome: Ok(HostIoResponse::FsRead { bytes }),
+            }] if path == "input" && bytes == &original
+        ));
+        std::fs::write(&path, b"changed").unwrap();
+        let replay = Arc::new(InMemoryHostEffectJournal::replaying(recorded));
+        let mut replayed = run(&replay);
+        assert_eq!(replayed, original);
+        replayed.fill(1);
+        assert!(matches!(
+            replay.finish_execution().unwrap().as_slice(),
+            [HostEffectJournalEntry::HostIo {
+                outcome: Ok(HostIoResponse::FsRead { bytes }), ..
+            }] if bytes == &original
+        ));
+        assert_eq!(std::fs::read(path).unwrap(), b"changed");
     }
 
     #[test]

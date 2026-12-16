@@ -1863,9 +1863,8 @@ impl SandboxedHostIo {
             }
             // Bounded read: cap+1 so a file that grew between stat and read
             // still fails closed rather than being silently truncated.
-            let mut bytes = Vec::new();
-            control
-                .read_to_end(&mut file.take(self.max_bytes.saturating_add(1)), &mut bytes)
+            let bytes = control
+                .read_file_bytes(file.take(self.max_bytes.saturating_add(1)), metadata.len())
                 .map_err(|err| Self::fs_error("read", raw, err))?;
             if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > self.max_bytes {
                 return Err(HostIoError::Io {
@@ -2868,11 +2867,10 @@ impl SandboxedHostIo {
                         // bypass the cap nor cause a rejected copy to erase an
                         // existing destination. This is a bounded byte capture,
                         // not an atomic snapshot of concurrent source writes.
-                        let mut bytes = Vec::new();
-                        control
-                            .read_to_end(
-                                &mut (&mut source_file).take(self.max_bytes.saturating_add(1)),
-                                &mut bytes,
+                        let bytes = control
+                            .read_file_bytes(
+                                (&mut source_file).take(self.max_bytes.saturating_add(1)),
+                                source_metadata.len(),
                             )
                             .map_err(|err| Self::fs_error("read copy source", raw, err))?;
                         if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > self.max_bytes {
@@ -3585,6 +3583,7 @@ pub trait HostIoRecorder: core::fmt::Debug + Send + Sync {
 #[derive(Debug)]
 pub struct InMemoryHostIoTranscript {
     mode: HostIoReplayMode,
+    take_on_finish: bool,
     entries: std::sync::Mutex<Vec<(HostIoRequest, HostIoOutcome)>>,
     execution_state: std::sync::Mutex<HostIoExecutionState>,
 }
@@ -3608,8 +3607,21 @@ impl InMemoryHostIoTranscript {
     pub fn recording() -> Self {
         Self {
             mode: HostIoReplayMode::Record,
+            take_on_finish: false,
             entries: std::sync::Mutex::new(Vec::new()),
             execution_state: std::sync::Mutex::new(HostIoExecutionState::default()),
+        }
+    }
+
+    /// Record for a consumer that owns the transcript after each execution.
+    /// A successful `finish_execution` transfers that attempt's entries out
+    /// of the recorder, including all binary payloads. Out-of-attempt entries
+    /// stay separate. Use [`Self::recording`] for cumulative diagnostics.
+    #[must_use]
+    pub fn recording_per_execution() -> Self {
+        Self {
+            take_on_finish: true,
+            ..Self::recording()
         }
     }
 
@@ -3622,6 +3634,7 @@ impl InMemoryHostIoTranscript {
     pub fn replaying(entries: Vec<(HostIoRequest, HostIoOutcome)>) -> Self {
         Self {
             mode: HostIoReplayMode::Replay,
+            take_on_finish: false,
             entries: std::sync::Mutex::new(entries),
             execution_state: std::sync::Mutex::new(HostIoExecutionState::default()),
         }
@@ -3773,13 +3786,21 @@ impl HostIoRecorder for InMemoryHostIoTranscript {
             .execution_state
             .lock()
             .expect("host I/O execution state mutex");
-        let entries = self.entries.lock().expect("host I/O transcript mutex");
+        let mut entries = self.entries.lock().expect("host I/O transcript mutex");
         match &*state {
             HostIoExecutionState::Recording { start } => {
                 let current = entries.get(*start..).ok_or_else(|| HostIoError::Denied {
                     reason: "host I/O recording boundary exceeds transcript length".to_string(),
                 })?;
-                let current = current.to_vec();
+                let current = if self.take_on_finish {
+                    if *start == 0 {
+                        std::mem::take(&mut *entries)
+                    } else {
+                        entries.split_off(*start)
+                    }
+                } else {
+                    current.to_vec()
+                };
                 *state = HostIoExecutionState::Idle;
                 Ok(current)
             }

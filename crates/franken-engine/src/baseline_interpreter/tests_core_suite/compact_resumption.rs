@@ -313,6 +313,45 @@ fn native_callback_plan_is_bound_to_one_retained_allocation() {
 
 #[test]
 fn native_stream_callbacks_use_their_own_plan_and_match_reference_exits() {
+    // A token cancelled before require() can be observed while creating
+    // the stream. To test a *hot* exit, also cancel from the first guest
+    // call past the chosen tick, with a poll on the next dispatch.
+    struct CancelDuringRead {
+        token: CancellationToken,
+        after: u64,
+        requested: Mutex<Option<u64>>,
+    }
+
+    impl InterpreterHook for CancelDuringRead {
+        fn instruction_hooks_enabled(&self) -> bool {
+            false
+        }
+        fn call_hooks_enabled(&self) -> bool {
+            true
+        }
+        fn pre_call(&self, ctx: &HookContext, _: &FunctionRef, _: &[Value]) -> HookAction {
+            if ctx.instruction_count >= self.after && !self.token.is_cancelled() {
+                *self.requested.lock().unwrap() = Some(ctx.instruction_count);
+                self.token.cancel();
+            }
+            HookAction::Allow
+        }
+        fn pre_property_access(
+            &self,
+            _: &HookContext,
+            _: &ObjectRef,
+            _: &PropertyKey,
+        ) -> HookAction {
+            unreachable!("property hooks disabled")
+        }
+        fn pre_allocation(&self, _: &HookContext, _: AllocKind, _: usize) -> HookAction {
+            unreachable!("allocation hooks disabled")
+        }
+        fn pre_import(&self, _: &HookContext, _: &str) -> HookAction {
+            HookAction::Allow
+        }
+    }
+
     // The entry is straight-line and defines no repeated loop. More compact
     // steps than entry IPs must come from the retained methods themselves.
     let source = format!(
@@ -381,7 +420,7 @@ fn native_stream_callbacks_use_their_own_plan_and_match_reference_exits() {
             if cancel {
                 let token = CancellationToken::new();
                 token.cancel();
-                limits.checkpoint_density = cut;
+                limits.checkpoint_density = 1;
                 limits.cancellation_token = Some(token);
             } else {
                 limits.instruction_budget = cut;
@@ -396,14 +435,64 @@ fn native_stream_callbacks_use_their_own_plan_and_match_reference_exits() {
             assert_eq!(actual, expected);
             if cancel {
                 assert_eq!(actual, InterpreterError::Cancelled);
+                assert_eq!(compact.instructions_executed, 1);
+                assert_eq!(compact.tier_i_instructions_executed, 0);
+            } else {
+                assert_eq!(
+                    actual,
+                    InterpreterError::BudgetExhausted {
+                        executed: cut,
+                        budget: cut
+                    }
+                );
+                assert!(
+                    compact.tier_i_instructions_executed > module.instructions.len() as u64,
+                    "hot budget exit at {cut}: {} compact ticks, {} entry IPs",
+                    compact.tier_i_instructions_executed,
+                    module.instructions.len()
+                );
+                assert_eq!(compact.instructions_executed, cut);
             }
-            assert!(compact.tier_i_instructions_executed > module.instructions.len() as u64);
-            assert_eq!(compact.instructions_executed, cut);
-            assert_eq!(reference.instructions_executed, cut);
+            assert_eq!(
+                compact.instructions_executed,
+                reference.instructions_executed
+            );
             assert_eq!(compact.nondeterminism_trace, reference.nondeterminism_trace);
             assert_eq!(compact.witness_events, reference.witness_events);
             assert_scope_restored(&compact);
         }
+
+        let run_cancelled = |program: Option<&CompactTier1Program>| {
+            let hook = Arc::new(CancelDuringRead {
+                token: CancellationToken::new(),
+                after: cut,
+                requested: Mutex::new(None),
+            });
+            let mut limits = config.clone();
+            limits.checkpoint_density = 1;
+            limits.cancellation_token = Some(hook.token.clone());
+            let mut core = InterpreterCore::new(limits, "compact-native");
+            core.set_hook(hook.clone());
+            let error = core
+                .execute_with_trace_handoff(&module, program, TraceHandoff::RetainInCore)
+                .expect_err("late stream cancellation");
+            assert_eq!(error, InterpreterError::Cancelled);
+            let tick = hook.requested.lock().unwrap().expect("observed a hot call");
+            assert!(tick >= cut && tick < expected.instructions_executed);
+            assert_eq!(core.instructions_executed, tick + 1);
+            assert_scope_restored(&core);
+            core
+        };
+        let compact = run_cancelled(Some(&plan));
+        let reference = run_cancelled(None);
+        assert!(compact.tier_i_instructions_executed > module.instructions.len() as u64);
+        assert_eq!(reference.tier_i_instructions_executed, 0);
+        assert_eq!(
+            compact.instructions_executed,
+            reference.instructions_executed
+        );
+        assert_eq!(compact.nondeterminism_trace, reference.nondeterminism_trace);
+        assert_eq!(compact.witness_events, reference.witness_events);
     }
 }
 

@@ -40,7 +40,8 @@ use super::{
     InterpreterCore, InterpreterError, Ir3Module, Label, MAX_SAFE_INTEGER,
     MEMORY_ESTIMATE_CALL_FRAME_BASE_BYTES, MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES,
     MEMORY_ESTIMATE_SCOPE_FRAME_BASE_BYTES, MIN_SAFE_INTEGER, ObjectId, RuntimePropertyKey,
-    TaggedVal, Value, js_int_add, js_int_mod, js_int_mul, js_int_sub, register_file_slot_limit,
+    TaggedVal, Value, format_i64_bytes, js_int_add, js_int_mod, js_int_mul, js_int_sub,
+    register_file_slot_limit,
 };
 
 /// Verified metadata for a function eligible to run on the flat register-window
@@ -1419,48 +1420,6 @@ fn all_static_registers(regs: &[Value]) -> bool {
         }
     }
     true
-}
-
-/// Format an `i64` into a stack buffer as ASCII decimal bytes with zero heap
-/// allocation and zero UTF-8 validation for hot `Str + Int` / `Int + Str`
-/// string concatenations.
-#[inline]
-fn format_i64_bytes(n: i64, buf: &mut [u8; 24]) -> &[u8] {
-    const DIGITS2: &[u8; 200] = b"\
-        0001020304050607080910111213141516171819\
-        2021222324252627282930313233343536373839\
-        4041424344454647484950515253545556575859\
-        6061626364656667686970717273747576777879\
-        8081828384858687888990919293949596979899";
-    let neg = n < 0;
-    let mut mag = n.unsigned_abs();
-    let mut pos = buf.len();
-    if mag < 10 {
-        pos -= 1;
-        buf[pos] = b'0' + mag as u8;
-    } else {
-        while mag >= 100 {
-            let pair = ((mag % 100) as usize) * 2;
-            mag /= 100;
-            pos -= 2;
-            buf[pos] = DIGITS2[pair];
-            buf[pos + 1] = DIGITS2[pair + 1];
-        }
-        if mag >= 10 {
-            let pair = (mag as usize) * 2;
-            pos -= 2;
-            buf[pos] = DIGITS2[pair];
-            buf[pos + 1] = DIGITS2[pair + 1];
-        } else {
-            pos -= 1;
-            buf[pos] = b'0' + mag as u8;
-        }
-    }
-    if neg {
-        pos -= 1;
-        buf[pos] = b'-';
-    }
-    &buf[pos..]
 }
 
 #[cfg(test)]

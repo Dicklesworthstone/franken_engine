@@ -354,17 +354,6 @@ pub(super) fn fold_own_index_property_found(
     witness.event_count = witness.event_count.saturating_add(1);
 }
 
-const DEC_DIGITS_LUT: &[u8; 200] = b"00010203040506070809\
-10111213141516171819\
-20212223242526272829\
-30313233343536373839\
-40414243444546474849\
-50515253545556575859\
-60616263646566676869\
-70717273747576777879\
-80818283848586878889\
-90919293949596979899";
-
 #[inline]
 fn write_u32_decimal(buf: &mut [u8], pos: usize, mut value: u32) -> usize {
     if value < 10 {
@@ -372,9 +361,7 @@ fn write_u32_decimal(buf: &mut [u8], pos: usize, mut value: u32) -> usize {
         return pos + 1;
     }
     if value < 100 {
-        let pair = (value as usize) * 2;
-        buf[pos] = DEC_DIGITS_LUT[pair];
-        buf[pos + 1] = DEC_DIGITS_LUT[pair + 1];
+        buf[pos..pos + 2].copy_from_slice(&super::decimal_pair(value));
         return pos + 2;
     }
     // Write directly into the witness payload. Working from the end
@@ -382,9 +369,8 @@ fn write_u32_decimal(buf: &mut [u8], pos: usize, mut value: u32) -> usize {
     let len = value.ilog10() as usize + 1;
     let (leading, pairs) = buf[pos..pos + len].as_rchunks_mut::<2>();
     for digits in pairs.iter_mut().rev() {
-        let pair = ((value % 100) as usize) * 2;
+        *digits = super::decimal_pair(value % 100);
         value /= 100;
-        *digits = [DEC_DIGITS_LUT[pair], DEC_DIGITS_LUT[pair + 1]];
     }
     if let [digit] = leading {
         *digit = b'0' + value as u8;

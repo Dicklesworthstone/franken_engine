@@ -1385,24 +1385,7 @@ impl InterpreterCore {
                             Value::Int(n) => {
                                 if (MIN_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(&n) {
                                     let mut buf = [0u8; 24];
-                                    let neg = n < 0;
-                                    let mut mag = n.unsigned_abs();
-                                    let mut pos = buf.len();
-                                    if mag == 0 {
-                                        pos -= 1;
-                                        buf[pos] = b'0';
-                                    } else {
-                                        while mag > 0 {
-                                            pos -= 1;
-                                            buf[pos] = b'0' + (mag % 10) as u8;
-                                            mag /= 10;
-                                        }
-                                    }
-                                    if neg {
-                                        pos -= 1;
-                                        buf[pos] = b'-';
-                                    }
-                                    let slice = &buf[pos..];
+                                    let slice = format_i64_bytes(n, &mut buf);
                                     ensure_out_capacity!(slice.len());
                                     out.extend_from_slice(slice);
                                 } else {
@@ -1918,26 +1901,13 @@ fn push_quoted_utf8_raw(out: &mut Vec<u8>, s: &str) {
 }
 
 fn push_int_json_raw(out: &mut Vec<u8>, n: i64) {
-    if (MIN_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(&n) {
-        let mut buf = [0u8; 24];
-        let neg = n < 0;
-        let mut mag = n.unsigned_abs();
-        let mut pos = buf.len();
-        if mag == 0 {
-            pos -= 1;
-            buf[pos] = b'0';
-        } else {
-            while mag > 0 {
-                pos -= 1;
-                buf[pos] = b'0' + (mag % 10) as u8;
-                mag /= 10;
-            }
+    if let Ok(magnitude) = u32::try_from(n.unsigned_abs()) {
+        if n < 0 {
+            out.push(b'-');
         }
-        if neg {
-            pos -= 1;
-            buf[pos] = b'-';
-        }
-        out.extend_from_slice(&buf[pos..]);
+        append_decimal_u32(out, magnitude);
+    } else if (MIN_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(&n) {
+        out.extend_from_slice(format_i64_bytes(n, &mut [0; 24]));
     } else {
         let mut rbuf = ryu_js::Buffer::new();
         out.extend_from_slice(rbuf.format(n as f64).as_bytes());
@@ -1950,6 +1920,34 @@ mod tests {
 
     mod rope_output;
     mod unicode_batches;
+
+    #[test]
+    fn plain_json_integer_digits_preserve_prefix_and_number_rounding() {
+        let mut out = Vec::with_capacity(32);
+        for n in (-10_001..=10_001).chain([
+            i64::from(u32::MAX),
+            -i64::from(u32::MAX),
+            i64::from(u32::MAX) + 1,
+            -i64::from(u32::MAX) - 1,
+            MAX_SAFE_INTEGER,
+            MIN_SAFE_INTEGER,
+        ]) {
+            out.clear();
+            out.extend_from_slice(b"[0,");
+            push_int_json_raw(&mut out, n);
+            assert_eq!(out, format!("[0,{n}").as_bytes());
+        }
+        for (n, spelling) in [
+            (9_007_199_254_740_993_i64, "9007199254740992"),
+            (-9_007_199_254_740_993, "-9007199254740992"),
+            (i64::MAX, "9223372036854776000"),
+            (i64::MIN, "-9223372036854776000"),
+        ] {
+            out.clear();
+            push_int_json_raw(&mut out, n);
+            assert_eq!(out, spelling.as_bytes());
+        }
+    }
 
     fn core() -> InterpreterCore {
         let mut config = InterpreterConfig::quickjs_defaults();

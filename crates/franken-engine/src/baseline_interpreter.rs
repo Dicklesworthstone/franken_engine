@@ -9240,18 +9240,63 @@ fn decimal_u32_len(value: u32) -> usize {
     }
 }
 
-fn append_decimal_u32(bytes: &mut Vec<u8>, mut value: u32) {
-    let mut digits = [0u8; 10];
-    let mut start = digits.len();
-    loop {
-        start -= 1;
-        digits[start] = b'0' + (value % 10) as u8;
-        value /= 10;
-        if value == 0 {
-            break;
-        }
+#[inline]
+fn decimal_pair(value: u32) -> [u8; 2] {
+    const DIGITS: &[u8; 200] = b"\
+        0001020304050607080910111213141516171819\
+        2021222324252627282930313233343536373839\
+        4041424344454647484950515253545556575859\
+        6061626364656667686970717273747576777879\
+        8081828384858687888990919293949596979899";
+    let pair = value as usize * 2;
+    [DIGITS[pair], DIGITS[pair + 1]]
+}
+
+/// Stack decimal shared by string concatenation, property witnesses and
+/// JSON output. Work backwards in pairs so internal zeroes are retained.
+#[inline]
+fn format_i64_bytes(n: i64, buf: &mut [u8; 24]) -> &[u8] {
+    let mut mag = n.unsigned_abs();
+    let mut pos = buf.len();
+    while mag >= 100 {
+        pos -= 2;
+        buf[pos..pos + 2].copy_from_slice(&decimal_pair((mag % 100) as u32));
+        mag /= 100;
     }
-    bytes.extend_from_slice(&digits[start..]);
+    if mag < 10 {
+        pos -= 1;
+        buf[pos] = b'0' + mag as u8;
+    } else {
+        pos -= 2;
+        buf[pos..pos + 2].copy_from_slice(&decimal_pair(mag as u32));
+    }
+    if n < 0 {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    &buf[pos..]
+}
+
+/// Write the first two pairs directly for short numbers. Constant-width
+/// writes avoid a variable-size copy for each field or property index.
+#[inline]
+fn append_decimal_u32(bytes: &mut Vec<u8>, value: u32) {
+    if value < 10 {
+        bytes.push(b'0' + value as u8);
+    } else if value < 100 {
+        bytes.extend_from_slice(&decimal_pair(value));
+    } else if value < 10_000 {
+        let [c, d] = decimal_pair(value % 100);
+        let high = value / 100;
+        if high < 10 {
+            bytes.extend_from_slice(&[b'0' + high as u8, c, d]);
+        } else {
+            let [a, b] = decimal_pair(high);
+            bytes.extend_from_slice(&[a, b, c, d]);
+        }
+    } else {
+        bytes.extend_from_slice(format_i64_bytes(i64::from(value), &mut [0; 24]));
+    }
 }
 
 impl RuntimePropertyKey {

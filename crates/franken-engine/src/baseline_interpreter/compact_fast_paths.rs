@@ -19353,6 +19353,19 @@ mod tests {
     }
 
     #[test]
+    fn fast_tarjan_local_array_preserves_the_super_home_context() {
+        let src = "class Base { seed(){return 7;} } class Derived extends Base { run(){var q=[super.seed()],i=0;while(i<410){q.push(i);q.shift();i=i+1;}return q[0]+q.length;} } new Derived().run();";
+        for goal in [ParseGoal::Script, ParseGoal::Module] {
+            super::shape_loop::ARRAY_BATCH_TRIPS.with(|total| total.set(0));
+            assert_budgets_with_goal(src, 410, goal);
+            assert_eq!(
+                super::shape_loop::ARRAY_BATCH_TRIPS.with(|total| total.get()),
+                0
+            );
+        }
+    }
+
+    #[test]
     fn fast_tarjan_global_array_rechecks_descriptors_and_element_width() {
         use super::shape_loop::ARRAY_BATCH_TRIPS;
         for (src, answer) in [

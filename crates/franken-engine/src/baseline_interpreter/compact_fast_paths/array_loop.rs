@@ -412,7 +412,9 @@ impl Plan {
             || target.is_null_prototype
             || !core.object_is_free_of_host_tables(array)
             || target.properties.packed_smi_slice()?.len() != target.cached_dense_length? as usize
-            || calls != 0 && stores != 0
+            // Match ordinary compact method dispatch. A super home object
+            // carries an explicit context even when its label is Public.
+            || calls != 0 && (stores != 0 || core.call_stack.super_label_winner().is_some())
         {
             return None;
         }

@@ -18,6 +18,7 @@
 
 mod branch_loop;
 mod leaf_loop;
+mod recursive_call;
 mod shape_loop;
 
 use std::collections::VecDeque;
@@ -5695,12 +5696,11 @@ impl InterpreterCore {
                         1u64.saturating_add(captured_env_len as u64)
                             .saturating_add(cur_scope_depth as u64)
                     };
-                    let virtual_stack_bytes = ((fast_frames.len() + 1) as u64).saturating_mul(
-                        MEMORY_ESTIMATE_CALL_FRAME_BASE_BYTES.saturating_add(
-                            scope_clone_frames
-                                .saturating_mul(MEMORY_ESTIMATE_SCOPE_FRAME_BASE_BYTES),
-                        ),
+                    let virtual_frame_bytes = MEMORY_ESTIMATE_CALL_FRAME_BASE_BYTES.saturating_add(
+                        scope_clone_frames.saturating_mul(MEMORY_ESTIMATE_SCOPE_FRAME_BASE_BYTES),
                     );
+                    let virtual_stack_bytes =
+                        ((fast_frames.len() + 1) as u64).saturating_mul(virtual_frame_bytes);
                     if est_mem.saturating_add(virtual_stack_bytes) > max_base_mem {
                         break;
                     }
@@ -5721,6 +5721,68 @@ impl InterpreterCore {
                     let physical_frame_end = next_base.saturating_add(max_registers);
                     if physical_frame_end > reg_slot_limit {
                         break;
+                    }
+
+                    // Enter only at the first recursive level. The ordinary
+                    // parent has established the closure, its scope depth
+                    // and the per-frame charge for all self-calls.
+                    if let Some(closure) = callee_closure_id
+                        && active_closure_id == Some(closure)
+                        && fast_frames.last().is_some_and(|parent| {
+                            parent.caller_closure_id != Some(closure)
+                                && parent.construct_this.is_none()
+                                && parent.super_home_object.is_none()
+                        })
+                        && static_ic_trusted
+                        && call_this.is_none()
+                        && !meta.scope_inert_leaf
+                        && cur_scope_depth == captured_env_len + 1
+                        && args_count == 1
+                        && meta.arity == 1
+                        && tracked_call_fn_idx == func_idx
+                        && Self::static_register_value(
+                            &self.registers.value[base + usize::from(dst)],
+                        )
+                        && let Value::Int(argument) = self.registers.value[base + args_start]
+                    {
+                        let depth = max_call_depth
+                            .saturating_sub(base_call_depth)
+                            .min(((max_base_mem - est_mem) / virtual_frame_bytes) as usize)
+                            .saturating_sub(fast_frames.len());
+                        let request = recursive_call::Call {
+                            closure,
+                            argument,
+                            base: next_base,
+                            dirty_end: max_reg_written_end,
+                            ticks: callee_stop_tick.saturating_sub(exec_ticks),
+                            calls: unsampled_calls_remaining.min(leaf_loop::before_promotion(
+                                tracked_call_base.saturating_add(tracked_call_delta),
+                                jit_hot_threshold,
+                            )),
+                            depth,
+                            checkpoint: checkpoint_guard.as_ref(),
+                            witness: det_witness,
+                        };
+                        if let Some(batch) =
+                            recursive_call::attempt(self, module, program, &ic_table, request)
+                        {
+                            if call_hooks_enabled {
+                                if unsampled_calls_remaining != u64::MAX {
+                                    unsampled_calls_remaining -= batch.calls;
+                                }
+                                unsampled_calls_consumed += batch.calls;
+                            }
+                            tracked_call_delta += batch.calls;
+                            exec_ticks += batch.ticks;
+                            extra_exec_ticks += batch.extra_ticks;
+                            det_witness = batch.witness;
+                            total_writes += batch.writes - 1; // final return below
+                            reg_dirty_lowered |= batch.dirty_end < max_reg_written_end;
+                            max_reg_written_end = batch.dirty_end;
+                            write_int_reg!(usize::from(dst), batch.result);
+                            ip += 1;
+                            continue;
+                        }
                     }
 
                     // Record JIT function call count (matching Tier-R double promote event).
@@ -13051,6 +13113,150 @@ mod tests {
             6154,
             4 + 2051 * (2050 + 10),
         );
+    }
+
+    #[test]
+    fn recursive_call_reuse_preserves_frames_events_and_debug_counts() {
+        use super::{WitnessMode, recursive_call::REUSED_CALLS};
+        const SOURCE: &str = "
+            function steps(n) {
+                if (n<2) return n;
+                return steps(n-1)+steps(n-2);
+            }
+            var i=0,total=0;
+            while(i<28) { total=total+steps(10); i=i+1; }
+            total;";
+        let module = lower_script(SOURCE);
+        let program = CompactTier1Program::compile(&module).unwrap();
+        for mode in [
+            WitnessMode::CanonicalPropertyResolution,
+            WitnessMode::ComposableV1,
+            WitnessMode::CompactDiagnosticTuple,
+            WitnessMode::BoundaryOnly,
+        ] {
+            let run = |plan| {
+                let mut config = InterpreterConfig::quickjs_defaults();
+                config.granted_capabilities = test_capabilities();
+                config.witness_mode = mode;
+                config.instruction_budget = 100_000;
+                config.checkpoint_density = 97;
+                config.cancellation_token = Some(crate::checkpoint::CancellationToken::new());
+                let mut core = InterpreterCore::new(config, "recursive-call");
+                core.jit_hot_threshold = 24;
+                let result = core
+                    .execute_with_trace_handoff(&module, plan, TraceHandoff::RetainInCore)
+                    .expect("integer self recursion");
+                assert_eq!(result.value, Value::Int(28 * 55));
+                core
+            };
+            let scalar = run(None);
+            REUSED_CALLS.set(0);
+            let fast = run(Some(&program));
+            assert!(
+                REUSED_CALLS.get() > 0,
+                "no completed subcall reused for {mode:?}"
+            );
+            assert_eq!(fast.instructions_executed, scalar.instructions_executed);
+            assert_eq!(fast.seed_epoch, scalar.seed_epoch);
+            assert_eq!(fast.nondeterminism_trace, scalar.nondeterminism_trace);
+            assert_eq!(fast.events, scalar.events);
+            assert_eq!(
+                fast.jit_function_call_counts,
+                scalar.jit_function_call_counts
+            );
+            assert_eq!(fast.register_dirty_end, scalar.register_dirty_end);
+            assert_eq!(fast.registers.value, scalar.registers.value);
+            assert_eq!(fast.register_labels, scalar.register_labels);
+            assert_eq!(fast.estimated_memory_bytes, scalar.estimated_memory_bytes);
+            assert_eq!(fast.gc_get_remembered_set(), scalar.gc_get_remembered_set());
+        }
+        // 177 activations per root. Include sampled calls and exact returns
+        // in the middle of both halves of the tree.
+        assert_leaf_accounting(SOURCE, 28 * 177, 28 * 55);
+    }
+
+    #[test]
+    fn recursive_call_reuse_respects_stack_and_cancellation_before_publishing() {
+        let module = lower_script(
+            "function recur(n){if(n<1)return 7;return recur(n-1)+recur(n-1);}
+             var i=0,total=0;while(i<20){total=total+recur(i);i=i+1;}total;",
+        );
+        let program = CompactTier1Program::compile(&module).unwrap();
+        for cancelled in [false, true] {
+            let run = |plan| {
+                let mut config = InterpreterConfig::quickjs_defaults();
+                config.granted_capabilities = test_capabilities();
+                config.instruction_budget = 100_000;
+                config.max_call_depth = 6;
+                config.checkpoint_density = 83;
+                let token = crate::checkpoint::CancellationToken::new();
+                if cancelled {
+                    token.cancel();
+                }
+                config.cancellation_token = Some(token);
+                let mut core = InterpreterCore::new(config, "recursive-call-limit");
+                let error = core
+                    .execute_with_trace_handoff(&module, plan, TraceHandoff::RetainInCore)
+                    .expect_err("stack or cancellation should stop the call");
+                (core, error)
+            };
+            let (scalar, expected) = run(None);
+            let (fast, observed) = run(Some(&program));
+            assert_eq!(observed, expected);
+            assert_eq!(
+                matches!(observed, super::InterpreterError::Cancelled),
+                cancelled
+            );
+            assert_eq!(fast.instructions_executed, scalar.instructions_executed);
+            assert_eq!(fast.seed_epoch, scalar.seed_epoch);
+            assert_eq!(fast.nondeterminism_trace, scalar.nondeterminism_trace);
+            assert_eq!(
+                fast.jit_function_call_counts,
+                scalar.jit_function_call_counts
+            );
+            assert_eq!(fast.registers.value, scalar.registers.value);
+        }
+    }
+
+    #[test]
+    fn recursive_call_reuse_is_local_and_declines_effectful_or_dynamic_paths() {
+        use super::recursive_call::REUSED_CALLS;
+        // A different recurrence and argument order. Rebinding the callee
+        // between two loops must be observed even if its slot stays put.
+        REUSED_CALLS.set(0);
+        assert_fast_matches_tier_r(
+            "function fan(n) { if(n<=0) return 3; return fan(n-2)^fan(n-1); }
+             var i=0,s=0;while(i<18){s=s+fan(7);i=i+1;}
+             fan=function(n){return n*2;};
+             i=0;while(i<20){s=s+fan(7);i=i+1;}s;",
+            Value::Int(280),
+            100_000,
+        );
+        assert!(REUSED_CALLS.get() > 0);
+        for (src, expected) in [
+            (
+                "var count=0;function tree(n){count++;if(n<1)return 1;
+             return tree(n-1)+tree(n-1);}var s=0,i=0;
+             while(i<25){s=s+tree(4);i=i+1;}s+count;",
+                25 * (16 + 31),
+            ),
+            (
+                "function tree(n){if(n<1)return 0.5;
+             return tree(n-1)+tree(n-1);}var s=0,i=0;
+             while(i<25){s=s+tree(4);i=i+1;}s;",
+                25 * 8,
+            ),
+            (
+                "function tree(n){if(n<1)return 2;
+             return tree(n-1)+other(n-1);}function other(n){return n;}
+             var s=0,i=0;while(i<25){s=s+tree(4);i=i+1;}s;",
+                25 * 8,
+            ),
+        ] {
+            REUSED_CALLS.set(0);
+            assert_fast_matches_tier_r(src, Value::Int(expected), 100_000);
+            assert_eq!(REUSED_CALLS.get(), 0, "unexpected reuse in {src}");
+        }
     }
 
     fn assert_leaf_accounting(source: &str, calls: u64, reference_sum: i64) {

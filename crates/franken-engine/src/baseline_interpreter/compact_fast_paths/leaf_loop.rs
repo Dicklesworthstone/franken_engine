@@ -189,7 +189,7 @@ impl Body {
     }
 }
 
-fn before_promotion(count: u64, threshold: u64) -> u64 {
+pub(super) fn before_promotion(count: u64, threshold: u64) -> u64 {
     if count < threshold {
         threshold - count - 1
     } else {

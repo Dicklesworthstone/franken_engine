@@ -2683,6 +2683,57 @@ impl ObjectProperties {
         self.predict_dense_push_delta(value, init_length)
     }
 
+    /// Append without widening or creating a side-table entry. The dense
+    /// tail proves the index absent, including after a shift. Publish the
+    /// element and the sole length slot only after checking the whole cost.
+    #[inline]
+    pub(super) fn append_packed_same_kind(
+        &mut self,
+        index: u32,
+        value: &Value,
+        available: u64,
+    ) -> Option<u64> {
+        let OrdinaryProps::ShapedInline {
+            shape,
+            slots: ShapeWords::Inline { len: 1, tags },
+        } = &mut self.ordinary
+        else {
+            return None;
+        };
+        if index >= DENSE_INDEX_LIMIT
+            || tags[0].as_smi() != Some(index as i32)
+            || !shape.is_array
+            || shape.key_at(0) != Some("length")
+            || !shape.is_slot_writable(0)
+        {
+            return None;
+        }
+        let delta = match (&mut self.dense_elems, value) {
+            (DenseElems::PackedSmi(values, head), Value::Int(n))
+                if available >= 4
+                    && values.len().checked_sub(*head as usize) == Some(index as usize) =>
+            {
+                values.push(i32::try_from(*n).ok()?);
+                4
+            }
+            (DenseElems::PackedVal(packed), value)
+                if available >= 8 && packed.values.len() == index as usize =>
+            {
+                let tag = match value {
+                    Value::Object(id) => TaggedVal::from_object_id(*id),
+                    Value::Int(n) => TaggedVal::from_smi(i32::try_from(*n).ok()?),
+                    _ => return None,
+                };
+                packed.values.push_back(tag);
+                8
+            }
+            _ => return None,
+        };
+        tags[0] = TaggedVal::from_smi((index + 1) as i32);
+        self.invalidate_view();
+        Some(delta)
+    }
+
     /// Append a validated short string without materializing a temporary
     /// JsString. Only element storage can change. Return that component's
     /// old and new sizes, leaving named properties and length alone.

@@ -10196,6 +10196,45 @@ impl Heap {
         Some((before, after))
     }
 
+    /// Fast path for existing dense arrays with default attributes. Any
+    /// labels, exotic slots or representation change use the general append.
+    #[inline]
+    pub(super) fn append_packed_array_element(
+        &mut self,
+        index: usize,
+        elem_index: u32,
+        value: &Value,
+        available: u64,
+        dense_shape: u32,
+    ) -> Option<u64> {
+        let slot = HeapChunk::slot_mut(&mut self.chunks, index)?;
+        let object = &mut slot.object;
+        if dense_shape == shape_ic::SHAPE_ID_UNVERIFIED
+            || slot.shape_id.get() != dense_shape
+            || !object.is_array
+            || object.is_frozen
+            || !object.extensible()
+            || object.rare.is_some()
+            || object.typed_array.is_some()
+            || object.array_buffer.is_some()
+            || object.data_view.is_some()
+            || object.cached_dense_length != Some(elem_index)
+        {
+            return None;
+        }
+        let delta = object
+            .properties
+            .append_packed_same_kind(elem_index, value, available)?;
+        object.cached_dense_length = Some(elem_index + 1);
+        if !slot.dirty.get() {
+            slot.measured_bytes
+                .set(slot.measured_bytes.get().saturating_add(delta));
+            let total = self.measured_bytes.get_mut();
+            *total = total.saturating_add(delta);
+        }
+        Some(delta)
+    }
+
     /// Append a new element at `elem_index == cached_dense_length` on a plain
     /// extensible dense array, enforcing `max_delta_bytes` BEFORE mutation and
     /// returning the exact `DenseElems` byte delta (`4` bytes for `PackedSmi`!).

@@ -4481,6 +4481,47 @@ impl InterpreterCore {
             .is_some_and(|token| (0..work_ticks).any(|_| token.is_cancelled()))
     }
 
+    // Both Array.push (after its prototype walk) and literal creation
+    // arrive here with a public register. Keep its borrow through a
+    // packed append. Only the general insertion needs an owned Value.
+    #[inline]
+    fn append_fast_array_element(
+        &mut self,
+        id: ObjectId,
+        index: u32,
+        register: usize,
+        available: u64,
+        shapes: (u32, u32),
+    ) -> Option<u64> {
+        let value = &self.registers.value[register];
+        if let Some(delta) = self.heap.value.append_packed_array_element(
+            id.0 as usize,
+            index,
+            value,
+            available,
+            shapes.1,
+        ) {
+            return Some(delta);
+        }
+        let value = copy_fast_property_value(value)?;
+        let descriptor = if index == 0 {
+            self.shape_table.descriptor(shapes.1).cloned()
+        } else {
+            None
+        };
+        self.heap
+            .value
+            .append_plain_dense_index_or_init(
+                id.0 as usize,
+                index,
+                value,
+                available,
+                descriptor,
+                shapes,
+            )
+            .ok()
+    }
+
     /// A warm CreateProp chain describes the exact insertion order and
     /// attributes of a fresh plain literal. A miss at *any* slot must leave
     /// the first CreateDataProperty as the next ordinary instruction.
@@ -7825,30 +7866,11 @@ impl InterpreterCore {
                             {
                                 break;
                             }
-                            let elem = if let Some(sc) =
-                                FastScalar::from_value(&self.registers.value[base + args_start])
-                            {
-                                sc.into_value()
-                            } else {
-                                let Some(elem) = copy_fast_property_value(
-                                    &self.registers.value[base + args_start],
-                                ) else {
-                                    break;
-                                };
-                                elem
-                            };
-                            let max_delta = max_base_mem.saturating_sub(est_mem);
-                            let dense_len_desc = if len_u32 == 0 {
-                                self.shape_table.dense_array_with_length_descriptor()
-                            } else {
-                                None
-                            };
-                            let Ok(added_bytes) = self.heap.value.append_plain_dense_index_or_init(
-                                arr_id.0 as usize,
+                            let Some(added_bytes) = self.append_fast_array_element(
+                                arr_id,
                                 len_u32,
-                                elem,
-                                max_delta,
-                                dense_len_desc,
+                                base + args_start,
+                                max_base_mem.saturating_sub(est_mem),
                                 (empty_array_shape_id, dense_array_shape_id),
                             ) else {
                                 break;
@@ -8210,24 +8232,13 @@ impl InterpreterCore {
                         {
                             break;
                         }
-                        let Some(value) =
-                            copy_fast_property_value(&self.registers.value[base + val_reg])
-                        else {
-                            break;
-                        };
                         // If both writes do not fit, Tier R can still
                         // publish exactly the prefix admitted by the budget.
-                        let desc = if initial {
-                            self.shape_table.descriptor(dense_array_shape_id).cloned()
-                        } else {
-                            None
-                        };
-                        let Ok(added) = self.heap.value.append_plain_dense_index_or_init(
-                            oid.0 as usize,
+                        let Some(added) = self.append_fast_array_element(
+                            oid,
                             index,
-                            value,
+                            base + val_reg,
                             max_base_mem.saturating_sub(est_mem),
-                            desc,
                             (empty_array_shape_id, dense_array_shape_id),
                         ) else {
                             break;
@@ -18684,6 +18695,113 @@ mod tests {
                 )
             };
             assert_eq!(run(Some(&program)), run(None));
+        }
+    }
+
+    #[test]
+    fn fast_tarjan_packed_push_uses_the_live_tail_and_charges_the_exact_width() {
+        use super::{Label, ObjectId};
+        for objects in [false, true] {
+            let mut core =
+                InterpreterCore::new(InterpreterConfig::quickjs_defaults(), "packed-push");
+            let shapes = (
+                core.shape_table.empty_array_shape_id(),
+                core.shape_table.dense_array_with_length_shape_id(),
+            );
+            let desc = core.shape_table.dense_array_with_length_descriptor();
+            let heap = &mut core.heap.value;
+            let id = heap.len();
+            heap.push_plain_empty(None, None, true, shapes.0);
+            let elem = if objects {
+                Value::Object(ObjectId(id as u32))
+            } else {
+                Value::Int(i64::from(i32::MIN))
+            };
+            let cost = if objects { 8 } else { 4 };
+            for index in 0..8 {
+                // Retain a live overflow cell in the tagged representation.
+                let value = if objects && index == 3 {
+                    Value::Str("side-table-text".into())
+                } else {
+                    elem.clone()
+                };
+                heap.append_plain_dense_index_or_init(
+                    id,
+                    index,
+                    value,
+                    u64::MAX,
+                    desc.clone(),
+                    shapes,
+                )
+                .unwrap();
+            }
+            assert_eq!(
+                heap.shift_plain_dense_index(id, 8),
+                Some((elem.clone(), cost))
+            );
+            let initial = heap.estimated_bytes();
+            let mut scalar = heap.clone();
+            let props = &heap.get(id).unwrap().properties;
+            assert_eq!(props.get_ordinary_slot(0), Some(&Value::Int(7)));
+            assert!(props.is_materialized_view_cached());
+            for (index, value, budget, shape) in [
+                (7, &elem, cost - 1, shapes.1),
+                (6, &elem, cost, shapes.1),
+                (8, &elem, cost, shapes.1),
+                (7, &elem, cost, shapes.0),
+                (7, &Value::Int(i64::MAX), u64::MAX, shapes.1),
+            ] {
+                assert_eq!(
+                    heap.append_packed_array_element(id, index, value, budget, shape),
+                    None
+                );
+                assert_eq!(heap.estimated_bytes(), initial);
+                assert!(
+                    heap.get(id)
+                        .unwrap()
+                        .properties
+                        .is_materialized_view_cached()
+                );
+            }
+            assert!(*heap == scalar);
+            assert_eq!(
+                heap.append_packed_array_element(id, 7, &elem, cost, shapes.1),
+                Some(cost)
+            );
+            assert!(
+                !heap
+                    .get(id)
+                    .unwrap()
+                    .properties
+                    .is_materialized_view_cached()
+            );
+            assert_eq!(
+                scalar.append_plain_dense_index(id, 7, elem.clone(), cost),
+                Ok(cost)
+            );
+            assert!(*heap == scalar);
+            assert_eq!(heap.estimated_bytes(), initial + cost);
+            assert_eq!(heap.estimated_bytes(), scalar.estimated_bytes());
+            assert_eq!(
+                heap.get(id).unwrap().properties.get_index_value(7),
+                Some(elem.clone())
+            );
+            assert_eq!(
+                heap.get(id).unwrap().properties.get_ordinary_slot(0),
+                Some(&Value::Int(8))
+            );
+
+            heap.get_mut(id)
+                .unwrap()
+                .property_labels_mut()
+                .insert("7".to_owned(), Label::Secret);
+            heap.set_slot_shape_id(id, shapes.1);
+            let labeled = heap.clone();
+            assert_eq!(
+                heap.append_packed_array_element(id, 8, &elem, cost, shapes.1),
+                None
+            );
+            assert!(*heap == labeled);
         }
     }
 

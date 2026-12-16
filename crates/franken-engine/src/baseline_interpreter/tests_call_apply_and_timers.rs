@@ -1292,6 +1292,7 @@ mod function_prototype_call_apply_tests_current {
             }],
         );
         mismatched_owner.header.source_label = "actual-new-target-owner.mjs".to_string();
+        let mismatched_owner = std::sync::Arc::new(mismatched_owner);
 
         let mut core = test_interpreter();
         core.ensure_module_record(&mismatched_owner, "claimed-new-target-owner.mjs")
@@ -1344,6 +1345,7 @@ mod function_prototype_call_apply_tests_current {
             }],
         );
         mismatched_owner.header.source_label = "actual-owner.mjs".to_string();
+        let mismatched_owner = std::sync::Arc::new(mismatched_owner);
         let mut caller = test_module_with_functions(Vec::new(), Vec::new());
         caller.header.source_label = "constructor-caller.mjs".to_string();
 

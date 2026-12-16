@@ -2067,6 +2067,7 @@ fn retained_module_function_source_budget_refusal_is_atomic_and_retryable() {
         + std::mem::size_of::<(u32, crate::ast::FunctionSourceText)>() as u64
         + (std::mem::size_of::<[usize; 2]>() + source.len()) as u64;
     let retained_bytes = base_bytes + source_bytes;
+    let module = Arc::new(module);
     let mut core = InterpreterCore::new(test_quickjs_config(), "source-budget");
     core.ensure_module_record(&module, specifier).unwrap();
     assert!(
@@ -2099,11 +2100,13 @@ fn retained_module_function_source_budget_refusal_is_atomic_and_retryable() {
 
     core.config.max_total_memory_bytes = baseline + retained_bytes;
     core.retain_module_program(specifier, &module).unwrap();
-    assert!(
+    assert!(Arc::ptr_eq(
         core.module_state.modules[specifier]
             .compiled_module
-            .is_some()
-    );
+            .as_ref()
+            .unwrap(),
+        &module
+    ));
     assert_eq!(core.module_state.retained_program_bytes, retained_bytes);
     assert_eq!(core.estimated_memory_bytes(), baseline + retained_bytes);
     core.retain_module_program(specifier, &module).unwrap();

@@ -377,7 +377,7 @@ mod tests {
             import_attributes: json_attributes(),
         };
         assert!(matches!(
-            core.retain_module_program(id, &module),
+            core.retain_module_program(id, &std::sync::Arc::new(module)),
             Err(InterpreterError::MemoryBudgetExceeded { .. })
         ));
         assert!(

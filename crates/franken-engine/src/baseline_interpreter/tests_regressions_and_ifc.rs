@@ -5127,6 +5127,54 @@ mod ifc_taint_closures_rc_c1 {
     }
 
     #[test]
+    fn implicit_flow_fingerprint_covers_the_first_import_evaluation() {
+        use core_streams_and_ifc::{DispatchControlFlow, IPDOM_FINGERPRINTS};
+
+        let mut core = InterpreterCore::new(ifc_test_config(), "initial-import");
+        let mut caller = module_for("0;");
+        caller.header.source_label = "entry.cjs".into();
+        let program = Arc::new(module_for(
+            "let result = 1; if (globalThis.enabled) { result = 2; } result;",
+        ));
+        let id = &program.header.source_label;
+        // As in load_module_resolved, install the placeholder with the
+        // caller, then evaluate the exact Arc that came out of lowering.
+        core.ensure_module_record(&caller, id).unwrap();
+        assert!(core.module_state.modules[id].compiled_module.is_none());
+        let baseline = core.estimated_memory_bytes();
+        core.retain_module_program(id, &program).unwrap();
+        let charge = InterpreterCore::retained_module_program_bytes(&program, id);
+        assert_eq!(core.estimated_memory_bytes(), baseline + charge);
+        let ip = program
+            .instructions
+            .iter()
+            .position(|op| {
+                matches!(
+                    op,
+                    Ir3Instruction::JumpIf { .. } | Ir3Instruction::JumpIfNot { .. }
+                )
+            })
+            .expect("a real branch in the imported program");
+        let expected = InterpreterCore::compute_ipdom_table(&program)[ip];
+        let before = IPDOM_FINGERPRINTS.get();
+        for _ in 0..64 {
+            assert_eq!(
+                core.ipdom_for(&DispatchControlFlow::new(&program), ip),
+                expected
+            );
+        }
+        assert_eq!(IPDOM_FINGERPRINTS.get() - before, 1);
+        let retained = core.retained_closure_module(0, id).unwrap();
+        assert!(Arc::ptr_eq(&retained, &program));
+        drop(program);
+        assert_eq!(
+            core.ipdom_for(&DispatchControlFlow::new(&retained), ip),
+            expected
+        );
+        assert_eq!(IPDOM_FINGERPRINTS.get() - before, 1);
+    }
+
+    #[test]
     fn implicit_flow_fingerprint_reuses_only_the_live_retained_program() {
         use core_streams_and_ifc::{DispatchControlFlow, IPDOM_FINGERPRINTS};
 

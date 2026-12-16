@@ -13384,9 +13384,9 @@ impl InterpreterCore {
     pub(super) fn retain_module_program(
         &mut self,
         specifier: &str,
-        module: &Ir3Module,
+        module: &Arc<Ir3Module>,
     ) -> Result<(), InterpreterError> {
-        self.retain_module_program_with(specifier, module, || Arc::new(module.clone()))
+        self.retain_module_program_with(specifier, module, || Arc::clone(module))
     }
 
     fn retain_module_program_with(
@@ -13850,7 +13850,7 @@ impl InterpreterCore {
             AmbientAuthorityGrant::DenyAll
         };
         let allow_native_reuse = !self.config.disable_persistent_native_cache;
-        let (is_cjs, cache_key, compiled) = if let (Some(native), Some(delivered_native)) = (
+        let (is_cjs, compiled) = if let (Some(native), Some(delivered_native)) = (
             native_provider.filter(|_| native_path || native_factory.is_some()),
             delivered.as_ref(),
         ) {
@@ -14008,7 +14008,7 @@ impl InterpreterCore {
                     compiled
                 }
             };
-            (is_cjs, cache_key, compiled)
+            (is_cjs, compiled)
         } else {
             let declared_goal = match delivered.as_ref() {
                 Some(delivered) => Some(if delivered.record.syntax == ModuleSyntax::CommonJs {
@@ -14217,7 +14217,7 @@ impl InterpreterCore {
                 static_bounded_ceiling,
                 cjs_scan_summary: native_program_cache::CjsExportScanSummary::default(),
             };
-            (is_cjs, None, compiled)
+            (is_cjs, compiled)
         };
         if let Err(refusal) =
             Self::check_import_flow_bound(resolved, &compiled.flow_ceiling, import_bound)
@@ -14231,15 +14231,10 @@ impl InterpreterCore {
             self.set_module_static_bounded_ceiling(resolved, static_bounded)
                 .inspect_err(|error| self.fail_module_record(resolved, &error.to_string()))?;
         }
-        if cache_key.is_some() {
-            // Sharing physical code does not discount the logical realm budget
-            // or skip export declaration. The exact preflight precedes retention.
-            self.retain_module_program_with(resolved, compiled.module.as_ref(), || {
-                Arc::clone(&compiled.module)
-            })?;
-        } else {
-            self.retain_module_program(resolved, compiled.module.as_ref())?;
-        }
+        // Keep the exact program that the initial evaluation borrows. A deep
+        // copy would defeat retained_cfg_owner until the next import. File
+        // modules still stay in this realm and pay the full retention cost.
+        self.retain_module_program(resolved, &compiled.module)?;
         self.module_state
             .modules
             .get_mut(resolved)
@@ -20013,7 +20008,7 @@ mod shared_native_program_retention_tests {
         for core in [&mut first, &mut second] {
             let memory_before = core.estimated_memory_bytes;
             let programs_before = core.module_state.retained_program_bytes;
-            core.retain_module_program_with(SPECIFIER, &shared, || Arc::clone(&shared))
+            core.retain_module_program(SPECIFIER, &shared)
                 .expect("each realm retains the shared immutable program");
             assert!(Arc::ptr_eq(
                 core.module_state.modules[SPECIFIER]

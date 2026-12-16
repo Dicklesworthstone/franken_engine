@@ -13533,6 +13533,126 @@ mod tests {
         }
     }
 
+    fn at_read_loop_header(
+        module: &super::Ir3Module,
+        program: &CompactTier1Program,
+        mode: super::WitnessMode,
+    ) -> InterpreterCore {
+        let mut config = InterpreterConfig::quickjs_defaults();
+        config.instruction_budget = 300;
+        config.granted_capabilities = test_capabilities();
+        config.witness_mode = mode;
+        let mut core = InterpreterCore::new(config, "read-loop");
+        core.prepare_execution(module).unwrap();
+        loop {
+            assert!(matches!(
+                core.run_loop_labeled_with_compact_tier1(module, None),
+                Err(super::InterpreterError::BudgetExhausted { .. })
+            ));
+            if program.fast_loop_quantum_at(core.ip).is_some() {
+                return core;
+            }
+            assert!(core.instructions_executed < 400);
+            core.config.instruction_budget = core.instructions_executed + 1;
+        }
+    }
+
+    #[test]
+    fn fast_function_own_reads_batch_both_header_and_body() {
+        use super::{InterpreterError, ModuleIcKey, WitnessMode, shape_loop};
+        use crate::checkpoint::{CancellationToken, CheckpointGuard, DensityConfig, LoopSite};
+
+        for src in [
+            "const f=function(){}; f.cost=7; f.limit=300; let sum=0;
+             for(let i=0;i<f.limit;i++) sum += f.cost; sum;",
+            "const f=x=>x; f.cost=7; let sum=0, key='cost';
+             for(let i=0;i<300;i++) sum += f[key]; sum;",
+        ] {
+            assert_fast_matches_tier_r(src, Value::Int(2100), 100_000);
+            let module = lower_script(src);
+            let program = CompactTier1Program::compile(&module).unwrap();
+            for mode in [
+                WitnessMode::CanonicalPropertyResolution,
+                WitnessMode::CompactDiagnosticTuple,
+                WitnessMode::BoundaryOnly,
+            ] {
+                let mut fast = at_read_loop_header(&module, &program, mode);
+                let mut slow = at_read_loop_header(&module, &program, mode);
+                let header = fast.ip;
+                let quantum = program.fast_loop_quantum_at(header).unwrap();
+                let cost = u64::from(quantum.max_iter_cost);
+                // Run one real trip to populate the property caches. Then
+                // require the batch itself, so scalar fallback cannot pass.
+                fast.config.instruction_budget = fast.instructions_executed + cost;
+                assert!(
+                    fast.execute_hoisted_fast_tarjan_quantum(&module, &program, quantum, &mut None)
+                );
+                assert_eq!(fast.ip, header);
+                let cache = fast
+                    .ic_store
+                    .take_or_create(ModuleIcKey::for_module(&module, mode));
+                let witness = fast.nondeterminism_trace.deterministic_witness;
+                let attempt = |core: &mut InterpreterCore, checkpoint: Option<&CheckpointGuard>| {
+                    shape_loop::attempt(
+                        core,
+                        &module,
+                        &program,
+                        &cache,
+                        quantum,
+                        witness,
+                        shape_loop::Limits {
+                            iterations: 37,
+                            checkpoint,
+                            ticks: 10_000,
+                            max_iter_cost: cost,
+                            ticks_until_checkpoint: 64,
+                            current_backedges: 0,
+                            witness_mode: mode,
+                        },
+                    )
+                };
+                let token = CancellationToken::new();
+                let guard = CheckpointGuard::new(
+                    LoopSite::BytecodeDispatch,
+                    "read-loop",
+                    "read-loop",
+                    DensityConfig {
+                        max_iterations: 64,
+                        max_total_iterations: 10_000,
+                    },
+                    token.clone(),
+                );
+                fast.config.checkpoint_density = 64;
+                let initial = fast.registers.value.clone();
+                token.cancel();
+                token.reset();
+                assert!(matches!(
+                    attempt(&mut fast, Some(&guard)),
+                    shape_loop::AttemptOutcome::CancelPending
+                ));
+                assert_eq!(fast.registers.value, initial);
+                assert_eq!(fast.nondeterminism_trace.deterministic_witness, witness);
+                let shape_loop::AttemptOutcome::Ran(batch) = attempt(&mut fast, None) else {
+                    panic!("function slots did not batch: {src} {mode:?}");
+                };
+                assert_eq!(batch.iterations, 37);
+                assert_eq!(batch.ticks, 37 * cost);
+                assert!(batch.written_oids().is_empty());
+                slow.config.instruction_budget = fast.instructions_executed + batch.ticks;
+                assert!(matches!(
+                    slow.run_loop_labeled_with_compact_tier1(&module, None),
+                    Err(InterpreterError::BudgetExhausted { .. })
+                ));
+                assert_eq!(slow.ip, header);
+                assert_eq!(fast.registers.value, slow.registers.value);
+                assert_eq!(
+                    batch.det_witness,
+                    slow.nondeterminism_trace.deterministic_witness
+                );
+            }
+        }
+    }
+
     fn assert_reads_stay_in_quantum(setup: &str, reads: &[&str]) {
         use super::InterpreterError;
 
@@ -13541,24 +13661,8 @@ mod tests {
                 "{setup} for (let i=0; i<2000; ++i) s += {read}; s;"
             ));
             let program = CompactTier1Program::compile(&module).unwrap();
-            let at_header = || {
-                let mut config = InterpreterConfig::quickjs_defaults();
-                config.instruction_budget = 300;
-                config.granted_capabilities = test_capabilities();
-                let mut core = InterpreterCore::new(config, "codes");
-                core.prepare_execution(&module).unwrap();
-                loop {
-                    assert!(matches!(
-                        core.run_loop_labeled_with_compact_tier1(&module, None),
-                        Err(InterpreterError::BudgetExhausted { .. })
-                    ));
-                    if program.fast_loop_quantum_at(core.ip).is_some() {
-                        break core;
-                    }
-                    assert!(core.instructions_executed < 400);
-                    core.config.instruction_budget = core.instructions_executed + 1;
-                }
-            };
+            let at_header =
+                || at_read_loop_header(&module, &program, super::WitnessMode::default());
             let mut fast = at_header();
             let mut slow = at_header();
             let quantum = program.fast_loop_quantum_at(fast.ip).unwrap();
@@ -20294,6 +20398,23 @@ mod tests {
                         sum += alias.a + o.b;
                     }
                     sum + o.a
+                "#,
+            ),
+            (
+                "function_backing_changes_at_one_read_site",
+                r#"
+                    function sum(f) {
+                        let s = 0;
+                        for (let i = 0; i < 150; ++i) s += f.cost;
+                        return s;
+                    }
+                    const f = function(){}, g = function(){}, h = x => x;
+                    f.cost = 2; g.cost = 5; h.padding = 1; h.cost = 7;
+                    let result = sum(f) + sum(g) + sum(h);
+                    f.cost = 11;
+                    result += sum(f);
+                    Object.defineProperty(g, "cost", {get(){return this === g ? 13 : 0;}});
+                    result + sum(g)
                 "#,
             ),
             (

@@ -5172,6 +5172,64 @@ mod tests {
     }
 
     #[test]
+    fn heap_compaction_materializes_positions_only_for_holes_and_recovers_on_rollback() {
+        let mut heap = Heap::new();
+        let n = HEAP_CHUNK_SLOTS;
+        // Cross the smaller first vector's capacity and leave a partial
+        // tail on which dropping the last hole can restore direct offsets.
+        for id in 0..n + 9 {
+            heap.push_plain_empty(None, Some(id as u32), false, id as u32 + 1);
+        }
+        let before = heap.estimated_bytes();
+        let mut visited = Vec::new();
+        heap.sweep(
+            |id| {
+                visited.push(id);
+                true
+            },
+            |_, _| unreachable!(),
+        );
+        assert_eq!(visited, (0..n + 9).collect::<Vec<_>>());
+        assert_eq!(heap.estimated_bytes(), before);
+        for (index, chunk) in heap.chunks.iter().flatten().enumerate() {
+            assert_eq!(chunk.positions.capacity(), 0);
+            assert_eq!(chunk.logical_len(), if index == 0 { n } else { 9 });
+        }
+        assert!(
+            heap.iter_live()
+                .all(|(id, obj)| obj.constructor_function == Some(id as u32))
+        );
+        heap.sweep(|id| id != n + 4 && id != n + 8, |_, _| {});
+        assert_eq!(heap.chunks[1].as_ref().unwrap().logical_len(), 9);
+        assert!(heap.pop().is_none());
+        assert_eq!(
+            heap.pop().unwrap().constructor_function,
+            Some((n + 7) as u32)
+        );
+        heap.push_plain_empty(None, Some(77), false, 17);
+        assert_eq!(heap.get(n + 7).unwrap().constructor_function, Some(77));
+        assert_eq!(heap.slot_shape_id(n + 7), Some(17));
+        assert!(heap.is_reclaimed(n + 4));
+        heap.truncate(n + 4);
+        let chunk = heap.chunks[1].as_ref().unwrap();
+        assert!(chunk.positions.is_empty());
+        assert_eq!(chunk.logical_len(), 4);
+        for id in n + 4..n + 9 {
+            heap.push_plain_empty(None, Some(id as u32), false, id as u32 + 1);
+        }
+        assert_eq!(heap.live_len(), n + 9);
+        assert_eq!(heap.estimated_bytes(), before);
+        assert_eq!(
+            heap.iter_live()
+                .map(|(id, o)| (id, o.constructor_function))
+                .collect::<Vec<_>>(),
+            (0..n + 9)
+                .map(|id| (id, Some(id as u32)))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
     fn heap_compaction_plain_rows_match_owned_objects_across_a_partial_tail() {
         let mut fast = Heap::new();
         let mut owned = Heap::new();

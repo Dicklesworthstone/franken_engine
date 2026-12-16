@@ -9506,8 +9506,8 @@ const _: () = assert!(HEAP_CHUNK_SLOTS < u16::MAX as usize);
 
 #[derive(Debug, Clone, Default)]
 struct HeapChunk {
-    /// Append-only logical offsets map to rows in `slots` or RECLAIMED.
-    /// In an unswept chunk the mapping is the identity.
+    /// Empty while offsets are the identity. After the first hole, each
+    /// logical offset maps to its row in `slots` or RECLAIMED.
     positions: Vec<u16>,
     /// Live values stay in object ID order across every sweep.
     slots: Vec<HeapSlot>,
@@ -9521,9 +9521,18 @@ impl HeapChunk {
 
     fn with_capacity(capacity: usize) -> Self {
         Self {
-            positions: Vec::with_capacity(capacity),
+            positions: Vec::new(),
             slots: Vec::with_capacity(capacity),
             json_prefix: Cell::new(0),
+        }
+    }
+
+    #[inline]
+    fn logical_len(&self) -> usize {
+        if self.positions.is_empty() {
+            self.slots.len()
+        } else {
+            self.positions.len()
         }
     }
 
@@ -9531,7 +9540,7 @@ impl HeapChunk {
     /// ordinary and disjoint borrows use checked slice access below.
     #[inline(always)]
     fn position(&self, offset: usize) -> usize {
-        if self.positions.len() == self.slots.len() {
+        if self.positions.is_empty() {
             offset
         } else {
             usize::from(
@@ -9565,18 +9574,29 @@ impl HeapChunk {
     }
 
     #[inline(always)]
-    fn push(&mut self, slot: HeapSlot) {
-        debug_assert!(self.positions.len() < HEAP_CHUNK_SLOTS);
-        self.positions.push(self.slots.len() as u16);
-        self.slots.push(slot);
+    fn push_with(&mut self, make: impl FnOnce() -> HeapSlot) -> u64 {
+        debug_assert!(self.logical_len() < HEAP_CHUNK_SLOTS);
+        let row = self.slots.len();
+        if !self.positions.is_empty() {
+            self.positions.push(row as u16);
+        }
+        // Reserve before materializing the new row. Passing a whole
+        // HeapSlot across either vector's growth check forced an extra
+        // stack copy even for a freshly constructed empty object.
+        self.slots.extend(std::iter::once_with(make));
+        self.slots[row].measured_bytes.get()
     }
 
     fn pop(&mut self) -> Option<HeapSlot> {
-        let row = self.positions.pop()?;
-        if row == Self::RECLAIMED {
-            return None;
+        if let Some(row) = self.positions.pop() {
+            if row == Self::RECLAIMED {
+                if self.positions.len() == self.slots.len() {
+                    self.positions.clear();
+                }
+                return None;
+            }
+            debug_assert_eq!(usize::from(row) + 1, self.slots.len());
         }
-        debug_assert_eq!(usize::from(row) + 1, self.slots.len());
         self.slots.pop()
     }
 }
@@ -10943,9 +10963,7 @@ impl Heap {
             .last_mut()
             .and_then(Option::as_mut)
             .expect("the allocation tail chunk is resident");
-        let slot = make();
-        let bytes = slot.measured_bytes.get();
-        chunk.push(slot);
+        let bytes = chunk.push_with(make);
         let total = self.measured_bytes.get_mut();
         *total = total.saturating_add(bytes);
         self.len += 1;
@@ -11047,16 +11065,12 @@ impl Heap {
             .enumerate()
             .filter_map(|(chunk_index, chunk)| chunk.as_ref().map(|chunk| (chunk_index, chunk)))
             .flat_map(|(chunk_index, chunk)| {
-                chunk
-                    .positions
-                    .iter()
-                    .enumerate()
-                    .filter_map(move |(offset, &row)| {
-                        chunk
-                            .slots
-                            .get(usize::from(row))
-                            .map(|slot| (chunk_index * HEAP_CHUNK_SLOTS + offset, &slot.object))
-                    })
+                (0..chunk.logical_len()).filter_map(move |offset| {
+                    chunk
+                        .slots
+                        .get(chunk.position(offset))
+                        .map(|slot| (chunk_index * HEAP_CHUNK_SLOTS + offset, &slot.object))
+                })
             })
     }
 
@@ -11085,20 +11099,28 @@ impl Heap {
             // those to their logical offsets while rewriting the same index
             // in place. Old holes never reach keep or the release callback.
             let before = chunk.slots.len();
-            let mut ids = chunk
-                .positions
-                .iter_mut()
-                .enumerate()
-                .filter(|(_, row)| **row != HeapChunk::RECLAIMED);
+            let positions = &mut chunk.positions;
+            let mut cursor = 0;
             let mut next = 0u16;
             chunk.slots.retain(|slot| {
-                let (offset, row) = ids.next().expect("each live heap row has an ID");
+                while positions.get(cursor) == Some(&HeapChunk::RECLAIMED) {
+                    cursor += 1;
+                }
+                let offset = cursor;
+                cursor += 1;
                 if keep(base + offset) {
-                    *row = next;
+                    if !positions.is_empty() {
+                        positions[offset] = next;
+                    }
                     next += 1;
                     return true;
                 }
-                *row = HeapChunk::RECLAIMED;
+                if positions.is_empty() {
+                    // No prior holes, so the original length is also the
+                    // logical length. Future visits skip old holes only.
+                    positions.extend(0..before as u16);
+                }
+                positions[offset] = HeapChunk::RECLAIMED;
                 let cached_bytes = slot.measured_bytes.get();
                 let exact_bytes = if slot.dirty.get() {
                     InterpreterCore::estimate_heap_object_bytes(&slot.object)
@@ -11113,8 +11135,14 @@ impl Heap {
                 reclaimed(&slot.object, exact_bytes);
                 false
             });
-            debug_assert!(ids.next().is_none());
+            debug_assert!(
+                positions
+                    .iter()
+                    .skip(cursor)
+                    .all(|row| *row == HeapChunk::RECLAIMED)
+            );
             let live = chunk.slots.len();
+            debug_assert_eq!(usize::from(next), live);
             self.live -= before - live;
             if live == 0 && chunk.positions.len() == HEAP_CHUNK_SLOTS {
                 *entry = None;

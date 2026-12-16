@@ -82,7 +82,7 @@ impl Heap {
         }
         let text = Arc::<str>::from(rendered);
         for chunk in self.chunks.iter().flatten() {
-            chunk.json_prefix.set(chunk.positions.len());
+            chunk.json_prefix.set(chunk.logical_len());
         }
         reuse.0 = Some(RenderedGraph {
             root,

@@ -445,6 +445,25 @@ fn imported_function_stack_uses_its_own_program_and_path_bd_9vouw_502() {
 }
 
 #[test]
+fn long_line_stack_locations_use_utf16_columns_even_inside_masked_comments() {
+    // Node v26.15.0 reports the throw, the inner call and the outer
+    // call at 1:1759, 2:1756 and 3:1731 for each line separator.
+    let padding = format!("/*{}*/  ", "😃é界".repeat(431));
+    for sep in ["\r", "\n", "\r\n", "\u{2028}", "\u{2029}"] {
+        let source = format!(
+            "function explode() {{ {padding}return new Error('boom').stack; }}{sep}\
+             function wrap() {{ {padding}return explode(); }}{sep}\
+             {padding}wrap();"
+        );
+        assert_eq!(
+            source_stack(&source, "long.js"),
+            "Error: boom\n    at explode (long.js:1:1759)\n    at wrap (long.js:2:1756)\n    at <anonymous> (long.js:3:1731)",
+            "separator {sep:?}"
+        );
+    }
+}
+
+#[test]
 fn multiline_class_method_arrow_optional_and_computed_call_positions_match_node_bd_9vouw_502() {
     // Pinned against Node v26.3.0:
     //   at Box.explode (multiline.mjs:3:12)

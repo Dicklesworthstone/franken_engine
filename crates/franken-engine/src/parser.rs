@@ -2266,8 +2266,60 @@ struct FunctionSourceMap {
     /// Cached line-terminator ranges for `original`, populated once per parse
     /// so diagnostic stack positions resolve in O(log L) (bd-9vouw.502).
     line_terminators: Vec<(usize, usize)>,
+    /// Only call sites need UTF-16 columns. Spans and source slices stay byte based.
+    utf16_columns: std::cell::OnceCell<Utf16Columns>,
     /// The logical lines being parsed, outermost first.
     frames: Vec<SourceFrame>,
+}
+
+/// UTF-8 bytes minus UTF-16 code units through each block of the original
+/// source. A boundary inside a scalar belongs to the preceding character
+/// boundary, so each scalar is counted exactly once. ASCII needs no table.
+struct Utf16Columns {
+    excess: Vec<usize>,
+}
+
+impl Utf16Columns {
+    const STRIDE: usize = 256;
+
+    fn new(text: &str) -> Self {
+        if text.is_ascii() {
+            return Self { excess: Vec::new() };
+        }
+        let mut excess = Vec::with_capacity(text.len().div_ceil(Self::STRIDE));
+        let mut difference = 0;
+        let mut start = 0;
+        while start < text.len() {
+            let end = text.floor_char_boundary((excess.len() + 1) * Self::STRIDE);
+            let block = &text[start..end];
+            if !block.is_ascii() {
+                difference += block.len() - block.encode_utf16().count();
+            }
+            excess.push(difference);
+            start = end;
+        }
+        Self { excess }
+    }
+
+    /// Convert a validated original byte boundary. Only a block containing
+    /// non-ASCII text needs a scan, bounded by STRIDE + 3 bytes even on a
+    /// single-line bundle with thousands of call sites.
+    fn offset(&self, text: &str, byte: usize) -> usize {
+        if self.excess.is_empty() {
+            return byte;
+        }
+        let index = byte / Self::STRIDE;
+        let before = if index == 0 {
+            0
+        } else {
+            self.excess[index - 1]
+        };
+        if self.excess.get(index).is_none_or(|&after| after == before) {
+            return byte - before;
+        }
+        let start = text.floor_char_boundary(index * Self::STRIDE);
+        start - before + text[start..byte].encode_utf16().count()
+    }
 }
 
 /// One logical line being parsed: its text's address and length, the
@@ -2425,10 +2477,12 @@ impl FunctionSourceMap {
         let line_start = completed_lines
             .checked_sub(1)
             .map_or(0, |previous| self.line_terminators[previous].1);
-        let column = original[line_start..start_offset]
-            .encode_utf16()
-            .count()
-            .saturating_add(1);
+        let columns = self
+            .utf16_columns
+            .get_or_init(|| Utf16Columns::new(original));
+        let column = (columns.offset(original, start_offset)
+            - columns.offset(original, line_start))
+        .saturating_add(1);
         DiagnosticPosition::new(
             u32::try_from(completed_lines.saturating_add(1)).unwrap_or(u32::MAX),
             u32::try_from(column).unwrap_or(u32::MAX),

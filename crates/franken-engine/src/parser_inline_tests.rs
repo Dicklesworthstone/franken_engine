@@ -4536,6 +4536,84 @@ fn ecmascript_line_terminators_split_physical_statements_bd_21nbg() {
 }
 
 #[test]
+fn utf16_columns_match_scalar_offsets_through_split_code_points() {
+    let stride = Utf16Columns::STRIDE;
+    for padding in stride - 4..=stride + 1 {
+        for token in ["A", "é", "界", "🦀"] {
+            // Exercise every possible split, a run of plain blocks after
+            // multibyte text, an exact final boundary and a short tail.
+            let mut source = format!(
+                "{}{}{}",
+                "x".repeat(padding),
+                token.repeat(stride),
+                "z".repeat(3 * stride)
+            );
+            source.push_str(&" ".repeat((stride - source.len() % stride) % stride));
+            for text in [&source[..], &source[..source.len() - 1]] {
+                let columns = Utf16Columns::new(text);
+                assert_eq!(
+                    columns.excess.len(),
+                    if text.is_ascii() {
+                        0
+                    } else {
+                        text.len().div_ceil(stride)
+                    }
+                );
+                let mut units = 0;
+                for (offset, ch) in text.char_indices() {
+                    assert_eq!(
+                        columns.offset(text, offset),
+                        units,
+                        "{offset} after {padding} with {token}"
+                    );
+                    units += ch.len_utf16();
+                }
+                assert_eq!(
+                    columns.offset(text, text.len()),
+                    text.encode_utf16().count()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn utf16_columns_in_original_comments_and_merged_calls_preserve_byte_spans() {
+    let padding = format!("/*{}*/  ", "😃é界".repeat(431));
+    for separator in ["\r", "\r\n", "\n", "\u{2028}", "\u{2029}"] {
+        let source = format!("{padding}first();{separator}{padding}obj.method({separator} 42);");
+        let tree = CanonicalEs2020Parser
+            .parse(source.as_str(), ParseGoal::Script)
+            .unwrap();
+        assert_eq!(tree.body.len(), 2);
+        for (index, call, site) in [(0, "first", "first"), (1, "obj", "method")] {
+            let Statement::Expression(stmt) = &tree.body[index] else {
+                panic!("expected expression at {index}");
+            };
+            let Expression::Call {
+                diagnostic_site,
+                span: Some(span),
+                ..
+            } = &stmt.expression
+            else {
+                panic!("expected call with an original source span at {index}");
+            };
+            let prefix = &source[..source.find(site).unwrap()];
+            let line = prefix.rsplit(separator).next().unwrap();
+            // DiagnosticPosition equality deliberately ignores provenance.
+            assert_eq!(diagnostic_site.line as usize, index + 1);
+            assert_eq!(
+                diagnostic_site.column as usize,
+                line.encode_utf16().count() + 1
+            );
+            assert_eq!(span.start_offset as usize, source.find(call).unwrap());
+            assert_eq!(span.start_column as usize, padding.len() + 1);
+            assert_eq!(span.end_line as usize, if index == 0 { 1 } else { 3 });
+        }
+    }
+}
+
+#[test]
 fn normalized_logical_lines_map_spans_to_physical_source_bd_crph5() {
     let parser = CanonicalEs2020Parser;
     for terminator in ["\r", "\r\n", "\n", "\u{2028}", "\u{2029}"] {

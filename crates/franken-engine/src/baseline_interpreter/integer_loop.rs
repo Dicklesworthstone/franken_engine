@@ -744,8 +744,9 @@ impl Reduction {
         if carried != 1 << accumulator {
             return None;
         }
+        let counter = slot(induction.counter);
         let mut terms = values.map(Term::constant);
-        terms[slot(induction.counter)] = Term::induction(induction, count);
+        terms[counter] = Term::induction(induction, count);
         terms[accumulator] = Term {
             carry: 1,
             ..Term::constant(0)

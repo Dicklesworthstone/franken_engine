@@ -6,8 +6,8 @@
 //! remaining whole-module tree of owned maps, strings and arrays per hash.
 
 use super::{
-    Ir1Module, Ir1Op, Ir2Module, Ir3FunctionDesc, Ir3Instruction, Ir3Module, RegRange,
-    ResolvedBinding, ScopeId, ScopeNode,
+    Ir1Literal, Ir1Module, Ir1Op, Ir1PropertyKey, Ir2Module, Ir3FunctionDesc, Ir3Instruction,
+    Ir3Module, RegRange, ResolvedBinding, ScopeId, ScopeNode,
 };
 use crate::deterministic_serde::{CanonicalSink, CanonicalValue, CanonicalWriter};
 use crate::hash_tiers::ContentHash;
@@ -20,6 +20,8 @@ enum Field<'a> {
     I64(i64),
     Bool(bool),
     Str(&'a str),
+    Js(&'a JsString),
+    Property(&'a Ir1PropertyKey),
     Range(RegRange),
     ImportAttributes(&'a ImportAttributes),
     Null,
@@ -88,6 +90,14 @@ fn fields<S: CanonicalSink, const N: usize>(
             Field::I64(value) => writer.i64(value),
             Field::Bool(value) => writer.boolean(value),
             Field::Str(value) => writer.string(value),
+            Field::Js(value) => string(writer, value),
+            Field::Property(Ir1PropertyKey::Dynamic) => {
+                fields(writer, [("kind", Field::Str("dynamic"))]);
+            }
+            Field::Property(Ir1PropertyKey::Static(value)) => fields(
+                writer,
+                [("kind", Field::Str("static")), ("value", Field::Js(value))],
+            ),
             Field::Null => writer.null(),
             Field::ImportAttributes(attributes) => {
                 let count = writer.map_header(attributes.len());
@@ -486,22 +496,222 @@ fn function<S: CanonicalSink>(writer: &mut CanonicalWriter<S>, value: &Ir3Functi
 }
 
 fn ir1_op<S: CanonicalSink>(writer: &mut CanonicalWriter<S>, op: &Ir1Op) {
+    use Ir1Op::*;
+
+    // Both IR1 and IR2 hash these operands. Borrow names and keys directly
+    // and let the same fixed-size field encoder as IR3 order their maps.
+    macro_rules! emit {
+        ($op:literal $(, $key:ident = $value:expr)* $(,)?) => {
+            fields(writer, [
+                ("op", Field::Str($op)),
+                $((stringify!($key), Field::from($value)),)*
+            ])
+        };
+    }
+
+    match op {
+        LoadLiteral { value } => {
+            writer.map_header(2);
+            writer.key("op");
+            writer.string("load_literal");
+            writer.key("value");
+            let mut operand = |kind, value| {
+                fields(writer, [("kind", Field::Str(kind)), ("value", value)]);
+            };
+            match value {
+                Ir1Literal::Null => fields(writer, [("kind", Field::Str("null"))]),
+                Ir1Literal::Undefined => fields(writer, [("kind", Field::Str("undefined"))]),
+                Ir1Literal::Float(bits) => fields(
+                    writer,
+                    [("bits", Field::U64(*bits)), ("kind", Field::Str("float"))],
+                ),
+                Ir1Literal::Integer(n) => operand("integer", Field::I64(*n)),
+                Ir1Literal::String(text) => operand("string", Field::Js(text)),
+                Ir1Literal::BigInt(text) => operand("bigint", Field::Str(text)),
+                Ir1Literal::Boolean(flag) => operand("boolean", Field::Bool(*flag)),
+            }
+        }
+        LoadBinding { binding_id } => emit!("load_binding", binding_id = *binding_id),
+        StoreBinding { binding_id } => emit!("store_binding", binding_id = *binding_id),
+        InitializeBinding { binding_id } => emit!("initialize_binding", binding_id = *binding_id),
+        LoadName {
+            name,
+            allow_missing,
+        } => {
+            emit!(
+                "load_name",
+                name = name.as_str(),
+                allow_missing = *allow_missing
+            )
+        }
+        ResolveNameStatus { name, status_id } => {
+            emit!(
+                "resolve_name_status",
+                name = name.as_str(),
+                status_id = *status_id
+            )
+        }
+        DeleteName { name } => emit!("delete_name", name = name.as_str()),
+        PutName { name, strict } => emit!("put_name", name = name.as_str(), strict = *strict),
+        PutNameWithStatus {
+            name,
+            status_id,
+            strict,
+        } => emit!(
+            "put_name_with_status",
+            name = name.as_str(),
+            status_id = *status_id,
+            strict = *strict,
+        ),
+        CreatePerIterationBinding {
+            binding_id,
+            kind,
+            preserve_state,
+        } => emit!(
+            "create_per_iteration_binding",
+            binding_id = *binding_id,
+            kind = kind.as_str(),
+            preserve_state = *preserve_state,
+        ),
+        Call { arg_count } => emit!("call", arg_count = *arg_count),
+        CallMethod { arg_count } => emit!("call_method", arg_count = *arg_count),
+        Construct { arg_count } => emit!("construct", arg_count = *arg_count),
+        ConstructSuper { arg_count } => emit!("construct_super", arg_count = *arg_count),
+        RegisterDerivedConstructor {
+            default_constructor,
+        } => emit!(
+            "register_derived_constructor",
+            default_constructor = *default_constructor,
+        ),
+        Return => emit!("return"),
+        ImportModule {
+            specifier,
+            import_attributes,
+        } => {
+            if import_attributes.is_empty() {
+                emit!("import_module", specifier = Field::Js(specifier))
+            } else {
+                emit!(
+                    "import_module",
+                    specifier = Field::Js(specifier),
+                    import_attributes = Field::ImportAttributes(import_attributes),
+                )
+            }
+        }
+        ExportBinding { name, binding_id } => {
+            emit!(
+                "export_binding",
+                name = name.as_str(),
+                binding_id = *binding_id
+            )
+        }
+        Await => emit!("await"),
+        Yield { delegate } => emit!("yield", delegate = *delegate),
+        Nop => emit!("nop"),
+        BinaryOp { operator } => emit!("binary_op", operator = operator.as_str()),
+        UnaryOp { operator } => emit!("unary_op", operator = operator.as_str()),
+        AssignOp {
+            binding_id,
+            operator,
+            strict,
+        } => match strict {
+            Some(flag) => emit!(
+                "assign_op",
+                binding_id = *binding_id,
+                operator = operator.as_str(),
+                strict = *flag,
+            ),
+            None => emit!(
+                "assign_op",
+                binding_id = *binding_id,
+                operator = operator.as_str()
+            ),
+        },
+        Label { id } => emit!("label", id = *id),
+        Jump { label_id } => emit!("jump", label_id = *label_id),
+        JumpIfFalsy { label_id } => emit!("jump_if_falsy", label_id = *label_id),
+        JumpIfFalsyConsume { label_id } => emit!("jump_if_falsy_consume", label_id = *label_id),
+        JumpIfTruthy { label_id } => emit!("jump_if_truthy", label_id = *label_id),
+        JumpIfNullish { label_id } => emit!("jump_if_nullish", label_id = *label_id),
+        GetProperty { key } => emit!("get_property", key = Field::Property(key)),
+        SetProperty { key, strict: true } => emit!("set_property", key = Field::Property(key)),
+        SetProperty { key, strict: false } => {
+            emit!("set_property", key = Field::Property(key), sloppy = true)
+        }
+        DefineAccessor { key, kind } => {
+            emit!(
+                "define_accessor",
+                key = Field::Property(key),
+                kind = kind.as_str()
+            )
+        }
+        DefineMethod { key } => emit!("define_method", key = Field::Property(key)),
+        DeleteProperty { key } => emit!("delete_property", key = Field::Property(key)),
+        NewArray { count } => emit!("new_array", count = *count),
+        NewObject { count } => emit!("new_object", count = *count),
+        ArrayPush => emit!("array_push"),
+        ArraySlice => emit!("array_slice"),
+        SpreadIntoArray => emit!("spread_into_array"),
+        SpreadIntoObject => emit!("spread_into_object"),
+        Throw => emit!("throw"),
+        LoadThis => emit!("load_this"),
+        LoadNewTarget => emit!("load_new_target"),
+        LoadSuper => emit!("load_super"),
+        BeginTry {
+            catch_label,
+            finally_label,
+        } => {
+            emit!(
+                "begin_try",
+                catch_label = *catch_label,
+                finally_label = *finally_label
+            )
+        }
+        EndTry => emit!("end_try"),
+        EnterFinally => emit!("enter_finally"),
+        EndFinally => emit!("end_finally"),
+        DiscardAbruptCompletion => emit!("discard_abrupt_completion"),
+        Pop => emit!("pop"),
+        Discard => emit!("discard"),
+        ForInInit => emit!("for_in_init"),
+        ForInNext { done_label } => emit!("for_in_next", done_label = *done_label),
+        ForOfInit => emit!("for_of_init"),
+        ForOfNext { done_label } => emit!("for_of_next", done_label = *done_label),
+        IteratorClose { reason } => emit!("iterator_close", reason = reason.as_str()),
+        TemplateLiteral { quasi_count } => emit!("template_literal", quasi_count = *quasi_count),
+        HostCall {
+            capability,
+            arg_count,
+        } => {
+            emit!(
+                "host_call",
+                capability = capability.as_str(),
+                arg_count = *arg_count
+            )
+        }
+        DeclareFunction {
+            body_ops,
+            local_lexical_bindings,
+            ..
+        }
+        | CreateFunction {
+            body_ops,
+            local_lexical_bindings,
+            ..
+        } => {
+            ir1_function(writer, op, body_ops, local_lexical_bindings);
+        }
+    }
+}
+
+fn ir1_function<S: CanonicalSink>(
+    writer: &mut CanonicalWriter<S>,
+    op: &Ir1Op,
+    body_ops: &[Ir1Op],
+    local_lexical_bindings: &[ResolvedBinding],
+) {
     // Function bodies are themselves op streams. Building a canonical value
     // for even one outer factory can otherwise materialize an entire bundle.
-    let (Ir1Op::DeclareFunction {
-        body_ops,
-        local_lexical_bindings,
-        ..
-    }
-    | Ir1Op::CreateFunction {
-        body_ops,
-        local_lexical_bindings,
-        ..
-    }) = op
-    else {
-        writer.value(&op.canonical_value());
-        return;
-    };
     let CanonicalValue::Map(fields) =
         op.canonical_value_with_children(|_| CanonicalValue::Null, |_| CanonicalValue::Null)
     else {

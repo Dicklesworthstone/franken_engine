@@ -1,362 +1,417 @@
-//! Tests for Information Flow Control (IFC) label propagation.
-//!
-//! This test module verifies that IFC labels properly propagate through
-//! arithmetic, comparison, and logical operations according to the security lattice:
-//! Public < Internal < Confidential < Secret < TopSecret
-//!
-//! Key security properties tested:
-//! 1. Binary operations join labels (take the higher confidentiality level)
-//! 2. Unary operations preserve source label
-//! 3. Move operations preserve source label
-//! 4. High-confidentiality values correctly taint low-confidentiality computations
+//! Exercise the public IR3 interpreter with labeled source registers.
+//! A forgotten propagation step in dispatch must be visible both in the
+//! destination register and at the caller's completion boundary.
 
-use frankenengine::baseline_interpreter::{CoreInterpreter, InterpreterConfig, InterpreterError};
-use frankenengine::ir_contract::Ir3Instruction;
-use frankenengine::ifc_artifacts::Label;
+#![forbid(unsafe_code)]
 
-/// Create a test interpreter with default configuration.
-fn test_interpreter() -> CoreInterpreter {
-    let config = InterpreterConfig::test_default();
-    CoreInterpreter::new(config)
+use frankenengine_engine::baseline_interpreter::{InterpreterConfig, InterpreterCore, Value};
+use frankenengine_engine::capability::RuntimeCapability;
+use frankenengine_engine::hash_tiers::ContentHash;
+use frankenengine_engine::ifc_artifacts::Label;
+use frankenengine_engine::ir_contract::{Ir3Instruction as I, Ir3Module};
+
+fn interpreters() -> impl Iterator<Item = InterpreterCore> {
+    [
+        InterpreterConfig::quickjs_defaults(),
+        InterpreterConfig::v8_defaults(),
+    ]
+    .into_iter()
+    .map(|mut config| {
+        config.granted_capabilities = [
+            RuntimeCapability::VmDispatch,
+            RuntimeCapability::HeapAllocate,
+        ]
+        .into_iter()
+        .collect();
+        InterpreterCore::new(config, "labeled-completion")
+    })
 }
 
-/// Helper to set a register's IFC label directly (for testing).
-fn set_label(core: &mut CoreInterpreter, reg: u32, label: Label) {
-    core.set_register_label(reg, label).unwrap();
-}
-
-/// Helper to get a register's IFC label directly (for testing).
-fn get_label(core: &CoreInterpreter, reg: u32) -> Label {
-    core.get_register_label(reg).unwrap().clone()
+fn check(inputs: &[(Value, Label)], operation: impl Fn(u32) -> I, value: Value, label: Label) {
+    // Use a fresh destination and then overwrite each operand in turn.
+    // In-place operations must read both original labels before writing.
+    for dst in 0..=u32::try_from(inputs.len()).unwrap() {
+        let instruction = operation(dst);
+        let mut program = Ir3Module::new(
+            ContentHash::compute(format!("{instruction:?}").as_bytes()),
+            "labeled-completion",
+        );
+        program.instructions = vec![instruction, I::Return { value: dst }];
+        for mut core in interpreters() {
+            for (reg, (input, source)) in inputs.iter().enumerate() {
+                let reg = u32::try_from(reg).unwrap();
+                core.seed_register(reg, input.clone()).unwrap();
+                core.set_register_label(reg, source.clone()).unwrap();
+            }
+            let result = core.execute(&program).unwrap();
+            let op = &program.instructions[0];
+            assert_eq!(result.value, value, "{op:?} with {inputs:?}");
+            assert_eq!(
+                core.get_register_label(dst).unwrap(),
+                &label,
+                "{op:?} with {inputs:?}"
+            );
+            assert_eq!(result.completion_label, label, "{op:?} with {inputs:?}");
+        }
+    }
 }
 
 #[test]
 fn test_binary_arithmetic_label_propagation() {
-    let mut core = test_interpreter();
-
-    // Setup: put different values with different labels
-    core.write_reg(0, frankenengine::baseline_interpreter::Value::Int(10)).unwrap();
-    core.write_reg(1, frankenengine::baseline_interpreter::Value::Int(20)).unwrap();
-    set_label(&mut core, 0, Label::Public);
-    set_label(&mut core, 1, Label::Confidential);
-
-    // Test Add operation - should join labels (Public ∨ Confidential = Confidential)
-    let result = core.eval_add(0, 1).unwrap();
-    core.write_reg(2, result).unwrap();
-    core.propagate_binary_operation_label(0, 1, 2).unwrap();
-
-    assert_eq!(get_label(&core, 2), Label::Confidential);
+    check(
+        &[
+            (Value::Int(10), Label::Public),
+            (Value::Int(20), Label::Confidential),
+        ],
+        |dst| I::Add {
+            dst,
+            lhs: 0,
+            rhs: 1,
+        },
+        Value::Int(30),
+        Label::Confidential,
+    );
 }
 
 #[test]
 fn test_arithmetic_operations_label_join() {
-    let mut core = test_interpreter();
-
-    // Test all arithmetic operations with Secret ⊔ Internal = Secret
-    core.write_reg(0, frankenengine::baseline_interpreter::Value::Int(15)).unwrap();
-    core.write_reg(1, frankenengine::baseline_interpreter::Value::Int(3)).unwrap();
-    set_label(&mut core, 0, Label::Secret);
-    set_label(&mut core, 1, Label::Internal);
-
-    // Addition
-    let add_result = core.eval_add(0, 1).unwrap();
-    core.write_reg(2, add_result).unwrap();
-    core.propagate_binary_operation_label(0, 1, 2).unwrap();
-    assert_eq!(get_label(&core, 2), Label::Secret);
-
-    // Subtraction
-    let sub_result = core.eval_arith(0, 1, "sub").unwrap();
-    core.write_reg(3, sub_result).unwrap();
-    core.propagate_binary_operation_label(0, 1, 3).unwrap();
-    assert_eq!(get_label(&core, 3), Label::Secret);
-
-    // Multiplication
-    let mul_result = core.eval_arith(0, 1, "mul").unwrap();
-    core.write_reg(4, mul_result).unwrap();
-    core.propagate_binary_operation_label(0, 1, 4).unwrap();
-    assert_eq!(get_label(&core, 4), Label::Secret);
-
-    // Division
-    let div_result = core.eval_div(0, 1).unwrap();
-    core.write_reg(5, div_result).unwrap();
-    core.propagate_binary_operation_label(0, 1, 5).unwrap();
-    assert_eq!(get_label(&core, 5), Label::Secret);
+    let inputs = [
+        (Value::Int(15), Label::Secret),
+        (Value::Int(3), Label::Internal),
+    ];
+    check(
+        &inputs,
+        |dst| I::Add {
+            dst,
+            lhs: 0,
+            rhs: 1,
+        },
+        Value::Int(18),
+        Label::Secret,
+    );
+    check(
+        &inputs,
+        |dst| I::Sub {
+            dst,
+            lhs: 0,
+            rhs: 1,
+        },
+        Value::Int(12),
+        Label::Secret,
+    );
+    check(
+        &inputs,
+        |dst| I::Mul {
+            dst,
+            lhs: 0,
+            rhs: 1,
+        },
+        Value::Int(45),
+        Label::Secret,
+    );
+    check(
+        &inputs,
+        |dst| I::Div {
+            dst,
+            lhs: 0,
+            rhs: 1,
+        },
+        Value::Int(5),
+        Label::Secret,
+    );
 }
 
 #[test]
 fn test_comparison_operations_label_propagation() {
-    let mut core = test_interpreter();
-
-    // Setup values with TopSecret and Public labels
-    core.write_reg(0, frankenengine::baseline_interpreter::Value::Int(42)).unwrap();
-    core.write_reg(1, frankenengine::baseline_interpreter::Value::Int(42)).unwrap();
-    set_label(&mut core, 0, Label::TopSecret);
-    set_label(&mut core, 1, Label::Public);
-
-    // Test equality comparison - should result in TopSecret label
-    let eq_result = core.eval_equality(0, 1, false, false).unwrap();
-    core.write_reg(2, eq_result).unwrap();
-    core.propagate_binary_operation_label(0, 1, 2).unwrap();
-    assert_eq!(get_label(&core, 2), Label::TopSecret);
-
-    // Test relational comparison
-    let lt_result = core.eval_relational(0, 1, "<").unwrap();
-    core.write_reg(3, lt_result).unwrap();
-    core.propagate_binary_operation_label(0, 1, 3).unwrap();
-    assert_eq!(get_label(&core, 3), Label::TopSecret);
+    let inputs = [
+        (Value::Int(42), Label::TopSecret),
+        (Value::Int(42), Label::Public),
+    ];
+    check(
+        &inputs,
+        |dst| I::Eq {
+            dst,
+            lhs: 0,
+            rhs: 1,
+        },
+        Value::Bool(true),
+        Label::TopSecret,
+    );
+    check(
+        &inputs,
+        |dst| I::Lt {
+            dst,
+            lhs: 0,
+            rhs: 1,
+        },
+        Value::Bool(false),
+        Label::TopSecret,
+    );
 }
 
 #[test]
 fn test_unary_operations_label_preservation() {
-    let mut core = test_interpreter();
-
-    // Setup a value with Internal label
-    core.write_reg(0, frankenengine::baseline_interpreter::Value::Int(-10)).unwrap();
-    set_label(&mut core, 0, Label::Internal);
-
-    // Test unary negation - should preserve label
-    let neg_result = core.eval_unary_neg(0).unwrap();
-    core.write_reg(1, neg_result).unwrap();
-    core.propagate_unary_operation_label(0, 1).unwrap();
-    assert_eq!(get_label(&core, 1), Label::Internal);
-
-    // Test unary plus - should preserve label
-    let plus_result = core.eval_unary_plus(0).unwrap();
-    core.write_reg(2, plus_result).unwrap();
-    core.propagate_unary_operation_label(0, 2).unwrap();
-    assert_eq!(get_label(&core, 2), Label::Internal);
+    let inputs = [(Value::Int(-10), Label::Internal)];
+    check(
+        &inputs,
+        |dst| I::UnaryNeg { dst, src: 0 },
+        Value::Int(10),
+        Label::Internal,
+    );
+    check(
+        &inputs,
+        |dst| I::UnaryPlus { dst, src: 0 },
+        Value::Int(-10),
+        Label::Internal,
+    );
 }
 
 #[test]
 fn test_logical_operations_label_propagation() {
-    let mut core = test_interpreter();
-
-    // Setup boolean values with different labels
-    core.write_reg(0, frankenengine::baseline_interpreter::Value::Bool(true)).unwrap();
-    core.write_reg(1, frankenengine::baseline_interpreter::Value::Bool(false)).unwrap();
-    set_label(&mut core, 0, Label::Confidential);
-    set_label(&mut core, 1, Label::Secret);
-
-    // Test bitwise AND - should join to Secret
-    let and_result = core.eval_bitwise(0, 1, "&").unwrap();
-    core.write_reg(2, and_result).unwrap();
-    core.propagate_binary_operation_label(0, 1, 2).unwrap();
-    assert_eq!(get_label(&core, 2), Label::Secret);
-
-    // Test bitwise OR - should join to Secret
-    let or_result = core.eval_bitwise(0, 1, "|").unwrap();
-    core.write_reg(3, or_result).unwrap();
-    core.propagate_binary_operation_label(0, 1, 3).unwrap();
-    assert_eq!(get_label(&core, 3), Label::Secret);
-
-    // Test logical NOT on first value - should preserve Confidential
-    core.write_reg(4, frankenengine::baseline_interpreter::Value::Bool(!core.read_reg(0).unwrap().is_truthy())).unwrap();
-    core.propagate_unary_operation_label(0, 4).unwrap();
-    assert_eq!(get_label(&core, 4), Label::Confidential);
+    let inputs = [
+        (Value::Bool(true), Label::Confidential),
+        (Value::Bool(false), Label::Secret),
+    ];
+    check(
+        &inputs,
+        |dst| I::BitAnd {
+            dst,
+            lhs: 0,
+            rhs: 1,
+        },
+        Value::Int(0),
+        Label::Secret,
+    );
+    check(
+        &inputs,
+        |dst| I::BitOr {
+            dst,
+            lhs: 0,
+            rhs: 1,
+        },
+        Value::Int(1),
+        Label::Secret,
+    );
+    check(
+        &inputs[..1],
+        |dst| I::LogicalNot { dst, src: 0 },
+        Value::Bool(false),
+        Label::Confidential,
+    );
 }
 
 #[test]
 fn test_move_operation_label_propagation() {
-    let mut core = test_interpreter();
-
-    // Setup a value with Secret label
-    core.write_reg(0, frankenengine::baseline_interpreter::Value::Str("sensitive".to_string())).unwrap();
-    set_label(&mut core, 0, Label::Secret);
-
-    // Move value to another register - should preserve label
-    let val = core.read_reg(0).unwrap();
-    core.write_reg(1, val).unwrap();
-    core.propagate_unary_operation_label(0, 1).unwrap();
-
-    assert_eq!(get_label(&core, 1), Label::Secret);
+    check(
+        &[(Value::str("sensitive"), Label::Secret)],
+        |dst| I::Move { dst, src: 0 },
+        Value::str("sensitive"),
+        Label::Secret,
+    );
 }
 
 #[test]
 fn test_typeof_and_void_operations_label_propagation() {
-    let mut core = test_interpreter();
-
-    // Setup a value with Internal label
-    core.write_reg(0, frankenengine::baseline_interpreter::Value::Int(123)).unwrap();
-    set_label(&mut core, 0, Label::Internal);
-
-    // Test typeof operation - should preserve label
-    let val = core.read_reg(0).unwrap();
-    core.write_reg(1, frankenengine::baseline_interpreter::Value::Str(val.typeof_name().to_string())).unwrap();
-    core.propagate_unary_operation_label(0, 1).unwrap();
-    assert_eq!(get_label(&core, 1), Label::Internal);
-
-    // Test void operation - should preserve label
-    core.write_reg(2, frankenengine::baseline_interpreter::Value::Undefined).unwrap();
-    core.propagate_unary_operation_label(0, 2).unwrap();
-    assert_eq!(get_label(&core, 2), Label::Internal);
+    let inputs = [(Value::Int(123), Label::Internal)];
+    check(
+        &inputs,
+        |dst| I::TypeOf { dst, src: 0 },
+        Value::str("number"),
+        Label::Internal,
+    );
+    check(
+        &inputs,
+        |dst| I::Void { dst, src: 0 },
+        Value::Undefined,
+        Label::Internal,
+    );
 }
 
 #[test]
 fn test_bitwise_operations_label_propagation() {
-    let mut core = test_interpreter();
-
-    // Setup integer values with different labels
-    core.write_reg(0, frankenengine::baseline_interpreter::Value::Int(0b1010)).unwrap();
-    core.write_reg(1, frankenengine::baseline_interpreter::Value::Int(0b1100)).unwrap();
-    set_label(&mut core, 0, Label::Public);
-    set_label(&mut core, 1, Label::TopSecret);
-
-    // Test XOR - should join to TopSecret
-    let xor_result = core.eval_bitwise(0, 1, "^").unwrap();
-    core.write_reg(2, xor_result).unwrap();
-    core.propagate_binary_operation_label(0, 1, 2).unwrap();
-    assert_eq!(get_label(&core, 2), Label::TopSecret);
-
-    // Test left shift - should join to TopSecret
-    core.write_reg(3, frankenengine::baseline_interpreter::Value::Int(2)).unwrap();
-    set_label(&mut core, 3, Label::Public);
-    let shl_result = core.eval_bitwise(1, 3, "<<").unwrap();
-    core.write_reg(4, shl_result).unwrap();
-    core.propagate_binary_operation_label(1, 3, 4).unwrap();
-    assert_eq!(get_label(&core, 4), Label::TopSecret);
-
-    // Test right shift
-    let shr_result = core.eval_bitwise(1, 3, ">>").unwrap();
-    core.write_reg(5, shr_result).unwrap();
-    core.propagate_binary_operation_label(1, 3, 5).unwrap();
-    assert_eq!(get_label(&core, 5), Label::TopSecret);
+    let word = (Value::Int(12), Label::TopSecret);
+    check(
+        &[(Value::Int(10), Label::Public), word.clone()],
+        |dst| I::BitXor {
+            dst,
+            lhs: 0,
+            rhs: 1,
+        },
+        Value::Int(6),
+        Label::TopSecret,
+    );
+    let inputs = [word, (Value::Int(2), Label::Public)];
+    check(
+        &inputs,
+        |dst| I::Shl {
+            dst,
+            lhs: 0,
+            rhs: 1,
+        },
+        Value::Int(48),
+        Label::TopSecret,
+    );
+    check(
+        &inputs,
+        |dst| I::Shr {
+            dst,
+            lhs: 0,
+            rhs: 1,
+        },
+        Value::Int(3),
+        Label::TopSecret,
+    );
 }
 
 #[test]
 fn test_label_lattice_ordering() {
-    let mut core = test_interpreter();
-
-    // Test that label joins respect the ordering: Public < Internal < Confidential < Secret < TopSecret
-    let test_cases = vec![
-        (Label::Public, Label::Internal, Label::Internal),
-        (Label::Internal, Label::Confidential, Label::Confidential),
-        (Label::Confidential, Label::Secret, Label::Secret),
-        (Label::Secret, Label::TopSecret, Label::TopSecret),
-        (Label::TopSecret, Label::Public, Label::TopSecret),
-        (Label::Public, Label::TopSecret, Label::TopSecret),
+    // The expected ordering is independent of the runtime's join implementation.
+    let levels = [
+        Label::Public,
+        Label::Internal,
+        Label::Confidential,
+        Label::Secret,
+        Label::TopSecret,
     ];
-
-    for (i, (label1, label2, expected)) in test_cases.into_iter().enumerate() {
-        core.write_reg(0, frankenengine::baseline_interpreter::Value::Int(i as i64)).unwrap();
-        core.write_reg(1, frankenengine::baseline_interpreter::Value::Int((i + 100) as i64)).unwrap();
-        set_label(&mut core, 0, label1.clone());
-        set_label(&mut core, 1, label2.clone());
-
-        let result = core.eval_add(0, 1).unwrap();
-        core.write_reg(2, result).unwrap();
-        core.propagate_binary_operation_label(0, 1, 2).unwrap();
-
-        assert_eq!(
-            get_label(&core, 2),
-            expected,
-            "Test case {}: {:?} ⊔ {:?} should equal {:?}",
-            i,
-            label1,
-            label2,
-            expected
-        );
+    for (i, left) in levels.iter().enumerate() {
+        for (j, right) in levels.iter().enumerate() {
+            let item = i64::try_from(i * levels.len() + j).unwrap();
+            check(
+                &[
+                    (Value::Int(item), left.clone()),
+                    (Value::Int(item + 100), right.clone()),
+                ],
+                |dst| I::Add {
+                    dst,
+                    lhs: 0,
+                    rhs: 1,
+                },
+                Value::Int(item * 2 + 100),
+                levels[i.max(j)].clone(),
+            );
+        }
     }
 }
 
 #[test]
 fn test_modulo_and_exponentiation_label_propagation() {
-    let mut core = test_interpreter();
-
-    // Setup values for modulo and exponentiation
-    core.write_reg(0, frankenengine::baseline_interpreter::Value::Int(17)).unwrap();
-    core.write_reg(1, frankenengine::baseline_interpreter::Value::Int(5)).unwrap();
-    core.write_reg(2, frankenengine::baseline_interpreter::Value::Int(2)).unwrap();
-    set_label(&mut core, 0, Label::Confidential);
-    set_label(&mut core, 1, Label::Internal);
-    set_label(&mut core, 2, Label::Secret);
-
-    // Test modulo operation - Confidential ⊔ Internal = Confidential
-    let mod_result = core.eval_mod(0, 1).unwrap();
-    core.write_reg(3, mod_result).unwrap();
-    core.propagate_binary_operation_label(0, 1, 3).unwrap();
-    assert_eq!(get_label(&core, 3), Label::Confidential);
-
-    // Test exponentiation - Confidential ⊔ Secret = Secret
-    let exp_result = core.eval_exp(0, 2).unwrap();
-    core.write_reg(4, exp_result).unwrap();
-    core.propagate_binary_operation_label(0, 2, 4).unwrap();
-    assert_eq!(get_label(&core, 4), Label::Secret);
+    let amount = (Value::Int(17), Label::Confidential);
+    check(
+        &[amount.clone(), (Value::Int(5), Label::Internal)],
+        |dst| I::Mod {
+            dst,
+            lhs: 0,
+            rhs: 1,
+        },
+        Value::Int(2),
+        Label::Confidential,
+    );
+    check(
+        &[amount, (Value::Int(2), Label::Secret)],
+        |dst| I::Exp {
+            dst,
+            lhs: 0,
+            rhs: 1,
+        },
+        Value::Int(289),
+        Label::Secret,
+    );
 }
 
 #[test]
 fn test_taint_propagation_attack_scenario() {
-    let mut core = test_interpreter();
+    let inputs = [
+        (Value::Int(1), Label::Public),
+        (Value::Int(42), Label::Secret),
+    ];
+    check(
+        &inputs,
+        |dst| I::Add {
+            dst,
+            lhs: 0,
+            rhs: 1,
+        },
+        Value::Int(43),
+        Label::Secret,
+    );
+    check(
+        &inputs,
+        |dst| I::Lt {
+            dst,
+            lhs: 0,
+            rhs: 1,
+        },
+        Value::Bool(true),
+        Label::Secret,
+    );
 
-    // Attack scenario: Low-privilege computation accesses high-privilege data
-    // and the result should be properly re-labeled to prevent information leakage
-
-    // Setup: Public computation context
-    core.write_reg(0, frankenengine::baseline_interpreter::Value::Int(1)).unwrap();
-    set_label(&mut core, 0, Label::Public);
-
-    // Attacker attempts to read secret data
-    core.write_reg(1, frankenengine::baseline_interpreter::Value::Int(42)).unwrap(); // Secret data
-    set_label(&mut core, 1, Label::Secret);
-
-    // Any operation involving secret data should taint the result
-    let result = core.eval_add(0, 1).unwrap(); // Public + Secret
-    core.write_reg(2, result).unwrap();
-    core.propagate_binary_operation_label(0, 1, 2).unwrap();
-
-    // Result should be labeled Secret, preventing information leakage
-    assert_eq!(get_label(&core, 2), Label::Secret);
-
-    // Even comparison operations should propagate the taint
-    let comparison = core.eval_relational(0, 1, "<").unwrap(); // Public < Secret
-    core.write_reg(3, comparison).unwrap();
-    core.propagate_binary_operation_label(0, 1, 3).unwrap();
-
-    // Comparison result is also tainted
-    assert_eq!(get_label(&core, 3), Label::Secret);
+    // Both arms write public literals. Only the comparison controls which
+    // value reaches the return after reconvergence.
+    for (threshold, expected) in [(0, 3), (42, 7)] {
+        let mut program = Ir3Module::new(ContentHash::compute(b"threshold"), "threshold");
+        program.instructions = vec![
+            I::Lt {
+                dst: 1,
+                lhs: 0,
+                rhs: 1,
+            },
+            I::JumpIf { cond: 1, target: 4 },
+            I::LoadInt { dst: 2, value: 3 },
+            I::Jump { target: 5 },
+            I::LoadInt { dst: 2, value: 7 },
+            I::Return { value: 2 },
+        ];
+        for mut core in interpreters() {
+            core.seed_register(0, Value::Int(1)).unwrap();
+            core.seed_register(1, Value::Int(threshold)).unwrap();
+            core.set_register_label(1, Label::Secret).unwrap();
+            let result = core.execute(&program).unwrap();
+            assert_eq!(result.value, Value::Int(expected));
+            assert_eq!(core.get_register_label(2).unwrap(), &Label::Secret);
+            assert_eq!(result.completion_label, Label::Secret);
+        }
+    }
 }
 
 #[test]
 fn test_label_initialization() {
-    let core = test_interpreter();
-
-    // All registers should start with Public label
-    for i in 0..10 {
-        assert_eq!(get_label(&core, i), Label::Public);
+    for core in interpreters() {
+        for reg in 0..10 {
+            assert_eq!(core.get_register_label(reg).unwrap(), &Label::Public);
+        }
     }
 }
 
 #[test]
 fn test_string_concatenation_label_propagation() {
-    let mut core = test_interpreter();
-
-    // Test string concatenation with different labels
-    core.write_reg(0, frankenengine::baseline_interpreter::Value::Str("public".to_string())).unwrap();
-    core.write_reg(1, frankenengine::baseline_interpreter::Value::Str("confidential".to_string())).unwrap();
-    set_label(&mut core, 0, Label::Public);
-    set_label(&mut core, 1, Label::Confidential);
-
-    // String concatenation should join labels
-    let concat_result = core.eval_add(0, 1).unwrap(); // String concatenation uses Add
-    core.write_reg(2, concat_result).unwrap();
-    core.propagate_binary_operation_label(0, 1, 2).unwrap();
-
-    assert_eq!(get_label(&core, 2), Label::Confidential);
+    check(
+        &[
+            (Value::str("public"), Label::Public),
+            (Value::str("confidential"), Label::Confidential),
+        ],
+        |dst| I::Add {
+            dst,
+            lhs: 0,
+            rhs: 1,
+        },
+        Value::str("publicconfidential"),
+        Label::Confidential,
+    );
 }
 
 #[test]
 fn test_mixed_type_operations_label_propagation() {
-    let mut core = test_interpreter();
-
-    // Test operations between different value types
-    core.write_reg(0, frankenengine::baseline_interpreter::Value::Int(42)).unwrap();
-    core.write_reg(1, frankenengine::baseline_interpreter::Value::Str("42".to_string())).unwrap();
-    set_label(&mut core, 0, Label::Internal);
-    set_label(&mut core, 1, Label::Secret);
-
-    // Mixed type operations should still propagate labels correctly
-    let result = core.eval_add(0, 1).unwrap(); // Int + String -> String concatenation
-    core.write_reg(2, result).unwrap();
-    core.propagate_binary_operation_label(0, 1, 2).unwrap();
-
-    assert_eq!(get_label(&core, 2), Label::Secret);
+    check(
+        &[
+            (Value::Int(42), Label::Internal),
+            (Value::str("42"), Label::Secret),
+        ],
+        |dst| I::Add {
+            dst,
+            lhs: 0,
+            rhs: 1,
+        },
+        Value::str("4242"),
+        Label::Secret,
+    );
 }

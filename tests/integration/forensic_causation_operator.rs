@@ -62,7 +62,7 @@ fn edge(id: u64, source: u64, target: u64, weight: u32) -> CausationEdge {
     }
 }
 
-fn create_test_query_engine() -> ForensicQueryEngine {
+fn create_test_graph() -> CausationGraph {
     let mut graph = CausationGraph::new();
     for item in [
         evidence(1, 750_000, 900_000),
@@ -74,7 +74,11 @@ fn create_test_query_engine() -> ForensicQueryEngine {
     for link in [edge(1, 1, 3, 750_000), edge(2, 2, 3, 850_000)] {
         graph.add_edge(link).unwrap();
     }
-    ForensicQueryEngine::new(graph)
+    graph
+}
+
+fn create_test_query_engine() -> ForensicQueryEngine {
+    ForensicQueryEngine::new(create_test_graph())
 }
 
 fn create_test_operator_config() -> OperatorConfig {
@@ -168,6 +172,32 @@ fn test_investigate_decision_missing_node() {
         operator().investigate_decision("unknown").unwrap_err(),
         OperatorError::QueryError(QueryError::DecisionNotFound("unknown".to_owned()))
     );
+}
+
+#[test]
+fn investigation_preserves_size_failures_from_either_query() {
+    // At depth zero the explanation fits. The full influence walk still
+    // visits both evidence atoms and must fail with their actual count.
+    for max_causal_depth in [0, 10] {
+        let engine = ForensicQueryEngine::with_config(
+            create_test_graph(),
+            QueryEngineConfig {
+                max_subgraph_size: 1,
+                ..QueryEngineConfig::default()
+            },
+        );
+        let mut op = ForensicOperator::with_config(
+            engine,
+            OperatorConfig {
+                max_causal_depth,
+                ..create_test_operator_config()
+            },
+        );
+        assert_eq!(
+            op.investigate_decision("decision_1").unwrap_err(),
+            OperatorError::QueryError(QueryError::SubgraphTooLarge(3))
+        );
+    }
 }
 
 #[test]

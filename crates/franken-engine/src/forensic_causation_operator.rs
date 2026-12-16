@@ -45,7 +45,7 @@ use crate::causation_graph_schema::{
 };
 use crate::forensic_query_api::{
     CausalExplanationResult, CausalSubgraph, ForensicQuery, ForensicQueryEngine,
-    InfluenceAnalysisResult, QueryError, QueryParameters, QueryTarget, QueryType,
+    InfluenceAnalysisResult, QueryError, QueryParameters, QueryResult, QueryTarget, QueryType,
 };
 use crate::minimal_causal_set_inference::DecisionFactor;
 
@@ -151,7 +151,14 @@ impl ForensicOperator {
             timestamp_ns: start_time,
         };
 
-        let explanation_result = self.query_engine.execute_query(explanation_query)?;
+        let explanation_result = self
+            .query_engine
+            .execute_for_investigation(&explanation_query)?;
+        let QueryResult::CausalExplanation(causal_explanation) = explanation_result.result else {
+            return Err(OperatorError::QueryFailed(
+                "Expected a causal explanation".to_string(),
+            ));
+        };
 
         // Step 2: Get influence analysis
         let influence_query = ForensicQuery {
@@ -160,7 +167,7 @@ impl ForensicOperator {
                 min_influence_threshold: self.config.min_influence_threshold,
                 rank_by_strength: true,
             },
-            target: QueryTarget::Decision(decision_id.to_string()),
+            target: QueryTarget::Node(causal_explanation.decision_node.id),
             parameters: QueryParameters {
                 limit: Some(20),
                 include_trace: false,
@@ -171,21 +178,14 @@ impl ForensicOperator {
             timestamp_ns: start_time + 1000,
         };
 
-        let influence_result = self.query_engine.execute_query(influence_query)?;
-
-        // Extract results
-        let (causal_explanation, influence_analysis) =
-            match (&explanation_result.result, &influence_result.result) {
-                (
-                    crate::forensic_query_api::QueryResult::CausalExplanation(exp),
-                    crate::forensic_query_api::QueryResult::InfluenceAnalysis(inf),
-                ) => (exp.clone(), inf.clone()),
-                _ => {
-                    return Err(OperatorError::QueryFailed(
-                        "Failed to get causal explanation or influence analysis".to_string(),
-                    ));
-                }
-            };
+        let influence_result = self
+            .query_engine
+            .execute_for_investigation(&influence_query)?;
+        let QueryResult::InfluenceAnalysis(influence_analysis) = influence_result.result else {
+            return Err(OperatorError::QueryFailed(
+                "Expected an influence analysis".to_string(),
+            ));
+        };
 
         // Generate human-readable interpretation
         let interpretation =

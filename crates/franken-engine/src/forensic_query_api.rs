@@ -490,23 +490,44 @@ impl ForensicQueryEngine {
             return Ok(previous.clone());
         }
 
-        // Execute the query based on its type
+        let response = self.execute_timed(&query, start_time, true)?;
+        if self.config.enable_caching {
+            self.result_cache.insert(query.query_id, response.clone());
+        }
+        Ok(response)
+    }
+
+    /// An investigation consumes the typed error directly. Its timestamped
+    /// one-shot queries never need a second copy of the graph in the cache.
+    pub(crate) fn execute_for_investigation(
+        &self,
+        query: &ForensicQuery,
+    ) -> Result<ForensicQueryResult, QueryError> {
+        self.execute_timed(query, std::time::Instant::now(), false)
+    }
+
+    fn execute_timed(
+        &self,
+        query: &ForensicQuery,
+        start_time: std::time::Instant,
+        embed_failure: bool,
+    ) -> Result<ForensicQueryResult, QueryError> {
         let result = match &query.query_type {
             QueryType::CausalExplanation {
                 max_depth,
                 include_weak_influences,
-            } => self.execute_causal_explanation(&query, *max_depth, *include_weak_influences),
+            } => self.execute_causal_explanation(query, *max_depth, *include_weak_influences),
             QueryType::InfluenceAnalysis {
                 min_influence_threshold,
                 rank_by_strength,
             } => {
-                self.execute_influence_analysis(&query, *min_influence_threshold, *rank_by_strength)
+                self.execute_influence_analysis(query, *min_influence_threshold, *rank_by_strength)
             }
             QueryType::CounterfactualAnalysis {
                 modified_evidence,
                 recompute_downstream,
             } => self.execute_counterfactual_analysis(
-                &query,
+                query,
                 modified_evidence,
                 *recompute_downstream,
             ),
@@ -515,7 +536,7 @@ impl ForensicQueryEngine {
                 end_timestamp_ns,
                 sort_by_causation,
             } => self.execute_timeline_reconstruction(
-                &query,
+                query,
                 *start_timestamp_ns,
                 *end_timestamp_ns,
                 *sort_by_causation,
@@ -534,6 +555,7 @@ impl ForensicQueryEngine {
                 query_result.metadata.execution_time_us = execution_time_us;
                 query_result
             }
+            Err(e) if !embed_failure => return Err(e),
             Err(e) => ForensicQueryResult {
                 query: query.clone(),
                 status: QueryStatus::Failed,
@@ -547,12 +569,6 @@ impl ForensicQueryEngine {
                 },
             },
         };
-
-        // Cache the result if enabled
-        if self.config.enable_caching {
-            self.result_cache
-                .insert(query.query_id, final_result.clone());
-        }
 
         Ok(final_result)
     }

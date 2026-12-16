@@ -4782,11 +4782,21 @@ mod ifc_taint_closures_rc_c1 {
             assert_eq!(*hook.seen.lock().expect("hook lock"), [pooled, host, host]);
             let mut config = InterpreterConfig::quickjs_defaults();
             config.instruction_budget = 1;
-            let limited = QuickJsLane::with_config(config);
+            let denied = QuickJsLane::with_config(config.clone());
             assert!(matches!(
-                limited.execute_with_hook(&module, "limited", None),
-                Err(InterpreterError::BudgetExhausted { .. })
+                denied.execute_with_hook(&module, "denied", None),
+                Err(InterpreterError::CapabilityDenied { .. })
             ));
+            let limited = QuickJsLane::with_config(execution_profile_config(config));
+            assert_eq!(
+                limited
+                    .execute_with_hook(&module, "limited", None)
+                    .expect_err("the host must stop after the allocation"),
+                InterpreterError::BudgetExhausted {
+                    executed: 1,
+                    budget: 1
+                }
+            );
         })
         .expect("dedicated thread")
         .join()

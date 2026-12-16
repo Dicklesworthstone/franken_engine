@@ -19993,8 +19993,11 @@ mod shared_native_program_retention_tests {
     }
 
     fn realm_with_import_record(program: &Ir3Module) -> InterpreterCore {
-        let mut core =
-            InterpreterCore::new(InterpreterConfig::quickjs_defaults(), "retention-test");
+        let mut config = InterpreterConfig::quickjs_defaults();
+        config
+            .granted_capabilities
+            .insert(crate::capability::RuntimeCapability::HeapAllocate);
+        let mut core = InterpreterCore::new(config, "retention-test");
         core.ensure_module_record(program, SPECIFIER)
             .expect("an imported record is created before retaining its code");
         assert!(
@@ -20070,5 +20073,10 @@ mod shared_native_program_retention_tests {
                 .is_none()
         );
         assert_eq!(core.module_state.retained_program_bytes, programs_before);
+        assert_eq!(core.estimated_memory_bytes, memory_before);
+        core.config.max_total_memory_bytes = memory_before + charge;
+        core.retain_module_program(SPECIFIER, &shared)
+            .expect("exactly the program charge is sufficient");
+        assert_eq!(core.estimated_memory_bytes, memory_before + charge);
     }
 }

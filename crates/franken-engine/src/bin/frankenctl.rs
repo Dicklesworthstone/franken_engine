@@ -61,8 +61,8 @@ use frankenengine_engine::differential_oracle::{
     run_differential_oracle,
 };
 use frankenengine_engine::differential_oracle_perf::{
-    PerfArmConfig, TierControlConfig, load_runtime_comparison_corpus, run_differential_perf,
-    run_tier_control_perf,
+    PerfArmConfig, TierControlConfig, load_runtime_comparison_corpus,
+    run_differential_perf_with_witness, run_tier_control_perf_with_witness,
 };
 use frankenengine_engine::e8_analyzed_subset::{E8AnalyzedSubsetScan, scan_source};
 use frankenengine_engine::engine_object_id::{ObjectDomain, SchemaId, derive_id};
@@ -888,6 +888,7 @@ struct DifferentialOracleRunArgs {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DifferentialOraclePerfArgs {
     manifest: PathBuf,
+    witness_mode: frankenengine_engine::deterministic_replay::FullWitnessMode,
     out: Option<PathBuf>,
     events: Option<PathBuf>,
     warmup: u32,
@@ -4588,6 +4589,8 @@ fn parse_differential_oracle_run_command(args: &[String]) -> Result<CommandSpec,
 }
 
 fn parse_differential_oracle_perf_command(args: &[String]) -> Result<CommandSpec, String> {
+    use frankenengine_engine::deterministic_replay::{FullWitnessMode, WitnessMode};
+
     if has_help_flag(args) {
         return Ok(CommandSpec::HelpTopic(HelpTopic::DifferentialOraclePerf));
     }
@@ -4604,6 +4607,7 @@ fn parse_differential_oracle_perf_command(args: &[String]) -> Result<CommandSpec
     let mut bun_bin: Option<String> = None;
     let mut case_filter: Vec<String> = Vec::new();
     let mut tier_control = false;
+    let mut witness_mode = None;
 
     let mut index = 0usize;
     while index < args.len() {
@@ -4644,6 +4648,16 @@ fn parse_differential_oracle_perf_command(args: &[String]) -> Result<CommandSpec
             "--node-bin" => node_bin = Some(next_arg(args, &mut index, "--node-bin")?),
             "--bun-bin" => bun_bin = Some(next_arg(args, &mut index, "--bun-bin")?),
             "--case" => case_filter.push(next_arg(args, &mut index, "--case")?),
+            "--witness-mode" => {
+                if witness_mode.is_some() {
+                    return Err("duplicate --witness-mode".to_string());
+                }
+                let raw = next_arg(args, &mut index, "--witness-mode")?;
+                let selected = WitnessMode::parse_cli(&raw)
+                    .and_then(|mode| FullWitnessMode::try_from(mode).ok())
+                    .ok_or_else(|| format!("invalid --witness-mode `{raw}` for perf, expected canonical or composable-v1"))?;
+                witness_mode = Some(selected);
+            }
             "--tier-control" => tier_control = true,
             flag => return Err(format!("unknown differential-oracle perf flag `{flag}`")),
         }
@@ -4652,6 +4666,7 @@ fn parse_differential_oracle_perf_command(args: &[String]) -> Result<CommandSpec
 
     Ok(CommandSpec::DifferentialOracle(DifferentialOracleArgs {
         mode: DifferentialOracleMode::Perf(DifferentialOraclePerfArgs {
+            witness_mode: witness_mode.unwrap_or_default(),
             manifest: manifest.ok_or_else(|| {
                 "differential-oracle perf requires --manifest <manifest.json>".to_string()
             })?,
@@ -15099,7 +15114,8 @@ fn execute_differential_oracle_perf(args: DifferentialOraclePerfArgs) -> Result<
         if let Some(engine_budget) = args.engine_budget {
             config.engine_instruction_budget = engine_budget;
         }
-        let (report, iteration_events) = run_tier_control_perf(&corpus, &config);
+        let (report, iteration_events) =
+            run_tier_control_perf_with_witness(&corpus, &config, args.witness_mode);
         if let Some(path) = &args.events {
             let mut lines = String::new();
             for event in &iteration_events {
@@ -15134,7 +15150,8 @@ fn execute_differential_oracle_perf(args: DifferentialOraclePerfArgs) -> Result<
         config.bun.program = bun_bin;
     }
 
-    let (report, iteration_events) = run_differential_perf(&corpus, &config);
+    let (report, iteration_events) =
+        run_differential_perf_with_witness(&corpus, &config, args.witness_mode);
 
     if let Some(path) = &args.events {
         let mut lines = String::new();
@@ -15155,6 +15172,7 @@ fn execute_differential_oracle_perf(args: DifferentialOraclePerfArgs) -> Result<
     // the --out report and --events stream.
     let summary = serde_json::json!({
         "schema_version": report.schema_version,
+        "witness_mode": report.environment.witness_mode,
         "fairness": report.fairness,
         "case_count": report.cases.len(),
         "admitted_case_ids": report
@@ -19813,6 +19831,7 @@ fn usage() -> String {
         "      [--case-id <id>] [--timeout-ms <u64>] [--out <report.json>]",
         "  frankenctl differential-oracle perf --manifest <manifest.json>",
         "      [--out <report.json>] [--events <events.jsonl>] [--warmup <u32>] [--samples <u32>]",
+        "      [--witness-mode canonical|composable-v1]",
         "      [--tier-control]  # same-binary Tier-I vs Tier-R keep/kill/inconclusive arm",
         "  frankenctl oracle run <input.js> [--engines franken,node,bun,core] [--bundle <dir>]",
         "      [--case-id <id>] [--timeout-ms <u64>] [--engine-budget <u64>]",
@@ -20567,7 +20586,7 @@ fn differential_oracle_usage() -> String {
         "      [--out <report.json>] [--events <events.jsonl>]",
         "      [--warmup <u32>] [--samples <u32>] [--case-timeout-ms <u64>]",
         "      [--engine-budget <u64>] [--node-bin <path>] [--bun-bin <path>] [--case <id>]...",
-        "      [--tier-control]",
+        "      [--witness-mode canonical|composable-v1] [--tier-control]",
         "",
         "behavior:",
         "  run: executes one JS fixture across Node, Bun, franken-engine, and the franken-core-compatible baseline lane.",
@@ -20605,7 +20624,7 @@ fn differential_oracle_perf_usage() -> String {
         "      [--out <report.json>] [--events <events.jsonl>]",
         "      [--warmup <u32>] [--samples <u32>] [--case-timeout-ms <u64>]",
         "      [--engine-budget <u64>] [--node-bin <path>] [--bun-bin <path>] [--case <id>]...",
-        "      [--tier-control]",
+        "      [--witness-mode canonical|composable-v1] [--tier-control]",
         "",
         "behavior:",
         "  measures warm steady-state throughput of every corpus case under Node, Bun, and the",
@@ -20613,6 +20632,8 @@ fn differential_oracle_perf_usage() -> String {
         "  structured-value consensus. per-iteration timings stream to --events so diagnostic",
         "  ratios can be re-derived from raw data. v3 always records the fresh-engine/shared-realm",
         "  lifecycle asymmetry as a fairness violation and degrades rather than publishing a number.",
+        "  --witness-mode selects full event recording in every engine arm. The default is",
+        "  canonical. Composable-v1 runs are diagnostic and cannot yield a keep or kill verdict.",
         "  --tier-control does not execute Node/Bun or alter v3; it emits the separate",
         "  franken-engine.tier-control-perf.v1 treatment/control report. A keep or kill verdict",
         "  requires the exact ordered source corpus and 3/30 protocol, a release-perf binary,",

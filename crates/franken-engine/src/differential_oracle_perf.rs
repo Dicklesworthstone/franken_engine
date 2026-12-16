@@ -50,11 +50,12 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::deterministic_replay::{DeterministicEventWitness, FullWitnessMode};
 use crate::differential_oracle::{
     DifferentialBackend, DifferentialComparisonMode, DifferentialComparisonVerdict,
     DifferentialHostFacts, DifferentialOracleInput, ExternalRuntimeSpec, VersionProbe,
     capture_external_version, capture_host_facts, current_unix_ns,
-    review_differential_oracle_with_memory, run_command_with_timeout, sha256_hex,
+    review_differential_oracle_with_settings, run_command_with_timeout, sha256_hex,
 };
 use crate::{EngineKind, EvalOutcome, HybridRouter, PreparedTierDispatchPolicy, RouteReason};
 
@@ -201,21 +202,27 @@ impl PerfCorpusCase {
         })
     }
 
-    fn limits(&self, instruction_budget: u64) -> PerfLimits {
-        PerfLimits {
+    fn settings(
+        &self,
+        instruction_budget: u64,
+        witness_mode: FullWitnessMode,
+    ) -> EnginePerfSettings {
+        EnginePerfSettings {
             instruction_budget: self.effective_instruction_budget(instruction_budget),
             memory: self.effective_memory_budget(),
+            witness_mode,
         }
     }
 }
 
 #[derive(Debug, Clone, Copy)]
-struct PerfLimits {
+struct EnginePerfSettings {
     instruction_budget: u64,
     memory: Option<crate::EngineMemoryBudget>,
+    witness_mode: FullWitnessMode,
 }
 
-impl PerfLimits {
+impl EnginePerfSettings {
     fn receipt(self) -> PerfResourceEnvelope {
         PerfResourceEnvelope {
             instruction_budget: Some(self.instruction_budget),
@@ -370,6 +377,8 @@ pub struct TierControlIterationEvent {
     pub duration_ns: u64,
     pub counters: TierExecutionCounters,
     pub execution_artifact_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deterministic_witness: Option<DeterministicEventWitness>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -427,6 +436,8 @@ pub enum TierControlDecision {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TierControlEnvironment {
     pub host: DifferentialHostFacts,
+    #[serde(default)]
+    pub witness_mode: FullWitnessMode,
     /// Hash of the exact executable containing both treatment and control.
     /// Missing only when the platform cannot resolve or read its current
     /// executable; absence is retained rather than replaced by a claim.
@@ -575,6 +586,10 @@ pub struct PerfCaseResult {
     pub resource_envelope: Option<PerfResourceEnvelope>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effective_engine_limits: Option<PerfResourceEnvelope>,
+    /// Full ordered event digest, checked across all successful invocations.
+    /// Absent on failed runs and in reports predating this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_witness: Option<DeterministicEventWitness>,
     /// Correctness-arm precondition: Node, Bun, and FrankenEngine produced
     /// the same canonical structured value for this source.
     pub behavior_equivalent: bool,
@@ -605,6 +620,8 @@ pub struct PerfCaseResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PerfEnvironmentManifest {
     pub host: DifferentialHostFacts,
+    #[serde(default)]
+    pub witness_mode: FullWitnessMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_memory_kb: Option<u64>,
     /// 1-minute load average at run start, millionths (12_340_000 == 12.34).
@@ -1168,6 +1185,7 @@ pub fn capture_perf_environment(
     };
     PerfEnvironmentManifest {
         host: capture_host_facts(),
+        witness_mode: FullWitnessMode::Canonical,
         total_memory_kb: read_total_memory_kb(),
         load_avg_1m_millionths: read_load_avg_1m_millionths(),
         cpu_governor: read_cpu_governor(),
@@ -1426,19 +1444,21 @@ fn run_external_perf_case(
 fn run_engine_perf_case(source: &str, config: &PerfArmConfig) -> PerfBackendCaseResult {
     run_engine_perf_case_with_limits(
         source,
-        PerfLimits {
+        EnginePerfSettings {
             instruction_budget: config.engine_instruction_budget,
             memory: None,
+            witness_mode: FullWitnessMode::Canonical,
         },
         config,
     )
+    .0
 }
 
 fn run_engine_perf_case_with_limits(
     source: &str,
-    limits: PerfLimits,
+    limits: EnginePerfSettings,
     config: &PerfArmConfig,
-) -> PerfBackendCaseResult {
+) -> (PerfBackendCaseResult, Option<DeterministicEventWitness>) {
     let preparation_started = Instant::now();
     let prepared = HybridRouter::prepare_eval(source);
     let preparation_ns =
@@ -1446,22 +1466,25 @@ fn run_engine_perf_case_with_limits(
     let prepared = match prepared {
         Ok(prepared) => prepared,
         Err(error) => {
-            return PerfBackendCaseResult {
-                backend: DifferentialBackend::FrankenEngine,
-                status: PerfMeasurementStatus::Failed,
-                resolved_program: None,
-                version: Some(env!("CARGO_PKG_VERSION").to_string()),
-                preparation_ns: Some(preparation_ns),
-                engine_kind: None,
-                route_reason: None,
-                warmup_ns: Vec::new(),
-                measured_ns: Vec::new(),
-                warmup_observation_sha256: Vec::new(),
-                measured_observation_sha256: Vec::new(),
-                observations_complete: false,
-                stats: None,
-                diagnostics: vec![format!("engine preparation failed: {error}")],
-            };
+            return (
+                PerfBackendCaseResult {
+                    backend: DifferentialBackend::FrankenEngine,
+                    status: PerfMeasurementStatus::Failed,
+                    resolved_program: None,
+                    version: Some(env!("CARGO_PKG_VERSION").to_string()),
+                    preparation_ns: Some(preparation_ns),
+                    engine_kind: None,
+                    route_reason: None,
+                    warmup_ns: Vec::new(),
+                    measured_ns: Vec::new(),
+                    warmup_observation_sha256: Vec::new(),
+                    measured_observation_sha256: Vec::new(),
+                    observations_complete: false,
+                    stats: None,
+                    diagnostics: vec![format!("engine preparation failed: {error}")],
+                },
+                None,
+            );
         }
     };
     let mut warmup_ns = Vec::with_capacity(config.warmup_iterations as usize);
@@ -1471,6 +1494,7 @@ fn run_engine_perf_case_with_limits(
     let mut observations_complete = true;
     let mut engine_kind = None;
     let mut route_reason = None;
+    let mut engine_witness = None;
     let mut diagnostics = Vec::new();
     let mut failed = false;
 
@@ -1481,16 +1505,28 @@ fn run_engine_perf_case_with_limits(
             config.warmup_iterations
         };
         for _ in 0..count {
-            let mut router = HybridRouter::default();
+            let mut router = HybridRouter::default().with_witness_mode(limits.witness_mode);
             let started = Instant::now();
-            let outcome = router.eval_prepared_with_budgets(
+            let outcome = router.eval_prepared_with_witness(
                 &prepared,
                 Some(limits.instruction_budget),
                 limits.memory,
             );
             let elapsed = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
             match outcome {
-                Ok(outcome) => {
+                Ok(evaluation) => {
+                    if evaluation.witness_mode != limits.witness_mode
+                        || engine_witness
+                            .is_some_and(|previous| previous != evaluation.deterministic_witness)
+                    {
+                        diagnostics.push(
+                            "prepared engine witness changed between invocations".to_string(),
+                        );
+                        failed = true;
+                        break;
+                    }
+                    engine_witness = Some(evaluation.deterministic_witness);
+                    let outcome = evaluation.outcome;
                     if engine_kind.is_some_and(|kind| kind != outcome.engine)
                         || route_reason.is_some_and(|reason| reason != outcome.route_reason)
                     {
@@ -1527,42 +1563,48 @@ fn run_engine_perf_case_with_limits(
     }
 
     if failed {
-        return PerfBackendCaseResult {
+        return (
+            PerfBackendCaseResult {
+                backend: DifferentialBackend::FrankenEngine,
+                status: PerfMeasurementStatus::Failed,
+                resolved_program: None,
+                version: Some(env!("CARGO_PKG_VERSION").to_string()),
+                preparation_ns: Some(preparation_ns),
+                engine_kind,
+                route_reason,
+                warmup_ns: Vec::new(),
+                measured_ns: Vec::new(),
+                warmup_observation_sha256: Vec::new(),
+                measured_observation_sha256: Vec::new(),
+                observations_complete: false,
+                stats: None,
+                diagnostics,
+            },
+            None,
+        );
+    }
+    observations_complete &=
+        !warmup_observation_sha256.is_empty() || !measured_observation_sha256.is_empty();
+    let stats = compute_sample_stats(&measured_ns);
+    (
+        PerfBackendCaseResult {
             backend: DifferentialBackend::FrankenEngine,
-            status: PerfMeasurementStatus::Failed,
+            status: PerfMeasurementStatus::Measured,
             resolved_program: None,
             version: Some(env!("CARGO_PKG_VERSION").to_string()),
             preparation_ns: Some(preparation_ns),
             engine_kind,
             route_reason,
-            warmup_ns: Vec::new(),
-            measured_ns: Vec::new(),
-            warmup_observation_sha256: Vec::new(),
-            measured_observation_sha256: Vec::new(),
-            observations_complete: false,
-            stats: None,
+            warmup_ns,
+            measured_ns,
+            warmup_observation_sha256,
+            measured_observation_sha256,
+            observations_complete,
+            stats,
             diagnostics,
-        };
-    }
-    observations_complete &=
-        !warmup_observation_sha256.is_empty() || !measured_observation_sha256.is_empty();
-    let stats = compute_sample_stats(&measured_ns);
-    PerfBackendCaseResult {
-        backend: DifferentialBackend::FrankenEngine,
-        status: PerfMeasurementStatus::Measured,
-        resolved_program: None,
-        version: Some(env!("CARGO_PKG_VERSION").to_string()),
-        preparation_ns: Some(preparation_ns),
-        engine_kind,
-        route_reason,
-        warmup_ns,
-        measured_ns,
-        warmup_observation_sha256,
-        measured_observation_sha256,
-        observations_complete,
-        stats,
-        diagnostics,
-    }
+        },
+        engine_witness,
+    )
 }
 
 fn engine_observation_sha256(outcome: &crate::EvalOutcome) -> (String, bool) {
@@ -1659,7 +1701,7 @@ fn measured_lifecycle_equivalence(
 fn check_behavior_equivalence(
     case: &PerfCorpusCase,
     config: &PerfArmConfig,
-    limits: PerfLimits,
+    limits: EnginePerfSettings,
 ) -> (bool, String) {
     let mut input = DifferentialOracleInput::new(case.case_id.clone(), case.source.clone())
         .with_timeout_ms(config.case_timeout_ms.max(1))
@@ -1671,7 +1713,9 @@ fn check_behavior_equivalence(
         ]);
     input.node = config.node.clone();
     input.bun = config.bun.clone();
-    let report = review_differential_oracle_with_memory(&input, limits.memory).into_report();
+    let report =
+        review_differential_oracle_with_settings(&input, limits.memory, limits.witness_mode)
+            .into_report();
     let comparison = report
         .canonicalization
         .comparisons
@@ -1821,13 +1865,13 @@ fn empty_tier_control_arm(arm: TierControlArm) -> TierControlArmResult {
 
 fn execute_tier_control_arm(
     prepared: &crate::PreparedHybridEval,
-    limits: PerfLimits,
+    limits: EnginePerfSettings,
     policy: PreparedTierDispatchPolicy,
 ) -> (
     u64,
     crate::EvalResult<crate::PreparedTierDispatchObservation>,
 ) {
-    let mut router = HybridRouter::default();
+    let mut router = HybridRouter::default().with_witness_mode(limits.witness_mode);
     let started = Instant::now();
     let outcome = router.eval_prepared_with_budgets_and_dispatch_policy(
         prepared,
@@ -1948,8 +1992,9 @@ fn tier_control_vectors_complete(
 fn run_tier_control_case(
     case: &PerfCorpusCase,
     config: &TierControlConfig,
+    witness_mode: FullWitnessMode,
 ) -> (TierControlCaseResult, Vec<TierControlIterationEvent>) {
-    let limits = case.limits(config.engine_instruction_budget);
+    let limits = case.settings(config.engine_instruction_budget, witness_mode);
     let preparation_started = Instant::now();
     let prepared = HybridRouter::prepare_eval(case.source.as_str());
     let preparation_ns =
@@ -2034,6 +2079,14 @@ fn run_tier_control_case(
                     }
                 };
 
+            if production_observation.deterministic_witness
+                != control_observation.deterministic_witness
+            {
+                equivalent = false;
+                equivalence_details.push(format!(
+                    "pair {phase:?}/{index} deterministic witnesses differ"
+                ));
+            }
             let production_artifact_sha256 =
                 production_observation.tier_neutral_execution_artifact_sha256;
             let control_artifact_sha256 =
@@ -2105,6 +2158,7 @@ fn run_tier_control_case(
                 duration_ns: production_ns,
                 counters: production_counters,
                 execution_artifact_sha256: production_artifact_sha256.clone(),
+                deterministic_witness: Some(production_observation.deterministic_witness),
             };
             let control_event = TierControlIterationEvent {
                 event: "tier-control.iteration".to_string(),
@@ -2117,6 +2171,7 @@ fn run_tier_control_case(
                 duration_ns: control_ns,
                 counters: control_counters,
                 execution_artifact_sha256: control_artifact_sha256.clone(),
+                deterministic_witness: Some(control_observation.deterministic_witness),
             };
             if production_first {
                 events.extend([production_event, control_event]);
@@ -2379,6 +2434,16 @@ pub fn run_tier_control_perf(
     corpus: &[PerfCorpusCase],
     config: &TierControlConfig,
 ) -> (TierControlPerfReport, Vec<TierControlIterationEvent>) {
+    run_tier_control_perf_with_witness(corpus, config, FullWitnessMode::Canonical)
+}
+
+/// Run both dispatch paths under the same full recording policy. Only the
+/// canonical policy can satisfy the original Tier-I keep/kill protocol.
+pub fn run_tier_control_perf_with_witness(
+    corpus: &[PerfCorpusCase],
+    config: &TierControlConfig,
+    witness_mode: FullWitnessMode,
+) -> (TierControlPerfReport, Vec<TierControlIterationEvent>) {
     let generated_unix_ns = current_unix_ns();
     let required_case_identities = required_tier_control_case_identities();
     let selected_case_identities = tier_control_case_identities(corpus);
@@ -2391,12 +2456,14 @@ pub fn run_tier_control_perf(
         .map(|identity| identity.case_id.clone())
         .collect::<Vec<_>>();
     let decision_corpus_complete = selected_case_identities == required_case_identities;
-    let decision_policy_complete = tier_control_decision_policy_complete(config);
+    let decision_policy_complete =
+        witness_mode == FullWitnessMode::Canonical && tier_control_decision_policy_complete(config);
     let decision_build_complete = tier_control_decision_build_complete();
     let decision_scope_complete =
         decision_corpus_complete && decision_policy_complete && decision_build_complete;
     let environment = TierControlEnvironment {
         host: capture_host_facts(),
+        witness_mode,
         executable_sha256: current_executable_sha256(),
         cpu_affinity: linux_process_status_field("Cpus_allowed_list:"),
         numa_memory_affinity: linux_process_status_field("Mems_allowed_list:"),
@@ -2429,7 +2496,7 @@ pub fn run_tier_control_perf(
     let mut cases = Vec::with_capacity(corpus.len());
     let mut events = Vec::new();
     for case in corpus {
-        let (result, mut case_events) = run_tier_control_case(case, config);
+        let (result, mut case_events) = run_tier_control_case(case, config, witness_mode);
         cases.push(result);
         events.append(&mut case_events);
     }
@@ -2552,16 +2619,28 @@ pub fn run_differential_perf(
     corpus: &[PerfCorpusCase],
     config: &PerfArmConfig,
 ) -> (DifferentialPerfReport, Vec<PerfIterationEvent>) {
-    let environment = capture_perf_environment(config, corpus);
+    run_differential_perf_with_witness(corpus, config, FullWitnessMode::Canonical)
+}
+
+/// Apply one full witness policy to the correctness check and every
+/// warm-up and timed engine invocation. The external runtimes are unchanged.
+pub fn run_differential_perf_with_witness(
+    corpus: &[PerfCorpusCase],
+    config: &PerfArmConfig,
+    witness_mode: FullWitnessMode,
+) -> (DifferentialPerfReport, Vec<PerfIterationEvent>) {
+    let mut environment = capture_perf_environment(config, corpus);
+    environment.witness_mode = witness_mode;
     let fairness = evaluate_fairness(&environment, config);
 
     let mut events = Vec::new();
     let mut case_results = Vec::new();
     for case in corpus {
-        let limits = case.limits(config.engine_instruction_budget);
+        let limits = case.settings(config.engine_instruction_budget, witness_mode);
         let (behavior_equivalent, equivalence_detail) =
             check_behavior_equivalence(case, config, limits);
-        let engine = run_engine_perf_case_with_limits(case.source.as_str(), limits, config);
+        let (engine, engine_witness) =
+            run_engine_perf_case_with_limits(case.source.as_str(), limits, config);
         let node = run_external_perf_case(&config.node, case.source.as_str(), config);
         let bun = run_external_perf_case(&config.bun, case.source.as_str(), config);
         let (measured_lifecycle_equivalent, measured_lifecycle_detail) =
@@ -2629,6 +2708,7 @@ pub fn run_differential_perf(
             source_sha256: sha256_hex(case.source.as_bytes()),
             resource_envelope: case.resource_envelope,
             effective_engine_limits: Some(limits.receipt()),
+            engine_witness,
             behavior_equivalent,
             equivalence_detail,
             measured_lifecycle_equivalent,
@@ -2759,6 +2839,7 @@ mod tests {
             source_sha256: sha256_hex(case_id.as_bytes()),
             resource_envelope: None,
             effective_engine_limits: None,
+            engine_witness: None,
             behavior_equivalent: true,
             equivalence_detail: "test".to_string(),
             measured_lifecycle_equivalent: true,
@@ -3255,7 +3336,12 @@ mod tests {
         let generous = base.clone().with_resource_envelope(allowed);
         assert_eq!(generous.effective_instruction_budget(5), 5);
         assert_eq!(generous.effective_instruction_budget(500_000), 300_000);
-        let baseline = run_engine_perf_case_with_limits(source, generous.limits(500_000), &config);
+        let (baseline, witness) = run_engine_perf_case_with_limits(
+            source,
+            generous.settings(500_000, FullWitnessMode::Canonical),
+            &config,
+        );
+        assert!(witness.is_some());
         assert_eq!(
             baseline.status,
             PerfMeasurementStatus::Measured,
@@ -3294,7 +3380,7 @@ mod tests {
             ),
         ] {
             let case = base.clone().with_resource_envelope(envelope);
-            let limits = case.limits(global);
+            let limits = case.settings(global, FullWitnessMode::Canonical);
             let production =
                 execute_tier_control_arm(&prepared, limits, PreparedTierDispatchPolicy::Production)
                     .1
@@ -3310,7 +3396,8 @@ mod tests {
                 .expect_err("the correctness arm should also refuse");
             assert_eq!(production, direct);
 
-            let result = run_engine_perf_case_with_limits(source, limits, &config);
+            let (result, witness) = run_engine_perf_case_with_limits(source, limits, &config);
+            assert_eq!(witness, None);
             assert_eq!(result.status, PerfMeasurementStatus::Failed);
             assert!(result.warmup_ns.is_empty() && result.measured_ns.is_empty());
             assert!(result.stats.is_none());
@@ -3320,6 +3407,7 @@ mod tests {
                     engine_instruction_budget: global,
                     ..control.clone()
                 },
+                FullWitnessMode::Canonical,
             );
             assert!(events.is_empty());
             assert_eq!(pair.production.status, PerfMeasurementStatus::Failed);
@@ -3328,7 +3416,7 @@ mod tests {
             assert_eq!(pair.resource_envelope, Some(envelope));
             assert_eq!(pair.effective_engine_limits, Some(limits.receipt()));
         }
-        let (pair, events) = run_tier_control_case(&generous, &control);
+        let (pair, events) = run_tier_control_case(&generous, &control, FullWitnessMode::Canonical);
         assert!(pair.equivalent, "{:?}", pair.equivalence_detail);
         assert_eq!(pair.production.status, PerfMeasurementStatus::Measured);
         assert_eq!(pair.control.status, PerfMeasurementStatus::Measured);
@@ -3659,6 +3747,60 @@ mod tests {
     }
 
     #[test]
+    fn prepared_full_witness_matches_measured_and_paired_runs() {
+        let case = PerfCorpusCase::new(
+            "dispatch",
+            "const item = { n: 9 }; let s = 0; for (let i=0; i<4097; ++i) s += item.n; console.log(s);",
+        );
+        let config = PerfArmConfig {
+            warmup_iterations: 1,
+            measured_iterations: 2,
+            ..Default::default()
+        };
+        let tier = TierControlConfig {
+            warmup_iterations: 1,
+            measured_iterations: 2,
+            ..Default::default()
+        };
+        let mut results = Vec::new();
+        for mode in [FullWitnessMode::Canonical, FullWitnessMode::ComposableV1] {
+            let settings = case.settings(config.engine_instruction_budget, mode);
+            let (measured, witness) =
+                run_engine_perf_case_with_limits(&case.source, settings, &config);
+            assert_eq!(
+                measured.status,
+                PerfMeasurementStatus::Measured,
+                "{measured:?}"
+            );
+            assert_eq!(
+                (measured.warmup_ns.len(), measured.measured_ns.len()),
+                (1, 2)
+            );
+            let witness = witness.unwrap();
+            assert!(witness.event_count >= 4097);
+            let (result, events) = run_tier_control_case(&case, &tier, mode);
+            assert!(result.equivalent, "{}", result.equivalence_detail);
+            assert_eq!(events.len(), 6);
+            for pair in events.chunks_exact(2) {
+                assert_ne!(pair[0].arm, pair[1].arm);
+                assert_eq!(pair[0].deterministic_witness, Some(witness));
+                assert_eq!(pair[1].deterministic_witness, Some(witness));
+                assert_eq!(
+                    pair[0].execution_artifact_sha256,
+                    pair[1].execution_artifact_sha256
+                );
+            }
+            results.push((witness, events[0].execution_artifact_sha256.clone()));
+        }
+        let [(first, first_artifact), (second, second_artifact)] = results.as_slice() else {
+            panic!("expected both full witness modes");
+        };
+        assert_eq!(first.event_count, second.event_count);
+        assert_ne!(first.digest, second.digest);
+        assert_ne!(first_artifact, second_artifact);
+    }
+
+    #[test]
     fn tier_control_scalar_case_is_exact_and_counter_bound() {
         let corpus = vec![PerfCorpusCase::new(
             "scalar-add",
@@ -3819,6 +3961,7 @@ mod tests {
 
     fn test_environment() -> PerfEnvironmentManifest {
         PerfEnvironmentManifest {
+            witness_mode: FullWitnessMode::Canonical,
             host: DifferentialHostFacts {
                 os: "linux".to_string(),
                 arch: "x86_64".to_string(),

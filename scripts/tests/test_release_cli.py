@@ -488,6 +488,53 @@ input.on("close", () => console.log(events.join(",")));
                     error="invalid frankenctl run report")
         self.assertFalse((self.cwd / "missing/benchmark_summary.json").exists())
 
+    def test_prepared_full_witness_matches_all_engine_arms(self):
+        source = ("const item = { n: 7 }; let sum = 0;\n"
+                  "for (let i = 0; i < 8195; i++) sum += item.n;\nconsole.log(sum);\n")
+        self.write("invoice.js", source)
+        self.write("corpus.json", {"cases": [
+            {"benchmark_id": "invoice", "program_path": "invoice.js"}
+        ]})
+        command = ("differential-oracle", "perf", "--manifest", "corpus.json",
+                   "--warmup", "1", "--samples", "3", "--out", "summary.json")
+        witnesses = []
+        artifacts = []
+        for mode in ("canonical", "composable-v1"):
+            flags = () if mode == "canonical" else ("--witness-mode", mode)
+            summary = json.loads(self.invoke(*command, *flags))
+            self.assertEqual(summary["witness_mode"], mode)
+            measured = self.read("summary.json")
+            self.assertEqual(measured["environment"]["witness_mode"], mode)
+            case, = measured["cases"]
+            self.assertTrue(case["behavior_equivalent"], case["equivalence_detail"])
+            self.assertTrue(case["measured_lifecycle_equivalent"], case["measured_lifecycle_detail"])
+            for lane in ("engine", "node", "bun"):
+                self.assertEqual(len(case[lane]["measured_ns"]), 3)
+            witness = case["engine_witness"]
+            self.assertGreaterEqual(witness["event_count"], 8195)
+            witnesses.append(witness)
+            control = json.loads(self.invoke(*command, *flags, "--tier-control", "--events", "pairs.jsonl"))
+            self.assertEqual(control, self.read("summary.json"))
+            self.assertEqual(control["environment"]["witness_mode"], mode)
+            self.assertFalse(control["environment"]["decision_scope_complete"])
+            self.assertTrue(control["cases"][0]["equivalent"], control["cases"][0]["equivalence_detail"])
+            events = [json.loads(row) for row in (self.cwd / "pairs.jsonl").read_text().splitlines()]
+            self.assertEqual(len(events), 8)
+            for a, b in zip(events[::2], events[1::2]):
+                self.assertNotEqual(a["arm"], b["arm"])
+                self.assertEqual(a["deterministic_witness"], witness)
+                self.assertEqual(b["deterministic_witness"], witness)
+                self.assertEqual(a["execution_artifact_sha256"], b["execution_artifact_sha256"])
+            artifacts.append(events[0]["execution_artifact_sha256"])
+        self.assertEqual(witnesses[0]["event_count"], witnesses[1]["event_count"])
+        self.assertNotEqual(witnesses[0]["digest"], witnesses[1]["digest"])
+        self.assertNotEqual(*artifacts)
+        for reduced in ("boundary-only", "diagnostic-tuple", "unknown"):
+            self.invoke(*command, "--witness-mode", reduced, status=2,
+                        error="expected canonical or composable-v1")
+        self.invoke(*command, "--witness-mode", "canonical", "--witness-mode", "composable-v1",
+                    status=2, error="duplicate --witness-mode")
+
     def test_manifest_limits_bind_correctness_measurement_and_tier_control(self):
         source = ("var rows=[]; for (var i=0;i<100;i++){rows.push({v:i});}\n"
                   "console.log(rows.length);\n")

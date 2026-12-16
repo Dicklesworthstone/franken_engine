@@ -41,6 +41,7 @@ use frankenengine_core::parser::{
     ParserOptions as CoreParserOptions,
 };
 
+use crate::deterministic_replay::FullWitnessMode;
 use crate::{EngineMemoryBudget, EvalErrorCode, HybridRouter};
 
 pub const DIFFERENTIAL_ORACLE_SCHEMA_VERSION: &str = "franken-engine.differential-oracle.v1";
@@ -1003,20 +1004,22 @@ impl DifferentialOracleExecution {
 /// Execute the oracle and retain opaque candidates for a separate explicit
 /// waiver-approval step.
 pub fn review_differential_oracle(input: &DifferentialOracleInput) -> DifferentialOracleExecution {
-    review_differential_oracle_with_memory(
+    review_differential_oracle_with_settings(
         input,
         input
             .engine_memory_budget
             .map(engine_memory_budget_from_heap_objects),
+        FullWitnessMode::Canonical,
     )
 }
 
 /// The perf runner has a two-dimensional object and byte envelope. Pass the
 /// resolved limits through the same correctness arm without deriving a
 /// different byte limit from the object count.
-pub(crate) fn review_differential_oracle_with_memory(
+pub(crate) fn review_differential_oracle_with_settings(
     input: &DifferentialOracleInput,
     memory: Option<EngineMemoryBudget>,
+    witness_mode: FullWitnessMode,
 ) -> DifferentialOracleExecution {
     let timeout = Duration::from_millis(input.timeout_ms.max(1));
     // Emit lanes in canonical order regardless of the order the caller requested
@@ -1042,6 +1045,7 @@ pub(crate) fn review_differential_oracle_with_memory(
             input.source.as_str(),
             input.engine_instruction_budget,
             memory,
+            witness_mode,
         ));
     }
     if input.backend_selected(DifferentialBackend::FrankenCore) {
@@ -1310,11 +1314,18 @@ fn run_franken_engine_backend(
     source: &str,
     instruction_budget: Option<u64>,
     memory_budget_override: Option<EngineMemoryBudget>,
+    witness_mode: FullWitnessMode,
 ) -> BackendExecution {
     let started = Instant::now();
-    let mut router = HybridRouter::default();
+    let mut router = HybridRouter::default().with_witness_mode(witness_mode);
     let evaluated = router.eval_with_budgets(source, instruction_budget, memory_budget_override);
     let mut budget_diagnostics: Vec<String> = Vec::new();
+    if witness_mode != FullWitnessMode::Canonical {
+        budget_diagnostics.push(format!(
+            "witness_mode={}",
+            crate::deterministic_replay::WitnessMode::from(witness_mode)
+        ));
+    }
     if let Some(budget) = instruction_budget {
         budget_diagnostics.push(format!("instruction_budget_override={budget}"));
     }
@@ -3770,7 +3781,8 @@ mod tests {
     fn bd_5ilh1_legacy_report_without_completion_label_mode_remains_readable() {
         // A serialized observation predating the field deserializes with None
         // and the receipt-level legacy path is unchanged.
-        let receipt = run_franken_engine_backend("1 + 1;", None, None).receipt;
+        let receipt =
+            run_franken_engine_backend("1 + 1;", None, None, FullWitnessMode::Canonical).receipt;
         assert_eq!(receipt.completion_label, Some(CoreIfcLabel::Public));
         let mut wire = serde_json::to_value(receipt).expect("receipt should serialize");
         wire.as_object_mut()
@@ -3788,8 +3800,13 @@ mod tests {
         // `node -e` / `bun -e` subprocess backends — rather than its `undefined`
         // completion value, otherwise the cross-runtime structured-value
         // comparison can never reach consensus and no case enters the denominator.
-        let engine =
-            run_franken_engine_backend("console.log(1 + 1);", Some(2_000_000_000), None).receipt;
+        let engine = run_franken_engine_backend(
+            "console.log(1 + 1);",
+            Some(2_000_000_000),
+            None,
+            FullWitnessMode::Canonical,
+        )
+        .receipt;
         assert_eq!(engine.status, DifferentialBackendStatus::Completed);
         assert_eq!(engine.stdout, "2\n");
         assert_eq!(engine.stdout_sha256, sha256_hex(b"2\n"));
@@ -3851,7 +3868,13 @@ mod tests {
 
     #[test]
     fn franken_engine_backend_reports_exact_units_for_lone_surrogate_value() {
-        let receipt = run_franken_engine_backend("\"a\u{1F600}b\".charAt(1);", None, None).receipt;
+        let receipt = run_franken_engine_backend(
+            "\"a\u{1F600}b\".charAt(1);",
+            None,
+            None,
+            FullWitnessMode::Canonical,
+        )
+        .receipt;
         assert_eq!(receipt.status, DifferentialBackendStatus::Completed);
         assert_eq!(receipt.value.as_deref(), Some("\u{FFFD}"));
         assert_eq!(receipt.value_wtf16, Some(vec![0xD83D]));
@@ -4009,7 +4032,13 @@ mod tests {
              while(i<110000){ keep.push({a:i,b:i+1}); n=n+1; i=i+1; } \
              console.log(n);";
 
-        let without = run_franken_engine_backend(OBJECT_LOOP, Some(2_000_000_000), None).receipt;
+        let without = run_franken_engine_backend(
+            OBJECT_LOOP,
+            Some(2_000_000_000),
+            None,
+            FullWitnessMode::Canonical,
+        )
+        .receipt;
         assert_eq!(without.status, DifferentialBackendStatus::Failed);
         assert!(
             without.stderr.to_lowercase().contains("memory budget"),
@@ -4021,6 +4050,7 @@ mod tests {
             OBJECT_LOOP,
             Some(2_000_000_000),
             Some(engine_memory_budget_from_heap_objects(1_000_000)),
+            FullWitnessMode::Canonical,
         )
         .receipt;
         assert_eq!(with.status, DifferentialBackendStatus::Completed);

@@ -985,11 +985,16 @@ fn invariant_field(
                 return None;
             }
             let smi = *obj.properties.packed_smi_slice()?.get(index as usize)?;
-            // IndexRead caches evidence only. The scalar path deliberately
-            // leaves it empty in boundary mode. The receiver and key were
-            // proved invariant above and we read the current own element.
-            if mode == WitnessMode::BoundaryOnly && matches!(cache, IpIcSlot::Empty) {
-                return Some(smi);
+            // The first scalar miss verifies the shape but can leave the
+            // evidence slot empty. We already verified the invariant pair
+            // and its current own element, so encode that exact read here.
+            if matches!(cache, IpIcSlot::Empty) {
+                if mode == WitnessMode::BoundaryOnly {
+                    return Some(smi);
+                }
+                return PropertyWitnessWords::for_own_index_mode(mode, index, *oid)
+                    .append_mix_words_into(mode, words, len)
+                    .then_some(smi);
             }
             let IpIcSlot::IndexRead {
                 last_obj_id,
@@ -1384,8 +1389,7 @@ fn attempt_globals(
                     return AttemptOutcome::Ineligible;
                 };
                 if matches!(cache, IpIcSlot::Empty)
-                    && !(limits.witness_mode == WitnessMode::BoundaryOnly
-                        && op.opcode == Op::GetProperty
+                    && !(op.opcode == Op::GetProperty
                         && super::numeric_array_index(&registers[usize::from(op.rhs)]).is_some())
                 {
                     return AttemptOutcome::Defer;

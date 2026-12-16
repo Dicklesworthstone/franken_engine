@@ -14921,6 +14921,26 @@ mod tests {
             };
             let initial_receivers = receivers(&fast);
             if names != 0 {
+                // An absent index witness can be encoded from the live pair.
+                // A populated slot for a different pair must still miss.
+                for (offset, op) in ops.iter().enumerate() {
+                    if op.opcode != Op::GetProperty {
+                        continue;
+                    }
+                    let mut stale = cache.clone();
+                    if let super::IpIcSlot::IndexRead { last_index, .. } =
+                        &mut stale.slots[lo + offset]
+                    {
+                        *last_index ^= 1;
+                        assert!(matches!(
+                            attempt(&mut fast, None, &stale),
+                            shape_loop::AttemptOutcome::Ineligible
+                        ));
+                        assert_eq!(fast.registers.value, initial);
+                        assert_eq!(globals(&fast), initial_globals);
+                        assert_eq!(fast.nondeterminism_trace.deterministic_witness, witness);
+                    }
+                }
                 let store_ip = lo + ops.iter().position(|op| op.opcode == Op::PutName).unwrap();
                 for ip in [header, store_ip] {
                     let mut stale = cache.clone();

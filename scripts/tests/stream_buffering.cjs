@@ -244,13 +244,23 @@ function checkQueue(stream) {
       if (i % 2) r.push(value);
       else r.unshift(value);
       assert.equal(q.size(), 1);
-      assert.equal(q.first(), value);
-      assert.equal(r.read(), value);
+      const queued = q.first();
+      if (mode === 'bytes' && i % 2 === 0) {
+        assert.notEqual(queued, value);
+        assert.equal(queued.buffer, value.buffer);
+        assert.equal(queued.byteOffset, value.byteOffset);
+        assert.equal(queued.length, value.length);
+        assert.deepEqual(queued, value);
+      } else {
+        assert.equal(queued, value);
+      }
+      assert.equal(r.read(), queued);
       assert.equal(q.size(), 0);
       assert.equal(q.first(), undefined);
       assert.equal(q.chunks, backing, 'a one-chunk drain replaced its backing');
       assert.deepEqual(q.chunks, []);
       if (value !== undefined) assert(!Object.values(q).includes(value));
+      if (queued !== undefined) assert(!Object.values(q).includes(queued));
     }
     assert.equal(snapshots, 0, 'unnecessary single-chunk snapshots');
     r.destroy();

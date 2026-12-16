@@ -17,6 +17,35 @@ one.push(bytes);
 if (one.read() !== bytes || one.readableLength !== 0) throw new Error('single chunk identity');
 one.destroy();
 
+// A read across buffers copies the result. The unread tail remains a
+// shared view. Neither operation dispatches through the chunk's methods.
+const span = new stream.Readable({ read() {} });
+const head = Buffer.from('it');
+const body = Buffer.from('works');
+let called = 0;
+body.slice = body.subarray = body.copy = function () {
+  called++;
+  throw new Error('spanning read called a chunk method');
+};
+span.push(head);
+span.push(body);
+const joined = span.read(4);
+joined[0] = 90;
+joined[2] = 89;
+body[3] = 75;
+if (joined.toString() !== 'ZtYo' || head[0] !== 105 || body[0] !== 119 ||
+    span.read().toString() !== 'rKs' || called !== 0) throw new Error('spanning copy');
+
+// Unlike push, byte-mode unshift creates a fresh view of the same range.
+span.unshift(body);
+const view = span.read();
+if (view === body || view.buffer !== body.buffer || view.byteOffset !== body.byteOffset ||
+    view.length !== body.length) throw new Error('prepended view');
+view[0] = 65;
+body[1] = 66;
+if (body[0] !== 65 || view[1] !== 66 || view.toString() !== 'ABrKs') throw new Error('view alias');
+span.destroy();
+
 const decoded = new stream.Readable({ encoding: 'latin1', read() {} });
 decoded.unshift(Buffer.from([0xc2, 0xa3]));
 if (decoded.read() !== '\u00a3') throw new Error('raw prepend on decoded stream');

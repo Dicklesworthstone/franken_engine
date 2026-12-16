@@ -83,6 +83,8 @@
   const streamIsView = ArrayBuffer.isView;
   const streamBuffer = Buffer;
   const streamBufferFrom = Buffer.from;
+  const streamBufferConcat = Buffer.concat;
+  const streamBufferSubarray = Buffer.prototype.subarray;
   const streamIsBuffer = Buffer.isBuffer;
   const streamApply = Reflect.apply;
   const streamTypedPrototype = Object.getPrototypeOf(Uint8Array.prototype);
@@ -637,12 +639,16 @@
     while (n > 0) {
       const chunk = chunks[index];
       const length = chunk.length;
-      const piece = n < length ? chunk.slice(0, n) : chunk;
-      // Coerce a raw buffer prepended to a decoded stream in queue order.
-      if (hasStrings) text += piece;
-      else parts.push(piece);
+      if (hasStrings) {
+        // Coerce raw buffers prepended to a decoded stream in queue order.
+        text += n < length ? chunk.slice(0, n) : chunk;
+      } else {
+        // The byte copy is bounded by total. Pass the last buffer through
+        // intact, without calling its public slice or allocating a prefix.
+        parts.push(chunk);
+      }
       if (n < length) {
-        chunks[index] = chunk.slice(n);
+        chunks[index] = hasStrings ? chunk.slice(n) : streamApply(streamBufferSubarray, chunk, [n]);
         break;
       }
       n -= length;
@@ -653,7 +659,7 @@
       this.length--;
     }
     if (this.length === 0) this.clear();
-    return hasStrings ? text : Buffer.concat(parts, total);
+    return hasStrings ? text : streamBufferConcat(parts, total);
   };
 
   // ---- Readable ----
@@ -768,7 +774,11 @@
           }
         }
       } else if (streamIsView(chunk)) {
-        if (!streamIsBuffer(chunk)) chunk = toBuffer(chunk);
+        if (addToFront) {
+          // A prepend takes its own view, even when given a Buffer.
+          chunk = streamApply(streamBufferFrom, streamBuffer,
+            [chunk.buffer, chunk.byteOffset, chunk.byteLength]);
+        } else if (!streamIsBuffer(chunk)) chunk = toBuffer(chunk);
         encoding = '';
       } else if (chunk != null) {
         error = errors.invalidChunk(chunk);
@@ -958,7 +968,7 @@
       return buffer.shift();
     }
     const chunks = buffer.all();
-    const ret = state.decoder ? chunks.join('') : Buffer.concat(chunks, state.length);
+    const ret = state.decoder ? chunks.join('') : streamBufferConcat(chunks, state.length);
     buffer.clear();
     return ret;
   }

@@ -420,7 +420,7 @@ impl CanonicalWriter<Sha256> {
 
 impl<S: CanonicalSink> CanonicalWriter<S> {
     pub(crate) fn value(&mut self, value: &CanonicalValue) {
-        encode_into_sink(&mut self.sink, value);
+        encode_into_sink(self, value);
     }
 
     pub(crate) fn u64(&mut self, value: u64) {
@@ -592,6 +592,42 @@ mod writer_tests {
     }
 
     #[test]
+    fn nested_hash_and_drop_fit_a_small_thread_stack() {
+        std::thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn(|| {
+                let mut tree = CanonicalValue::Null;
+                let mut expected = Vec::new();
+                for _ in 0..4096 {
+                    // Each level has two continuations after its deep child.
+                    // Spell the wire format independently of either encoder.
+                    tree = CanonicalValue::Array(vec![
+                        CanonicalValue::map_from_entries([
+                            ("z", CanonicalValue::Bool(true)),
+                            ("a", tree),
+                        ]),
+                        CanonicalValue::Bool(false),
+                    ]);
+                    expected.extend_from_slice(&[TAG_ARRAY, 0, 0, 0, 2, TAG_MAP, 0, 0, 0, 2]);
+                    expected.extend_from_slice(&[0, 0, 0, 1, b'a']);
+                }
+                expected.push(TAG_NULL);
+                for _ in 0..4096 {
+                    expected.extend_from_slice(&[0, 0, 0, 1, b'z', TAG_BOOL, 1, TAG_BOOL, 0]);
+                }
+                let digest = hash_value(&tree);
+                let mut writer = CanonicalWriter::new();
+                writer.value(&tree);
+                drop_canonical_value_iteratively(tree);
+                assert_eq!(writer.finish(), expected);
+                assert_eq!(digest, ContentHash::compute(&expected));
+            })
+            .expect("spawn canonical encoder")
+            .join()
+            .expect("encode and destroy deeply nested containers");
+    }
+
+    #[test]
     fn hash_value_and_writer_value_match_encode_value_for_all_variants() {
         let nested_map = CanonicalValue::map_from_entries([
             ("alpha", CanonicalValue::U64(42)),
@@ -638,86 +674,57 @@ fn encode_into(buf: &mut Vec<u8>, value: &CanonicalValue) {
     encode_into_impl(buf, value);
 }
 
-fn encode_into_sink<S: CanonicalSink>(sink: &mut S, value: &CanonicalValue) {
-    enum EncodeWork<'a> {
-        Value(&'a CanonicalValue),
-        MapKey(&'a str),
+fn encode_into_sink<S: CanonicalSink>(writer: &mut CanonicalWriter<S>, value: &CanonicalValue) {
+    // Keep only the open containers. An operand or empty leaf needs no heap
+    // storage, and a wide module never queues a second copy of all its keys.
+    enum Children<'a> {
+        Array(std::slice::Iter<'a, CanonicalValue>),
+        Map(std::iter::Take<std::collections::btree_map::Iter<'a, String, CanonicalValue>>),
     }
 
-    let mut stack = vec![EncodeWork::Value(value)];
-    while let Some(work) = stack.pop() {
-        match work {
-            EncodeWork::MapKey(key) => {
-                let key_bytes = key.as_bytes();
-                let key_clamped = key_bytes.len().min(u32::MAX as usize);
-                sink.append(&(key_clamped as u32).to_be_bytes());
-                sink.append(&key_bytes[..key_clamped]);
+    let mut stack = Vec::new();
+    let mut current = value;
+    loop {
+        match current {
+            CanonicalValue::U64(v) => writer.u64(*v),
+            CanonicalValue::I64(v) => writer.i64(*v),
+            CanonicalValue::Bool(v) => writer.boolean(*v),
+            CanonicalValue::Bytes(v) => writer.bytes(v),
+            CanonicalValue::String(v) => writer.string(v),
+            CanonicalValue::Null => writer.null(),
+            CanonicalValue::Float(v) => {
+                writer.sink.append_byte(TAG_F64);
+                writer.sink.append(&v.to_bits().to_be_bytes());
             }
-            EncodeWork::Value(current) => match current {
-                CanonicalValue::U64(v) => {
-                    sink.append_byte(TAG_U64);
-                    sink.append(&v.to_be_bytes());
+            CanonicalValue::Array(items) => {
+                let count = writer.array_header(items.len());
+                if count != 0 {
+                    stack.push(Children::Array(items[..count].iter()));
                 }
-                CanonicalValue::I64(v) => {
-                    sink.append_byte(TAG_I64);
-                    sink.append(&v.to_be_bytes());
+            }
+            CanonicalValue::Map(entries) => {
+                let count = writer.map_header(entries.len());
+                if count != 0 {
+                    stack.push(Children::Map(entries.iter().take(count)));
                 }
-                CanonicalValue::Bool(v) => {
-                    sink.append(&[TAG_BOOL, u8::from(*v)]);
-                }
-                CanonicalValue::Bytes(v) => {
-                    sink.append_byte(TAG_BYTES);
-                    // Clamp length to u32::MAX and only write that many bytes so
-                    // the encoded length prefix matches the data that follows,
-                    // preventing decode-cursor misalignment on roundtrip.
-                    let clamped = v.len().min(u32::MAX as usize);
-                    sink.append(&(clamped as u32).to_be_bytes());
-                    sink.append(&v[..clamped]);
-                }
-                CanonicalValue::String(v) => {
-                    sink.append_byte(TAG_STRING);
-                    let bytes = v.as_bytes();
-                    let clamped = bytes.len().min(u32::MAX as usize);
-                    sink.append(&(clamped as u32).to_be_bytes());
-                    sink.append(&bytes[..clamped]);
-                }
-                CanonicalValue::Array(items) => {
-                    sink.append_byte(TAG_ARRAY);
-                    let clamped = items.len().min(u32::MAX as usize);
-                    sink.append(&(clamped as u32).to_be_bytes());
-                    for item in items[..clamped].iter().rev() {
-                        stack.push(EncodeWork::Value(item));
-                    }
-                }
-                CanonicalValue::Map(entries) => {
-                    sink.append_byte(TAG_MAP);
-                    // BTreeMap guarantees lexicographic ordering and implements
-                    // DoubleEndedIterator, so reversing avoids a temporary Vec
-                    // allocation on every map node.
-                    let clamped = entries.len().min(u32::MAX as usize);
-                    sink.append(&(clamped as u32).to_be_bytes());
-                    if entries.len() <= clamped {
-                        for (key, val) in entries.iter().rev() {
-                            stack.push(EncodeWork::Value(val));
-                            stack.push(EncodeWork::MapKey(key.as_str()));
-                        }
-                    } else {
-                        let pairs: Vec<(&String, &CanonicalValue)> =
-                            entries.iter().take(clamped).collect();
-                        for (key, val) in pairs.into_iter().rev() {
-                            stack.push(EncodeWork::Value(val));
-                            stack.push(EncodeWork::MapKey(key.as_str()));
-                        }
-                    }
-                }
-                CanonicalValue::Null => {
-                    sink.append_byte(TAG_NULL);
-                }
-                CanonicalValue::Float(v) => {
-                    sink.append_byte(TAG_F64);
-                    sink.append(&v.to_bits().to_be_bytes());
-                }
-            },
+            }
+        }
+        loop {
+            let Some(children) = stack.last_mut() else {
+                return;
+            };
+            let next = match children {
+                Children::Array(items) => items.next(),
+                Children::Map(entries) => entries.next().map(|(key, value)| {
+                    writer.key(key);
+                    value
+                }),
+            };
+            if let Some(child) = next {
+                current = child;
+                break;
+            }
+            stack.pop();
         }
     }
 }
@@ -827,11 +834,19 @@ fn encode_into_impl(buf: &mut Vec<u8>, value: &CanonicalValue) {
 /// left-associative AST canonical representations do not overflow the Rust
 /// call stack on drop (bd-9vouw.85).
 pub(crate) fn drop_canonical_value_iteratively(value: CanonicalValue) {
-    let mut stack = vec![value];
-    while let Some(current) = stack.pop() {
+    // Drain in place. Moving all siblings into a second Vec can briefly
+    // duplicate the largest allocation just as we are trying to free it.
+    enum Children {
+        Array(std::vec::IntoIter<CanonicalValue>),
+        Map(std::collections::btree_map::IntoValues<String, CanonicalValue>),
+    }
+
+    let mut stack = Vec::new();
+    let mut current = value;
+    loop {
         match current {
-            CanonicalValue::Array(items) => stack.extend(items),
-            CanonicalValue::Map(entries) => stack.extend(entries.into_values()),
+            CanonicalValue::Array(items) => stack.push(Children::Array(items.into_iter())),
+            CanonicalValue::Map(entries) => stack.push(Children::Map(entries.into_values())),
             CanonicalValue::U64(_)
             | CanonicalValue::I64(_)
             | CanonicalValue::Bool(_)
@@ -839,6 +854,20 @@ pub(crate) fn drop_canonical_value_iteratively(value: CanonicalValue) {
             | CanonicalValue::String(_)
             | CanonicalValue::Null
             | CanonicalValue::Float(_) => {}
+        }
+        loop {
+            let Some(children) = stack.last_mut() else {
+                return;
+            };
+            let child = match children {
+                Children::Array(items) => items.next(),
+                Children::Map(entries) => entries.next(),
+            };
+            if let Some(value) = child {
+                current = value;
+                break;
+            }
+            stack.pop();
         }
     }
 }
@@ -1356,7 +1385,10 @@ mod tests {
             })
             .collect();
         let table = CanonicalValue::Array(rows);
-        assert_eq!(decode_value(&encode_value(&table)).unwrap(), table);
+        let encoded = encode_value(&table);
+        assert_eq!(decode_value(&encoded).unwrap(), table);
+        assert_eq!(hash_value(&table), ContentHash::compute(&encoded));
+        drop_canonical_value_iteratively(table);
     }
 
     #[test]

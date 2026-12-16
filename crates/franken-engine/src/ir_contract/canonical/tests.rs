@@ -436,6 +436,188 @@ fn streamed_ir1_and_ir2_match_owned_bytes_across_hash_blocks() {
 }
 
 #[test]
+fn borrowed_ir1_operands_preserve_the_owned_encoding_in_both_stages() {
+    use crate::ast::{AssignmentOperator, BinaryOperator, UnaryOperator};
+    use crate::ir_contract::{BindingKind, EffectBoundary, Ir2Op};
+    use Ir1Op::*;
+    use Ir1PropertyKey::{Dynamic, Static};
+
+    let text = JsString::from_code_units(&[0xd800, 0, 0xdc00]);
+    let mut ir1 = Ir1Module::new(ContentHash::compute(b"operand encodings"), "module");
+    ir1.ops = vec![
+        LoadBinding { binding_id: 0 },
+        StoreBinding { binding_id: 1 },
+        InitializeBinding { binding_id: 2 },
+        ResolveNameStatus {
+            name: "π".into(),
+            status_id: u32::MAX,
+        },
+        DeleteName { name: "".into() },
+        Call { arg_count: 0 },
+        CallMethod { arg_count: 1 },
+        Construct { arg_count: 2 },
+        ConstructSuper { arg_count: 3 },
+        Return,
+        ImportModule {
+            specifier: text.clone(),
+            import_attributes: Default::default(),
+        },
+        ImportModule {
+            specifier: "a\0b".into(),
+            import_attributes: serde_json::from_str(r#"{"type":"json","opaque:key":"a,b:☃"}"#)
+                .unwrap(),
+        },
+        ExportBinding {
+            name: "x".into(),
+            binding_id: 5,
+        },
+        Await,
+        Nop,
+        BinaryOp {
+            operator: BinaryOperator::Divide,
+        },
+        UnaryOp {
+            operator: UnaryOperator::Typeof,
+        },
+        Label { id: 0 },
+        Jump { label_id: 1 },
+        JumpIfFalsy { label_id: 2 },
+        JumpIfFalsyConsume { label_id: 3 },
+        JumpIfTruthy { label_id: 4 },
+        JumpIfNullish { label_id: 5 },
+        GetProperty { key: Dynamic },
+        DefineAccessor {
+            key: Static(text.clone()),
+            kind: AccessorKind::Get,
+        },
+        DefineAccessor {
+            key: Dynamic,
+            kind: AccessorKind::Set,
+        },
+        DefineMethod { key: Dynamic },
+        DeleteProperty {
+            key: Static(text.clone()),
+        },
+        NewArray { count: 7 },
+        NewObject { count: u32::MAX },
+        ArrayPush,
+        ArraySlice,
+        SpreadIntoArray,
+        SpreadIntoObject,
+        Throw,
+        LoadThis,
+        LoadNewTarget,
+        LoadSuper,
+        BeginTry {
+            catch_label: 2,
+            finally_label: None,
+        },
+        BeginTry {
+            catch_label: 3,
+            finally_label: Some(0),
+        },
+        EndTry,
+        EnterFinally,
+        EndFinally,
+        DiscardAbruptCompletion,
+        Pop,
+        Discard,
+        ForInInit,
+        ForInNext { done_label: 11 },
+        ForOfInit,
+        ForOfNext { done_label: 12 },
+        IteratorClose {
+            reason: IteratorCloseReason::Continue,
+        },
+        TemplateLiteral { quasi_count: 13 },
+        HostCall {
+            capability: "fs.read".into(),
+            arg_count: 14,
+        },
+    ];
+    for value in [
+        Ir1Literal::Integer(i64::MAX),
+        Ir1Literal::Float(0xfff8_0000_0000_0069),
+        Ir1Literal::String(text.clone()),
+        Ir1Literal::BigInt("-9223372036854775809".into()),
+        Ir1Literal::Boolean(false),
+        Ir1Literal::Null,
+        Ir1Literal::Undefined,
+    ] {
+        ir1.ops.push(LoadLiteral { value });
+    }
+    for strict in [None, Some(true), Some(false)] {
+        ir1.ops.push(AssignOp {
+            binding_id: u32::MAX,
+            operator: AssignmentOperator::AddAssign,
+            strict,
+        });
+    }
+    for strict in [false, true] {
+        ir1.ops.extend([
+            LoadName {
+                name: "a\0b".into(),
+                allow_missing: strict,
+            },
+            PutName {
+                name: "a".into(),
+                strict,
+            },
+            PutNameWithStatus {
+                name: "b".into(),
+                status_id: 9,
+                strict,
+            },
+            CreatePerIterationBinding {
+                binding_id: 7,
+                kind: BindingKind::Let,
+                preserve_state: strict,
+            },
+            SetProperty {
+                key: Static(text.clone()),
+                strict,
+            },
+            SetProperty {
+                key: Dynamic,
+                strict,
+            },
+            Yield { delegate: strict },
+            RegisterDerivedConstructor {
+                default_constructor: strict,
+            },
+        ]);
+    }
+
+    for op in &ir1.ops {
+        let mut writer = CanonicalWriter::new();
+        ir1_op(&mut writer, op);
+        assert_eq!(
+            writer.finish(),
+            encode_value(&op.canonical_value()),
+            "{op:?}"
+        );
+    }
+    let reference = encode_value(&ir1.canonical_value());
+    assert_eq!(ir1.canonical_bytes(), reference);
+    assert_eq!(ir1.content_hash(), ContentHash::compute(&reference));
+    let mut ir2 = Ir2Module::new(ir1.content_hash(), "module");
+    ir2.ops = ir1
+        .ops
+        .into_iter()
+        .map(|inner| Ir2Op {
+            inner,
+            effect: EffectBoundary::Pure,
+            required_capability: None,
+            flow: None,
+            span: None,
+        })
+        .collect();
+    let reference = encode_value(&ir2.canonical_value());
+    assert_eq!(ir2.canonical_bytes(), reference);
+    assert_eq!(ir2.content_hash(), ContentHash::compute(&reference));
+}
+
+#[test]
 fn nested_ir1_and_ir2_preserve_reference_bytes_and_hashes() {
     use crate::ifc_artifacts::Label;
     use crate::ir_contract::{

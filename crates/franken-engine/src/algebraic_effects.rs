@@ -2477,7 +2477,9 @@ mod tests {
 
         let address = held.as_ptr();
         let unique = EffectResult::from_shared(held);
-        assert_eq!(unique.downcast::<Vec<u8>>().unwrap().as_ptr(), address);
+        let extracted = unique.downcast::<Vec<u8>>().unwrap();
+        assert_eq!(extracted.as_ptr(), address);
+        assert_eq!(extracted, [0, 255, 1]);
         let mut mislabeled = EffectResult::new(1_u32);
         mislabeled.type_id = TypeId::of::<u64>();
         assert!(mislabeled.downcast_ref::<u32>().is_none());

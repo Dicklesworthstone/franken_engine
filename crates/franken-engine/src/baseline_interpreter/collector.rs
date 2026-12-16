@@ -5163,6 +5163,48 @@ mod tests {
     }
 
     #[test]
+    fn heap_compaction_plain_rows_match_owned_objects_across_a_partial_tail() {
+        let mut fast = Heap::new();
+        let mut owned = Heap::new();
+        let n = HEAP_CHUNK_SLOTS;
+        for id in 0..2 * n + 3 {
+            if id == n + 32 {
+                for heap in [&mut fast, &mut owned] {
+                    heap.sweep(|i| i.is_multiple_of(5), |_, _| {});
+                }
+            }
+            let prototype = (id != 0 && id % 3 == 1).then_some(ObjectId(0));
+            let constructor_function = (id % 3 == 1).then_some(id as u32);
+            let is_array = id % 3 == 2;
+            let shape = 1 + (id % 3) as u32;
+            fast.push_plain_empty_with_cap(
+                prototype,
+                constructor_function,
+                is_array,
+                shape,
+                id % 4,
+            );
+            owned.push(HeapObject {
+                prototype,
+                constructor_function,
+                is_array,
+                cached_dense_length: is_array.then_some(0),
+                ..HeapObject::default()
+            });
+            assert_eq!(fast.slot_shape_id(id), Some(shape));
+            assert_eq!(fast.estimated_bytes(), owned.estimated_bytes());
+            assert_eq!(fast.get(id), owned.get(id));
+        }
+        assert!(fast == owned);
+        while !fast.is_empty() {
+            assert_eq!(fast.pop(), owned.pop());
+            assert_eq!(fast.estimated_bytes(), owned.estimated_bytes());
+            assert_eq!(fast.live_len(), owned.live_len());
+        }
+        assert_eq!(fast.resident_chunks(), 0);
+    }
+
+    #[test]
     fn heap_compaction_tail_rollback_can_cross_released_chunks_and_reuse_a_suffix() {
         let mut heap = Heap::new();
         let n = HEAP_CHUNK_SLOTS;

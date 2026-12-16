@@ -9513,7 +9513,7 @@ impl HeapChunk {
             .get_mut(index % HEAP_CHUNK_SLOTS)
     }
 
-    #[inline]
+    #[inline(always)]
     fn push(&mut self, slot: HeapSlot) {
         debug_assert!(self.positions.len() < HEAP_CHUNK_SLOTS);
         self.positions.push(self.slots.len() as u16);
@@ -10865,26 +10865,36 @@ impl Heap {
         if object.has_non_public_storage_label() {
             self.storage_labels = HeapStorageLabels::PossiblyLabeled;
         }
-        self.push_slot(HeapSlot::new(object));
+        self.push_slot_with(|| HeapSlot::new(object));
     }
 
-    #[inline]
-    fn push_slot(&mut self, slot: HeapSlot) {
+    #[cold]
+    fn add_chunk(&mut self) {
+        // Small realms need only part of their first chunk. Sustained
+        // allocation reserves whole chunks to avoid moving live rows.
+        let capacity = if self.len == 0 { 64 } else { HEAP_CHUNK_SLOTS };
+        self.chunks.push(Some(HeapChunk::with_capacity(capacity)));
+    }
+
+    // Locate the destination before building the row. A plain allocation
+    // can then initialize its fields without passing an entire HeapSlot
+    // by value across a call boundary.
+    #[inline(always)]
+    fn push_slot_with(&mut self, make: impl FnOnce() -> HeapSlot) {
         if self.len.is_multiple_of(HEAP_CHUNK_SLOTS) {
-            // Small realms need only part of their first chunk. Sustained
-            // allocation reserves whole chunks to avoid moving live rows.
-            let capacity = if self.len == 0 { 64 } else { HEAP_CHUNK_SLOTS };
-            self.chunks.push(Some(HeapChunk::with_capacity(capacity)));
+            self.add_chunk();
         }
-        let total = self.measured_bytes.get_mut();
-        *total = total.saturating_add(slot.measured_bytes.get());
         // Only a full chunk is ever released, so the tail chunk is resident.
         let chunk = self
             .chunks
             .last_mut()
             .and_then(Option::as_mut)
             .expect("the allocation tail chunk is resident");
+        let slot = make();
+        let bytes = slot.measured_bytes.get();
         chunk.push(slot);
+        let total = self.measured_bytes.get_mut();
+        *total = total.saturating_add(bytes);
         self.len += 1;
         self.live += 1;
     }
@@ -10903,7 +10913,7 @@ impl Heap {
         self.push_plain_empty_with_cap(prototype, constructor_function, is_array, shape_id, 0);
     }
 
-    #[inline]
+    #[inline(never)]
     pub(super) fn push_plain_empty_with_cap(
         &mut self,
         prototype: Option<ObjectId>,
@@ -10912,23 +10922,25 @@ impl Heap {
         shape_id: u32,
         ordinary_cap: usize,
     ) {
-        let slot = HeapSlot {
-            object: HeapObject::new_plain_empty(
+        self.push_slot_with(|| {
+            let object = HeapObject::new_plain_empty(
                 ordinary_cap,
                 prototype,
                 constructor_function,
                 is_array,
-            ),
-            measured_bytes: Cell::new(MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES),
-            dirty: Cell::new(false),
-            dense_moves_plain: Cell::new(None),
-            shape_id: Cell::new(shape_id),
-        };
-        debug_assert_eq!(
-            InterpreterCore::estimate_heap_object_bytes(&slot.object),
-            MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES
-        );
-        self.push_slot(slot);
+            );
+            debug_assert_eq!(
+                InterpreterCore::estimate_heap_object_bytes(&object),
+                MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES
+            );
+            HeapSlot {
+                object,
+                measured_bytes: Cell::new(MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES),
+                dirty: Cell::new(false),
+                dense_moves_plain: Cell::new(None),
+                shape_id: Cell::new(shape_id),
+            }
+        });
     }
 
     /// Remove the last slot, returning its object if it was live.

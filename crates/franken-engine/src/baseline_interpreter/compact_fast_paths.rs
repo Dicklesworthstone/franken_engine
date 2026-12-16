@@ -13571,6 +13571,59 @@ mod tests {
     }
 
     #[test]
+    fn shape_loop_batches_string_units_points_and_lengths() {
+        for (src, answer) in [
+            ("const t='ABCDE'; let s=17; for(let i=0;i<300;++i) s+=t.charCodeAt(i%5); s;", 20117),
+            (r"const t='A\uD83D\uDE00\uD800', key='codePointAt'; let s=0;
+              for(let i=0;i<300;i++) s+=t[key](i&3); s;", 18052875),
+            (r"const t='A\uD83D\uDE00\uD800'.repeat(80); let s=0;
+              for(let i=0;i<t.length;++i) s+=t.charCodeAt(i); s;", 13404000),
+            ("const t='xy'; String.prototype.tag=42; let s=0;
+              for(let i=0;i<300;i++) s+=t.charCodeAt(i&1); s;", 36150),
+            ("const t='abc', saved=String.prototype.charCodeAt; String.prototype.charCodeAt=saved;
+              let s=0; for(let i=0;i<300;i++) s+=t.charCodeAt(i%3); s;", 29400),
+            ("const t='ab';let s=0;for(let i=0;i<300;i++)s+=t.charCodeAt(i%t.length);s;", 29250),
+        ] {
+            assert_fast_matches_tier_r(src, Value::Int(answer), 100_000);
+            assert_property_batch(src, 113, 0, 0);
+        }
+    }
+
+    #[test]
+    fn shape_loop_string_out_of_range_and_method_changes_match_tier_r() {
+        for (src, answer) in [
+            (
+                "let s=0; for(let i=0;i<300;i++) s+='abc'.charCodeAt(i%3); s;",
+                29400,
+            ),
+            (
+                "const t='x'.repeat(180); let s=0;
+              for(let i=0;i<200;i++) s+=t.charCodeAt(i); s!==s?1:0;",
+                1,
+            ),
+            (
+                "const t='x'.repeat(180); let s=0;
+              for(let i=0;i<200;i++) s+=t.codePointAt(i); s!==s?1:0;",
+                1,
+            ),
+            (
+                "const t='x'.repeat(180); let n=0;
+              for(let i=0;i<200;i++) n+=t.codePointAt(i)===undefined?1:0; n;",
+                20,
+            ),
+            (
+                "const t='abc', p=String.prototype, f=function(){return 7;};
+              let s=0; for(let i=0;i<300;i++){
+              if(i===155)p.charCodeAt=f;
+              s+=t.charCodeAt(i%3);} s;",
+                16204,
+            ),
+        ] {
+            assert_fast_matches_tier_r(src, Value::Int(answer), 100_000);
+        }
+    }
+
+    #[test]
     fn shape_loop_reduces_only_invariant_or_forwarded_reads() {
         for (src, answer, reduced, stores) in [
             (

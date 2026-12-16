@@ -6,7 +6,8 @@
 //! 3-op `GetProperty+Cmp+Branch` header such as `for (i < arr.length)`) whose
 //! body performs exact safe-integer register operations, monomorphic (or
 //! per-call-invariant polymorphic) reads from ordinary objects and user functions,
-//! SMI writes to shaped `ShapeSlots`, and/or zero-copy bounds-checked reads
+//! guarded UTF-16 reads on invariant strings, SMI writes to shaped
+//! `ShapeSlots`, and/or zero-copy bounds-checked reads
 //! from verified `DenseElems::PackedSmi` arrays on loop-invariant receivers.
 //!
 //! Soundness & rollback contract (`#![forbid(unsafe_code)]`):
@@ -17,7 +18,7 @@
 //!   Aliasing between shaped receivers is exact because shadows are keyed by
 //!   `(ObjectId, slot)`.
 //! - Any overflow past JS safe integers, `-0.0` mul/mod edge case, `SetProp`
-//!   value outside `i32` SMI bounds, or negative/out-of-bounds `GetDenseSmi`
+//!   value outside `i32` SMI bounds, or negative/out-of-bounds array or string
 //!   index stops cleanly before the failing iteration and rolls back scratch
 //!   (including any per-iteration witness state) via exact replay of the
 //!   completed trip count so ordinary dispatch executes the failing iteration
@@ -90,91 +91,32 @@ pub(super) enum AttemptOutcome {
 
 #[derive(Clone, Copy)]
 enum Step<'a> {
-    LoadInt {
-        dst: u8,
-        val: i64,
-    },
-    Move {
-        dst: u8,
-        src: u8,
-    },
-    Inc {
-        dst: u8,
-        src: u8,
-    },
-    Dec {
-        dst: u8,
-        src: u8,
-    },
-    Add {
-        dst: u8,
-        lhs: u8,
-        rhs: u8,
-    },
-    Sub {
-        dst: u8,
-        lhs: u8,
-        rhs: u8,
-    },
-    Mul {
-        dst: u8,
-        lhs: u8,
-        rhs: u8,
-    },
-    Mod {
-        dst: u8,
-        lhs: u8,
-        rhs: u8,
-    },
-    BitAnd {
-        dst: u8,
-        lhs: u8,
-        rhs: u8,
-    },
-    BitOr {
-        dst: u8,
-        lhs: u8,
-        rhs: u8,
-    },
-    BitXor {
-        dst: u8,
-        lhs: u8,
-        rhs: u8,
-    },
-    Shl {
-        dst: u8,
-        lhs: u8,
-        rhs: u8,
-    },
-    Shr {
-        dst: u8,
-        lhs: u8,
-        rhs: u8,
-    },
-    Ushr {
-        dst: u8,
-        lhs: u8,
-        rhs: u8,
-    },
-    GetProp {
-        dst: u8,
-        prop_idx: u8,
-    },
-    SetProp {
-        prop_idx: u8,
-        val_reg: u8,
-    },
-    GetDenseSmi {
-        dst: u8,
-        arr_idx: u8,
-        idx_reg: u8,
-    },
-    StringCode {
-        text: &'a JsString,
-        dst: u8,
-        index: u8,
-        point: bool,
-    },
+    LoadInt { dst: u8, val: i64 },
+    Move { dst: u8, src: u8 },
+    Inc { dst: u8, src: u8 },
+    Dec { dst: u8, src: u8 },
+    Add { dst: u8, lhs: u8, rhs: u8 },
+    Sub { dst: u8, lhs: u8, rhs: u8 },
+    Mul { dst: u8, lhs: u8, rhs: u8 },
+    Mod { dst: u8, lhs: u8, rhs: u8 },
+    BitAnd { dst: u8, lhs: u8, rhs: u8 },
+    BitOr { dst: u8, lhs: u8, rhs: u8 },
+    BitXor { dst: u8, lhs: u8, rhs: u8 },
+    Shl { dst: u8, lhs: u8, rhs: u8 },
+    Shr { dst: u8, lhs: u8, rhs: u8 },
+    Ushr { dst: u8, lhs: u8, rhs: u8 },
+    GetProp { dst: u8, prop_idx: u8 },
+    SetProp { prop_idx: u8, val_reg: u8 },
+    GetDenseSmi { dst: u8, arr_idx: u8, idx_reg: u8 },
+    StringCode(StringCode<'a>),
+}
+
+#[derive(Clone, Copy)]
+struct StringCode<'a> {
+    text: &'a JsString,
+    dst: u8,
+    index: u8,
+    point: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -461,12 +403,12 @@ fn exec_step(
             slots[usize::from(prop_idx)] = smi;
             true
         }
-        Step::StringCode {
+        Step::StringCode(StringCode {
             text,
             dst,
             index,
             point,
-        } => {
+        }) => {
             let Ok(i) = usize::try_from(regs[usize::from(index)]) else {
                 return false;
             };
@@ -585,7 +527,7 @@ fn reduce_property_prefix(
             Step::GetProp { .. }
             | Step::SetProp { .. }
             | Step::GetDenseSmi { .. }
-            | Step::StringCode { .. } => return None,
+            | Step::StringCode(_) => return None,
             _ => op,
         };
         *trace.get_mut(len)? = projected;
@@ -1030,11 +972,8 @@ pub(super) fn attempt(
                 reg_writes_per_iter += 1;
             }
             Op::Move | Op::LoadStr
-                if body.get(offset + 1).is_some_and(|next| {
-                    matches!(next.opcode, Op::GetProperty | Op::GetPropertyStatic)
-                        && next.lhs == op.dst
-                }) && (op.opcode == Op::LoadStr
-                    || matches!(registers.get(usize::from(op.lhs)), Some(Value::Str(_)))) =>
+                if op.opcode == Op::LoadStr
+                    || matches!(registers.get(usize::from(op.lhs)), Some(Value::Str(_))) =>
             {
                 let dst = usize::from(op.dst);
                 let Some(current) = registers.get(dst) else {
@@ -1195,12 +1134,12 @@ pub(super) fn attempt(
                 };
                 invariant_regs |= (1u64 << receiver) | (1u64 << callee);
                 string_call = true;
-                steps[step_len] = Step::StringCode {
+                steps[step_len] = Step::StringCode(StringCode {
                     text,
                     dst: dst as u8,
                     index: index as u8,
                     point,
-                };
+                });
                 step_len += 1;
                 defined |= 1u64 << dst;
                 written |= 1u64 << dst;

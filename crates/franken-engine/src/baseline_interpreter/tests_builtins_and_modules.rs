@@ -1802,15 +1802,7 @@ pub(in crate::baseline_interpreter) mod active_builtin_regressions {
             .get(uint8_id.0 as usize)
             .expect("typed-array view object must be published");
         assert_eq!(uint8_object.brand(), Some("Uint8Array"));
-        assert_eq!(uint8_object.properties.get("length"), Some(&Value::Int(3)));
-        assert_eq!(
-            uint8_object.properties.get("byteLength"),
-            Some(&Value::Int(3))
-        );
-        assert_eq!(
-            uint8_object.properties.get("byteOffset"),
-            Some(&Value::Int(0))
-        );
+        assert!(uint8_object.properties.is_empty());
         let uint8_view = uint8_object
             .typed_array
             .as_ref()
@@ -1818,12 +1810,28 @@ pub(in crate::baseline_interpreter) mod active_builtin_regressions {
         assert_eq!(uint8_view.kind, TypedArrayKind::Uint8);
         assert_eq!(uint8_view.length, 3);
         assert_eq!(uint8_view.byte_length, 3);
+        assert_eq!(uint8_view.byte_offset, 0);
+        let buffer = uint8_view.buffer;
         assert_eq!(
             uint8_core
                 .with_array_buffer_bytes(uint8_view.buffer, |bytes| bytes.to_vec())
                 .expect("fresh Uint8Array buffer should be readable"),
             vec![0, 0, 0]
         );
+
+        for (key, value) in [
+            ("length", Value::Int(3)),
+            ("byteLength", Value::Int(3)),
+            ("byteOffset", Value::Int(0)),
+            ("buffer", Value::Object(buffer)),
+            ("BYTES_PER_ELEMENT", Value::Int(1)),
+        ] {
+            assert_eq!(
+                uint8_core.prototype_chain_get(uint8_id, key).unwrap(),
+                value,
+                "{key}"
+            );
+        }
 
         let mut int32_core = test_core();
         int32_core.mutate_registers(|r| {
@@ -1842,15 +1850,7 @@ pub(in crate::baseline_interpreter) mod active_builtin_regressions {
             .heap
             .get(int32_id.0 as usize)
             .expect("Int32Array view object must be published");
-        assert_eq!(int32_object.properties.get("length"), Some(&Value::Int(2)));
-        assert_eq!(
-            int32_object.properties.get("byteLength"),
-            Some(&Value::Int(8))
-        );
-        assert_eq!(
-            int32_object.properties.get("BYTES_PER_ELEMENT"),
-            Some(&Value::Int(4))
-        );
+        assert!(int32_object.properties.is_empty());
         assert_eq!(
             int32_object
                 .typed_array
@@ -1859,6 +1859,13 @@ pub(in crate::baseline_interpreter) mod active_builtin_regressions {
                 .kind,
             TypedArrayKind::Int32
         );
+        for (key, value) in [("length", 2), ("byteLength", 8), ("BYTES_PER_ELEMENT", 4)] {
+            assert_eq!(
+                int32_core.prototype_chain_get(int32_id, key).unwrap(),
+                Value::Int(value),
+                "{key}"
+            );
+        }
     }
 
     #[test]

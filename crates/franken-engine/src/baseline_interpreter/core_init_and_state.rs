@@ -12456,9 +12456,7 @@ impl InterpreterCore {
 
     /// Whether an own heap entry takes part in own-key reflection, copying
     /// and JSON. Node/Bun expose a Writable's ten authoritative views as
-    /// inherited accessors, and a typed array's `length`, `buffer`,
-    /// `byteLength`, `byteOffset` and `BYTES_PER_ELEMENT` are
-    /// %TypedArray%.prototype accessors (ES2020 22.2.3), as are an
+    /// inherited accessors, as are an
     /// ArrayBuffer's `byteLength` (24.1.4.1) and a DataView's `buffer`,
     /// `byteLength` and `byteOffset` (24.3.4); the engine keeps those as heap
     /// entries, which [[Get]] and `in` still read, but they are not own keys.
@@ -12474,13 +12472,11 @@ impl InterpreterCore {
     }
 
     /// Whether `key` is one of the heap entries through which `object`, a
-    /// typed array, DataView or ArrayBuffer, keeps an internal slot or the
-    /// value of a prototype accessor (`length`, `byteLength`, ...) rather
-    /// than an own property.
+    /// DataView or ArrayBuffer, keeps an internal slot. A typed array
+    /// stores its metadata solely in the view, so an own `length` or
+    /// `byteOffset` on it is a real guest property.
     pub(super) fn binary_slot_key(object: &HeapObject, key: &str) -> bool {
-        if object.typed_array.is_some() {
-            TYPED_ARRAY_SLOT_KEYS.contains(&key)
-        } else if object.data_view.is_some() {
+        if object.data_view.is_some() {
             DATA_VIEW_SLOT_KEYS.contains(&key)
         } else {
             object.array_buffer.is_some() && ARRAY_BUFFER_SLOT_KEYS.contains(&key)

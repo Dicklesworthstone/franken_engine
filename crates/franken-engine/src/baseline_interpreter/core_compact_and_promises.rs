@@ -6969,11 +6969,22 @@ impl InterpreterCore {
             }
             // RegExp.prototype.global, Map.prototype.size, ...: accessors the
             // prototype describes without storing (bd-9vouw.162).
-            if let Some(module) = module
-                && let Some(getter) = self.prototype_getter_at(id, key)
-            {
-                self.capture_property_resolution_found(key, id, depth);
-                return self.call_prototype_getter(module, &getter, receiver);
+            if let Some(getter) = self.prototype_getter_at(id, key) {
+                if let Some(module) = module {
+                    self.capture_property_resolution_found(key, id, depth);
+                    return self.call_prototype_getter(module, &getter, receiver);
+                }
+                // Native callers without guest code still need the same
+                // inherited view slots. Only resolve after reaching the
+                // actual getter, so own overrides and deletions still win.
+                if self.builtin_prototypes.get("TypedArray") == Some(&id)
+                    && let (Value::Object(view), Some(name)) = (&receiver, key.as_str())
+                    && let Some(value) = self.view_internal_slot(*view, "TypedArray", name)
+                {
+                    self.capture_property_resolution_found(key, id, depth);
+                    self.observe_binary_source_object(*view)?;
+                    return Ok(value);
+                }
             }
             // RegExp legacy statics (`$1`-`$9`, `lastMatch`, ...) are dynamic
             // match-state views not seeded onto RegExp's materialized backing
@@ -10592,13 +10603,9 @@ impl InterpreterCore {
                     let Some(object) = self.heap.get(owner.0 as usize) else {
                         return Err(InterpreterError::ObjectNotFound { id: owner.0 });
                     };
-                    // A typed array's, DataView's or ArrayBuffer's `length`,
-                    // `byteLength`, ... entries keep internal slots, not own
-                    // properties: the write goes on to the prototype's
-                    // getter-only accessor and fails. It replaced the slot, so
-                    // `ta.length = 0` made `ta.length` read 0 and
-                    // Array.prototype.push on a typed array changed nothing
-                    // instead of throwing.
+                    // Skip the DataView and ArrayBuffer slot mirrors so a
+                    // write reaches the prototype's getter-only accessor.
+                    // TypedArray reads its slots directly in the getter.
                     let slot = key
                         .as_str()
                         .is_some_and(|name| Self::binary_slot_key(object, name));

@@ -6,9 +6,9 @@
 //! it. `transfer` and `transferToFixedLength` move the bytes into a new
 //! buffer and detach the original, whose byte length reads 0.
 //!
-//! Views cache their lengths: a typed array's `length`, `byteLength` and
-//! `byteOffset` slots and its [`TypedArrayView`] fields, a DataView's
-//! likewise. A view over a resizable buffer carries [`ViewBounds`] and is
+//! A typed array caches its length in [`TypedArrayView`]. The prototype
+//! getters read that view, so changing the bounds leaves any shadowing
+//! guest properties intact. A view over a resizable buffer carries [`ViewBounds`] and is
 //! registered on the buffer, and every resize recomputes the registered
 //! views. A length-tracking view (made without an explicit length) follows
 //! the buffer. A fixed-length one is out of bounds while the buffer ends
@@ -81,7 +81,7 @@ fn refresh_view_object(
         view.length = length;
         view.byte_length = length * element_size;
         view.bounds = bounds;
-        object.properties.insert("length".to_string(), int(length));
+        return true;
     } else if let Some(view) = object.data_view.as_mut() {
         view.byte_length = length;
         view.bounds = bounds;
@@ -528,6 +528,15 @@ impl InterpreterCore {
                 }
                 if buffer_label != Label::Public {
                     self.join_object_mutation_label(view_id, &buffer_label)?;
+                    if self
+                        .heap
+                        .get(view_id.0 as usize)
+                        .is_some_and(|object| object.typed_array.is_some())
+                    {
+                        // TypedArray accessors observe the view and backing
+                        // labels directly. A shadowing property was untouched.
+                        continue;
+                    }
                     for prop_name in ["length", "byteLength", "byteOffset"] {
                         let key = RuntimePropertyKey::String(JsString::from(prop_name));
                         if self

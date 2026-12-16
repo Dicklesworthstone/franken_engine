@@ -7414,27 +7414,20 @@ impl InterpreterCore {
     ) -> Result<ObjectId, InterpreterError> {
         self.ensure_heap_allocation_allowed()?;
 
-        let length_i64 = i64::try_from(length).map_err(|_| InterpreterError::RangeError {
-            message: format!(
-                "{} length {length} exceeds JS integer storage",
-                kind.type_name()
-            ),
-        })?;
-        let byte_length_i64 =
-            i64::try_from(byte_length).map_err(|_| InterpreterError::RangeError {
-                message: format!(
-                    "{} byteLength {byte_length} exceeds JS integer storage",
-                    kind.type_name(),
-                ),
-            })?;
-        let byte_offset_i64 =
-            i64::try_from(byte_offset).map_err(|_| InterpreterError::RangeError {
-                message: format!(
-                    "{} byteOffset {byte_offset} exceeds JS integer storage",
-                    kind.type_name(),
-                ),
-            })?;
-        let element_size_i64 = i64::try_from(kind.element_size()).expect("element size fits i64");
+        for (key, value) in [
+            ("length", length),
+            ("byteLength", byte_length),
+            ("byteOffset", byte_offset),
+        ] {
+            if i64::try_from(value).is_err() {
+                return Err(InterpreterError::RangeError {
+                    message: format!(
+                        "{} {key} {value} exceeds JS integer storage",
+                        kind.type_name()
+                    ),
+                });
+            }
+        }
         // ES2020 22.2.4.2.1 AllocateTypedArray: a view inherits from its
         // constructor's prototype (which inherits %TypedArray.prototype%),
         // so `instanceof`, `constructor` and Object.getPrototypeOf see its
@@ -7466,22 +7459,9 @@ impl InterpreterCore {
         let mut object = HeapObject::new();
         object.prototype = prototype;
         object.set_brand(JsString::from(kind.type_name()));
-        object
-            .properties
-            .insert("length".to_string(), Value::Int(length_i64));
-        object
-            .properties
-            .insert("byteLength".to_string(), Value::Int(byte_length_i64));
-        object
-            .properties
-            .insert("byteOffset".to_string(), Value::Int(byte_offset_i64));
-        object
-            .properties
-            .insert("buffer".to_string(), Value::Object(buffer));
-        object.properties.insert(
-            "BYTES_PER_ELEMENT".to_string(),
-            Value::Int(element_size_i64),
-        );
+        // The shared accessors read these slots directly. A named entry
+        // here would shadow an intervening getter and would also overwrite
+        // any user-defined property of that name on resize.
         object.typed_array = Some(Box::new(TypedArrayView {
             kind,
             buffer,
@@ -7612,21 +7592,6 @@ impl InterpreterCore {
         let mut view_object = HeapObject::new();
         view_object.set_brand(JsString::from("Uint8Array"));
         view_object.prototype = Some(view_prototype);
-        view_object
-            .properties
-            .insert("length".to_string(), Value::Int(byte_length_i64));
-        view_object
-            .properties
-            .insert("byteLength".to_string(), Value::Int(byte_length_i64));
-        view_object
-            .properties
-            .insert("byteOffset".to_string(), Value::Int(0));
-        view_object
-            .properties
-            .insert("buffer".to_string(), Value::Object(buffer_id));
-        view_object
-            .properties
-            .insert("BYTES_PER_ELEMENT".to_string(), Value::Int(1));
         view_object.typed_array = Some(Box::new(TypedArrayView {
             kind: TypedArrayKind::Uint8,
             buffer: buffer_id,

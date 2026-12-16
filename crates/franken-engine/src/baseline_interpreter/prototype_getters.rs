@@ -501,6 +501,7 @@ impl InterpreterCore {
             Self::reject_out_of_bounds_data_view(view, key)?;
         }
         if let Some(value) = self.view_internal_slot(id, owner, key) {
+            self.observe_binary_source_object(id)?;
             return Ok(value);
         }
         self.prototype_getter_own_slot(module, id, key, receiver)
@@ -512,7 +513,7 @@ impl InterpreterCore {
     /// read before, so `get buffer.call(view)` returned the redefinition
     /// (bd-9vouw.320). An out-of-bounds typed array reads 0 for the three
     /// numbers (ES2024 23.2.3); an out-of-bounds DataView was refused above.
-    fn view_internal_slot(&self, id: ObjectId, owner: &str, key: &str) -> Option<Value> {
+    pub(super) fn view_internal_slot(&self, id: ObjectId, owner: &str, key: &str) -> Option<Value> {
         let object = self.heap.get(id.0 as usize)?;
         let int = |value: usize| Value::Int(i64::try_from(value).unwrap_or(i64::MAX));
         match owner {

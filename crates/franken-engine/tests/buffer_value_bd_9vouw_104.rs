@@ -508,6 +508,42 @@ seen.join("|");
 }
 
 #[test]
+fn typed_array_own_overrides_survive_resize_and_reveal_the_actual_prototype_on_delete() {
+    let source = r#"
+const ab = new ArrayBuffer(16, { maxByteLength:32 });
+const v = new Uint16Array(ab,4,4);
+const src = Object.getPrototypeOf(Uint16Array.prototype);
+const names = ['length','byteLength','byteOffset','buffer','BYTES_PER_ELEMENT'];
+const read = k => { const val = v[k]; return val === ab ? 'backing' : val; };
+const slot = k => Object.getOwnPropertyDescriptor(src,k).get.call(v);
+const seen = [names.map(read).join(','), Object.keys(v).join(',')];
+for (let i=0; i<names.length; ++i) {
+    Object.defineProperty(v,names[i],{value:90+i,writable:true,configurable:true,enumerable:true});
+    v[names[i]] += 20;
+}
+seen.push(names.map(read).join(','), Object.keys(v).join(','),slot('length'),slot('buffer')===ab);
+ab.resize(6);
+seen.push(names.map(read).join(','),slot('length'),slot('byteOffset'));
+ab.resize(20);
+seen.push(names.map(read).join(','),slot('length'),slot('byteOffset'));
+for (const k of names) delete v[k];
+seen.push(names.map(read).join(','),Object.keys(v).join(','));
+const inherit = Object.create(Uint16Array.prototype);
+Object.defineProperty(inherit,'length',{ get() { return this === v ? 31 : 9; }});
+Object.setPrototypeOf(v,inherit);
+seen.push(v.length,slot('length'),Reflect.get(v,'length',{}));
+Object.setPrototypeOf(v,null);
+seen.push(typeof v.length,'length' in v,typeof v.BYTES_PER_ELEMENT);
+seen.join('|');
+"#;
+    assert_eq!(
+        eval(source),
+        "4,8,4,backing,2|0,1,2,3|110,111,112,113,114|0,1,2,3,length,byteLength,byteOffset,buffer,BYTES_PER_ELEMENT|\
+         4|true|110,111,112,113,114|0|0|110,111,112,113,114|4|4|4,8,4,backing,2|0,1,2,3|31|4|9|undefined|false|undefined"
+    );
+}
+
+#[test]
 fn buffer_slices_track_resize_and_recheck_bounds_after_coercion() {
     let source = r#"
 const a = new ArrayBuffer(8, { maxByteLength: 16 });

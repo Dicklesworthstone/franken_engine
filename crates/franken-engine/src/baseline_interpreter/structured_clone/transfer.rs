@@ -457,7 +457,7 @@ impl InterpreterCore {
 
     /// Return a view's unique transferred owner, or reject metadata for which
     /// refresh could add a property while the batch scratch remains live.
-    /// Canonical typed-array slots are Int replacements; detached DataView
+    /// A TypedArray refresh updates only inline metadata. Detached DataView
     /// slots only disappear. Exotic/native multi-view carriers keep the old
     /// route. Unrelated heap objects never influence fast-path admission.
     fn structured_clone_fixed_view_owner(
@@ -478,16 +478,16 @@ impl InterpreterCore {
         if typed.is_some() && data.is_some() {
             return Err(());
         }
-        if let Some(owner) = typed_owner {
-            if ["length", "byteLength", "byteOffset"]
+        // Keep the batched route restricted to canonical view metadata.
+        // Reconfigured own properties have their own descriptors and labels.
+        if typed_owner.is_some()
+            && ["length", "byteLength", "byteOffset"]
                 .into_iter()
-                .all(|key| matches!(object.properties.get(key), Some(Value::Int(_))))
-            {
-                return Ok(Some(owner));
-            }
+                .any(|key| object.properties.contains_key(key))
+        {
             return Err(());
         }
-        Ok(data_owner)
+        Ok(typed_owner.or(data_owner))
     }
 
     /// Prepare an unreachable destination without moving its source bytes.
@@ -1584,7 +1584,7 @@ console.log(Array.from(new Uint8Array(copy.inner)).join(','), inner.byteLength, 
     }
 
     #[test]
-    fn fixed_view_plan_requires_replacement_only_typed_array_slots() {
+    fn fixed_view_plan_requires_unshadowed_typed_array_slots() {
         let mut core = runtime();
         let typed = core
             .alloc_typed_array_with_fresh_buffer(TypedArrayKind::Uint8, 8)
@@ -1608,17 +1608,12 @@ console.log(Array.from(new Uint8Array(copy.inner)).join(','), inner.byteLength, 
         drop(plan);
         state.release(&mut core, charged);
 
-        // A changed slot must not cause a new mid-detach budget refusal while
-        // optional plan scratch is retained. Leave it to the original path.
+        // A shadowing property must retain the ordinary transfer route
+        // without any of the optional plan scratch.
         for key in ["length", "byteLength", "byteOffset"] {
-            let old = core
-                .heap
-                .get(typed.0 as usize)
-                .unwrap()
-                .properties
-                .get(key)
-                .unwrap()
-                .clone();
+            assert!(!core.heap[typed.0 as usize].properties.contains_key(key));
+            let old = core.prototype_chain_get(typed, key).unwrap();
+            assert_eq!(old, Value::Int(if key == "byteOffset" { 0 } else { 8 }));
             core.set_object_property(typed, key.to_string(), Value::Undefined)
                 .unwrap();
             let before = heap_wire(&core);
@@ -1630,8 +1625,8 @@ console.log(Array.from(new Uint8Array(copy.inner)).join(','), inner.byteLength, 
             assert_eq!(heap_wire(&core), before);
             assert_eq!(state.charged, 0);
             assert_eq!(core.json_parse_temporary_bytes, 0);
-            core.set_object_property(typed, key.to_string(), old)
-                .unwrap();
+            assert!(core.remove_object_property(typed, key).unwrap());
+            assert_eq!(core.prototype_chain_get(typed, key).unwrap(), old);
         }
         let plan = core
             .structured_clone_fixed_transfer_views(&mut state)
@@ -1648,7 +1643,8 @@ console.log(Array.from(new Uint8Array(copy.inner)).join(','), inner.byteLength, 
         assert_eq!((view.length, view.byte_length), (0, 0));
         assert!(view.bounds.unwrap().out_of_bounds);
         for key in ["length", "byteLength", "byteOffset"] {
-            assert_eq!(object.properties.get(key), Some(&Value::Int(0)));
+            assert!(!core.heap[typed.0 as usize].properties.contains_key(key));
+            assert_eq!(core.prototype_chain_get(typed, key).unwrap(), Value::Int(0));
         }
         let charged = plan.charged;
         drop(plan);

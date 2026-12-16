@@ -8275,16 +8275,6 @@ enum CollectionSeedSource {
     Iterator(Value),
 }
 
-/// A typed array's heap entries that are not own properties in ES2020
-/// (prototype accessors); see own_property_visible.
-const TYPED_ARRAY_SLOT_KEYS: [&str; 5] = [
-    "length",
-    "byteLength",
-    "byteOffset",
-    "buffer",
-    "BYTES_PER_ELEMENT",
-];
-
 /// The heap entries of an ArrayBuffer and a DataView that model internal
 /// slots and prototype accessors, not own properties (see
 /// `own_property_visible`).

@@ -59,10 +59,9 @@
     if (encoding != null && encoding !== 'utf8' && encoding !== 'utf-8') throw unsupported();
     return { path: checkPath(input), typed: typed };
   }
-  // POSIX join for one observed child name. Preserve the user's root spelling
-  // for its own Dirents; normalize subsequent parent paths as Node does.
-  function child(parent, name) {
-    const text = parent + '/' + name;
+  // Only a parent can contain slashes or dot components. Normalize it once
+  // per snapshot, keeping the root's original spelling on its own Dirents.
+  function childPrefix(text) {
     const parts = [];
     let start = 0;
     for (let i = 0; i <= text.length; i++) {
@@ -77,7 +76,7 @@
       if (i !== 0) out += '/';
       out += parts[i];
     }
-    return out || '.';
+    return out === '' || out === '/' ? out : out + '/';
   }
   function property(object, key, value) {
     const descriptor = create(null);
@@ -85,7 +84,7 @@
     descriptor.writable = true; descriptor.configurable = true;
     define(object, key, descriptor);
   }
-  function collect(config, depthFirst) {
+  function collect(config) {
     const state = { units: 0, count: 0 };
     const output = [];
     let head = { path: config.path, physical: config.path, relative: '', depth: 0, ancestor: undefined, next: undefined };
@@ -104,6 +103,8 @@
       }
       charge(state, physical.length);
       const ancestry = { path: physical, parent: item.ancestor };
+      const prefix = childPrefix(item.path);
+      const source = item.path === physical ? prefix : childPrefix(physical);
       // Open the admitted physical directory; public parent paths remain
       // lexical. Dir closes even on a limit, provider error or bad entry.
       const directory = open(physical, { encoding: 'utf8', recursive: false });
@@ -120,32 +121,32 @@
             throw error('ERR_INVALID_ARG_VALUE', 'Invalid recursive directory entry', TypeError);
           }
           const relative = item.relative === '' ? name : item.relative + '/' + name;
-          const publicPath = child(item.path, name);
-          const target = child(physical, name);
-          charge(state, relative.length + publicPath.length + target.length + item.path.length);
+          // Account for both paths even for leaves, but allocate child paths
+          // only when the entry needs stat or will actually enter the queue.
+          charge(state, relative.length + prefix.length + source.length + 2 * name.length + item.path.length);
           let descend = entry.isDirectory();
-          if (!descend && !(depthFirst && config.typed) && entry.isSymbolicLink()) {
-            // Node sync/callback and untyped Promise listings follow directory
-            // links. The typed Promise form, like opendir, does not. Visit aliases independently; only an ancestor
-            // link is a cycle. Broken/non-directory links stay in the result.
-            try { descend = stat(target).isDirectory(); }
+          if (!descend && entry.isSymbolicLink()) {
+            // All Node 26.15 readdir variants visit directory aliases. Only an
+            // ancestor is a cycle. Keep broken links and propagate denials.
+            try { descend = stat(source + name).isDirectory(); }
             catch (reason) {
               if (reason === null || typeof reason !== 'object' ||
                   (reason.code !== 'ENOENT' && reason.code !== 'ENOTDIR')) throw reason;
             }
           }
-          if (config.typed) {
+          if (config.typed && item.path !== physical) {
             property(entry, 'parentPath', item.path);
-            property(entry, 'path', item.path);
           }
           output[output.length] = config.typed ? entry : relative;
           if (descend) {
             // Keep public spelling separate from the physical source so a
             // previously followed alias is not re-resolved at every level.
-            const next = { path: publicPath, physical: target, relative: relative, depth: item.depth + 1,
+            const publicPath = prefix + name;
+            const next = { path: publicPath, physical: prefix === source ? publicPath : source + name,
+              relative: relative, depth: item.depth + 1,
               ancestor: ancestry, next: undefined };
-            if (depthFirst) { next.next = head; head = next; if (tail === undefined) tail = next; }
-            else { if (tail === undefined) head = next; else tail.next = next; tail = next; }
+            if (tail === undefined) head = next; else tail.next = next;
+            tail = next;
           }
         }
       } catch (reason) { failed = true; failure = reason; }
@@ -160,7 +161,7 @@
   }
   function readdirSync(input, settings) {
     const config = prepare(input, settings);
-    return config === undefined ? apply(shallow, fs, arguments) : collect(config, false);
+    return config === undefined ? apply(shallow, fs, arguments) : collect(config);
   }
   function readdir(input, settings) {
     // Snapshot supported settings before queued work. Validation throws become
@@ -169,9 +170,7 @@
       const config = prepare(input, settings);
       if (config === undefined) { resolve(apply(shallowPromise, fs.promises, [input, settings])); return; }
       resolve(apply(then, new P(function (ready) { ready(); }), [function () {
-        // Node's Promise API drains a LIFO directory worklist; sync/callback
-        // variants drain FIFO. Neither sorts the host's observed entries.
-        return collect(config, true);
+        return collect(config);
       }]));
     });
   }

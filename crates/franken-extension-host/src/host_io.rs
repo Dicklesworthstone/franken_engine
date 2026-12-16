@@ -2721,9 +2721,14 @@ impl SandboxedHostIo {
                             names.push(name);
                         }
                     }
+                    // Node's readdir provider returns bytewise name order.
+                    // Order the admitted snapshot in place, before recording
+                    // it. The interpreter must preserve a replay's own order.
                     if with_file_types {
+                        entries.sort_unstable_by(|a, b| a.name.cmp(&b.name));
                         FsMetaResult::DirEntries(entries)
                     } else {
+                        names.sort_unstable();
                         FsMetaResult::Strings(names)
                     }
                 }

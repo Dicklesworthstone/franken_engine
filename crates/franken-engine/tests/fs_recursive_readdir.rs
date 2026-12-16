@@ -154,6 +154,58 @@ fn callback_discovery_completes_and_failure_never_reports_a_partial_array() {
 
 #[cfg(unix)]
 #[test]
+fn recursive_listing_keeps_snapshot_order_and_lexical_aliases_in_both_promise_forms() {
+    for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+        let root = tempfile::tempdir().unwrap();
+        tree(root.path());
+        std::os::unix::fs::symlink("a", root.path().join("tree/alias")).unwrap();
+        let (lines, effects) = run(
+            "const fs=require('node:fs'); \
+             console.log(fs.readdirSync('tree').join('|')); \
+             const dir=fs.opendirSync('./tree'); const entry=dir.readSync(); dir.closeSync(); \
+             console.log(dir.path,entry.parentPath,typeof entry.path); \
+             fs.promises.readdir('tree',{recursive:true}).then(names=>{ \
+               console.log(names.join('|')); \
+               return fs.promises.readdir('tree',{recursive:true,withFileTypes:true}); \
+             }).then(entries=>{ \
+               console.log(entries.map(e=>e.parentPath+'/'+e.name).join('|')); \
+               console.log(entries[1].isSymbolicLink(),typeof entries[1].path); \
+             });",
+            root.path(),
+            &["fs_read"],
+            lane,
+            ParseGoal::Script,
+        )
+        .expect("typed and untyped Promise discovery through a directory alias");
+        assert_eq!(
+            lines,
+            [
+                "a|alias|b|top.txt",
+                "./tree ./tree undefined",
+                "a|alias|b|top.txt|a/deep|alias/deep|b/beta.json|a/deep/alpha.json|alias/deep/alpha.json",
+                "tree/a|tree/alias|tree/b|tree/top.txt|tree/a/deep|tree/alias/deep|tree/b/beta.json|tree/a/deep/alpha.json|tree/alias/deep/alpha.json",
+                "true undefined"
+            ]
+        );
+        // Two shallow listings and six directories per recursive scan.
+        assert_eq!(
+            effects
+                .iter()
+                .filter(|(request, _)| matches!(
+                    request,
+                    HostIoRequest::FsMeta {
+                        operation: FsOperation::ReadDir,
+                        ..
+                    }
+                ))
+                .count(),
+            14
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn directory_aliases_remain_distinct_but_ancestor_cycles_fail_explicitly() {
     for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
         let root = tempfile::tempdir().unwrap();

@@ -137,7 +137,6 @@
             path: child(frame.path, record.name), depth: frame.depth + 1 };
         }
         property(record.value, 'parentPath', frame.path);
-        property(record.value, 'path', frame.path);
         return record.value;
       }
       return null;

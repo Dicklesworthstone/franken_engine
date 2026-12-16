@@ -85,7 +85,7 @@ for (const typed of [false, true]) {
     assert.equal(f.calls.filter(x => x.operation === 'readdir').length, 7);
     assert.equal(f.lifetime.active, 0); assert.equal(f.lifetime.maximum, 1);
   });
-  test('Promise matches live Node LIFO discovery, typed=' + typed, async t => {
+  test('Promise matches live Node recursive discovery order, typed=' + typed, async t => {
     const f = fixture(t); tree(f);
     const options = { recursive: true, withFileTypes: typed };
     const pending = f.module.promises.readdir(f.root, options);
@@ -101,8 +101,11 @@ for (const typed of [false, true]) {
       completions++; assert.equal(synchronous, false); if (error) reject(error); else resolve(entries);
     }));
     synchronous = false;
-    assert.deepEqual(view(await pending), view(fs.readdirSync(f.root, options)));
-    assert.deepEqual(view(await promisify(f.module.readdir)(f.root, options)), view(fs.readdirSync(f.root, options)));
+    const observed = view(await pending);
+    assert.deepEqual(observed, view(fs.readdirSync(f.root, options)));
+    const reference = view(await promisify(fs.readdir)(f.root, options));
+    assert.deepEqual(observed, reference);
+    assert.deepEqual(view(await promisify(f.module.readdir)(f.root, options)), reference);
     assert.equal(completions, 1); assert.equal(f.lifetime.active, 0);
   });
   test('directory aliases, broken links and file links match Node, typed=' + typed, async t => {
@@ -123,6 +126,30 @@ test('relative and redundant root spellings preserve correct public parent paths
     const options = { recursive: true, withFileTypes: true };
     assert.deepEqual(view(f.module.readdirSync(input, options)), view(fs.readdirSync(input, options)), input);
   }
+});
+
+test('typed Promise aliases refuse both denied targets and cycles without partial results', async t => {
+  const denied = Object.assign(new Error('outside permitted root'), { code: 'EACCES' });
+  const blocked = fixture(t, { stat() { throw denied; } });
+  blocked.write('inner/ok'); fs.symlinkSync('inner', blocked.root + '/alias');
+  const options = { recursive: true, withFileTypes: true };
+  await assert.rejects(blocked.module.promises.readdir(blocked.root, options), error => error === denied);
+  assert.equal(blocked.lifetime.active, 0);
+  const cycle = fixture(t); cycle.write('inner/ok'); fs.symlinkSync('..', cycle.root + '/inner/loop');
+  await assert.rejects(cycle.module.promises.readdir(cycle.root, options), { code: 'ERR_FS_DIR_CYCLE' });
+  assert.equal(cycle.lifetime.active, 0);
+});
+
+test('normalized child prefixes preserve dot names, Unicode and repeated root separators', async t => {
+  const f = fixture(t);
+  f.write('é/../.dot/file'); f.write('é/.../名'); f.write('é/file..'); f.write('é/.../.leaf');
+  for (const root of [f.root + '/./', f.root + '/é/..//', path.relative(process.cwd(), f.root)]) {
+    for (const withFileTypes of [true, false]) {
+      const options = { recursive: true, withFileTypes };
+      assert.deepEqual(view(await f.module.promises.readdir(root, options)), view(await fs.promises.readdir(root, options)));
+    }
+  }
+  assert.equal(f.lifetime.active, 0);
 });
 
 test('shallow APIs retain original encodings and one-directory effects', async t => {

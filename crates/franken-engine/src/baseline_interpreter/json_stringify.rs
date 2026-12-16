@@ -1260,29 +1260,14 @@ impl InterpreterCore {
                 if i < bytes.len() {
                     let b = bytes[i];
                     i += 1;
-                    if !core.reserve_json_output(out, charged, 6) {
+                    // A short escape can fit where a Unicode escape would
+                    // exceed the output limit. Charge precisely what we emit.
+                    let mut scratch = [0; 6];
+                    let escaped = json_byte_escape(b, &mut scratch);
+                    if !core.reserve_json_output(out, charged, escaped.len()) {
                         return Ok(false);
                     }
-                    match b {
-                        b'"' => out.extend_from_slice(b"\\\""),
-                        b'\\' => out.extend_from_slice(b"\\\\"),
-                        0x08 => out.extend_from_slice(b"\\b"),
-                        0x0c => out.extend_from_slice(b"\\f"),
-                        b'\n' => out.extend_from_slice(b"\\n"),
-                        b'\r' => out.extend_from_slice(b"\\r"),
-                        b'\t' => out.extend_from_slice(b"\\t"),
-                        ctrl => {
-                            const HEX: &[u8; 16] = b"0123456789abcdef";
-                            out.extend_from_slice(&[
-                                b'\\',
-                                b'u',
-                                b'0',
-                                b'0',
-                                HEX[usize::from(ctrl >> 4)],
-                                HEX[usize::from(ctrl & 0x0f)],
-                            ]);
-                        }
-                    }
+                    out.extend_from_slice(escaped);
                 }
                 if out.len().saturating_sub(*last_work_len) >= 256 {
                     core.json_charge_work()?;
@@ -1881,6 +1866,32 @@ impl InterpreterCore {
     }
 }
 
+#[inline]
+fn json_byte_escape(byte: u8, scratch: &mut [u8; 6]) -> &[u8] {
+    match byte {
+        b'"' => b"\\\"",
+        b'\\' => b"\\\\",
+        0x08 => b"\\b",
+        0x0c => b"\\f",
+        b'\n' => b"\\n",
+        b'\r' => b"\\r",
+        b'\t' => b"\\t",
+        ctrl => {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            debug_assert!(ctrl < 0x20);
+            *scratch = [
+                b'\\',
+                b'u',
+                b'0',
+                b'0',
+                HEX[usize::from(ctrl >> 4)],
+                HEX[usize::from(ctrl & 0x0f)],
+            ];
+            scratch
+        }
+    }
+}
+
 fn push_quoted_utf8_raw(out: &mut Vec<u8>, s: &str) {
     out.push(b'"');
     let bytes = s.as_bytes();
@@ -1900,26 +1911,7 @@ fn push_quoted_utf8_raw(out: &mut Vec<u8>, s: &str) {
         if i < bytes.len() {
             let b = bytes[i];
             i += 1;
-            match b {
-                b'"' => out.extend_from_slice(b"\\\""),
-                b'\\' => out.extend_from_slice(b"\\\\"),
-                0x08 => out.extend_from_slice(b"\\b"),
-                0x0c => out.extend_from_slice(b"\\f"),
-                b'\n' => out.extend_from_slice(b"\\n"),
-                b'\r' => out.extend_from_slice(b"\\r"),
-                b'\t' => out.extend_from_slice(b"\\t"),
-                ctrl => {
-                    const HEX: &[u8; 16] = b"0123456789abcdef";
-                    out.extend_from_slice(&[
-                        b'\\',
-                        b'u',
-                        b'0',
-                        b'0',
-                        HEX[usize::from(ctrl >> 4)],
-                        HEX[usize::from(ctrl & 0x0f)],
-                    ]);
-                }
-            }
+            out.extend_from_slice(json_byte_escape(b, &mut [0; 6]));
         }
     }
     out.push(b'"');
@@ -2901,6 +2893,29 @@ mod tests {
         );
         assert_eq!(core.instructions_executed, budget);
         assert_accounted(&core);
+    }
+
+    #[test]
+    fn plain_json_final_escape_reserves_its_exact_spelling() {
+        let mut core = core();
+        for byte in (0u8..=31).chain([b'"', b'\\']) {
+            let text = format!("π{}", char::from(byte));
+            let expected = serde_json::to_string(&text).unwrap();
+            let input = Value::str(&text);
+            core.config.max_string_size = expected.len();
+            assert_eq!(
+                core.try_fast_json_stringify_plain(&input).unwrap(),
+                Some(Value::str(&expected)),
+                "byte {byte}"
+            );
+            core.config.max_string_size -= 1;
+            assert_eq!(
+                core.try_fast_json_stringify_plain(&input).unwrap(),
+                None,
+                "byte {byte}"
+            );
+            assert_accounted(&core);
+        }
     }
 
     #[test]

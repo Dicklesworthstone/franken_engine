@@ -5347,6 +5347,8 @@ impl InterpreterCore {
                             iterations: iters_left,
                             new_objects,
                             calls_remaining: unsampled_calls_remaining,
+                            pending_calls: (tracked_call_delta != 0)
+                                .then_some((tracked_call_fn_idx, tracked_call_delta)),
                             dirty_end: max_reg_written_end,
                             heap_headroom: if gc_safe_at_depth {
                                 max_base_mem.min(gc_trigger_bytes.saturating_sub(1))
@@ -5396,8 +5398,12 @@ impl InterpreterCore {
                                 // but only a bare Call heats the direct-call site.
                                 let calls = match calls {
                                     shape_loop::Calls::Direct(function, calls) => {
+                                        debug_assert!(
+                                            tracked_call_delta == 0
+                                                || tracked_call_fn_idx == function
+                                        );
                                         tracked_call_fn_idx = function;
-                                        tracked_call_delta = calls;
+                                        tracked_call_delta += calls;
                                         calls
                                     }
                                     shape_loop::Calls::Receiver(calls) => calls,
@@ -14996,6 +15002,7 @@ mod tests {
                             iterations: trips,
                             new_objects: 0,
                             calls_remaining: 0,
+                            pending_calls: None,
                             dirty_end: core.register_dirty_end,
                             heap_headroom: 0,
                             leaf: Some(super::leaf_loop::Limits {
@@ -19383,6 +19390,57 @@ mod tests {
     }
 
     #[test]
+    fn fast_tarjan_array_producers_keep_binding_events_and_last_call_frames() {
+        let cases: &[(&str, i64)] = &[
+            (
+                "var state=19;function step(){state=(state*110351+123)>>>0;return state;}var a=[],i=0;while(i<679){a.push(step()%9999);i=i+1;}state+a[4]+a[678]+a.length;",
+                1640374045,
+            ),
+            (
+                "var state=11;function pull(){state=state+7;return state+2;}var a=[],i=0;while(i<705){a.push(pull());i=i+1;}a[0]+a[704]+state;",
+                9914,
+            ),
+            (
+                "var state=997;function take(){var old=state;state=state-1;return old;}var a=[],i=0;while(i<598){a.push(take());i=i+1;}state+a[0]-a[597];",
+                996,
+            ),
+        ];
+        assert_batched_state_in_all_modes(cases, &super::shape_loop::PRODUCER_TRIPS);
+        for &(src, answer) in cases {
+            assert_quantum_budgets(src, answer);
+        }
+    }
+
+    #[test]
+    fn fast_tarjan_array_producers_decline_aliases_captures_changes_and_widening() {
+        use super::shape_loop::PRODUCER_TRIPS;
+        for (src, answer) in [
+            (
+                "var state=0;function step(){state=state+1;return state;}var a=[],i=0;while(i<395){a.push(step()+state);i=i+1;}state+a[394];",
+                1185,
+            ),
+            (
+                "var state=2,g=0;function step(){state=state+3;g=g+2;return state;}var a=[],i=0;while(i<428){a.push(step());i=i+1;}state+a[427]+g;",
+                3428,
+            ),
+            (
+                "var state=1;function step(){state=state+0.5;return state;}var a=[],i=0;while(i<396){a.push(step());i=i+1;}state+a[395];",
+                398,
+            ),
+            (
+                "var state=1;function step(){state=state+1;return state;}var a=[],i=0;while(i<551){if(i===251){step=function(){return 4;};}a.push(step());i=i+1;}state+a[249]+a[550];",
+                507,
+            ),
+            (
+                "var state=4;function make(){let state=0;return function(){state=state+7;return state;};}var step=make();var a=[],i=0;while(i<425){a.push(step());i=i+1;}state+a[424];",
+                2979,
+            ),
+        ] {
+            assert_declines_in_both_goals(src, answer, &PRODUCER_TRIPS);
+        }
+    }
+
+    #[test]
     fn fast_tarjan_indexed_scans_keep_dynamic_owners_fractional_rows_and_branch_costs() {
         let cases: &[(&str, i64)] = &[
             (
@@ -19562,6 +19620,10 @@ mod tests {
                     "{mode:?} {src}"
                 );
                 assert_eq!(fast.seed_epoch, ordinary.seed_epoch, "{mode:?} {src}");
+                assert_eq!(
+                    fast.jit_function_call_counts, ordinary.jit_function_call_counts,
+                    "{mode:?} {src}"
+                );
                 assert_eq!(fast.registers.value, ordinary.registers.value);
                 assert_eq!(fast.register_labels, ordinary.register_labels);
                 assert_eq!(fast.register_dirty_end, ordinary.register_dirty_end);
@@ -19677,6 +19739,7 @@ mod tests {
                     iterations: 32,
                     new_objects: objects,
                     calls_remaining: u64::MAX,
+                    pending_calls: None,
                     dirty_end: core.register_dirty_end,
                     heap_headroom: bytes,
                     leaf: None,

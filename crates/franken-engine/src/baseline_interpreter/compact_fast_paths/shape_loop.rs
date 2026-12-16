@@ -49,11 +49,11 @@ use super::{
 #[path = "array_loop.rs"]
 mod array_loop;
 #[cfg(test)]
-pub(super) use array_loop::ARRAY_BATCH_TRIPS;
-#[cfg(test)]
 pub(super) use array_loop::ARRAY_ROW_TRIPS;
 #[cfg(test)]
 pub(super) use array_loop::ARRAY_SCAN_TRIPS;
+#[cfg(test)]
+pub(super) use array_loop::{ARRAY_BATCH_TRIPS, PRODUCER_TRIPS};
 #[path = "literal_loop.rs"]
 mod literal_loop;
 #[cfg(test)]
@@ -83,6 +83,8 @@ pub(super) struct Limits<'a> {
     // A cold constructor can warm after the first trip of this quantum.
     // Use the live cursor for sequential method frames and hook allowance.
     pub calls_remaining: u64,
+    /// Direct calls since the last heat-counter commit in this quantum.
+    pub pending_calls: Option<(u32, u64)>,
     pub dirty_end: usize,
     pub leaf: Option<leaf_loop::Limits<'a>>,
     pub checkpoint: Option<&'a CheckpointGuard>,

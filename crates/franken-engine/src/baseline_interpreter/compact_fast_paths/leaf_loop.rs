@@ -1,9 +1,10 @@
-//! Inline calls of one invariant, read-only arithmetic function into a
-//! straight-line loop in an admitted Tier-I quantum. Validate every read in source
+//! Inline calls of one invariant arithmetic function into a straight-line
+//! loop in an admitted Tier-I quantum. Validate every read in source
 //! order, including overlapping argument and result registers. A failed
 //! operation discards the entire scratch window. No VM state is touched until
 //! both the caller and the last callee can be published together.
 
+use super::super::shape_ic::{IpIcSlot, ModuleIcTable};
 use super::{
     CompactLoopQuantum, CompactTier1Program, FastOp, FastOpcode as Op, InterpreterCore, Ir3Module,
     MAX_SAFE_INTEGER, MEMORY_ESTIMATE_CALL_FRAME_BASE_BYTES,
@@ -161,12 +162,21 @@ impl Body {
     }
 
     #[inline]
+    fn evaluate(&mut self) -> Option<()> {
+        for op in &self.steps[..self.count] {
+            let x = self.values[usize::from(op.lhs)];
+            let y = self.values[usize::from(op.rhs)];
+            self.values[usize::from(op.dst)] = op.integer_result(x, y)?;
+        }
+        Some(())
+    }
+
+    #[inline]
     fn run(&mut self, cap: u64, comparison: FastOp, jump_on_true: bool) -> Option<u64> {
-        let registers = &mut self.values;
         let mut trips = 0;
         while trips < cap {
-            let a = registers[usize::from(comparison.lhs)];
-            let b = registers[usize::from(comparison.rhs)];
+            let a = self.values[usize::from(comparison.lhs)];
+            let b = self.values[usize::from(comparison.rhs)];
             let condition = match comparison.opcode {
                 Op::Lt => a < b,
                 Op::Lte => a <= b,
@@ -178,14 +188,241 @@ impl Body {
             if condition != jump_on_true {
                 break;
             }
-            for op in &self.steps[..self.count] {
-                let x = registers[usize::from(op.lhs)];
-                let y = registers[usize::from(op.rhs)];
-                registers[usize::from(op.dst)] = op.integer_result(x, y)?;
-            }
+            self.evaluate()?;
             trips += 1;
         }
         Some(trips)
+    }
+}
+
+// Both kinds of leaf require an already provisioned callee window.
+// No allocation, dynamic release, implicit label clear or dirty tail
+// above the callee can be skipped. Charge both scopes as in compact Call.
+fn warm_frame(
+    core: &InterpreterCore,
+    meta: super::FastCallFnMeta,
+    depth: usize,
+    dirty_end: usize,
+) -> Option<(std::ops::Range<usize>, u64)> {
+    let width = usize::from(meta.frame_size);
+    let max_regs = core.config.max_registers as usize;
+    if meta.starts_with_sloppy_this
+        || width > max_regs.min(SLOTS - CALLER)
+        || core.effective_call_depth() >= core.config.max_call_depth
+        || depth >= core.config.max_scope_depth as usize
+    {
+        return None;
+    }
+    let next = core.register_base.checked_add(core.register_width)?;
+    let end = next.checked_add(width)?;
+    let physical = next.checked_add(max_regs)?;
+    if physical > register_file_slot_limit(core.config.max_call_depth, max_regs)
+        || physical > core.registers.len().min(core.register_labels.len())
+        || dirty_end > end
+        || !all_static_registers(&core.registers.value[next..end])
+    {
+        return None;
+    }
+    let frames = if meta.scope_inert_leaf {
+        1
+    } else {
+        1 + depth as u64 + core.scope_chain.depth() as u64
+    };
+    Some((
+        next..end,
+        MEMORY_ESTIMATE_CALL_FRAME_BASE_BYTES + frames * MEMORY_ESTIMATE_SCOPE_FRAME_BASE_BYTES,
+    ))
+}
+
+/// A nullary arithmetic call may advance a numeric binding that the
+/// enclosing array loop never touches. Slot zero is the private copy of
+/// that binding. Only this slot may be read before its first assignment.
+pub(super) struct Producer {
+    body: Body,
+    result: usize,
+    window: std::ops::Range<usize>,
+    entry: usize,
+    reads: u32,
+    pub slot: usize,
+    pub closure: u32,
+    pub function: u32,
+    pub cap: u64,
+    pub frame_bytes: u64,
+}
+
+impl Producer {
+    pub(super) fn prepare(
+        core: &InterpreterCore,
+        module: &Ir3Module,
+        program: &CompactTier1Program,
+        ic: &ModuleIcTable,
+        closure: u32,
+        limits: &super::shape_loop::Limits<'_>,
+    ) -> Option<Self> {
+        let callee = core.closures.get(closure as usize)?;
+        let function = callee.function_index;
+        let meta = program.fast_call_fn(function)?;
+        if meta.arity != 0
+            || !core.mapped_argument_aliases.is_empty()
+            || core.closure_has_special_call_meta(
+                module,
+                closure,
+                core.special_closure_meta_mask(module),
+            )
+        {
+            return None;
+        }
+        let (window, frame_bytes) =
+            warm_frame(core, meta, callee.captured_env.len(), limits.dirty_end)?;
+        let pending = match limits.pending_calls {
+            Some((other, _)) if other != function => return None,
+            Some((_, count)) => count,
+            None => 0,
+        };
+        let heat = core
+            .jit_function_call_counts
+            .get(&function)
+            .copied()
+            .unwrap_or(0);
+        let cap = limits.calls_remaining.min(before_promotion(
+            heat.checked_add(pending)?,
+            core.jit_hot_threshold,
+        ));
+        let ops = program.fast_ops_slice();
+        let entry = meta.entry as usize;
+        let last = module
+            .function_table
+            .get(function as usize + 1)
+            .map_or(ops.len(), |f| f.entry as usize);
+        let [steps @ .., ret] = ops.get(entry..last)? else {
+            return None;
+        };
+        if cap < MIN_TRIPS || steps.len() > MAX_STEPS || ret.opcode != Op::Return {
+            return None;
+        }
+        let global = core.name_resolving_global_object()?;
+        let (shape, object) = core.heap.value.get_with_shape(global.0 as usize)?;
+        let descriptor = core.shape_table.meta(shape)?;
+        let stamp = core.scope_chain.structural_stamp();
+        let mut slot = None;
+        let mut reads = 0;
+        let mut body = Body::new(&[], usize::MAX);
+        let frame = Frame {
+            first: 1,
+            len: window.len(),
+        };
+        for (i, op) in steps.iter().enumerate() {
+            if !matches!(op.opcode, Op::LoadName | Op::PutName) {
+                body.block(std::slice::from_ref(op), frame)?;
+                continue;
+            }
+            let IpIcSlot::GlobalName {
+                global_id,
+                global_shape_id,
+                scope_stamp,
+                closure_id: Some(id),
+                slot: current,
+                writable: true,
+                ..
+            } = ic.slots.get(entry + i)?
+            else {
+                return None;
+            };
+            let key = module.constant_pool.get(op.payload as usize)?.as_str()?;
+            if *global_id != global
+                || *global_shape_id != shape
+                || *scope_stamp != stamp
+                || *id != closure
+                || descriptor.data_slot(key) != Some((*current, true))
+                || *slot.get_or_insert(*current) != *current
+            {
+                return None;
+            }
+            if op.opcode == Op::LoadName {
+                reads |= 1 << i;
+                body.defined |= 1;
+                body.emit(Op::Move, frame.slot(op.dst)?, 0, 0, 0)?;
+            } else {
+                body.emit(Op::Move, 0, frame.slot(op.lhs)?, 0, 0)?;
+            }
+        }
+        let slot = slot?;
+        let result = frame.slot(ret.lhs)?;
+        let Value::Int(initial) = object.properties.get_ordinary_slot_value(slot)? else {
+            return None;
+        };
+        if reads == 0
+            || body.written & 1 == 0
+            || body.defined & (1 << result) == 0
+            || !(MIN_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(&initial)
+            || (object.properties.is_shaped()
+                && object
+                    .properties
+                    .get_ordinary_slot_tagged(slot)?
+                    .as_side_table()
+                    .is_some())
+        {
+            return None;
+        }
+        body.values[0] = initial;
+        Some(Self {
+            body,
+            result,
+            window,
+            entry,
+            reads,
+            slot,
+            closure,
+            function,
+            cap,
+            frame_bytes,
+        })
+    }
+
+    pub(super) fn read_sites(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.body.count)
+            .filter(|i| self.reads & (1 << i) != 0)
+            .map(|i| self.entry + i)
+    }
+
+    pub(super) fn opcodes(&self) -> u64 {
+        self.body.count as u64 + 1
+    }
+
+    pub(super) fn observations(&self) -> u64 {
+        u64::from(self.reads.count_ones())
+    }
+
+    #[inline]
+    pub(super) fn call(&mut self) -> Option<i64> {
+        self.body.evaluate()?;
+        Some(self.body.values[self.result])
+    }
+
+    pub(super) fn publish(
+        &self,
+        core: &mut InterpreterCore,
+        global: super::ObjectId,
+        shape: u32,
+    ) -> usize {
+        let ok = core.heap.value.overwrite_plain_ordinary_slot_with_shape(
+            global.0 as usize,
+            shape,
+            self.slot,
+            &Value::Int(self.body.values[0]),
+        );
+        debug_assert_eq!(ok, Some(true));
+        for (i, dest) in core.registers.value[self.window.clone()]
+            .iter_mut()
+            .enumerate()
+        {
+            *dest = if self.body.written & (1 << (i + 1)) == 0 {
+                Value::Undefined
+            } else {
+                Value::Int(self.body.values[i + 1])
+            };
+        }
+        self.window.end
     }
 }
 
@@ -281,40 +518,14 @@ pub(super) fn execute(
         first: CALLER,
         len: usize::from(meta.frame_size),
     };
-    if (!meta.scope_inert_leaf && !meta.uses_scoped_ops)
-        || meta.starts_with_sloppy_this
-        || callee.len > SLOTS - CALLER
-        || callee.len > max_regs
-        || depth >= core.config.max_scope_depth as usize
-        || core.effective_call_depth() >= core.config.max_call_depth
-    {
+    if !meta.scope_inert_leaf && !meta.uses_scoped_ops {
         return None;
     }
-    // A closure reading its environment must still fit a full activation.
-    // Charge the same caller and captured frames as the compact Call arm.
-    let frames = if meta.scope_inert_leaf {
-        1
-    } else {
-        1 + depth as u64 + core.scope_chain.depth() as u64
-    };
-    let peak = core.estimated_memory_bytes.checked_add(
-        MEMORY_ESTIMATE_CALL_FRAME_BASE_BYTES + frames * MEMORY_ESTIMATE_SCOPE_FRAME_BASE_BYTES,
-    )?;
-    if peak > limits.bytes {
+    let (window, frame_bytes) = warm_frame(core, meta, depth, core.register_dirty_end)?;
+    if core.estimated_memory_bytes.checked_add(frame_bytes)? > limits.bytes {
         return None;
     }
-    // Only reuse a warm physical window. No allocation, dynamic release,
-    // implicit label clear or dirty tail above the callee can be skipped.
-    let next = base.checked_add(width)?;
-    let end = next.checked_add(callee.len)?;
-    let physical = next.checked_add(max_regs)?;
-    if physical > register_file_slot_limit(core.config.max_call_depth, max_regs)
-        || physical > core.registers.len().min(core.register_labels.len())
-        || core.register_dirty_end > end
-        || !all_static_registers(&core.registers.value[next..end])
-    {
-        return None;
-    }
+    let std::ops::Range { start: next, end } = window;
     let entry = meta.entry as usize;
     let last = module
         .function_table

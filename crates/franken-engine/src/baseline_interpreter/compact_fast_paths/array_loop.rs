@@ -10,6 +10,7 @@ use super::{
     SHAPE_ID_UNVERIFIED, Value, WitnessMode, fast_js_int_add, fast_js_int_mod, fast_js_int_mul,
     fast_js_int_sub, fold_own_index_property_found_mode, fold_witness_words_repeated, integer,
 };
+use super::{Calls, leaf_loop::Producer};
 use crate::baseline_interpreter::{
     BuiltinFunction, Float64, RuntimePropertyKey, TaggedVal,
     dense_elems::{DENSE_INDEX_LIMIT, try_encode_lossless_inline_tagged},
@@ -50,6 +51,7 @@ pub(super) fn is_indexed_scan(ops: &[FastOp], header: usize) -> bool {
 enum Cell {
     Unknown,
     Array(ObjectId),
+    Closure(u32),
     Fresh(ObjectId),
     Inline(TaggedVal),
     Integer(i64),
@@ -93,6 +95,7 @@ impl Cell {
                 unreachable!("only observed static writes are published")
             }
             Self::Array(id) | Self::Fresh(id) => Value::Object(id),
+            Self::Closure(id) => Value::Closure(id),
             Self::Integer(n) => Value::Int(n),
             Self::Float(n) => Value::Float(n),
             Self::Boolean(b) => Value::Bool(b),
@@ -172,6 +175,7 @@ struct Plan {
     global: Option<(ObjectId, u32)>,
     regs: usize,
     edit: Option<Edit>,
+    producer: Option<Producer>,
     properties: [Cell; MAX_STEPS],
     builtin_registers: u64,
     method_destinations: u64,
@@ -246,9 +250,11 @@ impl Plan {
     fn prepare(
         core: &InterpreterCore,
         module: &Ir3Module,
+        program: &CompactTier1Program,
         ic: &ModuleIcTable,
         lo: usize,
         ops: &[FastOp],
+        limits: &Limits<'_>,
     ) -> Option<Self> {
         let header = core.ip.checked_sub(lo)?;
         let len = ops.len();
@@ -307,6 +313,24 @@ impl Plan {
         let registers = core.registers.value.get(base..base + regs)?;
         let scan = ops.iter().any(|op| op.opcode == Op::GetProperty);
         let rows = ops.iter().any(|op| op.opcode == Op::NewObject);
+        let site = ops.iter().position(|op| op.opcode == Op::Call);
+        if let Some(ip) = site {
+            // The producer and its observations have one fixed position
+            // in every taken trip. Its target is loaded from the live slot.
+            let load = ops.get(ip.checked_sub(1)?)?;
+            if rows
+                || scan
+                || ip >= header
+                || load.opcode != Op::LoadName
+                || load.dst != ops[ip].lhs
+                || ops[ip].payload != 0
+                || ops[..header]
+                    .iter()
+                    .any(|op| matches!(op.opcode, Op::JumpIf | Op::JumpIfNot))
+            {
+                return None;
+            }
+        }
         if rows && scan {
             return None;
         }
@@ -425,6 +449,7 @@ impl Plan {
                             {
                                 Cell::Integer(n)
                             }
+                            Value::Closure(id) if site == Some(ip + 1) => Cell::Closure(id),
                             Value::Object(id) if scan && id != global => Cell::Array(id),
                             Value::Object(id)
                                 if id != global && array.is_none_or(|old| old == id) =>
@@ -449,6 +474,7 @@ impl Plan {
                 }
                 Op::GetProperty | Op::GetPropertyStatic => reads |= bit,
                 Op::CreateDataProperty | Op::NewObject if rows => {}
+                Op::Call if site == Some(ip) => reads |= bit,
                 Op::CallMethod => calls |= bit,
                 Op::SetProperty | Op::SetPropertySloppy => stores |= bit,
                 Op::JumpIf | Op::JumpIfNot => {
@@ -480,6 +506,18 @@ impl Plan {
                 _ => return None,
             }
         }
+        let producer = if let Some(ip) = site {
+            let Cell::Closure(id) = frame[usize::from(code[ip - 1].lhs)] else {
+                return None;
+            };
+            let producer = Producer::prepare(core, module, program, ic, id, limits)?;
+            if globals[regs..end].contains(&producer.slot) {
+                return None;
+            }
+            Some(producer)
+        } else {
+            None
+        };
         let edit = if scan {
             None
         } else {
@@ -518,6 +556,16 @@ impl Plan {
         for ip in (header..len).chain(0..header) {
             let start = used;
             match ops[ip].opcode {
+                Op::Call => {
+                    for site in producer.as_ref()?.read_sites() {
+                        let IpIcSlot::GlobalName { witness, .. } = ic.slots.get(site)? else {
+                            return None;
+                        };
+                        if !witness.append_mix_words_into(mode, &mut words, &mut used) {
+                            return None;
+                        }
+                    }
+                }
                 Op::LoadName => {
                     let IpIcSlot::GlobalName { witness, .. } = ic.slots.get(lo + ip)? else {
                         return None;
@@ -564,6 +612,7 @@ impl Plan {
             global: bindings.map(|(global, shape, ..)| (global, shape)),
             regs,
             edit,
+            producer,
             properties,
             builtin_registers,
             method_destinations,
@@ -617,11 +666,21 @@ impl Plan {
             let result = match op.opcode {
                 Op::LoadInt => Cell::Integer(op.payload as i64),
                 Op::Move | Op::LoadName
-                    if matches!(lhs, Cell::Array(_) | Cell::Integer(_) | Cell::Boolean(_)) =>
+                    if matches!(
+                        lhs,
+                        Cell::Array(_) | Cell::Integer(_) | Cell::Boolean(_) | Cell::Closure(_)
+                    ) =>
                 {
                     lhs
                 }
                 Op::PutName => Cell::Integer(lhs.number()?),
+                Op::Call => {
+                    let producer = self.producer.as_mut()?;
+                    if lhs != Cell::Closure(producer.closure) {
+                        return None;
+                    }
+                    Cell::Integer(producer.call()?)
+                }
                 Op::GetPropertyStatic if matches!(lhs, Cell::Array(_)) => match self.properties[ip]
                 {
                     Cell::Unknown => Cell::Integer(queue.len() as i64),
@@ -901,11 +960,14 @@ impl Plan {
                 len += end - start;
             }
         }
+        // The call occupies one span, with one event for each binding
+        // read inside it. All paths containing a producer are straight.
+        let extra = self.producer.as_ref().map_or(0, |p| p.observations() - 1);
         program.witness_folds.fold(
             mode,
             witness,
             &self.words[..len],
-            u64::from((self.reads & path).count_ones()),
+            u64::from((self.reads & path).count_ones()) + extra,
             iterations,
         );
     }
@@ -949,11 +1011,17 @@ pub(super) fn attempt(
     }) {
         return limits.defer();
     }
-    let Some(mut plan) = Plan::prepare(core, module, ic, lo, ops) else {
+    let Some(mut plan) = Plan::prepare(core, module, program, ic, lo, ops, &limits) else {
         return AttemptOutcome::Ineligible;
     };
     let count = |mask: u32| u64::from(mask.count_ones());
-    let ticks = ops.len() as u64 + 2 * count(plan.names) + 6 * count(plan.stores);
+    let callee_ops = plan.producer.as_ref().map_or(0, Producer::opcodes);
+    let callee_extra = 2 * plan.producer.as_ref().map_or(0, Producer::observations);
+    let ticks = ops.len() as u64
+        + 2 * count(plan.names)
+        + 6 * count(plan.stores)
+        + callee_ops
+        + callee_extra;
     let Some(window) = limits.window(core, ticks) else {
         return limits.defer();
     };
@@ -979,14 +1047,18 @@ pub(super) fn attempt(
     // exactly the same charged register set at the next loop header.
     let temporary_bytes =
         u64::from((plan.method_destinations & !plan.builtin_registers).count_ones())
-            * InterpreterCore::estimate_string_bytes("");
+            * InterpreterCore::estimate_string_bytes("")
+            + plan.producer.as_ref().map_or(0, |p| p.frame_bytes);
     let Some(available) = limits.heap_headroom.checked_sub(temporary_bytes) else {
         return AttemptOutcome::Ineligible;
     };
     let before = source.len() as u32;
     let mut queue = Queue::new(source, available);
     let max_edits = (plan.calls | plan.stores).count_ones().max(1);
-    let cap = window.cap.min(STAGED as u64 / u64::from(max_edits));
+    let cap = window
+        .cap
+        .min(STAGED as u64 / u64::from(max_edits))
+        .min(plan.producer.as_ref().map_or(u64::MAX, |p| p.cap));
     let mut observed = None;
     let mut iterations = 0;
     let mut poll = window.first_interval;
@@ -1063,11 +1135,20 @@ pub(super) fn attempt(
     ) else {
         return AttemptOutcome::Ineligible;
     };
-    let dirty_end = plan.publish(core, written);
-    let extra = 2 * count(plan.names & path)
+    let mut dirty_end = plan.publish(core, written);
+    let calls = plan.producer.as_ref().map(|producer| {
+        let (global, shape) = plan.global.expect("guarded producer binding");
+        dirty_end = dirty_end.max(producer.publish(core, global, shape));
+        #[cfg(test)]
+        PRODUCER_TRIPS.with(|total| total.set(total.get() + iterations));
+        Calls::Direct(producer.function, iterations)
+    });
+    let extra = callee_extra
+        + 2 * count(plan.names & path)
         + 4 * count(plan.stores & path & !appends)
         + (3 + u64::from(edit.proto_steps)) * count(appends);
-    let writes = count(path & !plan.branches)
+    let writes = callee_ops
+        + count(path & !plan.branches)
         + 2 * count(plan.calls & path)
         + 5 * count(plan.stores & path & !appends)
         + 7 * count(appends);
@@ -1081,21 +1162,26 @@ pub(super) fn attempt(
         iterations,
         allocations: 0,
         heap_delta,
-        calls: None,
+        calls,
         #[cfg(test)]
         reduced: 0,
-        ticks: (count(path) + extra) * iterations,
+        ticks: (count(path) + callee_ops + extra) * iterations,
         extra_ticks: extra * iterations,
         writes: writes * iterations,
         dirty_end,
         det_witness: witness,
         written_oids,
-        written_oid_len: if written >> plan.regs == 0 { 1 } else { 2 },
+        written_oid_len: if written >> plan.regs == 0 && plan.producer.is_none() {
+            1
+        } else {
+            2
+        },
     })
 }
 
 #[cfg(test)]
 thread_local! {
+    pub(in crate::baseline_interpreter::compact_fast_paths) static PRODUCER_TRIPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     pub(in crate::baseline_interpreter::compact_fast_paths) static ARRAY_BATCH_TRIPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     pub(in crate::baseline_interpreter::compact_fast_paths) static ARRAY_SCAN_TRIPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     pub(in crate::baseline_interpreter::compact_fast_paths) static ARRAY_ROW_TRIPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };

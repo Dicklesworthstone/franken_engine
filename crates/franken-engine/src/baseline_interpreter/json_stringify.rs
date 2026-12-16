@@ -496,6 +496,50 @@ fn visit_plain_json_fields(
         .all(|(key, value)| PlainJsonScalar::read(value).is_some_and(|scalar| visit(key, scalar)))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum PlainLeaf {
+    Appended,
+    Reserve(usize),
+}
+
+/// Size a leaf and emit its fields in the same visit while its entire
+/// conservative bound fits already charged storage. Discovering a nested
+/// value, an overlong field or a needed reserve leaves the prefix intact.
+fn try_append_json_leaf(
+    properties: &ObjectProperties,
+    out: &mut Vec<u8>,
+    max_string_size: usize,
+) -> Option<PlainLeaf> {
+    let start = out.len();
+    let available = out.capacity() - start;
+    let limit = max_string_size.saturating_sub(start).min(4096);
+    if limit < 2 {
+        return None;
+    }
+    let mut bound = 2usize;
+    let mut emitted = false;
+    if available >= bound {
+        out.push(b'{');
+    }
+    let complete = visit_plain_json_fields(properties, |key, scalar| {
+        bound = bound.saturating_add(scalar.bound(Some(key)));
+        if bound > limit {
+            return false;
+        }
+        if bound <= available {
+            scalar.append(out, Some(key), &mut emitted);
+        }
+        true
+    });
+    if complete && bound <= available {
+        out.push(b'}');
+        Some(PlainLeaf::Appended)
+    } else {
+        out.truncate(start);
+        complete.then_some(PlainLeaf::Reserve(bound))
+    }
+}
+
 impl InterpreterCore {
     pub(super) fn json_stringify_builtin(
         &mut self,
@@ -1510,7 +1554,7 @@ impl InterpreterCore {
                                         // Zero-allocation fast path for plain leaf objects
                                         // (<= 16 default-enumerable properties, all primitive
                                         // values): avoids per-object Vec, String, and Value clones.
-                                        let leaf_upper_bound = if prop_count <= 16 {
+                                        let leaf = if prop_count <= 16 {
                                             self.heap.get(oid.0 as usize).and_then(|obj| {
                                                 if !obj.property_attributes_is_empty() {
                                                     return None;
@@ -1530,49 +1574,39 @@ impl InterpreterCore {
                                                 {
                                                     return None;
                                                 }
-                                                let mut bound = 2usize; // "{}"
-                                                let all_ok = visit_plain_json_fields(
+                                                try_append_json_leaf(
                                                     &obj.properties,
-                                                    |key, scalar| {
-                                                        bound = bound.saturating_add(
-                                                            scalar.bound(Some(key)),
-                                                        );
-                                                        bound <= 4096
-                                                    },
-                                                );
-                                                if all_ok
-                                                    && out.len().checked_add(bound)?
-                                                        <= max_string_size
-                                                {
-                                                    Some(bound)
-                                                } else {
-                                                    None
-                                                }
+                                                    &mut out,
+                                                    max_string_size,
+                                                )
                                             })
                                         } else {
                                             None
                                         };
-                                        if let Some(upper_bound) = leaf_upper_bound {
-                                            ensure_out_capacity!(upper_bound);
-                                            let Some(obj) = self.heap.get(oid.0 as usize) else {
-                                                break;
-                                            };
-                                            out.push(b'{');
-                                            let mut emitted = false;
-                                            if !visit_plain_json_fields(
-                                                &obj.properties,
-                                                |key, scalar| {
-                                                    scalar.append(
-                                                        &mut out,
-                                                        Some(key),
-                                                        &mut emitted,
-                                                    );
-                                                    true
-                                                },
-                                            ) {
-                                                return Ok(());
+                                        if let Some(leaf) = leaf {
+                                            if let PlainLeaf::Reserve(upper_bound) = leaf {
+                                                ensure_out_capacity!(upper_bound);
+                                                let Some(obj) = self.heap.get(oid.0 as usize)
+                                                else {
+                                                    break;
+                                                };
+                                                out.push(b'{');
+                                                let mut emitted = false;
+                                                if !visit_plain_json_fields(
+                                                    &obj.properties,
+                                                    |key, scalar| {
+                                                        scalar.append(
+                                                            &mut out,
+                                                            Some(key),
+                                                            &mut emitted,
+                                                        );
+                                                        true
+                                                    },
+                                                ) {
+                                                    return Ok(());
+                                                }
+                                                out.push(b'}');
                                             }
-                                            out.push(b'}');
                                         } else if let Some(shape) = self
                                             .heap
                                             .get(oid.0 as usize)
@@ -2774,6 +2808,54 @@ mod tests {
             );
             assert!(emitted);
             assert_eq!(out.as_slice(), &[b'x'; 250]);
+            assert_eq!(out.capacity(), capacity);
+        }
+    }
+
+    #[test]
+    fn plain_json_leaf_checks_growth_and_rolls_back_late_failures() {
+        let mut core = core();
+        let mut row = |tail| {
+            core.alloc_object_with_properties(&[
+                ("idx", Value::Int(7)),
+                ("omit", Value::Undefined),
+                ("value", tail),
+            ])
+            .unwrap()
+        };
+        let simple = row(Value::str("π\n\"\\"));
+        let nested = row(Value::Object(simple));
+        let long = row(Value::str("x".repeat(700)));
+        // Braces, two escaped key bounds, a number, and five UTF-8 bytes.
+        // The omitted property has no output cost.
+        let bound = 2 + (3 * 6 + 4 + 32) + (5 * 6 + 4 + 5 * 6 + 2);
+        for spare in [0, 1, 2, 64, bound - 1, bound, bound + 1] {
+            let mut out = Vec::with_capacity(bound + 2);
+            let capacity = out.capacity();
+            out.resize(capacity - spare, b'[');
+            let prefix = out.clone();
+            let get = |id: ObjectId| &core.heap.get(id.0 as usize).unwrap().properties;
+            assert_eq!(
+                try_append_json_leaf(get(simple), &mut out, prefix.len() + bound - 1),
+                None
+            );
+            assert_eq!(out, prefix);
+            for other in [nested, long] {
+                assert_eq!(try_append_json_leaf(get(other), &mut out, 8192), None);
+                assert_eq!(out, prefix);
+            }
+            let outcome = try_append_json_leaf(get(simple), &mut out, prefix.len() + bound);
+            if spare < bound {
+                assert_eq!(outcome, Some(PlainLeaf::Reserve(bound)));
+                assert_eq!(out, prefix);
+            } else {
+                assert_eq!(outcome, Some(PlainLeaf::Appended));
+                assert_eq!(&out[..prefix.len()], prefix.as_slice());
+                assert_eq!(
+                    &out[prefix.len()..],
+                    r#"{"idx":7,"value":"π\n\"\\"}"#.as_bytes()
+                );
+            }
             assert_eq!(out.capacity(), capacity);
         }
     }

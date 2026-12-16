@@ -2633,19 +2633,21 @@ impl InterpreterCore {
         value: &Value,
         next_label: &Label,
     ) -> bool {
-        let existing_label_static = if self.all_register_labels_public {
-            actual_reg < self.register_labels.len()
-        } else {
-            self.register_labels
-                .get(actual_reg)
-                .is_some_and(Self::static_register_label)
-        };
         self.active_execution_context_label().is_none()
-            && self
-                .registers
-                .get(actual_reg)
-                .is_some_and(Self::static_register_value)
-            && existing_label_static
+            && self.static_register_pair_fits(actual_reg, value, next_label)
+    }
+
+    #[inline(always)]
+    fn static_register_pair_fits(
+        &self,
+        actual_reg: usize,
+        value: &Value,
+        next_label: &Label,
+    ) -> bool {
+        self.registers
+            .get(actual_reg)
+            .is_some_and(Self::static_register_value)
+            && self.register_labels.is_static(actual_reg)
             && Self::static_register_value(value)
             && Self::static_register_label(next_label)
             && !self.memory_request_exceeds_budget(
@@ -2709,16 +2711,11 @@ impl InterpreterCore {
             .unwrap_or(0);
         let previous_label = self.register_labels.get(actual_reg);
         let previous_label_bytes = previous_label.map(Self::estimate_label_bytes).unwrap_or(0);
-        let context_dominates = self
+        let context = self
             .active_execution_context_label()
-            .is_some_and(|context| previous_label.is_none_or(|current| context > current));
-        let next_label_bytes = if context_dominates {
-            self.active_execution_context_label()
-                .map(Self::estimate_label_bytes)
-                .unwrap_or(0)
-        } else {
-            previous_label_bytes
-        };
+            .filter(|&context| previous_label.is_none_or(|current| context > current));
+        let context_dominates = context.is_some();
+        let next_label_bytes = context.map_or(previous_label_bytes, Self::estimate_label_bytes);
         let new_value_bytes = Self::estimate_value_bytes(&value);
         let projected = self
             .estimated_memory_bytes
@@ -2745,8 +2742,9 @@ impl InterpreterCore {
             self.register_labels.resize_public(actual_reg + 1);
         }
         if context_dominates {
-            let previous_label = self.register_labels.set(actual_reg, Label::Public);
-            drop(previous_label);
+            if previous_label_bytes != 0 {
+                drop(self.register_labels.set(actual_reg, Label::Public));
+            }
             let next_label = self
                 .active_execution_context_label()
                 .expect("dominant inline callback context was checked")
@@ -2775,7 +2773,20 @@ impl InterpreterCore {
             });
         }
         let actual_reg = self.register_base + reg as usize;
-        if self.static_register_write_eligible(actual_reg, &value, &label) {
+        // A non-Public context still permits a zero-byte replacement once
+        // the winning label is known. A custom winner must be budgeted
+        // before cloning its name, including when it dominates a built-in.
+        let label = if let Some(context) = self.active_execution_context_label()
+            && context > &label
+        {
+            if !Self::static_register_label(context) {
+                return self.write_reg_with_label_accounted(actual_reg, value, label);
+            }
+            context.clone()
+        } else {
+            label
+        };
+        if self.static_register_pair_fits(actual_reg, &value, &label) {
             // The existing and replacement value/label pairs own zero dynamic
             // bytes. Keep seed materialization and epoch advancement exact,
             // then replace both parallel register files as one logical write.
@@ -2810,16 +2821,11 @@ impl InterpreterCore {
             .get(actual_reg)
             .map(Self::estimate_label_bytes)
             .unwrap_or(0);
-        let context_dominates = self
+        let context = self
             .active_execution_context_label()
-            .is_some_and(|context| context > &label);
-        let next_label_bytes = if context_dominates {
-            self.active_execution_context_label()
-                .map(Self::estimate_label_bytes)
-                .unwrap_or(0)
-        } else {
-            Self::estimate_label_bytes(&label)
-        };
+            .filter(|&context| context > &label);
+        let context_dominates = context.is_some();
+        let next_label_bytes = Self::estimate_label_bytes(context.unwrap_or(&label));
         let new_value_bytes = Self::estimate_value_bytes(&value);
         let requested_bytes = self
             .estimated_memory_bytes
@@ -2840,9 +2846,10 @@ impl InterpreterCore {
         if actual_reg >= self.register_labels.len() {
             self.register_labels.resize_public(actual_reg + 1);
         }
-        let previous_label = self.register_labels.set(actual_reg, Label::Public);
-        drop(previous_label);
         let next_label = if context_dominates {
+            if previous_label_bytes != 0 {
+                drop(self.register_labels.set(actual_reg, Label::Public));
+            }
             drop(label);
             self.active_execution_context_label()
                 .expect("dominant inline callback context was checked")

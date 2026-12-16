@@ -846,12 +846,21 @@ impl TaggedValArena {
 // ---------------------------------------------------------------------------
 
 static PUBLIC_LABEL: Label = Label::Public;
+static BUILTIN_TAINTS: [Label; 4] = [
+    Label::Internal,
+    Label::Confidential,
+    Label::Secret,
+    Label::TopSecret,
+];
 
-/// Packed 1-bit-per-register Public taint bitset paired with a sparse
-/// `BTreeMap<usize, Label>` for non-Public slots (`RC-1210-4A`).
+/// Packed 1-bit-per-register Public taint bitset (`RC-1210-4A`).
 ///
 /// - Bit `0` at `taint_words[idx >> 6] & (1 << (idx & 63))` means `Label::Public`.
-/// - Bit `1` means `non_public[&idx]` holds the exact non-Public [`Label`].
+/// - At a set bit, a custom label takes priority over the two-bit built-in
+///   code. Custom labels keep their full name and level even at level zero.
+/// - The code is irrelevant at a clear bit. Reusing the slot always sets
+///   both bits before exposing a built-in label. Code zero is Internal,
+///   so a file containing only Public and Internal needs no code storage.
 /// - Replaces `Vec<Label>` (32–40 B/slot) with **1 bit/slot** (256x smaller) on
 ///   Public compute frames, enabling O(1) word-level frame range checks and
 ///   zero-clone `resize`/`clear_range` operations while preserving exact dynamic
@@ -860,7 +869,9 @@ static PUBLIC_LABEL: Label = Label::Public;
 pub struct RegisterTaintBitset {
     len: usize,
     taint_words: Vec<u64>,
-    non_public: BTreeMap<usize, Label>,
+    tainted: usize,
+    codes: Vec<u64>,
+    custom: BTreeMap<usize, Label>,
 }
 
 impl RegisterTaintBitset {
@@ -870,7 +881,7 @@ impl RegisterTaintBitset {
         Self {
             len,
             taint_words: vec![0u64; len.div_ceil(64)],
-            non_public: BTreeMap::new(),
+            ..Self::default()
         }
     }
 
@@ -880,8 +891,7 @@ impl RegisterTaintBitset {
         let mut bitset = Self::new(len);
         for (idx, label) in labels.into_iter().enumerate() {
             if !matches!(&label, Label::Public) {
-                bitset.taint_words[idx >> 6] |= 1u64 << (idx & 63);
-                bitset.non_public.insert(idx, label);
+                bitset.set(idx, label);
             }
         }
         bitset
@@ -906,13 +916,13 @@ impl RegisterTaintBitset {
     /// Number of currently non-Public register slots.
     #[inline(always)]
     pub fn tainted_count(&self) -> usize {
-        self.non_public.len()
+        self.tainted
     }
 
     /// `true` iff every slot in `0..self.len` has `Label::Public` (O(1)).
     #[inline(always)]
     pub fn is_all_public(&self) -> bool {
-        self.non_public.is_empty()
+        self.tainted == 0
     }
 
     /// `true` iff slot `idx` is in bounds and holds `Label::Public`.
@@ -921,10 +931,16 @@ impl RegisterTaintBitset {
         idx < self.len && ((self.taint_words[idx >> 6] >> (idx & 63)) & 1) == 0
     }
 
+    /// Only a custom label can own dynamically charged bytes.
+    #[inline]
+    pub(super) fn is_static(&self, idx: usize) -> bool {
+        idx < self.len && (self.custom.is_empty() || !self.custom.contains_key(&idx))
+    }
+
     /// Word-level O(range / 64) check: `true` iff every slot in `range` is `Label::Public`.
     #[inline]
     pub fn is_range_public(&self, range: Range<usize>) -> bool {
-        if self.non_public.is_empty() {
+        if self.is_all_public() {
             return true;
         }
         let start = range.start.min(self.len);
@@ -964,8 +980,24 @@ impl RegisterTaintBitset {
         if ((self.taint_words[idx >> 6] >> (idx & 63)) & 1) == 0 {
             Some(&PUBLIC_LABEL)
         } else {
-            self.non_public.get(&idx).or(Some(&PUBLIC_LABEL))
+            Some(self.tainted_label(idx))
         }
+    }
+
+    #[inline]
+    fn builtin_label(&self, idx: usize) -> &'static Label {
+        let word = self.codes.get(idx >> 5).copied().unwrap_or(0);
+        &BUILTIN_TAINTS[((word >> ((idx & 31) * 2)) & 3) as usize]
+    }
+
+    #[inline]
+    fn tainted_label(&self, idx: usize) -> &Label {
+        if !self.custom.is_empty()
+            && let Some(label) = self.custom.get(&idx)
+        {
+            return label;
+        }
+        self.builtin_label(idx)
     }
 
     /// Replace the label at `idx` (must be `< self.len`), returning the previous label.
@@ -979,17 +1011,47 @@ impl RegisterTaintBitset {
         let word_idx = idx >> 6;
         let bit = 1u64 << (idx & 63);
         let was_tainted = (self.taint_words[word_idx] & bit) != 0;
-        if matches!(&label, Label::Public) {
+        let previous = if !was_tainted {
+            Label::Public
+        } else if !self.custom.is_empty()
+            && let Some(old) = self.custom.remove(&idx)
+        {
+            old
+        } else {
+            self.builtin_label(idx).clone()
+        };
+        if matches!(label, Label::Public) {
             if was_tainted {
                 self.taint_words[word_idx] &= !bit;
-                self.non_public.remove(&idx).unwrap_or(Label::Public)
-            } else {
-                Label::Public
+                self.tainted -= 1;
             }
-        } else {
-            self.taint_words[word_idx] |= bit;
-            self.non_public.insert(idx, label).unwrap_or(Label::Public)
+            return previous;
         }
+        if !was_tainted {
+            self.taint_words[word_idx] |= bit;
+            self.tainted += 1;
+        }
+        let code = match label {
+            Label::Public => unreachable!(),
+            Label::Internal => 0,
+            Label::Confidential => 1,
+            Label::Secret => 2,
+            Label::TopSecret => 3,
+            Label::Custom { .. } => {
+                self.custom.insert(idx, label);
+                return previous;
+            }
+        };
+        let index = idx >> 5;
+        if index >= self.codes.len() {
+            if code == 0 {
+                return previous;
+            }
+            self.codes.resize(index + 1, 0);
+        }
+        let shift = (idx & 31) * 2;
+        self.codes[index] = (self.codes[index] & !(3 << shift)) | (code << shift);
+        previous
     }
 
     /// Grow or shrink the logical length; new slots default to `Label::Public`.
@@ -1014,8 +1076,7 @@ impl RegisterTaintBitset {
         self.resize_public(new_len);
         if new_len > old_len && !matches!(&fill, Label::Public) {
             for idx in old_len..new_len {
-                self.taint_words[idx >> 6] |= 1u64 << (idx & 63);
-                self.non_public.insert(idx, fill.clone());
+                self.set(idx, fill.clone());
             }
         }
     }
@@ -1033,17 +1094,9 @@ impl RegisterTaintBitset {
         if new_len >= self.len {
             return;
         }
-        if !self.non_public.is_empty() {
-            let _ = self.non_public.split_off(&new_len);
-        }
-        let needed_words = new_len.div_ceil(64);
-        self.taint_words.truncate(needed_words);
-        let rem = new_len & 63;
-        if rem != 0
-            && let Some(last) = self.taint_words.last_mut()
-        {
-            *last &= (1u64 << rem) - 1;
-        }
+        self.clear_range_returning_released_bytes(new_len..self.len);
+        self.taint_words.truncate(new_len.div_ceil(64));
+        self.codes.truncate(new_len.div_ceil(32));
         self.len = new_len;
     }
 
@@ -1051,13 +1104,15 @@ impl RegisterTaintBitset {
     pub fn clear(&mut self) {
         self.len = 0;
         self.taint_words.clear();
-        self.non_public.clear();
+        self.tainted = 0;
+        self.codes.clear();
+        self.custom.clear();
     }
 
     /// Clear every slot in `range` back to `Label::Public`, returning the exact
     /// dynamic label bytes released (`O(range / 64)` when Public; touches only set bits).
     pub fn clear_range_returning_released_bytes(&mut self, range: Range<usize>) -> u64 {
-        if self.non_public.is_empty() {
+        if self.is_all_public() {
             return 0;
         }
         let start = range.start.min(self.len);
@@ -1088,11 +1143,15 @@ impl RegisterTaintBitset {
                 continue;
             }
             self.taint_words[word_idx] &= !bits;
+            self.tainted -= bits.count_ones() as usize;
+            if self.custom.is_empty() {
+                continue;
+            }
             let base = word_idx << 6;
             while bits != 0 {
                 let tz = bits.trailing_zeros() as usize;
                 bits &= bits - 1;
-                if let Some(prev) = self.non_public.remove(&(base + tz)) {
+                if let Some(prev) = self.custom.remove(&(base + tz)) {
                     released =
                         released.saturating_add(InterpreterCore::estimate_label_bytes(&prev));
                 }
@@ -1103,7 +1162,7 @@ impl RegisterTaintBitset {
 
     /// Compute the exact dynamic label bytes owned by slots in `range` (`O(tainted)`).
     pub fn range_memory_bytes(&self, range: Range<usize>) -> u64 {
-        if self.non_public.is_empty() {
+        if self.custom.is_empty() {
             return 0;
         }
         let start = range.start.min(self.len);
@@ -1112,7 +1171,7 @@ impl RegisterTaintBitset {
             return 0;
         }
         let mut total = 0u64;
-        for (_, label) in self.non_public.range(start..end) {
+        for (_, label) in self.custom.range(start..end) {
             total = total.saturating_add(InterpreterCore::estimate_label_bytes(label));
         }
         total
@@ -1121,11 +1180,11 @@ impl RegisterTaintBitset {
     /// Compute the exact dynamic label bytes across all slots (`O(tainted)`, O(1) when Public).
     #[inline]
     pub fn total_memory_bytes(&self) -> u64 {
-        if self.non_public.is_empty() {
+        if self.custom.is_empty() {
             return 0;
         }
         let mut total = 0u64;
-        for label in self.non_public.values() {
+        for label in self.custom.values() {
             total = total.saturating_add(InterpreterCore::estimate_label_bytes(label));
         }
         total
@@ -1133,17 +1192,42 @@ impl RegisterTaintBitset {
 
     /// Highest index `< end` whose label is non-Public, plus 1 (or `start` if all Public).
     pub fn last_non_public_end(&self, start: usize, end: usize) -> usize {
-        if self.non_public.is_empty() {
+        if self.is_all_public() {
             return start;
         }
         let end = end.min(self.len);
         if start >= end {
             return start;
         }
-        self.non_public
-            .range(start..end)
-            .next_back()
-            .map_or(start, |(&idx, _)| idx + 1)
+        let last = (end - 1) >> 6;
+        let mut mask = u64::MAX >> (63 - ((end - 1) & 63));
+        for word in (start >> 6..=last).rev() {
+            let bits = self.taint_words[word] & mask;
+            if bits != 0 {
+                return start.max((word << 6) + 64 - bits.leading_zeros() as usize);
+            }
+            mask = u64::MAX;
+        }
+        start
+    }
+
+    fn set_bits(word: usize, mut bits: u64) -> impl Iterator<Item = usize> {
+        std::iter::from_fn(move || {
+            if bits == 0 {
+                return None;
+            }
+            let index = (word << 6) + bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            Some(index)
+        })
+    }
+
+    fn entries(&self) -> impl Iterator<Item = (usize, &Label)> {
+        self.taint_words
+            .iter()
+            .enumerate()
+            .flat_map(|(word, &bits)| Self::set_bits(word, bits))
+            .map(|idx| (idx, self.tainted_label(idx)))
     }
 
     /// Materialize `range` into a dense `Vec<Label>` (used only on cold suspend/snapshot paths).
@@ -1151,9 +1235,13 @@ impl RegisterTaintBitset {
         let start = range.start.min(self.len);
         let end = range.end.min(self.len);
         let mut out = vec![Label::Public; end.saturating_sub(start)];
-        if !self.non_public.is_empty() && start < end {
-            for (&idx, label) in self.non_public.range(start..end) {
-                out[idx - start] = label.clone();
+        if !self.is_all_public() && start < end {
+            for word in start >> 6..end.div_ceil(64) {
+                for idx in Self::set_bits(word, self.taint_words[word]) {
+                    if (start..end).contains(&idx) {
+                        out[idx - start] = self.tainted_label(idx).clone();
+                    }
+                }
             }
         }
         out
@@ -1169,14 +1257,14 @@ impl RegisterTaintBitset {
     pub fn take_prefix_as_vec(&mut self, prefix_len: usize) -> Vec<Label> {
         let end = prefix_len.min(self.len);
         let mut out = vec![Label::Public; end];
-        if self.non_public.is_empty() || end == 0 {
+        if self.is_all_public() || end == 0 {
             return out;
         }
-        let keys: Vec<usize> = self.non_public.range(0..end).map(|(&k, _)| k).collect();
-        for idx in keys {
-            if let Some(label) = self.non_public.remove(&idx) {
-                self.taint_words[idx >> 6] &= !(1u64 << (idx & 63));
-                out[idx] = label;
+        for word in 0..end.div_ceil(64) {
+            for idx in Self::set_bits(word, self.taint_words[word]) {
+                if idx < end {
+                    out[idx] = self.set(idx, Label::Public);
+                }
             }
         }
         out
@@ -1199,7 +1287,9 @@ impl Index<usize> for RegisterTaintBitset {
 
 impl PartialEq for RegisterTaintBitset {
     fn eq(&self, other: &Self) -> bool {
-        self.len == other.len && self.non_public == other.non_public
+        self.len == other.len
+            && self.tainted == other.tainted
+            && (self.is_all_public() || self.entries().eq(other.entries()))
     }
 }
 
@@ -1223,7 +1313,7 @@ impl fmt::Debug for RegisterTaintBitset {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RegisterTaintBitset")
             .field("len", &self.len)
-            .field("non_public", &self.non_public)
+            .field("non_public", &self.entries().collect::<BTreeMap<_, _>>())
             .finish()
     }
 }
@@ -1403,6 +1493,178 @@ mod tests {
             let tv = TaggedVal::from_value(&v, &mut arena);
             assert_eq!(tv.to_value(&arena), Some(v));
         }
+    }
+
+    #[test]
+    fn register_taint_bitset_matches_dense_labels_after_reuse_and_suspend() {
+        let labels = [
+            Label::Public,
+            Label::Internal,
+            Label::Confidential,
+            Label::Secret,
+            Label::TopSecret,
+            Label::Custom {
+                name: "public-level".into(),
+                level: 0,
+            },
+            Label::Custom {
+                name: "audit".into(),
+                level: 3,
+            },
+            Label::Custom {
+                name: "different".into(),
+                level: 3,
+            },
+        ];
+        let bytes = |values: &[Label]| {
+            values
+                .iter()
+                .map(InterpreterCore::estimate_label_bytes)
+                .sum::<u64>()
+        };
+        let mut packed = RegisterTaintBitset::new(257);
+        let mut dense = vec![Label::Public; 257];
+        for i in [0, 31, 32, 63, 64, 95, 96, 127, 128, 255, 256] {
+            packed.set(i, Label::Internal);
+            dense[i] = Label::Internal;
+        }
+        assert!(packed.codes.is_empty() && packed.custom.is_empty());
+        let mut seed = 0x43f5_029a_u32;
+        for step in 0..2048 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let a = (seed as usize) % dense.len();
+            let b = (seed >> 16) as usize % (dense.len() + 1);
+            let range = a.min(b)..a.max(b);
+            let label = labels[(seed >> 11) as usize % labels.len()].clone();
+            match step % 23 {
+                7 => {
+                    assert_eq!(
+                        packed.clear_range_returning_released_bytes(range.clone()),
+                        bytes(&dense[range.clone()])
+                    );
+                    dense[range.clone()].fill(Label::Public);
+                }
+                13 => {
+                    let end = a + 1;
+                    assert_eq!(packed.take_prefix_as_vec(end), dense[..end]);
+                    dense[..end].fill(Label::Public);
+                }
+                18 => {
+                    let size = (seed >> 16) as usize % 257 + 1;
+                    packed.resize(size, label.clone());
+                    dense.resize(size, label);
+                }
+                22 => {
+                    packed.truncate(a);
+                    dense.truncate(a);
+                    packed.resize_public(257);
+                    dense.resize(257, Label::Public);
+                }
+                _ => assert_eq!(
+                    packed.set(a, label.clone()),
+                    std::mem::replace(&mut dense[a], label)
+                ),
+            }
+            assert_eq!(packed.to_vec(), dense, "step {step}");
+            assert_eq!(packed, RegisterTaintBitset::from_vec(dense.clone()));
+            let count = dense
+                .iter()
+                .filter(|label| **label != Label::Public)
+                .count();
+            assert_eq!(packed.tainted_count(), count);
+            assert_eq!(packed.is_all_public(), count == 0);
+            assert_eq!(packed.total_memory_bytes(), bytes(&dense));
+            let lo = range.start.min(dense.len());
+            let hi = range.end.min(dense.len());
+            let values = &dense[lo..hi];
+            assert_eq!(packed.to_vec_range(range.clone()), values);
+            assert_eq!(packed.range_memory_bytes(range.clone()), bytes(values));
+            assert_eq!(
+                packed.last_non_public_end(lo, hi),
+                values
+                    .iter()
+                    .rposition(|label| *label != Label::Public)
+                    .map_or(lo, |offset| lo + offset + 1)
+            );
+            assert_eq!(
+                packed.is_range_public(lo..hi),
+                values.iter().all(|label| *label == Label::Public)
+            );
+            assert!(!packed.is_static(dense.len()));
+            for (idx, label) in dense.iter().enumerate() {
+                assert_eq!(
+                    packed.is_static(idx),
+                    !matches!(label, Label::Custom { .. })
+                );
+            }
+        }
+        packed.clear();
+        packed.resize_public(65);
+        assert_eq!(packed, RegisterTaintBitset::new(65));
+    }
+
+    #[test]
+    fn register_taint_bitset_context_writes_preserve_labels_and_exact_charges() {
+        use crate::baseline_interpreter::{InterpreterConfig, InterpreterError};
+        let mut config = InterpreterConfig::quickjs_defaults();
+        config.max_registers = 129;
+        let mut core = InterpreterCore::new(config, "packed-labels");
+        let labels = [
+            Label::Public,
+            Label::Internal,
+            Label::Confidential,
+            Label::Secret,
+            Label::TopSecret,
+            Label::Custom {
+                name: "custom".into(),
+                level: 3,
+            },
+            Label::Custom {
+                name: "upper".repeat(12),
+                level: 8,
+            },
+        ];
+        for context in &labels {
+            core.active_inline_callback_context_label = Some(context.clone());
+            core.sync_estimated_memory_bytes().unwrap();
+            for (i, input) in labels.iter().enumerate() {
+                let expected = context.max(input);
+                let epoch = core.seed_epoch;
+                core.write_reg_with_label(64, Value::Int(i as i64), input.clone())
+                    .unwrap();
+                assert_eq!(core.register_labels.get(64), Some(expected));
+                assert_eq!(core.seed_epoch, epoch.wrapping_add(1));
+                assert_eq!(
+                    core.register_labels_memory_bytes(),
+                    InterpreterCore::estimate_label_bytes(expected)
+                );
+                let cached = core.estimated_memory_bytes();
+                core.sync_estimated_memory_bytes().unwrap();
+                assert_eq!(cached, core.estimated_memory_bytes());
+            }
+        }
+
+        core.active_inline_callback_context_label = None;
+        core.write_reg_with_label(64, Value::Int(7), Label::Secret)
+            .unwrap();
+        let custom = labels.last().unwrap().clone();
+        core.active_inline_callback_context_label = Some(custom.clone());
+        core.sync_estimated_memory_bytes().unwrap();
+        let before = core.estimated_memory_bytes();
+        let charge = InterpreterCore::estimate_label_bytes(&custom);
+        core.config.max_total_memory_bytes = before + charge - 1;
+        assert!(matches!(
+            core.write_reg_with_label(64, Value::Int(8), Label::Internal),
+            Err(InterpreterError::MemoryBudgetExceeded { .. })
+        ));
+        assert_eq!(core.registers[64], Value::Int(7));
+        assert_eq!(core.register_labels[64], Label::Secret);
+        assert_eq!(core.estimated_memory_bytes(), before);
+        core.config.max_total_memory_bytes += 1;
+        core.write_reg_with_label(64, Value::Int(8), Label::Internal)
+            .unwrap();
+        assert_eq!(core.register_labels[64], custom);
+        assert_eq!(core.estimated_memory_bytes(), before + charge);
     }
 
     #[test]

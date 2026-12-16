@@ -3803,10 +3803,14 @@ impl InterpreterCore {
     pub(super) fn fs_dir_entry_value(
         &mut self,
         entry: FsDirEntry,
+        parent_path: &Value,
     ) -> Result<Value, InterpreterError> {
         let object_id = self.alloc_object_with_prototype(None)?;
         self.set_object_brand(object_id, "FsDirent")?;
         self.set_object_property(object_id, "name".to_string(), Value::str(entry.name))?;
+        // The guest owns the spelling (and, for Buffer paths, identity).
+        // Never reconstruct this property from the resolved sandbox path.
+        self.set_object_property(object_id, "parentPath".to_string(), parent_path.clone())?;
         self.set_host_slots(
             object_id,
             HostObjectSlots::FsEntryKind(FsEntryKindSlots {
@@ -3821,6 +3825,7 @@ impl InterpreterCore {
     pub(super) fn fs_meta_result_value(
         &mut self,
         result: FsMetaResult,
+        directory: Option<&Value>,
     ) -> Result<Value, InterpreterError> {
         match result {
             FsMetaResult::Unit | FsMetaResult::Unsigned(_) => Ok(Value::Undefined),
@@ -3831,9 +3836,13 @@ impl InterpreterCore {
                 Ok(Value::Object(self.alloc_array_from_values(&values)?))
             }
             FsMetaResult::DirEntries(entries) => {
+                let parent = directory.ok_or_else(|| InterpreterError::TypeError {
+                    expected: "directory entries from readdir".to_string(),
+                    got: "directory entries without a directory path".to_string(),
+                })?;
                 let mut values = Vec::with_capacity(entries.len());
                 for entry in entries {
-                    values.push(self.fs_dir_entry_value(entry)?);
+                    values.push(self.fs_dir_entry_value(entry, parent)?);
                 }
                 Ok(Value::Object(self.alloc_array_from_values(&values)?))
             }
@@ -4298,7 +4307,12 @@ impl InterpreterCore {
                 _ => Value::Undefined,
             },
             _ => match result.downcast::<FsMetaResult>() {
-                Ok(result) => self.fs_meta_result_value(result)?,
+                Ok(result) => {
+                    let directory = logical_args
+                        .first()
+                        .filter(|_| operation == FsOperation::ReadDir);
+                    self.fs_meta_result_value(result, directory)?
+                }
                 Err(_) => Value::Undefined,
             },
         })

@@ -101,6 +101,37 @@ fn inline_namespace_and_named_calls_all_visit_the_complete_tree_without_write_au
 }
 
 #[test]
+fn shallow_dirent_parents_preserve_lexical_strings_and_buffer_identity() {
+    for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+        let root = tempfile::tempdir().unwrap();
+        tree(root.path());
+        let (lines, _) = run(
+            "const fs=require('node:fs'); const opts={withFileTypes:true}; \
+             const entries=fs.readdirSync('./tree//',opts); const first=entries[0]; \
+             console.log(first.name,first.parentPath,typeof first.path,Object.keys(first).join('|')); \
+             first.parentPath='edited'; console.log(first.parentPath,entries[1].parentPath); \
+             const path=Buffer.from('tree'); \
+             fs.promises.readdir(path,opts).then(rows=>{ \
+               console.log(rows.length,rows.every(e=>e.parentPath===path),rows[0].isDirectory()); \
+             });",
+            root.path(),
+            &["fs_read"],
+            lane,
+            ParseGoal::Script,
+        )
+        .expect("shallow typed results preserve caller paths");
+        assert_eq!(
+            lines,
+            [
+                "a ./tree// undefined name|parentPath",
+                "edited ./tree//",
+                "3 true true"
+            ]
+        );
+    }
+}
+
+#[test]
 fn esm_promise_discovery_protects_globals_and_exposes_lexical_parent_paths() {
     for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
         let root = tempfile::tempdir().unwrap();

@@ -118,6 +118,32 @@ console.log('CRC32_SEED_COMPLETE');
 }
 
 #[test]
+fn checksum_validates_input_before_seed_without_invoking_coercions() {
+    assert_eq!(
+        run(r#"
+const {crc32}=require('node:zlib');
+let calls=0;
+const decoy={valueOf(){calls++;return 1;},toString(){calls++;return 'abc';}};
+for(const input of [new ArrayBuffer(16),null,decoy,undefined]){
+  try{crc32(input,-1);}catch(e){console.log(e instanceof TypeError,e.code);}
+}
+for(const seed of ['1',decoy,null]){
+  try{crc32('abc',seed);}catch(e){console.log(e instanceof TypeError,e.code);}
+}
+for(const seed of [NaN,Infinity,-Infinity]){
+  try{crc32('abc',seed);}catch(e){console.log(e instanceof RangeError,e.code);}
+}
+console.log(calls,crc32('hello',-0),crc32('',4294967295));
+"#),
+        format!(
+            "{}{}0 907060870 4294967295",
+            "true ERR_INVALID_ARG_TYPE\n".repeat(7),
+            "true ERR_OUT_OF_RANGE\n".repeat(3),
+        )
+    );
+}
+
+#[test]
 fn checksum_uses_authentic_byte_windows_instead_of_public_view_metadata() {
     assert_eq!(
         run(r#"

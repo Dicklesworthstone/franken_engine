@@ -14815,6 +14815,133 @@ fn promise_then_absent_handlers_preserve_identity_and_rejection() {
 }
 
 #[test]
+fn zlib_crc32_charges_before_reading_and_keeps_backing_and_seed_labels() {
+    let mut core = test_interpreter();
+    let bytes = (0..196_637_u32)
+        .map(|index| (index * 199 + 17) as u8)
+        .collect::<Vec<_>>();
+    let source = core.alloc_buffer_from_bytes(&bytes).unwrap();
+    core.join_binary_storage_label(source, &Label::Secret)
+        .unwrap();
+    core.write_reg(0, Value::Object(source)).unwrap();
+    core.write_reg(1, Value::Int(0xffff_fff1)).unwrap();
+    core.set_register_label(0, Label::Public).unwrap();
+    core.set_register_label(1, Label::Public).unwrap();
+    let args = RegRange { start: 0, count: 2 };
+    let before = core.instructions_executed;
+    let heap = core.heap.len();
+    core.config.instruction_budget = before + 192;
+    assert!(matches!(
+        core.dispatch_builtin_hostcall("builtin:ZlibCrc32", args, None),
+        Err(InterpreterError::BudgetExhausted { .. })
+    ));
+    assert_eq!(core.instructions_executed, before);
+    assert!(core.pending_hostcall_result_label.is_none());
+    // Node and Bun both yield 1106978183 for this nonzero seed and
+    // three complete 64 KiB windows followed by 29 bytes.
+    core.config.instruction_budget += 1;
+    assert_eq!(
+        core.dispatch_builtin_hostcall("builtin:ZlibCrc32", args, None)
+            .unwrap(),
+        Value::Int(1_106_978_183)
+    );
+    assert_eq!(core.instructions_executed, before + 193);
+    assert_eq!(core.pending_hostcall_result_label, Some(Label::Secret));
+    assert_eq!(core.heap.len(), heap);
+    let view = core.typed_array_view_for_object(source).unwrap().unwrap();
+    assert_eq!(core.typed_array_view_bytes(&view).unwrap(), bytes);
+
+    core.write_reg(0, Value::str("")).unwrap();
+    core.set_register_label(1, Label::Secret).unwrap();
+    core.config.instruction_budget += 1;
+    assert_eq!(
+        core.dispatch_builtin_hostcall("builtin:ZlibCrc32", args, None)
+            .unwrap(),
+        Value::Int(0xffff_fff1)
+    );
+    assert_eq!(core.pending_hostcall_result_label, Some(Label::Secret));
+}
+
+#[test]
+fn zlib_crc32_reads_only_the_data_view_and_refuses_detached_storage() {
+    let mut core = test_interpreter();
+    let source = core.alloc_buffer_from_bytes(b"XREALY").unwrap();
+    let backing = core
+        .typed_array_view_for_object(source)
+        .unwrap()
+        .unwrap()
+        .buffer;
+    let window = core.alloc_data_view_object(backing, 1, 4).unwrap();
+    core.write_reg(0, Value::Object(window)).unwrap();
+    let args = RegRange { start: 0, count: 1 };
+    assert_eq!(
+        core.dispatch_builtin_hostcall("builtin:ZlibCrc32", args, None)
+            .unwrap(),
+        Value::Int(2_686_002_401)
+    );
+    core.detach_array_buffer(backing).unwrap();
+    assert!(matches!(
+        core.dispatch_builtin_hostcall("builtin:ZlibCrc32", args, None),
+        Err(InterpreterError::UncaughtException { value }) if value.contains("TypeError")
+    ));
+    assert!(core.pending_hostcall_result_label.is_none());
+}
+
+#[test]
+fn zlib_crc32_releases_rope_scratch_on_refusal_and_never_joins_the_input() {
+    let mut core = test_interpreter();
+    let piece = JsString::from("x".repeat(2048));
+    let mut rope = piece.clone();
+    for _ in 0..128 {
+        rope = rope.concat(&piece);
+    }
+    assert!(rope.unjoined_concat_children().is_some());
+    core.write_reg(0, Value::Str(rope.clone())).unwrap();
+    core.json_reserve_temporary(17).unwrap();
+    let args = RegRange { start: 0, count: 1 };
+    core.config.instruction_budget = core.instructions_executed + 260;
+    assert!(matches!(
+        core.dispatch_zlib_hostcall("builtin:ZlibCrc32", args),
+        Err(InterpreterError::BudgetExhausted { .. })
+    ));
+    assert_eq!(core.json_parse_temporary_bytes, 17);
+    assert!(core.pending_hostcall_result_label.is_none());
+    core.config.instruction_budget = u64::MAX;
+    assert_eq!(
+        core.dispatch_zlib_hostcall("builtin:ZlibCrc32", args)
+            .unwrap(),
+        Value::Int(2_241_285_434)
+    );
+    assert!(rope.unjoined_concat_children().is_some());
+    assert_eq!(core.json_parse_temporary_bytes, 17);
+    core.json_release_temporary(17);
+}
+
+#[test]
+fn zlib_crc32_never_publishes_on_cancellation_or_counter_overflow() {
+    let mut core = test_interpreter();
+    core.write_reg(0, Value::str("123456789")).unwrap();
+    let args = RegRange { start: 0, count: 1 };
+    core.config.instruction_budget = u64::MAX;
+    core.instructions_executed = u64::MAX;
+    assert!(matches!(
+        core.dispatch_zlib_hostcall("builtin:ZlibCrc32", args),
+        Err(InterpreterError::BudgetExhausted { .. })
+    ));
+    assert_eq!(core.instructions_executed, u64::MAX);
+    core.instructions_executed = 0;
+    let token = CancellationToken::new();
+    token.cancel();
+    core.config.cancellation_token = Some(token);
+    assert!(matches!(
+        core.dispatch_zlib_hostcall("builtin:ZlibCrc32", args),
+        Err(InterpreterError::Cancelled)
+    ));
+    assert_eq!(core.instructions_executed, 0);
+    assert!(core.pending_hostcall_result_label.is_none());
+}
+
+#[test]
 fn zlib_buffer_and_dictionary_backing_labels_reach_output_bd_fdqd4() {
     let mut core = test_interpreter();
     let source = core

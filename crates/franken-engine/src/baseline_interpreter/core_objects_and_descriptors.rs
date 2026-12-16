@@ -3295,15 +3295,181 @@ impl InterpreterCore {
     }
 
     pub(super) fn charge_zlib_work(&mut self, work_cost: u64) -> Result<(), InterpreterError> {
-        let next_executed = self.instructions_executed.saturating_add(work_cost);
-        if next_executed > self.config.instruction_budget {
+        let Some(next_executed) = self
+            .instructions_executed
+            .checked_add(work_cost)
+            .filter(|&next| next <= self.config.instruction_budget)
+        else {
             return Err(InterpreterError::BudgetExhausted {
                 executed: self.instructions_executed,
                 budget: self.config.instruction_budget,
             });
-        }
+        };
         self.instructions_executed = next_executed;
         Ok(())
+    }
+
+    fn zlib_crc32_bytes(&self, mut crc: u32, bytes: &[u8]) -> Result<u32, InterpreterError> {
+        for chunk in bytes.chunks(ZLIB_IO_CHUNK_BYTES) {
+            if self
+                .config
+                .cancellation_token
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+            {
+                return Err(InterpreterError::Cancelled);
+            }
+            crc = zlib_rs::crc32::crc32(crc, chunk);
+        }
+        Ok(crc)
+    }
+
+    /// Walk shared concatenations in byte order. The children of an unjoined
+    /// node are well formed, so the UTF-8 projection cannot split a surrogate
+    /// pair across leaves. An exact leaf projects lone surrogates to U+FFFD.
+    fn zlib_crc32_text(
+        &mut self,
+        mut crc: u32,
+        mut text: JsString,
+        label_bytes: u64,
+    ) -> Result<u32, InterpreterError> {
+        let mut charged = 0;
+        let result = (|| {
+            let mut pending = Vec::new();
+            loop {
+                if let Some([left, right]) = text.unjoined_concat_children() {
+                    if pending.capacity() == 0 {
+                        StringOutputBuffer::reserve(self, &mut charged, label_bytes)?;
+                    }
+                    self.json_charge_work()?;
+                    let required = pending.len() + 1;
+                    StringOutputBuffer::grow_vec(
+                        self,
+                        &mut pending,
+                        required,
+                        usize::MAX,
+                        &mut charged,
+                    )?;
+                    pending.push(right);
+                    text = left;
+                } else {
+                    crc = self.zlib_crc32_bytes(crc, text.as_utf8_projection().as_bytes())?;
+                    let Some(next) = pending.pop() else {
+                        return Ok(crc);
+                    };
+                    text = next;
+                }
+            }
+        })();
+        self.json_release_temporary(charged);
+        result
+    }
+
+    fn zlib_crc32(&mut self, args: RegRange) -> Result<Value, InterpreterError> {
+        if self
+            .config
+            .cancellation_token
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return Err(InterpreterError::Cancelled);
+        }
+        // Include the seed, ambient context and backing storage, even if a
+        // public register holds a subview of a more restricted buffer.
+        let label = self.crypto_invocation_label(args)?;
+        enum Input {
+            Text(JsString),
+            View(ObjectId, usize, usize),
+        }
+        let data = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
+        let input = match data {
+            Value::Str(text) => Input::Text(text),
+            _ => {
+                let (buffer, start, length) = match self.crypto_binary_view_range(&data, false) {
+                    Ok(range) => range,
+                    Err(InterpreterError::TypeError { .. }) => {
+                        return Err(self.crypto_throw_node_error(
+                            "TypeError",
+                            "ERR_INVALID_ARG_TYPE",
+                            "CRC32 data must be a string or an ArrayBuffer view".to_string(),
+                            &label,
+                        ));
+                    }
+                    Err(error) => return Err(error),
+                };
+                if self.buffer_backing(buffer)?.detached {
+                    return Err(self.crypto_throw_node_error(
+                        "TypeError",
+                        "ERR_INVALID_STATE",
+                        "Cannot checksum a detached ArrayBuffer view".to_string(),
+                        &label,
+                    ));
+                }
+                if let Value::Object(id) = data
+                    && let Some(view) = &self
+                        .heap
+                        .get(id.0 as usize)
+                        .ok_or(InterpreterError::ObjectNotFound { id: id.0 })?
+                        .data_view
+                {
+                    Self::reject_out_of_bounds_data_view(view, "crc32")?;
+                }
+                Input::View(buffer, start, length)
+            }
+        };
+        let seed = match self.builtin_arg(args, 1)? {
+            None | Some(Value::Undefined) => Some(0),
+            Some(Value::Int(seed)) => u32::try_from(seed).ok(),
+            Some(Value::Float(seed)) => {
+                let value = seed.inner();
+                ((0.0..=f64::from(u32::MAX)).contains(&value) && value.fract() == 0.0)
+                    .then_some(value as u32)
+            }
+            _ => {
+                return Err(self.crypto_throw_node_error(
+                    "TypeError",
+                    "ERR_INVALID_ARG_TYPE",
+                    "CRC32 value must be a number".to_string(),
+                    &label,
+                ));
+            }
+        };
+        let Some(seed) = seed else {
+            return Err(self.crypto_throw_node_error(
+                "RangeError",
+                "ERR_OUT_OF_RANGE",
+                "CRC32 value must be an unsigned 32-bit integer".to_string(),
+                &label,
+            ));
+        };
+        let work = |len| {
+            u64::try_from(len)
+                .unwrap_or(u64::MAX)
+                .div_ceil(ZLIB_WORK_UNIT_BYTES)
+                .max(1)
+        };
+        let crc = match input {
+            Input::View(buffer, start, length) => {
+                self.charge_zlib_work(work(length))?;
+                // The range was checked on this backing above. No guest code
+                // or coercions can resize or detach it before this read.
+                let bytes = self
+                    .buffer_backing(buffer)?
+                    .bytes
+                    .get(start..)
+                    .and_then(|tail| tail.get(..length))
+                    .ok_or_else(|| InterpreterError::RangeError {
+                        message: "CRC32 view exceeds its backing storage".to_string(),
+                    })?;
+                self.zlib_crc32_bytes(seed, bytes)?
+            }
+            Input::Text(text) => {
+                self.charge_zlib_work(work(text.len()))?;
+                self.zlib_crc32_text(seed, text, Self::estimate_label_bytes(&label))?
+            }
+        };
+        self.replace_pending_hostcall_result_label(Some(label))?;
+        Ok(Value::Int(i64::from(crc)))
     }
 
     pub(super) fn zlib_codec_preflight(
@@ -3677,6 +3843,7 @@ impl InterpreterCore {
         args: RegRange,
     ) -> Result<Value, InterpreterError> {
         let (compress, format, asynchronous) = match cap {
+            "builtin:ZlibCrc32" => return self.zlib_crc32(args),
             "builtin:ZlibGzipSync" => (true, ZlibFormat::Gzip, false),
             "builtin:ZlibGunzipSync" => (false, ZlibFormat::Gzip, false),
             "builtin:ZlibDeflateSync" => (true, ZlibFormat::Zlib, false),
@@ -11032,7 +11199,7 @@ impl InterpreterCore {
             "builtin:NetConnect" | "builtin:NetCreateConnection" => {
                 self.connect_loopback_socket(args)
             }
-            "builtin:ZlibGzipSync" => self.dispatch_zlib_hostcall(cap, args),
+            "builtin:ZlibCrc32" | "builtin:ZlibGzipSync" => self.dispatch_zlib_hostcall(cap, args),
             "builtin:ZlibGunzipSync" => self.dispatch_zlib_hostcall(cap, args),
             "builtin:ZlibDeflateSync" => self.dispatch_zlib_hostcall(cap, args),
             "builtin:ZlibInflateSync" => self.dispatch_zlib_hostcall(cap, args),

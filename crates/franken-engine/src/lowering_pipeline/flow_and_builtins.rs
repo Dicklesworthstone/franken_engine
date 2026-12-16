@@ -1181,7 +1181,8 @@ pub(super) fn is_require_zlib_module_initializer(
 /// The methods backed by the engine's bounded codec implementation. Both the
 /// legacy direct-call lowering and ordinary runtime module objects use this
 /// inventory; exporting a function never grants its invocation authority.
-pub(crate) const ZLIB_METHOD_NAMES: [&str; 18] = [
+pub(crate) const ZLIB_METHOD_NAMES: [&str; 19] = [
+    "crc32",
     "gzipSync",
     "gunzipSync",
     "deflateSync",
@@ -1204,6 +1205,7 @@ pub(crate) const ZLIB_METHOD_NAMES: [&str; 18] = [
 
 pub(crate) fn zlib_method_capability(method: &str) -> Option<&'static str> {
     match method {
+        "crc32" => Some("builtin:ZlibCrc32"),
         "gzipSync" => Some("builtin:ZlibGzipSync"),
         "gunzipSync" => Some("builtin:ZlibGunzipSync"),
         "deflateSync" => Some("builtin:ZlibDeflateSync"),
@@ -11812,6 +11814,7 @@ pub(super) fn hostcall_exception_is_operand_derived(
         // bd-dign3 follow-up: the whole zlib sync family shares this arm -
         // pure-compute engine implementations over closed inputs whose only
         // exceptional outcomes are engine-owned validation errors.
+        | "builtin:ZlibCrc32"
         | "builtin:ZlibGunzipSync"
         | "builtin:ZlibGzipSync"
         | "builtin:ZlibDeflateSync"
@@ -14741,7 +14744,12 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                 {
                     result_shape = FlowValueShape::ConstantsObject;
                 }
-                if hostcall_is_operand_derived && capability == "builtin:CryptoTimingSafeEqual" {
+                if hostcall_is_operand_derived
+                    && matches!(
+                        capability.as_str(),
+                        "builtin:CryptoTimingSafeEqual" | "builtin:ZlibCrc32"
+                    )
+                {
                     result_shape = FlowValueShape::Primitive;
                 }
                 // bd-9vouw.19: `crypto.randomUUID()` returns a string (runtime

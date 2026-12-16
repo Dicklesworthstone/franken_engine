@@ -1200,16 +1200,29 @@ fn copy_fast_property_value(value: &Value) -> Option<Value> {
 #[repr(align(16))]
 struct AlignedBytes<const N: usize>([u8; N]);
 
+struct AsciiJoin<'a> {
+    text: JsString,
+    count: usize,
+    temporary: Option<(u16, i64)>,
+    reads: [Option<&'a PropertyWitnessWords>; 3],
+}
+
+#[cfg(test)]
+thread_local! {
+    static JOINED_NAME_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// Each addition after the first consumes and replaces the same temporary.
 /// A short ASCII prefix only grows, so the final flat string bounds both
 /// the string length and the register charge of every intermediate value.
 /// Leave a failing suffix (including an observable coercion) at its own IP.
 #[inline(never)]
-fn compact_ascii_add_chain(
+fn compact_ascii_add_chain<'a>(
     registers: &[Value],
     ops: &[FastOp],
     max_string_size: usize,
-) -> Option<(JsString, usize)> {
+    mut load: impl FnMut(usize) -> Option<(i64, &'a PropertyWitnessWords)>,
+) -> Option<AsciiJoin<'a>> {
     fn append(space: &mut [u8], value: &Value) -> Option<usize> {
         let mut decimal = [0; 24];
         let bytes = match value {
@@ -1223,14 +1236,17 @@ fn compact_ascii_add_chain(
         Some(bytes.len())
     }
 
-    let (first, rest) = ops.split_first()?;
+    let ops = &ops[..ops.len().min(8)];
+    let first = ops.first()?;
     let continues = |op: &FastOp| {
         op.opcode == FastOpcode::Add
             && op.dst == first.dst
             && op.lhs == first.dst
             && op.rhs != first.dst
     };
-    if first.opcode != FastOpcode::Add || !continues(rest.first()?) {
+    if first.opcode != FastOpcode::Add
+        || !(continues(ops.get(1)?) || ops[1].opcode == FastOpcode::LoadName)
+    {
         return None;
     }
     let lhs = registers.get(usize::from(first.lhs))?;
@@ -1243,24 +1259,104 @@ fn compact_ascii_add_chain(
     let mut len = append(bytes, lhs)?;
     len += append(&mut bytes[len..], rhs)?;
     let mut count = 1;
-    for op in rest.iter().take(7) {
-        if !continues(op) {
+    let mut temporary = None;
+    let mut reads = [None; 3];
+    let mut loaded = 0;
+    while let Some(op) = ops.get(count) {
+        if continues(op) {
+            let added = match temporary {
+                Some((slot, n)) if op.rhs == slot => append(&mut bytes[len..], &Value::Int(n)),
+                _ => registers
+                    .get(usize::from(op.rhs))
+                    .and_then(|value| append(&mut bytes[len..], value)),
+            };
+            let Some(n) = added else {
+                break;
+            };
+            len += n;
+            count += 1;
+            continue;
+        }
+        // A public, warmed global integer can feed an append through one
+        // temporary. Keep the final register value and all reads, but never
+        // consume a load whose append would have to run in the interpreter.
+        let slot = op.dst;
+        if op.opcode != FastOpcode::LoadName
+            || slot == first.dst
+            || temporary.is_some_and(|(previous, _)| previous != slot)
+            || usize::from(slot) >= registers.len()
+        {
             break;
         }
-        let Some(n) = registers
-            .get(usize::from(op.rhs))
-            .and_then(|v| append(&mut bytes[len..], v))
-        else {
+        let mut end = count + 1;
+        let Some(next) = ops.get(end) else { break };
+        let direct = continues(next) && next.rhs == slot;
+        if !direct {
+            end += 1;
+            if next.lhs != slot
+                || next.dst != slot
+                || next.rhs == first.dst
+                || !matches!(
+                    next.opcode,
+                    FastOpcode::Add
+                        | FastOpcode::Sub
+                        | FastOpcode::Mul
+                        | FastOpcode::Mod
+                        | FastOpcode::BitAnd
+                        | FastOpcode::BitOr
+                        | FastOpcode::BitXor
+                        | FastOpcode::Shl
+                        | FastOpcode::Shr
+                        | FastOpcode::Ushr
+                )
+                || !ops
+                    .get(end)
+                    .is_some_and(|add| continues(add) && add.rhs == slot)
+            {
+                break;
+            }
+        }
+        let Some((mut number, witness)) = load(count) else {
+            break;
+        };
+        if !(MIN_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(&number) {
+            break;
+        }
+        if !direct {
+            let rhs = if next.rhs == slot {
+                number
+            } else if let Some(Value::Int(n)) = registers.get(usize::from(next.rhs))
+                && (MIN_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(n)
+            {
+                *n
+            } else {
+                break;
+            };
+            let Some(value) = next.integer_result(number, rhs) else {
+                break;
+            };
+            number = value;
+        }
+        let Some(n) = append(&mut bytes[len..], &Value::Int(number)) else {
             break;
         };
         len += n;
-        count += 1;
+        // At most three load/append pairs fit after the initial Add.
+        reads[loaded] = Some(witness);
+        loaded += 1;
+        temporary = Some((slot, number));
+        count = end + 1;
     }
     if count == 1 {
         return None;
     }
     let joined = std::str::from_utf8(&bytes[..len]).ok()?;
-    Some((JsString::from_well_formed_ascii(joined), count))
+    Some(AsciiJoin {
+        text: JsString::from_well_formed_ascii(joined),
+        count,
+        temporary,
+        reads,
+    })
 }
 
 const SPECIAL_CLOSURE_GENERATED: u8 = 1 << 0;
@@ -8341,32 +8437,82 @@ impl InterpreterCore {
                         // or a callee would require its own checkpoint check.
                         if fast_frames.is_empty()
                             && scc_contiguous_len != 0
-                            && fast_ops
-                                .get(ip + 1)
-                                .is_some_and(|next| next.opcode == Op::Add)
+                            && fast_ops.get(ip + 1).is_some_and(|next| {
+                                next.opcode == Op::Add || (!linear && next.opcode == Op::LoadName)
+                            })
                         {
                             let end = if ip < header_ip {
                                 header_ip
                             } else {
                                 scc_lo + scc_contiguous_len
                             };
+                            let slots = &ic_table.slots;
                             if let Some(region) = fast_ops.get(ip..end)
-                                && let Some((joined, count)) = compact_ascii_add_chain(
+                                && let Some(join) = compact_ascii_add_chain(
                                     &self.registers.value[base..base + frame_limit],
                                     region,
                                     self.config.max_string_size,
+                                    |offset| {
+                                        if linear {
+                                            return None;
+                                        }
+                                        let IpIcSlot::GlobalName {
+                                            global_id: gid,
+                                            global_shape_id,
+                                            scope_stamp: stamp,
+                                            closure_id,
+                                            slot,
+                                            witness,
+                                            ..
+                                        } = slots.get(ip + offset)?
+                                        else {
+                                            return None;
+                                        };
+                                        if Some(*gid) != global_id
+                                            || *stamp != scope_stamp
+                                            || *closure_id != active_closure_id
+                                            || *global_shape_id == SHAPE_ID_UNVERIFIED
+                                        {
+                                            return None;
+                                        }
+                                        let (shape, object) =
+                                            self.heap.value.get_with_shape(gid.0 as usize)?;
+                                        if shape != *global_shape_id {
+                                            return None;
+                                        }
+                                        Some((
+                                            object.properties.get_ordinary_slot_int(*slot)?,
+                                            witness,
+                                        ))
+                                    },
                                 )
                             {
-                                if !write_str_reg!(dst, joined) {
+                                let extra = 2 * join.reads.iter().flatten().count() as u64;
+                                let ticks = join.count as u64 + extra;
+                                if ticks > budget_limit.saturating_sub(exec_ticks)
+                                    || !write_str_reg!(dst, join.text)
+                                {
                                     // No state changed. Let ordinary execution
-                                    // locate the exact memory-limit failure.
+                                    // locate the exact failing instruction.
                                     break;
                                 }
-                                // The intermediate charges cancel at the
-                                // register, but all writes and ticks count.
-                                total_writes += count as u64 - 1;
-                                exec_ticks += count as u64;
-                                ip += count;
+                                // The final string fit before releasing the old
+                                // temporary. Replacing it with an integer can
+                                // only decrease the register charge.
+                                if let Some((slot, value)) = join.temporary {
+                                    write_int_reg!(usize::from(slot), value);
+                                }
+                                for read in join.reads.into_iter().flatten() {
+                                    read.fold_into_mode(witness_mode, &mut det_witness);
+                                }
+                                #[cfg(test)]
+                                JOINED_NAME_READS.set(JOINED_NAME_READS.get() + extra / 2);
+                                // All instructions in the chain write a register.
+                                total_writes +=
+                                    join.count as u64 - 1 - u64::from(join.temporary.is_some());
+                                extra_exec_ticks += extra;
+                                exec_ticks += ticks;
+                                ip += join.count;
                                 continue;
                             }
                         }
@@ -18066,7 +18212,9 @@ mod tests {
         let first = add(0, 1, 0);
         let second = add(0, 0, 2);
         let third = add(0, 0, 3);
-        let run = |ops: &[FastOp], limit| compact_ascii_add_chain(&regs, ops, limit);
+        let run = |ops: &[FastOp], limit| {
+            compact_ascii_add_chain(&regs, ops, limit, |_| None).map(|join| (join.text, join.count))
+        };
         let prefix = Some(("x-12!".into(), 2));
         assert_eq!(run(&[first, second, third], 6), Some(("x-12!7".into(), 3)));
         assert_eq!(run(&[first, second, third], 5), prefix);
@@ -18087,6 +18235,92 @@ mod tests {
             assert_eq!(run(&[first, second, stop, third], 128), prefix);
             assert_eq!(run(&[first, stop, third], 128), None);
         }
+    }
+
+    #[test]
+    fn compact_ascii_add_chain_commits_only_consumed_name_reads() {
+        use super::{FastOp, FastOpcode as Op, PropertyWitnessWords, compact_ascii_add_chain};
+        let regs = [
+            Value::Int(-12),
+            Value::Str("x".into()),
+            Value::Str("!".into()),
+            Value::Int(7),
+            Value::Int(0),
+        ];
+        let add = |rhs| FastOp::with_binary(Op::Add, 0, 0, rhs).unwrap();
+        let load = |dst| FastOp::new(Op::LoadName, 0, dst, 0, 0, 0);
+        let first = FastOp::with_binary(Op::Add, 0, 1, 0).unwrap();
+        let rem = FastOp::with_binary(Op::Mod, 2, 2, 3).unwrap();
+        let ops = [first, add(2), load(2), add(2), add(2), load(2), rem, add(2)];
+        let w = PropertyWitnessWords::for_string_at_depth("v", super::ObjectId(2), 0);
+        let run = |ops: &[FastOp], limit, last: Option<i64>| {
+            compact_ascii_add_chain(&regs, ops, limit, |offset| match offset {
+                2 => Some((13, &w)),
+                5 => last.map(|v| (v, &w)),
+                _ => None,
+            })
+            .map(|j| {
+                (
+                    j.text,
+                    j.count,
+                    j.temporary,
+                    j.reads.iter().flatten().count(),
+                )
+            })
+        };
+        assert_eq!(
+            run(&ops, 10, Some(15)),
+            Some(("x-12!13131".into(), 8, Some((2, 1)), 2))
+        );
+        let before_mod = Some(("x-12!1313".into(), 5, Some((2, 13)), 1));
+        assert_eq!(run(&ops, 9, Some(15)), before_mod);
+        assert_eq!(run(&ops, 64, None), before_mod);
+        assert_eq!(run(&ops, 64, Some(-14)), before_mod); // -0
+        assert_eq!(run(&ops[..7], 64, Some(15)), before_mod);
+        let mut zero = ops;
+        zero[6] = FastOp::with_binary(Op::Mod, 2, 2, 4).unwrap();
+        assert_eq!(run(&zero, 64, Some(15)), before_mod); // NaN
+        for invalid in [load(0), load(3), load(6), FastOp::BASELINE] {
+            let mut other = ops;
+            other[2] = invalid;
+            assert_eq!(
+                run(&other, 64, Some(15)),
+                Some(("x-12!".into(), 2, None, 0))
+            );
+        }
+        let three = [
+            first,
+            add(2),
+            load(2),
+            add(2),
+            load(2),
+            add(2),
+            load(2),
+            add(2),
+        ];
+        let all = compact_ascii_add_chain(&regs, &three, 64, |ip| Some((ip as i64, &w)))
+            .expect("all three guarded loads should fit");
+        assert_eq!(all.text, super::JsString::from("x-12!246"));
+        assert_eq!(all.temporary, Some((2, 6)));
+        assert_eq!(all.reads.iter().flatten().count(), 3);
+    }
+
+    #[test]
+    fn compact_ascii_add_chain_preserves_dynamic_temporaries_and_global_witnesses() {
+        // The next iteration reuses the register holding the previous label
+        // for two reads of i. The second one feeds a remainder.
+        let source = r#"
+            var i = 0, total = 0;
+            while (i < 175) {
+                var label = "unit-" + i + "/" + i + "=" + (i % 7);
+                total += label.length;
+                i = i + 1;
+            }
+            total;
+        "#;
+        super::JOINED_NAME_READS.set(0);
+        assert_literal_budgets(source, 2230);
+        assert!(super::JOINED_NAME_READS.get() >= 2);
     }
 
     #[test]

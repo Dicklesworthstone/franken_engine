@@ -16101,6 +16101,19 @@ impl InterpreterCore {
         else {
             return unreadable();
         };
+        // The entire v1 preimage is fixed for one flat string. Only reuse
+        // the digest for the live, shared allocation. Dispatch, labels and
+        // telemetry ordering are still observed on every call.
+        if let [Value::Str(text)] = values
+            && text.concat_parts().nodes == 0
+            && let Some(s) = text.as_str()
+            && let Some(frame) = self.heap.json_reuse.borrow().single_string_frame(s)
+        {
+            return *frame.get_or_init(|| {
+                Self::hash_flat_hostcall_string(&mut digest, s.as_bytes(), &mut Vec::new());
+                ContentHash::from_bytes(digest.finalize().into())
+            });
+        }
         let mut scratch = Vec::new();
         for value in values {
             // The v1 argument frame contains the length of the externally
@@ -16148,10 +16161,13 @@ impl InterpreterCore {
         // A quotation mark, backslash or short control spelling adds one
         // byte. The other control codes become six-byte lowercase escapes.
         // Accumulate at most 32 * 5 in each narrow reduction.
-        let extra = |&byte: &u8| match byte {
-            b'"' | b'\\' | 8..=10 | 12..=13 => 1_u8,
-            0..=31 => 5,
-            _ => 0,
+        let extra = |&byte: &u8| {
+            // Independent byte comparisons let LLVM count a block without
+            // a branch or table lookup for each control character.
+            let control = byte < 32;
+            let escaped = control | (byte == b'"') | (byte == b'\\');
+            let long = control & !matches!(byte, 8..=10 | 12..=13);
+            u8::from(escaped) + 4 * u8::from(long)
         };
         let (blocks, tail) = bytes.as_chunks::<32>();
         let mut expansion = u64::from(tail.iter().map(extra).sum::<u8>());
@@ -16169,11 +16185,21 @@ impl InterpreterCore {
                 continue;
             }
             scratch.clear();
-            for &byte in window {
-                if matches!(byte, 0..=31 | b'"' | b'\\') {
-                    scratch.extend_from_slice(json_stringify::json_byte_escape(byte, &mut [0; 6]));
-                } else {
-                    scratch.push(byte);
+            // Don't push an entire window one byte at a time for a single
+            // escape. Quotes and backslashes have a fixed two-byte form,
+            // so even dense quoted documents avoid a variable-size copy.
+            for block in window.chunks(32) {
+                if block.len() == 32 && Self::plain_json_argument(block) {
+                    scratch.extend_from_slice(block);
+                    continue;
+                }
+                for &byte in block {
+                    match byte {
+                        b'"' | b'\\' => scratch.extend_from_slice(&[b'\\', byte]),
+                        0..=31 => scratch
+                            .extend_from_slice(json_stringify::json_byte_escape(byte, &mut [0; 6])),
+                        _ => scratch.push(byte),
+                    }
                 }
             }
             digest.update(&*scratch);

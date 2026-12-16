@@ -22,6 +22,20 @@ impl Clone for PlainJsonReuse {
     }
 }
 
+impl PlainJsonReuse {
+    /// Only the one-argument v1 telemetry frame is a function of this string
+    /// alone. A guest may change the source graph, but an already returned
+    /// string is immutable. Match its live allocation including the length,
+    /// without keeping another owner or comparing potentially private bytes.
+    pub(super) fn single_string_frame(
+        &self,
+        text: &str,
+    ) -> Option<&std::cell::OnceCell<ContentHash>> {
+        let saved = self.0.as_ref()?;
+        std::ptr::eq(saved.text.upgrade()?.as_ref(), text).then_some(&saved.single_string_frame)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PlainJsonRoot {
     object: ObjectId,
@@ -37,6 +51,7 @@ struct RenderedGraph {
     work: u64,
     scratch: u64,
     text: std::sync::Weak<str>,
+    single_string_frame: std::cell::OnceCell<ContentHash>,
 }
 
 impl Heap {
@@ -75,16 +90,23 @@ impl Heap {
             return JsString::from(rendered);
         }
         let mut reuse = self.json_reuse.borrow_mut();
-        if let Some(saved) = &reuse.0
+        let (text, single_string_frame) = if let Some(saved) = &reuse.0
             && saved.root != root
             && let Some(previous) = saved.text.upgrade()
             && previous.as_ref() == rendered.as_str()
         {
-            // A distinct graph was fully observed and emitted. Share only
-            // byte-identical text and keep the original graph's proof.
-            return JsString::from(previous);
-        }
-        let text = Arc::<str>::from(rendered);
+            // Collection can leave a newly parsed copy as the first graph
+            // observed after the sweep. Prefer the older allocation on an
+            // exact tie. For the same object, refresh changed prototype or
+            // limit information. Only the text and its digest are shared:
+            // the new graph needs its own range, work and scratch charges.
+            if saved.root.object.0 < root.object.0 {
+                return JsString::from(previous);
+            }
+            (previous, saved.single_string_frame.clone())
+        } else {
+            (Arc::<str>::from(rendered), std::cell::OnceCell::new())
+        };
         let chunks = *visited.start() / HEAP_CHUNK_SLOTS..=*visited.end() / HEAP_CHUNK_SLOTS;
         for index in chunks.clone() {
             if let Some(chunk) = &self.chunks[index] {
@@ -100,6 +122,7 @@ impl Heap {
             work,
             scratch,
             text: Arc::downgrade(&text),
+            single_string_frame,
         });
         JsString::from(text)
     }
@@ -1199,7 +1222,6 @@ impl InterpreterCore {
     /// Charge the change in *capacity*. Vec reserves from *length*, which can
     /// be much smaller when the next property is a long string. Reserving the
     /// capacity delta instead would let a later extend allocate past the charge.
-    #[inline]
     #[inline]
     fn reserve_json_output(&mut self, out: &mut Vec<u8>, charged: &mut u64, extra: usize) -> bool {
         let Some(needed) = out.len().checked_add(extra) else {
@@ -3426,6 +3448,129 @@ mod tests {
         write(&mut core, newer, 7);
         let (fourth, _) = render(&mut core, 6, 7);
         assert_ne!(third, fourth);
+        assert_accounted(&core);
+    }
+
+    #[test]
+    fn plain_json_single_argument_frame_tracks_bytes_and_records_each_dispatch() {
+        let mut core = core();
+        let source = core
+            .alloc_object_with_properties(&[("note", Value::str("λ\n\"".repeat(400)))])
+            .unwrap();
+        let Some(Value::Str(text)) = core
+            .try_fast_json_stringify_plain(&Value::Object(source))
+            .unwrap()
+        else {
+            panic!("expected a shared string");
+        };
+        let wire = serde_json::to_vec(&Value::Str(text.clone())).unwrap();
+        let mut frame = b"hostcall-args/v1\n".to_vec();
+        frame.extend_from_slice(&1u32.to_le_bytes());
+        frame.extend_from_slice(&(wire.len() as u64).to_le_bytes());
+        frame.extend_from_slice(&wire);
+        let expected = ContentHash::compute(&frame);
+        let args = RegRange { start: 0, count: 1 };
+        core.seed_register(0, Value::Str(text.clone())).unwrap();
+        let cached = |core: &InterpreterCore| {
+            core.heap
+                .json_reuse
+                .borrow()
+                .single_string_frame(text.as_str().unwrap())
+                .unwrap()
+                .get()
+                .copied()
+        };
+        assert_eq!(cached(&core), None);
+        let mut previous = None;
+        for label in [Label::Public, Label::Secret] {
+            core.set_register_label(0, label.clone()).unwrap();
+            let result = core
+                .dispatch_builtin_hostcall("builtin:JsonParse", args, None)
+                .unwrap();
+            let Value::Object(id) = result else {
+                panic!("expected a fresh parsed object");
+            };
+            assert_ne!(previous, Some(id));
+            previous = Some(id);
+            assert_eq!(core.pending_hostcall_result_label, Some(label));
+            assert_eq!(cached(&core), Some(expected));
+        }
+        let records = core.hostcall_telemetry().records();
+        assert_eq!(records.len(), 2);
+        assert!(records.iter().all(|row| row.arguments_hash == expected));
+        assert_ne!(records[0].flow_label, records[1].flow_label);
+        core.seed_register(1, Value::Null).unwrap();
+        assert_ne!(
+            core.hostcall_arguments_hash(RegRange { start: 0, count: 2 }),
+            expected
+        );
+        let changed = text.as_str().unwrap().replacen('λ', "β", 1);
+        core.seed_register(0, Value::str(changed.clone())).unwrap();
+        let wire = serde_json::to_vec(&Value::str(changed)).unwrap();
+        frame.truncate(frame.len() - wire.len());
+        frame.extend_from_slice(&wire);
+        assert_eq!(
+            core.hostcall_arguments_hash(args),
+            ContentHash::compute(&frame)
+        );
+        assert_eq!(cached(&core), Some(expected));
+        drop(text);
+        let guard = core.heap.json_reuse.borrow();
+        assert!(guard.0.as_ref().unwrap().text.upgrade().is_none());
+    }
+
+    #[test]
+    fn plain_json_rebinds_equal_text_to_the_older_graph_after_collection() {
+        let mut core = core();
+        let values = vec![Value::Int(7); 600];
+        let original = core.alloc_array_from_values(&values).unwrap();
+        let copy = core.alloc_array_from_values(&values).unwrap();
+        let render = |core: &mut InterpreterCore, id| {
+            let before = core.instructions_executed;
+            let Some(Value::Str(text)) = core
+                .try_fast_json_stringify_plain(&Value::Object(id))
+                .unwrap()
+            else {
+                panic!("expected plain array text");
+            };
+            (text, core.instructions_executed - before)
+        };
+        let (initial, work) = render(&mut core, original);
+        assert_eq!(initial, JsString::from(format!("[{}7]", "7,".repeat(599))));
+        core.mutate_heap(|heap| heap.sweep(|_| true, |_, _| {}));
+        let (after_gc, _) = render(&mut core, copy);
+        let (returned, _) = render(&mut core, original);
+        let proof = core.heap.json_reuse.borrow().0.as_ref().unwrap().root;
+        assert_eq!(proof.object, original);
+        assert!(core.heap.live_json_render(proof).is_some());
+        assert!(std::ptr::eq(
+            returned.as_str().unwrap(),
+            after_gc.as_str().unwrap()
+        ));
+        let (reused, paid) = render(&mut core, original);
+        assert_eq!(paid, work);
+        assert!(std::ptr::eq(
+            returned.as_str().unwrap(),
+            reused.as_str().unwrap()
+        ));
+        // A newly selected limit changes the proof even if the bytes fit.
+        core.config.max_string_size = initial.len() + 1;
+        let (refreshed, _) = render(&mut core, original);
+        let updated = core.heap.json_reuse.borrow().0.as_ref().unwrap().root;
+        assert_eq!(updated.max_string_size, initial.len() + 1);
+        assert!(core.heap.live_json_render(updated).is_some());
+        let (within_limit, _) = render(&mut core, original);
+        assert!(std::ptr::eq(
+            refreshed.as_str().unwrap(),
+            within_limit.as_str().unwrap()
+        ));
+        core.set_object_property(original, "599".into(), Value::Int(8))
+            .unwrap();
+        assert_eq!(
+            render(&mut core, original).0,
+            JsString::from(format!("[{}8]", "7,".repeat(599)))
+        );
+        assert_eq!(render(&mut core, copy).0, initial);
         assert_accounted(&core);
     }
 

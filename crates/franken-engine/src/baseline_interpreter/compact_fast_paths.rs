@@ -5268,6 +5268,12 @@ impl InterpreterCore {
                         det_witness,
                         shape_loop::Limits {
                             iterations: iters_left,
+                            array_headroom: if gc_safe_at_depth {
+                                max_base_mem.min(gc_trigger_bytes.saturating_sub(1))
+                            } else {
+                                max_base_mem
+                            }
+                            .saturating_sub(est_mem),
                             leaf: (exec_ticks == initial_exec_ticks).then_some(leaf_limits),
                             checkpoint: checkpoint_guard.as_ref(),
                             ticks: budget_limit.saturating_sub(exec_ticks),
@@ -5293,6 +5299,7 @@ impl InterpreterCore {
                             exec_ticks += batch.ticks;
                             extra_exec_ticks += batch.extra_ticks;
                             total_writes += batch.writes;
+                            est_mem = est_mem.saturating_add_signed(batch.heap_delta);
                             max_reg_written_end = max_reg_written_end.max(batch.dirty_end);
                             det_witness = batch.det_witness;
                             for &oid in batch.written_oids() {
@@ -14839,6 +14846,7 @@ mod tests {
                         witness,
                         shape_loop::Limits {
                             iterations: trips,
+                            array_headroom: 0,
                             leaf: Some(super::leaf_loop::Limits {
                                 iterations: trips,
                                 calls: trips.max(1),
@@ -18819,6 +18827,222 @@ mod tests {
                 )
             };
             assert_eq!(run(Some(&program)), run(None));
+        }
+    }
+
+    const PACKED_EDIT_CASES: &[(&str, i64)] = &[
+        (
+            "var q=[],i=0;while(i<307){q.push(i);q.push(i+1);q.pop();i=i+1;} q.length+q[155]+q[306];",
+            768,
+        ),
+        (
+            "var q=[],i=0;while(i<900){q.push(i);if(q.length>23)q.shift();i=i+1;}q.length+q[0]+q[22];",
+            1799,
+        ),
+        (
+            "var q=[],i=0,n=401;while(i<=n){q[i]=7;i=i+1;}q.length+q[400];",
+            409,
+        ),
+        (
+            "var q=[1,2,3],a=q,i=0;while(i<540){a.push(i);q.shift();i=i+1;}a.length+q[0]+a[2];",
+            1079,
+        ),
+        (
+            "var q=[0,0,0,0],i=0;while(i<410){q[i%4]=i;i=i+1;}q[0]+q[1]+q[2]+q[3];",
+            1630,
+        ),
+    ];
+
+    #[test]
+    fn fast_tarjan_global_array_commit_matches_partial_instructions_and_hooks() {
+        for &(src, answer) in PACKED_EDIT_CASES {
+            assert_literal_budgets(src, answer);
+        }
+    }
+
+    #[test]
+    fn fast_tarjan_global_array_batches_execute_in_all_witness_modes() {
+        use super::{WitnessMode, shape_loop::ARRAY_BATCH_TRIPS};
+        for &(src, answer) in PACKED_EDIT_CASES {
+            let module = lower_script(src);
+            let program = CompactTier1Program::compile(&module).unwrap();
+            for mode in [
+                WitnessMode::CanonicalPropertyResolution,
+                WitnessMode::ComposableV1,
+                WitnessMode::CompactDiagnosticTuple,
+                WitnessMode::BoundaryOnly,
+            ] {
+                let run = |plan| {
+                    let mut config = InterpreterConfig::quickjs_defaults();
+                    config.granted_capabilities = test_capabilities();
+                    config.instruction_budget = 100_000;
+                    config.witness_mode = mode;
+                    config.checkpoint_density = 64;
+                    let mut core = InterpreterCore::new(config, "array-edits");
+                    core.jit_hot_threshold = 16;
+                    let result = core
+                        .execute_with_trace_handoff(&module, plan, TraceHandoff::RetainInCore)
+                        .unwrap();
+                    assert_eq!(result.value, Value::Int(answer), "{mode:?} {src}");
+                    core
+                };
+                ARRAY_BATCH_TRIPS.with(|total| total.set(0));
+                let fast = run(Some(&program));
+                let actual = ARRAY_BATCH_TRIPS.with(|total| total.replace(0));
+                assert!(
+                    actual > 200,
+                    "only {actual} trips batched in {mode:?} {src}"
+                );
+                let ordinary = run(None);
+                assert_eq!(ARRAY_BATCH_TRIPS.with(|total| total.get()), 0);
+                assert_eq!(
+                    fast.instructions_executed, ordinary.instructions_executed,
+                    "{mode:?} {src}"
+                );
+                assert_eq!(fast.seed_epoch, ordinary.seed_epoch, "{mode:?} {src}");
+                assert_eq!(fast.registers.value, ordinary.registers.value);
+                assert_eq!(fast.register_labels, ordinary.register_labels);
+                assert_eq!(fast.register_dirty_end, ordinary.register_dirty_end);
+                assert!(fast.heap.value == ordinary.heap.value, "{mode:?} {src}");
+                assert_eq!(fast.estimated_memory_bytes, ordinary.estimated_memory_bytes);
+                assert_eq!(
+                    fast.heap.value.estimated_bytes(),
+                    ordinary.heap.value.estimated_bytes()
+                );
+                assert_eq!(
+                    fast.gc_get_remembered_set(),
+                    ordinary.gc_get_remembered_set()
+                );
+                assert_eq!(
+                    fast.nondeterminism_trace, ordinary.nondeterminism_trace,
+                    "{mode:?} {src}"
+                );
+                assert_eq!(fast.events, ordinary.events);
+            }
+        }
+    }
+
+    #[test]
+    fn fast_tarjan_global_array_push_pop_requires_peak_headroom_and_poll() {
+        use super::{InterpreterError, ModuleIcKey, WitnessMode, shape_loop};
+        use crate::checkpoint::{CancellationToken, CheckpointGuard, DensityConfig, LoopSite};
+        let module = lower_script("var q=[13],i=0;while(i<500){q.push(i);q.pop();i=i+1;} q[0];");
+        let program = CompactTier1Program::compile(&module).unwrap();
+        let mode = WitnessMode::CanonicalPropertyResolution;
+        let mut fast = (320..400)
+            .find_map(|budget| {
+                let mut config = InterpreterConfig::quickjs_defaults();
+                config.granted_capabilities = test_capabilities();
+                config.witness_mode = mode;
+                config.instruction_budget = budget;
+                config.checkpoint_density = 64;
+                let mut core = InterpreterCore::new(config, "array-peak");
+                core.prepare_execution(&module).unwrap();
+                assert!(matches!(
+                    core.run_loop_labeled_with_compact_tier1(&module, Some(&program)),
+                    Err(InterpreterError::BudgetExhausted { .. })
+                ));
+                program
+                    .fast_loop_quantum_at(core.ip)
+                    .filter(|q| q.header_scc_id != 0)
+                    .map(|_| core)
+            })
+            .expect("a full warmed iteration ends in the budget sweep");
+        let quantum = program.fast_loop_quantum_at(fast.ip).unwrap();
+        let cache = fast
+            .ic_store
+            .take_or_create(ModuleIcKey::for_module(&module, mode));
+        let witness = fast.nondeterminism_trace.deterministic_witness;
+        let token = CancellationToken::new();
+        let guard = CheckpointGuard::new(
+            LoopSite::BytecodeDispatch,
+            "array-peak",
+            "array-peak",
+            DensityConfig {
+                max_iterations: 64,
+                max_total_iterations: 10_000,
+            },
+            token.clone(),
+        );
+        let attempt = |core: &mut InterpreterCore, bytes, checkpoint| {
+            shape_loop::attempt(
+                core,
+                &module,
+                &program,
+                &cache,
+                quantum,
+                witness,
+                shape_loop::Limits {
+                    iterations: 32,
+                    array_headroom: bytes,
+                    leaf: None,
+                    checkpoint,
+                    ticks: 10_000,
+                    max_iter_cost: u64::from(quantum.max_iter_cost),
+                    ticks_until_checkpoint: 64,
+                    current_backedges: 0,
+                    witness_mode: mode,
+                },
+            )
+        };
+        let registers = fast.registers.value.clone();
+        let initial_heap = fast.heap.value.clone();
+        let bytes = fast.heap.value.estimated_bytes();
+        assert!(matches!(
+            attempt(&mut fast, 3, None),
+            shape_loop::AttemptOutcome::Ineligible
+        ));
+        token.cancel();
+        token.reset();
+        assert!(matches!(
+            attempt(&mut fast, 4, Some(&guard)),
+            shape_loop::AttemptOutcome::CancelPending
+        ));
+        assert_eq!(fast.registers.value, registers);
+        assert!(fast.heap.value == initial_heap);
+        assert_eq!(fast.heap.value.estimated_bytes(), bytes);
+        assert_eq!(fast.nondeterminism_trace.deterministic_witness, witness);
+        let shape_loop::AttemptOutcome::Ran(batch) = attempt(&mut fast, 4, None) else {
+            panic!("a live one-element transient push fits exactly four bytes");
+        };
+        assert_eq!(batch.iterations, 32);
+        assert_eq!(batch.heap_delta, 0);
+        assert_eq!(fast.heap.value.estimated_bytes(), bytes);
+        assert!(batch.det_witness.event_count > witness.event_count);
+    }
+
+    #[test]
+    fn fast_tarjan_global_array_rechecks_descriptors_and_element_width() {
+        use super::shape_loop::ARRAY_BATCH_TRIPS;
+        for (src, answer) in [
+            (
+                "var q=[2],i=0,t=0; q.push=function(x){t+=x};while(i<200){q.push(i);i=i+1;}q.length+t;",
+                19901,
+            ),
+            (
+                "var q=[2],i=0,t=0; Array.prototype.shift=function(){t++;return 1};while(i<200){q.push(i);q.shift();i=i+1;}q.length+t;",
+                401,
+            ),
+            (
+                "var q=[2],i=0,t=0; Object.defineProperty(Array.prototype,'push',{get(){t++;return function(x){t+=x}}});while(i<200){q.push(i);i=i+1;}q.length+t;",
+                20101,
+            ),
+            (
+                "var q=[1,2],i=0; Object.freeze(q);while(i<200){q[0]=i;i=i+1;}q[0]+q.length;",
+                3,
+            ),
+            (
+                "var q=[1,2],i=0; Object.defineProperty(q,'length',{writable:false});while(i<200){q[2]=i;i=i+1;}q[0]+q.length;",
+                3,
+            ),
+            (
+                "var q=[1],i=0;while(i<200){q.push(i+2147483648);i=i+1;}q[200]+q.length;",
+                2147484048,
+            ),
+        ] {
+            ARRAY_BATCH_TRIPS.with(|total| total.set(0));
+            assert_fast_matches_tier_r(src, Value::Int(answer), 100_000);
+            assert_eq!(ARRAY_BATCH_TRIPS.with(|total| total.get()), 0, "{src}");
         }
     }
 

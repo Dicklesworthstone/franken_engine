@@ -9632,6 +9632,21 @@ impl Clone for HeapSlot {
 }
 
 impl HeapSlot {
+    #[inline]
+    fn editable_dense_array(&self, len: u32, dense_shape: u32) -> bool {
+        let object = &self.object;
+        dense_shape != shape_ic::SHAPE_ID_UNVERIFIED
+            && self.shape_id.get() == dense_shape
+            && object.is_array
+            && !object.is_frozen
+            && object.extensible()
+            && object.rare.is_none()
+            && object.typed_array.is_none()
+            && object.array_buffer.is_none()
+            && object.data_view.is_none()
+            && object.cached_dense_length == Some(len)
+    }
+
     fn new(object: HeapObject) -> Self {
         let measured_bytes = Cell::new(InterpreterCore::estimate_heap_object_bytes(&object));
         Self {
@@ -10281,20 +10296,10 @@ impl Heap {
         dense_shape: u32,
     ) -> Option<u64> {
         let slot = HeapChunk::slot_mut(&mut self.chunks, index)?;
-        let object = &mut slot.object;
-        if dense_shape == shape_ic::SHAPE_ID_UNVERIFIED
-            || slot.shape_id.get() != dense_shape
-            || !object.is_array
-            || object.is_frozen
-            || !object.extensible()
-            || object.rare.is_some()
-            || object.typed_array.is_some()
-            || object.array_buffer.is_some()
-            || object.data_view.is_some()
-            || object.cached_dense_length != Some(elem_index)
-        {
+        if !slot.editable_dense_array(elem_index, dense_shape) {
             return None;
         }
+        let object = &mut slot.object;
         let delta = object
             .properties
             .append_packed_same_kind(elem_index, value, available)?;
@@ -10304,6 +10309,37 @@ impl Heap {
                 .set(slot.measured_bytes.get().saturating_add(delta));
             let total = self.measured_bytes.get_mut();
             *total = total.saturating_add(delta);
+        }
+        Some(delta)
+    }
+
+    /// Apply a private batch only if the live length and storage still
+    /// match. The caller limits the peak, including temporary growth
+    /// followed by a pop. The heap retains only the final byte delta.
+    fn commit_packed_smi_edit(
+        &mut self,
+        index: usize,
+        dense_shape: u32,
+        before: u32,
+        retained: std::ops::Range<usize>,
+        appended: &[i32],
+        replacements: &[(u32, i32)],
+    ) -> Option<i64> {
+        let slot = HeapChunk::slot_mut(&mut self.chunks, index)?;
+        if !slot.editable_dense_array(before, dense_shape) {
+            return None;
+        }
+        let after =
+            slot.object
+                .properties
+                .edit_packed_smi(before, retained, appended, replacements)?;
+        slot.object.cached_dense_length = Some(after);
+        let delta = (i64::from(after) - i64::from(before)) * 4;
+        if !slot.dirty.get() {
+            slot.measured_bytes
+                .set(slot.measured_bytes.get().saturating_add_signed(delta));
+            let total = self.measured_bytes.get_mut();
+            *total = total.saturating_add_signed(delta);
         }
         Some(delta)
     }

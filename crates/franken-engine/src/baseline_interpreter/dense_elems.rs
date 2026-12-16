@@ -2797,6 +2797,65 @@ impl ObjectProperties {
         Some(delta)
     }
 
+    /// Publish an already admitted edit of a packed numeric array. All
+    /// checks precede the first write. The retained interval addresses the
+    /// original logical view, even when earlier shifts left a hidden prefix.
+    /// A scatter replaces existing elements only. A queue edit can remove
+    /// values at either end and append a suffix.
+    pub(super) fn edit_packed_smi(
+        &mut self,
+        before: u32,
+        retained: std::ops::Range<usize>,
+        appended: &[i32],
+        replacements: &[(u32, i32)],
+    ) -> Option<u32> {
+        let OrdinaryProps::ShapedInline {
+            shape,
+            slots: ShapeWords::Inline { len: 1, tags },
+        } = &mut self.ordinary
+        else {
+            return None;
+        };
+        let DenseElems::PackedSmi(values, head) = &mut self.dense_elems else {
+            return None;
+        };
+        let after = u32::try_from(retained.len().checked_add(appended.len())?).ok()?;
+        if after > DENSE_INDEX_LIMIT
+            || before > DENSE_INDEX_LIMIT
+            || values.len().checked_sub(*head as usize) != Some(before as usize)
+            || retained.start > retained.end
+            || retained.end > before as usize
+            || tags[0].as_smi() != Some(before as i32)
+            || !shape.is_array
+            || shape.is_frozen
+            || shape.is_builtin_prototype
+            || !shape.all_indices_writable
+            || shape.len() != 1
+            || shape.key_at(0) != Some("length")
+            || (!replacements.is_empty()
+                && (!appended.is_empty()
+                    || retained != (0..before as usize)
+                    || replacements.iter().any(|&(index, _)| index >= before)))
+        {
+            return None;
+        }
+        if replacements.is_empty() {
+            values.truncate(*head as usize + retained.end);
+            *head += retained.start as u32;
+            values.extend_from_slice(appended);
+            if retained != (0..before as usize) {
+                trim_numeric_prefix(values, head);
+            }
+            tags[0] = TaggedVal::from_smi(after as i32);
+        } else {
+            for &(index, value) in replacements {
+                values[*head as usize + index as usize] = value;
+            }
+        }
+        self.invalidate_view();
+        Some(after)
+    }
+
     /// Append a nonnumeric JSON tag without converting it through a
     /// temporary Value. Numeric inputs retain the ordinary SMI/F64 path.
     /// Return the element storage sizes, leaving names and length alone.

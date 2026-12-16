@@ -46,6 +46,11 @@ use super::{
     Value, fast_js_int_add, fast_js_int_mod, fast_js_int_mul, fast_js_int_sub, leaf_loop,
 };
 
+#[path = "array_loop.rs"]
+mod array_loop;
+#[cfg(test)]
+pub(super) use array_loop::ARRAY_BATCH_TRIPS;
+
 const SLOTS: usize = u64::BITS as usize;
 const MAX_STEPS: usize = 32;
 const MAX_PROP_SLOTS: usize = 16;
@@ -55,6 +60,8 @@ const MIN_TRIPS: u64 = 8;
 
 pub(super) struct Limits<'a> {
     pub iterations: u64,
+    /// Bytes available before either an allocation or GC boundary.
+    pub array_headroom: u64,
     pub leaf: Option<leaf_loop::Limits<'a>>,
     pub checkpoint: Option<&'a CheckpointGuard>,
     pub ticks: u64,
@@ -66,6 +73,7 @@ pub(super) struct Limits<'a> {
 
 pub(super) struct Batch {
     pub iterations: u64,
+    pub heap_delta: i64,
     pub calls: Option<(u32, u64)>,
     #[cfg(test)]
     pub reduced: u64,
@@ -1680,6 +1688,7 @@ fn attempt_globals(
     };
     AttemptOutcome::Ran(Batch {
         iterations,
+        heap_delta: 0,
         calls: leaf.as_ref().map(|b| (b.function, b.calls)),
         #[cfg(test)]
         reduced,
@@ -1711,6 +1720,27 @@ pub(super) fn attempt(
     let Some(scc_end) = lo.checked_add(length) else {
         return AttemptOutcome::Ineligible;
     };
+    let ops = program.fast_ops_slice();
+    if matches!(scc_end.checked_sub(header), Some(3 | 4))
+        && ops.get(header).is_some_and(|op| op.opcode == Op::LoadName)
+        && let Some(scc) = ops.get(lo..scc_end)
+        && scc.iter().any(|op| {
+            matches!(
+                op.opcode,
+                Op::CallMethod | Op::SetProperty | Op::SetPropertySloppy
+            )
+        })
+    {
+        return array_loop::attempt(
+            core,
+            module,
+            program,
+            ic_table,
+            quantum,
+            det_witness,
+            limits,
+        );
+    }
     let has_header_prop = if header.checked_add(2) == Some(scc_end) {
         false
     } else if header.checked_add(3) == Some(scc_end) {
@@ -1718,7 +1748,6 @@ pub(super) fn attempt(
     } else {
         return AttemptOutcome::Ineligible;
     };
-    let ops = program.fast_ops_slice();
     let (header_prop_op, cmp_ip, branch_ip) = if has_header_prop {
         let Some(&hp) = ops.get(header) else {
             return AttemptOutcome::Ineligible;
@@ -2588,6 +2617,7 @@ pub(super) fn attempt(
 
     AttemptOutcome::Ran(Batch {
         iterations,
+        heap_delta: 0,
         calls: None,
         #[cfg(test)]
         reduced,

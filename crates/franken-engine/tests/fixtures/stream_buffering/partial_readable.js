@@ -46,6 +46,42 @@ body[1] = 66;
 if (body[0] !== 65 || view[1] !== 66 || view.toString() !== 'ABrKs') throw new Error('view alias');
 span.destroy();
 
+// A synchronous data handler may read again. It must see the shorter
+// queue, including when a sized read grows the high-water mark after EOF.
+const ended = new stream.Readable({ encoding: 'utf8', highWaterMark: 1,
+  read() { throw new Error('unexpected refill'); } });
+ended.push('abcdef');
+ended.push('ghijkl');
+ended.push(null);
+const events = [];
+const emit = ended.emit;
+ended.emit = function (kind, part) {
+  if (kind === 'data') {
+    events.push(part + '@' + this.readableLength);
+    if (events.length === 1) events.push('inner=' + this.read('2units'));
+  }
+  return emit.call(this, kind, part);
+};
+const integer = Number.isInteger, parse = Number.parseInt, nan = Number.isNaN;
+let calls = 0;
+try {
+  Number.isInteger = function () { calls++; return true; };
+  Number.parseInt = function () { calls++; return 0; };
+  Number.isNaN = function () { calls++; return false; };
+  events.push('outer=' + ended.read(1));
+  events.push('split=' + ended.read(4.5));
+  events.push('tail=' + ended.read());
+} finally {
+  Number.isInteger = integer;
+  Number.parseInt = parse;
+  Number.isNaN = nan;
+}
+if (calls !== 0 || ended.readableHighWaterMark !== 4 || ended.readableLength !== 0 ||
+    events.join('|') !== 'a@11|bc@9|inner=bc|outer=a|defg@5|split=defg|hijkl@0|tail=hijkl') {
+  throw new Error('reentrant read: ' + calls + ' ' + events.join('|'));
+}
+ended.destroy();
+
 const decoded = new stream.Readable({ encoding: 'latin1', read() {} });
 decoded.unshift(Buffer.from([0xc2, 0xa3]));
 if (decoded.read() !== '\u00a3') throw new Error('raw prepend on decoded stream');

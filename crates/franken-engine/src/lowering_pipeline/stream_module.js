@@ -86,6 +86,8 @@
   const streamBufferConcat = Buffer.concat;
   const streamBufferSubarray = Buffer.prototype.subarray;
   const streamIsBuffer = Buffer.isBuffer;
+  const streamParseInt = Number.parseInt;
+  const streamIsInteger = Number.isInteger;
   const streamApply = Reflect.apply;
   const streamTypedPrototype = Object.getPrototypeOf(Uint8Array.prototype);
   const streamTypedBuffer = Object.getOwnPropertyDescriptor(streamTypedPrototype, 'buffer').get;
@@ -871,7 +873,7 @@
   }
   function howMuchToRead(n, state) {
     if (n <= 0 || (state.length === 0 && state.ended)) return 0;
-    if (Number.isNaN(n)) {
+    if (n !== n) {
       if (state.length && (state.flowing || (node26Streams && !state.decoder))) {
         return state.buffer.first().length;
       }
@@ -888,13 +890,14 @@
     }
     if (n === undefined) {
       n = NaN;
-    } else if (n !== 0 && !Number.isInteger(n)) {
-      n = Number.parseInt(n, 10);
+    } else if (!streamIsInteger(n)) {
+      n = streamParseInt(n, 10);
     }
     const nOrig = n;
     if (n > state.highWaterMark) state.highWaterMark = computeNewHighWaterMark(n);
-    if (n !== 0) state.emittedReadable = false;
-    if (n === 0 && state.needReadable
+    if (n !== 0) {
+      if (state.emittedReadable) state.emittedReadable = false;
+    } else if (state.needReadable
       && ((state.highWaterMark !== 0 ? state.length >= state.highWaterMark : state.length > 0) || state.ended)) {
       if (state.length === 0 && state.ended) {
         endReadable(this);
@@ -903,51 +906,54 @@
       }
       return null;
     }
-    if (state.objectMode) {
-      n = (n <= 0 || (state.length === 0 && state.ended)) ? 0 : 1;
-    } else if (!(n > 0 && n <= state.length)) {
-      // A positive request already in the buffer is exact. Unsized reads
-      // and short buffers still depend on flow, decoding and EOF.
-      n = howMuchToRead(n, state);
-    }
-    if (n === 0 && state.ended) {
-      if (state.length === 0) endReadable(this);
-      return null;
-    }
-    if (!state.ended && !state.reading && !state.destroyed && !state.errored && state.constructed
-      && (state.needReadable || state.length === 0 || state.length - n < state.highWaterMark)) {
-      state.reading = true;
-      state.sync = true;
-      if (state.length === 0) state.needReadable = true;
-      try {
-        this._read(state.highWaterMark);
-      } catch (error) {
-        errorOrDestroy(this, error);
+    let ret = null;
+    if (state.ended && n > 0 && n < state.length && !state.objectMode) {
+      // A sized prefix after EOF never needs a refill or a full drain.
+      ret = state.buffer.consume(n, !!state.decoder);
+    } else {
+      if (state.objectMode) {
+        n = (n <= 0 || (state.length === 0 && state.ended)) ? 0 : 1;
+      } else if (!(n > 0 && n <= state.length)) {
+        n = howMuchToRead(n, state);
       }
-      state.sync = false;
-      if (!state.reading) {
-        if (state.objectMode) {
-          n = (nOrig <= 0 || (state.length === 0 && state.ended)) ? 0 : 1;
-        } else {
-          n = howMuchToRead(nOrig, state);
+      if (state.ended) {
+        if (n === 0) {
+          if (state.length === 0) endReadable(this);
+          return null;
+        }
+      } else if (!state.reading && !state.destroyed && !state.errored && state.constructed
+        && (state.needReadable || state.length === 0 || state.length - n < state.highWaterMark)) {
+        state.reading = true;
+        state.sync = true;
+        if (state.length === 0) state.needReadable = true;
+        try {
+          this._read(state.highWaterMark);
+        } catch (error) {
+          errorOrDestroy(this, error);
+        }
+        state.sync = false;
+        if (!state.reading) {
+          if (state.objectMode) {
+            n = (nOrig <= 0 || (state.length === 0 && state.ended)) ? 0 : 1;
+          } else {
+            n = howMuchToRead(nOrig, state);
+          }
         }
       }
-    }
-    let ret = null;
-    if (n > 0 && state.length !== 0) {
-      if (state.objectMode) ret = state.buffer.shift();
-      else if (n < state.length) ret = state.buffer.consume(n, !!state.decoder);
-      else ret = drainList(state);
+      if (n > 0 && state.length !== 0) {
+        if (state.objectMode) ret = state.buffer.shift();
+        else if (n < state.length) ret = state.buffer.consume(n, !!state.decoder);
+        else ret = drainList(state);
+      }
     }
     if (ret === null) {
       state.needReadable = state.length <= state.highWaterMark;
       n = 0;
     } else {
       state.length -= n;
-      if (state.multiAwaitDrain) {
-        state.awaitDrainWriters.clear();
-      } else {
-        state.awaitDrainWriters = null;
+      if (state.awaitDrainWriters !== null) {
+        if (state.multiAwaitDrain) state.awaitDrainWriters.clear();
+        else state.awaitDrainWriters = null;
       }
     }
     if (state.length === 0) {
@@ -955,7 +961,7 @@
       if (nOrig !== n && state.ended) endReadable(this);
     }
     if (ret !== null && !state.errorEmitted && !state.closeEmitted) {
-      state.dataEmitted = true;
+      if (!state.dataEmitted) state.dataEmitted = true;
       this.emit('data', ret);
     }
     return ret;

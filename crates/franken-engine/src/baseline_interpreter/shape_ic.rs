@@ -725,10 +725,24 @@ impl std::fmt::Debug for WitnessFolds {
 }
 
 impl WitnessFolds {
-    // At most 144 KiB of key and digest storage for a hot program.
-    const RUNS: usize = 4;
+    // A promotion can split a sequence of full quanta into short runs at
+    // either end and on both sides of the promotion. Share the existing
+    // storage budget across them instead of reserving a full run per key.
+    const RUNS: usize = 8;
     const WORDS: usize = 512;
     const BOUNDARIES: usize = 4096;
+    const RETAINED_WORDS: usize = 144 * 1024 / size_of::<u64>();
+
+    fn trim(runs: &mut Vec<WitnessRun>) {
+        let mut left = Self::RETAINED_WORDS;
+        for (i, run) in runs.iter().enumerate() {
+            let Some(remaining) = left.checked_sub(run.words.len() + run.digests.capacity()) else {
+                runs.truncate(i);
+                break;
+            };
+            left = remaining;
+        }
+    }
 
     #[cfg(test)]
     pub(super) fn hits(&self) -> usize {
@@ -767,6 +781,7 @@ impl WitnessFolds {
             } else {
                 continue;
             };
+            let old_capacity = run.digests.capacity();
             let hit = if let Some(&digest) = run.digests.get(next) {
                 #[cfg(test)]
                 {
@@ -786,7 +801,11 @@ impl WitnessFolds {
                 continue;
             };
             run.cursor = next;
+            let grew = run.digests.capacity() != old_capacity;
             runs[..=i].rotate_right(1);
+            if grew {
+                Self::trim(&mut runs);
+            }
             return hit;
         }
         fold_witness_words_repeated(mode, witness, words, events_per_trip, trips);
@@ -804,6 +823,7 @@ impl WitnessFolds {
                 hits: 0,
             },
         );
+        Self::trim(&mut runs);
         false
     }
 }
@@ -1725,6 +1745,71 @@ mod tests {
         let mut expected = seed;
         expected.repeat_composable(&words, 150);
         assert_eq!(other, expected);
+    }
+
+    #[test]
+    fn repeated_witness_prepared_eval_reuses_runs_across_promotion_and_partial_trips() {
+        use crate::HybridRouter;
+        let prepared = HybridRouter::prepare_eval(
+            "function update(n) {
+                const item = {value: 0}; let total = 0;
+                for (let i=0; i<n; ++i) { item.value = i; total += item.value; }
+                return total + item.value;
+             }
+             update(65537);",
+        )
+        .unwrap();
+        let folds = &prepared.compact_tier1.as_ref().unwrap().witness_folds;
+        let first = HybridRouter::default()
+            .eval_prepared_with_instruction_budget(&prepared, 2_000_000)
+            .unwrap();
+        assert_eq!(first.value, (65537_u64 * 65536 / 2 + 65536).to_string());
+        assert!(first.tier_i_specialized_instructions_executed > 65_536);
+        for _ in 0..2 {
+            let before = folds.hits();
+            let next = HybridRouter::default()
+                .eval_prepared_with_instruction_budget(&prepared, 2_000_000)
+                .unwrap();
+            assert_eq!(first, next);
+            assert!(
+                folds.hits() >= before + 8,
+                "lost the full runs around promotion"
+            );
+        }
+        let mut retry = HybridRouter::default();
+        let err = retry
+            .eval_prepared_with_instruction_budget(&prepared, first.instructions_executed - 1)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("instruction budget exhausted"),
+            "{err}"
+        );
+        let exact = retry
+            .eval_prepared_with_instruction_budget(&prepared, first.instructions_executed)
+            .unwrap();
+        assert_eq!(exact.value, first.value);
+        assert_eq!(exact.instructions_executed, first.instructions_executed);
+        assert_eq!(exact.completion_label, first.completion_label);
+    }
+
+    #[test]
+    fn repeated_witness_eviction_charges_capacity_across_all_keys() {
+        let folds = WitnessFolds::default();
+        let mode = WitnessMode::CanonicalPropertyResolution;
+        for key in 0..WitnessFolds::RUNS {
+            let mut witness = DeterministicEventWitness::default();
+            for _ in 1..WitnessFolds::BOUNDARIES {
+                assert!(!folds.fold(mode, &mut witness, &[key as u64], 1, 1024));
+            }
+            let runs = folds.0.lock().unwrap();
+            assert_eq!(runs[0].digests.len(), WitnessFolds::BOUNDARIES);
+            assert_eq!(runs[0].digests.last(), Some(&witness.digest));
+            let held: usize = runs
+                .iter()
+                .map(|r| r.words.len() + r.digests.capacity())
+                .sum();
+            assert!(held * size_of::<u64>() <= 144 * 1024);
+        }
     }
 
     #[test]

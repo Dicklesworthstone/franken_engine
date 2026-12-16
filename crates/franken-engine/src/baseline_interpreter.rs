@@ -10669,6 +10669,37 @@ impl Heap {
         Some(delta)
     }
 
+    /// Fill a fresh, unpublished JSON object after every key matched an
+    /// existing descriptor. There is no old value or label to release.
+    fn json_install_inline_record(
+        &mut self,
+        index: usize,
+        shape: &Arc<dense_elems::ShapeDescriptor>,
+        tags: &[TaggedVal],
+    ) -> Option<u64> {
+        let slot = self
+            .chunks
+            .get_mut(index / HEAP_CHUNK_SLOTS)?
+            .as_mut()?
+            .slots
+            .get_mut(index % HEAP_CHUNK_SLOTS)?
+            .as_deref_mut()?;
+        if slot.dirty.get()
+            || slot.object.is_array
+            || slot.object.is_frozen
+            || !slot.object.properties.init_inline_json_fields(shape, tags)
+        {
+            return None;
+        }
+        let added = slot.object.properties.ordinary_estimated_bytes();
+        slot.shape_id.set(shape.id);
+        slot.measured_bytes
+            .set(slot.measured_bytes.get().saturating_add(added));
+        self.measured_bytes
+            .set(self.measured_bytes.get().saturating_add(added));
+        Some(added)
+    }
+
     /// Insert or overwrite a plain string property on a freshly parsed JSON
     /// object in Public context using `ShapeTransitionTree` (`8 B/prop`),
     /// returning the exact `(old_bytes, new_bytes)` delta.

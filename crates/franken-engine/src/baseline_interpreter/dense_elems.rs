@@ -1495,6 +1495,31 @@ impl Clone for ObjectProperties {
 }
 
 impl ObjectProperties {
+    /// Install a complete sequence of already checked scalar JSON fields
+    /// on a new object. As in push_shaped_slot, each inline tag costs
+    /// exactly one word and has no reference into an overflow table.
+    pub(super) fn init_inline_json_fields(
+        &mut self,
+        shape: &Arc<ShapeDescriptor>,
+        fields: &[TaggedVal],
+    ) -> bool {
+        if !matches!(self.ordinary, OrdinaryProps::Empty)
+            || !self.dense_elems.is_dense_empty()
+            || shape.len() != fields.len()
+            || fields
+                .iter()
+                .any(|tag| tag.is_hole() || tag.as_side_table().is_some())
+        {
+            return false;
+        }
+        self.invalidate_view();
+        self.ordinary = OrdinaryProps::ShapedInline {
+            shape: Arc::clone(shape),
+            slots: ShapeWords::from_slice(fields),
+        };
+        true
+    }
+
     /// Encode a complete immutable layout with the same tag and overflow
     /// choices as sequential shaped writes. Check order before taking slots.
     pub(super) fn from_shaped_batch(

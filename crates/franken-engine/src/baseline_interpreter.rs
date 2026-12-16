@@ -17512,6 +17512,9 @@ pub(crate) struct CompactLoopQuantum {
 #[derive(Debug, Clone)]
 pub(crate) struct CompactTier1Program {
     source_module_hash: ContentHash,
+    /// Reused only for identical canonical witness transforms. The cache
+    /// follows this program and its clones, never a process or runtime.
+    witness_folds: shape_ic::WitnessFolds,
     /// `Ir3FunctionDesc::canonical_value` intentionally omits rest metadata
     /// for historical hash stability. Keep an exact private ABI twin so a
     /// compact plan cannot trust frame verification from a same-hash module
@@ -17750,6 +17753,7 @@ impl CompactTier1Program {
         debug_assert_eq!(source_module_hash, module.content_hash());
         Some(Self {
             source_module_hash,
+            witness_folds: shape_ic::WitnessFolds::default(),
             source_rest_param_indices: module
                 .function_table
                 .iter()

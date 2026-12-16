@@ -721,6 +721,115 @@ impl PropertyWitnessWords {
     }
 }
 
+/// Successive boundaries of the same pure digest transform. Retain the
+/// exact words once, then just one u64 per additional boundary. The cursor
+/// is a hint, never a proof that this is the same execution.
+struct WitnessRun {
+    words: Box<[u64]>,
+    trips: u64,
+    digests: Vec<u64>,
+    cursor: usize,
+    #[cfg(test)]
+    hits: usize,
+}
+
+/// Repeated evaluations of a compact program can share canonical digest
+/// work even when their guest values differ. Admission, reads, arithmetic,
+/// writes, accounting and cancellation are independent of this cache.
+/// A busy cache simply falls back to the original fold.
+#[derive(Clone, Default)]
+pub(super) struct WitnessFolds(Arc<std::sync::Mutex<Vec<WitnessRun>>>);
+
+impl std::fmt::Debug for WitnessFolds {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WitnessFolds")
+    }
+}
+
+impl WitnessFolds {
+    // At most 144 KiB of key and digest storage for a hot program.
+    const RUNS: usize = 4;
+    const WORDS: usize = 512;
+    const BOUNDARIES: usize = 4096;
+
+    #[cfg(test)]
+    pub(super) fn hits(&self) -> usize {
+        self.0.lock().unwrap().iter().map(|run| run.hits).sum()
+    }
+
+    pub(super) fn fold(
+        &self,
+        mode: WitnessMode,
+        witness: &mut DeterministicEventWitness,
+        words: &[u64],
+        events_per_trip: u64,
+        trips: u64,
+    ) -> bool {
+        if mode != WitnessMode::CanonicalPropertyResolution
+            || words.len() > Self::WORDS
+            || trips.saturating_mul(words.len() as u64) < 1024
+        {
+            fold_witness_words_repeated(mode, witness, words, events_per_trip, trips);
+            return false;
+        }
+        let Ok(mut runs) = self.0.try_lock() else {
+            fold_witness_words_repeated(mode, witness, words, events_per_trip, trips);
+            return false;
+        };
+        let seed = witness.digest;
+        for i in 0..runs.len() {
+            let run = &mut runs[i];
+            if run.trips != trips || run.words.as_ref() != words {
+                continue;
+            }
+            let next = if run.digests[run.cursor] == seed {
+                run.cursor + 1
+            } else if run.digests[0] == seed {
+                1
+            } else {
+                continue;
+            };
+            let hit = if let Some(&digest) = run.digests.get(next) {
+                #[cfg(test)]
+                {
+                    run.hits += 1;
+                }
+                witness.digest = digest;
+                // Event count is not an input to the canonical digest.
+                witness.event_count = witness
+                    .event_count
+                    .saturating_add(trips.saturating_mul(events_per_trip));
+                true
+            } else if next < Self::BOUNDARIES {
+                fold_witness_words_repeated(mode, witness, words, events_per_trip, trips);
+                run.digests.push(witness.digest);
+                false
+            } else {
+                continue;
+            };
+            run.cursor = next;
+            runs[..=i].rotate_right(1);
+            return hit;
+        }
+        fold_witness_words_repeated(mode, witness, words, events_per_trip, trips);
+        if runs.len() == Self::RUNS {
+            runs.pop();
+        }
+        runs.insert(
+            0,
+            WitnessRun {
+                words: words.into(),
+                trips,
+                digests: vec![seed, witness.digest],
+                cursor: 1,
+                #[cfg(test)]
+                hits: 0,
+            },
+        );
+        false
+    }
+}
+
 /// Fold a flat sequence of pre-encoded witness words `trips` times into
 /// `witness`, keeping the running digest in a CPU register and updating
 /// `event_count` once.
@@ -1614,6 +1723,95 @@ impl InterpreterCore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_witness_checks_every_input_before_reusing_a_digest() {
+        let folds = WitnessFolds::default();
+        let mode = WitnessMode::CanonicalPropertyResolution;
+        let seed = DeterministicEventWitness::default();
+        let words = [11, 37, 59, 71, 2, 0, u64::MAX, 17];
+        let check = |mut actual: DeterministicEventWitness, words: &[u64], events, trips, hit| {
+            let mut expected = actual;
+            for _ in 0..trips {
+                for &word in words {
+                    expected.digest = witness_mix(expected.digest, word);
+                }
+                expected.event_count = expected.event_count.saturating_add(events);
+            }
+            assert_eq!(folds.fold(mode, &mut actual, words, events, trips), hit);
+            assert_eq!(actual, expected);
+            actual
+        };
+        let next = check(seed, &words, 1, 150, false);
+        check(next, &words, 1, 150, false);
+        check(seed, &words, 1, 150, true);
+        check(
+            DeterministicEventWitness {
+                event_count: u64::MAX - 400,
+                ..next
+            },
+            &words,
+            4,
+            150,
+            true,
+        );
+        check(
+            DeterministicEventWitness {
+                digest: seed.digest ^ 1,
+                ..seed
+            },
+            &words,
+            1,
+            150,
+            false,
+        );
+        check(seed, &words, 1, 151, false);
+        let mut changed = words;
+        for i in 0..words.len() {
+            changed[i] ^= 0x80;
+            check(seed, &changed, 1, 150, false);
+            changed[i] ^= 0x80;
+        }
+        check(seed, &words, 1, 150, false); // evicted
+        let locked = folds.0.lock().unwrap();
+        assert_eq!(locked.len(), WitnessFolds::RUNS);
+        std::thread::scope(|scope| {
+            scope.spawn(|| check(seed, &words, 1, 150, false));
+        });
+        drop(locked);
+        check(seed, &words, 1, 150, true);
+        check(seed, &[7; WitnessFolds::WORDS + 1], 3, 5, false);
+        let mut other = seed;
+        assert!(!folds.fold(WitnessMode::ComposableV1, &mut other, &words, 8, 150));
+        let mut expected = seed;
+        expected.repeat_composable(&words, 150);
+        assert_eq!(other, expected);
+    }
+
+    #[test]
+    fn repeated_witness_bounds_storage_and_resumes_after_a_full_run() {
+        let folds = WitnessFolds::default();
+        let mut state = DeterministicEventWitness::default();
+        let mut expected = state;
+        for _ in 0..WitnessFolds::BOUNDARIES + 3 {
+            for _ in 0..1024 {
+                expected.digest = witness_mix(expected.digest, 7);
+                expected.event_count += 1;
+            }
+            folds.fold(
+                WitnessMode::CanonicalPropertyResolution,
+                &mut state,
+                &[7],
+                1,
+                1024,
+            );
+            assert_eq!(state, expected);
+        }
+        let runs = folds.0.lock().unwrap();
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[1].digests.len(), WitnessFolds::BOUNDARIES);
+        assert_eq!(runs[0].digests.len(), 5);
+    }
 
     #[test]
     fn repeated_witness_preserves_the_scalar_digest_for_every_tail_and_seed() {

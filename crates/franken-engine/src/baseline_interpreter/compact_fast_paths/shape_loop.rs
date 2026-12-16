@@ -1018,11 +1018,12 @@ fn observe_cycles(
     batch: &super::branch_loop::GlobalCycles,
     header: usize,
     loads: u32,
-    words: &[u64],
-    ranges: &[(usize, usize); MAX_STEPS],
+    names: (&[u64], &[(usize, usize); MAX_STEPS]),
+    program: &CompactTier1Program,
     mode: WitnessMode,
     witness: &mut DeterministicEventWitness,
 ) -> Option<u64> {
+    let (words, ranges) = names;
     let mut cycle = [0; MAX_WITNESS_WORDS * 4];
     let mut len = 0usize;
     let mut events = 0;
@@ -1044,7 +1045,9 @@ fn observe_cycles(
             sites &= sites - 1;
         }
     }
-    fold_witness_words_repeated(mode, witness, &cycle[..len], events, batch.cycles);
+    program
+        .witness_folds
+        .fold(mode, witness, &cycle[..len], events, batch.cycles);
     Some(events * batch.cycles)
 }
 
@@ -1519,8 +1522,8 @@ fn attempt_globals(
             &batch,
             header,
             name_loads,
-            &words[..word_len],
-            &name_ranges,
+            (&words[..word_len], &name_ranges),
+            program,
             limits.witness_mode,
             &mut witness,
         ) else {
@@ -1646,7 +1649,7 @@ fn attempt_globals(
     let (ticks, extra_ticks, writes) = if let Some(cost) = branch_cost {
         cost
     } else {
-        fold_witness_words_repeated(
+        program.witness_folds.fold(
             limits.witness_mode,
             &mut witness,
             &words[..word_len],
@@ -2520,7 +2523,7 @@ pub(super) fn attempt(
     } else {
         let mut w = det_witness;
         if prop_reads_per_iter > 0 && limits.witness_mode != WitnessMode::BoundaryOnly {
-            fold_witness_words_repeated(
+            program.witness_folds.fold(
                 limits.witness_mode,
                 &mut w,
                 &witness_words[..witness_word_len],

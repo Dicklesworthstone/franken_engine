@@ -14259,6 +14259,58 @@ mod tests {
         }
     }
 
+    #[test]
+    fn repeated_witness_reuses_folds_without_skipping_guest_effects_or_budgets() {
+        let module = lower_script(
+            "function update(n) {
+                const r = {x: 7, y: 0};
+                let sum = 0;
+                for (let i=0; i<n; i++) {r.y = i; sum += r.y;}
+                return sum + r.y;
+             }
+             update(10000);",
+        );
+        let program = CompactTier1Program::compile(&module).unwrap();
+        let run = |plan, budget| {
+            let mut config = InterpreterConfig::quickjs_defaults();
+            config.granted_capabilities = test_capabilities();
+            config.instruction_budget = budget;
+            let mut core = InterpreterCore::new(config, "repeated-property");
+            core.jit_hot_threshold = 24;
+            let result = core
+                .execute_with_trace_handoff(&module, plan, TraceHandoff::RetainInCore)
+                .map(|result| result.value);
+            (core, result)
+        };
+        let (_, full) = run(Some(&program), 1_000_000);
+        assert_eq!(full, Ok(Value::Int(50_004_999)));
+        let shared = program.clone();
+        for budget in [1_000_000, 82_005] {
+            let (fast, actual) = run(Some(&shared), budget);
+            let (reference, expected) = run(None, budget);
+            assert_eq!(actual, expected);
+            if budget == 82_005 {
+                assert!(matches!(
+                    actual,
+                    Err(super::InterpreterError::BudgetExhausted { .. })
+                ));
+            } else {
+                assert!(program.witness_folds.hits() >= 2);
+            }
+            assert_eq!(fast.instructions_executed, reference.instructions_executed);
+            assert_eq!(fast.seed_epoch, reference.seed_epoch);
+            assert_eq!(fast.nondeterminism_trace, reference.nondeterminism_trace);
+            assert_eq!(fast.registers.value, reference.registers.value);
+            for ip in 0..module.instructions.len() {
+                assert_eq!(
+                    fast.jit_loop_iteration_counts.get(ip),
+                    reference.jit_loop_iteration_counts.get(ip),
+                    "backedge at {ip} with budget {budget}"
+                );
+            }
+        }
+    }
+
     fn assert_property_batch(src: &str, trips: u64, reduced: u64, stores: u64) {
         assert_observed_batch(src, trips, reduced, stores, None);
     }

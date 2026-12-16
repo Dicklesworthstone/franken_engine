@@ -495,8 +495,8 @@ fn run(
     let Some(mut window) = limits.window(core, ticks) else {
         return Some(limits.defer());
     };
-    let (stride, mut count) = integer_loop::projected_range(p.frame, p.code, p.lo, window.cap)?;
-    if count < MIN_TRIPS || start < 0 || start + stride * (count as i64 - 1) < 0 {
+    let (stride, limit) = integer_loop::projected_range(p.frame, p.code, p.lo, window.cap)?;
+    if limit < MIN_TRIPS || start < 0 || start + stride * (limit as i64 - 1) < 0 {
         return None;
     }
     let mut subject = Subject {
@@ -506,7 +506,8 @@ fn run(
     let pieces = &plan.pieces[..plan.count];
     let mut span = None;
     let mut poll = window.first_interval;
-    for trip in 0..count {
+    let mut count = limit;
+    for trip in 0..limit {
         if trip == poll {
             if limits
                 .checkpoint

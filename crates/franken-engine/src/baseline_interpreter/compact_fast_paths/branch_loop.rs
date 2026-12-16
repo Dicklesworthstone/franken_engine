@@ -137,9 +137,9 @@ impl GuardedPath {
                 Op::Eq | Op::NotEq | Op::StrictEq | Op::StrictNotEq if path.exit.is_none() => {
                     // The guard is the first computation of the trip. Keep
                     // its counter load (and witness) in the projected code.
-                    let (load, filter) = match path.ops() {
-                        &[load] => (load, None),
-                        &[load, filter] if filter.dst == load.dst && filter.lhs == load.dst => {
+                    let (load, filter) = match *path.ops() {
+                        [load] => (load, None),
+                        [load, filter] if filter.dst == load.dst && filter.lhs == load.dst => {
                             (load, Some(filter))
                         }
                         _ => return None,

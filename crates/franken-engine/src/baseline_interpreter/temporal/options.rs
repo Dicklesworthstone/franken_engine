@@ -72,7 +72,7 @@ impl InterpreterCore {
     ) -> ResultOf<T> {
         if let Value::Str(text) = options {
             self.temporal_text(text)?;
-            return parse(&text.to_string(), key);
+            return parse(text, key);
         }
         if matches!(options, Value::Undefined) {
             return Err(type_error("Temporal options", "undefined"));

@@ -3834,7 +3834,7 @@ fn uri_escape<T: Copy + TryInto<u8>>(suffix: &[T]) -> Option<(char, usize)> {
         }
     }
 
-    let mut triplets = suffix.chunks_exact(3);
+    let mut triplets = suffix.as_chunks::<3>().0.iter();
     let mut next = || {
         let digits = triplets.next()?;
         if digits[0].try_into().ok()? != b'%' {

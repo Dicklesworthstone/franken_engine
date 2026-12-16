@@ -146,7 +146,7 @@ impl InterpreterCore {
             ));
         };
         self.temporal_text(text)?;
-        Ok(TimeZone::try_from_str(&text.to_string())?)
+        Ok(TimeZone::try_from_str(text)?)
     }
 
     pub(super) fn temporal_calendar(&mut self, value: &Value) -> ResultOf<Calendar> {
@@ -298,7 +298,7 @@ impl InterpreterCore {
                     return Err(type_error("a time zone identifier", zone.type_name()));
                 };
                 self.temporal_text(&name)?;
-                let zone = TimeZone::try_from_identifier_str(&name.to_string())?;
+                let zone = TimeZone::try_from_identifier_str(&name)?;
                 Ok(TV::ZonedDateTime(ZonedDateTime::try_new(
                     ns,
                     zone,
@@ -797,7 +797,7 @@ impl InterpreterCore {
         }
         if let Value::Str(text) = &input {
             self.temporal_text(text)?;
-            return Ok(Some(RelativeTo::try_from_str(&text.to_string())?));
+            return Ok(Some(RelativeTo::try_from_str(text)?));
         }
         if !input.is_object_like() {
             return Err(type_error(

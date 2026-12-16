@@ -53,6 +53,92 @@ for (const failure of [0, 1, 2]) {
 }
 
 #[test]
+fn nested_text_reads_use_exact_utf16_and_publish_the_new_length_before_data() {
+    let source = r#"
+const streams = require('node:stream');
+const make = () => {
+    const input = new streams.Readable({encoding: 'utf8', read() {}});
+    input.push('A😀bcdefghijklmnopqrstuvwxyz');
+    input.push(null);
+    return input;
+};
+const input = make();
+const events = [];
+let nested = false;
+input.emit = function(event, piece) {
+    if (event === 'data') {
+        events.push(piece.charCodeAt(0) + '/' + this.readableLength);
+        if (!nested && piece.charCodeAt(0) === 55357) {
+            nested = true;
+            const low = this.read(1);
+            events.push('nested:' + low.charCodeAt(0));
+        }
+    }
+};
+console.log(input.read(1), input.read(1).charCodeAt(0), input.read(2), events.join(','));
+console.log(input.readableLength, input.read(11), input.read());
+input.destroy();
+
+const second = make();
+second.read(1);
+const saved = String.prototype.slice;
+let slices = 0;
+try {
+    String.prototype.slice = function(start, end) {
+        ++slices;
+        return saved.call(this, start, end);
+    };
+    const part = second.read(2);
+    console.log(part, slices, second.readableLength);
+} finally {
+    String.prototype.slice = saved;
+}
+console.log(second.read(2), second.readableLength);
+second.destroy();
+"#;
+    assert_eq!(
+        console_lines(source),
+        "A 55357 bc 65/27,55357/26,56832/25,nested:56832,98/23\n\
+         23 defghijklmn opqrstuvwxyz\n\
+         😀 2 25\n\
+         bc 23"
+    );
+}
+
+#[test]
+fn text_slice_overrides_receive_the_unread_head_and_preserve_it_on_throw() {
+    let source = r#"
+const {Readable} = require('node:stream');
+for (const failed of [0,1,2]) {
+    const input = new Readable({encoding:'utf8',read(){}});
+    input.push("aBC😀defgABCDEFGH0123456789");
+    input.push(null);
+    input.read(1); input.read(1);
+    const saved = String.prototype.slice;
+    const calls = [];
+    let raised = false, piece = '';
+    try {
+        String.prototype.slice = function(start, end) {
+            calls.push([String(this), start, end, arguments.length].join(':'));
+            if (calls.length === failed) throw new RangeError('boom');
+            return saved.call(this, start, end);
+        };
+        piece = input.read(3);
+    } catch (e) { raised = e.message === 'boom'; }
+    finally { String.prototype.slice = saved; }
+    console.log(raised, piece, input.readableLength, calls.join(','), input.read());
+    input.destroy();
+}
+"#;
+    assert_eq!(
+        console_lines(source),
+        "false C😀 22 C😀defgABCDEFGH0123456789:0:3:2,C😀defgABCDEFGH0123456789:3::1 defgABCDEFGH0123456789\n\
+         true  25 C😀defgABCDEFGH0123456789:0:3:2 C😀defgABCDEFGH0123456789\n\
+         true  25 C😀defgABCDEFGH0123456789:0:3:2,C😀defgABCDEFGH0123456789:3::1 C😀defgABCDEFGH0123456789"
+    );
+}
+
+#[test]
 fn steady_readable_preserves_fifo_prepend_and_eof() {
     assert_eq!(
         console_lines(include_str!("fixtures/stream_buffering/steady_readable.js")),

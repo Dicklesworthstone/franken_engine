@@ -10589,6 +10589,16 @@ impl InterpreterCore {
         }
 
         match cap {
+            "builtin:StreamReadPrefix" => self.stream_read_prefix(module, args),
+            "builtin:StreamPlainTextSlice" => {
+                if let Some(&id) = self.builtin_prototypes.get("String") {
+                    let saved = self.begin_property_observation([])?;
+                    let observation = self
+                        .reflect_observe_selected_property(id, &RuntimePropertyKey::from("slice"));
+                    self.finish_property_read_observation(saved, observation)?;
+                }
+                Ok(Value::Bool(self.stream_plain_text_slice()))
+            }
             "builtin:StreamPreserveChunks" | "builtin:StreamDeferIdleEof" => {
                 if args.count != 0 {
                     return Err(InterpreterError::TypeError {
@@ -12780,86 +12790,21 @@ impl InterpreterCore {
             }
             // Removed duplicate StringPrototypeSubstring - implementation at line ~14106 is more JS-compliant
             "builtin:StringPrototypeSlice" => {
-                // String.prototype.slice implementation - extracts part of string with different negative index behavior
-                if args.count == 0 {
-                    return Ok(Value::str(""));
-                }
-
-                let string_arg = self.read_reg(args.start)?;
-                let string_val = match string_arg {
-                    Value::Str(s) => s.to_string(),
-                    Value::Int(n) => n.to_string(),
-                    Value::Float(f) => f.to_string(),
-                    Value::Bool(b) => b.to_string(),
-                    Value::Null => "null".to_string(),
-                    Value::Undefined => "undefined".to_string(),
-                    _ => "".to_string(),
+                // This entry takes the receiver as argument zero. Use the
+                // same code-unit bounds and conversions as a method call,
+                // including when the unread suffix starts with a lone half.
+                let receiver = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
+                let text = Self::require_object_coercible_to_js_string(&receiver)?;
+                let bounds = RegRange {
+                    start: args.start.checked_add(1).ok_or(
+                        InterpreterError::RegisterOutOfBounds {
+                            register: args.start,
+                            max: self.config.max_registers,
+                        },
+                    )?,
+                    count: args.count.saturating_sub(1),
                 };
-
-                let str_len = string_val.chars().count() as i64;
-
-                // Get start index (default to 0)
-                let start_idx = if args.count > 1 {
-                    let start_arg = self.read_reg(args.start + 1)?;
-                    match start_arg {
-                        Value::Int(n) => {
-                            if n < 0 {
-                                (str_len + n).max(0) as usize
-                            } else {
-                                n.min(str_len) as usize
-                            }
-                        }
-                        Value::Float(f) => {
-                            let val = f.inner();
-                            if val.is_nan() {
-                                0
-                            } else if val < 0.0 {
-                                ((str_len as f64) + val).max(0.0) as usize
-                            } else {
-                                val.min(str_len as f64) as usize
-                            }
-                        }
-                        _ => 0,
-                    }
-                } else {
-                    0
-                };
-
-                // Get end index (default to string length)
-                let end_idx = if args.count > 2 {
-                    let end_arg = self.read_reg(args.start + 2)?;
-                    match end_arg {
-                        Value::Int(n) => {
-                            if n < 0 {
-                                (str_len + n).max(0) as usize
-                            } else {
-                                n.min(str_len) as usize
-                            }
-                        }
-                        Value::Float(f) => {
-                            let val = f.inner();
-                            if val.is_nan() {
-                                str_len as usize
-                            } else if val < 0.0 {
-                                ((str_len as f64) + val).max(0.0) as usize
-                            } else {
-                                val.min(str_len as f64) as usize
-                            }
-                        }
-                        _ => str_len as usize,
-                    }
-                } else {
-                    str_len as usize
-                };
-
-                // Extract substring if start < end
-                if start_idx < end_idx {
-                    let chars: Vec<char> = string_val.chars().collect();
-                    let substring: String = chars[start_idx..end_idx].iter().collect();
-                    Ok(Value::str(substring))
-                } else {
-                    Ok(Value::str(""))
-                }
+                self.string_slice_impl(module, &text, bounds)
             }
             "builtin:StringPrototypeToLowerCase" => {
                 // String.prototype.toLowerCase implementation - converts string to lowercase

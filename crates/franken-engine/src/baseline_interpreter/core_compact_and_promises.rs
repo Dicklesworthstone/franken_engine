@@ -4654,7 +4654,7 @@ impl InterpreterCore {
 
     pub(super) fn string_slice_impl(
         &mut self,
-        module: &Ir3Module,
+        module: Option<&Ir3Module>,
         this_str: &JsString,
         args: RegRange,
     ) -> Result<Value, InterpreterError> {
@@ -4671,11 +4671,11 @@ impl InterpreterCore {
                 n.min(len)
             }
         };
-        let start = match self.builtin_number_arg(module, args, 0)? {
+        let start = match self.builtin_number_arg_in(module, args, 0)? {
             Some(Value::Undefined) | None => 0,
             Some(arg) => normalize(Self::value_as_integer(&arg)),
         };
-        let end = match self.builtin_number_arg(module, args, 1)? {
+        let end = match self.builtin_number_arg_in(module, args, 1)? {
             Some(Value::Undefined) | None => len,
             Some(arg) => normalize(Self::value_as_integer(&arg)),
         };
@@ -7238,7 +7238,10 @@ impl InterpreterCore {
 
     /// Shared ordinary-object exclusions for exact strings and numeric
     /// array indices. Numeric keys cannot name the __proto__ accessor.
-    fn ordinary_own_property_read_storage(&self, object_id: ObjectId) -> Option<&HeapObject> {
+    pub(super) fn ordinary_own_property_read_storage(
+        &self,
+        object_id: ObjectId,
+    ) -> Option<&HeapObject> {
         #[cfg(test)]
         if FORCE_GENERIC_OWN_PROPERTY_READS.with(std::cell::Cell::get) {
             return None;

@@ -191,6 +191,9 @@ pub(super) fn intrinsic_capability(name: &str) -> Option<&'static str> {
         "%StreamNextTick" => Some("builtin:ProcessNextTick"),
         "%StreamPreserveChunks" => Some("builtin:StreamPreserveChunks"),
         "%StreamDeferIdleEof" => Some("builtin:StreamDeferIdleEof"),
+        "%StreamReadPrefix" => Some("builtin:StreamReadPrefix"),
+        "%StreamTextTail" => Some("builtin:StringPrototypeSlice"),
+        "%StreamPlainTextSlice" => Some("builtin:StreamPlainTextSlice"),
         "%QuerystringModule" => Some("builtin:QuerystringModule"),
         "%CoreNamespace" => Some("builtin:CoreNamespace"),
         "%CoreFacade" => Some("builtin:CoreFacade"),
@@ -318,7 +321,7 @@ const EVENTS_PLACEHOLDERS: [(&str, &str); 2] = [
 
 // The events and string_decoder modules the stream module builds on (each
 // declared before it), and the process.nextTick queue.
-const STREAM_PLACEHOLDERS: [(&str, &str); 5] = [
+const STREAM_PLACEHOLDERS: [(&str, &str); 8] = [
     ("__franken_stream_events", EVENTS_MODULE_BINDING),
     (
         "__franken_stream_string_decoder",
@@ -327,6 +330,9 @@ const STREAM_PLACEHOLDERS: [(&str, &str); 5] = [
     ("__franken_stream_next_tick", "%StreamNextTick"),
     ("__franken_stream_preserve_chunks", "%StreamPreserveChunks"),
     ("__franken_stream_defer_idle_eof", "%StreamDeferIdleEof"),
+    ("__franken_stream_read_prefix", "%StreamReadPrefix"),
+    ("__franken_stream_text_tail", "%StreamTextTail"),
+    ("__franken_stream_plain_text_slice", "%StreamPlainTextSlice"),
 ];
 
 // These are canonical private dependencies, not ambient require or host I/O.
@@ -2754,6 +2760,24 @@ mod tests {
         );
         assert_eq!(
             intrinsic_capability("__franken_stream_defer_idle_eof"),
+            None
+        );
+        assert_eq!(
+            intrinsic_capability("%StreamReadPrefix"),
+            Some("builtin:StreamReadPrefix")
+        );
+        assert_eq!(intrinsic_capability("__franken_stream_read_prefix"), None);
+        assert_eq!(
+            intrinsic_capability("%StreamTextTail"),
+            Some("builtin:StringPrototypeSlice")
+        );
+        assert_eq!(intrinsic_capability("__franken_stream_text_tail"), None);
+        assert_eq!(
+            intrinsic_capability("%StreamPlainTextSlice"),
+            Some("builtin:StreamPlainTextSlice")
+        );
+        assert_eq!(
+            intrinsic_capability("__franken_stream_plain_text_slice"),
             None
         );
     }

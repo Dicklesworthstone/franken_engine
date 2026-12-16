@@ -521,7 +521,9 @@
   function trimBufferHead(list) {
     const chunks = list.chunks;
     const head = chunks.length === 0 ? list.single : chunks[list.index];
-    const rest = head.slice(list.offset);
+    // The offset is private storage. Reconstruct the already-unread text
+    // before resolving any user-visible slice on it.
+    const rest = __franken_stream_text_tail(head, list.offset);
     if (chunks.length === 0) list.single = rest;
     else chunks[list.index] = rest;
     list.offset = 0;
@@ -611,14 +613,12 @@
     return chunks;
   };
   // Take `n` bytes (or characters when the chunks are strings) from the front.
-  BufferList.prototype.consume = function (n, hasStrings) {
+  const consumeBuffer = BufferList.prototype.consume = function (n, hasStrings) {
     const chunks = this.chunks;
     const first = chunks.length === 0 ? this.single : chunks[this.index];
     const start = this.offset;
     const end = start + n;
     if (end < first.length) {
-      // A Buffer may override slice. Read the prefix before asking for
-      // the suffix so a throw in either call leaves the head available.
       const piece = first.slice(start, end);
       // Rebase at half length to bound both copying and retained text.
       if (typeof first === 'string' && end * 2 < first.length) {
@@ -663,6 +663,27 @@
     if (this.length === 0) this.clear();
     return hasStrings ? text : streamBufferConcat(parts, total);
   };
+
+  function consumeReadable(state, n) {
+    const list = state.buffer;
+    const consume = list.consume;
+    const strings = !!state.decoder;
+    // Public reads can expose both slices to user code. The queue's
+    // internal cursor must be invisible even if slice changed mid-read.
+    if (strings && consume === consumeBuffer && !__franken_stream_plain_text_slice()) {
+      const chunks = list.chunks;
+      const first = chunks.length === 0 ? list.single : chunks[list.index];
+      if (typeof first === 'string' && n + list.offset < first.length) {
+        const head = list.offset ? __franken_stream_text_tail(first, list.offset) : first;
+        const piece = head.slice(0, n);
+        if (chunks.length === 0) list.single = head.slice(n);
+        else chunks[list.index] = head.slice(n);
+        list.offset = 0;
+        return piece;
+      }
+    }
+    return streamApply(consume, list, [n, strings]);
+  }
 
   // ---- Readable ----
   function ReadableState(options, stream, isDuplex) {
@@ -892,6 +913,14 @@
       n = NaN;
     } else if (!streamIsInteger(n)) {
       n = streamParseInt(n, 10);
+    } else {
+      // Only a completed, ordinary prefix can produce a value. A miss
+      // leaves the first observable lookup to the general path below.
+      const piece = __franken_stream_read_prefix(state, n, consumeBuffer);
+      if (piece !== undefined) {
+        this.emit('data', piece);
+        return piece;
+      }
     }
     const nOrig = n;
     if (n > state.highWaterMark) state.highWaterMark = computeNewHighWaterMark(n);
@@ -909,7 +938,7 @@
     let ret = null;
     if (state.ended && n > 0 && n < state.length && !state.objectMode) {
       // A sized prefix after EOF never needs a refill or a full drain.
-      ret = state.buffer.consume(n, !!state.decoder);
+      ret = consumeReadable(state, n);
     } else {
       if (state.objectMode) {
         n = (n <= 0 || (state.length === 0 && state.ended)) ? 0 : 1;
@@ -942,7 +971,7 @@
       }
       if (n > 0 && state.length !== 0) {
         if (state.objectMode) ret = state.buffer.shift();
-        else if (n < state.length) ret = state.buffer.consume(n, !!state.decoder);
+        else if (n < state.length) ret = consumeReadable(state, n);
         else ret = drainList(state);
       }
     }

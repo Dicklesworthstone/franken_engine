@@ -7,6 +7,18 @@ const STREAM_FACTORY_KEY: &str = "\0franken-engine/native-stream";
 const STREAM_DUPLEX_PROTOTYPE: &str = "\0franken-engine/stream-duplex-prototype";
 const NET_SOCKET_PROTOTYPE: &str = "\0franken-engine/native-net/prototype/builtin:NetSocket";
 
+/// Snapshot of a sized read which cannot refill, drain, or run guest code
+/// before the JS caller publishes the data event.
+struct ReadablePrefix {
+    state: ObjectId,
+    buffer: ObjectId,
+    chunks: ObjectId,
+    first: JsString,
+    start: usize,
+    end: usize,
+    remaining: i64,
+}
+
 enum NamespaceSource<'a> {
     Authorized(Option<&'a Label>),
     Inline,
@@ -15,6 +27,7 @@ enum NamespaceSource<'a> {
 #[cfg(test)]
 thread_local! {
     pub(super) static IPDOM_FINGERPRINTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static READABLE_PREFIXES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 // Imported methods enter fresh dispatch loops on the same retained program.
@@ -53,6 +66,233 @@ impl<'a> DispatchControlFlow<'a> {
 }
 
 impl InterpreterCore {
+    /// Admission only inspects data descriptors. A miss cannot have invoked
+    /// a getter, consumed a property witness or changed the queue. In
+    /// particular, the prototype and its live method must still be the ones
+    /// the stream factory installed, even after an earlier successful read.
+    fn readable_prefix_plan(
+        &self,
+        state: ObjectId,
+        size: i64,
+        consume: &Value,
+    ) -> Option<ReadablePrefix> {
+        if size <= 0
+            || self
+                .hook
+                .as_ref()
+                .is_some_and(|hook| hook.instruction_hooks_enabled() || hook.call_hooks_enabled())
+            || !matches!(consume, Value::Closure(_) | Value::Function(_))
+        {
+            return None;
+        }
+        let ordinary = |id| {
+            self.ordinary_own_property_read_storage(id)
+                .filter(|object| !self.is_module_namespace(id) && !object.is_array)
+        };
+        let owner = ordinary(state)?;
+        let field = |key| owner.properties.get_value(key);
+        if field("ended")? != Value::Bool(true)
+            || field("objectMode")? != Value::Bool(false)
+            || field("emittedReadable")? != Value::Bool(false)
+            || field("errorEmitted")? != Value::Bool(false)
+            || field("closeEmitted")? != Value::Bool(false)
+            || field("dataEmitted")? != Value::Bool(true)
+            || field("awaitDrainWriters")? != Value::Null
+            || matches!(field("decoder")?, Value::Accessor { .. })
+            || !matches!(field("highWaterMark")?, Value::Int(mark) if mark >= size)
+            || !owner
+                .own_property_attributes(&RuntimePropertyKey::from("length"))
+                .writable
+        {
+            return None;
+        }
+        let Value::Int(length) = field("length")? else {
+            return None;
+        };
+        let Value::Object(buffer) = field("buffer")? else {
+            return None;
+        };
+        let list = ordinary(buffer)?;
+        if length <= size
+            || buffer == state
+            || list.properties.contains_key("consume")
+            || ordinary(list.prototype?)?.properties.get_value("consume")? != *consume
+            || !list
+                .own_property_attributes(&RuntimePropertyKey::from("offset"))
+                .writable
+        {
+            return None;
+        }
+        let Value::Object(chunks) = list.properties.get_value("chunks")? else {
+            return None;
+        };
+        let ring = self.ordinary_own_property_read_storage(chunks)?;
+        if !ring.is_array
+            || (!ring.properties.is_empty()
+                && ring.properties.get_value("length") != Some(Value::Int(0)))
+        {
+            return None;
+        }
+        let Value::Str(first) = list.properties.get_value("single")? else {
+            return None;
+        };
+        let Value::Int(offset) = list.properties.get_value("offset")? else {
+            return None;
+        };
+        let start = usize::try_from(offset).ok()?;
+        let end = start.checked_add(usize::try_from(size).ok()?)?;
+        // A rebase replaces the string, so leave that boundary to consume.
+        if end.checked_mul(2)? >= first.utf16_len()
+            || i64::try_from(first.utf16_len().checked_sub(start)?).ok()? != length
+        {
+            return None;
+        }
+        if !self.stream_plain_text_slice() {
+            return None;
+        }
+        Some(ReadablePrefix {
+            state,
+            buffer,
+            chunks,
+            first,
+            start,
+            end,
+            remaining: length - size,
+        })
+    }
+
+    pub(super) fn stream_plain_text_slice(&self) -> bool {
+        let Some(&id) = self.builtin_prototypes.get("String") else {
+            return true;
+        };
+        let Some(proto) = self.heap.get(id.0 as usize) else {
+            return false;
+        };
+        let key = RuntimePropertyKey::from("slice");
+        matches!(proto.primitive_value(), Some(Value::Str(s)) if s.utf16_len() == 0)
+            && self.object_is_free_of_host_tables(id)
+            && !self.is_module_namespace(id)
+            && self.prototype_getter_at(id, &key).is_none()
+            && proto
+                .own_runtime_property_value(&key)
+                .or_else(|| self.canonical_prototype_virtual_property(id, &key))
+                == Some(Value::BuiltinFunction(BuiltinFunction::string_slice()))
+    }
+
+    fn observe_readable_fields(
+        &mut self,
+        id: ObjectId,
+        keys: &[&str],
+    ) -> Result<(), InterpreterError> {
+        for &key in keys {
+            let stored = self
+                .heap
+                .get(id.0 as usize)
+                .and_then(HeapObject::property_labels)
+                .and_then(|labels| labels.get(key))
+                .cloned()
+                .unwrap_or(Label::Public);
+            self.reflect_observe_own_data_property(id, &stored)?;
+            self.capture_own_property_resolution_found_str(key, id);
+        }
+        Ok(())
+    }
+
+    pub(super) fn stream_read_prefix(
+        &mut self,
+        module: Option<&Ir3Module>,
+        args: RegRange,
+    ) -> Result<Value, InterpreterError> {
+        let (Some(module), 3, Some(Value::Object(state)), Some(Value::Int(size)), Some(consume)) = (
+            module,
+            args.count,
+            self.builtin_arg(args, 0)?,
+            self.builtin_arg(args, 1)?,
+            self.builtin_arg(args, 2)?,
+        ) else {
+            return Ok(Value::Undefined);
+        };
+        let Some(prefix) = self.readable_prefix_plan(state, size, &consume) else {
+            return Ok(Value::Undefined);
+        };
+        let registers =
+            args.start
+                .checked_add(args.count)
+                .ok_or(InterpreterError::RegisterOutOfBounds {
+                    register: args.start,
+                    max: self.config.max_registers,
+                })?;
+        let observation = self.begin_property_observation(args.start..registers)?;
+        let outcome = self.consume_readable_prefix(module, prefix);
+        self.finish_property_read_observation(observation, outcome)
+    }
+
+    fn consume_readable_prefix(
+        &mut self,
+        module: &Ir3Module,
+        prefix: ReadablePrefix,
+    ) -> Result<Value, InterpreterError> {
+        let ReadablePrefix {
+            state,
+            buffer,
+            chunks,
+            first,
+            start,
+            end,
+            remaining,
+        } = prefix;
+        // Preserve the JS lookup order. The inherited method and the
+        // array's possibly virtual length use the ordinary lookup machinery.
+        self.observe_readable_fields(
+            state,
+            &[
+                "highWaterMark",
+                "emittedReadable",
+                "ended",
+                "length",
+                "objectMode",
+                "buffer",
+            ],
+        )?;
+        self.generic_get(Some(module), buffer, &RuntimePropertyKey::from("consume"))?;
+        self.observe_scoped_callback_result()?;
+        self.observe_readable_fields(state, &["decoder"])?;
+        self.observe_readable_fields(buffer, &["chunks"])?;
+        let length = RuntimePropertyKey::from("length");
+        self.generic_get(Some(module), chunks, &length)?;
+        self.observe_scoped_callback_result()?;
+        self.observe_readable_fields(buffer, &["single", "offset"])?;
+        self.get_v(
+            module,
+            &Value::Str(first.clone()),
+            &RuntimePropertyKey::from("slice"),
+        )?;
+        self.observe_scoped_callback_result()?;
+        let piece = Value::Str(first.utf16_slice(start, end));
+        self.check_temporary_memory_budget(Self::estimate_value_bytes(&piece))?;
+        self.generic_set(
+            Some(module),
+            buffer,
+            &RuntimePropertyKey::from("offset"),
+            Value::Int(end as i64),
+        )?;
+        self.observe_readable_fields(state, &["length"])?;
+        self.generic_set(Some(module), state, &length, Value::Int(remaining))?;
+        self.observe_readable_fields(
+            state,
+            &[
+                "awaitDrainWriters",
+                "length",
+                "errorEmitted",
+                "closeEmitted",
+                "dataEmitted",
+            ],
+        )?;
+        #[cfg(test)]
+        READABLE_PREFIXES.with(|count| count.set(count.get() + 1));
+        Ok(piece)
+    }
+
     pub(super) fn allocate_readable_with_state(
         &mut self,
         state: ReadableFromState,

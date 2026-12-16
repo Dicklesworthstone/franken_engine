@@ -7,6 +7,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const nativeStream = require('node:stream');
+const intrinsicTextSlice = String.prototype.slice;
 
 const defaultSource = path.resolve(__dirname,
   '../../crates/franken-engine/src/lowering_pipeline/stream_module.js');
@@ -18,11 +19,17 @@ function compileStream(source, filename = defaultSource) {
   const factory = vm.runInThisContext(
     '(function (__franken_stream_events, __franken_stream_string_decoder, ' +
     '__franken_stream_next_tick, __franken_stream_preserve_chunks, ' +
-    '__franken_stream_defer_idle_eof, AbortSignal) { return ' +
+    '__franken_stream_defer_idle_eof, __franken_stream_read_prefix, ' +
+    '__franken_stream_text_tail, __franken_stream_plain_text_slice, AbortSignal) { return ' +
     source + '; })',
     { filename });
   return (events, decoder, nextTick, signal = globalThis.AbortSignal, major = hostMajor) =>
-    factory(events, decoder, nextTick, () => major >= 26, () => major >= 24, signal);
+    // The source harness runs the general JS path. Engine integration
+    // tests exercise the guarded native prefix and its miss conditions.
+    factory(events, decoder, nextTick, () => major >= 26, () => major >= 24, () => undefined,
+            Function.call.bind(intrinsicTextSlice),
+            () => Object.getOwnPropertyDescriptor(String.prototype, 'slice')?.value === intrinsicTextSlice,
+            signal);
 }
 function loadStream(filename = defaultSource) {
   return compileStream(fs.readFileSync(filename, 'utf8'), filename)(
@@ -221,8 +228,39 @@ function partialReadTrace(stream, failure) {
   return result;
 }
 
+function partialTextTrace(stream, failure) {
+  const input = new stream.Readable({ encoding: 'utf8', read() {} });
+  input.push('aBC😀defgABCDEFGH0123456789');
+  input.push(null);
+  input.read(1);
+  input.read(1);
+  const calls = [];
+  const stop = new Error('partial text');
+  let piece;
+  try {
+    String.prototype.slice = function (start, end) {
+      calls.push([String(this), start, end, arguments.length]);
+      if (calls.length === failure) throw stop;
+      return intrinsicTextSlice.call(this, start, end);
+    };
+    piece = input.read(3);
+  } catch (error) {
+    if (error !== stop) throw error;
+    piece = 'threw';
+  } finally { String.prototype.slice = intrinsicTextSlice; }
+  const trace = [piece, input.readableLength, input.read(), calls];
+  input.destroy();
+  return trace;
+}
+
 function checkQueue(stream) {
   checkDecodedPartialReads(stream);
+  for (const failure of [0, 1, 2]) {
+    const expected = partialTextTrace(nativeStream, failure);
+    assert.equal(expected[0], failure ? 'threw' : 'C😀');
+    assert.equal(expected[1], failure ? 25 : 22);
+    assert.deepEqual(partialTextTrace(stream, failure), expected);
+  }
   for (const failure of [0, 1, 2]) {
     const expected = partialReadTrace(require('node:stream'), failure);
     assert.deepEqual(expected.slice(1), ['aZ', 'cKe', 'aZcKe', 0]);

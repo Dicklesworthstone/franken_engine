@@ -1236,7 +1236,7 @@ impl InterpreterCore {
             BuiltinFunctionKind::StringSlice => {
                 let receiver = receiver.unwrap_or(Value::Undefined);
                 let value = Self::require_object_coercible_to_js_string(&receiver)?;
-                self.string_slice_impl(module, &value, args)
+                self.string_slice_impl(Some(module), &value, args)
             }
             BuiltinFunctionKind::StringSubstring => {
                 let receiver = receiver.unwrap_or(Value::Undefined);

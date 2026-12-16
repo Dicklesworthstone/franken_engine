@@ -12295,6 +12295,52 @@ fn string_prototype_starts_with_deduplication_regression() {
 }
 
 #[test]
+fn string_prototype_slice_builtin_respects_exact_units_and_numeric_bounds() {
+    let mut interpreter = InterpreterCore::new(test_quickjs_config(), "slice-units");
+    let high = 0xd83d;
+    let low = 0xde00;
+    for (start, end, expected) in [
+        (Value::Int(1), Some(Value::Int(2)), vec![high]),
+        (Value::Int(2), None, vec![low, 66]),
+        (Value::str("-3"), Some(Value::Int(-1)), vec![high, low]),
+        (Value::Int(-2), Some(Value::Undefined), vec![low, 66]),
+        (Value::Int(0), Some(Value::str("NaN")), vec![]),
+        (Value::Int(i64::MIN), Some(Value::Int(1)), vec![65]),
+    ] {
+        interpreter.set_reg(0, Value::str("A😀B"));
+        interpreter.set_reg(1, start);
+        let count = if let Some(end) = end {
+            interpreter.set_reg(2, end);
+            3
+        } else {
+            2
+        };
+        assert_eq!(
+            interpreter
+                .call_builtin_by_id(33, RegRange { start: 0, count })
+                .unwrap(),
+            Value::Str(JsString::from_code_units(&expected))
+        );
+    }
+    interpreter.set_reg(
+        0,
+        Value::Str(JsString::from_code_units(&[65, high, 66, low])),
+    );
+    interpreter.set_reg(1, Value::Int(1));
+    assert_eq!(
+        interpreter
+            .call_builtin_by_id(33, RegRange { start: 0, count: 2 })
+            .unwrap(),
+        Value::Str(JsString::from_code_units(&[high, 66, low]))
+    );
+    interpreter.set_reg(0, Value::Null);
+    assert!(matches!(
+        interpreter.call_builtin_by_id(33, RegRange { start: 0, count: 1 }),
+        Err(InterpreterError::TypeError { .. })
+    ));
+}
+
+#[test]
 fn string_prototype_ends_with_deduplication_regression() {
     let mut interpreter = InterpreterCore::new(test_quickjs_config(), "test-trace");
 

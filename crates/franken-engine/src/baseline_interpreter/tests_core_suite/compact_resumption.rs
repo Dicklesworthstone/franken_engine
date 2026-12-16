@@ -312,6 +312,102 @@ fn native_callback_plan_is_bound_to_one_retained_allocation() {
 }
 
 #[test]
+fn native_stream_prefix_keeps_hidden_state_labels_and_checks_each_live_descriptor() {
+    let module = lower_entry(
+        "const name = 'node:stream';
+         const streams = require(name);
+         const input = new streams.Readable({ encoding: 'utf8', read() {} });
+         input.push('A😀bcdefghijklmnop');
+         input.push(null);
+         input.read(1);
+         input._readableState;",
+        ParseGoal::Script,
+        true,
+    );
+    let mut config = test_quickjs_config();
+    config.commonjs_entry = true;
+    config.instruction_budget = 1_000_000;
+    crate::reserve_eval_register_capacity(
+        &mut config,
+        module
+            .function_table
+            .iter()
+            .map(|f| f.frame_size)
+            .max()
+            .unwrap_or(0),
+    )
+    .unwrap();
+    let mut core = InterpreterCore::new(config, "prefix-label");
+    let Value::Object(state) = core.execute(&module).unwrap().value else {
+        panic!("missing readable state");
+    };
+    let get = |core: &InterpreterCore, id: ObjectId, key: &str| {
+        core.heap
+            .get(id.0 as usize)
+            .unwrap()
+            .properties
+            .get_value(key)
+            .unwrap()
+    };
+    let Value::Object(buffer) = get(&core, state, "buffer") else {
+        panic!("missing queue");
+    };
+    let prototype = core.heap.get(buffer.0 as usize).unwrap().prototype.unwrap();
+    let consume = get(&core, prototype, "consume");
+    core.set_reg(0, Value::Object(state));
+    core.set_reg(1, Value::Int(2));
+    core.set_reg(2, consume.clone());
+    core.set_own_property_label(buffer, "single", &Label::Secret)
+        .unwrap();
+    let run = |core: &mut InterpreterCore| {
+        core.dispatch_builtin_hostcall(
+            "builtin:StreamReadPrefix",
+            RegRange { start: 0, count: 3 },
+            Some(&module),
+        )
+    };
+    let initial = core.instructions_executed;
+    let budget = core.config.instruction_budget;
+    core.config.instruction_budget = initial + 1;
+    assert!(matches!(
+        run(&mut core),
+        Err(InterpreterError::BudgetExhausted { .. })
+    ));
+    core.config.instruction_budget = budget;
+    let token = CancellationToken::new();
+    token.cancel();
+    core.config.cancellation_token = Some(token);
+    assert_eq!(run(&mut core), Err(InterpreterError::Cancelled));
+    core.config.cancellation_token = None;
+    assert_eq!(get(&core, state, "length"), Value::Int(17));
+    assert_eq!(get(&core, buffer, "offset"), Value::Int(1));
+    assert_eq!(run(&mut core).unwrap(), Value::str("😀"));
+    assert_eq!(get(&core, buffer, "offset"), Value::Int(3));
+    assert_eq!(get(&core, state, "length"), Value::Int(15));
+    assert!(core.own_property_label(state, "length") >= Label::Secret);
+    assert!(core.own_property_label(buffer, "offset") >= Label::Secret);
+    assert!(
+        core.pending_hostcall_result_label
+            .as_ref()
+            .is_some_and(|label| *label >= Label::Secret)
+    );
+    assert!(core.active_inline_callback_context_label.is_none());
+    // Both an intervening replacement and a shadowing own method must miss.
+    core.set_object_property(prototype, "consume".into(), Value::Undefined)
+        .unwrap();
+    let witness = core.nondeterminism_trace.deterministic_witness;
+    assert_eq!(run(&mut core).unwrap(), Value::Undefined);
+    core.set_object_property(prototype, "consume".into(), consume.clone())
+        .unwrap();
+    core.set_object_property(buffer, "consume".into(), consume)
+        .unwrap();
+    assert_eq!(run(&mut core).unwrap(), Value::Undefined);
+    assert_eq!(core.nondeterminism_trace.deterministic_witness, witness);
+    assert_eq!(get(&core, state, "length"), Value::Int(15));
+    assert_eq!(get(&core, buffer, "offset"), Value::Int(3));
+}
+
+#[test]
 fn native_stream_callbacks_use_their_own_plan_and_match_reference_exits() {
     // A token cancelled before require() can be observed while creating
     // the stream. To test a *hot* exit, also cancel from the first guest
@@ -382,12 +478,19 @@ fn native_stream_callbacks_use_their_own_plan_and_match_reference_exits() {
             (make(), make())
         };
         let (mut compact, mut reference) = pair(&config);
+        core_streams_and_ifc::READABLE_PREFIXES.with(|count| count.set(0));
         let actual = compact
             .execute_with_trace_handoff(&module, Some(&plan), TraceHandoff::RetainInCore)
             .expect("compact stream callbacks");
+        let prefixes = core_streams_and_ifc::READABLE_PREFIXES.with(|count| count.replace(0));
+        assert!(prefixes > 60, "only {prefixes} native prefixes");
         let expected = reference
             .execute(&module)
             .expect("reference stream callbacks");
+        assert_eq!(
+            core_streams_and_ifc::READABLE_PREFIXES.with(|count| count.replace(0)),
+            prefixes
+        );
         assert_execution_semantics_equal(&actual, &expected);
         assert_eq!(actual.console_output[0].message, "34 ab");
         assert_eq!(expected.tier_i_instructions_executed, 0);
@@ -473,9 +576,14 @@ fn native_stream_callbacks_use_their_own_plan_and_match_reference_exits() {
             limits.cancellation_token = Some(hook.token.clone());
             let mut core = InterpreterCore::new(limits, "compact-native");
             core.set_hook(hook.clone());
+            core_streams_and_ifc::READABLE_PREFIXES.with(|count| count.set(0));
             let error = core
                 .execute_with_trace_handoff(&module, program, TraceHandoff::RetainInCore)
                 .expect_err("late stream cancellation");
+            assert_eq!(
+                core_streams_and_ifc::READABLE_PREFIXES.with(|count| count.get()),
+                0
+            );
             assert_eq!(error, InterpreterError::Cancelled);
             let tick = hook.requested.lock().unwrap().expect("observed a hot call");
             assert!(tick >= cut && tick < expected.instructions_executed);

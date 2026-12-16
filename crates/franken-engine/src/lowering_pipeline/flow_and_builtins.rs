@@ -12123,7 +12123,10 @@ enum HostcallMutationKind {
 fn hostcall_mutation_kind(capability: &str) -> HostcallMutationKind {
     let target =
         crate::capability::authenticated_apply_hostcall_target(capability).unwrap_or(capability);
-    if matches!(target, "fs:read" | "builtin:CryptoRandomFillSync") {
+    if matches!(
+        target,
+        "fs:read" | "builtin:CryptoRandomFillSync" | "builtin:StreamReadPrefix"
+    ) {
         return HostcallMutationKind::MutatesWithResult;
     }
     // Other wrappers retain conservative carrier aliases. Their aggregate

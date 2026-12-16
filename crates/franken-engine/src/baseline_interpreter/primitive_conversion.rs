@@ -30,10 +30,19 @@ impl InterpreterCore {
         args: RegRange,
         index: u32,
     ) -> Result<Option<Value>, InterpreterError> {
+        self.builtin_number_arg_in(Some(module), args, index)
+    }
+
+    pub(super) fn builtin_number_arg_in(
+        &mut self,
+        module: Option<&Ir3Module>,
+        args: RegRange,
+        index: u32,
+    ) -> Result<Option<Value>, InterpreterError> {
         let Some(value) = self.builtin_arg(args, index)? else {
             return Ok(None);
         };
-        let primitive = self.object_to_number_primitive(Some(module), value)?;
+        let primitive = self.object_to_number_primitive(module, value)?;
         if matches!(primitive, Value::Symbol(_) | Value::BigInt(_)) {
             return Err(InterpreterError::TypeError {
                 expected: "value convertible to a number".to_string(),

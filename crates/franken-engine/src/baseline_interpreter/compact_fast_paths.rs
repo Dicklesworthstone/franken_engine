@@ -4958,6 +4958,23 @@ impl InterpreterCore {
             }};
         }
 
+        // A batched leaf always enters at the very first header and exits
+        // the quantum. Ordinary register and global callers share the same
+        // hook, memory, checkpoint and instruction limits.
+        let leaf_limits = leaf_loop::Limits {
+            iterations: initial_iters_left,
+            calls: unsampled_calls_remaining,
+            checkpoint: checkpoint_guard.as_ref(),
+            ticks: budget_limit
+                .saturating_sub(initial_exec_ticks)
+                .saturating_sub(max_iter_cost.max(8)),
+            bytes: if gc_safe_at_depth {
+                max_base_mem.min(gc_trigger_bytes.saturating_sub(1))
+            } else {
+                max_base_mem
+            },
+            special_closures: special_closure_meta_mask,
+        };
         let mut shape_loop_ineligible = false;
         loop {
             if !fast_frames.is_empty() {
@@ -5006,28 +5023,8 @@ impl InterpreterCore {
                 } else if !linear
                     && ip == header_ip
                     && (!gc_safe_at_depth || self.heap.value.live_len() < gc_trigger_objects)
-                    && let Some(batch) = leaf_loop::attempt(
-                        self,
-                        module,
-                        program,
-                        quantum,
-                        leaf_loop::Limits {
-                            iterations: initial_iters_left,
-                            calls: unsampled_calls_remaining,
-                            // The plan polls in scratch. Leave the budget
-                            // boundary and last partial trip to dispatch.
-                            checkpoint: checkpoint_guard.as_ref(),
-                            ticks: budget_limit
-                                .saturating_sub(exec_ticks)
-                                .saturating_sub(max_iter_cost.max(8)),
-                            bytes: if gc_safe_at_depth {
-                                max_base_mem.min(gc_trigger_bytes.saturating_sub(1))
-                            } else {
-                                max_base_mem
-                            },
-                            special_closures: special_closure_meta_mask,
-                        },
-                    )
+                    && let Some(batch) =
+                        leaf_loop::attempt(self, module, program, quantum, leaf_limits)
                 {
                     // Enter only at the first header. The next instruction
                     // remains that header. Share the ordinary accounting
@@ -5078,6 +5075,7 @@ impl InterpreterCore {
                         det_witness,
                         shape_loop::Limits {
                             iterations: iters_left,
+                            leaf: (exec_ticks == initial_exec_ticks).then_some(leaf_limits),
                             checkpoint: checkpoint_guard.as_ref(),
                             ticks: budget_limit.saturating_sub(exec_ticks),
                             max_iter_cost,
@@ -5106,6 +5104,14 @@ impl InterpreterCore {
                             det_witness = batch.det_witness;
                             for &oid in batch.written_oids() {
                                 note_remembered!(oid);
+                            }
+                            if let Some((function, calls)) = batch.calls {
+                                tracked_call_fn_idx = function;
+                                tracked_call_delta = calls;
+                                if call_hooks_enabled {
+                                    unsampled_calls_consumed = calls;
+                                }
+                                break;
                             }
                             if checkpoint_guard.is_some()
                                 && checkpoint_density > 0
@@ -13544,6 +13550,17 @@ mod tests {
         config.witness_mode = mode;
         let mut core = InterpreterCore::new(config, "read-loop");
         core.prepare_execution(module).unwrap();
+        if module
+            .instructions
+            .iter()
+            .any(|op| matches!(op, Ir3Instruction::Call { .. }))
+        {
+            // Use the physical callee windows of the public entry point.
+            core.entry_frame_widths = Some((
+                crate::baseline_interpreter::EntryModuleIdentity::new(module, None),
+                CompactTier1Program::verified_frame_widths(module).unwrap(),
+            ));
+        }
         loop {
             assert!(matches!(
                 core.run_loop_labeled_with_compact_tier1(module, None),
@@ -13725,6 +13742,31 @@ mod tests {
         }
     }
 
+    #[test]
+    fn global_call_batches_keep_closure_values_frames_and_charges() {
+        for (src, expected) in [
+            (
+                "function add(a,b){return a+b;}var s=0,i=0;
+              while(i<300){s=s+add(i,1);i=i+1;}s;",
+                45150,
+            ),
+            (
+                "function make(a,b,c){return function(x){return x+a+b+c;};}
+              var add=make(1,2,3),s=0,i=0;while(i<300){s=s+add(i);i=i+1;}s;",
+                46650,
+            ),
+        ] {
+            assert_fast_matches_tier_r(src, Value::Int(expected), 100_000);
+            assert_property_batch(src, 113, 112, 1);
+        }
+        assert_leaf_accounting(
+            "function make(a){return function(x){return x+a;};}
+             var add=make(7),s=0,i=0;while(i<2051){s=s+add(i);i=i+1;}s;",
+            2052,
+            2051 * (1025 + 7),
+        );
+    }
+
     fn assert_property_batch(src: &str, trips: u64, reduced: u64, stores: u64) {
         use super::{FastOpcode as Op, InterpreterError, ModuleIcKey, WitnessMode, shape_loop};
         use crate::checkpoint::{CancellationToken, CheckpointGuard, DensityConfig, LoopSite};
@@ -13744,10 +13786,14 @@ mod tests {
             let lo = quantum.scc_lo as usize;
             let ops = &program.fast_ops_slice()[lo..lo + quantum.scc_contiguous_len as usize];
             let names = ops.iter().filter(|op| op.opcode == Op::LoadName).count() as u64;
+            let calls = ops.iter().filter(|op| op.opcode == Op::Call).count() as u64;
+            // The call fixtures use the final function in the module.
+            let callee = module.function_table.last().unwrap();
+            let callee_ticks = calls * (module.instructions.len() as u64 - u64::from(callee.entry));
             let extra_ticks = if names == 0 { 4 * stores } else { 2 * names };
             // Run one real trip to populate the property caches. Then
             // require the batch itself, so scalar fallback cannot pass.
-            fast.config.instruction_budget = fast.instructions_executed + cost;
+            fast.config.instruction_budget = fast.instructions_executed + cost + callee_ticks;
             assert!(
                 fast.execute_hoisted_fast_tarjan_quantum(&module, &program, quantum, &mut None)
             );
@@ -13769,6 +13815,14 @@ mod tests {
                         witness,
                         shape_loop::Limits {
                             iterations: trips,
+                            leaf: Some(super::leaf_loop::Limits {
+                                iterations: trips,
+                                calls: trips.max(1),
+                                ticks: 10_000,
+                                bytes: u64::MAX,
+                                special_closures: u8::MAX,
+                                checkpoint,
+                            }),
                             checkpoint,
                             ticks: 10_000,
                             max_iter_cost: cost,
@@ -13848,11 +13902,15 @@ mod tests {
             assert_eq!(batch.reduced, reduced, "{src} {mode:?}");
             assert_eq!(
                 batch.ticks,
-                trips * (u64::from(quantum.scc_contiguous_len) + extra_ticks)
+                trips * (u64::from(quantum.scc_contiguous_len) + extra_ticks + callee_ticks)
             );
             assert_eq!(batch.extra_ticks, trips * extra_ticks);
+            assert_eq!(batch.calls.map_or(0, |(_, n)| n), calls * trips);
             if names != 0 {
-                assert_eq!(batch.writes, trips * (ops.len() as u64 - 1));
+                assert_eq!(
+                    batch.writes,
+                    trips * (ops.len() as u64 - 1 + callee_ticks + calls * u64::from(callee.arity))
+                );
                 assert_eq!(
                     batch.written_oids(),
                     &[fast.name_resolving_global_object().unwrap()]
@@ -13867,6 +13925,14 @@ mod tests {
             assert_eq!(slow.ip, header);
             assert_eq!(fast.registers.value, slow.registers.value);
             assert_eq!(globals(&fast), globals(&slow));
+            if let Some((function, calls)) = batch.calls {
+                assert_eq!(batch.dirty_end, slow.register_dirty_end);
+                assert_eq!(fast.seed_epoch + batch.writes, slow.seed_epoch);
+                assert_eq!(
+                    fast.jit_function_call_counts[&function] + calls,
+                    slow.jit_function_call_counts[&function]
+                );
+            }
             for id in batch.written_oids() {
                 let index = id.0 as usize;
                 assert_eq!(
@@ -16912,6 +16978,12 @@ mod tests {
     #[test]
     fn integer_loop_partial_budgets_and_promotions_match_scalar_execution() {
         for source in [
+            "function f(x){return x+1;}function g(x){return 2*x;}var i=0,s=0;
+             while(i<300){s=s+f(i);if(i===100)f=g;i=i+1;}s;",
+            "function make(d){return function(x){d=d+1;return x+d;};}
+             var f=make(2),i=0,s=0;while(i<300){s=s+f(i);i=i+1;}s;",
+            "function f(x){return x+1;}var i=0,s=0;
+             while(i<300){s=s+f(i);i=i+1;}s;",
             "var i=0,s=0;while(i<5031){s=s+i;i=i+1;}s;",
             "var s=0;for(var i=0;i<5041;i++)s+=i;s;",
             "var i=0,s=0.25;while(i<300){s=s+i*0.5/2.0;s=s*1.0-0.125;i=i+1;}s;",

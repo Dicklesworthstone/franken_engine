@@ -44,7 +44,7 @@ use super::super::shape_ic::{
 use super::{
     BuiltinFunctionKind, CompactLoopQuantum, CompactTier1Program, FastOp, FastOpcode as Op,
     FastScalar, InterpreterCore, Ir3Module, JsString, MAX_SAFE_INTEGER, MIN_SAFE_INTEGER, ObjectId,
-    Value, fast_js_int_add, fast_js_int_mod, fast_js_int_mul, fast_js_int_sub,
+    Value, fast_js_int_add, fast_js_int_mod, fast_js_int_mul, fast_js_int_sub, leaf_loop,
 };
 
 const SLOTS: usize = u64::BITS as usize;
@@ -56,6 +56,7 @@ const MIN_TRIPS: u64 = 8;
 
 pub(super) struct Limits<'a> {
     pub iterations: u64,
+    pub leaf: Option<leaf_loop::Limits<'a>>,
     pub checkpoint: Option<&'a CheckpointGuard>,
     pub ticks: u64,
     pub max_iter_cost: u64,
@@ -66,6 +67,7 @@ pub(super) struct Limits<'a> {
 
 pub(super) struct Batch {
     pub iterations: u64,
+    pub calls: Option<(u32, u64)>,
     #[cfg(test)]
     pub reduced: u64,
     pub ticks: u64,
@@ -911,34 +913,67 @@ impl Limits<'_> {
     }
 }
 
+// The temporary holding a function may be forwarded only to a call which
+// overwrites it. Reject arguments or intervening uses that need the copy.
+fn forward_target(body: &[FastOp], ip: usize, target: u16, code: &mut [FastOp]) -> bool {
+    let temp = body[ip].dst;
+    for (site, op) in body.iter().enumerate().skip(ip + 1) {
+        if op.opcode == Op::Call {
+            if op.lhs != temp
+                || op.dst != temp
+                || (u64::from(op.rhs)..u64::from(op.rhs).saturating_add(op.payload))
+                    .contains(&u64::from(temp))
+            {
+                return false;
+            }
+            code[site] = FastOp { lhs: target, ..*op };
+            return true;
+        }
+        if op.dst == temp || op.lhs == temp || op.rhs == temp {
+            return false;
+        }
+    }
+    false
+}
+
 // A script-level var is an own property, even when every use is numeric.
 // Project each distinct warmed global slot onto one extra register. The
 // arithmetic executor then sees the same aliases, including store-to-load
-// forwarding. No guest calls, shape changes or scope mutations are admitted.
+// forwarding. Only proven read-only arithmetic callees are admitted.
 #[inline(never)]
 fn attempt_globals(
     core: &mut InterpreterCore,
     module: &Ir3Module,
     ic_table: &ModuleIcTable,
-    ops: &[FastOp],
-    lo: usize,
+    program: &CompactTier1Program,
+    quantum: CompactLoopQuantum,
     mut witness: DeterministicEventWitness,
     limits: Limits<'_>,
 ) -> AttemptOutcome {
     use integer_loop::WINDOW;
+    let lo = quantum.scc_lo as usize;
+    let Some(ops) = program.fast_ops_slice().get(lo..core.ip + 3) else {
+        return AttemptOutcome::Ineligible;
+    };
     let [body @ .., load, update, store, test, compare, jump] = ops else {
         return AttemptOutcome::Ineligible;
     };
     // Both loads name the counter. The test immediately overwrites its
     // scratch register. Postfix updates may keep both the old and new value.
-    if load.opcode != Op::LoadName
+    let calls = body.iter().any(|op| op.opcode == Op::Call);
+    if (calls && limits.leaf.is_none())
+        || load.opcode != Op::LoadName
         || test.opcode != Op::LoadName
         || store.opcode != Op::PutName
         || load.payload != test.payload
         || store.payload != test.payload
         || store.lhs != update.dst
         || compare.dst != test.dst
-        || !matches!(update.opcode, Op::Add | Op::Sub | Op::Inc | Op::Dec)
+        || match update.opcode {
+            Op::Add | Op::Sub => load.dst != update.dst,
+            Op::Inc | Op::Dec => update.lhs != load.dst,
+            _ => true,
+        }
         || !matches!(compare.opcode, Op::Lt | Op::Lte | Op::Gt | Op::Gte)
         || !matches!(jump.opcode, Op::JumpIf | Op::JumpIfNot)
     {
@@ -964,6 +999,7 @@ fn attempt_globals(
         .max()
         .unwrap_or(WINDOW);
     if width >= WINDOW
+        || width > core.register_width
         || width > core.config.max_registers as usize
         || width > core.register_labels.len().saturating_sub(base)
         || width > core.registers.value.len().saturating_sub(base)
@@ -1031,15 +1067,20 @@ fn attempt_globals(
                 let reg = if let Some(index) = slots[width..end].iter().position(|s| s == slot) {
                     width + index
                 } else {
-                    let Some(value @ (Value::Int(_) | Value::Float(_))) =
-                        object.properties.get_ordinary_slot_value(*slot)
+                    let Some(
+                        value @ (Value::Int(_)
+                        | Value::Float(_)
+                        | Value::Function(_)
+                        | Value::Closure(_)),
+                    ) = object.properties.get_ordinary_slot_value(*slot)
                     else {
                         return AttemptOutcome::Ineligible;
                     };
                     // A side-table slot would require a dynamic memory delta.
                     // Canonical Number results all fit in a plain static slot.
                     if end == WINDOW
-                        || (object.properties.is_shaped()
+                        || (matches!(value, Value::Int(_) | Value::Float(_))
+                            && object.properties.is_shaped()
                             && object.properties.get_ordinary_slot_tagged(*slot).is_none())
                     {
                         return AttemptOutcome::Ineligible;
@@ -1065,8 +1106,23 @@ fn attempt_globals(
                     written |= 1 << reg;
                     (reg as u16, op.lhs)
                 };
+                if matches!(frame[reg], Value::Function(_) | Value::Closure(_)) {
+                    if op.opcode != Op::LoadName
+                        || ip >= body.len()
+                        || !forward_target(body, ip, src, &mut code)
+                    {
+                        return AttemptOutcome::Ineligible;
+                    }
+                    // The load still costs three ticks and contributes the
+                    // normal witness. Its value has no other observable use.
+                    continue;
+                }
                 code[ip] = FastOp::new(Op::Move, 0, dst, src, src, 0);
             }
+            Op::Call
+                if code[ip].opcode == Op::Call
+                    && u64::from(op.rhs).saturating_add(op.payload) <= width as u64 => {}
+            Op::Move => code[ip] = FastOp { rhs: op.lhs, ..op },
             Op::Inc | Op::Dec if ip == header - 2 => code[ip] = op,
             Op::Add
             | Op::Sub
@@ -1083,7 +1139,7 @@ fn attempt_globals(
         }
     }
     let counter = code[header].lhs;
-    let Value::Int(start) = frame[usize::from(counter)] else {
+    let Value::Int(_) = frame[usize::from(counter)] else {
         return AttemptOutcome::Ineligible;
     };
     // An elided tail scratch value cannot be a loop invariant or a
@@ -1101,46 +1157,95 @@ fn attempt_globals(
     };
     code[body.len() + 1] = replace_temp(compare, test.dst);
     code[body.len() + 2] = *jump;
-    let projected = &code[..body.len() + 3];
     let ticks = ops.len() as u64 + 2 * reads;
-    let Some(window) = limits.window(core, ticks) else {
-        return limits.defer();
-    };
-    let mut cancelled = false;
-    let projected_ticks = projected.len() as u64;
-    let result = integer_loop::attempt(
-        &mut frame,
-        projected,
-        integer_loop::Entry {
-            body: lo,
-            header: lo + body.len() + 1,
-        },
-        window.cap,
-        window.first_interval.saturating_mul(projected_ticks),
-        window.interval.saturating_mul(projected_ticks),
-        || {
-            cancelled = limits
+    let iterations;
+    #[cfg(test)]
+    let reduced;
+    let leaf = if calls {
+        let Some(leaf_limits) = limits.leaf else {
+            return AttemptOutcome::Ineligible;
+        };
+        // Remove forwarded function loads. Each one still contributes to
+        // the original SCC length, write count and read witness.
+        let mut len = 0;
+        for i in 0..body.len() + 3 {
+            if code[i].opcode != Op::Baseline {
+                code[len] = code[i];
+                len += 1;
+            }
+        }
+        let projected = leaf_loop::Projection {
+            registers: &mut frame[..end],
+            ops: &code[..len],
+            extra_ticks: 2 * reads,
+        };
+        let Some(batch) =
+            leaf_loop::execute(core, module, program, quantum, leaf_limits, Some(projected))
+        else {
+            if limits
                 .checkpoint
-                .is_some_and(CheckpointGuard::is_cancel_pending);
-            cancelled
-        },
-    );
-    if cancelled
-        || limits
-            .checkpoint
-            .is_some_and(CheckpointGuard::is_cancel_pending)
+                .is_some_and(CheckpointGuard::is_cancel_pending)
+            {
+                return AttemptOutcome::CancelPending;
+            }
+            return AttemptOutcome::Ineligible;
+        };
+        iterations = batch.iterations;
+        #[cfg(test)]
+        {
+            reduced = batch.reduced;
+        }
+        Some(batch)
+    } else {
+        let projected = &code[..body.len() + 3];
+        let Some(window) = limits.window(core, ticks) else {
+            return limits.defer();
+        };
+        let mut cancelled = false;
+        let projected_ticks = projected.len() as u64;
+        let result = integer_loop::attempt(
+            &mut frame,
+            projected,
+            integer_loop::Entry {
+                body: lo,
+                header: lo + body.len() + 1,
+            },
+            window.cap,
+            window.first_interval.saturating_mul(projected_ticks),
+            window.interval.saturating_mul(projected_ticks),
+            || {
+                cancelled = limits
+                    .checkpoint
+                    .is_some_and(CheckpointGuard::is_cancel_pending);
+                cancelled
+            },
+        );
+        if cancelled
+            || limits
+                .checkpoint
+                .is_some_and(CheckpointGuard::is_cancel_pending)
+        {
+            return AttemptOutcome::CancelPending;
+        }
+        let Some(batch) = result else {
+            return AttemptOutcome::Ineligible;
+        };
+        iterations = batch.iterations;
+        #[cfg(test)]
+        {
+            reduced = batch.reduced;
+        }
+        None
+    };
+    // Both executors have already checked the exact integer counter.
+    // Postfix temporaries keep the value before the final Inc or Dec.
+    if load.dst != update.dst
+        && let Value::Int(last) = frame[usize::from(counter)]
     {
-        return AttemptOutcome::CancelPending;
+        let stride = if update.opcode == Op::Inc { 1 } else { -1 };
+        frame[usize::from(load.dst)] = Value::Int(last - stride);
     }
-    let Some(batch) = result else {
-        return AttemptOutcome::Ineligible;
-    };
-    let iterations = batch.iterations;
-    let Value::Int(last) = frame[usize::from(counter)] else {
-        return AttemptOutcome::Ineligible;
-    };
-    frame[usize::from(load.dst)] = Value::Int(last - (last - start).signum());
-    frame[usize::from(update.dst)] = Value::Int(last);
+    frame[usize::from(update.dst)] = frame[usize::from(counter)].clone();
     let mut dirty_end = base;
     while written != 0 {
         let i = written.trailing_zeros() as usize;
@@ -1161,12 +1266,15 @@ fn attempt_globals(
     fold_witness_words_repeated(&mut witness, &words[..word_len], reads, iterations);
     AttemptOutcome::Ran(Batch {
         iterations,
+        calls: leaf.as_ref().map(|b| (b.function, b.calls)),
         #[cfg(test)]
-        reduced: batch.reduced,
-        ticks: ticks * iterations,
+        reduced,
+        ticks: leaf.as_ref().map_or(ticks * iterations, |b| b.ticks),
         extra_ticks: 2 * reads * iterations,
-        writes: (ops.len() as u64 - 1) * iterations,
-        dirty_end,
+        writes: leaf
+            .as_ref()
+            .map_or((ops.len() as u64 - 1) * iterations, |b| b.writes),
+        dirty_end: leaf.map_or(dirty_end, |b| b.dirty_end),
         det_witness: witness,
         written_oids: [gid; MAX_PROP_SLOTS],
         written_oid_len: 1,
@@ -1203,10 +1311,16 @@ pub(super) fn attempt(
         let Some(&hp) = ops.get(header) else {
             return AttemptOutcome::Ineligible;
         };
-        if hp.opcode == Op::LoadName
-            && let Some(scc) = ops.get(lo..scc_end)
-        {
-            return attempt_globals(core, module, ic_table, scc, lo, det_witness, limits);
+        if hp.opcode == Op::LoadName {
+            return attempt_globals(
+                core,
+                module,
+                ic_table,
+                program,
+                quantum,
+                det_witness,
+                limits,
+            );
         }
         if !matches!(hp.opcode, Op::GetProperty | Op::GetPropertyStatic) {
             return AttemptOutcome::Ineligible;
@@ -2047,6 +2161,7 @@ pub(super) fn attempt(
 
     AttemptOutcome::Ran(Batch {
         iterations,
+        calls: None,
         #[cfg(test)]
         reduced,
         ticks: iterations.saturating_mul(ticks_per_trip),

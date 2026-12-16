@@ -19,6 +19,7 @@ const SLOTS: usize = u64::BITS as usize;
 const MAX_STEPS: usize = 32;
 const MIN_TRIPS: u64 = 8;
 
+#[derive(Clone, Copy)]
 pub(super) struct Limits<'a> {
     pub iterations: u64,
     pub calls: u64,
@@ -35,6 +36,16 @@ pub(super) struct Batch {
     pub ticks: u64,
     pub writes: u64,
     pub dirty_end: usize,
+    #[cfg(test)]
+    pub reduced: u64,
+}
+
+/// Caller registers and code with guarded global bindings projected into
+/// private slots. The physical frame and all fuel still use the original IR.
+pub(super) struct Projection<'a> {
+    pub registers: &'a mut [Value],
+    pub ops: &'a [FastOp],
+    pub extra_ticks: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -193,11 +204,24 @@ pub(super) fn attempt(
     quantum: CompactLoopQuantum,
     limits: Limits<'_>,
 ) -> Option<Batch> {
+    execute(core, module, program, quantum, limits, None)
+}
+
+pub(super) fn execute(
+    core: &mut InterpreterCore,
+    module: &Ir3Module,
+    program: &CompactTier1Program,
+    quantum: CompactLoopQuantum,
+    limits: Limits<'_>,
+    mut projection: Option<Projection<'_>>,
+) -> Option<Batch> {
     let lo = quantum.scc_lo as usize;
     let header = core.ip;
     let length = quantum.scc_contiguous_len as usize;
+    let extra = projection.as_ref().map_or(0, |p| p.extra_ticks);
     if !(3..=MAX_STEPS).contains(&length)
-        || lo.checked_add(length)? != header.checked_add(2)?
+        || lo.checked_add(length)?
+            != header.checked_add(if projection.is_some() { 3 } else { 2 })?
         || limits.iterations < MIN_TRIPS
         || limits.calls < MIN_TRIPS
         || !core.inline_callback_start_probes.is_empty()
@@ -205,8 +229,14 @@ pub(super) fn attempt(
         return None;
     }
     let ops = program.fast_ops_slice();
-    let comparison = *ops.get(header)?;
-    let branch = *ops.get(header + 1)?;
+    let trace = match &projection {
+        Some(plan) => plan.ops,
+        None => ops.get(lo..lo + length)?,
+    };
+    let [body @ .., comparison, branch] = trace else {
+        return None;
+    };
+    let (comparison, branch) = (*comparison, *branch);
     if branch.lhs != comparison.dst
         || branch.payload != lo as u64
         || !matches!(branch.opcode, Op::JumpIf | Op::JumpIfNot)
@@ -214,21 +244,24 @@ pub(super) fn attempt(
     {
         return None;
     }
-    let body = ops.get(lo..header)?;
     let mut sites = body.iter().filter(|op| op.opcode == Op::Call);
     let call = *sites.next()?;
     let calls_per_trip = 1 + sites.count() as u64;
     let base = core.register_base;
     let width = core.register_width;
     let max_regs = core.config.max_registers as usize;
+    let registers = match &projection {
+        Some(plan) if plan.registers.len() <= CALLER => &*plan.registers,
+        Some(_) => return None,
+        None => core
+            .registers
+            .value
+            .get(base..base.checked_add(CALLER.min(width).min(max_regs))?)?,
+    };
     let caller = Frame {
         first: 0,
-        len: CALLER.min(width).min(max_regs),
+        len: registers.len(),
     };
-    let registers = core
-        .registers
-        .value
-        .get(base..base.checked_add(caller.len)?)?;
     let function_reg = caller.slot(call.lhs)?;
     let (function, depth) = match registers[function_reg] {
         Value::Function(f) => (f, core.scope_chain.depth()),
@@ -293,13 +326,14 @@ pub(super) fn attempt(
     }
     // Both instruction spans are bounded by MAX_STEPS. Calls are
     // sequential, so they share the peak frame charge but never the fuel.
-    let per_trip = length as u64 + calls_per_trip * leaf.len() as u64;
+    let opcodes = length as u64 + calls_per_trip * leaf.len() as u64;
+    let per_trip = opcodes + extra;
     let calls = core
         .jit_function_call_counts
         .get(&function)
         .copied()
         .unwrap_or(0);
-    let backedges = core.jit_loop_iteration_counts.get(header + 1);
+    let backedges = core.jit_loop_iteration_counts.get(lo + length - 1);
     let cap = limits
         .iterations
         .min(limits.ticks / per_trip)
@@ -437,10 +471,14 @@ pub(super) fn attempt(
 
     // Commit the state just before the next header, including the last
     // callee's unused registers (the ordinary call clears them to undefined).
+    let caller_out = match projection.as_mut() {
+        Some(p) => &mut *p.registers,
+        None => &mut core.registers.value[base..base + caller.len],
+    };
     while outputs != 0 {
         let i = outputs.trailing_zeros() as usize;
         outputs &= outputs - 1;
-        core.registers.value[base + i] = if plan.written & (1 << i) == 0 {
+        caller_out[i] = if plan.written & (1 << i) == 0 {
             Value::Bool(jump_on_true)
         } else {
             Value::Int(plan.values[i])
@@ -461,7 +499,9 @@ pub(super) fn attempt(
         iterations,
         calls: iterations * calls_per_trip,
         ticks: iterations * per_trip,
-        writes: iterations * (per_trip - 1 + calls_per_trip * u64::from(meta.arity)),
+        writes: iterations * (opcodes - 1 + calls_per_trip * u64::from(meta.arity)),
         dirty_end: end,
+        #[cfg(test)]
+        reduced: skip,
     })
 }

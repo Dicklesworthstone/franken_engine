@@ -558,4 +558,15 @@ class PairedColdTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    if sys.argv[1:2] != ["--require-live"]:
+        unittest.main()
+    else:
+        # A skipped peer or missing bootstrap dependency leaves DSR without
+        # a live comparison. Keep optional discovery for local development.
+        if not os.getenv("FRANKENCTL_BIN"):
+            sys.exit("--require-live needs FRANKENCTL_BIN pointing to the release build")
+        result = unittest.main(argv=[sys.argv[0], *sys.argv[2:]], exit=False).result
+        if result.skipped:
+            for test, reason in result.skipped:
+                print(f"Required benchmark check skipped {test.id()} ({reason})", file=sys.stderr)
+        sys.exit(0 if result.testsRun and result.wasSuccessful() and not result.skipped else 1)

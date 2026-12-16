@@ -35,6 +35,8 @@ checks:
   - bash scripts/e2e/readme_cli_workflow_smoke.sh
   - python3 -m unittest scripts.tests.test_readme_cli_workflow_smoke scripts.tests.test_installed_operators.InstalledOperators.test_bun_syntax_check_never_runs_the_guest
   - python3 -m unittest scripts.tests.test_release_cli
+  - FRANKENCTL_BIN="${CARGO_TARGET_DIR:-target}/release/frankenctl" python3 scripts/benchmarks/test_compare_external_runtimes.py --require-live -v
+  - node scripts/tests/stream_buffering.cjs
   - bash scripts/run_replay_coverage_metric_gate.sh ci
   - bash scripts/run_claim_to_proof_matrix_gate.sh ci
   - bash scripts/run_execution_truth_ledger_gate.sh check

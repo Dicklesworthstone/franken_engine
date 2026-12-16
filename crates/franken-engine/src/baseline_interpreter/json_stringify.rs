@@ -519,11 +519,26 @@ fn append_json_scalar_prefix<'a>(
     let mut consumed = 0usize;
     for (key, tag) in entries {
         if !with_json_scalar(tag, overflow, |scalar| {
-            if scalar.bound(key) > limit.saturating_sub(out.len()) {
-                return false;
+            let bound = scalar.bound(key);
+            if bound <= limit - out.len() {
+                scalar.append(out, key, emitted);
+                return true;
             }
-            scalar.append(out, key, emitted);
-            true
+            // A short field's actual bytes often fit even when six bytes
+            // per input byte would cross a poll. Try it only in already
+            // reserved space. If it crosses, leave it entirely to the
+            // normal path, including any poll *inside* the key or value.
+            if key.is_some() && bound <= 256 && bound <= out.capacity() - out.len() {
+                let start = out.len();
+                let mut next = *emitted;
+                scalar.append(out, key, &mut next);
+                if out.len() <= limit {
+                    *emitted = next;
+                    return true;
+                }
+                out.truncate(start);
+            }
+            false
         }) {
             break;
         }
@@ -1185,6 +1200,7 @@ impl InterpreterCore {
     /// be much smaller when the next property is a long string. Reserving the
     /// capacity delta instead would let a later extend allocate past the charge.
     #[inline]
+    #[inline]
     fn reserve_json_output(&mut self, out: &mut Vec<u8>, charged: &mut u64, extra: usize) -> bool {
         let Some(needed) = out.len().checked_add(extra) else {
             return false;
@@ -1192,10 +1208,15 @@ impl InterpreterCore {
         if needed > self.config.max_string_size {
             return false;
         }
-        let old = out.capacity();
-        if needed <= old {
+        if needed <= out.capacity() {
             return true;
         }
+        self.grow_json_output(out, charged, needed)
+    }
+
+    #[cold]
+    fn grow_json_output(&mut self, out: &mut Vec<u8>, charged: &mut u64, needed: usize) -> bool {
+        let old = out.capacity();
         let desired = old
             .saturating_mul(2)
             .max(needed)
@@ -1386,6 +1407,13 @@ impl InterpreterCore {
                                s: &str|
          -> Result<bool, InterpreterError> {
             let bytes = s.as_bytes();
+            // No intermediate byte poll or allocation can be due when
+            // even the longest spelling fits this window.
+            let limit = scalar_limit(out.capacity(), *last_work_len);
+            if bytes.len().saturating_mul(6).saturating_add(2) <= limit.saturating_sub(out.len()) {
+                push_quoted_utf8_raw(out, s);
+                return Ok(true);
+            }
             if !core.reserve_json_output(out, charged, bytes.len().saturating_add(2)) {
                 return Ok(false);
             }
@@ -2980,6 +3008,46 @@ mod tests {
             assert!(emitted);
             assert_eq!(out.as_slice(), &[b'x'; 250]);
             assert_eq!(out.capacity(), capacity);
+        }
+    }
+
+    #[test]
+    fn plain_json_shaped_prefix_commits_only_complete_fields_in_the_paid_window() {
+        let overflow = [Value::str("\"\u{0}\\π\n"), Value::str("text")];
+        let cases = [
+            ("k", TaggedVal::from_smi(-73), "-73"),
+            ("x\"", TaggedVal::from_side_table(0), r#""\"\u0000\\π\n""#),
+            ("π", TaggedVal::from_side_table(1), "\"text\""),
+            ("\\", TaggedVal::from_f64(-0.0), "0"),
+        ];
+        for (key, tag, spelling) in cases {
+            for comma in [false, true] {
+                let expected = format!(
+                    "{}{}:{spelling}",
+                    if comma { "," } else { "" },
+                    serde_json::to_string(key).unwrap()
+                );
+                for remaining in 0..=expected.len() + 1 {
+                    let mut out = Vec::with_capacity(512);
+                    let cap = out.capacity();
+                    let prefix = 255 - remaining;
+                    out.resize(prefix, b'x');
+                    let mut emitted = comma;
+                    let count = append_json_scalar_prefix(
+                        &mut out,
+                        &mut emitted,
+                        255,
+                        std::iter::once((Some(key), tag)),
+                        &overflow,
+                    );
+                    let fits = expected.len() <= remaining;
+                    assert_eq!(count, usize::from(fits), "{key} at {remaining}");
+                    assert_eq!(emitted, comma || fits);
+                    assert_eq!(out.capacity(), cap);
+                    assert!(out[..prefix].iter().all(|&b| b == b'x'));
+                    assert_eq!(&out[prefix..], if fits { expected.as_bytes() } else { &[] });
+                }
+            }
         }
     }
 

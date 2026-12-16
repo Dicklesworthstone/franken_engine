@@ -189,7 +189,7 @@ impl Plan {
     /// side its own ticks and writes. Keep the final trip for `run` so every
     /// scratch register, including a reused Boolean, has its exact last value.
     #[inline(never)]
-    fn periodic_prefix(&mut self, body: &[FastOp], limit: u64) -> Option<u64> {
+    fn periodic_prefix(&mut self, body: &[FastOp], limit: u64, max_period: u64) -> Option<u64> {
         let project_ip = usize::from(self.start.next);
         let project = *body.get(project_ip)?;
         if !matches!(project.opcode, Op::Mod | Op::BitAnd) {
@@ -242,7 +242,7 @@ impl Plan {
             Op::BitAnd => (u64::from(divisor as u32) + 1).next_power_of_two(),
             _ => return None,
         };
-        if period == 0 || period > limit / 2 || !(64..=4096).contains(&limit) {
+        if period == 0 || period > max_period.min(limit / 2) || !(64..=4096).contains(&limit) {
             return None;
         }
         let arm = |edge: Edge| {
@@ -661,16 +661,39 @@ pub(super) fn attempt(
     let mut iterations = 0;
     #[cfg(test)]
     let mut reduced = 0;
+    // Dividing the distance to a poll by the widest path leaves a scalar
+    // tail at *every* checkpoint when one arm is shorter. A proven periodic
+    // prefix has no guest-visible effects until publish. Its exact tick sum
+    // counts the crossed checkpoints if no trip can cross two. Bound the
+    // proof itself to a single checkpoint's worth of work, poll for every
+    // crossing, and leave the final trip to reconstruct all temporaries.
+    let width = ops.len() as u64;
+    if cap >= 64
+        && next_poll > 0
+        && next_poll < cap.saturating_mul(width)
+        && density >= width
+        && let Some(skipped) = plan.periodic_prefix(body, cap, density / width)
+    {
+        iterations = skipped;
+        #[cfg(test)]
+        {
+            reduced = skipped;
+        }
+        while plan.ticks >= next_poll {
+            if cancelled() {
+                return None;
+            }
+            next_poll = next_poll.saturating_add(density);
+        }
+    }
     while iterations < cap {
         // Use the entire SCC width as a conservative bound on a trip. A
         // checkpoint in the middle of a trip is observed at its next header,
         // exactly where the compact dispatch loop polls.
         let before_poll = next_poll.saturating_sub(plan.ticks);
-        let chunk = (before_poll / ops.len() as u64)
-            .max(1)
-            .min(cap - iterations);
+        let chunk = (before_poll / width).max(1).min(cap - iterations);
         let skipped = if chunk >= 64 {
-            plan.periodic_prefix(body, chunk).unwrap_or(0)
+            plan.periodic_prefix(body, chunk, u64::MAX).unwrap_or(0)
         } else {
             0
         };
@@ -885,6 +908,59 @@ mod tests {
     }
 
     #[test]
+    fn branch_loop_weighted_diamond_keeps_exact_poll_indices_across_a_full_batch() {
+        let mut ops = LOOP;
+        ops[0].opcode = Op::Mod;
+        ops[3].rhs = 6;
+        ops[5].rhs = 7;
+        ops[5].opcode = Op::Add;
+        let initial = [0, 7, 3, -17, 0, 5000, 7, 2].map(Value::Int);
+        let mut scalar = Plan::prepare(&initial, &ops, 20).unwrap();
+        let mut ticks = Vec::new();
+        for _ in 0..4096 {
+            assert_eq!(scalar.run(&ops[..7], 1), Some(1));
+            ticks.push(scalar.ticks);
+        }
+        let mut expected = initial.clone();
+        scalar.publish(&mut expected);
+        for (next, density) in [(1, 27), (7, 89), (401, 997), (1024, 1024), (29_999, 4096)] {
+            let mut cursor = next;
+            let mut expected_polls = 1; // Last check before publishing.
+            for &tick in &ticks {
+                if tick >= cursor {
+                    expected_polls += 1;
+                    cursor += density;
+                }
+            }
+            let mut values = initial.clone();
+            let mut polls = 0;
+            let batch = attempt(&mut values, &ops, 20, 4096, next, density, || {
+                polls += 1;
+                false
+            })
+            .unwrap();
+            assert_eq!(batch.reduced, 4095);
+            assert_eq!(batch.ticks, scalar.ticks);
+            assert_eq!(batch.writes, scalar.writes);
+            assert_eq!(values, expected);
+            assert_eq!(polls, expected_polls);
+            for stop in [1, polls / 2, polls] {
+                let mut interrupted = initial.clone();
+                let mut seen = 0;
+                assert!(
+                    attempt(&mut interrupted, &ops, 20, 4096, next, density, || {
+                        seen += 1;
+                        seen == stop
+                    })
+                    .is_none()
+                );
+                assert_eq!(seen, stop);
+                assert_eq!(interrupted, initial);
+            }
+        }
+    }
+
+    #[test]
     fn branch_loop_periodic_prefix_polls_on_weighted_ticks_and_rejects_mutable_inputs() {
         let initial = [0, 0, 1, 0, 0, 700].map(Value::Int);
         let mut values = initial.clone();
@@ -894,7 +970,7 @@ mod tests {
             false
         })
         .unwrap();
-        assert!(batch.reduced >= 100);
+        assert_eq!(batch.reduced, 599);
         assert_eq!(
             (batch.iterations, batch.ticks, batch.writes),
             (600, 4500, 3000)
@@ -928,7 +1004,7 @@ mod tests {
             let mut ops = LOOP;
             ops[site].rhs = input;
             let mut plan = Plan::prepare(&initial, &ops, 20).unwrap();
-            assert!(plan.periodic_prefix(&ops[..7], 128).is_none());
+            assert!(plan.periodic_prefix(&ops[..7], 128, u64::MAX).is_none());
             assert_eq!((plan.ticks, plan.writes, plan.written), (0, 0, 0));
         }
         let mut values = initial;

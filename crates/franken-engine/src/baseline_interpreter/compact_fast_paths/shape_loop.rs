@@ -921,6 +921,54 @@ struct TripWindow {
     interval: u64,
 }
 
+enum ProjectionStop {
+    Cancelled,
+    Unsupported,
+}
+
+impl From<ProjectionStop> for AttemptOutcome {
+    fn from(stop: ProjectionStop) -> Self {
+        match stop {
+            ProjectionStop::Cancelled => Self::CancelPending,
+            ProjectionStop::Unsupported => Self::Ineligible,
+        }
+    }
+}
+
+impl TripWindow {
+    /// Scale checkpoint intervals by completed trips, even when the
+    /// projected register sequence is shorter than the guest body.
+    fn project(
+        &self,
+        frame: &mut [Value],
+        code: &[FastOp],
+        lo: usize,
+        checkpoint: Option<&CheckpointGuard>,
+    ) -> Result<integer_loop::Batch, ProjectionStop> {
+        let mut cancelled = false;
+        let width = code.len() as u64;
+        let result = integer_loop::attempt(
+            frame,
+            code,
+            integer_loop::Entry {
+                body: lo,
+                header: lo + code.len() - 2,
+            },
+            self.cap,
+            self.first_interval.saturating_mul(width),
+            self.interval.saturating_mul(width),
+            || {
+                cancelled = checkpoint.is_some_and(CheckpointGuard::is_cancel_pending);
+                cancelled
+            },
+        );
+        if cancelled || checkpoint.is_some_and(CheckpointGuard::is_cancel_pending) {
+            return Err(ProjectionStop::Cancelled);
+        }
+        result.ok_or(ProjectionStop::Unsupported)
+    }
+}
+
 impl Limits<'_> {
     fn window(&self, core: &InterpreterCore, ticks_per_trip: u64) -> Option<TripWindow> {
         // Leave at least one full trip so ordinary dispatch observes the
@@ -1686,56 +1734,28 @@ fn attempt_globals(
         Some(batch)
     } else {
         let projected = &code[..len];
-        let Some(window) = limits.window(core, ticks) else {
+        let Some(mut window) = limits.window(core, ticks) else {
             return limits.defer();
         };
-        let cap = if let Some(records) = &mut records {
+        window.cap = if let Some(records) = &mut records {
             let Some(cap) = records.admit(&limits, &frame[..end], projected, lo, window.cap) else {
                 return AttemptOutcome::Ineligible;
             };
-            if cap < MIN_TRIPS {
-                return limits.defer();
-            }
             cap
         } else if let Some(path) = &path {
             let Some(cap) = path.cap(&frame[..end], projected, window.cap) else {
                 return AttemptOutcome::Ineligible;
             };
-            if cap < MIN_TRIPS {
-                return limits.defer();
-            }
             cap
         } else {
             window.cap
         };
-        let mut cancelled = false;
-        let projected_ticks = projected.len() as u64;
-        let result = integer_loop::attempt(
-            &mut frame,
-            projected,
-            integer_loop::Entry {
-                body: lo,
-                header: lo + len - 2,
-            },
-            cap,
-            window.first_interval.saturating_mul(projected_ticks),
-            window.interval.saturating_mul(projected_ticks),
-            || {
-                cancelled = limits
-                    .checkpoint
-                    .is_some_and(CheckpointGuard::is_cancel_pending);
-                cancelled
-            },
-        );
-        if cancelled
-            || limits
-                .checkpoint
-                .is_some_and(CheckpointGuard::is_cancel_pending)
-        {
-            return AttemptOutcome::CancelPending;
+        if window.cap < MIN_TRIPS {
+            return limits.defer();
         }
-        let Some(batch) = result else {
-            return AttemptOutcome::Ineligible;
+        let batch = match window.project(&mut frame[..end], projected, lo, limits.checkpoint) {
+            Ok(batch) => batch,
+            Err(exit) => return exit.into(),
         };
         iterations = batch.iterations;
         #[cfg(test)]
@@ -1866,6 +1886,20 @@ pub(super) fn attempt(
         return AttemptOutcome::Ineligible;
     };
     let ops = program.fast_ops_slice();
+    if header.checked_add(2) == Some(scc_end)
+        && let Some(scc) = ops.get(lo..scc_end)
+        && scc.iter().any(|op| op.opcode == Op::NewObject)
+    {
+        return literal_loop::attempt_registers(
+            core,
+            module,
+            ic_table,
+            lo,
+            scc,
+            det_witness,
+            limits,
+        );
+    }
     if matches!(scc_end.checked_sub(header), Some(3 | 4))
         && ops.get(header).is_some_and(|op| op.opcode == Op::LoadName)
         && let Some(scc) = ops.get(lo..scc_end)

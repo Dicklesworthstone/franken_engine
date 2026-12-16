@@ -1,12 +1,13 @@
-//! Fresh object literals inside a projected script loop. A row is still
+//! Fresh object literals inside a projected counted loop. A row is still
 //! allocated for every trip. Only scalar field calculations, name lookups
 //! and checks shared by all the allocations may be hoisted.
 use std::sync::Arc;
 
 use super::super::LITERAL_INLINE_LIMIT;
 use super::{
-    DeterministicEventWitness, FastOp, InterpreterCore, IpIcSlot, Ir3Module, Limits, ObjectId, Op,
-    Value, WitnessMode, fold_witness_words_repeated, integer_loop,
+    AttemptOutcome, Batch, DeterministicEventWitness, FastOp, InterpreterCore, IpIcSlot, Ir3Module,
+    Limits, MAX_PROP_SLOTS, MAX_STEPS, MIN_TRIPS, ModuleIcTable, ObjectId, Op, Value, WitnessMode,
+    fold_witness_words_repeated, integer_loop,
 };
 use crate::baseline_interpreter::{
     MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES, ShapeDescriptor, TaggedVal,
@@ -135,9 +136,14 @@ impl Plan {
                     first: *first,
                     slope: 0,
                 }));
-            } else if reg >= width {
-                // A carried binding may affect a reduction, never the
-                // fields. Physical temporaries require a dominating write.
+            } else if reg >= width
+                || !body.iter().any(|op| {
+                    usize::from(op.dst) == reg && matches!(op.opcode, Op::Move | Op::NewObject)
+                })
+            {
+                // A carried number may affect a reduction, never the fields.
+                // A register that may have held a fresh identity must first
+                // be redefined, even if an earlier trip left an integer here.
                 sources[reg] = Input::Number(None);
             }
         }
@@ -302,6 +308,134 @@ impl Plan {
         #[cfg(test)]
         LITERAL_BATCH_TRIPS.with(|total| total.set(total.get() + iterations));
     }
+}
+
+/// Lexical bindings in modules and function bodies already occupy physical
+/// registers. Use the same literal projection, with no synthetic name slots.
+pub(super) fn attempt_registers(
+    core: &mut InterpreterCore,
+    module: &Ir3Module,
+    ic_table: &ModuleIcTable,
+    lo: usize,
+    ops: &[FastOp],
+    mut witness: DeterministicEventWitness,
+    limits: Limits<'_>,
+) -> AttemptOutcome {
+    let ticks = ops.len() as u64;
+    let Some(mut window) = limits.window(core, ticks) else {
+        return limits.defer();
+    };
+    let Some(caches) = ic_table.slots.get(lo..lo + ops.len()) else {
+        return AttemptOutcome::Ineligible;
+    };
+    let width = ops
+        .iter()
+        .map(|op| usize::from(op.dst.max(op.lhs).max(op.rhs)) + 1)
+        .max()
+        .unwrap_or(0);
+    let base = core.register_base;
+    if width > integer_loop::WINDOW
+        || width > core.register_width
+        || width > core.config.max_registers as usize
+        || width > core.register_labels.len().saturating_sub(base)
+        || width > core.registers.value.len().saturating_sub(base)
+    {
+        return AttemptOutcome::Ineligible;
+    }
+    let registers = &core.registers.value[base..base + width];
+    let mut frame: [Value; integer_loop::WINDOW] = std::array::from_fn(|_| Value::Undefined);
+    let mut code = [FastOp::BASELINE; MAX_STEPS];
+    let mut written = 0u32;
+    for (ip, op) in ops.iter().enumerate() {
+        if ip + 1 != ops.len() {
+            if !InterpreterCore::static_register_value(&registers[usize::from(op.dst)]) {
+                return AttemptOutcome::Ineligible;
+            }
+            written |= 1 << op.dst;
+        }
+        code[ip] = if op.opcode == Op::Move {
+            copy(op.dst, op.lhs)
+        } else {
+            *op
+        };
+    }
+    if limits.new_objects < MIN_TRIPS
+        || ops.iter().zip(caches).any(|(op, cache)| {
+            matches!(op.opcode, Op::CreateDataProperty | Op::GetPropertyStatic)
+                && matches!(cache, IpIcSlot::Empty)
+        })
+    {
+        return limits.defer();
+    }
+    for (dst, src) in frame.iter_mut().zip(registers) {
+        if let Value::Int(n) = src {
+            *dst = Value::Int(*n);
+        }
+    }
+    let input = Projection {
+        registers,
+        frame: &frame[..width],
+        written,
+        caches,
+        name_prefixes: &[(0, 0); MAX_STEPS],
+        empty_shape: core.shape_table.empty_plain_shape_id(),
+    };
+    let Some(mut plan) = Plan::project(core, module, input, &mut code[..ops.len()]) else {
+        return AttemptOutcome::Ineligible;
+    };
+    let end = width + plan.fields();
+    let mut len = 0;
+    for ip in 0..ops.len() {
+        if code[ip].opcode != Op::Baseline {
+            code[len] = code[ip];
+            len += 1;
+        }
+    }
+    let projected = &code[..len];
+    let Some(cap) = plan.admit(&limits, &frame[..end], projected, lo, window.cap) else {
+        return AttemptOutcome::Ineligible;
+    };
+    if cap < MIN_TRIPS {
+        return limits.defer();
+    }
+    window.cap = cap;
+    let batch = match window.project(&mut frame[..end], projected, lo, limits.checkpoint) {
+        Ok(batch) => batch,
+        Err(exit) => return exit.into(),
+    };
+    let iterations = batch.iterations;
+    let heap_delta = (plan.bytes() * iterations) as i64;
+    let writes = (ticks - 1 + plan.fields() as u64) * iterations;
+    plan.publish(
+        core,
+        &mut frame[..end],
+        iterations,
+        limits.witness_mode,
+        &mut witness,
+        (&[], 0),
+    );
+    let mut dirty_end = base;
+    while written != 0 {
+        let reg = written.trailing_zeros() as usize;
+        core.registers.value[base + reg] = frame[reg].clone();
+        dirty_end = base + reg + 1;
+        written &= written - 1;
+    }
+    AttemptOutcome::Ran(Batch {
+        iterations,
+        allocations: iterations,
+        heap_delta,
+        calls: None,
+        #[cfg(test)]
+        reduced: batch.reduced,
+        ticks: ticks * iterations,
+        extra_ticks: 0,
+        writes,
+        dirty_end,
+        det_witness: witness,
+        written_oids: [ObjectId(0); MAX_PROP_SLOTS],
+        written_oid_len: 0,
+    })
 }
 
 fn copy(dst: u16, src: u16) -> FastOp {

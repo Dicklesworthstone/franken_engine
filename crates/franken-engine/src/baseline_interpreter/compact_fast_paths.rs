@@ -12158,10 +12158,12 @@ mod tests {
     use crate::security_epoch::SecurityEpoch;
 
     fn lower_script(source: &str) -> crate::ir_contract::Ir3Module {
+        lower_with_goal(source, ParseGoal::Script)
+    }
+
+    fn lower_with_goal(source: &str, goal: ParseGoal) -> crate::ir_contract::Ir3Module {
         let parser = CanonicalEs2020Parser;
-        let tree = parser
-            .parse(source, ParseGoal::Script)
-            .expect("script should parse");
+        let tree = parser.parse(source, goal).expect("script should parse");
         let ir0 = crate::ir_contract::Ir0Module::from_syntax_tree(tree, "fast_loop_test.js");
         let ctx = LoweringContext::new("fast-loop-test", "fast-loop-dec", "fast-loop-pol");
         lower_ir0_to_ir3(&ir0, &ctx)
@@ -18504,6 +18506,18 @@ mod tests {
     }
 
     #[test]
+    fn fast_tarjan_fresh_literal_keeps_module_temporaries_and_lexical_bindings() {
+        assert_batched_state_with_goal(
+            FRESH_RECORD_CASES,
+            &super::shape_loop::LITERAL_BATCH_TRIPS,
+            ParseGoal::Module,
+        );
+        for &(src, answer) in FRESH_RECORD_CASES {
+            assert_budgets_with_goal(src, answer, ParseGoal::Module);
+        }
+    }
+
+    #[test]
     fn fast_tarjan_fresh_literal_declines_carried_wide_mutated_or_nested_fields() {
         for (src, answer) in [
             (
@@ -18568,8 +18582,12 @@ mod tests {
     }
 
     fn assert_quantum_budgets(source: &str, answer: i64) {
+        assert_budgets_with_goal(source, answer, ParseGoal::Script)
+    }
+
+    fn assert_budgets_with_goal(source: &str, answer: i64, goal: ParseGoal) {
         // Sweep through a warmed iteration, then let the loop finish.
-        let module = lower_script(source);
+        let module = lower_with_goal(source, goal);
         let program = CompactTier1Program::compile(&module).unwrap();
         for budget in (1540..1588).chain([100_000]) {
             let run = |plan| {
@@ -19115,9 +19133,17 @@ mod tests {
         cases: &[(&str, i64)],
         trips: &'static std::thread::LocalKey<std::cell::Cell<u64>>,
     ) {
+        assert_batched_state_with_goal(cases, trips, ParseGoal::Script)
+    }
+
+    fn assert_batched_state_with_goal(
+        cases: &[(&str, i64)],
+        trips: &'static std::thread::LocalKey<std::cell::Cell<u64>>,
+        goal: ParseGoal,
+    ) {
         use super::WitnessMode;
         for &(src, answer) in cases {
-            let module = lower_script(src);
+            let module = lower_with_goal(src, goal);
             let program = CompactTier1Program::compile(&module).unwrap();
             for mode in [
                 WitnessMode::CanonicalPropertyResolution,

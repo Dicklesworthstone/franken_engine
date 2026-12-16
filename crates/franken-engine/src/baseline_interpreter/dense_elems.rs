@@ -881,6 +881,22 @@ impl DenseElems {
         }
     }
 
+    /// The caller has claimed these consecutive IDs. Don't convert a
+    /// narrow array or change its representation on a failed append.
+    fn extend_object_ids(&mut self, index: u32, ids: Range<u32>) -> Option<u32> {
+        let Self::PackedVal(packed) = self else {
+            return None;
+        };
+        let after = index.checked_add(ids.end.checked_sub(ids.start)?)?;
+        if after == index || after > DENSE_INDEX_LIMIT || packed.values.len() != index as usize {
+            return None;
+        }
+        packed
+            .values
+            .extend(ids.map(|id| TaggedVal::from_object_id(super::ObjectId(id))));
+        Some(after)
+    }
+
     /// Append `value` at `self.dense_len()`. Returns `Err(value)` ONLY if `self`
     /// is already `Sparse`, `value` is `Value::Accessor`, or `dense_len >= DENSE_INDEX_LIMIT`.
     #[inline]
@@ -2797,23 +2813,24 @@ impl ObjectProperties {
     /// Append the identities of a precharged run of fresh literal rows.
     /// A sparse receiver or a representation change needs scalar admission.
     pub(super) fn append_packed_objects(&mut self, index: u32, ids: Range<u32>) -> Option<u64> {
-        let count = ids.end.checked_sub(ids.start)?;
-        let after = index.checked_add(count)?;
-        if count == 0 || after > DENSE_INDEX_LIMIT {
-            return None;
-        }
-        let (length, DenseElems::PackedVal(packed)) = self.packed_append_target(index)? else {
-            return None;
-        };
-        if packed.values.len() != index as usize {
-            return None;
-        }
-        packed
-            .values
-            .extend(ids.map(|id| TaggedVal::from_object_id(super::ObjectId(id))));
+        let (length, elems) = self.packed_append_target(index)?;
+        let after = elems.extend_object_ids(index, ids)?;
         *length = TaggedVal::from_smi(after as i32);
         self.invalidate_view();
-        Some(u64::from(count) * size_of::<TaggedVal>() as u64)
+        Some(u64::from(after - index) * size_of::<TaggedVal>() as u64)
+    }
+
+    /// A JSON array only receives its length property at the closing bracket.
+    pub(super) fn append_json_objects(
+        &mut self,
+        index: u32,
+        ids: Range<u32>,
+    ) -> Option<(u64, u64)> {
+        let before = self.dense_elems.estimated_bytes();
+        let after = self.dense_elems.extend_object_ids(index, ids)?;
+        self.invalidate_view();
+        let delta = u64::from(after - index) * size_of::<TaggedVal>() as u64;
+        Some((before, before.saturating_add(delta)))
     }
 
     #[inline]

@@ -23,6 +23,7 @@ fn json_member_admission_bytes(value_bytes: u64) -> u64 {
 #[cfg(test)]
 thread_local! {
     static INLINE_RECORDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static RUN_ROWS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(Some(0)) };
     static MIXED_RECORDS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(Some(0)) };
 }
 
@@ -236,6 +237,7 @@ impl InterpreterCore {
                 };
 
                 loop {
+                    let room_for_child = frames.len() < frames.capacity();
                     let Some(frame) = frames.last_mut() else {
                         while pos < bytes.len()
                             && matches!(bytes[pos], b' ' | b'\t' | b'\n' | b'\r')
@@ -293,6 +295,17 @@ impl InterpreterCore {
                                 return Ok(None);
                             };
                             *length = next_len;
+                            if room_for_child
+                                && bytes.get(pos) == Some(&b',')
+                                && let Some((shape, false)) = record_shape.as_ref()
+                                && let Some((prototype, _)) = protos
+                                && let Some((end, len)) = self.append_inline_json_rows(
+                                    text, pos, *object, next_len, prototype, shape,
+                                )
+                            {
+                                pos = end;
+                                *length = len;
+                            }
                             (*object, b']')
                         }
                         AsciiContainer::Object { object, key } => {
@@ -500,7 +513,7 @@ impl InterpreterCore {
     fn match_inline_json_record(
         &self,
         text: &str,
-        mut pos: usize,
+        pos: usize,
         shape: &Arc<dense_elems::ShapeDescriptor>,
         pending: u64,
         fields: &mut [TaggedVal; INLINE_RECORD_FIELDS],
@@ -514,9 +527,30 @@ impl InterpreterCore {
         {
             return None;
         }
+        let (end, peak) =
+            Self::decode_inline_json_record(text, pos, shape, fields.get_mut(..shape.len())?)?;
+        if self.memory_request_exceeds_budget(
+            self.estimated_memory_bytes
+                .saturating_add(pending)
+                .saturating_add(peak),
+            self.config.max_total_memory_bytes,
+        ) {
+            return None;
+        }
+        Some(end)
+    }
+
+    /// Decode only the current row. A cached shape describes keys, never
+    /// values. The second result includes the peak admission of every field.
+    fn decode_inline_json_record(
+        text: &str,
+        mut pos: usize,
+        shape: &ShapeDescriptor,
+        fields: &mut [TaggedVal],
+    ) -> Option<(usize, u64)> {
+        debug_assert_eq!(fields.len(), shape.len());
         let text = text.get(..pos.saturating_add(INLINE_RECORD_BYTES).min(text.len()))?;
         let bytes = text.as_bytes();
-        let fields = fields.get_mut(..shape.len())?;
         let mut peak = 0;
         for (i, (tag, key)) in fields.iter_mut().zip(shape.keys.iter()).enumerate() {
             let Cow::Borrowed(candidate) = Self::json_parse_ascii_raw_str(text, bytes, &mut pos)?
@@ -556,16 +590,108 @@ impl InterpreterCore {
             }
             pos += 1;
         }
-        let bytes = fields.len() as u64 * 8;
-        if self.memory_request_exceeds_budget(
-            self.estimated_memory_bytes
-                .saturating_add(pending)
-                .saturating_add(peak.max(bytes)),
-            self.config.max_total_memory_bytes,
-        ) {
+        Some((pos, peak.max(std::mem::size_of_val(fields) as u64)))
+    }
+
+    /// Consume a prefix of adjacent records in an unpublished JSON array.
+    /// Leave the cursor before the first unadmitted comma so the ordinary
+    /// parser still owns every partial row, error and layout transition.
+    fn append_inline_json_rows(
+        &mut self,
+        text: &str,
+        mut pos: usize,
+        array: ObjectId,
+        index: u32,
+        prototype: ObjectId,
+        shape: &Arc<ShapeDescriptor>,
+    ) -> Option<(usize, u32)> {
+        const WORDS: usize = 128;
+        const SCRATCH: u64 = size_of::<[TaggedVal; WORDS]>() as u64;
+        #[cfg(test)]
+        RUN_ROWS.get()?;
+        // The scalar path observes cancellation at each value and attach,
+        // and can emit one profiler event per allocation. Never combine
+        // work when either of those observations is live.
+        if self.config.cancellation_token.is_some()
+            || self.profiling_data.is_some()
+            || !self.pending_lazy_seeds.is_empty()
+            || !text.as_bytes().get(pos..)?.starts_with(b",{")
+            || !matches!(
+                &self.heap.get(array.0 as usize)?.properties.dense_elems,
+                dense_elems::DenseElems::PackedVal(_)
+            )
+            || !Arc::ptr_eq(self.shape_table.descriptor(shape.id)?, shape)
+        {
             return None;
         }
-        Some(pos)
+        self.ensure_heap_allocation_allowed().ok()?;
+        let width = shape.len();
+        let work = 2 * (width as u64 + 1);
+        let base = MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES;
+        let stride = base + (width as u64 + 1) * size_of::<TaggedVal>() as u64;
+        let first = u32::try_from(self.heap.len()).ok()?;
+        let available = self
+            .fast_quantum_max_base_mem(self.config.max_total_memory_bytes)?
+            .checked_sub(self.estimated_memory_bytes)?
+            .checked_sub(SCRATCH)?;
+        let remaining = self
+            .config
+            .instruction_budget
+            .checked_sub(self.instructions_executed)?;
+        let slots = self
+            .config
+            .max_heap_objects
+            .checked_sub(self.heap_object_count_u32())?
+            .min(u32::MAX - first)
+            .min(dense_elems::DENSE_INDEX_LIMIT.checked_sub(index)?);
+        let limit = (WORDS.checked_div(width)? as u64)
+            .min(u64::from(slots))
+            .min(available / stride)
+            .min(remaining / work);
+        if limit < 2 {
+            return None;
+        }
+        let mut words = [TaggedVal::UNDEFINED; WORDS];
+        let mut count = 0_u64;
+        for fields in words.chunks_exact_mut(width).take(limit as usize) {
+            if !text.as_bytes().get(pos..)?.starts_with(b",{") {
+                break;
+            }
+            let Some((end, peak)) = Self::decode_inline_json_record(text, pos + 2, shape, fields)
+            else {
+                break;
+            };
+            if count * stride + base + peak > available {
+                break;
+            }
+            count += 1;
+            pos = end;
+        }
+        if count < 2 {
+            return None;
+        }
+
+        // No guest code, collection or other failure point between taking
+        // the contiguous IDs and filling their slots. Keep every seed write.
+        let ids = first..first + count as u32;
+        self.heap
+            .value
+            .json_extend_plain_array(array.0 as usize, |props| {
+                props.append_json_objects(index, ids)
+            })?;
+        for fields in words.chunks_exact(width).take(count as usize) {
+            self.mutate_heap(|heap| {
+                heap.push_plain_literal(Some(prototype), Arc::clone(shape), fields);
+            });
+        }
+        self.estimated_memory_bytes += count * stride;
+        self.instructions_executed += count * work;
+        #[cfg(test)]
+        {
+            INLINE_RECORDS.set(INLINE_RECORDS.get() + count as usize);
+            RUN_ROWS.set(RUN_ROWS.get().map(|n| n + count as usize));
+        }
+        Some((pos, index + count as u32))
     }
 
     fn try_inline_json_record(
@@ -1209,13 +1335,24 @@ mod tests {
         assert_eq!(load.inner().to_bits(), (-0.0_f64).to_bits());
     }
 
-    // Both sides run the real parser with the same input and limits. Only
-    // the comparison side disables predicting an already observed mixed row.
     fn compare_mixed_records(
         text: &str,
         work: u64,
         memory: u64,
         syntax_at: Option<usize>,
+    ) -> (InterpreterCore, Result<Value, InterpreterError>, usize) {
+        compare_records(&MIXED_RECORDS, text, work, memory, syntax_at, |_| {})
+    }
+
+    // Both sides run the real parser with the same input and limits.
+    // Disable just the selected prediction on the comparison side.
+    fn compare_records(
+        counter: &'static std::thread::LocalKey<std::cell::Cell<Option<usize>>>,
+        text: &str,
+        work: u64,
+        memory: u64,
+        syntax_at: Option<usize>,
+        configure: impl Fn(&mut InterpreterCore),
     ) -> (InterpreterCore, Result<Value, InterpreterError>, usize) {
         let run = |batch: bool| {
             let (mut core, _, _) = ascii_parser("mixed-record");
@@ -1223,9 +1360,10 @@ mod tests {
             let initial_memory = core.estimated_memory_bytes();
             core.config.instruction_budget = core.instructions_executed.saturating_add(work);
             core.config.max_total_memory_bytes = initial_memory.saturating_add(memory);
-            MIXED_RECORDS.set(batch.then_some(0));
+            configure(&mut core);
+            counter.set(batch.then_some(0));
             let result = core.json_parse_builtin_inner(None, Value::str(text), Value::Undefined);
-            let hits = MIXED_RECORDS.replace(Some(0)).unwrap_or_default();
+            let hits = counter.replace(Some(0)).unwrap_or_default();
             assert_eq!(core.json_parse_temporary_bytes, 0);
             assert_eq!(
                 core.estimated_memory_bytes(),
@@ -1262,12 +1400,130 @@ mod tests {
         let (actual, result, hits) = run(true);
         assert_eq!(result, expected, "{text}");
         assert_eq!(actual.instructions_executed, ordinary.instructions_executed);
+        assert_eq!(actual.seed_epoch, ordinary.seed_epoch);
         assert_eq!(actual.heap.value, ordinary.heap.value);
         assert_eq!(
             actual.estimated_memory_bytes(),
             ordinary.estimated_memory_bytes()
         );
         (actual, result, hits)
+    }
+
+    #[test]
+    fn ascii_row_runs_keep_fresh_ids_and_resume_at_the_first_unmatched_row() {
+        let rows = (0..137)
+            .map(|n| {
+                format!(
+                    r#"{{"id":{n},"code":"p{n}","ok":{},"due":null,"qty":-0}}"#,
+                    n % 2 == 0
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        for last in [
+            r#"{"id":138,"code":"longer string","ok":true,"due":null,"qty":0.5}"#,
+            r#"{"id":7,"id":2,"code":"\u0065","ok":true,"due":null,"qty":0}"#,
+            r#"{"id":7,"code":"a\nb","ok":false,"due":[],"qty":9}"#,
+            r#"{"id":8,"code":"four","ok":false,"due":{},"qty":1e16}"#,
+            r#"{"code":"two","id":9}"#,
+        ] {
+            let text = format!("[[{rows},{last}]]");
+            let (core, result, hits) =
+                compare_records(&RUN_ROWS, &text, u64::MAX, u64::MAX, None, |_| {});
+            assert!(hits >= 120, "{hits} rows");
+            let Value::Object(root) = result.unwrap() else {
+                panic!("root")
+            };
+            let Some(Value::Object(array)) =
+                core.heap[root.0 as usize].properties.get_index_value(0)
+            else {
+                panic!("array");
+            };
+            let elements = &core.heap[array.0 as usize].properties;
+            assert_eq!(elements.get_value("length"), Some(Value::Int(138)));
+            for n in 0..137 {
+                let Some(Value::Object(id)) = elements.get_index_value(n) else {
+                    panic!("row {n}");
+                };
+                assert_eq!(id.0, array.0 + n + 1);
+                let fields = &core.heap[id.0 as usize].properties;
+                assert_eq!(fields.get_value("id"), Some(Value::Int(i64::from(n))));
+                let Some(Value::Float(qty)) = fields.get_value("qty") else {
+                    panic!("qty")
+                };
+                assert_eq!(qty.inner().to_bits(), (-0.0_f64).to_bits());
+            }
+        }
+        let broken = format!(r#"[{rows},{{"id":3,"code":}}]"#);
+        let (_, result, hits) = compare_records(
+            &RUN_ROWS,
+            &broken,
+            u64::MAX,
+            u64::MAX,
+            Some(broken.len() - 2),
+            |_| {},
+        );
+        assert!(hits >= 120);
+        assert!(matches!(
+            result,
+            Err(InterpreterError::UncaughtException { .. })
+        ));
+    }
+
+    #[test]
+    fn ascii_row_runs_honor_work_object_and_memory_boundaries() {
+        let text = format!("[{}]", [r#"{"a":1,"b":"abcdef"}"#; 32].join(","));
+        let total = 2 + 32 * 6 + (text.len() as u64 - 1) / 256;
+        for work in 0..=total {
+            let (_, result, hits) = compare_records(&RUN_ROWS, &text, work, u64::MAX, None, |_| {});
+            if work == total {
+                assert!(result.is_ok() && hits >= 24);
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(InterpreterError::BudgetExhausted { .. })
+                ));
+            }
+        }
+        for slots in [5, 6, 31, 32, 33] {
+            let (_, result, hits) =
+                compare_records(&RUN_ROWS, &text, u64::MAX, u64::MAX, None, |core| {
+                    core.config.max_heap_objects = core.heap_object_count_u32() + slots
+                });
+            if slots == 33 {
+                assert!(result.is_ok());
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(InterpreterError::MemoryBudgetExceeded { .. })
+                ));
+            }
+            if slots >= 31 {
+                assert!(hits >= 24);
+            }
+        }
+        let parse = |extra| compare_records(&RUN_ROWS, &text, u64::MAX, extra, None, |_| {});
+        let (mut low, mut high) = (0, 64 * 1024);
+        while low + 1 < high {
+            let mid = low + (high - low) / 2;
+            if parse(mid).1.is_ok() {
+                high = mid;
+            } else {
+                low = mid;
+            }
+        }
+        assert!(matches!(
+            parse(low).1,
+            Err(InterpreterError::MemoryBudgetExceeded { .. })
+        ));
+        let (_, result, hits) = parse(high);
+        assert!(result.is_ok() && hits > 0);
+        let (_, result, hits) =
+            compare_records(&RUN_ROWS, &text, u64::MAX, u64::MAX, None, |core| {
+                core.config.cancellation_token = Some(CancellationToken::new())
+            });
+        assert!(result.is_ok());
+        assert_eq!(hits, 0);
     }
 
     #[test]

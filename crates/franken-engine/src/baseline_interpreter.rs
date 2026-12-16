@@ -10768,25 +10768,31 @@ impl Heap {
         if elem_index >= dense_elems::DENSE_INDEX_LIMIT {
             return None;
         }
-        let slot = HeapChunk::slot_mut(&mut self.chunks, index)?;
-        if !slot.object.is_array || slot.object.is_frozen {
-            return None;
-        }
-        let properties = &mut slot.object.properties;
-        let (before, after) = match value {
-            ParsedJsonElement::Inline(tag) => properties.append_inline_json_tag(elem_index, tag)?,
-            ParsedJsonElement::Ordinary(Value::Symbol(_) | Value::Accessor { .. }) => {
-                return None;
-            }
+        self.json_extend_plain_array(index, |properties| match value {
+            ParsedJsonElement::Inline(tag) => properties.append_inline_json_tag(elem_index, tag),
+            ParsedJsonElement::Ordinary(Value::Symbol(_) | Value::Accessor { .. }) => None,
             ParsedJsonElement::Ordinary(value) => {
                 if properties.is_dense_sparse() || properties.dense_elems_len() != elem_index {
                     return None;
                 }
                 let before = properties.estimated_bytes();
                 properties.insert_index(elem_index, value);
-                (before, properties.estimated_bytes())
+                Some((before, properties.estimated_bytes()))
             }
-        };
+        })
+    }
+
+    #[inline]
+    fn json_extend_plain_array(
+        &mut self,
+        index: usize,
+        append: impl FnOnce(&mut ObjectProperties) -> Option<(u64, u64)>,
+    ) -> Option<(u64, u64)> {
+        let slot = HeapChunk::slot_mut(&mut self.chunks, index)?;
+        if !slot.object.is_array || slot.object.is_frozen {
+            return None;
+        }
+        let (before, after) = append(&mut slot.object.properties)?;
         if before != after && !slot.dirty.get() {
             let slot_bytes = slot
                 .measured_bytes

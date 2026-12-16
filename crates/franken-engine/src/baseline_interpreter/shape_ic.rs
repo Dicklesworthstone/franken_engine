@@ -1314,8 +1314,6 @@ pub(super) struct ProtoMethodIc {
 pub(super) struct StringProtoMethodIc {
     pub(super) key: JsString,
     pub(super) proto_id: Option<ObjectId>,
-    pub(super) proto_shape_id: u32,
-    pub(super) proto_slot: Option<usize>,
     pub(super) value: Value,
     pub(super) witness: Option<PropertyWitnessWords>,
 }

@@ -3060,6 +3060,38 @@ impl InterpreterCore {
         None
     }
 
+    // The intrinsic String.prototype wraps "". It cannot use the plain
+    // object shape IC. Recheck its own descriptor and actual method once
+    // per batch, or on every scalar hit. Never cache an inherited method.
+    fn materialized_string_method(&self, id: ObjectId, key: &JsString) -> Option<Value> {
+        let obj = self.heap.get(id.0 as usize)?;
+        if !matches!(obj.primitive_value(), Some(Value::Str(s)) if s.utf16_len() == 0)
+            || !obj.property_labels_exact_empty()
+            || !self.object_is_free_of_host_tables(id)
+            || self.is_module_namespace(id)
+        {
+            return None;
+        }
+        let prop = RuntimePropertyKey::String(key.clone());
+        if self.prototype_getter_at(id, &prop).is_some() {
+            return None;
+        }
+        let value = obj
+            .own_runtime_property_value(&prop)
+            .or_else(|| self.canonical_prototype_virtual_property(id, &prop))?;
+        let Value::BuiltinFunction(builtin) = &value else {
+            return None;
+        };
+        (builtin.bound_object.is_none()
+            && builtin.iterator_handle.is_none()
+            && builtin.module_specifier.is_empty()
+            && matches!(
+                builtin.kind,
+                BuiltinFunctionKind::StringCharCodeAt | BuiltinFunctionKind::StringCodePointAt
+            ))
+        .then_some(value)
+    }
+
     #[cold]
     #[inline(never)]
     fn populate_string_proto_method_ic(
@@ -3074,46 +3106,8 @@ impl InterpreterCore {
         {
             return None;
         }
-        let prop_key = RuntimePropertyKey::String(key.clone());
         if let Some(&proto_id) = self.builtin_prototypes.get("String") {
-            let proto_shape_id = self.ensure_plain_object_shape_id(proto_id);
-            if proto_shape_id == SHAPE_ID_UNVERIFIED
-                || self.prototype_getter_at(proto_id, &prop_key).is_some()
-            {
-                return None;
-            }
-            let raw_own = self
-                .heap
-                .get(proto_id.0 as usize)
-                .and_then(|o| o.properties.get(key_str))
-                .cloned();
-            let (val, proto_slot) = if let Some(v) = raw_own {
-                if matches!(v, Value::Accessor { .. }) {
-                    return None;
-                }
-                let (slot, _) = *self
-                    .shape_table
-                    .meta(proto_shape_id)?
-                    .key_slots
-                    .get(key_str)?;
-                (v, Some(slot))
-            } else {
-                (
-                    self.canonical_prototype_virtual_property(proto_id, &prop_key)?,
-                    None,
-                )
-            };
-            let cacheable = match &val {
-                Value::BuiltinFunction(b) => b.bound_object.is_none(),
-                Value::Closure(cid) => self
-                    .closure_method_metadata
-                    .get(cid)
-                    .is_none_or(|meta| meta.definition_label == Label::Public),
-                other => copy_fast_value(other).is_some(),
-            };
-            if !cacheable {
-                return None;
-            }
+            let val = self.materialized_string_method(proto_id, key)?;
             let witness = PropertyWitnessWords::for_string_at_depth_mode(
                 self.config.witness_mode,
                 key_str,
@@ -3123,8 +3117,6 @@ impl InterpreterCore {
             *current_slot = IpIcSlot::StringProtoMethod(Box::new(StringProtoMethodIc {
                 key: key.clone(),
                 proto_id: Some(proto_id),
-                proto_shape_id,
-                proto_slot,
                 value: val.clone(),
                 witness: Some(witness),
             }));
@@ -3135,8 +3127,6 @@ impl InterpreterCore {
         *current_slot = IpIcSlot::StringProtoMethod(Box::new(StringProtoMethodIc {
             key: key.clone(),
             proto_id: None,
-            proto_shape_id: 0,
-            proto_slot: None,
             value: val.clone(),
             witness: None,
         }));
@@ -6774,78 +6764,29 @@ impl InterpreterCore {
                             let Some(key_js) = key_js else { break };
                             let ic_slot = &mut ic_table.slots[ip];
                             let hit_val = match ic_slot {
-                                IpIcSlot::StringProtoMethod(spm) if spm.key == *key_js => {
-                                    let StringProtoMethodIc {
-                                        proto_id,
-                                        proto_shape_id,
-                                        proto_slot,
-                                        value,
-                                        witness,
-                                        ..
-                                    } = spm.as_ref();
-                                    let proto_obj = match proto_id {
-                                        Some(pid) => {
-                                            if string_proto_id == Some(*pid)
-                                                && let Some((p_shape, p_obj)) =
-                                                    self.heap.value.get_with_shape(pid.0 as usize)
-                                                && p_shape == *proto_shape_id
-                                            {
-                                                Some(Some(p_obj))
-                                            } else {
-                                                None
-                                            }
-                                        }
-                                        None => string_proto_id.is_none().then_some(None),
-                                    };
-                                    if let Some(proto_obj_opt) = proto_obj {
-                                        if proto_slot.is_none()
-                                            && let Value::BuiltinFunction(ref b) = *value
-                                        {
-                                            if let Some(w) = witness {
-                                                w.fold_into_mode(witness_mode, &mut read_witness);
-                                            }
-                                            if !write_builtin_reg_ref!(dst, b) {
-                                                break;
-                                            }
-                                            det_witness = read_witness;
-                                            exec_ticks += 1;
-                                            ip += 1;
-                                            continue;
-                                        }
-                                        let resolved = if let (Some(p_obj), Some(slot)) =
-                                            (proto_obj_opt, *proto_slot)
-                                        {
-                                            p_obj.properties.get_ordinary_slot(slot).and_then(|v| {
-                                                match v {
-                                                    Value::BuiltinFunction(b) => {
-                                                        b.bound_object.is_none().then(|| v.clone())
-                                                    }
-                                                    Value::Closure(cid) => self
-                                                        .closure_method_metadata
-                                                        .get(cid)
-                                                        .is_none_or(|meta| {
-                                                            matches!(
-                                                                meta.definition_label,
-                                                                Label::Public
-                                                            )
-                                                        })
-                                                        .then(|| v.clone()),
-                                                    other => copy_fast_value(other),
-                                                }
-                                            })
-                                        } else {
-                                            Some(value.clone())
+                                IpIcSlot::StringProtoMethod(spm)
+                                    if spm.key == *key_js && spm.proto_id == string_proto_id =>
+                                {
+                                    if let Some(id) = spm.proto_id {
+                                        let Some(value) =
+                                            self.materialized_string_method(id, key_js)
+                                        else {
+                                            break;
                                         };
-                                        if let Some(resolved_val) = resolved {
-                                            if let Some(w) = witness {
-                                                w.fold_into_mode(witness_mode, &mut read_witness);
-                                            }
-                                            Some(resolved_val)
-                                        } else {
-                                            None
+                                        if let Some(w) = &spm.witness {
+                                            w.fold_into_mode(witness_mode, &mut read_witness);
                                         }
+                                        Some(value)
+                                    } else if let Value::BuiltinFunction(b) = &spm.value {
+                                        if !write_builtin_reg_ref!(dst, b) {
+                                            break;
+                                        }
+                                        det_witness = read_witness;
+                                        exec_ticks += 1;
+                                        ip += 1;
+                                        continue;
                                     } else {
-                                        None
+                                        Some(spm.value.clone())
                                     }
                                 }
                                 _ => None,
@@ -13545,23 +13486,26 @@ mod tests {
         mode: super::WitnessMode,
     ) -> InterpreterCore {
         let mut config = InterpreterConfig::quickjs_defaults();
-        config.instruction_budget = 300;
         config.granted_capabilities = test_capabilities();
         config.witness_mode = mode;
-        let mut core = InterpreterCore::new(config, "read-loop");
-        core.prepare_execution(module).unwrap();
-        if module
-            .instructions
-            .iter()
-            .any(|op| matches!(op, Ir3Instruction::Call { .. }))
-        {
-            // Use the physical callee windows of the public entry point.
-            core.entry_frame_widths = Some((
-                crate::baseline_interpreter::EntryModuleIdentity::new(module, None),
-                CompactTier1Program::verified_frame_widths(module).unwrap(),
-            ));
-        }
-        loop {
+        // A multi-tick store or name resolution can exhaust the budget
+        // without advancing the IP. Re-execute from the beginning so the
+        // selected prefix has exactly the charges of an uninterrupted run.
+        for budget in 300..400 {
+            config.instruction_budget = budget;
+            let mut core = InterpreterCore::new(config.clone(), "read-loop");
+            core.prepare_execution(module).unwrap();
+            if module
+                .instructions
+                .iter()
+                .any(|op| matches!(op, Ir3Instruction::Call { .. }))
+            {
+                // Use the physical callee windows of the public entry point.
+                core.entry_frame_widths = Some((
+                    crate::baseline_interpreter::EntryModuleIdentity::new(module, None),
+                    CompactTier1Program::verified_frame_widths(module).unwrap(),
+                ));
+            }
             assert!(matches!(
                 core.run_loop_labeled_with_compact_tier1(module, None),
                 Err(super::InterpreterError::BudgetExhausted { .. })
@@ -13572,9 +13516,11 @@ mod tests {
             {
                 return core;
             }
-            assert!(core.instructions_executed < 400);
-            core.config.instruction_budget = core.instructions_executed + 1;
         }
+        panic!(
+            "no warm header at budgets 300..400 for {mode:?}: {:?}",
+            module.instructions
+        );
     }
 
     #[test]
@@ -13653,6 +13599,23 @@ mod tests {
               if(i===155)p.charCodeAt=f;
               s+=t.charCodeAt(i%3);} s;",
                 16204,
+            ),
+            (
+                "const t='ab', p=String.prototype, f=p.charCodeAt;
+                 let s=0,n=0; for(let i=0;i<300;i++){
+                   if(i===155) Object.defineProperty(p,'charCodeAt',{get(){++n;return f;}});
+                   s+=t.charCodeAt(i&1);
+                 } n*100000+s;",
+                14529250,
+            ),
+            (
+                "const t='ab', p=String.prototype; let s=0;
+                 Object.prototype.charCodeAt=function(){ return 12; };
+                 for(let i=0;i<300;i++){
+                   if(i===155) delete p.charCodeAt;
+                   s+=t.charCodeAt(i&1);
+                 } s;",
+                16852,
             ),
         ] {
             assert_fast_matches_tier_r(src, Value::Int(answer), 100_000);
@@ -13798,7 +13761,7 @@ mod tests {
             assert!(
                 fast.execute_hoisted_fast_tarjan_quantum(&module, &program, quantum, &mut None)
             );
-            assert_eq!(fast.ip, header);
+            assert_eq!(fast.ip, header, "warm-up left the loop in {mode:?}: {src}");
             let cache = fast
                 .ic_store
                 .take_or_create(ModuleIcKey::for_module(&module, mode));

@@ -215,8 +215,8 @@ fn bind_read(
     ))
 }
 
-/// A prototype slot can be overwritten without a shape transition. Check
-/// the actual method that would be copied by the ordinary IC hit as well.
+/// A prototype method can be overwritten between batches. Check the
+/// actual method that the scalar IC hit would copy.
 fn stable_string_method(
     core: &InterpreterCore,
     cache: &IpIcSlot,
@@ -241,15 +241,7 @@ fn stable_string_method(
         return false;
     }
     if let Some(id) = method.proto_id {
-        let Some((shape, obj)) = core.heap.value.get_with_shape(id.0 as usize) else {
-            return false;
-        };
-        if shape == SHAPE_ID_UNVERIFIED || shape != method.proto_shape_id {
-            return false;
-        }
-        if let Some(slot) = method.proto_slot {
-            return obj.properties.get_ordinary_slot(slot) == Some(target);
-        }
+        return core.materialized_string_method(id, key).as_ref() == Some(target);
     }
     method.value == *target
 }

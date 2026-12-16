@@ -661,11 +661,25 @@ impl FullCapsHandler {
             {
                 Some(recorded) => Self::validate_host_io_outcome(&request, recorded),
                 None => {
-                    let live = Self::validate_host_io_outcome(
+                    let mut live = Self::validate_host_io_outcome(
                         &request,
                         provider.perform(&request, &granted),
                     );
                     if let Some(recorder) = self.host_io_recorder.as_deref() {
+                        // Finish recording before any guest conversion or
+                        // cancellation checkpoint. A one-shot transcript can
+                        // own the same immutable bytes the interpreter reads.
+                        if let (
+                            HostIoRequest::FsRead { .. },
+                            Ok(HostIoResponse::FsRead { bytes }),
+                        ) = (&request, &mut live)
+                        {
+                            let shared = Arc::new(std::mem::take(bytes));
+                            if recorder.try_record_shared_read(&request, &shared) {
+                                return Ok(Some(EffectResult::from_shared(shared)));
+                            }
+                            *bytes = Arc::unwrap_or_clone(shared);
+                        }
                         recorder.record(&request, &live);
                     }
                     live
@@ -3896,6 +3910,63 @@ mod tests {
         ] {
             assert_eq!(convert(response).downcast::<u64>().unwrap(), expected);
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn host_io_shared_read_moves_to_the_transcript_after_guest_inspection() {
+        use frankenengine_extension_host::host_io::{InMemoryHostIoTranscript, SandboxedHostIo};
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("input");
+        let original = (0..=255_u8).cycle().take(65_537).collect::<Vec<_>>();
+        std::fs::write(&path, &original).unwrap();
+        let handler = |recorder| {
+            FullCapsHandler::with_host_io_recorded(
+                Arc::new(SandboxedHostIo::with_root(root.path()).unwrap()),
+                recorder,
+            )
+        };
+        let recorder = Arc::new(InMemoryHostIoTranscript::recording_per_execution());
+        let live = handler(recorder.clone());
+        let read = create_fs_effect(FsOperation::Read, "input".into(), Vec::new(), None);
+        recorder.begin_execution().unwrap();
+        let result = live.handle(read.as_ref()).unwrap().unwrap();
+        let bytes = result.downcast_ref::<Vec<u8>>().unwrap();
+        assert_eq!(bytes, &original);
+        let address = bytes.as_ptr();
+        drop(result);
+        let mut detached = live
+            .handle(read.as_ref())
+            .unwrap()
+            .unwrap()
+            .downcast::<Vec<u8>>()
+            .unwrap();
+        detached.fill(8);
+        std::fs::write(&path, b"changed").unwrap();
+        let missing = create_fs_effect(FsOperation::Read, "missing".into(), Vec::new(), None);
+        assert!(live.handle(missing.as_ref()).is_err());
+        let entries = recorder.finish_execution().unwrap();
+        let [first, second, refused] = entries.as_slice() else {
+            panic!("expected exactly two reads and one failure");
+        };
+        assert_eq!(first, second);
+        assert!(matches!(
+            first,
+            (HostIoRequest::FsRead { path }, Ok(HostIoResponse::FsRead { bytes }))
+                if path == "input" && bytes == &original && bytes.as_ptr() == address
+        ));
+        assert!(matches!(refused, (HostIoRequest::FsRead { path }, Err(_)) if path == "missing"));
+        let replay = Arc::new(InMemoryHostIoTranscript::replaying(entries.clone()));
+        replay.begin_execution().unwrap();
+        let replay_handler = handler(replay.clone());
+        for _ in 0..2 {
+            let replayed = replay_handler.handle(read.as_ref()).unwrap().unwrap();
+            assert_eq!(replayed.downcast_ref::<Vec<u8>>(), Some(&original));
+        }
+        assert!(replay_handler.handle(missing.as_ref()).is_err());
+        assert_eq!(replay.finish_execution().unwrap(), entries);
+        assert_eq!(std::fs::read(path).unwrap(), b"changed");
     }
 
     #[test]

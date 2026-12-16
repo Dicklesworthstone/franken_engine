@@ -224,8 +224,8 @@ pub trait Handler: fmt::Debug + Send + Sync {
 /// Result of handling an effect.
 #[derive(Debug)]
 pub struct EffectResult {
-    /// The result value (type-erased).
-    pub value: Box<dyn Any + Send + Sync>,
+    /// Immutable while an observer is retaining the same result.
+    pub value: Arc<dyn Any + Send + Sync>,
     /// Type identifier for the result.
     pub type_id: TypeId,
     /// Optional telemetry data.
@@ -235,9 +235,15 @@ pub struct EffectResult {
 impl EffectResult {
     /// Create a new effect result.
     pub fn new<T: fmt::Debug + Clone + Send + Sync + 'static>(value: T) -> Self {
+        Self::from_shared(Arc::new(value))
+    }
+
+    pub(crate) fn from_shared<T: fmt::Debug + Clone + Send + Sync + 'static>(
+        value: Arc<T>,
+    ) -> Self {
         Self {
             type_id: TypeId::of::<T>(),
-            value: Box::new(value),
+            value,
             telemetry: None,
         }
     }
@@ -248,17 +254,25 @@ impl EffectResult {
         telemetry: EffectTelemetry,
     ) -> Self {
         Self {
-            type_id: TypeId::of::<T>(),
-            value: Box::new(value),
             telemetry: Some(telemetry),
+            ..Self::new(value)
         }
     }
 
-    /// Downcast the result to a specific type.
+    /// Inspect a result without detaching it from the recorder.
+    pub fn downcast_ref<T: 'static>(&self) -> Option<&T> {
+        if self.type_id != TypeId::of::<T>() {
+            return None;
+        }
+        self.value.downcast_ref()
+    }
+
+    /// Move out unique values. An owned consumer may mutate its result,
+    /// so detach it if a transcript still holds the original.
     pub fn downcast<T: fmt::Debug + Clone + Send + Sync + 'static>(self) -> Result<T, EffectError> {
         if self.type_id == TypeId::of::<T>() {
             match self.value.downcast::<T>() {
-                Ok(value) => Ok(*value),
+                Ok(value) => Ok(Arc::unwrap_or_clone(value)),
                 Err(_) => Err(EffectError::TypeMismatch {
                     expected: std::any::type_name::<T>().to_string(),
                     got: "unknown".to_string(),
@@ -2447,6 +2461,31 @@ mod tests {
             },
         };
         assert_eq!(Effect::effect_name(&export_effect), "module:export");
+    }
+
+    #[test]
+    fn shared_effect_results_detach_on_owned_access_only() {
+        let held = Arc::new(vec![0_u8, 255, 1]);
+        let result = EffectResult::from_shared(Arc::clone(&held));
+        assert!(result.downcast_ref::<String>().is_none());
+        let borrowed = result.downcast_ref::<Vec<u8>>().unwrap();
+        assert_eq!(borrowed.as_ptr(), held.as_ptr());
+        let mut owned = result.downcast::<Vec<u8>>().unwrap();
+        owned.fill(2);
+        assert_eq!(owned, [2, 2, 2]);
+        assert_eq!(held.as_slice(), [0, 255, 1]);
+
+        let address = held.as_ptr();
+        let unique = EffectResult::from_shared(held);
+        assert_eq!(unique.downcast::<Vec<u8>>().unwrap().as_ptr(), address);
+        let mut mislabeled = EffectResult::new(1_u32);
+        mislabeled.type_id = TypeId::of::<u64>();
+        assert!(mislabeled.downcast_ref::<u32>().is_none());
+        assert!(mislabeled.downcast_ref::<u64>().is_none());
+        assert!(matches!(
+            mislabeled.downcast::<u64>(),
+            Err(EffectError::TypeMismatch { .. })
+        ));
     }
 
     #[test]

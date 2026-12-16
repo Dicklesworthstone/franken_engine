@@ -14,6 +14,7 @@ use std::net::Shutdown;
 #[cfg(unix)]
 use std::os::fd::OwnedFd;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 #[path = "host_io_budget.rs"]
@@ -3556,6 +3557,13 @@ pub trait HostIoRecorder: core::fmt::Debug + Send + Sync {
     /// In record mode, append a completed host I/O request and outcome.
     fn record(&self, request: &HostIoRequest, outcome: &HostIoOutcome);
 
+    /// Return true only if this successful filesystem read was recorded here.
+    /// A recorder that needs an ordinary outcome declines without observing it,
+    /// and the caller then invokes `record` exactly once.
+    fn try_record_shared_read(&self, _request: &HostIoRequest, _bytes: &Arc<Vec<u8>>) -> bool {
+        false
+    }
+
     /// Finish the current execution and return exactly the transcript belonging
     /// to that execution.
     ///
@@ -3584,8 +3592,35 @@ pub trait HostIoRecorder: core::fmt::Debug + Send + Sync {
 pub struct InMemoryHostIoTranscript {
     mode: HostIoReplayMode,
     take_on_finish: bool,
-    entries: std::sync::Mutex<Vec<(HostIoRequest, HostIoOutcome)>>,
+    entries: std::sync::Mutex<Vec<(HostIoRequest, RecordedOutcome)>>,
     execution_state: std::sync::Mutex<HostIoExecutionState>,
+}
+
+// Shared storage is private to the live recording. Snapshots and replay
+// always use the original owned wire type, even during a read.
+#[derive(Debug, Clone)]
+enum RecordedOutcome {
+    Owned(HostIoOutcome),
+    Read(Arc<Vec<u8>>),
+}
+
+impl RecordedOutcome {
+    fn into_outcome(self) -> HostIoOutcome {
+        match self {
+            Self::Owned(outcome) => outcome,
+            Self::Read(bytes) => Ok(HostIoResponse::FsRead {
+                bytes: Arc::unwrap_or_clone(bytes),
+            }),
+        }
+    }
+}
+
+fn owned_transcript(
+    entries: impl Iterator<Item = (HostIoRequest, RecordedOutcome)>,
+) -> Vec<(HostIoRequest, HostIoOutcome)> {
+    entries
+        .map(|(request, outcome)| (request, outcome.into_outcome()))
+        .collect()
 }
 
 #[derive(Debug, Default)]
@@ -3635,7 +3670,12 @@ impl InMemoryHostIoTranscript {
         Self {
             mode: HostIoReplayMode::Replay,
             take_on_finish: false,
-            entries: std::sync::Mutex::new(entries),
+            entries: std::sync::Mutex::new(
+                entries
+                    .into_iter()
+                    .map(|(request, outcome)| (request, RecordedOutcome::Owned(outcome)))
+                    .collect(),
+            ),
             execution_state: std::sync::Mutex::new(HostIoExecutionState::default()),
         }
     }
@@ -3645,12 +3685,17 @@ impl InMemoryHostIoTranscript {
         self.mode
     }
 
-    #[must_use]
-    pub fn entries(&self) -> Vec<(HostIoRequest, HostIoOutcome)> {
+    fn append(&self, request: &HostIoRequest, outcome: RecordedOutcome) {
         self.entries
             .lock()
             .expect("host I/O transcript mutex")
-            .clone()
+            .push((request.clone(), outcome));
+    }
+
+    #[must_use]
+    pub fn entries(&self) -> Vec<(HostIoRequest, HostIoOutcome)> {
+        let entries = self.entries.lock().expect("host I/O transcript mutex");
+        owned_transcript(entries.iter().cloned())
     }
 
     #[must_use]
@@ -3747,7 +3792,7 @@ impl HostIoRecorder for InMemoryHostIoTranscript {
         match entries.get(idx) {
             Some((recorded_request, outcome)) if recorded_request == request => {
                 *state = HostIoExecutionState::Replaying { cursor: idx + 1 };
-                Some(outcome.clone())
+                Some(outcome.clone().into_outcome())
             }
             Some((recorded_request, _)) => {
                 let error = HostIoError::SandboxViolation {
@@ -3775,10 +3820,15 @@ impl HostIoRecorder for InMemoryHostIoTranscript {
             return;
         }
 
-        self.entries
-            .lock()
-            .expect("host I/O transcript mutex")
-            .push((request.clone(), outcome.clone()));
+        self.append(request, RecordedOutcome::Owned(outcome.clone()));
+    }
+
+    fn try_record_shared_read(&self, request: &HostIoRequest, bytes: &Arc<Vec<u8>>) -> bool {
+        if !self.take_on_finish || !matches!(request, HostIoRequest::FsRead { .. }) {
+            return false;
+        }
+        self.append(request, RecordedOutcome::Read(Arc::clone(bytes)));
+        true
     }
 
     fn finish_execution(&self) -> Result<Vec<(HostIoRequest, HostIoOutcome)>, HostIoError> {
@@ -3793,19 +3843,20 @@ impl HostIoRecorder for InMemoryHostIoTranscript {
                     reason: "host I/O recording boundary exceeds transcript length".to_string(),
                 })?;
                 let current = if self.take_on_finish {
-                    if *start == 0 {
+                    let attempts = if *start == 0 {
                         std::mem::take(&mut *entries)
                     } else {
                         entries.split_off(*start)
-                    }
+                    };
+                    owned_transcript(attempts.into_iter())
                 } else {
-                    current.to_vec()
+                    owned_transcript(current.iter().cloned())
                 };
                 *state = HostIoExecutionState::Idle;
                 Ok(current)
             }
             HostIoExecutionState::Replaying { cursor } if *cursor == entries.len() => {
-                let current = entries.clone();
+                let current = owned_transcript(entries.iter().cloned());
                 *state = HostIoExecutionState::Finalized;
                 Ok(current)
             }

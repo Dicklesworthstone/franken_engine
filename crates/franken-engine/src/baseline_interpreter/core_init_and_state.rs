@@ -4204,10 +4204,13 @@ impl InterpreterCore {
                 // resolved and validated up front (`fs_read_encoding`) so it only
                 // steers the value here; it is inert to the host effect itself
                 // (the typed effect consumes only the path for reads).
-                let value = match result.downcast::<Vec<u8>>() {
-                    Ok(bytes) => self.decode_fs_read_result(&bytes, fs_read_encoding.as_deref())?,
-                    Err(_) => Value::Undefined,
+                let value = match result.downcast_ref::<Vec<u8>>() {
+                    Some(bytes) => {
+                        self.decode_fs_read_result(bytes, fs_read_encoding.as_deref())?
+                    }
+                    None => Value::Undefined,
                 };
+                drop(result);
                 if let Value::Object(object_id) = &value {
                     self.join_binary_storage_label(*object_id, &filesystem_result_label)?;
                 }

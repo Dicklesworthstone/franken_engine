@@ -530,7 +530,8 @@ fn recording_per_execution_transfers_only_the_active_suffix_with_its_payloads() 
         assert!(recorder.begin_execution().is_err());
         let original = {
             let entries = recorder.entries.lock().unwrap();
-            let (_, Ok(HostIoResponse::FsRead { bytes })) = &entries[usize::from(has_prefix)]
+            let (_, RecordedOutcome::Owned(Ok(HostIoResponse::FsRead { bytes }))) =
+                &entries[usize::from(has_prefix)]
             else {
                 panic!("expected recorded file bytes");
             };
@@ -552,6 +553,62 @@ fn recording_per_execution_transfers_only_the_active_suffix_with_its_payloads() 
             assert!(recorder.is_empty());
         }
     }
+}
+
+#[test]
+fn shared_read_snapshots_and_finalization_preserve_order_and_isolate_live_borrows() {
+    let recorder = InMemoryHostIoTranscript::recording_per_execution();
+    let read = HostIoRequest::FsRead { path: "a".into() };
+    let other = HostIoRequest::EnvRead { name: "OS".into() };
+    let failure = Err(HostIoError::Denied {
+        reason: "refused".into(),
+    });
+    let bytes = Arc::new(vec![0, 0xff, 0x80, 1]);
+    let original = bytes.as_ptr();
+    let mut held = Arc::new(vec![1, 2]);
+    assert!(!recorder.try_record_shared_read(&other, &bytes));
+    assert!(recorder.is_empty());
+    recorder.record(&other, &failure);
+    recorder.begin_execution().unwrap();
+    assert!(recorder.try_record_shared_read(&read, &bytes));
+    recorder.record(&read, &failure);
+    assert!(recorder.try_record_shared_read(&read, &held));
+    assert!(recorder.try_record_shared_read(&read, &Arc::new(Vec::new())));
+    let expected = vec![
+        (
+            read.clone(),
+            Ok(HostIoResponse::FsRead {
+                bytes: vec![0, 0xff, 0x80, 1],
+            }),
+        ),
+        (read.clone(), failure.clone()),
+        (
+            read.clone(),
+            Ok(HostIoResponse::FsRead { bytes: vec![1, 2] }),
+        ),
+        (read.clone(), Ok(HostIoResponse::FsRead { bytes: vec![] })),
+    ];
+    let mut snapshot = recorder.entries();
+    assert_eq!(snapshot[1..], expected);
+    let Ok(HostIoResponse::FsRead { bytes: copy }) = &mut snapshot[1].1 else {
+        panic!("missing read in snapshot");
+    };
+    copy.fill(4);
+    drop(bytes);
+    let finished = recorder.finish_execution().unwrap();
+    Arc::get_mut(&mut held).unwrap().fill(0);
+    assert_eq!(finished, expected);
+    assert!(
+        matches!(&finished[0].1, Ok(HostIoResponse::FsRead { bytes }) if bytes.as_ptr() == original)
+    );
+    assert_eq!(recorder.entries(), vec![(other, failure)]);
+    let replay = InMemoryHostIoTranscript::replaying(finished);
+    replay.begin_execution().unwrap();
+    assert!(!replay.try_record_shared_read(&read, &held));
+    for (request, outcome) in &expected {
+        assert_eq!(replay.replay(request).as_ref(), Some(outcome));
+    }
+    assert_eq!(replay.finish_execution().unwrap(), expected);
 }
 
 #[test]

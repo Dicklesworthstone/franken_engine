@@ -1900,15 +1900,22 @@ pub(super) fn attempt(
             limits,
         );
     }
-    if matches!(scc_end.checked_sub(header), Some(3 | 4))
-        && ops.get(header).is_some_and(|op| op.opcode == Op::LoadName)
+    if matches!(scc_end.checked_sub(header), Some(2..=4))
         && let Some(scc) = ops.get(lo..scc_end)
-        && scc.iter().any(|op| {
-            matches!(
-                op.opcode,
-                Op::CallMethod | Op::SetProperty | Op::SetPropertySloppy
-            )
-        })
+        && (scc
+            .iter()
+            .any(|op| matches!(op.opcode, Op::SetProperty | Op::SetPropertySloppy))
+            || (scc.iter().any(|op| op.opcode == Op::CallMethod)
+                && scc.iter().any(|op| {
+                    op.opcode == Op::GetPropertyStatic
+                        && matches!(
+                            module
+                                .constant_pool
+                                .get(op.payload as usize)
+                                .and_then(|name| name.as_str()),
+                            Some("push" | "pop" | "shift")
+                        )
+                })))
     {
         return array_loop::attempt(
             core,

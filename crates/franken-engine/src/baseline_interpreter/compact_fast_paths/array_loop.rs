@@ -111,8 +111,7 @@ struct Plan {
     code: [FastOp; MAX_STEPS],
     frame: [Cell; WIDTH],
     globals: [usize; WIDTH],
-    global: ObjectId,
-    global_shape: u32,
+    global: Option<(ObjectId, u32)>,
     regs: usize,
     array: ObjectId,
     shape: u32,
@@ -199,24 +198,37 @@ impl Plan {
         let len = ops.len();
         if header == 0
             || len > MAX_STEPS
-            || !matches!(len.checked_sub(header), Some(3 | 4))
+            || !matches!(len.checked_sub(header), Some(2..=4))
             || !core.iterators.is_empty()
             || !core.inline_callback_start_probes.is_empty()
         {
             return None;
         }
-        let global = core.name_resolving_global_object()?;
-        let (global_shape, object) = core.heap.value.get_with_shape(global.0 as usize)?;
-        let meta = core.shape_table.meta(global_shape)?;
-        if global_shape == SHAPE_ID_UNVERIFIED
-            || meta.is_array
-            || meta.is_builtin_prototype
-            || !object.property_labels_exact_empty()
-            || core.object_mutation_labels.contains_key(&global)
+        let bindings = if ops
+            .iter()
+            .any(|op| matches!(op.opcode, Op::LoadName | Op::PutName))
         {
-            return None;
-        }
-        let stamp = core.scope_chain.structural_stamp();
+            let global = core.name_resolving_global_object()?;
+            let (shape, object) = core.heap.value.get_with_shape(global.0 as usize)?;
+            let meta = core.shape_table.meta(shape)?;
+            if shape == SHAPE_ID_UNVERIFIED
+                || meta.is_array
+                || meta.is_builtin_prototype
+                || !object.property_labels_exact_empty()
+                || core.object_mutation_labels.contains_key(&global)
+            {
+                return None;
+            }
+            Some((
+                global,
+                shape,
+                object,
+                meta,
+                core.scope_chain.structural_stamp(),
+            ))
+        } else {
+            None
+        };
         let base = core.register_base;
         let mut regs = 0;
         for op in ops {
@@ -237,10 +249,29 @@ impl Plan {
             return None;
         }
         let registers = core.registers.value.get(base..base + regs)?;
+        // A lexical receiver already lives in a register. Track aliases of
+        // one array by identity. Every operation must still find that array
+        // in its actual operand after the preceding writes and branches.
+        let mut array = if bindings.is_none() {
+            ops[..header].iter().find_map(|op| {
+                let reg = match op.opcode {
+                    Op::Move | Op::GetPropertyStatic => op.lhs,
+                    Op::SetProperty | Op::SetPropertySloppy => op.dst,
+                    _ => return None,
+                };
+                let Value::Object(id) = registers[usize::from(reg)] else {
+                    return None;
+                };
+                core.heap.value.get(id.0 as usize)?.is_array.then_some(id)
+            })
+        } else {
+            None
+        };
         let mut frame = [Cell::Unknown; WIDTH];
         let mut builtin_registers = 0;
         for (i, value) in registers.iter().enumerate() {
             frame[i] = match value {
+                Value::Object(id) if Some(*id) == array => Cell::Array,
                 Value::Int(n) => Cell::Integer(*n),
                 Value::Bool(b) => Cell::Boolean(*b),
                 Value::BuiltinFunction(b) if b.module_specifier.is_empty() => {
@@ -253,7 +284,6 @@ impl Plan {
         let mut code = [FastOp::BASELINE; MAX_STEPS];
         code[..len].copy_from_slice(ops);
         let mut globals = [usize::MAX; WIDTH];
-        let mut array = None;
         let mut end = regs;
         let mut names = 0;
         let mut reads = 0;
@@ -277,6 +307,7 @@ impl Plan {
             }
             match op.opcode {
                 Op::LoadName | Op::PutName => {
+                    let (global, global_shape, object, meta, stamp) = bindings?;
                     let IpIcSlot::GlobalName {
                         global_id,
                         global_shape_id,
@@ -423,8 +454,7 @@ impl Plan {
         let first = code[header];
         let cmp = code[len - 2];
         let jump = code[len - 1];
-        if first.opcode != Op::LoadName
-            || cmp.lhs != first.dst
+        if (len - header > 2 && (first.opcode != Op::LoadName || cmp.lhs != first.dst))
             || jump.lhs != cmp.dst
             || !matches!(cmp.opcode, Op::Lt | Op::Lte | Op::Gt | Op::Gte)
             || !matches!(jump.opcode, Op::JumpIf | Op::JumpIfNot)
@@ -438,8 +468,7 @@ impl Plan {
             code,
             frame,
             globals,
-            global,
-            global_shape,
+            global: bindings.map(|(global, shape, ..)| (global, shape)),
             regs,
             array,
             shape,
@@ -471,7 +500,9 @@ impl Plan {
         if test != (jump.opcode == Op::JumpIf) {
             return Some(false);
         }
-        self.frame[usize::from(first.dst)] = lhs;
+        if first.opcode == Op::LoadName {
+            self.frame[usize::from(first.dst)] = lhs;
+        }
         if let Some(load) = reload {
             self.frame[usize::from(load.dst)] = rhs;
         }
@@ -748,9 +779,12 @@ pub(super) fn attempt(
             core.registers.value[base + i] = value;
             dirty_end = base + i + 1;
         } else {
+            let (global, shape) = plan
+                .global
+                .expect("synthetic slots require a global binding");
             let ok = core.heap.value.overwrite_plain_ordinary_slot_with_shape(
-                plan.global.0 as usize,
-                plan.global_shape,
+                global.0 as usize,
+                shape,
                 plan.globals[i],
                 &value,
             );
@@ -765,7 +799,9 @@ pub(super) fn attempt(
         + 5 * count(plan.stores & path & !appends)
         + 7 * count(appends);
     let mut written_oids = [plan.array; MAX_PROP_SLOTS];
-    written_oids[1] = plan.global;
+    if let Some((id, _)) = plan.global {
+        written_oids[1] = id;
+    }
     #[cfg(test)]
     ARRAY_BATCH_TRIPS.with(|total| total.set(total.get() + iterations));
     AttemptOutcome::Ran(Batch {

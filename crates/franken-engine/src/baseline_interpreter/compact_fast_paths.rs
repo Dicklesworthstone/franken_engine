@@ -5184,7 +5184,11 @@ impl InterpreterCore {
             },
             special_closures: special_closure_meta_mask,
         };
-        let mut shape_loop_ineligible = false;
+        // The first push can turn an empty array into PackedSmi and a
+        // bounded queue can settle into a steady path later in the same
+        // quantum. Retry misses at geometrically spaced backedges.
+        let mut shape_retry_at = initial_iters_left;
+        let mut shape_retry_delay = 4;
         loop {
             if !fast_frames.is_empty() {
                 if exec_ticks >= callee_effective_stop {
@@ -5261,7 +5265,7 @@ impl InterpreterCore {
                 }
                 if !linear
                     && ip == header_ip
-                    && !shape_loop_ineligible
+                    && iters_left <= shape_retry_at
                     && (scc_contiguous_len >= 3
                         || (scc_contiguous_len == 0
                             && fast_ops
@@ -5374,7 +5378,8 @@ impl InterpreterCore {
                         }
                         shape_loop::AttemptOutcome::Defer => {}
                         shape_loop::AttemptOutcome::Ineligible => {
-                            shape_loop_ineligible = true;
+                            shape_retry_at = iters_left.saturating_sub(shape_retry_delay);
+                            shape_retry_delay = shape_retry_delay.saturating_mul(2);
                         }
                     }
                 }
@@ -19127,6 +19132,18 @@ mod tests {
     #[test]
     fn fast_tarjan_global_array_batches_execute_in_all_witness_modes() {
         assert_batched_state_in_all_modes(PACKED_EDIT_CASES, &super::shape_loop::ARRAY_BATCH_TRIPS);
+    }
+
+    #[test]
+    fn fast_tarjan_local_array_batches_preserve_module_aliases_and_limits() {
+        assert_batched_state_with_goal(
+            PACKED_EDIT_CASES,
+            &super::shape_loop::ARRAY_BATCH_TRIPS,
+            ParseGoal::Module,
+        );
+        for &(src, answer) in PACKED_EDIT_CASES {
+            assert_budgets_with_goal(src, answer, ParseGoal::Module);
+        }
     }
 
     fn assert_batched_state_in_all_modes(

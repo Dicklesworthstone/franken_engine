@@ -22,6 +22,87 @@ fn assert_scratch(core: &InterpreterCore, expected: u64) {
 }
 
 #[test]
+fn exact_json_tokens_preserve_raw_runs_and_surrogate_boundaries() {
+    let check = |token: &[u16], expected: &[u16]| {
+        let mut input = vec![0x5B];
+        input.extend_from_slice(token);
+        input.push(0x5D);
+        let mut pos = 1;
+        let text = InterpreterCore::json_parse_string(&input, &mut pos).unwrap();
+        assert_eq!(text.code_units_vec(), expected);
+        assert_eq!(pos, input.len() - 1);
+    };
+    for len in [0, 1, 63, 64, 65, 1024] {
+        let plain = "q".repeat(len);
+        let token = format!("\"{plain}\"");
+        check(&token.encode_utf16().collect::<Vec<_>>(), &vec![0x71; len]);
+        let token = format!("\"{plain}\\t\\\"雪\\\\{plain}\\uD800!\"");
+        let mut expected = format!("{plain}\t\"雪\\{plain}")
+            .encode_utf16()
+            .collect::<Vec<_>>();
+        expected.extend([0xD800, 0x21]);
+        check(&token.encode_utf16().collect::<Vec<_>>(), &expected);
+    }
+    // A non-ASCII unit whose low byte looks like a quote is ordinary data.
+    check(&[0x22, 0x122, 0xDFFF, 0x22], &[0x122, 0xDFFF]);
+    let mut split = vec![0x22, 0xD83D];
+    split.extend(r#"\uDE80""#.encode_utf16());
+    check(&split, &[0xD83D, 0xDE80]);
+    for (token, at) in [
+        (r#""a\z""#, 4),
+        (r#""\u12z4""#, 3),
+        ("\"x\n\"", 3),
+        ("\"x\\", 3),
+    ] {
+        let mut pos = 0;
+        let units: Vec<_> = token.encode_utf16().collect();
+        assert!(InterpreterCore::json_parse_string(&units, &mut pos).is_none());
+        assert_eq!(pos, at, "{token:?}");
+    }
+}
+
+#[test]
+fn exact_json_numbers_preserve_rounding_negative_zero_and_consumed_units() {
+    let parse = |token: &str| {
+        let input: Vec<_> = format!("[{token}]").encode_utf16().collect();
+        let mut pos = 1;
+        let number = InterpreterCore::json_parse_number(&input, &mut pos).unwrap();
+        assert_eq!(pos, input.len() - 1, "{token}");
+        number
+    };
+    assert_eq!(parse("0"), Value::Int(0));
+    assert_eq!(
+        parse("-9007199254740991"),
+        Value::Int(-9_007_199_254_740_991)
+    );
+    for (token, expected) in [
+        ("-0", -0.0_f64),
+        ("-1e-500", -0.0),
+        ("9007199254740993", 9_007_199_254_740_992.0),
+        ("1e+309", f64::INFINITY),
+        ("3.125e-1", 0.3125),
+    ] {
+        let Value::Float(number) = parse(token) else {
+            panic!("expected floating point representation for {token}");
+        };
+        assert_eq!(number.inner().to_bits(), expected.to_bits(), "{token}");
+    }
+    for length in [63, 64, 65, 512] {
+        let token = format!("1e+{}2", "0".repeat(length - 4));
+        let Value::Float(number) = parse(&token) else {
+            panic!("exponent lost at {length}");
+        };
+        assert_eq!(number.inner().to_bits(), 100.0_f64.to_bits());
+    }
+    for (token, at) in [("01", 1), ("-", 1), ("1.", 2), ("2e+", 3)] {
+        let mut pos = 0;
+        let units: Vec<_> = token.encode_utf16().collect();
+        assert!(InterpreterCore::json_parse_number(&units, &mut pos).is_none());
+        assert_eq!(pos, at, "{token}");
+    }
+}
+
+#[test]
 fn short_documents_keep_their_existing_structural_work_counts() {
     for (text, expected_work) in [
         ("0", 1),

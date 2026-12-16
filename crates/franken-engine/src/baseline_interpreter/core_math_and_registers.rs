@@ -15691,6 +15691,21 @@ impl InterpreterCore {
         }
     }
 
+    // Most numeric tokens and member names still fit in ASCII even when
+    // another field requires the exact UTF-16 parser. Never narrow a high
+    // byte or project an unpaired surrogate into a replacement character.
+    #[inline]
+    fn json_ascii_token<'a>(units: &[u16], scratch: &'a mut [u8]) -> Option<&'a str> {
+        let bytes = scratch.get_mut(..units.len())?;
+        if units.iter().any(|&u| u > 0x7f) {
+            return None;
+        }
+        for (byte, &unit) in bytes.iter_mut().zip(units) {
+            *byte = unit as u8;
+        }
+        std::str::from_utf8(bytes).ok()
+    }
+
     /// Parse a JSON string token directly over exact UTF-16 code units. Both
     /// raw units and `\uXXXX` escapes remain exact: paired surrogates heal into
     /// one scalar, while a lone surrogate remains representable in [`JsString`].
@@ -15699,12 +15714,25 @@ impl InterpreterCore {
             return None;
         }
         *pos += 1;
+        let mut start = *pos;
         let mut parsed = Vec::new();
         while let Some(&unit) = units.get(*pos) {
             *pos += 1;
             match unit {
-                0x22 => return Some(JsString::from_code_units(&parsed)),
+                0x22 => {
+                    let tail = &units[start..*pos - 1];
+                    if parsed.is_empty() {
+                        if let Some(text) = Self::json_ascii_token(tail, &mut [0; 64]) {
+                            return Some(JsString::from(text));
+                        }
+                        return Some(JsString::from_code_units(tail));
+                    }
+                    parsed.extend_from_slice(tail);
+                    return Some(JsString::from_code_units(&parsed));
+                }
                 0x5C => {
+                    // Copy raw runs only once an escape needs decoding.
+                    parsed.extend_from_slice(&units[start..*pos - 1]);
                     let &escaped = units.get(*pos)?;
                     *pos += 1;
                     match escaped {
@@ -15735,9 +15763,10 @@ impl InterpreterCore {
                         }
                         _ => return None,
                     }
+                    start = *pos;
                 }
                 0x00..=0x1F => return None,
-                _ => parsed.push(unit),
+                _ => {}
             }
         }
         None
@@ -15790,13 +15819,21 @@ impl InterpreterCore {
                 return None;
             }
         }
-        let token = String::from_utf16(&units[start..*pos]).ok()?;
+        let units = &units[start..*pos];
+        let mut scratch = [0; 64];
+        let long;
+        let token = if let Some(text) = Self::json_ascii_token(units, &mut scratch) {
+            text
+        } else {
+            long = String::from_utf16(units).ok()?;
+            long.as_str()
+        };
         if token == "-0" {
             return Some(Value::Float(Float64::new(-0.0)));
         }
         if !is_float
             && let Ok(value) = token.parse::<i64>()
-            && (-9_007_199_254_740_991..=9_007_199_254_740_991).contains(&value)
+            && (MIN_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(&value)
         {
             return Some(Value::Int(value));
         }

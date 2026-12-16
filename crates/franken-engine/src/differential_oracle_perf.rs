@@ -2129,11 +2129,11 @@ fn run_tier_control_case(
                     "pair {phase:?}/{index} outcomes differ after removing Tier-I counters"
                 ));
             }
-            let (production_observation, production_observation_complete) =
+            let (production_sha256, production_observation_complete) =
                 tier_control_observation_sha256(&production_outcome);
-            let (control_observation, control_observation_complete) =
+            let (control_sha256, control_observation_complete) =
                 tier_control_observation_sha256(&control_outcome);
-            if production_observation != control_observation {
+            if production_sha256 != control_sha256 {
                 equivalent = false;
                 equivalence_details
                     .push(format!("pair {phase:?}/{index} observation digests differ"));
@@ -2183,7 +2183,7 @@ fn run_tier_control_case(
                 TierControlObservationRecord {
                     phase,
                     duration_ns: production_ns,
-                    observation_sha256: production_observation,
+                    observation_sha256: production_sha256,
                     execution_artifact_sha256: production_artifact_sha256,
                     observation_complete: production_observation_complete,
                     counters: production_counters,
@@ -2196,7 +2196,7 @@ fn run_tier_control_case(
                 TierControlObservationRecord {
                     phase,
                     duration_ns: control_ns,
-                    observation_sha256: control_observation,
+                    observation_sha256: control_sha256,
                     execution_artifact_sha256: control_artifact_sha256,
                     observation_complete: control_observation_complete,
                     counters: control_counters,

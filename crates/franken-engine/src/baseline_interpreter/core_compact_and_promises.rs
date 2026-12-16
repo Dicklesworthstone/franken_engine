@@ -3877,7 +3877,9 @@ impl InterpreterCore {
             "string_ends_with_impl" => Self::string_ends_with_impl,
             "string_index_of_impl" => Self::string_index_of_impl,
             "string_last_index_of_impl" => Self::string_last_index_of_impl,
-            "string_slice_impl" => Self::string_slice_impl,
+            "string_slice_impl" => {
+                |core, module, text, args| core.string_slice_impl(Some(module), text, args)
+            }
             "string_substring_impl" => Self::string_substring_impl,
             "string_replace_impl" => |core, _, value, args| core.string_replace_impl(value, args),
             "string_match_impl" => Self::string_match_impl,

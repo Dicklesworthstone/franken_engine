@@ -11437,15 +11437,16 @@ pub(super) fn summarize_function_body_uncached(
     let mut fixed_point = None;
     let mut summary_param_mutation_label = Label::Public;
     let mut depth_tracker = (0usize, false);
+    let names = CaptureNames::new(child_captured_locals, free_vars, free_var_ids);
+    let capture_names =
+        (!child_captured_locals.is_empty() || !free_vars.is_empty()).then_some(&names);
     for _ in 0..MAX_FUNCTION_SUMMARY_PASSES {
         let mut param_mutation = Label::Public;
         let mut env = FlowSimEnv {
             scope_index: 0,
             capture_map: None,
             propagate_heap_mutations: true,
-            self_free_vars: free_vars,
-            self_free_var_ids: free_var_ids,
-            child_captured_locals,
+            capture_names,
             cell_labels: &mut cell_labels,
             alias_graph: &mut alias_graph,
             opaque_external_cells: &mut opaque_external_cells,
@@ -11484,9 +11485,7 @@ pub(super) fn summarize_function_body_uncached(
             scope_index: 0,
             capture_map: None,
             propagate_heap_mutations: true,
-            self_free_vars: free_vars,
-            self_free_var_ids: free_var_ids,
-            child_captured_locals,
+            capture_names,
             cell_labels: &mut cell_labels,
             alias_graph: &mut alias_graph,
             opaque_external_cells: &mut opaque_external_cells,
@@ -12229,7 +12228,66 @@ fn flow_value_all_cells(value: &FlowValue) -> BTreeSet<CanonicalCell> {
     cells
 }
 
-struct FlowSimEnv<'a> {
+/// A local binding shadows a free variable of the same name. Two bindings
+/// at the winning depth are ambiguous even if their IDs happen to agree.
+/// Index the borrowed names once for wide scopes, only if a child actually
+/// needs them. Never cache the current label of a resolved cell.
+struct CaptureNames<'a> {
+    locals: &'a [(String, BindingId)],
+    free: &'a [String],
+    free_ids: &'a [BindingId],
+    index: std::cell::OnceCell<Vec<(&'a str, bool, BindingId)>>,
+}
+
+impl<'a> CaptureNames<'a> {
+    fn new(
+        locals: &'a [(String, BindingId)],
+        free: &'a [String],
+        free_ids: &'a [BindingId],
+    ) -> Self {
+        Self {
+            locals,
+            free,
+            free_ids,
+            index: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn entries(&self) -> impl Iterator<Item = (&'a str, bool, BindingId)> {
+        self.locals
+            .iter()
+            .map(|(name, id)| (name.as_str(), false, *id))
+            .chain(
+                self.free
+                    .iter()
+                    .zip(self.free_ids)
+                    .map(|(name, id)| (name.as_str(), true, *id)),
+            )
+    }
+
+    fn lookup(&self, name: &str) -> Option<BindingId> {
+        let (first, next) = if self.locals.len() + self.free.len().min(self.free_ids.len()) <= 16 {
+            let mut matching = self.entries().filter(|entry| entry.0 == name);
+            (matching.next()?, matching.next())
+        } else {
+            let index = self.index.get_or_init(|| {
+                let mut entries: Vec<_> = self.entries().collect();
+                entries.sort_unstable_by_key(|&(key, outer, _)| (key, outer));
+                entries
+            });
+            let pos = index.partition_point(|entry| entry.0 < name);
+            let first = *index.get(pos).filter(|entry| entry.0 == name)?;
+            (
+                first,
+                index.get(pos + 1).copied().filter(|entry| entry.0 == name),
+            )
+        };
+        next.is_none_or(|entry| entry.1 != first.1)
+            .then_some(first.2)
+    }
+}
+
+struct FlowSimEnv<'a, 'ir> {
     scope_index: usize,
     capture_map: Option<&'a BTreeMap<BindingId, CanonicalCell>>,
     /// When `true` (whole-program fixpoints for modules with nested functions
@@ -12239,9 +12297,7 @@ struct FlowSimEnv<'a> {
     /// functions), heap mutations do not overwrite binding labels so existing
     /// static-vs-runtime IFC checks stay unchanged (bd-cx8gb).
     propagate_heap_mutations: bool,
-    self_free_vars: &'a [String],
-    self_free_var_ids: &'a [BindingId],
-    child_captured_locals: &'a [(String, BindingId)],
+    capture_names: Option<&'a CaptureNames<'ir>>,
     cell_labels: &'a mut BTreeMap<CanonicalCell, Label>,
     alias_graph: &'a mut CellAliasGraph,
     opaque_external_cells: &'a mut BTreeSet<CanonicalCell>,
@@ -12259,7 +12315,7 @@ struct FlowSimEnv<'a> {
     summary_depth_tracker: Option<&'a mut (usize, bool)>,
 }
 
-impl<'a> FlowSimEnv<'a> {
+impl FlowSimEnv<'_, '_> {
     fn resolve(&self, binding_id: BindingId) -> CanonicalCell {
         self.capture_map
             .and_then(|map| map.get(&binding_id).copied())
@@ -12363,35 +12419,8 @@ impl<'a> FlowSimEnv<'a> {
     }
 
     fn resolve_child_capture_cell(&self, runtime_name: &str) -> Option<CanonicalCell> {
-        if self.scope_index > 0
-            || !self.child_captured_locals.is_empty()
-            || !self.self_free_vars.is_empty()
-        {
-            let mut local_match = None;
-            for (name, local_id) in self.child_captured_locals {
-                if name == runtime_name {
-                    if local_match.is_some() {
-                        return None;
-                    }
-                    local_match = Some(*local_id);
-                }
-            }
-            if let Some(local_id) = local_match {
-                return Some(self.resolve(local_id));
-            }
-            let mut fv_match = None;
-            for (name, fv_id) in self.self_free_vars.iter().zip(self.self_free_var_ids) {
-                if name == runtime_name {
-                    if fv_match.is_some() {
-                        return None;
-                    }
-                    fv_match = Some(*fv_id);
-                }
-            }
-            if let Some(fv_id) = fv_match {
-                return Some(self.resolve(fv_id));
-            }
-            return None;
+        if let Some(names) = self.capture_names {
+            return names.lookup(runtime_name).map(|id| self.resolve(id));
         }
         let (origin_id, _) = parse_capture_cell_name(runtime_name)
             .or_else(|| parse_class_expression_self_capture_name(runtime_name))?;
@@ -12426,7 +12455,7 @@ impl<'a> FlowSimEnv<'a> {
 
 fn simulate_ir2_flow_labels_inner<O: FlowOp>(
     ops: &[O],
-    env: &mut FlowSimEnv<'_>,
+    env: &mut FlowSimEnv<'_, '_>,
     catch_region_events: &CatchRegionEvents,
     host_io_exception_provenance: HostIoExceptionProvenance,
     summary_depth: usize,
@@ -16107,9 +16136,7 @@ struct NestedFunctionScope<'a> {
     key: BodySliceKey,
     body_ops: &'a [Ir1Op],
     param_names: &'a [String],
-    free_vars: &'a [String],
-    free_var_ids: &'a [BindingId],
-    child_captured_locals: &'a [(String, BindingId)],
+    names: CaptureNames<'a>,
     capture_map: BTreeMap<BindingId, CanonicalCell>,
     catch_region_events: CatchRegionEvents,
 }
@@ -16127,17 +16154,8 @@ pub(super) struct WholeProgramFlowFixpoint {
     nested_results: BTreeMap<BodySliceKey, ScopeSimulationResult>,
 }
 
-#[derive(Clone, Copy)]
-struct ParentScopeContext<'a, 'b> {
-    scope_index: usize,
-    capture_map: Option<&'b BTreeMap<BindingId, CanonicalCell>>,
-    free_vars: &'a [String],
-    free_var_ids: &'a [BindingId],
-    child_captured_locals: &'a [(String, BindingId)],
-}
-
 fn resolve_nested_capture_map(
-    parent: &ParentScopeContext<'_, '_>,
+    parent: Option<&NestedFunctionScope<'_>>,
     root_defined_bindings: &BTreeSet<BindingId>,
     child_free_vars: &[String],
     child_free_var_ids: &[BindingId],
@@ -16156,7 +16174,15 @@ fn resolve_nested_capture_map(
         if global_object_capture_name(runtime_name).is_some() || runtime_name == "arguments" {
             continue;
         }
-        let resolved = if parent.scope_index == 0 {
+        let resolved = if let Some(parent) = parent {
+            parent.names.lookup(runtime_name).map(|id| {
+                parent
+                    .capture_map
+                    .get(&id)
+                    .copied()
+                    .unwrap_or((parent.scope_index, id))
+            })
+        } else {
             parse_capture_cell_name(runtime_name)
                 .or_else(|| parse_class_expression_self_capture_name(runtime_name))
                 .and_then(|(origin_id, _)| {
@@ -16164,46 +16190,6 @@ fn resolve_nested_capture_map(
                         .contains(&origin_id)
                         .then_some((0usize, origin_id))
                 })
-        } else {
-            let resolve_parent = |bid: BindingId| -> CanonicalCell {
-                parent
-                    .capture_map
-                    .and_then(|m| m.get(&bid).copied())
-                    .unwrap_or((parent.scope_index, bid))
-            };
-            let mut local_match = None;
-            let mut local_ambiguous = false;
-            for (name, local_id) in parent.child_captured_locals {
-                if name == runtime_name {
-                    if local_match.is_some() {
-                        local_ambiguous = true;
-                        break;
-                    }
-                    local_match = Some(*local_id);
-                }
-            }
-            if local_ambiguous {
-                None
-            } else if let Some(local_id) = local_match {
-                Some(resolve_parent(local_id))
-            } else {
-                let mut fv_match = None;
-                let mut fv_ambiguous = false;
-                for (name, &fv_id) in parent.free_vars.iter().zip(parent.free_var_ids) {
-                    if name == runtime_name {
-                        if fv_match.is_some() {
-                            fv_ambiguous = true;
-                            break;
-                        }
-                        fv_match = Some(fv_id);
-                    }
-                }
-                if fv_ambiguous {
-                    None
-                } else {
-                    fv_match.map(resolve_parent)
-                }
-            }
         };
         if let Some(cell) = resolved {
             map.insert(body_id, cell);
@@ -16217,7 +16203,7 @@ fn resolve_nested_capture_map(
 
 fn collect_nested_function_scopes<'a, O: FlowOp>(
     ops: &'a [O],
-    parent: &ParentScopeContext<'a, '_>,
+    parent_index: Option<usize>,
     root_defined_bindings: &BTreeSet<BindingId>,
     scopes: &mut Vec<NestedFunctionScope<'a>>,
 ) -> Result<(), LoweringPipelineError> {
@@ -16251,31 +16237,28 @@ fn collect_nested_function_scopes<'a, O: FlowOp>(
         if body_ops.is_empty() {
             continue;
         }
-        let scope_index = scopes.len() + 1;
-        let capture_map =
-            resolve_nested_capture_map(parent, root_defined_bindings, free_vars, free_var_ids);
+        // The vector grows in lexical traversal order. Borrow its parent
+        // only for resolution, so recursion needs no copies of capture maps.
+        let index = scopes.len();
+        let scope_index = index + 1;
+        let capture_map = resolve_nested_capture_map(
+            parent_index.map(|parent| &scopes[parent]),
+            root_defined_bindings,
+            free_vars,
+            free_var_ids,
+        );
         let catch_region_events = ir2_catch_region_events(body_ops)?;
         let key = (body_ops.as_ptr() as usize, body_ops.len());
-        let child_capture_map_snapshot = capture_map.clone();
         scopes.push(NestedFunctionScope {
             scope_index,
             key,
             body_ops,
             param_names,
-            free_vars,
-            free_var_ids,
-            child_captured_locals,
+            names: CaptureNames::new(child_captured_locals, free_vars, free_var_ids),
             capture_map,
             catch_region_events,
         });
-        let child_parent = ParentScopeContext {
-            scope_index,
-            capture_map: Some(&child_capture_map_snapshot),
-            free_vars,
-            free_var_ids,
-            child_captured_locals,
-        };
-        collect_nested_function_scopes(body_ops, &child_parent, root_defined_bindings, scopes)?;
+        collect_nested_function_scopes(body_ops, Some(index), root_defined_bindings, scopes)?;
     }
     Ok(())
 }
@@ -16300,22 +16283,15 @@ pub(super) fn compute_whole_program_flow_fixpoint(
         })
         .collect::<BTreeSet<_>>();
     let mut scopes = Vec::<NestedFunctionScope<'_>>::new();
-    let root_parent = ParentScopeContext {
-        scope_index: 0,
-        capture_map: None,
-        free_vars: &[],
-        free_var_ids: &[],
-        child_captured_locals: &[],
-    };
-    collect_nested_function_scopes(ops, &root_parent, &root_defined_bindings, &mut scopes)?;
+    collect_nested_function_scopes(ops, None, &root_defined_bindings, &mut scopes)?;
 
     let mut cell_labels = BTreeMap::<CanonicalCell, Label>::new();
     for scope in &scopes {
         for binding_id in own_external_binding_reads(
             scope.body_ops,
             scope.param_names,
-            scope.free_var_ids,
-            scope.child_captured_locals,
+            scope.names.free_ids,
+            scope.names.locals,
         ) {
             if !scope.capture_map.contains_key(&binding_id) {
                 cell_labels.insert(
@@ -16338,7 +16314,7 @@ pub(super) fn compute_whole_program_flow_fixpoint(
         })
         .collect::<BTreeSet<CanonicalCell>>();
     for scope in &scopes {
-        for (runtime_name, &body_id) in scope.free_vars.iter().zip(scope.free_var_ids) {
+        for (runtime_name, &body_id) in scope.names.free.iter().zip(scope.names.free_ids) {
             if global_object_capture_name(runtime_name).is_some() {
                 global_root_cells.insert((scope.scope_index, body_id));
             }
@@ -16373,9 +16349,7 @@ pub(super) fn compute_whole_program_flow_fixpoint(
                 scope_index: 0,
                 capture_map: None,
                 propagate_heap_mutations: true,
-                self_free_vars: &[],
-                self_free_var_ids: &[],
-                child_captured_locals: &[],
+                capture_names: None,
                 cell_labels: &mut cell_labels,
                 alias_graph: &mut alias_graph,
                 opaque_external_cells: &mut opaque_external_cells,
@@ -16405,9 +16379,7 @@ pub(super) fn compute_whole_program_flow_fixpoint(
                 scope_index: scope.scope_index,
                 capture_map: Some(&scope.capture_map),
                 propagate_heap_mutations: true,
-                self_free_vars: scope.free_vars,
-                self_free_var_ids: scope.free_var_ids,
-                child_captured_locals: scope.child_captured_locals,
+                capture_names: Some(&scope.names),
                 cell_labels: &mut cell_labels,
                 alias_graph: &mut alias_graph,
                 opaque_external_cells: &mut opaque_external_cells,
@@ -16451,9 +16423,7 @@ pub(super) fn compute_whole_program_flow_fixpoint(
                 scope_index: 0,
                 capture_map: None,
                 propagate_heap_mutations: true,
-                self_free_vars: &[],
-                self_free_var_ids: &[],
-                child_captured_locals: &[],
+                capture_names: None,
                 cell_labels: &mut cell_labels,
                 alias_graph: &mut alias_graph,
                 opaque_external_cells: &mut opaque_external_cells,
@@ -16486,9 +16456,7 @@ pub(super) fn compute_whole_program_flow_fixpoint(
                 scope_index: scope.scope_index,
                 capture_map: Some(&scope.capture_map),
                 propagate_heap_mutations: true,
-                self_free_vars: scope.free_vars,
-                self_free_var_ids: scope.free_var_ids,
-                child_captured_locals: scope.child_captured_locals,
+                capture_names: Some(&scope.names),
                 cell_labels: &mut cell_labels,
                 alias_graph: &mut alias_graph,
                 opaque_external_cells: &mut opaque_external_cells,
@@ -16726,9 +16694,7 @@ pub(super) fn infer_ir2_flow_annotations_bounded(
             scope_index: 0,
             capture_map: None,
             propagate_heap_mutations: false,
-            self_free_vars: &[],
-            self_free_var_ids: &[],
-            child_captured_locals: &[],
+            capture_names: None,
             cell_labels: &mut cell_labels,
             alias_graph: &mut alias_graph,
             opaque_external_cells: &mut opaque_external_cells,
@@ -16767,9 +16733,7 @@ pub(super) fn infer_ir2_flow_annotations_bounded(
             scope_index: 0,
             capture_map: None,
             propagate_heap_mutations: false,
-            self_free_vars: &[],
-            self_free_var_ids: &[],
-            child_captured_locals: &[],
+            capture_names: None,
             cell_labels: &mut cell_labels,
             alias_graph: &mut alias_graph,
             opaque_external_cells: &mut opaque_external_cells,
@@ -20938,6 +20902,73 @@ mod cell_alias_graph_tests {
     use super::*;
 
     #[test]
+    fn capture_names_match_local_first_resolution_on_both_sides_of_the_index_cutoff() {
+        let free = ["shared", "outer", "dup", "dup", "ambiguous", "unpaired"].map(String::from);
+        let ids = [91, 92, 93, 93, 94];
+        for extra in [0, 7, 8, 41, 2048] {
+            let mut locals = vec![
+                ("local".to_owned(), 3),
+                ("shared".to_owned(), 4),
+                ("ambiguous".to_owned(), 5),
+                ("ambiguous".to_owned(), 6),
+            ];
+            locals.extend((0..extra).rev().map(|n| (format!("λ\0{n}"), 100 + n)));
+            let names = CaptureNames::new(&locals, &free, &ids);
+            assert!(names.index.get().is_none());
+            for name in locals.iter().map(|(name, _)| name).chain(&free) {
+                let mut matches: Vec<_> = locals
+                    .iter()
+                    .filter(|(k, _)| k == name)
+                    .map(|(_, id)| *id)
+                    .collect();
+                if matches.is_empty() {
+                    matches.extend(
+                        free.iter()
+                            .zip(ids)
+                            .filter(|(k, _)| *k == name)
+                            .map(|(_, id)| id),
+                    );
+                }
+                let expected = match matches.as_slice() {
+                    [id] => Some(*id),
+                    _ => None,
+                };
+                assert_eq!(names.lookup(name), expected, "{extra} {name:?}");
+            }
+            assert_eq!(names.lookup("missing"), None);
+            assert_eq!(names.index.get().is_some(), extra >= 8);
+        }
+    }
+
+    #[test]
+    fn capture_names_preserve_transitive_cells_and_exclude_duplicate_and_global_ids() {
+        let locals: Vec<_> = (0..32).map(|i| (format!("v{i}"), i)).collect();
+        let free = ["v4", "outer", "arguments"].map(String::from);
+        let parent = NestedFunctionScope {
+            scope_index: 7,
+            key: (0, 0),
+            body_ops: &[],
+            param_names: &[],
+            names: CaptureNames::new(&locals, &free, &[100, 101, 102]),
+            capture_map: BTreeMap::from([(100, (1, 2)), (101, (2, 8))]),
+            catch_region_events: ir2_catch_region_events::<Ir1Op>(&[]).unwrap(),
+        };
+        let child = ["v4", "outer", "arguments", "v2", "v31", "absent", "v7"].map(String::from);
+        let root = BTreeSet::from([5]);
+        let map = resolve_nested_capture_map(Some(&parent), &root, &child, &[1, 2, 3, 4, 4, 5, 6]);
+        assert_eq!(map, BTreeMap::from([(1, (7, 4)), (2, (2, 8)), (6, (7, 7))]));
+        assert!(resolve_nested_capture_map(Some(&parent), &root, &child, &[1]).is_empty());
+        let names = [
+            capture_cell_name("captured", 5),
+            capture_cell_name("absent", 17),
+        ];
+        assert_eq!(
+            resolve_nested_capture_map(None, &root, &names, &[11, 12]),
+            BTreeMap::from([(11, (0, 5))])
+        );
+    }
+
+    #[test]
     fn cell_alias_graph_joining_initialized_aliases_preserves_the_component_floor() {
         let mut graph = CellAliasGraph::default();
         let root = (0, 0);
@@ -21143,9 +21174,7 @@ mod scalar_flow_graph_tests {
                 scope_index: 0,
                 capture_map: None,
                 propagate_heap_mutations: false,
-                self_free_vars: &[],
-                self_free_var_ids: &[],
-                child_captured_locals: &[],
+                capture_names: None,
                 cell_labels: &mut cell_labels,
                 alias_graph: &mut alias_graph,
                 opaque_external_cells: &mut opaque_external_cells,

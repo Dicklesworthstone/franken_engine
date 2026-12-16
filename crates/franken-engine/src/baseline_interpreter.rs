@@ -9455,11 +9455,74 @@ const CALL_ARGUMENT_SCRATCH_MAX_CAPACITY: usize = 64;
 /// released as a whole (bd-9vouw.57 phase B), so memory follows the live set
 /// rather than the number of allocations.
 const HEAP_CHUNK_SLOTS: usize = 1024;
+const _: () = assert!(HEAP_CHUNK_SLOTS < u16::MAX as usize);
 
 #[derive(Debug, Clone, Default)]
 struct HeapChunk {
-    slots: Vec<Option<Box<HeapSlot>>>,
-    live: usize,
+    /// Append-only logical offsets map to rows in `slots` or RECLAIMED.
+    /// In an unswept chunk the mapping is the identity.
+    positions: Vec<u16>,
+    /// Live values stay in object ID order across every sweep.
+    slots: Vec<HeapSlot>,
+}
+
+impl HeapChunk {
+    const RECLAIMED: u16 = u16::MAX;
+
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            positions: Vec::with_capacity(capacity),
+            slots: Vec::with_capacity(capacity),
+        }
+    }
+
+    /// A dead row is outside the maximum length of the live slice. Both
+    /// ordinary and disjoint borrows use checked slice access below.
+    #[inline(always)]
+    fn position(&self, offset: usize) -> usize {
+        if self.positions.len() == self.slots.len() {
+            offset
+        } else {
+            usize::from(
+                self.positions
+                    .get(offset)
+                    .copied()
+                    .unwrap_or(Self::RECLAIMED),
+            )
+        }
+    }
+
+    #[inline(always)]
+    fn get_mut(&mut self, offset: usize) -> Option<&mut HeapSlot> {
+        let row = self.position(offset);
+        self.slots.get_mut(row)
+    }
+
+    /// Borrow just the slot storage so callers can update the separate
+    /// heap-wide accounting fields while holding a slot.
+    #[inline(always)]
+    fn slot_mut(chunks: &mut [Option<Self>], index: usize) -> Option<&mut HeapSlot> {
+        chunks
+            .get_mut(index / HEAP_CHUNK_SLOTS)?
+            .as_mut()?
+            .get_mut(index % HEAP_CHUNK_SLOTS)
+    }
+
+    #[inline]
+    fn push(&mut self, slot: HeapSlot) {
+        debug_assert!(self.positions.len() < HEAP_CHUNK_SLOTS);
+        self.positions.push(self.slots.len() as u16);
+        self.slots.push(slot);
+    }
+
+    fn pop(&mut self) -> Option<HeapSlot> {
+        let row = self.positions.pop()?;
+        if row == Self::RECLAIMED {
+            return None;
+        }
+        debug_assert_eq!(usize::from(row) + 1, self.slots.len());
+        self.slots.pop()
+    }
 }
 
 /// A live object with the estimate the heap last recorded for it.
@@ -9493,15 +9556,15 @@ impl Clone for HeapSlot {
 }
 
 impl HeapSlot {
-    fn new(object: HeapObject) -> Box<Self> {
+    fn new(object: HeapObject) -> Self {
         let measured_bytes = Cell::new(InterpreterCore::estimate_heap_object_bytes(&object));
-        Box::new(Self {
+        Self {
             object,
             measured_bytes,
             dirty: Cell::new(false),
             dense_moves_plain: Cell::new(None),
             shape_id: Cell::new(shape_ic::SHAPE_ID_UNVERIFIED),
-        })
+        }
     }
 }
 
@@ -9524,8 +9587,7 @@ enum HeapStorageLabels {
 /// allocations roll back by truncating to a previous length, and a missed GC
 /// root shows up as a missing object (`get` returns `None`, indexing panics and
 /// names the id), never as silent aliasing of a newer object. A reclaimed slot
-/// costs one pointer until every object in its chunk is gone; then the chunk is
-/// released.
+/// retains a two-byte index until the entire full chunk can be released.
 ///
 /// The heap also keeps the sum of its objects' memory estimates. Every
 /// mutable borrow of an object marks it dirty, and `estimated_bytes`
@@ -9690,12 +9752,8 @@ impl Heap {
 
     #[inline(always)]
     fn slot(&self, index: usize) -> Option<&HeapSlot> {
-        self.chunks
-            .get(index / HEAP_CHUNK_SLOTS)?
-            .as_ref()?
-            .slots
-            .get(index % HEAP_CHUNK_SLOTS)?
-            .as_deref()
+        let chunk = self.chunks.get(index / HEAP_CHUNK_SLOTS)?.as_ref()?;
+        chunk.slots.get(chunk.position(index % HEAP_CHUNK_SLOTS))
     }
 
     #[inline(always)]
@@ -9711,13 +9769,7 @@ impl Heap {
 
     pub fn get_mut(&mut self, index: usize) -> Option<&mut HeapObject> {
         self.note_storage_borrow(index);
-        let slot = self
-            .chunks
-            .get_mut(index / HEAP_CHUNK_SLOTS)?
-            .as_mut()?
-            .slots
-            .get_mut(index % HEAP_CHUNK_SLOTS)?
-            .as_deref_mut()?;
+        let slot = HeapChunk::slot_mut(&mut self.chunks, index)?;
         if !slot.dirty.replace(true) {
             self.dirty.get_mut().push(index);
         }
@@ -9750,13 +9802,7 @@ impl Heap {
         prop_slot: usize,
         value: &Value,
     ) -> bool {
-        let Some(slot) = self
-            .chunks
-            .get_mut(index / HEAP_CHUNK_SLOTS)
-            .and_then(Option::as_mut)
-            .and_then(|chunk| chunk.slots.get_mut(index % HEAP_CHUNK_SLOTS))
-            .and_then(Option::as_deref_mut)
-        else {
+        let Some(slot) = HeapChunk::slot_mut(&mut self.chunks, index) else {
             return false;
         };
         if slot.object.properties.is_shaped() {
@@ -9785,12 +9831,7 @@ impl Heap {
         prop_slot: usize,
         value: &Value,
     ) -> Option<bool> {
-        let slot = self
-            .chunks
-            .get_mut(index / HEAP_CHUNK_SLOTS)
-            .and_then(Option::as_mut)
-            .and_then(|chunk| chunk.slots.get_mut(index % HEAP_CHUNK_SLOTS))
-            .and_then(Option::as_deref_mut)?;
+        let slot = HeapChunk::slot_mut(&mut self.chunks, index)?;
         if slot.shape_id.get() != expected_shape_id {
             return None;
         }
@@ -9821,13 +9862,7 @@ impl Heap {
         if matches!(value, Value::Symbol(_) | Value::Accessor { .. }) {
             return Err(value);
         }
-        let Some(slot) = self
-            .chunks
-            .get_mut(index / HEAP_CHUNK_SLOTS)
-            .and_then(Option::as_mut)
-            .and_then(|chunk| chunk.slots.get_mut(index % HEAP_CHUNK_SLOTS))
-            .and_then(Option::as_deref_mut)
-        else {
+        let Some(slot) = HeapChunk::slot_mut(&mut self.chunks, index) else {
             return Err(value);
         };
         if slot.object.properties.is_shaped() {
@@ -9892,13 +9927,7 @@ impl Heap {
         value: &Value,
         shape_ok: impl FnOnce(u32) -> bool,
     ) -> DenseIndexOverwrite {
-        let Some(slot) = self
-            .chunks
-            .get_mut(index / HEAP_CHUNK_SLOTS)
-            .and_then(Option::as_mut)
-            .and_then(|chunk| chunk.slots.get_mut(index % HEAP_CHUNK_SLOTS))
-            .and_then(Option::as_deref_mut)
-        else {
+        let Some(slot) = HeapChunk::slot_mut(&mut self.chunks, index) else {
             return DenseIndexOverwrite::Rejected;
         };
         let shape_id = slot.shape_id.get();
@@ -9953,13 +9982,7 @@ impl Heap {
         elem_index: u32,
         value: &Value,
     ) -> bool {
-        let Some(slot) = self
-            .chunks
-            .get_mut(index / HEAP_CHUNK_SLOTS)
-            .and_then(Option::as_mut)
-            .and_then(|chunk| chunk.slots.get_mut(index % HEAP_CHUNK_SLOTS))
-            .and_then(Option::as_deref_mut)
-        else {
+        let Some(slot) = HeapChunk::slot_mut(&mut self.chunks, index) else {
             return false;
         };
         if !slot.object.is_array
@@ -10018,12 +10041,7 @@ impl Heap {
         expected_slot: usize,
         to_shape_id: u32,
     ) -> Option<(u64, u64)> {
-        let slot = self
-            .chunks
-            .get_mut(index / HEAP_CHUNK_SLOTS)
-            .and_then(Option::as_mut)
-            .and_then(|chunk| chunk.slots.get_mut(index % HEAP_CHUNK_SLOTS))
-            .and_then(Option::as_deref_mut)?;
+        let slot = HeapChunk::slot_mut(&mut self.chunks, index)?;
         let before_bytes = slot.object.properties.estimated_bytes();
         let next_shape = if to_shape_id != shape_ic::SHAPE_ID_UNVERIFIED {
             let inserted_slot = slot
@@ -10090,13 +10108,7 @@ impl Heap {
         to_shape_id: u32,
         write: impl FnOnce(&mut ObjectProperties, T) -> Result<usize, T>,
     ) -> Result<u64, T> {
-        let Some(slot) = self
-            .chunks
-            .get_mut(index / HEAP_CHUNK_SLOTS)
-            .and_then(Option::as_mut)
-            .and_then(|chunk| chunk.slots.get_mut(index % HEAP_CHUNK_SLOTS))
-            .and_then(Option::as_deref_mut)
-        else {
+        let Some(slot) = HeapChunk::slot_mut(&mut self.chunks, index) else {
             return Err(value);
         };
         let before = slot.object.properties.estimated_bytes();
@@ -10140,12 +10152,7 @@ impl Heap {
         expected_slot: usize,
         to_shape_id: u32,
     ) -> Option<(u64, u64)> {
-        let slot = self
-            .chunks
-            .get_mut(index / HEAP_CHUNK_SLOTS)
-            .and_then(Option::as_mut)
-            .and_then(|chunk| chunk.slots.get_mut(index % HEAP_CHUNK_SLOTS))
-            .and_then(Option::as_deref_mut)?;
+        let slot = HeapChunk::slot_mut(&mut self.chunks, index)?;
         let before = slot.object.properties.estimated_bytes();
         let next_shape = if to_shape_id != shape_ic::SHAPE_ID_UNVERIFIED {
             let inserted_slot = slot
@@ -10199,13 +10206,7 @@ impl Heap {
         {
             return Err(value);
         }
-        let Some(slot) = self
-            .chunks
-            .get_mut(index / HEAP_CHUNK_SLOTS)
-            .and_then(Option::as_mut)
-            .and_then(|chunk| chunk.slots.get_mut(index % HEAP_CHUNK_SLOTS))
-            .and_then(Option::as_deref_mut)
-        else {
+        let Some(slot) = HeapChunk::slot_mut(&mut self.chunks, index) else {
             return Err(value);
         };
         if !slot.object.is_array
@@ -10290,13 +10291,7 @@ impl Heap {
         {
             return Err(value);
         }
-        let Some(slot) = self
-            .chunks
-            .get_mut(index / HEAP_CHUNK_SLOTS)
-            .and_then(Option::as_mut)
-            .and_then(|chunk| chunk.slots.get_mut(index % HEAP_CHUNK_SLOTS))
-            .and_then(Option::as_deref_mut)
-        else {
+        let Some(slot) = HeapChunk::slot_mut(&mut self.chunks, index) else {
             return Err(value);
         };
         if !slot.object.is_array
@@ -10396,12 +10391,7 @@ impl Heap {
         index: usize,
         last_index: u32,
     ) -> Option<(Value, u64)> {
-        let slot = self
-            .chunks
-            .get_mut(index / HEAP_CHUNK_SLOTS)
-            .and_then(Option::as_mut)
-            .and_then(|chunk| chunk.slots.get_mut(index % HEAP_CHUNK_SLOTS))
-            .and_then(Option::as_deref_mut)?;
+        let slot = HeapChunk::slot_mut(&mut self.chunks, index)?;
         let expected_len = last_index.checked_add(1)?;
         if !slot.object.is_array
             || slot.object.is_frozen
@@ -10479,12 +10469,7 @@ impl Heap {
         len: u32,
     ) -> Option<(Value, u64)> {
         let last_index = len.checked_sub(1)?;
-        let slot = self
-            .chunks
-            .get_mut(index / HEAP_CHUNK_SLOTS)
-            .and_then(Option::as_mut)
-            .and_then(|chunk| chunk.slots.get_mut(index % HEAP_CHUNK_SLOTS))
-            .and_then(Option::as_deref_mut)?;
+        let slot = HeapChunk::slot_mut(&mut self.chunks, index)?;
         if !slot.object.is_array
             || slot.object.is_frozen
             || slot.object.cached_dense_length != Some(len)
@@ -10578,12 +10563,7 @@ impl Heap {
         if elem_index >= dense_elems::DENSE_INDEX_LIMIT {
             return None;
         }
-        let slot = self
-            .chunks
-            .get_mut(index / HEAP_CHUNK_SLOTS)
-            .and_then(Option::as_mut)
-            .and_then(|chunk| chunk.slots.get_mut(index % HEAP_CHUNK_SLOTS))
-            .and_then(Option::as_deref_mut)?;
+        let slot = HeapChunk::slot_mut(&mut self.chunks, index)?;
         if !slot.object.is_array || slot.object.is_frozen {
             return None;
         }
@@ -10629,12 +10609,7 @@ impl Heap {
         dense_length_desc: Option<Arc<dense_elems::ShapeDescriptor>>,
         dense_array_shape_id: u32,
     ) -> Option<u64> {
-        let slot = self
-            .chunks
-            .get_mut(index / HEAP_CHUNK_SLOTS)
-            .and_then(Option::as_mut)
-            .and_then(|chunk| chunk.slots.get_mut(index % HEAP_CHUNK_SLOTS))
-            .and_then(Option::as_deref_mut)?;
+        let slot = HeapChunk::slot_mut(&mut self.chunks, index)?;
         if !slot.object.is_array || slot.object.properties.contains_key("length") {
             return None;
         }
@@ -10677,13 +10652,7 @@ impl Heap {
         shape: &Arc<dense_elems::ShapeDescriptor>,
         tags: &[TaggedVal],
     ) -> Option<u64> {
-        let slot = self
-            .chunks
-            .get_mut(index / HEAP_CHUNK_SLOTS)?
-            .as_mut()?
-            .slots
-            .get_mut(index % HEAP_CHUNK_SLOTS)?
-            .as_deref_mut()?;
+        let slot = HeapChunk::slot_mut(&mut self.chunks, index)?;
         if slot.dirty.get()
             || slot.object.is_array
             || slot.object.is_frozen
@@ -10714,13 +10683,7 @@ impl Heap {
         if key == "__proto__" || matches!(value, Value::Symbol(_) | Value::Accessor { .. }) {
             return Err(value);
         }
-        let Some(slot) = self
-            .chunks
-            .get_mut(index / HEAP_CHUNK_SLOTS)
-            .and_then(Option::as_mut)
-            .and_then(|chunk| chunk.slots.get_mut(index % HEAP_CHUNK_SLOTS))
-            .and_then(Option::as_deref_mut)
-        else {
+        let Some(slot) = HeapChunk::slot_mut(&mut self.chunks, index) else {
             return Err(value);
         };
         if slot.object.is_array || slot.object.is_frozen {
@@ -10858,13 +10821,17 @@ impl Heap {
         if object.has_non_public_storage_label() {
             self.storage_labels = HeapStorageLabels::PossiblyLabeled;
         }
+        self.push_slot(HeapSlot::new(object));
+    }
+
+    #[inline]
+    fn push_slot(&mut self, slot: HeapSlot) {
         if self.len.is_multiple_of(HEAP_CHUNK_SLOTS) {
-            self.chunks.push(Some(HeapChunk {
-                slots: Vec::with_capacity(HEAP_CHUNK_SLOTS),
-                live: 0,
-            }));
+            // Small realms need only part of their first chunk. Sustained
+            // allocation reserves whole chunks to avoid moving live rows.
+            let capacity = if self.len == 0 { 64 } else { HEAP_CHUNK_SLOTS };
+            self.chunks.push(Some(HeapChunk::with_capacity(capacity)));
         }
-        let slot = HeapSlot::new(object);
         let total = self.measured_bytes.get_mut();
         *total = total.saturating_add(slot.measured_bytes.get());
         // Only a full chunk is ever released, so the tail chunk is resident.
@@ -10873,8 +10840,7 @@ impl Heap {
             .last_mut()
             .and_then(Option::as_mut)
             .expect("the allocation tail chunk is resident");
-        chunk.slots.push(Some(slot));
-        chunk.live += 1;
+        chunk.push(slot);
         self.len += 1;
         self.live += 1;
     }
@@ -10902,13 +10868,7 @@ impl Heap {
         shape_id: u32,
         ordinary_cap: usize,
     ) {
-        if self.len.is_multiple_of(HEAP_CHUNK_SLOTS) {
-            self.chunks.push(Some(HeapChunk {
-                slots: Vec::with_capacity(HEAP_CHUNK_SLOTS),
-                live: 0,
-            }));
-        }
-        let slot = Box::new(HeapSlot {
+        let slot = HeapSlot {
             object: HeapObject::new_plain_empty(
                 ordinary_cap,
                 prototype,
@@ -10919,22 +10879,12 @@ impl Heap {
             dirty: Cell::new(false),
             dense_moves_plain: Cell::new(None),
             shape_id: Cell::new(shape_id),
-        });
+        };
         debug_assert_eq!(
             InterpreterCore::estimate_heap_object_bytes(&slot.object),
             MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES
         );
-        let total = self.measured_bytes.get_mut();
-        *total = total.saturating_add(MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES);
-        let chunk = self
-            .chunks
-            .last_mut()
-            .and_then(Option::as_mut)
-            .expect("the allocation tail chunk is resident");
-        chunk.slots.push(Some(slot));
-        chunk.live += 1;
-        self.len += 1;
-        self.live += 1;
+        self.push_slot(slot);
     }
 
     /// Remove the last slot, returning its object if it was live.
@@ -10945,14 +10895,13 @@ impl Heap {
         if chunk.is_none() {
             // Popping from a released chunk: its remaining slots are dead.
             *chunk = Some(HeapChunk {
-                slots: vec![None; HEAP_CHUNK_SLOTS],
-                live: 0,
+                positions: vec![HeapChunk::RECLAIMED; HEAP_CHUNK_SLOTS],
+                slots: Vec::new(),
             });
         }
         let chunk = chunk.as_mut().expect("chunk was just made resident");
-        let slot = chunk.slots.pop().flatten();
+        let slot = chunk.pop();
         if slot.is_some() {
-            chunk.live -= 1;
             self.live -= 1;
         }
         self.len = index;
@@ -10976,7 +10925,7 @@ impl Heap {
             .iter()
             .flatten()
             .flat_map(|chunk| chunk.slots.iter())
-            .filter_map(|slot| slot.as_deref().map(|slot| &slot.object))
+            .map(|slot| &slot.object)
     }
 
     /// Live objects with their slot index.
@@ -10987,11 +10936,13 @@ impl Heap {
             .filter_map(|(chunk_index, chunk)| chunk.as_ref().map(|chunk| (chunk_index, chunk)))
             .flat_map(|(chunk_index, chunk)| {
                 chunk
-                    .slots
+                    .positions
                     .iter()
                     .enumerate()
-                    .filter_map(move |(offset, slot)| {
-                        slot.as_deref()
+                    .filter_map(move |(offset, &row)| {
+                        chunk
+                            .slots
+                            .get(usize::from(row))
                             .map(|slot| (chunk_index * HEAP_CHUNK_SLOTS + offset, &slot.object))
                     })
             })
@@ -11017,27 +10968,48 @@ impl Heap {
                 continue;
             };
             let base = chunk_index * HEAP_CHUNK_SLOTS;
-            for (offset, slot) in chunk.slots.iter_mut().enumerate() {
-                if slot.is_some() && !keep(base + offset) {
-                    let slot = slot.take().expect("slot was checked live");
-                    let cached_bytes = slot.measured_bytes.get();
-                    let exact_bytes = if slot.dirty.get() {
-                        InterpreterCore::estimate_heap_object_bytes(&slot.object)
-                    } else {
-                        debug_assert_eq!(
-                            cached_bytes,
-                            InterpreterCore::estimate_heap_object_bytes(&slot.object)
-                        );
-                        cached_bytes
-                    };
-                    *total = total.saturating_sub(cached_bytes);
-                    reclaimed(&slot.object, exact_bytes);
-                    chunk.live -= 1;
-                    self.live -= 1;
+            // retain visits exactly the old live rows, in ID order. Match
+            // those to their logical offsets while rewriting the same index
+            // in place. Old holes never reach keep or the release callback.
+            let before = chunk.slots.len();
+            let mut ids = chunk
+                .positions
+                .iter_mut()
+                .enumerate()
+                .filter(|(_, row)| **row != HeapChunk::RECLAIMED);
+            let mut next = 0u16;
+            chunk.slots.retain(|slot| {
+                let (offset, row) = ids.next().expect("each live heap row has an ID");
+                if keep(base + offset) {
+                    *row = next;
+                    next += 1;
+                    return true;
                 }
-            }
-            if chunk.live == 0 && chunk.slots.len() == HEAP_CHUNK_SLOTS {
+                *row = HeapChunk::RECLAIMED;
+                let cached_bytes = slot.measured_bytes.get();
+                let exact_bytes = if slot.dirty.get() {
+                    InterpreterCore::estimate_heap_object_bytes(&slot.object)
+                } else {
+                    debug_assert_eq!(
+                        cached_bytes,
+                        InterpreterCore::estimate_heap_object_bytes(&slot.object)
+                    );
+                    cached_bytes
+                };
+                *total = total.saturating_sub(cached_bytes);
+                reclaimed(&slot.object, exact_bytes);
+                false
+            });
+            debug_assert!(ids.next().is_none());
+            let live = chunk.slots.len();
+            self.live -= before - live;
+            if live == 0 && chunk.positions.len() == HEAP_CHUNK_SLOTS {
                 *entry = None;
+            } else if live < before && live * 8 < chunk.slots.capacity() * 7 {
+                // One long-lived object must not pin a whole chunk. Shrink
+                // after losing an eighth of capacity, amortizing successive
+                // small sweeps while bounding storage for sparse chunks.
+                chunk.slots.shrink_to_fit();
             }
         }
     }

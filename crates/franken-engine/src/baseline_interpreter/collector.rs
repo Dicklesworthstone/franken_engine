@@ -5038,13 +5038,170 @@ mod tests {
         assert!(core.async_resumption_contexts.is_empty());
     }
 
-    /// Reclaimed slots cost one pointer, not a whole object.
+    /// Reclaimed slots must fit within the original pointer-sized bound.
     #[test]
     fn reclaimed_slot_is_pointer_sized() {
         assert_eq!(
             std::mem::size_of::<Option<Box<HeapObject>>>(),
             std::mem::size_of::<usize>()
         );
+        let mut heap = Heap::new();
+        for _ in 0..HEAP_CHUNK_SLOTS {
+            heap.push_plain_empty(None, None, false, 1);
+        }
+        heap.sweep(
+            |id| !id.is_multiple_of(3) || id == HEAP_CHUNK_SLOTS - 1,
+            |_, _| {},
+        );
+        let chunk = heap.chunks[0].as_ref().unwrap();
+        assert!(chunk.slots.capacity() * 7 <= chunk.slots.len() * 8);
+        heap.sweep(|id| id == HEAP_CHUNK_SLOTS - 1, |_, _| {});
+        let chunk = heap.chunks[0].as_ref().unwrap();
+        assert_eq!(chunk.positions.len(), HEAP_CHUNK_SLOTS);
+        assert_eq!(std::mem::size_of_val(&chunk.positions[0]), 2);
+        assert!(
+            chunk.positions[..HEAP_CHUNK_SLOTS - 1]
+                .iter()
+                .all(|&row| row == HeapChunk::RECLAIMED)
+        );
+        assert_eq!(chunk.positions[HEAP_CHUNK_SLOTS - 1], 0);
+        assert_eq!(chunk.slots.len(), 1);
+        assert!(
+            chunk.slots.capacity() <= 2,
+            "one survivor pinned a full chunk"
+        );
+    }
+
+    #[test]
+    fn heap_compaction_preserves_sparse_ids_charges_and_snapshot_order() {
+        let mut heap = Heap::new();
+        let mut expected = Vec::new();
+        for id in 0..83 {
+            let mut object = HeapObject::default();
+            object
+                .properties
+                .insert("serial".to_string(), Value::Int(id));
+            expected.push(Some(object.clone()));
+            heap.push(object);
+        }
+        for divisor in [3, 5, 2, 7] {
+            let mut visited = Vec::new();
+            let mut freed = Vec::new();
+            let mut live_ids = Vec::new();
+            let mut dead = Vec::new();
+            for (id, object) in expected.iter_mut().enumerate() {
+                let Some(value) = object else { continue };
+                live_ids.push(id);
+                // Leave both dirty survivors and dirty reclaimed objects
+                // between previously measured, untouched neighbors.
+                if id % 4 != 1 {
+                    let text = Value::str("a".repeat(17 + id));
+                    value.properties.insert("note".to_string(), text.clone());
+                    heap.get_mut(id)
+                        .unwrap()
+                        .properties
+                        .insert("note".to_string(), text);
+                }
+                heap.set_slot_shape_id(id, 1 + id as u32);
+                if id.is_multiple_of(divisor) {
+                    dead.push((
+                        value.clone(),
+                        InterpreterCore::estimate_heap_object_bytes(value),
+                    ));
+                    *object = None;
+                }
+            }
+            heap.sweep(
+                |id| {
+                    visited.push(id);
+                    !id.is_multiple_of(divisor)
+                },
+                |object, bytes| freed.push((object.clone(), bytes)),
+            );
+            assert_eq!(visited, live_ids);
+            assert_eq!(freed, dead);
+            let survivors: Vec<_> = expected
+                .iter()
+                .enumerate()
+                .filter_map(|(id, value)| value.as_ref().map(|value| (id, value)))
+                .collect();
+            assert_eq!(heap.len(), expected.len());
+            assert_eq!(heap.live_len(), survivors.len());
+            assert_eq!(heap.iter_live().collect::<Vec<_>>(), survivors);
+            assert!(heap.iter().rev().eq(expected.iter().rev().flatten()));
+            assert_eq!(
+                heap.estimated_bytes(),
+                expected
+                    .iter()
+                    .flatten()
+                    .map(InterpreterCore::estimate_heap_object_bytes)
+                    .sum::<u64>()
+            );
+            assert_eq!(
+                serde_json::to_vec(&heap).unwrap(),
+                serde_json::to_vec(&expected).unwrap()
+            );
+            let clone = heap.clone();
+            assert_eq!(heap, clone);
+            for (id, object) in expected.iter().enumerate() {
+                assert_eq!(heap.get(id), object.as_ref());
+                assert_eq!(heap.is_reclaimed(id), object.is_none());
+                assert_eq!(
+                    heap.slot_shape_id(id),
+                    object.as_ref().map(|_| 1 + id as u32)
+                );
+                assert_eq!(
+                    clone.slot_shape_id(id),
+                    object.as_ref().map(|_| shape_ic::SHAPE_ID_UNVERIFIED)
+                );
+            }
+            assert!(heap.get_mut(expected.len()).is_none());
+            let fresh = HeapObject::default();
+            heap.push(fresh.clone());
+            expected.push(Some(fresh));
+        }
+    }
+
+    #[test]
+    fn heap_compaction_tail_rollback_can_cross_released_chunks_and_reuse_a_suffix() {
+        let mut heap = Heap::new();
+        let n = HEAP_CHUNK_SLOTS;
+        for id in 0..3 * n + 4 {
+            heap.push_plain_empty(None, Some(id as u32), false, 1);
+        }
+        heap.sweep(
+            |id| id == 8 || id == 2 * n + 9 || id == 3 * n + 2,
+            |_, _| {},
+        );
+        assert!(heap.chunks[1].is_none());
+        assert!(heap.pop().is_none());
+        assert_eq!(
+            heap.pop().unwrap().constructor_function,
+            Some((3 * n + 2) as u32)
+        );
+        heap.truncate(n + 11);
+        assert_eq!(heap.live_len(), 1);
+        assert!(heap.is_reclaimed(n + 10));
+        for id in n + 11..2 * n + 2 {
+            heap.push_plain_empty(None, Some(id as u32), false, 7);
+        }
+        heap.sweep(|id| id == 8 || id == n + 11 || id >= 2 * n, |_, _| {});
+        let survivors = [8, n + 11, 2 * n, 2 * n + 1];
+        assert_eq!(
+            heap.iter_live().map(|(id, _)| id).collect::<Vec<_>>(),
+            survivors
+        );
+        for id in survivors {
+            assert_eq!(heap[id].constructor_function, Some(id as u32));
+        }
+        assert_eq!(heap.slot_shape_id(n + 11), Some(7));
+        assert_eq!(
+            heap.estimated_bytes(),
+            4 * MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES
+        );
+        heap.truncate(0);
+        assert_eq!(heap.resident_chunks(), 0);
+        assert_eq!(heap.estimated_bytes(), 0);
     }
 
     #[test]

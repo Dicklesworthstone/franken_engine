@@ -143,22 +143,19 @@ impl Heap {
         let chunks = [from / HEAP_CHUNK_SLOTS, to / HEAP_CHUNK_SLOTS];
         let slots = [from % HEAP_CHUNK_SLOTS, to % HEAP_CHUNK_SLOTS];
         let [read, write] = if chunks[0] == chunks[1] {
-            self.chunks
-                .get_mut(chunks[0])?
-                .as_mut()?
-                .slots
-                .get_disjoint_mut(slots)
-                .ok()?
+            let chunk = self.chunks.get_mut(chunks[0])?.as_mut()?;
+            let rows = slots.map(|offset| chunk.position(offset));
+            chunk.slots.get_disjoint_mut(rows).ok()?
         } else {
             let [a, b] = self.chunks.get_disjoint_mut(chunks).ok()?;
             [
-                a.as_mut()?.slots.get_mut(slots[0])?,
-                b.as_mut()?.slots.get_mut(slots[1])?,
+                a.as_mut()?.get_mut(slots[0])?,
+                b.as_mut()?.get_mut(slots[1])?,
             ]
         };
         Some((
-            &read.as_deref()?.object.array_buffer.as_ref()?.bytes,
-            &mut write.as_deref_mut()?.object.array_buffer.as_mut()?.bytes,
+            &read.object.array_buffer.as_ref()?.bytes,
+            &mut write.object.array_buffer.as_mut()?.bytes,
         ))
     }
 }
@@ -17463,6 +17460,47 @@ mod typed_array_set_budget_tests {
             core.estimated_memory_bytes(),
             core.recompute_estimated_memory_bytes()
         );
+    }
+
+    #[test]
+    fn distinct_buffer_bytes_translates_both_offsets_after_sparse_collections() {
+        let mut heap = Heap::new();
+        let n = HEAP_CHUNK_SLOTS;
+        let [a, b, c] = [ObjectId(9), ObjectId(17), ObjectId((n + 11) as u32)];
+        for id in 0..n + 12 {
+            if [a, b, c].contains(&ObjectId(id as u32)) {
+                heap.push(HeapObject {
+                    array_buffer: Some(Box::new(ArrayBufferBacking::with_bytes(vec![id as u8; 3]))),
+                    ..HeapObject::default()
+                });
+            } else {
+                heap.push_plain_empty(None, None, false, 1);
+            }
+        }
+        heap.sweep(|id| id % 2 == 1, |_, _| {});
+        heap.sweep(|id| [a, b, c].contains(&ObjectId(id as u32)), |_, _| {});
+        let bytes = heap.estimated_bytes();
+        assert!(heap.distinct_buffer_bytes(a, a).is_none());
+        assert!(heap.distinct_buffer_bytes(ObjectId(0), b).is_none());
+        assert!(heap.distinct_buffer_bytes(a, ObjectId(n as u32)).is_none());
+        for (src, dst) in [(a, b), (b, c), (c, a)] {
+            heap.set_slot_shape_id(dst.0 as usize, 17);
+            let (read, write) = heap.distinct_buffer_bytes(src, dst).unwrap();
+            assert_eq!(read, &[9; 3]);
+            assert_eq!(write, &[dst.0 as u8; 3]);
+            write.copy_from_slice(read);
+            assert_eq!(
+                heap.slot_shape_id(dst.0 as usize),
+                Some(shape_ic::SHAPE_ID_UNVERIFIED)
+            );
+            assert_eq!(heap.estimated_bytes(), bytes);
+        }
+        for id in [a, b, c] {
+            assert_eq!(
+                heap[id.0 as usize].array_buffer.as_ref().unwrap().bytes,
+                [9; 3]
+            );
+        }
     }
 
     #[test]

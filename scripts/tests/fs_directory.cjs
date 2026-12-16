@@ -41,7 +41,8 @@ for (const lane of ['candidate','node']) {
     assert.deepEqual(collectSync(dir,target),[['a.txt',false,true,false],['sub',true,false,false]]);
     assert.equal(dir.readSync(),null); await dir.close();
     assert.throws(()=>dir.readSync(),{code:'ERR_DIR_CLOSED'});
-    assert.throws(()=>dir.read(),{code:'ERR_DIR_CLOSED'});
+    assert.throws(()=>dir.read(()=>{}),{code:'ERR_DIR_CLOSED'});
+    await assert.rejects(dir.read(),{code:'ERR_DIR_CLOSED'});
     await assert.rejects(dir.close(),{code:'ERR_DIR_CLOSED'});
   });
   test(`${lane}: recursive promise scan includes parent paths and closes at EOF`, async t => {
@@ -65,7 +66,8 @@ for (const lane of ['candidate','node']) {
     assert.throws(()=>dir.readSync(),{code:'ERR_DIR_CONCURRENT_OPERATION'});
     assert.throws(()=>dir.closeSync(),{code:'ERR_DIR_CONCURRENT_OPERATION'});
     const values=await Promise.all(reads);assert.equal(values.filter(Boolean).length,2);assert.equal(values[2],null);await closing;
-    assert.throws(()=>dir.read(),{code:'ERR_DIR_CLOSED'});
+    assert.throws(()=>dir.read(()=>{}),{code:'ERR_DIR_CLOSED'});
+    await assert.rejects(dir.read(),{code:'ERR_DIR_CLOSED'});
   });
   test(`${lane}: empty async iteration closes and manual EOF alone does not`, async t => {
     const root=fixture(t),io=make();let dir=io.opendirSync(path.join(root,'empty'));
@@ -171,6 +173,27 @@ for (const lane of ['candidate', 'node']) {
     assert.throws(() => dir.read(() => {}), { code: 'ERR_DIR_CLOSED' });
     await assert.rejects(callbackCall(dir, dir.close), { code: 'ERR_DIR_CLOSED' });
   });
+  test(`${lane}: the close callback observes the final directory state`, async t => {
+    const root = fixture(t), io = make();
+    const dir = await callbackCall(io, io.opendir, path.join(root, 'tree'));
+    const entry = await callbackCall(dir, dir.read);
+    assert(entry);
+    await new Promise((resolve, reject) => {
+      dir.close(error => {
+        if (error) return reject(error);
+        try {
+          for (const method of ['readSync', 'closeSync']) {
+            assert.throws(() => dir[method](), { code: 'ERR_DIR_CLOSED' }, method);
+          }
+          assert.throws(() => dir.read(() => {}), { code: 'ERR_DIR_CLOSED' });
+          resolve(Promise.all([
+            assert.rejects(dir.read(), { code: 'ERR_DIR_CLOSED' }),
+            assert.rejects(callbackCall(dir, dir.close), { code: 'ERR_DIR_CLOSED' }),
+          ]));
+        } catch (failure) { reject(failure); }
+      });
+    });
+  });
   test(`${lane}: callback recursive scan and Promise iteration share ownership`, async t => {
     const root = fixture(t), io = make(), target = path.join(root, 'tree');
     const dir = await callbackCall(io, io.opendir, target, { recursive: true });
@@ -179,7 +202,8 @@ for (const lane of ['candidate', 'node']) {
     const entries = [describe(first, target), describe(second, target), ...rest].sort();
     assert.deepEqual(entries, [['a.txt',false,true,false],['sub',true,false,false],
       ['sub/b.txt',false,true,false],['sub/deep',true,false,false],['sub/deep/c.txt',false,true,false]]);
-    assert.throws(() => dir.read(), { code: 'ERR_DIR_CLOSED' });
+    assert.throws(() => dir.read(() => {}), { code: 'ERR_DIR_CLOSED' });
+    await assert.rejects(dir.read(), { code: 'ERR_DIR_CLOSED' });
   });
   test(`${lane}: promisified opening reading and closing preserve errors`, async t => {
     const root = fixture(t), io = make();
@@ -226,9 +250,10 @@ test('candidate: mixed queued reads drain FIFO before one accepted callback clos
   const b = dir.read().then(entry => { trace.push('promise'); return entry.name; });
   const c = callbackCall(dir, dir.read).then(entry => { trace.push('eof'); return entry; });
   const closing = callbackCall(dir, dir.close).then(() => trace.push('close'));
-  assert.throws(() => dir.read(), { code: 'ERR_DIR_CLOSED' });
+  assert.throws(() => dir.read(() => {}), { code: 'ERR_DIR_CLOSED' });
+  const lateRead = assert.rejects(dir.read(), { code: 'ERR_DIR_CLOSED' });
   assert.throws(() => dir.closeSync(), { code: 'ERR_DIR_CONCURRENT_OPERATION' });
-  const values = await Promise.all([a, b, c]); await closing;
+  const values = await Promise.all([a, b, c]); await closing; await lateRead;
   assert.deepEqual(values.slice(0, 2).sort(), ['a.txt', 'sub']); assert.equal(values[2], null);
   assert.deepEqual(trace, ['callback', 'promise', 'eof', 'close']);
 });

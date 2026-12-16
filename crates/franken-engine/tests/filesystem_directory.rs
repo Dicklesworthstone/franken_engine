@@ -143,13 +143,87 @@ fn accepted_reads_finish_before_close_and_sync_calls_cannot_race_them() {
              const a=dir.read(),b=dir.read(),c=dir.read();const closing=dir.close();\
              try{dir.closeSync();}catch(e){console.log(e.code);}\
              Promise.all([a,b,c]).then(async values=>{console.log(values.filter(Boolean).length,values[2]===null);\
-             await closing;try{dir.read();}catch(e){console.log(e.code);}});",
+             await closing;try{dir.read(()=>{});}catch(e){console.log(e.code);}\
+             const late=dir.read();try{await late;}catch(e){console.log('rejected',e.code);}});",
             root.path(), &["fs_read"], lane,
         ).expect("queued directory operations complete");
         assert_eq!(
             lines,
-            ["ERR_DIR_CONCURRENT_OPERATION", "2 true", "ERR_DIR_CLOSED"]
+            [
+                "ERR_DIR_CONCURRENT_OPERATION",
+                "2 true",
+                "ERR_DIR_CLOSED",
+                "rejected ERR_DIR_CLOSED"
+            ]
         );
+    }
+}
+
+#[test]
+fn callback_parse_failure_closes_before_delivery_and_the_next_scan_succeeds() {
+    let source = r#"
+        const fs = require('fs');
+        function scan(path, done) {
+            fs.opendir(path, (error, dir) => {
+                if (error) throw error;
+                dir.read((readError, entry) => {
+                    if (readError) throw readError;
+                    let value, failure;
+                    try {
+                        value = JSON.parse(fs.readFileSync(path + '/' + entry.name, 'utf8'));
+                    } catch (reason) { failure = reason; }
+                    dir.close(closeError => {
+                        if (closeError) throw closeError;
+                        try { dir.readSync(); } catch (e) { console.log(path, 'read', e.code); }
+                        try { dir.closeSync(); } catch (e) { console.log(path, 'close', e.code); }
+                        done(failure, value);
+                    });
+                });
+            });
+        }
+        scan('bad', error => {
+            console.log('syntax', error instanceof SyntaxError);
+            scan('good', (failure, value) => {
+                if (failure) throw failure;
+                console.log('recovered', value.id);
+            });
+        });
+    "#;
+    for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+        let root = tempfile::tempdir().unwrap();
+        for (dir, data) in [("bad", "{"), ("good", r#"{"id":42}"#)] {
+            let path = root.path().join(dir);
+            std::fs::create_dir(&path).unwrap();
+            std::fs::write(path.join("item.json"), data).unwrap();
+        }
+        let (lines, effects) = run(source, root.path(), &["fs_read"], lane).unwrap();
+        assert_eq!(
+            lines,
+            [
+                "bad read ERR_DIR_CLOSED",
+                "bad close ERR_DIR_CLOSED",
+                "syntax true",
+                "good read ERR_DIR_CLOSED",
+                "good close ERR_DIR_CLOSED",
+                "recovered 42"
+            ]
+        );
+        assert_eq!(
+            effects
+                .iter()
+                .filter(|(request, _)| matches!(
+                    request,
+                    HostIoRequest::FsMeta {
+                        operation: FsOperation::ReadDir,
+                        ..
+                    }
+                ))
+                .count(),
+            2
+        );
+        assert!(effects.iter().all(|(request, outcome)| {
+            request.required_capability() == HostIoCapability::FsRead && outcome.is_ok()
+        }));
     }
 }
 

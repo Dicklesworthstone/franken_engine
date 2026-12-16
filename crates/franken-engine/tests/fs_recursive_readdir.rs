@@ -254,7 +254,9 @@ fn callback_and_promise_directory_reads_share_one_position_and_close_barrier() {
                dir.read((error,entry)=>{if(error)throw error;values.push(entry.name);}); \
                dir.read((error,entry)=>{if(error)throw error;console.log('EOF',entry===null);}); \
                dir.close(error=>{if(error)throw error;console.log(values.sort().join('|')); \
-                 try{dir.read();}catch(error){console.log(error.code);}console.log('MIXED_COMPLETE');}); \
+                 try{dir.read(()=>{});}catch(error){console.log(error.code);}\
+                 dir.read().then(()=>{throw Error('closed read succeeded');}, error=>{\
+                   console.log('rejected',error.code);console.log('MIXED_COMPLETE');});}); \
              });",
             root.path(), &["fs_read"], lane, ParseGoal::Script,
         ).expect("callback and Promise requests must drain before close");
@@ -264,6 +266,7 @@ fn callback_and_promise_directory_reads_share_one_position_and_close_barrier() {
                 "EOF true",
                 "a|b|top.txt",
                 "ERR_DIR_CLOSED",
+                "rejected ERR_DIR_CLOSED",
                 "MIXED_COMPLETE"
             ]
         );

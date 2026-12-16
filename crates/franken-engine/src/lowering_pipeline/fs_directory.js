@@ -207,13 +207,18 @@
     return callback === undefined ? promise : undefined;
   }
   function read(state, callback) {
-    if (state.closed || state.closing) throw closed();
+    if (state.closed || state.closing) {
+      // Promise reads reject. The callback form reports a closed handle
+      // synchronously, before validating or attempting to invoke its callback.
+      if (callback !== undefined) throw closed();
+      return new PromiseClass(function (resolve, reject) { reject(closed()); });
+    }
     if (callback !== undefined) callbackArgument(callback);
     return enqueue(state, false, callback);
   }
   function close(state, callback) {
     if (callback !== undefined) callbackArgument(callback);
-    // Node read() throws for a closed Dir; close() instead rejects its Promise.
+    // A repeated callback close still delivers its error asynchronously.
     if (state.closed || state.closing) {
       if (callback !== undefined) {
         dispatch(function () { apply(callback, undefined, [closed()]); });
@@ -232,14 +237,17 @@
     get path() { return owner(this).path; }
     readSync() {
       const state = owner(this);
+      // The completed close still owns its queue slot during delivery.
+      // A queued close behind an accepted read has not released the handle.
+      if (state.closed) throw closed();
       if (state.pending !== 0 || state.busy) throw concurrent();
       state.busy = true;
       try { return nextEntry(state); } finally { state.busy = false; }
     }
     closeSync() {
       const state = owner(this);
-      if (state.pending !== 0 || state.busy) throw concurrent();
       if (state.closed) throw closed();
+      if (state.pending !== 0 || state.busy) throw concurrent();
       release(state);
     }
     read(callback) { return read(owner(this), callback); }

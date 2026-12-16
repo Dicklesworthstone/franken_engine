@@ -213,13 +213,64 @@ pub(crate) fn static_array_length_descriptor() -> &'static Arc<ShapeDescriptor> 
     })
 }
 
+/// A shaped record or short array often spills just one property, such as a
+/// long string. Store its first side-table cell in the already boxed carrier.
+/// Indices still count retained cells, including holes until compaction.
+#[derive(Debug, Clone, Default)]
+pub(crate) enum OverflowValues {
+    #[default]
+    Empty,
+    One(Value),
+    Many(Vec<Value>),
+}
+
+const _: () = assert!(std::mem::size_of::<OverflowValues>() <= 40);
+
+impl OverflowValues {
+    #[inline]
+    fn push(&mut self, value: Value) {
+        match self {
+            Self::Empty => *self = Self::One(value),
+            Self::One(first) => {
+                let first = std::mem::replace(first, Value::Undefined);
+                *self = Self::Many(vec![first, value]);
+            }
+            Self::Many(values) => values.push(value),
+        }
+    }
+}
+
+impl std::ops::Deref for OverflowValues {
+    type Target = [Value];
+
+    #[inline]
+    fn deref(&self) -> &[Value] {
+        match self {
+            Self::Empty => &[],
+            Self::One(value) => std::slice::from_ref(value),
+            Self::Many(values) => values,
+        }
+    }
+}
+
+impl std::ops::DerefMut for OverflowValues {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [Value] {
+        match self {
+            Self::Empty => &mut [],
+            Self::One(value) => std::slice::from_mut(value),
+            Self::Many(values) => values,
+        }
+    }
+}
+
 /// Out-of-line backing for `DenseElems::PackedVal`, holding 8-byte `TaggedVal`
 /// elements plus a local overflow table only for non-inline values (strings > 6B
 /// or non-ASCII, BigInts, Symbols, BuiltinFunctions, out-of-safe-int i64s).
 #[derive(Debug, Clone, Default)]
 pub struct PackedValElems {
     pub(crate) values: VecDeque<TaggedVal>,
-    pub(crate) overflow: Vec<Value>,
+    pub(crate) overflow: OverflowValues,
     /// Charge 32 bytes per retained cell plus each live value's payload.
     pub(crate) overflow_bytes: u64,
     pub(crate) live_overflow: usize,
@@ -273,7 +324,7 @@ fn reclaimable_cells(tags: usize, allocated: usize, live: usize) -> usize {
 
 fn compact_overflow<'a>(
     tags: impl ExactSizeIterator<Item = &'a mut TaggedVal>,
-    values: &mut Vec<Value>,
+    values: &mut OverflowValues,
     bytes: &mut u64,
     live: usize,
 ) {
@@ -282,11 +333,15 @@ fn compact_overflow<'a>(
         return;
     }
     if live == 0 {
-        *values = Vec::new();
+        *values = OverflowValues::Empty;
         *bytes = 0;
         return;
     }
-    let mut compact = Vec::with_capacity(live);
+    let mut compact = if live == 1 {
+        OverflowValues::Empty
+    } else {
+        OverflowValues::Many(Vec::with_capacity(live))
+    };
     for tag in tags {
         if let Some(old) = tag.as_side_table() {
             *tag = TaggedVal::from_side_table(compact.len() as u32);
@@ -509,7 +564,7 @@ pub(crate) fn decode_tagged_with_overflow(tv: TaggedVal, overflow: &[Value]) -> 
 #[inline]
 fn encode_tagged_into_overflow(
     value: Value,
-    overflow: &mut Vec<Value>,
+    overflow: &mut OverflowValues,
     overflow_bytes: &mut u64,
     live_overflow: &mut usize,
 ) -> Result<TaggedVal, Value> {
@@ -535,7 +590,7 @@ fn encode_tagged_into_overflow(
 fn overwrite_tagged_in_overflow(
     slot: &mut TaggedVal,
     value: Value,
-    overflow: &mut Vec<Value>,
+    overflow: &mut OverflowValues,
     overflow_bytes: &mut u64,
     live_overflow: &mut usize,
 ) -> Result<Value, Value> {
@@ -550,7 +605,7 @@ fn overwrite_tagged_in_overflow(
             *overflow_bytes = overflow_bytes.saturating_sub(old_dyn);
             *live_overflow = live_overflow.saturating_sub(1);
             if *live_overflow == 0 {
-                *overflow = Vec::new();
+                *overflow = OverflowValues::Empty;
                 *overflow_bytes = 0;
             }
             *slot = tv;
@@ -791,7 +846,7 @@ impl DenseElems {
         };
         *self = Self::PackedVal(Box::new(PackedValElems {
             values: values.into(),
-            overflow: Vec::new(),
+            overflow: OverflowValues::Empty,
             overflow_bytes: 0,
             live_overflow: 0,
         }));
@@ -1403,7 +1458,7 @@ impl DenseElems {
                     visit_tagged(ctx, tv);
                 }
             }
-            for val in &p.overflow {
+            for val in p.overflow.iter() {
                 if !matches!(val, Value::Undefined) {
                     visit_val(ctx, val);
                 }
@@ -1523,7 +1578,7 @@ impl std::ops::DerefMut for ShapeWords {
 pub(crate) struct ShapeSlotsOverflow {
     pub(crate) shape: Arc<ShapeDescriptor>,
     pub(crate) slots: ShapeWords,
-    pub(crate) overflow: Vec<Value>,
+    pub(crate) overflow: OverflowValues,
     pub(crate) overflow_bytes: u64,
     pub(crate) live_overflow: usize,
 }
@@ -1535,7 +1590,7 @@ impl ShapeSlotsOverflow {
         Self {
             slots: ShapeWords::with_capacity(shape.len()),
             shape,
-            overflow: Vec::new(),
+            overflow: OverflowValues::Empty,
             overflow_bytes: 0,
             live_overflow: 0,
         }
@@ -2100,7 +2155,7 @@ impl ObjectProperties {
                         visit_tagged(ctx, tv);
                     }
                 }
-                for val in &ov.overflow {
+                for val in ov.overflow.iter() {
                     if !matches!(val, Value::Undefined) {
                         visit_value(ctx, val);
                     }
@@ -2421,7 +2476,7 @@ impl ObjectProperties {
                 }
                 // Upgrade ShapedInline -> ShapedOverflow to hold the non-inline value
                 // while keeping the shared ShapeDescriptor and 8B/prop slots!
-                let mut overflow = Vec::with_capacity(2);
+                let mut overflow = OverflowValues::Empty;
                 let mut overflow_bytes = 0u64;
                 let mut live_overflow = 0usize;
                 let tv = encode_tagged_into_overflow(
@@ -2503,7 +2558,7 @@ impl ObjectProperties {
                     };
                     return Ok(0);
                 }
-                let mut overflow = Vec::with_capacity(2);
+                let mut overflow = OverflowValues::Empty;
                 let mut overflow_bytes = 0u64;
                 let mut live_overflow = 0usize;
                 let tv = encode_tagged_into_overflow(
@@ -2531,7 +2586,7 @@ impl ObjectProperties {
                     *shape = next_shape;
                     return Ok(slot);
                 }
-                let mut overflow = Vec::with_capacity(2);
+                let mut overflow = OverflowValues::Empty;
                 let mut overflow_bytes = 0u64;
                 let mut live_overflow = 0usize;
                 let tv = encode_tagged_into_overflow(
@@ -4397,6 +4452,68 @@ mod tests {
     }
 
     #[test]
+    fn dense_elems_and_named_slots_preserve_first_overflow_through_growth() {
+        let text = Value::Str(JsString::from_code_units(&[0x41, 0xD800, 0x42]));
+        let second = Value::str("new payload");
+        let mut props = ObjectProperties::new();
+        assert_eq!(props.insert_index(0, text.clone()), None);
+        assert_eq!(
+            props.push_shaped_slot(data_shape(&["a"]), text.clone()),
+            Ok(0)
+        );
+        let one = 8 + 32 + InterpreterCore::estimate_value_bytes(&text);
+        assert_eq!(props.estimated_bytes(), 2 * one);
+        let original = props.clone();
+        let accessor = Value::Accessor {
+            get: Some(Arc::new(Value::Function(7))),
+            set: None,
+        };
+        assert_eq!(
+            props.overwrite_ordinary_slot_value(0, accessor.clone()),
+            Err(accessor)
+        );
+        assert_eq!(props, original);
+        let roots = |p: &ObjectProperties| {
+            let mut cells = Vec::new();
+            p.visit_gc_roots_with(
+                &mut cells,
+                |_, _| panic!("unexpected inline tag"),
+                |out, value| out.push(value.clone()),
+            );
+            cells
+        };
+        assert_eq!(roots(&props), [text.clone(), text.clone()]);
+        let DenseElems::PackedVal(packed) = &props.dense_elems else {
+            panic!("expected tagged array");
+        };
+        let OrdinaryProps::ShapedOverflow(named) = &props.ordinary else {
+            panic!("expected tagged object");
+        };
+        assert!(matches!(&packed.overflow, OverflowValues::One(v) if v == &text));
+        assert!(matches!(&named.overflow, OverflowValues::One(v) if v == &text));
+
+        assert_eq!(props.insert_index(1, second.clone()), None);
+        assert_eq!(
+            props.push_shaped_slot(data_shape(&["a", "b"]), second.clone()),
+            Ok(1)
+        );
+        let two = one + 8 + 32 + InterpreterCore::estimate_value_bytes(&second);
+        assert_eq!(props.estimated_bytes(), 2 * two);
+        assert_eq!(
+            roots(&props),
+            [text.clone(), second.clone(), text.clone(), second.clone()]
+        );
+        assert_eq!(props.get_index_value(0), Some(text.clone()));
+        assert_eq!(props.get_ordinary_slot_value(1), Some(second));
+        assert_eq!(roots(&original), [text.clone(), text]);
+        let wire = serde_json::to_string(&props).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ObjectProperties>(&wire).unwrap(),
+            props
+        );
+    }
+
+    #[test]
     fn dense_elems_and_named_slots_bound_retained_overflow_during_replacement() {
         let kept = Value::Str("the second slot stays out of line".into());
         let swapped = Value::Str("temporary payload in the first slot".into());
@@ -4439,6 +4556,18 @@ mod tests {
         }
         assert!(obj.is_shaped());
         assert!(!obj.is_materialized_view_cached());
+        // The last removal paid for compaction. Both surviving side-table
+        // tags now refer to cell zero without a backing vector.
+        let DenseElems::PackedVal(packed) = &obj.dense_elems else {
+            panic!("lost packed array");
+        };
+        let OrdinaryProps::ShapedOverflow(named) = &obj.ordinary else {
+            panic!("lost shaped record");
+        };
+        assert!(matches!(&packed.overflow, OverflowValues::One(v) if v == &kept));
+        assert!(matches!(&named.overflow, OverflowValues::One(v) if v == &kept));
+        assert_eq!(packed.values[1].as_side_table(), Some(0));
+        assert_eq!(named.slots[1].as_side_table(), Some(0));
         obj.overwrite_ordinary_slot_value(1, Value::Bool(true))
             .unwrap();
         assert_eq!(obj.insert_index(1, Value::Undefined), Some(kept));
